@@ -19,7 +19,6 @@ use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::{Connect, Exec, defined};
 use zirbana_deployment::rollout;
 use zirbana_placement::catalog::instance;
-use zirbana_postgres::pgbouncer;
 use zirbana_terminal::process::ExitStatus;
 
 use super::server::options;
@@ -214,7 +213,7 @@ async fn direct_queue_listeners_keep_their_session_when_pooled_transactions_chan
         sqlx::raw_sql("LISTEN ready").execute(&mut listener).await?;
         let (session, _) = observed(&mut listener).await?;
         let (replaced, _) = observed(&mut pooled).await?;
-        assert!(pgbouncer::reconnect(address.pooler.ok_or("no pooler")?, address.password, None, Duration::from_secs(20)).await?);
+        assert!(address.reconnect_pooler(None, Duration::from_secs(20)).await?);
         assert_ne!(observed(&mut pooled).await?.0, replaced, "{request} keeps its pool client across a server reconnect");
         assert_eq!(observed(&mut listener).await?, (session, true), "{request} keeps its listening session across a pool reconnect");
         listener.close().await?;

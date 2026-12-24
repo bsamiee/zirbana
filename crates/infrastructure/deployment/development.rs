@@ -162,7 +162,7 @@ pub(crate) async fn started(
         .collect::<Result<_, zirbana_placement::PlanError>>()?;
     OptionFuture::from(daemons.as_ref().map(|daemons| supervisor.apply(daemons, bound))).await.transpose()?;
     if let Some((docker, ..)) = &runtime {
-        work.retain(docker, &record, bound).await?;
+        work.retain((docker, &project), &record, bound).await?;
     }
     let relays = work.start(&record)?;
     let launched = OptionFuture::from(

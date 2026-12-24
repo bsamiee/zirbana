@@ -11,7 +11,7 @@ use zirbana_docker::containers::files::{Upload, UploadChange};
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::{ContainerSpec, Project};
 
-use super::{Configuration, Ports};
+use super::Configuration;
 use crate::configuration::SettingsFile;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -61,7 +61,7 @@ pub fn readiness(port: NonZero<u16>) -> NEVec<String> {
     NEVec::from(("psql".to_owned(), iter::once(host).chain(words).chain([is_primary]).map(str::to_owned).chain([format!("--port={port}")]).collect()))
 }
 
-pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), configuration: &Configuration<'_>, published: Option<Ports>) -> NEVec<ContainerSpec> {
+pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), configuration: &Configuration<'_>, published: Option<(NonZero<u16>, Option<NonZero<u16>>)>) -> NEVec<ContainerSpec> {
     const INI: &str = "/etc/pgbouncer/pgbouncer.ini";
     const USERS: &str = "/etc/pgbouncer/userlist.txt";
     let disposable = published.is_none();
@@ -108,7 +108,7 @@ pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), 
     let settings = ["listen_addresses=*", &config_file, &hba_file].into_iter().chain(disposable.then_some(DISPOSABLE).into_iter().flatten());
     let server = spec(
         name.to_owned(),
-        (SERVER_PORT, published.map(|ports| ports.server)),
+        (SERVER_PORT, published.map(|(server, _)| server)),
         vec![Upload { on_change: UploadChange::Keep, ..upload(CONFIG, SETTINGS_FILE.render(INHERITED, &configuration.parameters())) }, access()],
         ContainerCreateBody {
             cmd: Some(iter::once("postgres".to_owned()).chain(flags(settings)).collect()),
@@ -136,7 +136,7 @@ ignore_startup_parameters = extra_float_digits
     );
     let pooler = spec(
         format!("{name}-pgbouncer"),
-        (POOLER_PORT, published.map(|ports| ports.pooler)),
+        (POOLER_PORT, published.and_then(|(_, pooler)| pooler)),
         vec![upload(INI, ini), upload(USERS, format!("\"postgres\" \"{}\"\n", secret.replace('"', "\"\""))), upload(LIMITS, "")],
         ContainerCreateBody {
             cmd: Some(vec!["sh".to_owned(), "-c".to_owned(), format!("ulimit -n \"$(ulimit -Hn)\" && exec pgbouncer {INI}")]),

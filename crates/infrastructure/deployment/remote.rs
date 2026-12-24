@@ -373,7 +373,7 @@ async fn deploy(
                     crate::application::ready_bridge(&outcome.docker, project).await?;
                 }
                 if let Some((resolved, installed)) = entry {
-                    workers.retain(&outcome.docker, record, bound).await?;
+                    workers.retain((&outcome.docker, project), record, bound).await?;
                     let mover = match installed.as_deref() {
                         Some(version) => workers.daemon(id, record, version)?,
                         None => None,

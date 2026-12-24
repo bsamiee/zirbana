@@ -11,8 +11,10 @@ use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::postgres::Installation;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::docker::{self, Reload};
+use zirbana_postgres::docker;
 
+use super::ServiceTarget;
+use super::postgres::InstalledServer;
 use crate::record::{Record, created};
 use crate::{DeploymentError, DriverError, RecordError};
 
@@ -27,7 +29,7 @@ pub(crate) struct Volume {
 #[derive(Default)]
 pub(crate) struct Operations {
     pub(crate) plan: Plan,
-    pub(crate) reloads: Vec<Reload>,
+    pub(crate) servers: Vec<(Name, InstalledServer)>,
     pub(crate) volumes: Vec<Volume>,
 }
 
@@ -42,10 +44,15 @@ pub(crate) async fn apply_with_ports(
     mut prepare: impl AsyncFnMut(&Docker, &Daemon, &BTreeSet<NonZero<u16>>, Record) -> Result<(Record, Operations), DeploymentError>,
 ) -> Result<(Record, Vec<DriverError>), DeploymentError> {
     loop {
-        let (mut next, Operations { plan, reloads, volumes }) = prepare(docker, daemon, &refused, record).await?;
+        let (mut next, Operations { plan, servers, volumes }) = prepare(docker, daemon, &refused, record).await?;
         let mut failed = match docker.apply_plan(project, plan, bound).await {
-            Ok(_) =>
-                stream::iter(reloads).map(async |reload| reload.apply(docker).await).buffered(bound.get()).filter_map(async |result| result.err().map(DriverError::from)).collect::<Vec<_>>().await,
+            Ok(_) => {
+                let reloading = stream::iter(&servers).map(async |(instance, installed)| {
+                    let server = ServiceTarget { docker, project, stored: next.stored(instance)?, bound }.postgres()?;
+                    Ok::<_, DriverError>(server.reload(&installed.configuration()).await?)
+                });
+                reloading.buffered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await
+            }
             Err(errors) => {
                 let pending = services.iter().filter_map(|instance| next.instances.get(instance)).flat_map(|instance| instance.ports.values()).collect::<BTreeSet<_>>();
                 let occupied = errors

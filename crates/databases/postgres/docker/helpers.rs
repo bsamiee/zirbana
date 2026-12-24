@@ -14,9 +14,10 @@ use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, DockerError, Project};
 
 use super::containers::{CONFIG, DISPOSABLE, HBA, PASSWORD, SERVER_PORT, USER, VOLUME, access, flags};
-use super::{FILE_LIMIT, Server};
+use super::FILE_LIMIT;
 use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS};
 use crate::errors::PostgresError;
+use crate::server::Server;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -115,29 +116,27 @@ pub(super) async fn query(docker: &Docker, container: &str, database: &str, sql:
 // --- [CONTAINERS]
 
 impl Server<'_> {
-    async fn image(&self) -> Result<String, DockerError> {
-        let container = self.container();
-        self.docker.container(&container).await?.and_then(|held| held.image).ok_or_else(|| DockerError::Missing { subject: format!("image of container {container}") })
-    }
-
     pub(super) async fn with_client<T>(&self, run: impl AsyncFnOnce(Helper<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let network = format!("container:{}", self.container());
-        let body = ContainerCreateBody { cmd: Some(vec!["cat".to_owned()]), ..body(&self.project.namespace, self.image().await?, network, None) };
-        attached(self.docker, body, &[], false, run).await
+        let container = self.container()?;
+        let network = format!("container:{}", container.unit());
+        let body = ContainerCreateBody { cmd: Some(vec!["cat".to_owned()]), ..body(&container.project.namespace, container.image().await?, network, None) };
+        attached(container.docker, body, &[], false, run).await
     }
 
     pub(super) async fn with_schema_client<T>(&self, run: impl AsyncFnOnce(Helper<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+        let container = self.container()?;
         let wait = format!("{APPLYING}\ncat >/dev/null\nwhile applying; do sleep 1; done");
         let command = ["sh".to_owned(), "-c".to_owned(), wait];
-        let body = ContainerCreateBody { cmd: Some(command.into()), ..body(&self.project.namespace, self.image().await?, self.project.network().name, None) };
-        attached(self.docker, body, &[], false, run).await
+        let body = ContainerCreateBody { cmd: Some(command.into()), ..body(&container.project.namespace, container.image().await?, container.project.network().name, None) };
+        attached(container.docker, body, &[], false, run).await
     }
 
     pub(super) async fn with_shadow<T>(&self, database: &str, password: &SecretString, run: impl AsyncFnOnce(Helper<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let container = self.container();
-        let configuration = self.docker.read_file(&container, CONFIG, FILE_LIMIT).await?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {container}") })?;
-        let shadow = Disposable { image: self.image().await?, network: self.project.network().name, password, database, configuration, in_memory: true };
-        with_disposable(self.docker, &self.project.namespace, shadow, run).await
+        let container = self.container()?;
+        let unit = container.unit();
+        let configuration = container.docker.read_file(&unit, CONFIG, FILE_LIMIT).await?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
+        let shadow = Disposable { image: container.image().await?, network: container.project.network().name, password, database, configuration, in_memory: true };
+        with_disposable(container.docker, &container.project.namespace, shadow, run).await
     }
 }
 

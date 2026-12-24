@@ -18,7 +18,7 @@ use zirbana_postgres::roles::privileges::SchemaGrant;
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
 use zirbana_postgres::schema::comparison::{is_current, reconcile_owned};
 use zirbana_postgres::server::LiveState;
-use zirbana_postgres::{PostgresError, Server, docker};
+use zirbana_postgres::{PostgresError, Server};
 
 use super::DatabaseRequest;
 use crate::DriverError;
@@ -130,36 +130,36 @@ const PRODUCER: SchemaGrant<'static> = grant(Privileges::PRODUCER);
 // --- [PLANNING]
 
 pub(super) async fn review<'request>(
-    server: &docker::Server<'_>,
+    server: &Server<'_>,
     (desired, recorded): (&'request [DatabaseRequest<'request>], &'request BTreeMap<String, RoleNames>),
     stored: &Instance,
     live: &LiveState,
     draining: &BTreeSet<String>,
-) -> Result<(BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DriverError>), PostgresError> {
+) -> (BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DriverError>) {
     let homes = recorded.iter().filter_map(|(database, roles)| {
         let held = live.databases.get(database);
         let wanted = desired.iter().find(|request| request.native_name == database).map_or(&[][..], |request| &request.queues.definitions);
         let has_relay = roles.additional.first().is_some_and(|relay| stored.share_secret(relay, Generated::Password).is_some());
         (!wanted.is_empty() || has_relay && held.is_some_and(|state| state.is_marked)).then_some((database.as_str(), roles, wanted, held.is_some()))
     });
-    let reviewed = server.administer(async |administered| {
+    let reviewed = {
         let reviewing = stream::iter(homes).map(async |(database, roles, wanted, exists)| {
             let observed = async {
-                let current = if exists { administered.endpoints.with_session(database, async |connection| is_current(connection, &DECLARED.schema_objects()).await).await } else { Ok(None) };
+                let current = if exists { server.endpoints.with_session(database, async |connection| is_current(connection, &DECLARED.schema_objects()).await).await } else { Ok(None) };
                 let is_current = match current {
                     Ok(None) | Err(PostgresError::UnmanagedSchema { .. }) if wanted.is_empty() => return Ok(None),
                     current => current? == Some(true),
                 };
-                let held = administered.endpoints.with_session(database, async |connection| Ok(retained(connection).await));
+                let held = server.endpoints.with_session(database, async |connection| Ok(retained(connection).await));
                 let retains_relay = !is_current || held.await?.map_err(|source| DriverError::Queues { database: database.to_owned(), source })?;
                 Ok(Some((database, QueueWork { roles, wanted, is_draining: draining.contains(database), is_current, retains_relay })))
             };
             observed.await.map_err(|source: DriverError| Box::new((database, source))).transpose()
         });
-        Ok::<_, PostgresError>(reviewing.buffered(administered.concurrency.get()).filter_map(core::future::ready).collect::<Vec<_>>().await)
-    });
-    let (work, unread): (_, Vec<_>) = reviewed.await?.into_iter().partition_result();
-    Ok((work, unread.into_iter().map(|failed| *failed).collect()))
+        reviewing.buffered(server.concurrency.get()).filter_map(core::future::ready).collect::<Vec<_>>().await
+    };
+    let (work, unread): (_, Vec<_>) = reviewed.into_iter().partition_result();
+    (work, unread.into_iter().map(|failed| *failed).collect())
 }
 
 async fn retained(connection: &mut PgConnection) -> Result<bool, JobsError> {

@@ -21,13 +21,14 @@ use zirbana_filesystem::locks::{Access, Lock};
 
 use super::containers::{self, PASSWORD, POOLER_PORT, SERVER_PORT};
 use super::schema::draw;
-use super::{Configuration, Ports, Server};
+use super::{Configuration, Container, Ports};
 use crate::connection::{Endpoints, execute_formatted};
 use crate::database_settings;
 use crate::databases::{DatabaseSpec, ServerSpec};
 use crate::errors::PostgresError;
 use crate::roles::RoleNames;
 use crate::schema::definition::{DeclaredSchema, digest};
+use crate::server::Server;
 use crate::statements::{Description, describe};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -106,7 +107,7 @@ impl Fixture {
         let prepared = async {
             let (ports, administrator) = start(docker, &project, configuration).await?;
             fixture.ports = ports;
-            let server = Server { docker, project: &project, name: NAME, ports, password: &administrator, owner: NAME, reserved_schemas: declared.reserved_schemas, concurrency: CONCURRENCY, .. };
+            let server = Server { reserved_schemas: declared.reserved_schemas, ..server(docker, &project, ports, &administrator) };
             if guard.is_none() {
                 return provision(&server, declared, declared.name, [&fixture.password, &fixture.reader_password]).await;
             }
@@ -170,6 +171,11 @@ impl Drop for Fixture {
 
 const CONCURRENCY: NonZero<usize> = NonZero::new(4).unwrap();
 
+const fn server<'server>(docker: &'server Docker, project: &'server Project, ports: Ports, password: &'server SecretString) -> Server<'server> {
+    let endpoints = Endpoints { server: ports.server, pooler: Some(ports.pooler), password, container: Some(Container { docker, project, name: NAME }), .. };
+    Server { endpoints, owner: NAME, concurrency: CONCURRENCY, .. }
+}
+
 async fn start(docker: &Docker, project: &Project, configuration: &Configuration<'_>) -> Result<(Ports, SecretString), PostgresError> {
     let mut observed = docker.observe_project(project, CONCURRENCY).await?;
     observed.retain_others = true;
@@ -199,7 +205,7 @@ async fn provision(server: &Server<'_>, declared: &FixtureDatabase<'_>, name: &s
 }
 
 async fn maintained<T>(server: &Server<'_>, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>) -> Result<T, PostgresError> {
-    server.administer(async |administered| administered.endpoints.with_session(administered.endpoints.database, async |connection| Ok(run(connection).await?)).await).await
+    server.endpoints.with_session(server.endpoints.database, async |connection| Ok(run(connection).await?)).await
 }
 
 async fn copy(server: &Server<'_>, declared: &FixtureDatabase<'_>, template: &str, Fixture { database, password, reader_password, .. }: &Fixture) -> Result<(), PostgresError> {
@@ -213,22 +219,19 @@ async fn copy(server: &Server<'_>, declared: &FixtureDatabase<'_>, template: &st
         execute_formatted(connection, sqlx::query_scalar("SELECT format('CREATE DATABASE %I OWNER %I TEMPLATE %I', $1::text, $2::text, $3::text)").bind(database).bind(owner).bind(template)).await
     })
     .await?;
-    let initialized = server.administer(async |administered| {
-        let grant = async |connection: &mut PgConnection| {
-            let mut transaction = connection.begin().await?;
-            administered.reconcile_privileges(&mut transaction, &roles, &templated.iter().collect::<Vec<_>>()).await?;
-            database_settings::apply(&mut transaction, database, declared.settings).await?;
-            Ok(transaction.commit().await?)
-        };
-        administered.endpoints.with_session(database, grant).await
-    });
-    initialized.await
+    let initialize = async |connection: &mut PgConnection| {
+        let mut transaction = connection.begin().await?;
+        server.reconcile_privileges(&mut transaction, &roles, &templated.iter().collect::<Vec<_>>()).await?;
+        database_settings::apply(&mut transaction, database, declared.settings).await?;
+        Ok(transaction.commit().await?)
+    };
+    server.endpoints.with_session(database, initialize).await
 }
 
 async fn release(docker: &Docker, Allocation { project, clone }: &Allocation) -> Result<(), PostgresError> {
     match clone {
         Some((database, ports, administrator)) => {
-            let server = Server { docker, project, name: NAME, ports: *ports, password: administrator, owner: NAME, concurrency: CONCURRENCY, .. };
+            let server = server(docker, project, *ports, administrator);
             let roles = RoleNames::derived(database);
             maintained(&server, async |connection| {
                 execute_formatted(connection, sqlx::query_scalar("SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', $1::text)").bind(database)).await?;

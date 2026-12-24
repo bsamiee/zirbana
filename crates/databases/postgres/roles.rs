@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use futures::future::OptionFuture;
 use itertools::{EitherOrBoth, Itertools};
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::{FromRow, PgConnection};
@@ -9,7 +8,6 @@ use crate::connection::execute_formatted;
 use crate::databases::DatabaseChange;
 use crate::errors::PostgresError;
 use crate::ownership::role_mark;
-use crate::pgbouncer;
 use crate::server::Server;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -171,9 +169,8 @@ impl Server<'_> {
         assume(connection, &[role]).await?;
         execute_formatted(connection, sqlx::query_scalar("SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', $1::text)").bind(role)).await?;
         let direct = sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection);
-        let pooled = OptionFuture::from(self.endpoints.pooler.map(|port| pgbouncer::disconnect_clients(port, self.endpoints.password, role)));
-        let (direct, pooled) = tokio::join!(direct, pooled);
+        let (direct, pooled) = tokio::join!(direct, self.endpoints.disconnect_clients(role));
         direct?;
-        pooled.transpose().map(drop)
+        pooled
     }
 }

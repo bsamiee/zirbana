@@ -19,7 +19,7 @@ name = "postgres"
 path = "../../../tests/crates/databases/postgres/main.rs"
 
 [features]
-docker = ["dep:bollard", "dep:rand", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry", "tokio/io-util"]
+docker = ["dep:bollard", "dep:jiff-sqlx", "dep:rand", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry", "tokio/io-util"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
@@ -32,7 +32,7 @@ hex.workspace = true
 hmac-sha256.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-jiff-sqlx.workspace = true
+jiff-sqlx = { workspace = true, optional = true }
 nonempty-collections.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }

@@ -18,7 +18,7 @@ use zirbana_placement::postgres::Installation;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
 use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::ExtensionChange;
-use zirbana_postgres::{Endpoints, PostgresError, Server, ServerSpec};
+use zirbana_postgres::{Endpoints, Server, ServerSpec};
 use zirbana_state::environment::Snapshot;
 
 use super::{Inventory, ssh};
@@ -157,11 +157,8 @@ impl Machine<'_> {
                 let specs = databases.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
                 let recorded = recorded_roles(&databases, record.instance);
                 let spec = ServerSpec { databases: &specs, logins: &[], recorded: &recorded };
-                let observing = async |administered: Server<'_>| {
-                    let direct = Server { endpoints: Endpoints { pooler: None, ..administered.endpoints }, ..administered };
-                    Ok::<_, PostgresError>(direct.observe(&spec, &passwords(record.instance)).await)
-                };
-                live.administer(observing).await?.map_err(DeploymentError::from)
+                let direct = Server { endpoints: Endpoints { pooler: None, ..live.endpoints }, ..live };
+                direct.observe(&spec, &passwords(record.instance)).await.map_err(DeploymentError::from)
             })),
         );
         let pull = answer(cached.map(|cached| Some(!cached)), &mut unavailable);

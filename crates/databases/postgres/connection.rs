@@ -8,6 +8,8 @@ use sqlx::query::QueryScalar;
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres};
 use validated::Validated;
 
+#[cfg(feature = "docker")]
+use crate::docker::Container;
 use crate::errors::PostgresError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -39,6 +41,8 @@ pub struct Endpoints<'record> {
     pub superuser: bool = true,
     pub password: &'record SecretString,
     pub database: &'record str = ADMINISTRATOR,
+    #[cfg(feature = "docker")]
+    pub container: Option<Container<'record>> = None,
 }
 
 impl Endpoints<'_> {
@@ -47,21 +51,12 @@ impl Endpoints<'_> {
         self.login(self.administrator, self.password, database).map(|options| options.options(MAINTENANCE_SETTINGS.iter().copied().chain(preloaded)))
     }
 
-    pub async fn connect(self, database: &str) -> Result<PgConnection, PostgresError> {
-        PgConnection::connect_with(&self.options(database)?).await.map_err(|source| PostgresError::from(source).within(self.administrator, database))
-    }
-
     pub async fn with_session<T>(self, database: &str, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let mut connection = self.connect(database).await?;
-        let outcome = run(&mut connection).await;
-        let closed = connection.close().await.map_err(PostgresError::from);
-        let settled = Validated::from(outcome).map2(Validated::from(closed), |value, ()| value).ok();
-        settled.map_err(|failures| PostgresError::independent(failures).within(self.administrator, database))
+        self.opened((self.server, self.options(database)?), (self.administrator, database), run).await
     }
 
     pub async fn verify_login(self, role: &str, password: &SecretString, database: &str) -> Result<(), PostgresError> {
-        let opened = async { PgConnection::connect_with(&self.login(role, password, database)?).await?.close().await.map_err(PostgresError::from) };
-        opened.await.map_err(|failure| failure.within(role, database))
+        self.opened((self.server, self.login(role, password, database)?), (role, database), async |_| Ok(())).await
     }
 
     pub(crate) fn login(self, role: &str, password: &SecretString, database: &str) -> Result<PgConnectOptions, PostgresError> {
@@ -72,6 +67,28 @@ impl Endpoints<'_> {
             Err(_) => options,
         };
         options.get_options().is_none().then_some(options).ok_or(PostgresError::SessionOptions)
+    }
+
+    pub(crate) async fn opened<T>(
+        self,
+        (port, options): (NonZero<u16>, PgConnectOptions),
+        (role, database): (&str, &str),
+        run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>,
+    ) -> Result<T, PostgresError> {
+        let session = async |reached: NonZero<u16>| {
+            let mut connection = PgConnection::connect_with(&options.port(reached.get())).await?;
+            let outcome = run(&mut connection).await;
+            let closed = connection.close().await.map_err(PostgresError::from);
+            Validated::from(outcome).map2(Validated::from(closed), |value, ()| value).ok().map_err(PostgresError::independent)
+        };
+        #[cfg(feature = "docker")]
+        let settled = match self.container {
+            Some(Container { docker, .. }) => docker.with_loopback(port, session).await,
+            None => session(port).await,
+        };
+        #[cfg(not(feature = "docker"))]
+        let settled = session(port).await;
+        settled.map_err(|failure| failure.within(role, database))
     }
 }
 

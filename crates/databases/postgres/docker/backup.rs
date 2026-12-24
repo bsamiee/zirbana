@@ -7,13 +7,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana_docker::Docker;
 use zirbana_docker::projects::Namespace;
 
-use super::Server;
 use super::containers::{INHERITED, SETTINGS_FILE};
 use super::helpers::{Disposable, Session, WORKING_DIRECTORY, with_disposable};
 use super::schema::draw;
 use crate::backup::{Snapshot, VerifiedRestore};
 use crate::connection::execute_formatted;
 use crate::errors::PostgresError;
+use crate::server::Server;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -37,11 +37,11 @@ impl Server<'_> {
             system: i64,
             settings: Json<BTreeMap<String, String>>,
         }
-        let image = self.docker.container(&self.container()).await?.and_then(|held| held.image).unwrap_or_default();
-        let digests = self.docker.api().inspect_image(&image, None::<bollard::query_parameters::InspectImageOptions>).await.map_err(zirbana_docker::DockerError::from)?.repo_digests;
+        let container = self.container()?;
+        let image = container.image().await?;
+        let digests = container.docker.api().inspect_image(&image, None::<bollard::query_parameters::InspectImageOptions>).await.map_err(zirbana_docker::DockerError::from)?.repo_digests;
         let image = digests.into_iter().flatten().next().unwrap_or(image);
-        let capture = async |server: crate::Server<'_>| {
-            let held = server.endpoints.with_session(database, async |connection| {
+        let captured = self.endpoints.with_session(database, async |connection| {
                 let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
                 let Held { identity, captured, system, settings: Json(settings) } = sqlx::query_as(
                     "SELECT pg_export_snapshot() AS identity, transaction_timestamp() AS captured, (pg_control_system()).system_identifier AS system,
@@ -53,7 +53,7 @@ impl Server<'_> {
                 let system = system.cast_unsigned();
                 self.system.filter(|&expected| expected != system).map_or(Ok(()), |expected| Err(PostgresError::ClusterMismatch { expected, found: system }))?;
                 self.with_client(async |helper| {
-                    let session = helper.administrator("127.0.0.1", database, self.password);
+                    let session = helper.administrator("127.0.0.1", database, self.endpoints.password);
                     let at = format!("snapshot={identity}");
                     session.run("mkdir", &["-m", "700", DIRECTORY]).await?;
                     session.psql(include_bytes!("../backup/inventory.sql"), &["-v", &at, "-o", INVENTORY]).await?;
@@ -61,15 +61,13 @@ impl Server<'_> {
                     session.psql(include_bytes!("../backup/properties.sql"), &["-o", PROPERTIES]).await?;
                     let jobs = format!("--jobs={}", self.concurrency);
                     session.run("pg_dump", &["--format=directory", &jobs, "--compress=zstd", "--statistics", "--snapshot", &identity, "--file", DATA]).await?;
-                    Ok(self.docker.download_archive(helper.id, &format!("{WORKING_DIRECTORY}/{DIRECTORY}"), archive).await?)
+                    Ok(container.docker.download_archive(helper.id, &format!("{WORKING_DIRECTORY}/{DIRECTORY}"), archive).await?)
                 })
                 .await?;
                 transaction.rollback().await?;
                 Ok(Snapshot { database: database.to_owned(), captured: captured.to_jiff(), system, image, settings })
             });
-            held.await
-        };
-        self.administer(capture).await
+        captured.await
     }
 }
 
@@ -78,17 +76,15 @@ impl Server<'_> {
 impl Server<'_> {
     pub async fn recover(&self, archive: impl AsyncRead + Unpin + Send + 'static, target: &str) -> Result<VerifiedRestore, PostgresError> {
         self.with_client(async |helper| {
-            self.docker.upload_archive(helper.id, WORKING_DIRECTORY, archive).await?;
-            restore(helper.administrator("127.0.0.1", "postgres", self.password), target, self.concurrency.get()).await
+            helper.docker.upload_archive(helper.id, WORKING_DIRECTORY, archive).await?;
+            restore(helper.administrator("127.0.0.1", "postgres", self.endpoints.password), target, self.concurrency.get()).await
         })
         .await
     }
 
     pub async fn switch(&self, recovered: &str, serving: &str, retained: &str) -> Result<(), PostgresError> {
-        self.administer(async |server| {
-            server
-                .endpoints
-                .with_session(server.endpoints.database, async |connection| {
+        self.endpoints
+                .with_session(self.endpoints.database, async |connection| {
                     let admit = "SELECT format('ALTER DATABASE %I ALLOW_CONNECTIONS %s', $1::text, $2::bool::text)";
                     execute_formatted(connection, sqlx::query_scalar(admit).bind(serving).bind(false)).await?;
                     let exchanged = async {
@@ -102,8 +98,6 @@ impl Server<'_> {
                     PostgresError::cleaned(exchanged.map_err(PostgresError::from), admitted.map_err(PostgresError::from))
                 })
                 .await
-        })
-        .await
     }
 }
 

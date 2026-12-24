@@ -24,8 +24,7 @@ use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
 use zirbana_placement::postgres::{EngineRole, IDLE_IN_TRANSACTION, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
-use zirbana_postgres::databases::failures;
-use zirbana_postgres::{DatabaseSpec, Endpoints};
+use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
 
@@ -343,8 +342,8 @@ impl Cluster<'_> {
         let server = postgres::server(endpoints, bound);
         let observed = server.observe(&spec, &postgres::passwords(record)).await.map_err(raised)?;
         let planned = spec.plan(&observed, bound).map_err(|refusals| postgres::refused(&refusals, name, &requests))?;
-        let applied = server.apply(&planned.changes, &|role| record.share_secret(role, Generated::Password)).await;
-        NEVec::try_from_vec(failures(applied).collect()).map_or(Ok(()), Err)?;
+        let (_, failures) = server.apply::<PostgresError>(&planned, &|role| record.share_secret(role, Generated::Password), async |_| Vec::new()).await;
+        NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
         for database in recorded.keys().filter(|database| !databases.iter().any(|kept| kept.name == *database)) {
             servers.remove_pool(cluster, attempt, database, database).await?;
         }

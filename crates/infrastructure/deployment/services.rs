@@ -7,7 +7,7 @@ use std::sync::Arc;
 use enum_dispatch::enum_dispatch;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use rand::rand_core::UnwrapErr;
@@ -24,7 +24,7 @@ use zirbana_placement::catalog::{Generated, Requirements, Routing, ServiceEngine
 use zirbana_placement::connection::{Bindings, Credential, ServiceEndpoint, Serving};
 use zirbana_placement::postgres::{EngineRole, Installation, engine_role};
 use zirbana_placement::services::{Instance, Share, ShareKind};
-use zirbana_postgres::docker::{self, Pending};
+use zirbana_postgres::docker;
 use zirbana_registry::PinnedImage;
 
 use self::containers::{Definition, ServiceContainer, ServiceInstance, ServiceLifetime, specs};
@@ -248,8 +248,8 @@ impl<'definition> Services<'definition> {
                     };
                     let installed = InstalledServer::new(&installation, self.postgres, memory).map_err(invalid)?;
                     let server = ServiceTarget { docker, project: self.project, stored, bound: self.bound }.postgres()?;
-                    let (image, containers) = (installed.image.clone(), server.containers(&installed.configuration()));
-                    postgres.insert(unit, (server, installed));
+                    let (image, containers) = (installed.image.clone(), server.containers(&installed.configuration())?);
+                    postgres.insert(unit, (name, server, installed));
                     (image, Some(installation), Definition::Specified(containers))
                 }
                 (None, Some(provider)) => (pinned(engine.image()), None, Definition::Described(provider.containers(ContainerRequest { category, secrets: &stored.instance.secrets }))),
@@ -262,20 +262,16 @@ impl<'definition> Services<'definition> {
         private.inspect(|private| private.publish(&mut parts, self.entries.iter().map(|plan| (plan.source.name(), plan.source.category)), record, &observed));
         let live = &observed;
         let pending = stream::iter(parts.iter().filter_map(|group| Some((group.first(), postgres.get(&group.first().name)?))))
-            .map(async |(spec, (server, installed))| server.pending(spec, &installed.configuration(), live).await)
+            .map(async |(spec, (_, server, installed))| server.needs_restart(spec, &installed.configuration(), live).await)
             .buffered(self.bound.get())
             .collect::<Vec<_>>()
             .await;
-        let (pending, unread): (Vec<_>, Vec<_>) = pending.into_iter().filter_map(Result::transpose).partition_result();
+        let (restarts, unread): (Vec<_>, Vec<_>) = pending.into_iter().partition_result();
         NEVec::try_from_vec(unread).map_or(Ok(()), Err)?;
-        let (restarts, reloads): (Vec<_>, Vec<_>) = pending.into_iter().partition_map(|change| match change {
-            Pending::Restart { container } => Either::Left(container),
-            Pending::Reload(reload) => Either::Right(reload),
-        });
-        observed.pending_restart.extend(restarts);
+        observed.pending_restart.extend(restarts.into_iter().flatten());
         observed.serving.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
         let plan = container_plan(self.project, (declared, ingress), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
-        Ok(Operations { plan, reloads, volumes })
+        Ok(Operations { plan, servers: postgres.into_values().map(|(name, _, installed)| (name.clone(), installed)).collect(), volumes })
     }
 
     pub(crate) async fn reconcile(
@@ -284,7 +280,7 @@ impl<'definition> Services<'definition> {
         record: &Record,
         before: impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
     ) -> Result<(BTreeSet<(Name, String)>, Option<NEVec<DriverError>>), DeploymentError> {
-        let draining = &draining_receivers(docker, self.entries.iter().map(|plan| plan.source), record, self.bound).await?;
+        let draining = &draining_receivers((docker, self.project), self.entries.iter().map(|plan| plan.source), record, self.bound).await?;
         let empty = &BTreeSet::new();
         let before = &before;
         let mut failures = Vec::new();

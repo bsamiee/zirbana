@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use futures::future::OptionFuture;
 use futures::stream::{self, StreamExt};
 use itertools::{Either, Itertools};
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
@@ -16,7 +16,7 @@ use crate::connection::execute_formatted;
 use crate::errors::PostgresError;
 use crate::maintenance::refresh_collations;
 use crate::ownership::{Mark, set_settings_pending};
-use crate::pgbouncer::{self, PoolerLimits};
+use crate::pgbouncer::PoolerLimits;
 use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::{self, LoginSpec, Role, RoleNames, RoleState};
 use crate::schema::Comparison;
@@ -133,6 +133,13 @@ impl DatabaseChange {
         }
     }
 
+    fn database(&self) -> Option<&str> {
+        match self.target() {
+            ChangeTarget::Database(database) => Some(database),
+            ChangeTarget::Role(_) => None,
+        }
+    }
+
     fn required_roles(&self) -> Vec<&str> {
         match self {
             Self::CreateDatabase { owner, .. } | Self::AlterOwner { owner, .. } => vec![owner],
@@ -173,32 +180,7 @@ impl ServerPlan {
     }
 
     #[must_use]
-    pub fn created(&self) -> BTreeSet<String> {
-        let created = self.changes.iter().filter_map(|change| match change {
-            DatabaseChange::CreateDatabase { database, .. } => Some(database.clone()),
-            _ => None,
-        });
-        created.collect()
-    }
-}
-
-#[derive(Debug)]
-pub enum ApplyError {
-    Blocked { role: String },
-    Failed(PostgresError),
-}
-
-#[derive(Debug, Default)]
-pub struct ChangeOutcome<'change> {
-    pub completed: Vec<&'change DatabaseChange>,
-    pub failure: Option<ApplyError>,
-}
-
-pub fn failures(outcomes: BTreeMap<ChangeTarget<'_>, ChangeOutcome<'_>>) -> impl Iterator<Item = PostgresError> {
-    outcomes.into_values().filter_map(|outcome| match outcome.failure? {
-        ApplyError::Failed(error) => Some(error),
-        ApplyError::Blocked { .. } => None,
-    })
+    pub fn created(&self) -> BTreeSet<String> { created(&self.changes) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -268,6 +250,41 @@ impl DatabaseSpec<'_> {
     }
 }
 
+impl Server<'_> {
+    pub async fn plan(&self, spec: &ServerSpec<'_>, observed: &LiveState) -> Result<(ServerPlan, BTreeMap<String, PostgresError>), NEVec<DatabaseRefusal>> {
+        let ServerPlan { changes, pooler_limits } = spec.plan(observed, self.concurrency)?;
+        let prepares = |change: &DatabaseChange| {
+            matches!(change, DatabaseChange::GrantPrivileges { .. } | DatabaseChange::AlterOwner { .. } | DatabaseChange::UpdateExtensions { .. } | DatabaseChange::Configure { .. })
+        };
+        let changing = changes.iter().filter(|change| prepares(change)).filter_map(|change| change.database().map(str::to_owned)).collect::<BTreeSet<_>>();
+        let comparing = stream::iter(changes).map(|change| self.compared(observed, &changing, change)).buffered(self.concurrency.get()).collect::<Vec<_>>();
+        let (compared, failures): (Vec<_>, Vec<_>) = comparing.await.into_iter().partition_result();
+        let failures = failures.into_iter().map(|failure| *failure).collect::<BTreeMap<_, _>>();
+        let planned = ServerPlan { changes: compared.into_iter().flatten().collect(), pooler_limits };
+        Ok((planned.without(spec, |database| failures.contains_key(database)), failures))
+    }
+
+    pub async fn reconcile(&self, spec: &ServerSpec<'_>, credentials: &BTreeMap<String, &SecretString>) -> Result<BTreeSet<String>, PostgresError> {
+        let observed = self.observe(spec, credentials).await.map_err(PostgresError::independent)?;
+        let planned = self.plan(spec, &observed).await;
+        let (plan, refused) = planned.map_err(|refusals| PostgresError::independent(refusals.into_nonempty_iter().map(PostgresError::from).collect()))?;
+        let (created, failed) = self.apply(&plan, &|role| credentials.get(role).copied(), async |_| Vec::<PostgresError>::new()).await;
+        NEVec::try_from_vec(refused.into_values().chain(failed).collect()).map_or(Ok(created), |failures| Err(PostgresError::independent(failures)))
+    }
+
+    async fn compared(&self, observed: &LiveState, changing: &BTreeSet<String>, change: DatabaseChange) -> Result<Option<DatabaseChange>, Box<(String, PostgresError)>> {
+        let DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout } = change else { return Ok(Some(change)) };
+        let Some(found) = observed.databases.get(&database).filter(|_| !changing.contains(&database)) else {
+            return Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout }));
+        };
+        match Box::pin(self.schema_changes((&database, &roles.owner), &files, &allowed_hazards)).await {
+            Ok(changes) if changes.is_empty() && found.schema.digest() == Some(&digest) => Ok(None),
+            Ok(changes) => Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Planned(changes), digest, lock_timeout })),
+            Err(source) => Err(Box::new((database, source))),
+        }
+    }
+}
+
 // --- [OBSERVATION]
 
 impl Server<'_> {
@@ -293,14 +310,13 @@ impl Server<'_> {
                 max_connections: maximum.cast_unsigned(),
                 reserved_connections: reserved.cast_unsigned(),
                 library_paths,
-                ..LiveState::default()
+                ..self.measured().await?
             };
             Ok((live, roles::accounts(admin, &wanted).await?, existing.into_iter().collect::<BTreeSet<_>>()))
         });
         let (live, mut accounts, existing) = server.await?;
-        let pooler = OptionFuture::from(self.endpoints.pooler.map(|port| pgbouncer::observe(port, self.endpoints.password))).await.transpose()?;
-        let (pooler, connected) = pooler.map_or_else(|| (None, BTreeSet::new()), |(limits, roles)| (Some(limits), roles));
-        accounts.iter_mut().for_each(|account| account.active |= connected.contains(&account.name));
+        let (pooler, connected) = self.endpoints.observe_pooler().await?.unzip();
+        accounts.iter_mut().for_each(|account| account.active |= connected.as_ref().is_some_and(|roles| roles.contains(&account.name)));
         let present = || known.iter().filter(|(name, _)| existing.contains(**name));
         let databases = stream::iter(present())
             .map(async |(&name, &roles)| self.database(name, roles, settings.get(name).copied()).await.map(|database| (name.to_owned(), database)))
@@ -381,56 +397,67 @@ fn require_ownership(spec: &ServerSpec<'_>, required: &BTreeSet<&str>, roles: &B
 // --- [EXECUTION]
 
 impl Server<'_> {
-    pub async fn apply<'change, 'credentials>(
+    pub async fn apply<'credentials, E: From<PostgresError>>(
         &self,
-        changes: &'change [DatabaseChange],
+        plan: &ServerPlan,
         credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync),
-    ) -> BTreeMap<ChangeTarget<'change>, ChangeOutcome<'change>> {
-        let targets = changes.iter().into_group_map_by(|change| change.target());
+        before_schemas: impl AsyncFnOnce(&(dyn Fn(ChangeTarget<'_>) -> bool + Sync)) -> Vec<E>,
+    ) -> (BTreeSet<String>, Vec<E>) {
+        let targets = plan.changes.iter().into_group_map_by(|change| change.target());
         let (roles, databases): (Vec<_>, Vec<_>) = targets.into_iter().sorted_by_key(|(target, _)| *target).partition(|(target, _)| matches!(target, ChangeTarget::Role(_)));
+        let settling = async |(target, steps)| {
+            let (created, outcome) = self.apply_target(steps, credential).await;
+            (created, outcome.map_err(|failure| (target, failure)))
+        };
         let limit = self.concurrency.get();
-        let mut outcomes = stream::iter(roles).map(async |(role, steps)| (role, self.apply_target(steps, credential).await)).buffer_unordered(limit).collect::<BTreeMap<_, _>>().await;
-        let retired = changes.iter().filter(|change| matches!(change, DatabaseChange::DisableRole { .. })).map(DatabaseChange::target).collect::<BTreeSet<_>>();
-        let failed = outcomes
-            .iter()
-            .filter_map(|(target, outcome)| match (target, &outcome.failure) {
-                (ChangeTarget::Role(role), Some(ApplyError::Failed(_))) if !retired.contains(target) => Some(*role),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
-        let databases = stream::iter(databases).map(async |(target, steps)| {
-            let blocked = steps.iter().flat_map(|change| change.required_roles()).find(|role| failed.contains(role)).map(str::to_owned);
-            let outcome = match blocked {
-                Some(role) => ChangeOutcome { completed: Vec::new(), failure: Some(ApplyError::Blocked { role }) },
-                None => self.apply_target(steps, credential).await,
-            };
-            (target, outcome)
-        });
-        outcomes.extend(databases.buffer_unordered(limit).collect::<Vec<_>>().await);
-        outcomes
+        let roles = stream::iter(roles).map(settling).buffered(limit).filter_map(async |(_, outcome)| outcome.err()).collect::<Vec<_>>().await;
+        let retired = plan.changes.iter().filter(|change| matches!(change, DatabaseChange::DisableRole { .. })).map(DatabaseChange::target).collect::<BTreeSet<_>>();
+        let failed = roles.iter().map(|(target, _)| *target).filter(|target| !retired.contains(target)).collect::<BTreeSet<_>>();
+        let (ready, withheld): (Vec<_>, Vec<_>) =
+            databases.into_iter().partition(|(_, steps)| !steps.iter().flat_map(|change| change.required_roles()).any(|role| failed.contains(&ChangeTarget::Role(role))));
+        let (created, outcomes): (Vec<_>, Vec<_>) = stream::iter(ready).map(settling).buffered(limit).collect::<Vec<_>>().await.into_iter().unzip();
+        let failures = roles.into_iter().chain(outcomes.into_iter().filter_map(Result::err)).collect::<Vec<_>>();
+        let stopped = failures.iter().map(|(target, _)| *target).chain(withheld.iter().map(|(target, _)| *target)).collect::<BTreeSet<_>>();
+        let is_ready = |target: ChangeTarget<'_>| !stopped.contains(&target);
+        let mut raised = before_schemas(&is_ready).await;
+        let schemas = plan.changes.iter().filter(|change| is_ready(change.target())).map(|change| self.apply_schema(change, credential));
+        let schemas = stream::iter(schemas).buffered(limit).collect::<Vec<_>>().await;
+        let pooled = OptionFuture::from(plan.pooler_limits.as_ref().map(|limits| self.limit_pooler(limits))).await;
+        let settled = schemas.into_iter().chain(pooled).filter_map(Result::err);
+        raised.extend(failures.into_iter().map(|(_, failure)| failure).chain(settled).map(E::from));
+        (created.into_iter().flatten().collect(), raised)
     }
 
-    async fn apply_target<'change, 'credentials>(&self, changes: Vec<&'change DatabaseChange>, credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync)) -> ChangeOutcome<'change> {
-        let changes = changes.into_iter().filter(|change| !matches!(change, DatabaseChange::ApplySchema { .. })).collect::<Vec<_>>();
-        let mut completed = Vec::with_capacity(changes.len());
-        let session = |change: &'change DatabaseChange| match (change, change.target()) {
-            (DatabaseChange::CreateDatabase { .. } | DatabaseChange::AlterOwner { .. }, _) | (_, ChangeTarget::Role(_)) => self.endpoints.database,
-            (_, ChangeTarget::Database(database)) => database,
-        };
-        for steps in changes.chunk_by(|left, right| session(left) == session(right)) {
-            let within = steps.first().map_or(self.endpoints.database, |change| session(change));
-            let applied = self.endpoints.with_session(within, async |connection| {
-                for change in steps {
-                    self.apply_change(connection, change, credential).await?;
-                    completed.push(*change);
-                }
-                Ok(())
-            });
-            if let Err(error) = applied.await {
-                return ChangeOutcome { completed, failure: Some(ApplyError::Failed(error)) };
+    async fn apply_target<'credentials>(
+        &self,
+        changes: Vec<&DatabaseChange>,
+        credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync),
+    ) -> (BTreeSet<String>, Result<(), PostgresError>) {
+        fn session<'change>(maintenance: &'change str, change: &'change DatabaseChange) -> &'change str {
+            match (change, change.target()) {
+                (DatabaseChange::CreateDatabase { .. } | DatabaseChange::AlterOwner { .. }, _) | (_, ChangeTarget::Role(_)) => maintenance,
+                (_, ChangeTarget::Database(database)) => database,
             }
         }
-        ChangeOutcome { completed, failure: None }
+        let maintenance = self.endpoints.database;
+        let changes = changes.into_iter().filter(|change| !matches!(change, DatabaseChange::ApplySchema { .. })).collect::<Vec<_>>();
+        let mut completed = Vec::with_capacity(changes.len());
+        let applied = async {
+            for steps in changes.chunk_by(|left, right| session(maintenance, left) == session(maintenance, right)) {
+                let within = steps.first().map_or(maintenance, |change| session(maintenance, change));
+                let applying = self.endpoints.with_session(within, async |connection| {
+                    for change in steps {
+                        self.apply_change(connection, change, credential).await?;
+                        completed.push(*change);
+                    }
+                    Ok(())
+                });
+                applying.await?;
+            }
+            Ok(())
+        };
+        let outcome = applied.await;
+        (created(completed), outcome)
     }
 
     async fn apply_change<'credentials>(
@@ -470,14 +497,36 @@ impl Server<'_> {
     async fn configure(&self, connection: &mut PgConnection, database: &str, change: impl AsyncFnOnce(&mut PgConnection) -> Result<(), PostgresError>) -> Result<(), PostgresError> {
         let mut transaction = connection.begin().await?;
         change(&mut transaction).await?;
-        match self.endpoints.pooler {
-            Some(port) => {
-                set_settings_pending(&mut transaction, database, self.owner, true).await?;
-                transaction.commit().await?;
-                let is_drained = pgbouncer::reconnect(port, self.endpoints.password, Some(database), self.drain).await?;
-                Ok(OptionFuture::from(is_drained.then(|| set_settings_pending(connection, database, self.owner, false))).await.unwrap_or(Ok(()))?)
-            }
-            None => Ok(transaction.commit().await?),
-        }
+        set_settings_pending(&mut transaction, database, self.owner, self.endpoints.pooler.is_some()).await?;
+        transaction.commit().await?;
+        let is_drained = self.endpoints.reconnect_pooler(Some(database), self.drain).await?;
+        Ok(OptionFuture::from(is_drained.then(|| set_settings_pending(connection, database, self.owner, false))).await.unwrap_or(Ok(()))?)
     }
+}
+
+impl Server<'_> {
+    async fn measured(&self) -> Result<LiveState, PostgresError> {
+        #[cfg(feature = "docker")]
+        if let Some(container) = self.endpoints.container {
+            let (open_files, free_bytes) = tokio::join!(container.open_files(), container.free_bytes());
+            return Ok(LiveState { open_files: Some(open_files?), free_bytes: free_bytes?, ..LiveState::default() });
+        }
+        Ok(LiveState::default())
+    }
+
+    async fn limit_pooler(&self, limits: &PoolerLimits) -> Result<(), PostgresError> {
+        #[cfg(feature = "docker")]
+        if let Some(container) = self.endpoints.container {
+            container.write_limits(limits).await?;
+        }
+        self.endpoints.reload_pooler(limits).await
+    }
+}
+
+fn created<'change>(changes: impl IntoIterator<Item = &'change DatabaseChange>) -> BTreeSet<String> {
+    let created = changes.into_iter().filter_map(|change| match change {
+        DatabaseChange::CreateDatabase { database, .. } => Some(database.clone()),
+        _ => None,
+    });
+    created.collect()
 }

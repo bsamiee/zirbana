@@ -21,16 +21,17 @@ use std::path::Path;
 use secrecy::SecretString;
 use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, Host, Project};
-use zirbana_postgres::docker::{Configuration, Ports, Server, rehearse};
+use zirbana_postgres::docker::{Configuration, Container, rehearse};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::{DatabaseSpec, ServerSpec};
+use zirbana_postgres::{DatabaseSpec, Endpoints, Server, ServerSpec};
 use zirbana_registry::PinnedImage;
 
 async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap<String, &SecretString>, archive: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let docker = Docker::connect(Host::socket(Path::new("/var/run/docker.sock")))?;
     let project = Project::new(Namespace::new("example"), "shop");
-    let ports = Ports { server: NonZero::new(5432).unwrap(), pooler: NonZero::new(6432).unwrap() };
-    let server = Server { docker: &docker, project: &project, name: "main", ports, password, owner: "platform", concurrency: NonZero::new(4).unwrap(), .. };
+    let container = Some(Container { docker: &docker, project: &project, name: "main" });
+    let endpoints = Endpoints { server: NonZero::new(5432).unwrap(), pooler: NonZero::new(6432), password, container, .. };
+    let server = Server { endpoints, owner: "platform", concurrency: NonZero::new(4).unwrap(), .. };
     server.run(&Configuration { image, memory: NonZero::new(8 << 30), .. }).await?;
 
     let (roles, extensions, settings, recorded) = (RoleNames::derived("orders"), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
@@ -50,10 +51,10 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 - `Configuration::memory` sizes shared buffers, the cache estimate and maintenance memory where `settings` states none
 - `Configuration::settings` holds server parameters. Name extensions that start with the server in `shared_preload_libraries`
 - `Server::containers` returns container definitions for a caller with its own Docker plan
-- `Server::pending` returns the reload or restart a running server needs
+- `Server::needs_restart` names the container a change restarts. `Server::reload` applies the rest in place
 - `Server::observe`, `plan` and `apply` are the steps of `reconcile`
 - `Server::apply` runs a callback once roles and databases are ready, before schemas change
-- `Server::administer` opens the administration session, through a forwarded port when Docker is reached over SSH
+- Sessions use a forwarded port when Docker is reached over SSH
 
 ## [02]-[RECOVERY]
 
@@ -79,7 +80,7 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 - `DatabaseSpec::extensions` map a name to a version, or to none for the server's default. Plans list their dependencies
 - `DatabaseChange::RefreshCollation` rebuilds text indexes after an operating system change alters their sort order
 - `ServerSpec::pooled_connections` returns how many connections each database leaves to a provider's pool
-- `pgbouncer::reconnect` retires server connections and returns whether they drained in time
+- `Endpoints::reconnect_pooler` retires server connections and returns whether they drained in time
 - `schema::comparison` reconciles a schema given as statements, with no other program
 - `Server::repack` rewrites a table while it serves traffic. `Server::vacuum_priorities` lists the tables autovacuum will visit first
 - `roles::privileges::SchemaGrant` grants, revokes and reads a role's privileges in one schema

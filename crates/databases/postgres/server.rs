@@ -14,7 +14,8 @@ use crate::roles::Role;
 pub struct Server<'server> {
     pub endpoints: Endpoints<'server>,
     pub owner: &'server str,
-    pub reserved_schemas: &'server [&'server str],
+    pub reserved_schemas: &'server [&'server str] = &[],
+    pub system: Option<u64> = None,
     pub concurrency: NonZero<usize>,
     pub drain: Duration = DRAIN,
 }

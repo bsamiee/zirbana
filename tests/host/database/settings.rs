@@ -7,9 +7,9 @@ use std::io;
 
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
+use sqlx::{Connection, PgConnection};
 use zirbana_docker::containers::files::File;
 use zirbana_postgres::configuration::SettingsFile;
-use zirbana_postgres::databases::ApplyError;
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server, ServerSpec};
 
@@ -31,7 +31,7 @@ async fn a_server_configuration_tells_restarts_from_reloads_and_refuses_what_it_
     on("settings", async |server| {
         let password = SecretString::from(PASSWORD);
         let endpoints = Endpoints { server: NonZero::new(server.port).ok_or_else(|| io::Error::other("no published port"))?, password: &password, .. };
-        let mut session = endpoints.connect("postgres").await?;
+        let mut session = PgConnection::connect_with(&endpoints.options("postgres")?).await?;
         let path = sqlx::query_scalar::<_, String>("SHOW config_file").fetch_one(&mut session).await?;
         let applied = owned(&[("log_min_duration_statement", "500ms"), ("log_disconnections", "off"), ("log_lock_waits", "on")]);
         let docker = local_docker().await?;
@@ -76,12 +76,7 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
             let spec = ServerSpec { databases: &databases, logins: &[], recorded: const { &BTreeMap::new() } };
             let observed = administered.observe(&spec, &credentials).await.map_err(failed)?;
             let plan = spec.plan(&observed, administered.concurrency).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
-            let outcomes = administered.apply(&plan.changes, &|_| Some(&password)).await;
-            let failures = outcomes.into_values().filter_map(|outcome| outcome.failure).map(|failure| match failure {
-                ApplyError::Failed(error) => Report::new(error).to_string(),
-                ApplyError::Blocked { role } => role,
-            });
-            let failures = failures.collect::<Vec<_>>();
+            let (_, failures) = administered.apply::<PostgresError>(&plan, &|_| Some(&password), async |_| Vec::new()).await;
             assert!(failures.is_empty(), "{failures:?}");
             Ok::<_, io::Error>((observed, plan))
         };
@@ -90,7 +85,7 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
         let (observed, _) = converge(&extensions, &settings).await?;
         let proposed = observed.extension_changes.get("maps").into_iter().flatten().map(|change| (change.name.as_str(), change.dependency)).collect::<Vec<_>>();
         assert_eq!(proposed, [("cube", true), ("citext", false), ("earthdistance", false), ("vector", false)]);
-        let mut reader = endpoints.connect("maps").await?;
+        let mut reader = PgConnection::connect_with(&endpoints.options("maps")?).await?;
         let held = sqlx::query_scalar::<_, Vec<String>>(
             "SELECT array(SELECT unnest(setconfig) FROM pg_db_role_setting WHERE setrole = 0 AND setdatabase = (SELECT oid FROM pg_database WHERE datname = 'maps') ORDER BY 1)",
         );

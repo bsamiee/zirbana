@@ -13,9 +13,9 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, Installation, POOLER_PORT, PORT, engine_role};
 use zirbana_postgres::databases::{ChangeTarget, DatabaseRefusal, ServerSpec};
-use zirbana_postgres::docker::{Configuration, Ports};
+use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::{DatabaseSpec, Endpoints, Server, docker};
+use zirbana_postgres::{DatabaseSpec, Endpoints, Server};
 use zirbana_registry::PinnedImage;
 
 use self::queues::{QueueRequest, SCHEMA};
@@ -90,11 +90,10 @@ impl InstalledServer {
 }
 
 impl<'target> ServiceTarget<'target> {
-    pub(crate) fn postgres(self) -> Result<docker::Server<'target>, RecordError> {
+    pub(crate) fn postgres(self) -> Result<Server<'target>, RecordError> {
         let Self { docker, project, stored, bound } = self;
-        let ports = Ports { server: stored.port(PORT)?, pooler: stored.port(POOLER_PORT)? };
-        let (password, system) = (stored.secret(Generated::Password)?, stored.instance.system_identifier);
-        Ok(docker::Server { docker, project, name: stored.name.as_ref(), ports, password, owner: OWNER, reserved_schemas: RESERVED_SCHEMAS, system, concurrency: bound })
+        let container = Some(Container { docker, project, name: stored.name.as_ref() });
+        Ok(Server { system: stored.instance.system_identifier, ..server(Endpoints { container, ..endpoints(stored)? }, bound) })
     }
 }
 
@@ -160,7 +159,7 @@ pub(super) async fn reconcile(
         Ok(observed) => observed,
         Err(failures) => return Ok((BTreeSet::new(), raised(failures).into_iter().collect())),
     };
-    let (work, unread) = queues::review(&server, (desired, &recorded), stored.instance, &observed, draining).await?;
+    let (work, unread) = queues::review(&server, (desired, &recorded), stored.instance, &observed, draining).await;
     let logins = logins.iter().cloned().chain(queues::retained_logins(&work, &observed)).collect::<Vec<_>>();
     let spec = ServerSpec { logins: &logins, ..spec };
     let (plan, failed) = match server.plan(&spec, &observed).await {
@@ -169,9 +168,9 @@ pub(super) async fn reconcile(
     };
     let plan = plan.without(&spec, |database| unread.contains_key(database));
     before(&plan.created()).await?;
-    let queues = async |administered: &Server<'_>, is_ready: &(dyn Fn(ChangeTarget<'_>) -> bool + Sync)| {
+    let queues = async |is_ready: &(dyn Fn(ChangeTarget<'_>) -> bool + Sync)| {
         let ready = work.iter().filter(|(database, _)| !failed.contains_key(**database) && is_ready(ChangeTarget::Database(database)));
-        let applying = stream::iter(ready).map(async |(database, queued)| queues::apply(administered, database, queued, is_ready).await).buffered(administered.concurrency.get());
+        let applying = stream::iter(ready).map(async |(database, queued)| queues::apply(&server, database, queued, is_ready).await).buffered(server.concurrency.get());
         applying.filter_map(async |outcome| outcome.err()).collect::<Vec<_>>().await
     };
     let (created, unapplied) = server.apply(&plan, &|role| stored.instance.share_secret(role, Generated::Password), queues).await;

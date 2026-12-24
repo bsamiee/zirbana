@@ -7,7 +7,6 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 
-use super::Server;
 use super::helpers::{Helper, Session};
 use crate::connection::MAINTENANCE_SETTINGS;
 use crate::databases::DatabaseChange;
@@ -15,6 +14,7 @@ use crate::errors::PostgresError;
 use crate::schema::dependencies::SchemaCatalog;
 use crate::schema::hazards::{HazardKind, SchemaPlan};
 use crate::schema::{Changes, Comparison, milliseconds};
+use crate::server::Server;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -29,7 +29,7 @@ pub(super) fn draw() -> SecretString { Alphanumeric.sample_string(&mut UnwrapErr
 // --- [PLANNING]
 
 impl Server<'_> {
-    pub(super) async fn schema_changes(&self, target: (&str, &str), files: &[(PathBuf, Vec<u8>)], allowed: &BTreeSet<HazardKind>) -> Result<Changes, PostgresError> {
+    pub(crate) async fn schema_changes(&self, target: (&str, &str), files: &[(PathBuf, Vec<u8>)], allowed: &BTreeSet<HazardKind>) -> Result<Changes, PostgresError> {
         self.with_schema_plan(target, (files, allowed), async |_, changes| Ok(changes)).await
     }
 
@@ -39,9 +39,9 @@ impl Server<'_> {
         (files, allowed): (&[(PathBuf, Vec<u8>)], &BTreeSet<HazardKind>),
         run: impl AsyncFnOnce(Helper<'_>, Changes) -> Result<T, PostgresError>,
     ) -> Result<T, PostgresError> {
-        let password = draw();
+        let (name, password) = (self.container()?.name, draw());
         self.with_shadow(database, &password, async |helper| {
-            let live = helper.administrator(self.name, database, self.password);
+            let live = helper.administrator(name, database, self.endpoints.password);
             let scratch = helper.administrator("127.0.0.1", database, &password);
             let changes = self.compare(live, scratch, owner, files, allowed).await?;
             run(helper, changes).await
@@ -111,17 +111,17 @@ fn transaction(files: &[(PathBuf, Vec<u8>)]) -> Result<Vec<u8>, PostgresError> {
 // --- [EXECUTION]
 
 impl Server<'_> {
-    pub(super) async fn apply_schema<'credentials>(
+    pub(crate) async fn apply_schema<'credentials>(
         &self,
-        server: &crate::Server<'_>,
         change: &DatabaseChange,
         credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync),
     ) -> Result<(), PostgresError> {
         let DatabaseChange::ApplySchema { database, roles, schema, digest, lock_timeout } = change else { return Ok(()) };
         let password = credential(&roles.owner).ok_or_else(|| PostgresError::refused(format_args!("role `{}`", roles.owner), "has no recorded password"))?;
+        let name = self.container()?.name;
         let wait = format!("{}ms", milliseconds(*lock_timeout));
         let execute = async |helper: Helper<'_>, changes: &Changes| {
-            let administrator = helper.administrator(self.name, database, self.password);
+            let administrator = helper.administrator(name, database, self.endpoints.password);
             self.execute(Session { user: &roles.owner, password, ..administrator }, administrator, changes, &wait).await
         };
         match schema {
@@ -130,7 +130,7 @@ impl Server<'_> {
             Comparison::Deferred { files, allowed_hazards } =>
                 Box::pin(self.with_schema_plan((database, &roles.owner), (files, allowed_hazards), async |helper, changes| execute(helper, &changes).await)).await?,
         }
-        server.record_schema_digest(database, roles, digest).await
+        self.record_schema_digest(database, roles, digest).await
     }
 
     async fn execute(&self, owner: Session<'_>, administrator: Session<'_>, changes: &Changes, wait: &str) -> Result<(), PostgresError> {
