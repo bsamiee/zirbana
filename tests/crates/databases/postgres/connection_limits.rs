@@ -20,8 +20,8 @@ use super::fixtures::{FREE, requested, roles, server, spec};
 const LIMITS: &str = "max_client_conn = 984\n\n[users]\n\
                       blog_db = pool_size=2 max_user_connections=2 max_user_client_connections=328\n\
                       blog_db_read = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
-                      postgres = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
-                      shop_db = pool_size=1 max_user_connections=1 max_user_client_connections=653\n\
+                      postgres = pool_size=1 max_user_connections=1 max_user_client_connections=2\n\
+                      shop_db = pool_size=1 max_user_connections=1 max_user_client_connections=652\n\
                       shop_db_read = pool_size=1 max_user_connections=1 max_user_client_connections=1\n";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -168,8 +168,8 @@ fn pg_bouncer_configuration_changes_when_a_single_role_limit_differs(#[case] sho
         users: [
             ("blog_db", UserLimits { pool_size: 2, connections: 2, clients: 328 }),
             ("blog_db_read", limits(1, 1)),
-            ("postgres", limits(1, 1)),
-            ("shop_db", limits(connections, 653)),
+            ("postgres", limits(1, 2)),
+            ("shop_db", limits(connections, 652)),
             ("shop_db_read", limits(1, 1)),
             ("retired_db", limits(1, 9)),
         ]
@@ -192,16 +192,16 @@ fn login_admission_shares_the_remaining_descriptors_across_unequal_demands() -> 
     let plan = |logins: &[LoginSpec<'_>]| ServerSpec { logins, ..spec(&wanted) }.plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone());
     let independent = plan(&[relays.as_slice(), &[login("studio_publish", 1, &[("studio_db", 4)]), login("shop_upload", 1, &[("shop_db", 8)])]].concat())?;
     let expected = "max_client_conn = 12\n\n[users]\n\
-                    postgres = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
+                    postgres = pool_size=1 max_user_connections=1 max_user_client_connections=2\n\
                     shop_db = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
                     shop_db_read = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
                     shop_db_relay = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
-                    shop_upload = pool_size=1 max_user_connections=1 max_user_client_connections=3\n\
+                    shop_upload = pool_size=1 max_user_connections=1 max_user_client_connections=2\n\
                     studio_db = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
                     studio_db_read = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
                     studio_db_relay = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
                     studio_publish = pool_size=1 max_user_connections=1 max_user_client_connections=2\n";
-    assert_eq!(independent.pooler_limits.map(|limits| limits.to_string()).as_deref(), Some(expected), "21 descriptors after overhead, nine server connections and three waiting clients");
+    assert_eq!(independent.pooler_limits.map(|limits| limits.to_string()).as_deref(), Some(expected), "20 descriptors after overhead and a probe, nine server connections and two waiting clients");
     assert_eq!(
         role_limits(&independent.changes),
         [("shop_db", 3), ("shop_db_relay", 4), ("shop_db_read", 3), ("shop_upload", 2), ("studio_db", 3), ("studio_db_relay", 4), ("studio_db_read", 3), ("studio_publish", 2),].into()
@@ -210,8 +210,8 @@ fn login_admission_shares_the_remaining_descriptors_across_unequal_demands() -> 
     let shared = plan(&[relays.as_slice(), &[login("media_publish", 1, &[("studio_db", 8), ("shop_db", 8)])]].concat())?;
     assert_eq!(
         shared.pooler_limits.as_ref().and_then(|pooler| pooler.users.get("media_publish")),
-        Some(&UserLimits { pool_size: 1, connections: 2, clients: 5 }),
-        "the login serves two databases and can use the three remaining client sockets"
+        Some(&UserLimits { pool_size: 1, connections: 2, clients: 4 }),
+        "the login serves two databases and can use the two remaining client sockets"
     );
     let limits = role_limits(&shared.changes);
     assert_eq!(limits.get("media_publish"), Some(&3), "two pooled server connections and one direct session share a PostgreSQL role");

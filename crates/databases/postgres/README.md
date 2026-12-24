@@ -61,7 +61,7 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 
 - `rehearse` restores into an isolated server started with the captured settings, compares the inventory and runs `pg_amcheck`
 - `recover` restores beside the original. The copy takes its name after its rows, large objects, sequences and locale match
-- Interrupted recoveries never leave a database under that name. Repeating `recover` starts over
+- Interrupted recoveries never leave a database under that name. Repeating `recover` starts over. `Docker::remove_expired` clears their containers
 - `recover` refuses a name that exists, a server without room for the copy and a role that another owner manages
 - `recover` creates missing roles without a password. Existing roles keep their attributes and memberships
 - `VerifiedRestore::changed` lists differing extensions, materialized views whose refresh failed and subscriptions, which `recover` leaves out
