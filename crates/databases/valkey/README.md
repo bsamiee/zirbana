@@ -60,6 +60,6 @@ async fn run_carts(administrator: &SecretString, former: &SecretString, next: &S
 
 ## [04]-[STATISTICS]
 
-- `ServerSample` holds every field of `INFO`, read over a connection or from text, with the key counts of each database
+- `Server::statistics` reads every field of `INFO`, with the key counts of each database. `ServerSample::from_info` takes its text
 - `ServerSample::get` parses one field by its native name
 - `opentelemetry` maps the sample to metrics

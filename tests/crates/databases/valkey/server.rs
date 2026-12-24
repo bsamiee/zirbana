@@ -183,3 +183,21 @@ async fn the_supplied_deadline_bounds_authentication_and_later_replies() -> Resu
     assert_matches!(outcome.map_err(Vec::from).as_ref().map_err(Vec::as_slice), Err([ValkeyError::Command { user, command: "ACL LIST", source }]) if user == "default" && source.is_timeout());
     Ok(())
 }
+
+#[tokio::test]
+async fn statistics_keep_the_clock_of_the_server_and_the_keys_of_each_database() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = NonZero::new(listener.local_addr()?.port()).ok_or("assigned Redis port")?;
+    let password = SecretString::from(PASSWORD);
+    let serving = async {
+        let mut peer = opened(&listener, OK).await?;
+        let request = from_redis_value::<Vec<String>>(peer.next().await.ok_or("Redis client closed before it asked")??)?.join(" ");
+        peer.get_mut().write_all(bulk("# Server\r\nserver_time_usec:1798000000000000\r\nused_memory:512\r\n# Keyspace\r\ndb0:keys=7,expires=2,avg_ttl=0\r\n").as_bytes()).await?;
+        Ok::<_, Box<dyn Error>>(request)
+    };
+    let (request, sample) = timeout(BUDGET, async { tokio::join!(serving, async { Server::connect(port, &password, BUDGET).await?.statistics().await }) }).await?;
+    let sample = sample?;
+    assert_eq!((request?.as_str(), sample.time.as_second(), sample.get::<u64>("used_memory")), ("INFO ALL", 1_798_000_000, Some(512)));
+    assert_eq!(sample.databases.get(&0).and_then(|space| space.get("keys")), Some(&7));
+    Ok(())
+}
