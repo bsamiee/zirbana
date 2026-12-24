@@ -266,6 +266,14 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
     ExitCode::DataErr,
     &[r#"`backend.ts` declares a backend JSON cannot hold: the value at `["local"]["docker"]["cpus"]` holds NaN"#, FAILED],
 )]
+#[case::builder_left_uncalled_and_variable_left_unset(
+    &[("backend.ts", concat!(
+        "import { app, backend, node, postgres } from 'zirbana';\n",
+        "export default backend('tools', app('api', node('./api'), { resources: { db: postgres }, settings: { url: process.env.UNSET_API_URL, region: 'eu' } }));\n",
+    ))],
+    ExitCode::DataErr,
+    &[r#"`["apps"][0]["settings"]["url"]` holds undefined"#, r#"`["apps"][0]["resources"]["db"]` holds the uncalled `postgres`"#, FAILED],
+)]
 #[case::python_backend_json_cannot_hold(
     &[("backend.py", concat!(
         "from zirbana import backend, container, local\n\n",

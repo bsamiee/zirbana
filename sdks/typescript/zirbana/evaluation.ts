@@ -24,7 +24,8 @@ const serialize = (backend: unknown, root: string) => {
         const above = ancestors.at(-1);
         const path: Path = above === undefined ? [] : [...above[1], Array.isArray(this) ? Number(key) : key];
         const unheld =
-            (typeof value === 'number' && !Number.isFinite(value)) || typeof value === 'bigint' ? inspect(value)
+            typeof value === 'function' ? `the uncalled \`${value.name}\``
+            : value === undefined || typeof value === 'symbol' || typeof value === 'bigint' || (typeof value === 'number' && !Number.isFinite(value)) ? inspect(value)
             : held(value) && active.has(value) ? 'itself'
             : undefined;
         if (unheld !== undefined) {
@@ -46,9 +47,10 @@ const run = async (folder?: string, definition?: string): Promise<ReadonlyArray<
     const root = process.cwd();
     const loaded: unknown = await import(pathToFileURL(resolve(definition)).href);
     const declared: { readonly [key: string]: unknown } = held(loaded) ? loaded : {};
-    const { document, sites, refused } = serialize(Object.is(declared['module.exports'], declared['default']) ? undefined : declared['default'], root);
+    const backend = Object.is(declared['module.exports'], declared['default']) ? undefined : declared['default'];
+    if (!held(backend)) return [`\`${definition}\` declares no backend: it has no default export, or one JSON cannot hold`];
+    const { document, sites, refused } = serialize(backend, root);
     if (refused.length > 0) return refused.map((refusal) => `\`${definition}\` declares a backend JSON cannot hold: ${refusal}`);
-    if (document === undefined) return [`\`${definition}\` declares no backend: it has no default export, or one JSON cannot hold`];
     writeFileSync(join(folder, 'document.json'), document, { flag: 'wx' });
     writeFileSync(join(folder, 'positions.json'), JSON.stringify(sites), { flag: 'wx' });
     return [];
