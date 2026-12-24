@@ -1,17 +1,27 @@
 use core::error;
+use core::time::Duration;
 
+use async_trait::async_trait;
 use futures::{Stream, stream};
 use google_cloud_auth::credentials::{self, Credentials, external_account, service_account};
-use google_cloud_gax::client_builder;
+use google_cloud_gax::client_builder::ClientBuilder;
+use google_cloud_gax::client_builder::internal::ClientFactory;
 use google_cloud_gax::error::rpc::Code;
 use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_gax::paginator::internal::PageableResponse;
+use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicyExt};
 use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 
 use crate::cache::Cache;
+#[cfg(feature = "google-sql")]
+use crate::cloud_sql;
+#[cfg(feature = "google-compute")]
+use crate::compute_engine;
 use crate::errors::{Answer, ProviderError};
 use crate::http::parse;
-use crate::provider::Provider;
+use crate::provider::{Operation, Progress, Provider};
+use crate::resource::{Location, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -44,15 +54,62 @@ impl Client {
         .map_err(ProviderError::sdk(Provider::Google, "build credential"))
     }
 
-    pub async fn open<T>(&self, build: impl AsyncFnOnce(Credentials) -> Result<T, client_builder::Error>) -> Result<T, ProviderError>
-    where T: Clone + Send + Sync + 'static {
-        self.cached("", async || build(self.credentials.clone()).await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
+    pub async fn open<F, T>(&self, builder: ClientBuilder<F, Credentials>) -> Result<T, ProviderError>
+    where
+        F: ClientFactory<Client = T, Credentials = Credentials>,
+        T: Clone + Send + Sync + 'static,
+    {
+        let retries = Aip194Strict.continue_on_too_many_requests().with_time_limit(Duration::from_mins(1));
+        let open = async || builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"));
+        self.cached("", open).await
     }
 
     pub async fn cached<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
     where T: Clone + Send + Sync + 'static {
         self.cache.get(Provider::Google, key, load).await
     }
+
+    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let (project, service, name) = operation.receipt::<(String, Service, String)>(Provider::Google)?;
+        match service {
+            #[cfg(feature = "google-compute")]
+            Service::Compute(location) => compute_engine::progress(self, project, location, &name).await,
+            #[cfg(feature = "google-sql")]
+            Service::Sql => cloud_sql::progress(self, project, &name).await,
+            #[cfg(not(all(feature = "google-compute", feature = "google-sql")))]
+            Service::Other => Err(Provider::Google.refuse(format_args!("{name} in {project}"), "following it needs the feature of its service")),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Service {
+    #[cfg(feature = "google-compute")]
+    Compute(compute_engine::Location),
+    #[cfg(feature = "google-sql")]
+    Sql,
+    #[cfg(not(all(feature = "google-compute", feature = "google-sql")))]
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub client: Client,
+    pub id: String,
+    pub location: Location,
+}
+
+#[async_trait]
+impl Scope for Project {
+    fn provider(&self) -> Provider { Provider::Google }
+
+    fn location(&self) -> &Location { &self.location }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -74,7 +131,12 @@ pub fn write_error(operation: &'static str) -> impl Fn(google_cloud_gax::error::
 
 pub(crate) fn answer(source: &(dyn error::Error + 'static)) -> Option<Answer> {
     let failure = source.downcast_ref::<google_cloud_gax::error::Error>()?;
-    Some(Answer { status: status(failure), code: failure.status().map(|report| report.code.name().to_owned()), unsent: failure.is_binding() || failure.is_serialization() })
+    Some(Answer {
+        status: status(failure),
+        code: failure.status().map(|report| report.code.name().to_owned()),
+        unsent: failure.is_binding() || failure.is_serialization() || failure.is_connect() || failure.is_authentication(),
+        ..Answer::default()
+    })
 }
 
 fn status(failure: &google_cloud_gax::error::Error) -> Option<StatusCode> {

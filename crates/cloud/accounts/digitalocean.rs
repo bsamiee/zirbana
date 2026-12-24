@@ -1,7 +1,10 @@
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use derive_more::{Deref, From};
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -10,6 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::errors::ProviderError;
 use crate::http;
 use crate::provider::{Operation, Progress, Provider};
+use crate::resource::{Location, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -23,23 +27,32 @@ pub struct Client(http::Client);
 impl Client {
     pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.digitalocean.com/v2/")?.authorized("Bearer", token).map(Self) }
 
-    pub async fn list<'path, 'query, T, Item>(
-        &self,
+    pub fn rows<'client, 'path, 'query, Item>(
+        &'client self,
         path: impl IntoIterator<Item = &'path str>,
         query: impl IntoIterator<Item = (&'query str, &'query str)>,
-        items: impl Fn(T) -> Vec<Item>,
-    ) -> Result<Vec<Item>, ProviderError>
+    ) -> BoxStream<'client, Result<Item, ProviderError>>
     where
-        T: DeserializeOwned,
+        Item: DeserializeOwned + Send + 'client,
     {
         let query = query.into_iter().chain([("per_page", "200")]).collect::<Vec<_>>();
-        let first = self.request(Method::GET, path)?.query(&query).build().map_err(ProviderError::sdk(PROVIDER, "build the request"))?;
-        self.follow(first.url().clone(), |page: &mut Listing| page.links.take()?.pages?.next)
-            .map(|page| serde_path_to_error::deserialize(Value::Object(page?.rows)).map_err(ProviderError::sdk(PROVIDER, "decode a listing")))
-            .map_ok(|page| stream::iter(items(page).into_iter().map(Ok)))
+        let first = self.request(Method::GET, path).and_then(|request| request.query(&query).build().map_err(ProviderError::sdk(PROVIDER, "build the request")));
+        stream::iter([first])
+            .map_ok(|first| self.follow(first.url().clone(), |page: &mut Listing| page.links.take()?.pages?.next))
             .try_flatten()
-            .try_collect()
-            .await
+            .map(|page| {
+                let undecoded = ProviderError::sdk(PROVIDER, "decode a listing");
+                let listed = page?.fields.into_iter().filter(|(_, field)| field.is_array()).exactly_one().map_err(|fields| undecoded(format!("a page holds {} arrays", fields.count())))?;
+                let rows = serde_path_to_error::deserialize::<_, Vec<Item>>(listed.1).map_err(ProviderError::sdk(PROVIDER, "decode a listing"))?;
+                Ok(stream::iter(rows.into_iter().map(Ok)))
+            })
+            .try_flatten()
+            .boxed()
+    }
+
+    pub async fn list<'path, 'query, Item>(&self, path: impl IntoIterator<Item = &'path str>, query: impl IntoIterator<Item = (&'query str, &'query str)>) -> Result<Vec<Item>, ProviderError>
+    where Item: DeserializeOwned + Send {
+        self.rows(path, query).try_collect().await
     }
 
     pub async fn account(&self) -> Result<Account, ProviderError> {
@@ -67,14 +80,13 @@ impl Client {
 
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
-        let failed = ProviderError::sdk(PROVIDER, "complete the action");
         match self.find::<ActionAnswer>(["actions", &id.to_string()]).await?.map(|found| found.action) {
             None => Ok(Progress::Expired),
-            Some(action) if action.id != id => Err(failed(format!("requested action {id}, received {}", action.id))),
+            Some(action) if action.id != id => Err(ProviderError::sdk(PROVIDER, "read the action")(format!("requested action {id}, received {}", action.id))),
             Some(action) => match action.status.as_str() {
-                "in-progress" => Ok(Progress::Pending),
+                "in-progress" => Ok(Progress::Pending { after: None }),
                 "completed" => Ok(Progress::Finished),
-                status => Err(failed(format!("action {id} is {status}"))),
+                status => Ok(Progress::Failed { reason: format!("action {id} is {status}") }),
             },
         }
     }
@@ -84,10 +96,34 @@ impl From<NonZero<u64>> for Operation {
     fn from(action: NonZero<u64>) -> Self { Self::new(PROVIDER, action.get().into()) }
 }
 
+#[derive(Debug, Clone)]
+pub struct Team {
+    pub client: Client,
+    pub location: Location,
+}
+
+impl Team {
+    #[must_use]
+    pub const fn new(client: Client, region: Option<String>) -> Self { Self { client, location: Location { region, zone: None } } }
+
+    pub fn region(&self) -> Result<&str, ProviderError> { self.location.region.as_deref().ok_or_else(|| PROVIDER.refuse("a DigitalOcean resource", "creating it needs a region")) }
+}
+
+#[async_trait]
+impl Scope for Team {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    fn location(&self) -> &Location { &self.location }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.client.account().await.map(|account| account.team().map(str::to_owned)) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Account {
     pub status: String,
-    team: Option<Team>,
+    team: Option<TeamAnswer>,
 }
 
 impl Account {
@@ -99,7 +135,7 @@ impl Account {
 struct Listing {
     links: Option<Links>,
     #[serde(flatten)]
-    rows: Map<String, Value>,
+    fields: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -113,7 +149,7 @@ struct Pages {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct Team {
+struct TeamAnswer {
     uuid: Option<String>,
 }
 

@@ -35,7 +35,7 @@ where T: DeserializeOwned {
 fn endpoint_region(config: &SdkConfig) -> Result<Region, ProviderError> {
     let region = config.region().map_or("", AsRef::as_ref);
     match home_region(region) {
-        "us-gov-west-1" => Err(ProviderError::configuration(Provider::Aws, region, "AWS GovCloud has no price list endpoint")),
+        "us-gov-west-1" => Err(Provider::Aws.refuse(region, "AWS GovCloud has no price list endpoint")),
         home => Ok(Region::from_static(home)),
     }
 }

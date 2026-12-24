@@ -9,6 +9,8 @@ pub mod aws;
 pub mod azure;
 #[cfg(any(feature = "azure", feature = "google"))]
 mod cache;
+#[cfg(feature = "google-sql")]
+pub mod cloud_sql;
 #[cfg(feature = "cloudflare")]
 pub mod cloudflare;
 #[cfg(feature = "google-compute")]
@@ -26,6 +28,6 @@ pub mod incus;
 mod provider;
 mod resource;
 
-pub use errors::{Call, ProviderError};
+pub use errors::{Call, ProviderError, Refusal};
 pub use provider::{Operation, Progress, Provider};
-pub use resource::{Identity, Lookup, Observation, Submission, is_same};
+pub use resource::{Adoption, Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, Replay, Resource, Scope, Standing, Submission, Supplier, Unrecorded, is_same};

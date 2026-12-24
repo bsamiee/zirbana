@@ -9511,10 +9511,12 @@ dependencies = [
 name = "zirbana-accounts"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-config",
+ "aws-credential-types",
+ "aws-sdk-ec2",
  "aws-sdk-pricing",
  "aws-sdk-sts",
- "aws-smithy-http-client",
  "aws-types",
  "azure_core",
  "azure_identity",
@@ -9525,11 +9527,13 @@ dependencies = [
  "google-cloud-auth",
  "google-cloud-compute-v1",
  "google-cloud-gax",
+ "google-cloud-sql-v1",
  "httpdate",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "reqwest",
  "rstest",
+ "rust_decimal",
  "serde",
  "serde_json",
  "serde_path_to_error",

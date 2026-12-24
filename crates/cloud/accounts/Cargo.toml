@@ -19,35 +19,41 @@ name = "accounts"
 path = "../../../tests/crates/cloud/accounts/main.rs"
 
 [features]
-aws = ["dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-http-client", "dep:aws-types"]
+aws = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sdk-sts", "dep:aws-types"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
+aws-regions = ["aws", "dep:aws-sdk-ec2"]
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "dep:tokio"]
 cloudflare = []
-digitalocean = ["derive_more/deref", "derive_more/from"]
+digitalocean = ["derive_more/deref"]
 google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:tokio"]
 google-compute = ["dep:google-cloud-compute-v1", "google"]
-hostinger = ["derive_more/deref", "derive_more/from"]
+google-sql = ["dep:google-cloud-sql-v1", "google"]
+hostinger = ["derive_more/deref", "dep:rust_decimal"]
 incus = []
 
 [dependencies]
-aws-config = { workspace = true, optional = true }
+aws-config = { workspace = true, features = ["default-https-client"], optional = true }
+aws-credential-types = { workspace = true, optional = true }
+aws-sdk-ec2 = { workspace = true, optional = true }
 aws-sdk-pricing = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }
-aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"], optional = true }
 aws-types = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 azure_identity = { workspace = true, optional = true }
 google-cloud-auth = { workspace = true, optional = true }
 google-cloud-compute-v1 = { workspace = true, features = ["global-operations", "region-operations", "zone-operations"], optional = true }
 google-cloud-gax = { workspace = true, optional = true }
+google-cloud-sql-v1 = { workspace = true, optional = true }
 
+async-trait.workspace = true
 backon.workspace = true
 bytes.workspace = true
-derive_more = { workspace = true, features = ["display"] }
+derive_more = { workspace = true, features = ["display", "from"] }
 futures = { workspace = true, features = ["async-await", "std"] }
 httpdate.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
+rust_decimal = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["form", "gzip", "http2", "json", "query", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
