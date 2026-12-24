@@ -89,7 +89,6 @@ zirbana-monitoring = { workspace = true, features = ["opentelemetry", "storage"]
 zirbana-telemetry = { workspace = true, features = ["export", "prometheus", "storage"] }
 zirbana-lima.workspace = true
 zirbana-placement.workspace = true
-zirbana-provisioning = { workspace = true, features = ["claims", "suppliers"] }
 zirbana-registry.workspace = true
 zirbana-jobs = { workspace = true, features = ["postgres"] }
 zirbana-leases.workspace = true

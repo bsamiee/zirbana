@@ -66,7 +66,6 @@ pub enum Progress {
     Awaiting(String),
     Failed { reason: String },
     Finished,
-    Failed { reason: String },
     Expired,
 }
 

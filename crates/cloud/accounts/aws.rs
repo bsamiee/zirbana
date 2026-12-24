@@ -50,21 +50,13 @@ pub struct Account {
 
 impl Account {
     #[must_use]
-    pub fn new(config: SdkConfig, zone: Option<String>) -> Self {
-        let region = config.region().map(ToString::to_string);
-        Self { config, location: Location { region, zone } }
-    }
+    pub fn new(config: &SdkConfig, location: Location) -> Self { Self { config: within(config, &location), location } }
 
     #[must_use]
     pub const fn config(&self) -> &SdkConfig { &self.config }
 
     #[must_use]
-    pub fn at(&self, location: &Location) -> SdkConfig {
-        match &location.region {
-            Some(region) => self.config.clone().into_builder().region(Region::new(region.clone())).build(),
-            None => self.config.clone(),
-        }
-    }
+    pub fn at(&self, location: &Location) -> SdkConfig { within(&self.config, location) }
 
     #[must_use]
     pub fn zone(&self, names: [Option<&str>; 2]) -> Option<String> {
@@ -98,7 +90,7 @@ impl Account {
         match &self.location.region {
             Some(region) => Ok(vec![region.clone()]),
             None => {
-                let home = self.at(&Location { region: Some(home_region("").to_owned()), zone: None });
+                let home = self.at(&Location { region: Some(home_region(self.config.region().map_or("", AsRef::as_ref)).to_owned()), zone: None });
                 let answer = aws_sdk_ec2::Client::new(&home).describe_regions().send().await.map_err(read_error("list the account's regions"))?;
                 Ok(answer.regions.into_iter().flatten().filter_map(|region| region.region_name).collect())
             }
@@ -151,6 +143,13 @@ pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkCon
     }
     .load()
     .await
+}
+
+fn within(config: &SdkConfig, location: &Location) -> SdkConfig {
+    match &location.region {
+        Some(region) => config.clone().into_builder().region(Region::new(region.clone())).build(),
+        None => config.clone(),
+    }
 }
 
 #[must_use]

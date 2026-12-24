@@ -1,97 +1,139 @@
 # [PROVISIONING]
 
-`zirbana-provisioning` runs reviewed changes to cloud and host resources as one dependency graph. A program describes its changes, shows them, selects some and executes them. After an interruption it runs the same graph again, and finished work stays finished.
+`zirbana-provisioning` runs reviewed changes to machines, networks, containers and other resources as one dependency graph. A program describes its changes, shows them, selects some and executes them. After an interruption it executes the same graph again, and finished work stays finished.
 
 ```rust
-use core::net::IpAddr;
+#![feature(default_field_values)]
+
 use core::num::NonZero;
 
-use zirbana_provisioning::change::{Action, Change, Input, Output, Reason};
-use zirbana_provisioning::execution::{Execution, Outputs};
-use zirbana_provisioning::graph::{Graph, Invalid};
-use zirbana_provisioning::journal::{Journal, Policy, Provisioning, Refusal};
+use tokio_util::sync::CancellationToken;
+use zirbana_accounts::{ProviderError, Recorded, Supplier};
+use zirbana_compute::disks::{self, Disk};
+use zirbana_provisioning::execution::{ChangeError, Execution, Failure, Outputs, Run};
+use zirbana_provisioning::graph::{Action, Change, Graph, Input, Invalid, Output, Reason};
+use zirbana_provisioning::record::Record;
+use zirbana_state::Claim;
 
-fn site() -> Result<Graph<String>, Invalid<String>> {
-    let machine = Change {
-        outputs: [("address".to_owned(), Output::of::<IpAddr>())].into(),
-        ..Change::new("machine/web".to_owned(), Action::Create, Reason::Missing)
-    };
-    let record = Change {
-        inputs: [("target".to_owned(), Input::output::<IpAddr>(machine.key(), "address"))].into(),
-        ..Change::new("record/www".to_owned(), Action::Publish, Reason::Missing)
-    };
-    Graph::new([machine, record])
+enum Work {
+    Disk(NonZero<u64>),
+    Backup,
 }
 
-async fn provision<J, E>(journal: J, graph: &Graph<String>, order: impl AsyncFn() -> IpAddr, publish: impl AsyncFn(IpAddr)) -> Execution<String, E>
-where
-    J: Journal<String>,
-    E: core::error::Error + From<J::Error> + From<Refusal<String>> + From<serde_json::Error>,
-{
+#[derive(Debug, thiserror::Error)]
+enum Failed {
+    #[error(transparent)]
+    Change(#[from] ChangeError<String>),
+    #[error(transparent)]
+    Supplier(#[from] Failure<String, ProviderError>),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+async fn provision(claim: &Claim<String, Record<String>>, disks: &dyn Supplier<Disk>, bytes: NonZero<u64>) -> Result<Execution<String, Failed>, Invalid<String>> {
+    let state = claim.state();
+    let basis = |address: &str| state.get(&address.to_owned()).and_then(Record::basis);
+    let disk = Change {
+        address: "disk/data".to_owned(),
+        action: Action::Create,
+        reason: Reason::Missing,
+        work: Work::Disk(bytes),
+        outputs: [("disk".to_owned(), Output::of::<Recorded>())].into(),
+        basis: basis("disk/data"),
+        scope: Some("digitalocean".to_owned()),
+        ..
+    };
+    let backup = Change {
+        address: "backup/data".to_owned(),
+        action: Action::Create,
+        reason: Reason::Missing,
+        work: Work::Backup,
+        inputs: [("disk".to_owned(), Input::output::<Recorded>(disk.address.clone(), "disk"))].into(),
+        basis: basis("backup/data"),
+        ..
+    };
+    let graph = Graph::new([disk, backup], state.iter())?;
     println!("{graph}");
-    let run = Provisioning { journal, policy: Policy::Submit, deadline: None };
-    let events = |event| println!("{event:?}");
-    run.execute(graph, NonZero::<usize>::MIN, &events, async |step| match step.task.change.address.as_str() {
-        "machine/web" => Ok(Outputs::default().with("address", &order().await)?),
-        _ => {
-            publish(step.task.input("target")?).await;
+
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: claim.into(), events: &|address, event| println!("{address}: {event:?}"), .. };
+    let execution = graph.execute(&run, async |step, work| match work {
+        Work::Disk(bytes) => {
+            let created = step.create(disks, disks::Request { bytes, kind: None, snapshot: None }).await?;
+            Ok(Outputs::default().with("disk", &Recorded { identity: created.identity, owner: Some(step.request.id) })?)
+        }
+        Work::Backup => {
+            schedule(step.input::<Recorded>("disk")?).await;
             Ok(Outputs::default())
         }
-    })
-    .await
+    });
+    Ok(execution.await)
 }
 ```
 
-- `Graph::new` refuses missing producers, mismatched output types, unordered changes of one address and cycles, which it reports with their members
-- Graphs serialize as their changes in dependency order
-- `Graph::select` returns the chosen changes with their dependencies and names the consumers they affect
-- `graph::removals` reverses recorded dependencies into removal changes and refuses one that strands a consumer
-- `Graph::cost` totals charges per currency and unit. One unknown price makes the total unknown
-- `Execution` holds completed changes with their outputs, failed changes with their errors and withheld changes with the ones they waited for
+Leave out `records` to run a graph without keeping any.
 
-## [01]-[EXECUTION]
+## [01]-[GRAPHS]
 
-`Graph::execute` needs no journal. It starts each change once its producers finish, within the limit, and withholds the dependents of a failure alone. `Provisioning::execute` also records each change before it releases dependents.
+Graphs hold one change per address. `Change::work` is the caller's own value, which the graph hands over when the change runs. Give a part its own address when something else waits for it, such as `disk/data/attachment` beside `disk/data`.
 
-Changes read values with `Task::input` and secrets with `Task::secret`. Plans, events, recorded intents and debug output name a secret output and leave out its value. Journals that seal secrets can store them from `Outputs::secrets`. Without a stored secret, a finished change runs again to read it, and `Step::request` shows its settled outcome.
+- `Graph::new` takes the changes and the records of what already stands
+- Unknown producers, mismatched output types and cycles are refused, and so is removal or replacement of a protected address
+- Removals wait for the changes that stop using them. One that would strand a consumer is refused
+- `select` returns the chosen changes with their dependencies and names the consumers they affect
+- `cost` totals charges per currency and unit. One unknown price makes the total unknown
+- Graphs serialize as their changes in dependency order, and print as the review
 
-`Change::basis` holds the address's last settled request and the evidence the plan was made from. Execution then behaves as follows:
-- Requests recorded after that point with the same action and intent belong to this plan, so they resume or count as done
-- Requests from another plan refuse the change as superseded
-- Different evidence at the first submission refuses it as drifted
+## [02]-[EXECUTION]
 
-Plans made after drift name the newer request, so an unchanged definition repairs the resource. `change::differences` names the fields that drifted.
+Every change starts once the changes it needs are done. A failure withholds its dependents alone. `Execution` always returns completed changes with their outputs, failed ones with their errors, and withheld ones with what they waited for.
 
-`Change::protected` refuses a later replacement or removal of its address before anything is submitted, until an applied change clears it.
+- `Step::input` and `Step::secret` read outputs of earlier changes
+- Plans, events and recorded inputs name a secret and leave out its value
+- `Change::scope` names the supplier account or host a change works in. No scope means this computer
+- `Run::limit` bounds the changes at work in each scope, and `limits` holds exceptions
+- `Step::idle` waits for something else to finish. It gives up its place in the scope while it waits
+- `Change::within` limits how long one change waits
+- `Graph::execute_batches` hands over the changes of a scope that are ready together and takes a result for each. `limit` then counts batches
+- Any type can be the failure of a change. A run that keeps records needs an `Error`, whose text it records
+- Cancelling `Run::stop` starts nothing new and ends each wait. Submissions under way still get their reply recorded
+- Executing with a cancelled token settles what has finished and submits nothing
+- Supplier calls borrow their inputs, so run an execution on the task that made it, or on a `LocalSet`
 
-## [02]-[JOURNAL]
+## [03]-[RECORDS]
 
-Requests belong to an address. `Journal` lists an address's requests, starts one and stores its receipt, outputs and outcome. Each address has at most one open request. Execution resumes it when the intent is equal and refuses another one until it settles.
+Feature `state` keeps one `Record` per address in a [`zirbana-state`](../state/README.md) claim: the request that stands there and the latest one, each with its inputs, dependencies, receipt and outputs. Outputs include their secrets, so give the environment a key.
 
-`Policy::Observe` settles requests that reached their state and submits nothing. `Provisioning::forget` records that an address holds nothing.
+`Change::basis` is the `Record::basis` its plan was made from. Execution compares both with the record:
 
-Feature `claims` adds `claim::Shared`, which lets concurrent changes share one `zirbana-state` claim.
+| [INDEX] | [RECORD]                                      | [RESULT]                                     |
+| :-----: | :-------------------------------------------- | :------------------------------------------- |
+|  [01]   | Holds this change, applied                    | Return its outputs                           |
+|  [02]   | Holds this change, open                       | Resume its request                           |
+|  [03]   | Holds this change, rejected                   | Send a new request                           |
+|  [04]   | Holds another open request                    | `Fault::Open`                                |
+|  [05]   | Stands on another request than the plan names | `Fault::Stale`                               |
+|  [06]   | Stands on the request the plan names          | Send a new request, which also repairs drift |
 
-## [03]-[SUPPLIERS]
+- `Change::observed` holds the live state a plan was reviewed with. A different one at the first submission is `Fault::Stale`
+- Changes that fail before they submit anything settle as rejected, so a corrected plan can follow
+- Pass `Graph::carries` to `Claim::require_basis` to accept the addresses this plan has already changed
+- Removals leave a settled record, which shows an interrupted plan that they are done
+- When a plan is complete, drop the records that `Record::is_vacant` names
 
-Feature `suppliers` adds `Reconciler`, which brings one supplier resource to a requested state. The caller supplies four operations: read the resource, decide whether it reached the state, submit a request and read an accepted operation. Call `Reconciler::apply` once inside a step, or `ensure`, `converge` and `retire` with a journal alone.
+## [04]-[SUPPLIERS]
 
-| [INDEX] | [REPETITION]  | [AFTER_A_LOST_REPLY]                                      |
-| :-----: | :------------ | :-------------------------------------------------------- |
-|  [01]   | `Token`       | Send the same request again while its token is valid      |
-|  [02]   | `Conditional` | Send again, as the name or precondition allows one object |
-|  [03]   | `Owner`       | Find the object by its owner mark                         |
-|  [04]   | `Never`       | Wait for the state the request asked for                  |
+Feature `suppliers` adds `create`, `adopt`, `change` and `remove` to `Step`, for every `Supplier<T>` of [`zirbana-accounts`](../../cloud/accounts/README.md). Each records its request, submits it once, follows it until the resource is ready and recovers it in a later run. One step can make them in order, to stop, resize and start a machine. After an interruption it continues at the call it had reached. `change` takes a stronger change to send once half the time of the step has passed, such as cutting the power of a machine that does not stop.
 
-Creations with no visible object are refused as unresolved, and so are expired operations that cannot be repeated. `Provisioning::decide` settles it as absent, or as the native object an operator names.
+Creations are found again by their owner, which is the request ID. After a lost reply they are sent again only as `Supplier::replay` allows. Other calls compare the live resource first, so they can always be repeated. A creation that fails and leaves an object behind stands in the record as failed, so the next plan can replace or remove it.
 
-| [INDEX] | [OUTCOME]     | [MEANING]                                                      |
-| :-----: | :------------ | :------------------------------------------------------------- |
-|  [01]   | `Rejected`    | Supplier refused the request, at once or after accepting it    |
-|  [02]   | `Unfinished`  | Time limit passed, and the request stays open for the next run |
-|  [03]   | `Predecessor` | Replacement was accepted and the replaced object is still live |
-|  [04]   | `Drifted`     | Live object differs from its record or from the review         |
-|  [05]   | `Unowned`     | Object exists that no request created                          |
-|  [06]   | `Unresolved`  | Outcome is unknown and a repeat could create a second object   |
+| [INDEX] | [FAULT]      | [MEANING]                                                      | [NEXT]                                         |
+| :-----: | :----------- | :------------------------------------------------------------- | :--------------------------------------------- |
+|  [01]   | `Stale`      | Record or live resource changed since the review               | Plan again                                     |
+|  [02]   | `Open`       | Another request of the address is open                         | Finish or settle that one                      |
+|  [03]   | `Unfinished` | Supplier accepted it, and the run or its time limit ended      | Execute again                                  |
+|  [04]   | `Unresolved` | No answer, no visible object, and a repeat could make a second | `Record::decide` with the object, or as absent |
+|  [05]   | `Rejected`   | Supplier refused it after accepting it                         | Correct the change                             |
+|  [06]   | `Unrecorded` | Claim ended or its store cannot be written                     | Claim again, then execute again                |
+|  [07]   | `Unusable`   | Input, output or receipt is missing or has another type        | Correct the program                            |
 
-`Change::within` and `Reconciler::within` limit one resource, and `Provisioning::deadline` limits the run. Without either, a request is followed until it settles.
+Refusals of the supplier itself, such as an object with another owner, arrive as `Failure::Effect` with its `ProviderError`. Implement `supplier::Goal` for a resource that has no `Supplier`, and pass it to `Step::converge`.

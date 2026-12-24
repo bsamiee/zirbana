@@ -15,26 +15,25 @@ doctest = false
 bench   = false
 
 [features]
-claims = ["dep:zirbana", "dep:zirbana-state"]
+state = ["dep:zirbana-state"]
 suppliers = ["dep:backon", "dep:zirbana-accounts"]
 
 [dependencies]
 backon = { workspace = true, optional = true }
-derive_more = { workspace = true, features = ["display"] }
+derive_more = { workspace = true, features = ["debug", "deref", "display", "into_iterator"] }
 futures = { workspace = true, features = ["std"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 petgraph = { workspace = true, features = ["stable_graph", "std"] }
 rust_decimal.workspace = true
-schemars = { workspace = true, features = ["std"] }
-secrecy.workspace = true
+secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
-uuid = { workspace = true, features = ["serde"] }
-zirbana = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-util.workspace = true
+uuid = { workspace = true, features = ["serde", "v4"] }
 zirbana-accounts = { workspace = true, optional = true }
 zirbana-state = { workspace = true, optional = true }
 
