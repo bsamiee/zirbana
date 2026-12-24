@@ -183,13 +183,20 @@ struct RequestsInFlight {
 }
 
 #[derive(Debug)]
+struct Schedule {
+    cron: Cron,
+    missed: MissedTimes,
+    opened: Timestamp,
+    last: Option<Timestamp>,
+}
+
+#[derive(Debug)]
 pub(crate) struct WorkerState {
     retry: RetryPolicy,
     timeout: Option<Duration>,
     lease: Duration,
     poll_interval: Duration,
-    schedule: Option<(Cron, Option<Timestamp>)>,
-    missed: MissedTimes,
+    schedule: Option<Schedule>,
     now: Instant,
     wall: Timestamp,
     poll: Option<u16>,
@@ -214,8 +221,7 @@ impl WorkerState {
             timeout: config.timeout.map(PositiveDuration::get),
             lease: config.lease.get(),
             poll_interval: config.poll_interval.get(),
-            schedule: config.schedule.map(|cron| (cron, (config.missed == MissedTimes::Skip).then_some(wall))),
-            missed: config.missed,
+            schedule: config.schedule.map(|cron| Schedule { cron, missed: config.missed, opened: wall, last: (config.missed == MissedTimes::Skip).then_some(wall) }),
             now,
             wall,
             poll: None,
@@ -339,7 +345,7 @@ impl WorkerState {
     }
 
     fn next_wake(&self, cutoff: Option<Instant>) -> Option<Instant> {
-        let occurrence = self.schedule.as_ref().and_then(|(cron, _)| cron.following(self.wall)).and_then(|slot| {
+        let occurrence = self.schedule.as_ref().and_then(|schedule| schedule.cron.following(self.wall)).and_then(|slot| {
             let wait = slot.duration_since(self.wall).clamp(SignedDuration::ZERO, SignedDuration::from_mins(1));
             self.now.checked_add(wait.unsigned_abs())
         });
@@ -418,13 +424,15 @@ impl WorkerState {
     }
 
     fn occurrence(&mut self) -> Option<Request> {
-        let (cron, last) = self.schedule.as_ref()?;
-        let slot = match (self.missed, *last) {
-            (MissedTimes::All, Some(last)) => cron.following(last).filter(|&next| next <= self.wall),
-            (_, last) => cron.newest(self.wall).filter(|&newest| last.is_none_or(|last| last < newest)),
-        }?;
+        let Schedule { cron, missed, opened, last } = self.schedule.as_ref()?;
+        let slot = match (missed, *last) {
+            (MissedTimes::All, Some(last)) => cron.following(last),
+            (MissedTimes::All, None) => cron.newest(*opened).or_else(|| cron.newest(self.wall)),
+            (MissedTimes::Newest | MissedTimes::Skip, last) => cron.newest(self.wall).filter(|&newest| last.is_none_or(|last| last < newest)),
+        }
+        .filter(|&slot| slot <= self.wall)?;
         self.in_flight.scheduling = true;
-        Some(Request::EnqueueScheduled { slot, first: self.missed == MissedTimes::All && last.is_none() })
+        Some(Request::EnqueueScheduled { slot, first: *missed == MissedTimes::All && last.is_none() })
     }
 
     fn lease_again(&mut self) {
@@ -490,7 +498,7 @@ impl WorkerState {
             }
             Ok(Response::Scheduled { last }) => {
                 self.lease_again();
-                self.schedule.iter_mut().for_each(|(_, known)| *known = Some(last).max(*known));
+                self.schedule.iter_mut().for_each(|schedule| schedule.last = Some(last).max(schedule.last));
             }
             Err(failure) => {
                 self.retry_after.insert(kind, self.now + self.poll_interval);

@@ -46,7 +46,7 @@ create or replace function jobs.visible_after(delay interval) returns timestampt
 $$;
 
 create or replace function jobs.without_trace(headers jsonb) returns jsonb language sql immutable as $$
-    select without_trace.headers - '{traceparent,tracestate}'::text[]
+    select without_trace.headers - array(select name from jsonb_object_keys(without_trace.headers) name where lower(name) in ('traceparent', 'tracestate'))
 $$;
 
 create or replace function jobs.digest(queue text, id uuid, signal text, key text, delay interval, message json, headers jsonb) returns bytea language sql immutable as $$

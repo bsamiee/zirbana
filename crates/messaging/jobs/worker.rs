@@ -148,7 +148,9 @@ impl Worker {
                     delivery = %lease.delivery,
                     position = delivery.envelope.position,
                 );
-                delivery.envelope.continue_trace(&span);
+                if let Err(error) = delivery.envelope.continue_trace(&span) {
+                    tracing::trace!(%error, "Could not attach the sender's trace to the handler span");
+                }
                 let handled = AssertUnwindSafe(async { process(&delivery).await }).catch_unwind().instrument(span);
                 let mut handled = core::pin::pin!(handled);
                 let completed = |result: Result<Outcome, Box<dyn core::any::Any + Send>>| {

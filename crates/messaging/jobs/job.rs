@@ -1,15 +1,18 @@
 use core::num::NonZero;
+#[cfg(feature = "postgres")]
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use jiff::Timestamp;
 use opentelemetry::Context;
 use opentelemetry::global::get_text_map_propagator;
+use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::TraceContextExt;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use serde_with::{MapPreventDuplicates, serde_as};
 use tracing::Span;
-use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 
 use crate::duration::PositiveDuration;
 
@@ -31,12 +34,7 @@ pub struct NewJob {
 }
 
 impl NewJob {
-    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> {
-        let mut headers = HashMap::new();
-        let context = Some(Span::current().context()).filter(TraceContextExt::has_active_span).unwrap_or_else(Context::current);
-        get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut headers));
-        Ok(Self { payload: to_raw_value(payload)?, key: None, delay: None, headers: headers.into_iter().collect() })
-    }
+    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> { Ok(Self { payload: to_raw_value(payload)?, key: None, delay: None, headers: sender_context() }) }
 
     #[must_use]
     pub fn with_key(self, key: String) -> Self { Self { key: Some(key), ..self } }
@@ -49,6 +47,40 @@ impl NewJob {
         self.headers.insert(name, value);
         self
     }
+
+    pub(crate) fn with_sender_context(mut self) -> Self {
+        let sender = sender_context();
+        (!self.holds_context(&sender)).then(|| self.headers.extend(sender));
+        self
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn sender_headers(&self, sender: &BTreeMap<String, String>) -> Cow<'_, BTreeMap<String, String>> {
+        if sender.is_empty() || self.holds_context(sender) {
+            Cow::Borrowed(&self.headers)
+        } else {
+            Cow::Owned(self.headers.iter().chain(sender).map(|(name, value)| (name.clone(), value.clone())).collect())
+        }
+    }
+
+    fn holds_context(&self, sender: &BTreeMap<String, String>) -> bool {
+        self.headers.keys().any(|header| header.eq_ignore_ascii_case("traceparent") || sender.keys().any(|name| header.eq_ignore_ascii_case(name)))
+    }
+}
+
+pub(crate) fn sender_context() -> BTreeMap<String, String> {
+    let mut headers = HashMap::new();
+    let context = Some(Span::current().context()).filter(TraceContextExt::has_active_span).unwrap_or_else(Context::current);
+    get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut headers));
+    headers.into_iter().collect()
+}
+
+struct HeaderValues<'job>(&'job BTreeMap<String, String>);
+
+impl Extractor for HeaderValues<'_> {
+    fn get(&self, key: &str) -> Option<&str> { self.0.get(key).or_else(|| self.0.iter().find_map(|(header, value)| header.eq_ignore_ascii_case(key).then_some(value))).map(String::as_str) }
+
+    fn keys(&self) -> Vec<&str> { self.0.keys().map(String::as_str).collect() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -100,10 +132,9 @@ impl Envelope {
 }
 
 impl<T> Envelope<T> {
-    pub(crate) fn continue_trace(&self, span: &Span) {
-        let headers = self.headers.clone().into_iter().collect::<HashMap<_, _>>();
-        let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), &headers));
-        sender.has_active_span().then(|| span.set_parent(sender));
+    pub fn continue_trace(&self, span: &Span) -> Result<(), SetParentError> {
+        let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), &HeaderValues(&self.headers)));
+        sender.has_active_span().then(|| span.set_parent(sender)).transpose().map(drop)
     }
 }
 

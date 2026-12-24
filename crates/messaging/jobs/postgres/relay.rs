@@ -132,9 +132,7 @@ impl OutboxRelay {
                 if sent.payload().is_empty() {
                     break;
                 }
-                let holds = |destination: &&Destination<'_>| destination.queues.borrow().contains(sent.payload());
-                let is_known = destinations.iter().any(|destination| holds(&destination));
-                destinations.iter().filter(|destination| !is_known || holds(destination)).for_each(|destination| destination.queues.send_modify(|_| {}));
+                destinations.iter().filter(|destination| destination.queues.borrow().contains(sent.payload())).for_each(|destination| destination.queues.send_modify(|_| {}));
             }
         }
     }

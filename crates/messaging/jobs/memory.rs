@@ -172,6 +172,7 @@ impl MemoryQueue {
 
     #[must_use]
     pub fn send(&self, message: NewJob) -> String {
+        let message = message.with_sender_context();
         let id = self.change(|state| state.send(message, Instant::now(), Timestamp::now()));
         self.changed.send_replace(());
         id
@@ -234,6 +235,7 @@ impl MemoryStream {
 
     #[must_use]
     pub fn append(&self, job: NewJob) -> String {
+        let job = job.with_sender_context();
         let id = Uuid::now_v7().to_string();
         self.change(|log| {
             let record = Record { position: log.next_position, id: id.clone(), job: NewJob { delay: None, ..job }, at: Timestamp::now(), created: Instant::now() };

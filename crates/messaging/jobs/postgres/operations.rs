@@ -13,19 +13,21 @@ use super::relay::{ConflictResolution, ConflictingMessage};
 use super::schema::Schema;
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
-use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, InitialPosition, JobStatus, NewJob, Replay, StreamOrigin};
+use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, InitialPosition, JobStatus, NewJob, Replay, StreamOrigin, sender_context};
 use crate::statistics::Snapshot;
 use crate::workflow::{HandlerRequest, HandlerResponse, SignalResult, idempotency_key};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Schema {
-    pub async fn send(&self, executor: impl PgExecutor<'_>, queue: &str, NewJob { payload, key, delay, headers }: &NewJob) -> Result<String, JobsError> {
+    pub async fn send(&self, executor: impl PgExecutor<'_>, queue: &str, job: &NewJob) -> Result<String, JobsError> {
+        let NewJob { payload, key, delay, .. } = job;
         let send = sqlx::query_scalar::<_, Uuid>(self.sql("SELECT jobs.send($1, $2::json, $3, $4, $5)")).bind(queue).bind(payload.get()).bind(key.as_deref());
-        Ok(send.bind(delay.map(PositiveDuration::get)).bind(Json(headers)).fetch_one(executor).await?.to_string())
+        Ok(send.bind(delay.map(PositiveDuration::get)).bind(Json(job.sender_headers(&sender_context()))).fetch_one(executor).await?.to_string())
     }
 
     pub async fn send_batch<'row>(&self, executor: impl PgExecutor<'_>, jobs: impl Iterator<Item = (&'row str, &'row NewJob)> + Clone + 'row) -> Result<Vec<String>, JobsError> {
+        let sender = sender_context();
         let send = sqlx::query_scalar::<_, Uuid>(self.sql(
             "SELECT jobs.send(s.name, s.message::json, s.key, s.delay, s.headers) \
              FROM unnest($1::text[], $2::text[], $3::text[], $4::interval[], $5::jsonb[]) \
@@ -35,7 +37,7 @@ impl Schema {
         .bind(jobs.clone().map(|(_, job)| job.payload.get()).bind_iter())
         .bind(jobs.clone().map(|(_, job)| job.key.as_deref()).bind_iter())
         .bind(jobs.clone().map(|(_, job)| job.delay.map(PositiveDuration::get)).bind_iter())
-        .bind(jobs.map(|(_, job)| Json(&job.headers)).bind_iter());
+        .bind(jobs.map(|(_, job)| Json(job.sender_headers(&sender))).bind_iter());
         Ok(send.fetch_all(executor).await?.into_iter().map(|id| id.to_string()).collect())
     }
 
