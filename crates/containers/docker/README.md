@@ -33,7 +33,7 @@ async fn converge(containers: Vec<ContainerSpec>) -> Result<(), NEVec<DockerErro
 
 Candidates start beside their predecessor when their ports, storage, devices and addresses allow it. Once ready, a candidate takes over the container's name. Give clients that name, or `<container>.<network>`, as Docker DNS moves it to the new container within milliseconds. Between the renames the name resolves to neither, so a client retries a failed lookup. An alias resolves to both containers until the predecessor exits.
 
-Predecessors keep the connections they accepted for up to `ContainerSpec::drain`, and then receive their stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Container names record each step, so an interrupted replacement resumes in the next plan or through `recover_replacements`.
+Predecessors keep the connections they accepted for up to `ContainerSpec::drain`, and then receive their stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Container names record each step, so the next plan or `recover_replacements` settles an interrupted replacement. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise.
 
 ## [03]-[HEALTH]
 

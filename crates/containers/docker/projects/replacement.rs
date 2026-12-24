@@ -50,6 +50,12 @@ pub struct Member {
     pub reasons: Vec<Difference> = Vec::new(),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switch {
+    pub started: Option<String>,
+    pub stopped: Option<String>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [REPLACEMENT]
@@ -138,12 +144,8 @@ impl Docker {
         if !spec.started {
             return Ok(());
         }
-        self.launch_until(id, self.wait_ready(spec, id)).await
-    }
-
-    async fn launch_until(&self, id: &str, ready: impl Future<Output = Result<(), NEVec<DockerError>>>) -> Result<(), NEVec<DockerError>> {
         let started = self.launch(id).await?;
-        match ready.await {
+        match self.wait_ready(spec, id).await {
             Err(mut failures) if started == StartContainerResult::Started => {
                 failures.extend(self.stop(id).await.err());
                 Err(failures)
@@ -180,10 +182,11 @@ impl Docker {
             Handover::Resume if transaction.is_kept() => Ok(()),
             Handover::Resume if transaction.is_installed() => match self.confirm(project, transaction).await {
                 Ok(()) => self.finish(project, transaction, handover).await,
-                Err(failures) => {
+                Err(failures) if failures.iter().all(|failure| matches!(failure, DockerError::NotReady { .. } | DockerError::Missing { .. })) => {
                     tracing::warn!(name = transaction.name(), failure = %failures.first(), "rolling back an interrupted replacement that is no longer ready");
                     self.restore(project, transaction).await
                 }
+                Err(failures) => Err(failures),
             },
             Handover::Complete | Handover::Archive if transaction.is_installed() => self.finish(project, transaction, handover).await,
             Handover::Complete | Handover::Archive => Err(transaction.conflict(ConflictOwner::Replacement).into()),
@@ -264,18 +267,35 @@ impl Docker {
         if name_of(&held) == Some(&address) { Ok(()) } else { self.rename(id, &address).await }
     }
 
-    pub async fn switch_to_retained(&self, project: &Project, current: Option<&ContainerInspectResponse>, retained: &ContainerInspectResponse) -> Result<(), NEVec<DockerError>> {
+    pub async fn switch_to_retained(&self, project: &Project, current: Option<&ContainerInspectResponse>, retained: &ContainerInspectResponse) -> Result<Switch, NEVec<DockerError>> {
         self.acquire_probe(&recorded_probe(project, retained)?).await?;
-        let stopping = current.filter(|current| must_stop_before(current, retained)).map(id_of).transpose()?;
-        if let Some(stopped) = stopping {
-            self.stop(stopped).await?;
+        let id = id_of(retained)?;
+        let stopped = current.filter(|current| must_stop_before(current, retained)).map(id_of).transpose()?.map(str::to_owned);
+        if let Some(stopping) = &stopped {
+            self.stop(stopping).await?;
         }
-        let started = self.launch_until(id_of(retained)?, self.wait_ready_as_recorded(project, retained)).await;
-        let undone = OptionFuture::from(stopping.filter(|_| started.is_err()).map(|stopped| self.launch(stopped))).await;
-        started.map_err(|mut failures| {
-            failures.extend(undone.and_then(Result::err));
-            failures
-        })
+        let mut switch = Switch { started: None, stopped };
+        let ready = async {
+            switch.started = (self.launch(id).await? == StartContainerResult::Started).then(|| id.to_owned());
+            self.wait_ready_as_recorded(project, retained).await
+        };
+        match ready.await {
+            Ok(()) => Ok(switch),
+            Err(mut failures) => {
+                failures.extend(self.switch_back(&switch).await.err());
+                Err(failures)
+            }
+        }
+    }
+
+    pub async fn switch_back(&self, Switch { started, stopped }: &Switch) -> Result<(), DockerError> {
+        if let Some(id) = started {
+            self.stop(id).await?;
+        }
+        if let Some(id) = stopped {
+            self.launch(id).await?;
+        }
+        Ok(())
     }
 }
 
