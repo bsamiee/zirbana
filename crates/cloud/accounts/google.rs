@@ -77,7 +77,10 @@ impl Client {
             #[cfg(feature = "google-sql")]
             Service::Sql => cloud_sql::progress(self, project, &name).await,
             #[cfg(not(all(feature = "google-compute", feature = "google-sql")))]
-            Service::Other => Err(Provider::Google.refuse(format_args!("{name} in {project}"), "following it needs the feature of its service")),
+            Service::Other => {
+                let refused = Provider::Google.refuse(format!("{name} in {project}"), "following it needs the feature of its service");
+                core::future::ready(Err(refused)).await
+            }
         }
     }
 }

@@ -58,8 +58,8 @@ impl Subscription {
     pub async fn create(&self, kind: ResourceType, name: &str, owner: Uuid, settings: Value) -> Result<Submission, ProviderError> {
         let url = self.named_url(kind, name)?;
         let mut body = json!({ "location": self.region()?, "tags": { (Owner::KEY): owner } });
-        if let (Some(fields), Value::Object(stated)) = (body.as_object_mut(), settings) {
-            fields.extend(stated.into_iter().filter(|(_, value)| !value.as_array().is_some_and(Vec::is_empty)));
+        if let (Some(fields), Value::Object(stated)) = (body.as_object_mut(), stated(settings)) {
+            fields.extend(stated);
         }
         let operation = self.client.change("create the Azure resource", Method::Put, &url, Some(Revision::New), owner, Some(&body)).await?;
         Ok(Submission::new(url.path(), operation))
@@ -107,5 +107,16 @@ impl<P> Resource<P> {
             failure,
             ..Observation::new(id, immutable, self.owner(), state == Some(PollerStatus::Succeeded), observed)
         })
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn stated(settings: Value) -> Value {
+    let is_absent = |value: &Value| value.is_null() || value.as_array().is_some_and(Vec::is_empty);
+    match settings {
+        Value::Object(fields) => fields.into_iter().filter(|(_, value)| !is_absent(value)).map(|(field, value)| (field, stated(value))).collect(),
+        Value::Array(items) => items.into_iter().map(stated).collect(),
+        value => value,
     }
 }

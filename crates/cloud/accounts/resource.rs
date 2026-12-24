@@ -167,12 +167,13 @@ impl Replay {
 #[serde(rename_all = "kebab-case")]
 pub enum Standing {
     Settled,
+    Underway,
     Differs,
     Refused(Refusal),
 }
 
 pub trait Resource: Debug + Send + Sync + Sized + 'static {
-    type Request<'input>: Send + Sync;
+    type Request<'input>: Send;
     type Change<'input>: Debug + Send + Sync;
 
     fn compare(found: &Observation<Self>, change: &Self::Change<'_>, provider: Provider) -> Standing;
@@ -217,7 +218,7 @@ pub trait Supplier<T: Resource>: Scope {
 
     fn replay(&self) -> Replay;
 
-    async fn create(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError>;
+    async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError>;
 
     fn marks(&self) -> bool { true }
 
@@ -225,7 +226,9 @@ pub trait Supplier<T: Resource>: Scope {
         Err(self.provider().refuse(&found.identity.id, Refusal::Unsupported("the provider records no owner on it")))
     }
 
-    async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+    async fn apply(&self, found: &Observation<T>, _: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        Err(self.provider().refuse(&found.identity.id, Refusal::Unsupported("the provider has no change for it")))
+    }
 
     async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
 }
@@ -284,7 +287,7 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         self.owner(held)?;
         let found = self.require(held).await?;
         let operation = match T::compare(&found, change, self.provider()) {
-            Standing::Settled => None,
+            Standing::Settled | Standing::Underway => None,
             Standing::Differs => self.apply(&found, change, request).await?,
             Standing::Refused(refusal) => return Err(self.provider().refuse(&held.identity.id, refusal)),
         };
@@ -296,7 +299,7 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         let operation = match self.recorded(held).await? {
             None => None,
             Some(found) => match T::removal(&found) {
-                Standing::Settled => None,
+                Standing::Settled | Standing::Underway => None,
                 Standing::Differs => self.delete(&found, request).await?,
                 Standing::Refused(refusal) => return Err(self.provider().refuse(&held.identity.id, refusal)),
             },
