@@ -26,13 +26,13 @@ pub struct Client {
     provider: Provider,
     http: reqwest::Client,
     endpoint: Url,
-    headers: HeaderMap,
+    authorization: Option<HeaderValue>,
 }
 
 impl Client {
     pub fn new(provider: Provider, http: reqwest::Client, endpoint: Url) -> Result<Self, ProviderError> {
         (!endpoint.cannot_be_a_base() && endpoint.has_host()).ok_or_else(|| provider.refuse(&endpoint, "the API needs a hierarchical URL"))?;
-        Ok(Self { provider, http, endpoint, headers: HeaderMap::new() })
+        Ok(Self { provider, http, endpoint, authorization: None })
     }
 
     pub fn hosted(provider: Provider, endpoint: &str) -> Result<Self, ProviderError> { Self::new(provider, client()?, Url::parse(endpoint).map_err(ProviderError::sdk(provider, "address the API"))?) }
@@ -40,7 +40,7 @@ impl Client {
     pub fn authorized(self, scheme: &str, token: &str) -> Result<Self, ProviderError> {
         let mut authorization = HeaderValue::from_str(&format!("{scheme} {token}")).map_err(ProviderError::sdk(self.provider, "encode API authentication"))?;
         authorization.set_sensitive(true);
-        Ok(Self { headers: HeaderMap::from_iter([(AUTHORIZATION, authorization)]), ..self })
+        Ok(Self { authorization: Some(authorization), ..self })
     }
 
     pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
@@ -51,7 +51,7 @@ impl Client {
         Ok(self.at(method, url))
     }
 
-    fn at(&self, method: Method, url: Url) -> RequestBuilder { self.http.request(method, url).headers(self.headers.clone()) }
+    fn at(&self, method: Method, url: Url) -> RequestBuilder { self.http.request(method, url).headers(self.authorization.iter().map(|held| (AUTHORIZATION, held.clone())).collect()) }
 
     pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { send(self.provider, request).await }
 
