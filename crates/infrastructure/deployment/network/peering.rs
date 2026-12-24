@@ -2,36 +2,27 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use itertools::Itertools;
-use serde::Serialize;
+use serde_json::Value;
+use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
-use zirbana_accounts::Identity;
+use zirbana_accounts::{Identity, Observation, Submission};
+use zirbana_provisioning::change::{Action, Key};
+use zirbana_provisioning::claim::Shared;
+use zirbana_provisioning::journal::Provisioning;
+use zirbana_provisioning::reconciler::{Attempt, Reconciler, Repetition};
 use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
+use zirbana_state::journal::OperationTarget;
 use zirbana_virtual_networks::networks;
 use zirbana_virtual_networks::peerings::{Peering, PeeringState, Peerings};
 use zirbana_virtual_networks::routes::NextHop;
 
 use super::provider_network::ProviderNetwork;
-use super::{Topology, allocated, keep, refuse, settled};
+use super::{Topology, allocated, keep, refuse, sent, settled};
 use crate::DeploymentError;
-use crate::provisioning::{Provisioning, Resource, Steps, allocation, recorded, refused, sent, submission};
-use crate::record::Deployed;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Serialize)]
-#[serde(transparent)]
-struct PeeringRemoval {
-    #[serde(skip)]
-    identity: Identity,
-    peering: Peering,
-}
-
-impl Resource for PeeringRemoval {
-    fn identity(&self) -> Identity { self.identity.clone() }
-}
+use crate::errors::refused;
+use crate::record::{Deployed, history, recorded};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -92,7 +83,7 @@ pub(super) fn routes(environment: &Environment, local: &Vpc, state: &Snapshot<De
 
 // --- [CONVERGENCE]
 
-pub(super) async fn reconcile(topology: &Topology<'_>, run: &mut Provisioning<'_, '_>) -> Result<BTreeSet<(Name, Name)>, DeploymentError> {
+pub(super) async fn reconcile(topology: &Topology<'_>, run: &Provisioning<Shared<'_, '_, Deployed>>) -> Result<BTreeSet<(Name, Name)>, DeploymentError> {
     let (mut failures, mut active) = (Vec::new(), BTreeSet::new());
     for local in &topology.environment.networks {
         for remote in &local.peers {
@@ -106,18 +97,20 @@ pub(super) async fn reconcile(topology: &Topology<'_>, run: &mut Provisioning<'_
     settled(failures).map(|()| active)
 }
 
-pub(super) async fn connect(topology: &Topology<'_>, run: &mut Provisioning<'_, '_>, target: &OperationTarget) -> Result<bool, DeploymentError> {
-    let (peering, _) = opened(topology, run.state(), target).await?;
-    let steps = Steps::of(
-        async |_| Ok(peering.read().await?),
-        |found, _| found.is_some_and(|found| found.state == PeeringState::Active),
-        async |found, request| match found.map(|found| found.state) {
+pub(super) async fn connect(topology: &Topology<'_>, run: &Provisioning<Shared<'_, '_, Deployed>>, target: &OperationTarget) -> Result<bool, DeploymentError> {
+    let (peering, _) = opened(topology, &run.journal.state(), target).await?;
+    let connection = Reconciler::new(
+        Repetition::Conditional,
+        async |_| Ok(peering.read().await?.map(|found| observed(found, None))),
+        |found, _| found.is_some_and(|found| found.ready),
+        async |found, Attempt { request, .. }| match found.map(|found| found.observed.state) {
             Some(PeeringState::Deleting | PeeringState::Unknown) => Err(refused(target, "is retiring or in an unknown state")),
-            _ => Ok(sent(peering.create(request).await?)),
+            _ => Ok(sent(peering.create(request).await?, |created| created.identities.into_iter().next())),
         },
         async |operation| peering.status(operation).await,
     );
-    Ok(run.ensure((target, OperationAction::Create, false), Steps { repeats: true, ..steps }).await?.is_some())
+    let connected = Reconciler { advances: true, ..connection }.ensure(run, Key { address: target.clone(), action: Action::Create }, Value::Null.into()).await?;
+    Ok(connected.is_some())
 }
 
 pub(super) async fn find(topology: &Topology<'_>, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<String>, DeploymentError> {
@@ -125,19 +118,27 @@ pub(super) async fn find(topology: &Topology<'_>, state: &Snapshot<Deployed>, ta
     Ok(current(&peering, held.as_ref(), target).await?.and_then(|found| found.identities.into_iter().next()))
 }
 
-pub(super) async fn disconnect(topology: &Topology<'_>, run: &mut Provisioning<'_, '_>, target: &OperationTarget) -> Result<OperationId, DeploymentError> {
-    let (peering, held) = opened(topology, run.state(), target).await?;
-    let identity = allocation(run.state(), target)?.and_then(|allocation| allocation.identity);
-    let steps = Steps::of(
-        async |_| Ok(current(&peering, held.as_ref(), target).await?.map(|found| PeeringRemoval { identity: identity.clone().unwrap_or_else(|| found.identity()), peering: found })),
+pub(super) async fn disconnect(topology: &Topology<'_>, run: &Provisioning<Shared<'_, '_, Deployed>>, target: &OperationTarget) -> Result<Uuid, DeploymentError> {
+    let state = run.journal.state();
+    let (peering, held) = opened(topology, &state, target).await?;
+    let identity = history(&state, target)?.identity().cloned();
+    let removal = Reconciler::new(
+        Repetition::Conditional,
+        async |_| Ok(current(&peering, held.as_ref(), target).await?.map(|found| observed(found, identity.clone()))),
         |found, _| found.is_none(),
-        async |found, request| match held.as_ref().or_else(|| found.map(|found| &found.peering)) {
-            Some(expected) => Ok(submission(None, peering.delete(expected, request).await?)),
-            None => Ok(submission(None, None)),
+        async |found, Attempt { request, .. }| match held.as_ref().or_else(|| found.map(|found| &found.observed)) {
+            Some(expected) => Ok(Submission { id: None, operation: peering.delete(expected, request).await? }),
+            None => Ok(Submission { id: None, operation: None }),
         },
         async |operation| peering.status(operation).await,
     );
-    run.retire(target, Steps { repeats: true, ..steps }).await
+    Reconciler { advances: true, ..removal }.retire(run, target.clone(), Value::Null.into()).await
+}
+
+fn observed(peering: Peering, recorded: Option<Identity>) -> Observation<Peering> {
+    let id = recorded.or_else(|| peering.identities.first().map(|id| Identity { id: id.clone(), immutable: id.clone() }));
+    let Identity { id, immutable } = id.unwrap_or_else(|| Identity { id: String::new(), immutable: String::new() });
+    Observation::new(id, immutable, None, peering.state == PeeringState::Active, peering)
 }
 
 async fn current(peering: &Peerings, held: Option<&Peering>, target: &OperationTarget) -> Result<Option<Peering>, DeploymentError> {
@@ -155,9 +156,10 @@ async fn opened(topology: &Topology<'_>, state: &Snapshot<Deployed>, target: &Op
     Ok((between([(&left, &first), (&right, &second)], held.as_ref())?, held))
 }
 
-pub(super) async fn retire_obsolete(topology: &Topology<'_>, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
+pub(super) async fn retire_obsolete(topology: &Topology<'_>, run: &Provisioning<Shared<'_, '_, Deployed>>) -> Result<(), DeploymentError> {
     let declared = |name: &Name| topology.environment.networks.iter().find(|candidate| candidate.name == *name);
-    let journal = run.state().journal();
+    let state = run.journal.state();
+    let journal = state.journal();
     let recorded = journal.iter().filter_map(|(id, _)| match &id.target {
         OperationTarget::Peering { network, peer } => {
             let (left, right) = declared(network).zip(declared(peer))?;

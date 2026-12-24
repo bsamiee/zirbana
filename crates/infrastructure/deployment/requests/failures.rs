@@ -11,6 +11,7 @@ use zirbana_leases::LeaseError;
 use zirbana_machine::MachineError;
 use zirbana_object_storage::StorageError;
 use zirbana_postgres::PostgresError;
+use zirbana_provisioning::journal::Fault;
 use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
 use zirbana_state::errors::StateFailure;
@@ -116,6 +117,7 @@ impl DeploymentError {
                 _ => FailureClass::Refused,
             },
             Self::Ssh(error) => ssh(error),
+            Self::Request(refusal) if matches!(refusal.fault, Fault::Predecessor { .. } | Fault::Unfinished { .. }) => FailureClass::Retry,
             Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
             Self::Encode(_) | Self::Undrawn { .. } => FailureClass::Defect,
             Self::Backup(BackupError::Independent(_) | BackupError::Repository(_))

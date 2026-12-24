@@ -1,13 +1,16 @@
 use std::collections::BTreeSet;
 
 use itertools::Itertools;
+use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Docker, Project};
+use zirbana_provisioning::claim::Shared;
+use zirbana_provisioning::journal::Provisioning;
 use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
+use zirbana_state::journal::{OperationAction, OperationTarget};
 
 use super::report::{Effect, Location, Outcome};
 use super::unavailable;
@@ -17,8 +20,7 @@ use crate::accounts::compute::AssetDetails;
 use crate::accounts::requirements::{Scope, required};
 use crate::host::Host;
 use crate::network::Topology;
-use crate::provisioning::{Provisioning, origin};
-use crate::record::Deployed;
+use crate::record::{Deployed, origin};
 
 // --- [DISCOVERY] -----------------------------------------------------------------------
 
@@ -163,7 +165,12 @@ impl Resources<'_> {
         !stated && state.journal().current(target).is_some_and(|(id, _)| id.action == OperationAction::Adopt)
     }
 
-    pub(super) async fn remove<'docker>(&self, target: &OperationTarget, dockers: impl IntoIterator<Item = &'docker Docker>, run: &mut Provisioning<'_, '_>) -> Result<OperationId, DeploymentError> {
+    pub(super) async fn remove<'docker>(
+        &self,
+        target: &OperationTarget,
+        dockers: impl IntoIterator<Item = &'docker Docker>,
+        run: &Provisioning<Shared<'_, '_, Deployed>>,
+    ) -> Result<Uuid, DeploymentError> {
         match target {
             OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::Address(_) =>
                 Box::pin(crate::storage::remove(self.recorded, self.accounts, target, run)).await,

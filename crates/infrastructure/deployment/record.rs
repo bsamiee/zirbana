@@ -13,22 +13,29 @@ use rustix::io::Errno;
 use rustix::net::sockopt::set_socket_reuseaddr;
 use rustix::net::{SocketAddrAny, SocketType, bind};
 use secrecy::SecretString;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
+use tokio::time::Instant;
 use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::machine::{Asset, AssetKey, Assets};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, Owner};
 use zirbana::route::Route;
+use zirbana_accounts::Observation;
 use zirbana_compute::machines::Receipt;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
 use zirbana_placement::postgres::Installation;
-use zirbana_state::environment::Exposed;
-use zirbana_state::journal::{Journal, OperationId, OperationTarget};
+use zirbana_provisioning::claim::{Rules, Shared, requests};
+use zirbana_provisioning::journal::{Policy, Provisioning, Refusal};
+use zirbana_provisioning::reconciler::History;
+use zirbana_state::environment::{Claim, Exposed, Snapshot};
+use zirbana_state::journal::{Journal, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
-use crate::RecordError;
+use crate::{DeploymentError, RecordError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -51,6 +58,29 @@ pub struct Deployed {
 }
 
 impl Deployed {
+    fn removed(state: &mut Snapshot<Self>, target: &OperationTarget) -> Vec<OperationTarget> {
+        match target {
+            OperationTarget::Machine(machine) => {
+                state.contents.servers.remove(machine.name());
+                state.contents.hosts.remove(machine.name());
+                Vec::new()
+            }
+            OperationTarget::ManagedDatabase(name) if !state.contents.volumes.contains_key(name) => {
+                state.contents.record.instances.remove(name);
+                Vec::new()
+            }
+            OperationTarget::VirtualNetwork(parent) => {
+                let journal = state.journal();
+                let contained = journal.iter().map(|(id, _)| &id.target).filter(|held| match held {
+                    OperationTarget::InternetAccess(network) | OperationTarget::Subnet { network, .. } => network == parent && journal.current(held).is_some(),
+                    _ => false,
+                });
+                contained.unique_by(ToString::to_string).cloned().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn declaration(&self, journal: &Journal, current: &Environment) -> Environment {
         let live = |target: OperationTarget| journal.current(&target).is_some();
         let prior = self.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(current.id.clone()));
@@ -78,6 +108,31 @@ impl Deployed {
     }
 }
 
+pub(crate) fn provisioning<'claim, 'store>(claim: &'claim mut Claim<'store, Deployed>, revision: Revision, deadline: Option<Instant>) -> Provisioning<Shared<'claim, 'store, Deployed>> {
+    let machine = |target: &OperationTarget, inputs: &Value| match target {
+        OperationTarget::Machine(machine) | OperationTarget::Retirement(machine) | OperationTarget::Gateway(machine) | OperationTarget::GuestForwarding(machine) => Some(machine.clone()),
+        _ => inputs.get("machine").and_then(|machine| Id::deserialize(machine).ok()),
+    };
+    Provisioning { journal: Shared::new(claim, revision, Rules { machine, removed: Deployed::removed }), policy: if deadline.is_some() { Policy::Submit } else { Policy::Observe }, deadline }
+}
+
+pub(crate) fn history(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<History, DeploymentError> { Ok(History::read(&requests(state, target)?)?) }
+
+pub(crate) fn identified<T: Serialize>(held: &History, target: &OperationTarget, found: Option<&Observation<T>>) -> Result<(), DeploymentError> {
+    held.check(found).map_err(|fault| Refusal { address: target.clone(), fault }.into())
+}
+
+pub(crate) fn origin<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
+    let journal = state.journal();
+    let removed = journal.latest_where(target, |id, held| id.action == OperationAction::Retire && held.outcome() == Some(&OperationOutcome::Applied)).map(|(_, held)| held.sequence());
+    let standing = journal.iter().filter(|(id, held)| id.target == *target && !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. })));
+    let acquired =
+        standing.filter(|(id, held)| matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Capture) && removed.is_none_or(|removed| held.sequence() > removed));
+    acquired.min_by_key(|(_, held)| held.sequence())
+}
+
+pub(crate) fn recorded<T: DeserializeOwned>(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<T>, DeploymentError> { Ok(history(state, target)?.resource()?) }
+
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +143,7 @@ pub struct Allocation {
     #[serialize_always]
     pub id: Option<String>,
     pub immutable_id: Option<String>,
-    pub scope: Option<serde_json::Value>,
+    pub scope: Option<Value>,
     pub operation: Option<OperationId>,
     pub receipt: Option<Receipt>,
 }

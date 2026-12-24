@@ -34,6 +34,7 @@ use zirbana_deployment::plan::Proposal;
 use zirbana_deployment::record::Deployed;
 use zirbana_deployment::rollout::Applied;
 use zirbana_deployment::{Cancel, DeploymentError};
+use zirbana_provisioning::journal::Fault;
 use zirbana_state::environment::ClaimStore;
 use zirbana_state::journal::{Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
@@ -263,7 +264,7 @@ async fn a_prepared_order_keeps_its_capacity_until_creation_finishes() -> Result
     let revised = Studio::project(&studio.host.home, "37GiB")?;
     let changed = studio.apply(&revised).await;
     assert_eq!(studio.peer().writes, [], "prepared request {} was for 20 GiB", prepared.request());
-    assert_matches!(failure(changed, &studio.disk)?, DeploymentError::Resource { .. });
+    assert_matches!(failure(changed, &studio.disk)?, DeploymentError::Request(refusal) if matches!(refusal.fault, Fault::Open { request } if request == prepared.request()));
     assert_eq!(studio.recorded().await?, (id.clone(), prepared.clone()), "the changed declaration leaves the prepared request intact");
 
     let (resumed, sent, disk) = studio.lost_reply().await?;
@@ -305,7 +306,7 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
     let (id, pending, disk) = studio.lost_reply().await?;
     let retry = studio.apply(&studio.project).await;
     assert_eq!(studio.peer().writes.len(), 1, "an absent disk with a lost reply cannot be ordered again");
-    assert_matches!(failure(retry, &studio.disk)?, DeploymentError::Resource { .. });
+    assert_matches!(failure(retry, &studio.disk)?, DeploymentError::Request(refusal) if matches!(refusal.fault, Fault::Unresolved { request, .. } if request == pending.request()));
     assert_eq!(studio.recorded().await?, (id.clone(), pending.clone()));
 
     studio.peer().volume = disk.visible(CREATED);
@@ -322,7 +323,7 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
     unconfirmed(studio.apply(&studio.project).await, &snapshot)?;
     let repeated = studio.apply(&studio.project).await;
     assert_matches!(studio.peer().writes.as_slice(), [_, (Method::POST, at, _)] if at == format!("{VOLUMES}/{}/snapshots?project=studio", disk.name).as_str());
-    assert_matches!(failure(repeated, &snapshot)?, DeploymentError::Resource { .. });
+    assert_matches!(failure(repeated, &snapshot)?, DeploymentError::Request(refusal) if matches!(refusal.fault, Fault::Unresolved { .. }));
     Ok(())
 }
 

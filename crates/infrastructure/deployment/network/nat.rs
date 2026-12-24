@@ -2,21 +2,26 @@ use core::task::Poll;
 use std::collections::BTreeMap;
 
 use ipnet::{IpNet, Ipv4Net};
+use serde_json::Value;
 use zirbana::names::Name;
 use zirbana::network::{Nat, Subnet};
-use zirbana_accounts::{Progress, ProviderError};
+use zirbana_accounts::{Observation, Progress, ProviderError, Submission};
+use zirbana_provisioning::change::{Action, Key};
+use zirbana_provisioning::claim::Shared;
+use zirbana_provisioning::journal::{Policy, Provisioning};
+use zirbana_provisioning::reconciler::{Reconciler, Repetition};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::nat_gateways::{NatGateway, NatGateways, NatSpec, NatState, Placement, TimeoutSeconds};
 use zirbana_virtual_networks::networks::{self, Lookup};
 use zirbana_virtual_networks::routes::{NextHop, Route, RouteTable};
 
-use super::provider_network::ProviderNetwork;
+use super::provider_network::{ProviderNetwork, acquisition};
 use super::routes::{self, SubnetRoutes};
 use super::{Network, Topology, allocated, keep, label, refuse, segment, settled};
 use crate::DeploymentError;
-use crate::provisioning::{Provisioning, Steps, allocation, refused, submission};
-use crate::record::Deployed;
+use crate::errors::refused;
+use crate::record::{Deployed, history, provisioning};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,41 +49,44 @@ impl<'desired> Gateway<'desired> {
         self.api.read(id.map_or(Lookup::Owner(&self.name), Lookup::Id)).await
     }
 
-    async fn ensure(&self, run: &mut Provisioning<'_, '_>, parent: &networks::Network) -> Result<Option<NatGateway>, DeploymentError> {
+    async fn ensure(&self, run: &Provisioning<Shared<'_, '_, Deployed>>, parent: &networks::Network) -> Result<Option<NatGateway>, DeploymentError> {
         let target = OperationTarget::Nat { network: self.network.clone(), subnet: self.subnet.cidr };
-        let placement = self.placement(run.state(), parent)?;
+        let placement = self.placement(&run.journal.state(), parent)?;
         let is_placed = |found: &NatGateway| self.spec(&placement, Some(found)).is_ok_and(|spec| found.matches(&NatSpec { size: found.size, ..spec }));
-        let acquisition = if self.desired.existing.is_some() { OperationAction::Adopt } else { OperationAction::Create };
+        let (action, repetition) = acquisition(self.desired.existing.is_some());
         let read = async |known: Option<zirbana_accounts::Lookup<'_>>| match self.read(known).await? {
             Some(found) if !matches!(found.state, NatState::Provisioning | NatState::Active) => Err(refused(&target, "is no longer provisioning or active")),
-            found => Ok(found),
+            found => Ok(found.map(|found| Observation::new(found.id.clone(), found.id.clone(), None, found.is_active(), found))),
         };
-        let steps = Steps::of(
+        let allocation = Reconciler::new(
+            repetition,
             &read,
-            |found, _| found.is_some_and(is_placed),
+            |found, _| found.is_some_and(|found| is_placed(&found.observed)),
             async |found, _| match found {
-                None => Ok(submission(self.api.create(&self.spec(&placement, None)?).await?.id, None)),
-                Some(found) if found.state == NatState::Provisioning => Ok(submission(None, None)),
+                None => Ok(Submission::new(self.api.create(&self.spec(&placement, None)?).await?.id, None)),
+                Some(found) if found.observed.state == NatState::Provisioning => Ok(Submission { id: None, operation: None }),
                 Some(_) => Err(refused(&target, "belongs to another subnet or fixed address")),
             },
             async |_| Ok(Progress::Finished),
         );
-        let Some(gateway) = run.ensure((&target, acquisition, false), steps).await? else { return Ok(None) };
+        let Some(gateway) = allocation.ensure(run, Key { address: target.clone(), action }, Value::Null.into()).await?.map(|found| found.observed) else { return Ok(None) };
         let desired = self.spec(&placement, Some(&gateway))?;
-        if gateway.size == desired.size {
+        let resizing = run.journal.state().journal().unsettled_for(&target, OperationAction::Resize).is_some();
+        if !resizing && (gateway.size == desired.size || run.policy == Policy::Observe) {
             return Ok(Some(gateway));
         }
-        let resize = Steps::of(
+        let resize = Reconciler::new(
+            Repetition::Conditional,
             read,
-            |found, _| found.is_some_and(|found| found.matches(&desired)),
-            async |found: Option<&NatGateway>, _| {
+            |found, _| found.is_some_and(|found| found.observed.matches(&desired)),
+            async |found: Option<&Observation<NatGateway>>, _| {
                 let found = found.ok_or_else(|| refused(&target, "no longer exists"))?;
-                Ok(submission(self.api.update(found, desired.size, desired.timeouts).await?.id, None))
+                Ok(Submission::new(self.api.update(&found.observed, desired.size, desired.timeouts).await?.id, None))
             },
             async |_| Ok(Progress::Finished),
         );
-        match run.converge(&run.operation(&target, OperationAction::Resize), resize).await? {
-            Poll::Ready(found) => Ok(found),
+        match resize.converge(run, Key { address: target.clone(), action: Action::Resize }, Value::Null.into()).await?.1 {
+            Poll::Ready(found) => Ok(found.map(|found| found.observed)),
             Poll::Pending => Ok(None),
         }
     }
@@ -130,13 +138,16 @@ pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>) 
 pub(super) async fn find(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, state: &Snapshot<Deployed>, subnet: IpNet) -> Result<Option<NatGateway>, DeploymentError> {
     let Some(api) = vpc.networks.nat_gateways() else { return Ok(None) };
     let network = &vpc.declared.name;
-    let held = allocation(state, &OperationTarget::Nat { network: network.clone(), subnet })?;
-    let id = held.as_ref().and_then(|held| held.identity.as_ref().map(|identity| identity.id.as_str()).or(held.submitted.as_deref()));
+    let held = history(state, &OperationTarget::Nat { network: network.clone(), subnet })?;
     let name = name(topology, network, subnet);
-    Ok(api.read(id.map_or(Lookup::Owner(&name), Lookup::Id)).await?)
+    let known = match held.lookup() {
+        Some(zirbana_accounts::Lookup::Id(id)) => Lookup::Id(id),
+        Some(zirbana_accounts::Lookup::Owner(_)) | None => Lookup::Owner(&name),
+    };
+    Ok(api.read(known).await?)
 }
 
-pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, Network>, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
+pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, Network>, run: &Provisioning<Shared<'_, '_, Deployed>>) -> Result<(), DeploymentError> {
     let mut failures = Vec::new();
     for declared in topology.environment.networks.iter().filter(|network| network.subnets.iter().any(|subnet| subnet.nat.is_some())) {
         let name = &declared.name;
@@ -144,7 +155,7 @@ pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, 
         for subnet in &declared.subnets {
             let Some(gateway) = Gateway::of(topology, &vpc, subnet)? else { continue };
             let applied = async {
-                let (parent, actual) = segment(run.state(), name, subnet.cidr)?;
+                let (parent, actual) = segment(&run.journal.state(), name, subnet.cidr)?;
                 let api = vpc.subnet(&parent, subnet).routes(&actual);
                 let planned = planned.get(name).and_then(|network| network.routes.get(&subnet.cidr));
                 let before = api.read().await?;
@@ -178,6 +189,6 @@ pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deploy
         return Ok(false);
     }
     let parent = allocated(claim.state(), network, &vpc.target())?;
-    let mut run = Provisioning { claim, revision: id.revision, deadline: None };
-    Ok(gateway.ensure(&mut run, &parent).await?.is_some())
+    let run = provisioning(claim, id.revision, None);
+    Ok(gateway.ensure(&run, &parent).await?.is_some())
 }

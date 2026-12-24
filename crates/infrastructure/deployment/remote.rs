@@ -32,8 +32,7 @@ use crate::host::{Host, Run, store};
 use crate::machines::connections::{Connections, enrolled};
 use crate::network::Topology;
 use crate::plan::{Deployment, Executable, Opening};
-use crate::provisioning::Provisioning;
-use crate::record::Deployed;
+use crate::record::{Deployed, provisioning};
 use crate::release::{Release, app_failure};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Promotion, PublishedService};
@@ -96,7 +95,7 @@ pub(crate) async fn admit_operators(run: &mut Run, plan: &Plan, opening: &Openin
         .bounded(async || {
             claim.require_basis(*basis).await?;
             let networks = plan.inventory().map(|evidence| &evidence.connectivity).into_iter().flatten();
-            Box::pin(topology.admit_operators(networks, &mut Provisioning { claim: &mut claim, revision: Revision::new(host.started), deadline: Some(deadline) })).await?;
+            Box::pin(topology.admit_operators(networks, &provisioning(&mut claim, Revision::new(host.started), Some(deadline)))).await?;
             Ok(claim.state().basis()?)
         })
         .await;
@@ -250,11 +249,9 @@ async fn deploy(
                 Box::pin(crate::storage::prepare(named, &accounts, plan.assets(), revision, claim, (bound, rollout.deadline))).await?;
                 let networks = &inventory.connectivity;
                 let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
-                let (attachments, peerings) =
-                    topology.prepare(networks, named.public_ingress(&placement.routes), &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) }, bound).await?;
+                let (attachments, peerings) = topology.prepare(networks, named.public_ingress(&placement.routes), &provisioning(claim, revision, Some(rollout.deadline)), bound).await?;
                 failures.extend(Box::pin(server::provision(rollout, plan, &attachments, &mut machines, claim)).await?);
-                let provisioning = &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) };
-                if let Err(error) = Box::pin(topology.reconcile_routes(networks, &attachments, &machines, provisioning)).await {
+                if let Err(error) = Box::pin(topology.reconcile_routes(networks, &attachments, &machines, &provisioning(claim, revision, Some(rollout.deadline)))).await {
                     failed(target, error, &mut failures)?;
                 }
                 initialize_engines(named, &release, &mut machines, claim, (rollout.deadline, bound), &mut engines, &mut failures).await?;

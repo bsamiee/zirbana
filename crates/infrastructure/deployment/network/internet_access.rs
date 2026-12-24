@@ -8,7 +8,11 @@ use serde::Serialize;
 use zirbana::names::Name;
 use zirbana::network::INTERNET;
 use zirbana::route::Ingress;
-use zirbana_accounts::Observation;
+use zirbana_accounts::{Observation, Submission};
+use zirbana_provisioning::change::{Action, Key};
+use zirbana_provisioning::claim::{Shared, request};
+use zirbana_provisioning::journal::Provisioning;
+use zirbana_provisioning::reconciler::{Attempt, Reconciler, Repetition};
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
@@ -17,8 +21,7 @@ use zirbana_virtual_networks::{internet_access, networks};
 use super::provider_network::ProviderNetwork;
 use super::{Topology, allocated};
 use crate::DeploymentError;
-use crate::provisioning::{Provisioning, Steps, intent, submission};
-use crate::record::Deployed;
+use crate::record::{Deployed, provisioning};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,29 +65,31 @@ pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, 
     Ok(Some(InternetAccess { operators, desired, observed }))
 }
 
-pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Network, desired: &BTreeSet<IngressRule>, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
+pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Network, desired: &BTreeSet<IngressRule>, run: &Provisioning<Shared<'_, '_, Deployed>>) -> Result<bool, DeploymentError> {
     let target = OperationTarget::InternetAccess(vpc.declared.name.clone());
     let read = async || {
         let access = vpc.networks.internet_access(Some(instance), &vpc.spec, &vpc.owner).await?;
         Ok::<_, DeploymentError>(Some(Observation::new(&instance.id, &instance.identity, None, access.ready, access)))
     };
     let is_open = |found: Option<&Observation<internet_access::InternetAccess>>| found.is_some_and(|found| found.observed.matches(desired));
-    if run.state().journal().unsettled_for(&target, OperationAction::Apply).is_none() && is_open(read().await?.as_ref()) {
+    if run.journal.state().journal().unsettled_for(&target, OperationAction::Apply).is_none() && is_open(read().await?.as_ref()) {
         return Ok(true);
     }
-    let steps = Steps::of(
+    let rules = Reconciler::new(
+        Repetition::Conditional,
         async |_| read().await,
         |found, _| is_open(found),
-        async |_, request| Ok(submission(None, vpc.networks.enable_internet_access(instance, &vpc.spec, desired, &vpc.owner, request).await?)),
+        async |_, Attempt { request, .. }| Ok(Submission { id: None, operation: vpc.networks.enable_internet_access(instance, &vpc.spec, desired, &vpc.owner, request).await? }),
         async |operation| vpc.status(operation).await,
     );
-    let steps = Steps { intent: serde_json::to_value(desired)?, repeats: true, ..steps };
-    Ok(run.converge(&run.operation(&target, OperationAction::Apply), steps).await?.is_ready())
+    let (_, changed) = Reconciler { advances: true, ..rules }.converge(run, Key { address: target, action: Action::Update }, serde_json::to_value(desired)?.into()).await?;
+    Ok(changed.is_ready())
 }
 
 pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, network: &Name) -> Result<bool, DeploymentError> {
     let Some(vpc) = topology.open(topology.declared(network)?).await? else { return Ok(false) };
-    let Some(desired) = intent::<BTreeSet<IngressRule>>(claim.state(), id)? else { return Ok(false) };
+    let Some(entry) = claim.state().journal().get(id) else { return Ok(false) };
+    let desired = serde_path_to_error::deserialize::<_, BTreeSet<IngressRule>>(request(id, entry)?.intent.inputs)?;
     let instance = allocated(claim.state(), network, &vpc.target())?;
-    reconcile(&vpc, &instance, &desired, &mut Provisioning { claim, revision: id.revision, deadline: None }).await
+    reconcile(&vpc, &instance, &desired, &provisioning(claim, id.revision, None)).await
 }

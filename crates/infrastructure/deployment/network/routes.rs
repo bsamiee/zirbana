@@ -2,24 +2,31 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use itertools::Itertools;
+use serde_json::Value;
+use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::network::{StaticRoute, Subnet};
 use zirbana::reference::{Id, Kind};
+use zirbana_accounts::{Observation, Submission};
 use zirbana_compute::machines::NetworkAttachment;
+use zirbana_provisioning::change::{Action, Key};
+use zirbana_provisioning::claim::Shared;
+use zirbana_provisioning::journal::Provisioning;
+use zirbana_provisioning::reconciler::{Attempt, Reconciler, Repetition};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::Outcome;
 use zirbana_virtual_networks::nat_gateways::NatGateway;
-use zirbana_virtual_networks::routes::{Machine, NextHop, Route, RouteChange, RouteTable, Routes, TableIdentity};
+use zirbana_virtual_networks::routes::{Machine, NextHop, Route, RouteChange, RouteTable, Routes, TableAttachment, TableIdentity};
 
 use super::nat::{default_route, routes_through};
 use super::provider_network::ProviderNetwork;
-use super::{Network, Topology, keep, peering, refuse, segment, settled};
+use super::{Network, Topology, keep, peering, refuse, segment, sent, settled};
 use crate::DeploymentError;
-use crate::provisioning::{Provisioning, Steps, recorded, refused, sent, submission};
-use crate::record::{Allocation, Deployed};
+use crate::errors::refused;
+use crate::record::{Allocation, Deployed, provisioning, recorded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,17 +37,24 @@ pub(super) struct SubnetRoutes<'network> {
 }
 
 impl SubnetRoutes<'_> {
-    async fn reconcile(&self, run: &mut Provisioning<'_, '_>, environment: &Environment, subnet: &Subnet, peered: BTreeMap<IpNet, NextHop>, planned: &Network) -> Result<(), DeploymentError> {
+    async fn reconcile(
+        &self,
+        run: &Provisioning<Shared<'_, '_, Deployed>>,
+        environment: &Environment,
+        subnet: &Subnet,
+        peered: BTreeMap<IpNet, NextHop>,
+        planned: &Network,
+    ) -> Result<(), DeploymentError> {
         let mut desired = peered;
         for route in &subnet.routes {
-            let hop = next_hop(self.routes, environment, self.network, route, run.state()).await?;
+            let hop = next_hop(self.routes, environment, self.network, route, &run.journal.state()).await?;
             desired.insert(route.to, hop).is_none().ok_or_else(|| refuse(self.network, format!("static route {} conflicts with the declared peering", route.to)))?;
         }
         let stale = planned.retirements.get(&subnet.cidr).into_iter().flatten().copied().collect::<BTreeSet<_>>();
         let observed = self.routes.read().await?;
         if subnet.nat.is_some() {
             let target = OperationTarget::Nat { network: self.network.clone(), subnet: subnet.cidr };
-            let gateway = recorded::<NatGateway>(run.state(), &target)?.ok_or_else(|| refused(&target, "has no native gateway receipt"))?;
+            let gateway = recorded::<NatGateway>(&run.journal.state(), &target)?.ok_or_else(|| refused(&target, "has no native gateway receipt"))?;
             routes_through(&observed, &gateway)?.ok_or_else(|| refused(&target, "the default route no longer uses its native gateway"))?;
         }
         let expected = planned.routes.get(&subnet.cidr).cloned().unwrap_or_default();
@@ -67,59 +81,75 @@ impl SubnetRoutes<'_> {
         if attaches { self.attachment(run, environment, table.as_ref(), &subnet.machines).await.map(drop) } else { Ok(()) }
     }
 
-    async fn table(&self, run: &mut Provisioning<'_, '_>) -> Result<Option<TableIdentity>, DeploymentError> {
-        let steps = Steps::of(
-            async |_| Ok(self.routes.read().await?.managed),
-            |found: Option<&TableIdentity>, _| found.is_some_and(|table| table.ready),
-            async |_, request| Ok(sent(self.routes.create_table(request).await?)),
+    async fn table(&self, run: &Provisioning<Shared<'_, '_, Deployed>>) -> Result<Option<TableIdentity>, DeploymentError> {
+        let table = Reconciler::new(
+            Repetition::Owner,
+            async |_| Ok(self.routes.read().await?.managed.map(managed)),
+            |found, _| found.is_some_and(|table| table.ready),
+            async |_, Attempt { request, .. }| Ok::<_, DeploymentError>(sent(self.routes.create_table(request).await?, |created| Some(created.id))),
             async |operation| self.routes.status(operation).await,
         );
-        run.ensure((&OperationTarget::SubnetRouteTable { network: self.network.clone(), subnet: self.subnet }, OperationAction::Create, false), steps).await
+        let address = OperationTarget::SubnetRouteTable { network: self.network.clone(), subnet: self.subnet };
+        let found = table.ensure(run, Key { address, action: Action::Create }, Value::Null.into()).await?;
+        Ok(found.map(|found| found.observed))
     }
 
-    async fn attachment(&self, run: &mut Provisioning<'_, '_>, environment: &Environment, table: Option<&TableIdentity>, members: &[Id<{ Kind::Machine }>]) -> Result<bool, DeploymentError> {
-        let servers = run.state().contents.servers.clone();
-        let machines = members.iter().map(|member| machine(environment, &servers, member.name())).collect::<Result<Vec<_>, _>>()?;
-        let steps = Steps::of(
-            async |_| Ok(self.routes.attachment(&self.routes.read().await?, &machines).await?),
+    async fn attachment(
+        &self,
+        run: &Provisioning<Shared<'_, '_, Deployed>>,
+        environment: &Environment,
+        table: Option<&TableIdentity>,
+        members: &[Id<{ Kind::Machine }>],
+    ) -> Result<bool, DeploymentError> {
+        let state = run.journal.state();
+        let machines = members.iter().map(|member| machine(environment, &state.contents.servers, member.name())).collect::<Result<Vec<_>, _>>()?;
+        let attachment = Reconciler::new(
+            Repetition::Conditional,
+            async |_| Ok(self.routes.attachment(&self.routes.read().await?, &machines).await?.map(attached)),
             |found, _| found.is_some_and(|held| held.ready),
-            async |_, request| Ok(sent(self.routes.attach(table, &machines, request).await?)),
+            async |_, Attempt { request, .. }| Ok::<_, DeploymentError>(sent(self.routes.attach(table, &machines, request).await?, |held| Some(held.table))),
             async |operation| self.routes.status(operation).await,
         );
-        let target = OperationTarget::SubnetRouteAttachment { network: self.network.clone(), subnet: self.subnet };
-        Ok(run.ensure((&target, OperationAction::Attach, true), Steps { repeats: true, ..steps }).await?.is_some())
+        let address = OperationTarget::SubnetRouteAttachment { network: self.network.clone(), subnet: self.subnet };
+        let held = Reconciler { advances: true, replaces: true, ..attachment }.ensure(run, Key { address, action: Action::Attach }, Value::Null.into()).await?;
+        Ok(held.is_some())
     }
 
-    pub(super) async fn route(&self, run: &mut Provisioning<'_, '_>, destination: IpNet, hop: &NextHop, table: Option<&TableIdentity>) -> Result<bool, DeploymentError> {
-        let steps = Steps::of(
-            async |_| self.find(destination).await,
-            |found, _| found.is_some_and(|route| route.managed && route.ready && route.next_hop.as_ref() == Some(hop)),
-            async |found, request| self.update(table, RouteChange { destination, next_hop: Some(hop), previous: found }, request).await,
+    pub(super) async fn route(&self, run: &Provisioning<Shared<'_, '_, Deployed>>, destination: IpNet, hop: &NextHop, table: Option<&TableIdentity>) -> Result<bool, DeploymentError> {
+        let route = Reconciler::new(
+            Repetition::Conditional,
+            async |_| Ok(self.find(destination).await?.map(observed)),
+            |found, _| found.is_some_and(|route| route.observed.managed && route.ready && route.observed.next_hop.as_ref() == Some(hop)),
+            async |found, Attempt { request, .. }| self.update(table, RouteChange { destination, next_hop: Some(hop), previous: found.map(|found| &found.observed) }, request).await,
             async |operation| self.routes.status(operation).await,
         );
-        Ok(run.ensure((&self.target(destination), OperationAction::Create, true), Steps { repeats: true, ..steps }).await?.is_some())
+        let key = Key { address: self.target(destination), action: Action::Create };
+        let held = Reconciler { advances: true, replaces: true, ..route }.ensure(run, key, Value::Null.into()).await?;
+        Ok(held.is_some())
     }
 
-    pub(super) async fn withdraw(&self, run: &mut Provisioning<'_, '_>, destination: IpNet, table: Option<&TableIdentity>) -> Result<OperationId, DeploymentError> {
+    pub(super) async fn withdraw(&self, run: &Provisioning<Shared<'_, '_, Deployed>>, destination: IpNet, table: Option<&TableIdentity>) -> Result<Uuid, DeploymentError> {
         let target = self.target(destination);
-        let expected = recorded::<Route>(run.state(), &target)?;
-        let steps = Steps::of(
+        let expected = recorded::<Route>(&run.journal.state(), &target)?;
+        let removal = Reconciler::new(
+            Repetition::Conditional,
             async |_| {
                 let current = self.find(destination).await?;
                 let recorded = |found: &Route| expected.as_ref().is_some_and(|held| found.managed && (&found.id, &found.identity, &found.next_hop) == (&held.id, &held.identity, &held.next_hop));
-                current.as_ref().is_none_or(recorded).then_some(current).ok_or_else(|| refused(&target, "the route's recorded identity or next hop changed"))
+                current.as_ref().is_none_or(recorded).ok_or_else(|| refused(&target, "the route's recorded identity or next hop changed"))?;
+                Ok(current.map(observed))
             },
             |found, _| found.is_none(),
-            async |found, request| self.update(table, RouteChange { destination, next_hop: None, previous: found }, request).await,
+            async |found, Attempt { request, .. }| self.update(table, RouteChange { destination, next_hop: None, previous: found.map(|found| &found.observed) }, request).await,
             async |operation| self.routes.status(operation).await,
         );
-        run.retire(&target, Steps { repeats: true, ..steps }).await
+        Reconciler { advances: true, ..removal }.retire(run, target.clone(), Value::Null.into()).await
     }
 
-    async fn update(&self, table: Option<&TableIdentity>, change: RouteChange<'_>, request: uuid::Uuid) -> Result<zirbana_accounts::Submission, DeploymentError> {
+    async fn update(&self, table: Option<&TableIdentity>, change: RouteChange<'_>, request: Uuid) -> Result<Submission, DeploymentError> {
         Ok(match self.routes.update(table, change, request).await? {
-            Outcome::Ready(route) => submission(route.map(|route| route.id), None),
-            Outcome::Pending { resource, operation } => submission(resource, Some(operation)),
+            Outcome::Ready(route) => Submission { id: route.map(|route| route.id), operation: None },
+            Outcome::Pending { resource, operation } => Submission::new(resource, operation),
         })
     }
 
@@ -129,6 +159,12 @@ impl SubnetRoutes<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn managed(table: TableIdentity) -> Observation<TableIdentity> { Observation::new(table.id.clone(), table.identity.clone(), None, table.ready, table) }
+
+pub(super) fn attached(held: TableAttachment) -> Observation<TableAttachment> { Observation::new(held.table.clone(), held.identity.clone(), None, held.ready, held) }
+
+fn observed(route: Route) -> Observation<Route> { Observation::new(route.id.clone(), route.identity.clone(), None, route.ready, route) }
 
 pub(super) fn target(network: &Name, subnet: IpNet, destination: IpNet) -> OperationTarget { OperationTarget::SubnetRoute { network: network.clone(), subnet, destination } }
 
@@ -153,14 +189,14 @@ pub(super) async fn reconcile(
     topology: &Topology<'_>,
     planned: &BTreeMap<Name, Network>,
     attachments: &BTreeMap<Name, NetworkAttachment>,
-    run: &mut Provisioning<'_, '_>,
+    run: &Provisioning<Shared<'_, '_, Deployed>>,
 ) -> Result<(), DeploymentError> {
     let mut failures = Vec::new();
     for declared in &topology.environment.networks {
         let name = &declared.name;
         let Some(vpc) = topology.open(declared).await? else { continue };
         let report = planned.get(name).ok_or_else(|| refuse(name, "the plan has no observations for this network"))?;
-        let peered = if vpc.networks.routes_peerings() { peering::routes(topology.environment, declared, run.state()) } else { Ok(BTreeMap::new()) };
+        let peered = if vpc.networks.routes_peerings() { peering::routes(topology.environment, declared, &run.journal.state()) } else { Ok(BTreeMap::new()) };
         let Some(peered) = keep(&mut failures, name, peered)? else { continue };
         for subnet in &declared.subnets {
             let peered = if subnet.machines.is_empty() { BTreeMap::new() } else { peered.clone() };
@@ -168,7 +204,7 @@ pub(super) async fn reconcile(
                 continue;
             }
             let converged = async {
-                let (parent, actual) = segment(run.state(), name, subnet.cidr)?;
+                let (parent, actual) = segment(&run.journal.state(), name, subnet.cidr)?;
                 let attached = subnet.machines.iter().all(|machine| attachments.get(machine.name()).is_some_and(|value| value.network == parent.id && value.subnet == actual.id));
                 attached.ok_or_else(|| refuse(name, format!("subnet {} has a machine outside its native attachment", subnet.cidr)))?;
                 let routes = vpc.subnet(&parent, subnet).routes(&actual);
@@ -188,26 +224,26 @@ pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deploy
     let (parent, actual) = segment(claim.state(), network, prefix)?;
     let routes = vpc.subnet(&parent, subnet).routes(&actual);
     let hops = SubnetRoutes { network, subnet: prefix, routes: &routes };
-    let mut run = Provisioning { claim, revision: id.revision, deadline: None };
+    let run = provisioning(claim, id.revision, None);
     let table = routes.read().await?.managed;
     match (&id.target, id.action) {
         (OperationTarget::SubnetRoute { destination, .. }, OperationAction::Retire) => {
-            hops.withdraw(&mut run, *destination, table.as_ref()).await?;
-            Ok(run.state().journal().get(id).is_some_and(|entry| entry.outcome().is_some()))
+            hops.withdraw(&run, *destination, table.as_ref()).await?;
+            Ok(run.journal.state().journal().get(id).is_some_and(|entry| entry.outcome().is_some()))
         }
         (_, OperationAction::Retire) => Ok(false),
-        (OperationTarget::SubnetRouteTable { .. }, _) => Ok(hops.table(&mut run).await?.is_some()),
-        (OperationTarget::SubnetRouteAttachment { .. }, _) => hops.attachment(&mut run, topology.environment, table.as_ref(), &subnet.machines).await,
+        (OperationTarget::SubnetRouteTable { .. }, _) => Ok(hops.table(&run).await?.is_some()),
+        (OperationTarget::SubnetRouteAttachment { .. }, _) => hops.attachment(&run, topology.environment, table.as_ref(), &subnet.machines).await,
         (OperationTarget::SubnetRoute { destination, .. }, _) => {
             let hop = match subnet.routes.iter().find(|route| route.to == *destination) {
-                Some(route) => Some(next_hop(&routes, topology.environment, network, route, run.state()).await?),
+                Some(route) => Some(next_hop(&routes, topology.environment, network, route, &run.journal.state()).await?),
                 None if subnet.nat.is_some() && *destination == default_route() =>
-                    recorded::<NatGateway>(run.state(), &OperationTarget::Nat { network: network.clone(), subnet: prefix })?.map(|gateway| NextHop::NatGateway(gateway.id)),
-                None if vpc.networks.routes_peerings() && !subnet.machines.is_empty() => peering::routes(topology.environment, declared, run.state())?.remove(destination),
+                    recorded::<NatGateway>(&run.journal.state(), &OperationTarget::Nat { network: network.clone(), subnet: prefix })?.map(|gateway| NextHop::NatGateway(gateway.id)),
+                None if vpc.networks.routes_peerings() && !subnet.machines.is_empty() => peering::routes(topology.environment, declared, &run.journal.state())?.remove(destination),
                 None => None,
             };
             match hop {
-                Some(hop) => hops.route(&mut run, *destination, &hop, table.as_ref()).await,
+                Some(hop) => hops.route(&run, *destination, &hop, table.as_ref()).await,
                 None => Ok(false),
             }
         }
