@@ -1,6 +1,6 @@
 use core::error::Error;
 use core::time::Duration;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use redis::{AsyncTypedCommands, Client, ConnectionAddr, IntoConnectionInfo, Redi
 use secrecy::ExposeSecret;
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use tiny_http::{Method, Response, Server};
+use tiny_http::{Method, Server};
 use tokio::process::Command;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
@@ -97,13 +97,15 @@ impl Trial {
         let requests = Arc::clone(&peer);
         let answering = spawn_blocking(move || {
             requests.incoming_requests().try_for_each(|request| {
-                let answer = match (request.method(), request.url().split('?').next().and_then(|path| path.rsplit('/').next())) {
-                    (Method::Get, Some("info")) => Response::from_string(info.as_str()),
-                    (Method::Get, Some("volumes")) => Response::from_string(volumes.as_str()),
-                    (Method::Get, Some("networks" | "json")) => Response::from_string("[]"),
-                    _ => Response::from_string("").with_status_code(501),
+                let (status, body) = match (request.method(), request.url().split('?').next().and_then(|path| path.rsplit('/').next())) {
+                    (Method::Get, Some("info")) => (200, info.as_str()),
+                    (Method::Get, Some("volumes")) => (200, volumes.as_str()),
+                    (Method::Get, Some("networks" | "json")) => (200, "[]"),
+                    _ => (501, ""),
                 };
-                request.respond(answer)
+                let mut answer = request.into_writer();
+                write!(answer, "HTTP/1.1 {status} \r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+                answer.flush()
             })
         });
         let pruned = self.run(self.home.path(), "prune", &self.alias).await;

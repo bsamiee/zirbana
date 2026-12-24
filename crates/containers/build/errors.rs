@@ -16,12 +16,20 @@ pub enum BuildError {
     Source(#[from] SourceError),
     #[error(transparent)]
     Ecosystem(#[from] EcosystemError),
-    #[error("BuildKit failed to build `{name}`{}", fmt::from_fn(|out| if output.is_empty() { Ok(()) } else { write!(out, "\n{output}") }))]
-    Solve { name: String, output: Box<str>, source: Box<tonic::Status> },
-    #[error("the connection to BuildKit ended before `{name}` was built")]
-    Connection { name: String, source: hyper::Error },
+    #[error("BuildKit failed to build `{name}`{}{}{output}", fmt::from_fn(|out| step.iter().try_for_each(|step| write!(out, " at {step}"))), if output.is_empty() { "" } else { "\n" })]
+    Solve { name: String, step: Option<String>, output: Box<str>, source: Box<tonic::Status> },
+    #[error("could not connect to BuildKit")]
+    Connection(#[from] hyper::Error),
+    #[error("BuildKit did not list its workers")]
+    Workers(#[source] Box<tonic::Status>),
     #[error("BuildKit reported no image digest for `{name}`")]
     NoDigest { name: String },
+    #[error("no builder runs {platform}, and the registry holds no build for it")]
+    Unoffered { platform: String },
+    #[error("`{image}` has no capture of its build")]
+    Uncaptured { image: String },
+    #[error("the build reads the secret `{name}`, which its caller does not supply")]
+    Secret { name: String },
     #[error(transparent)]
     Registry(#[from] RegistryError),
     #[error(transparent)]

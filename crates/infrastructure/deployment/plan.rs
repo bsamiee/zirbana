@@ -16,7 +16,6 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 pub use saved::Executable;
 use schemars::JsonSchema;
-use secrecy::SecretString;
 use serde_with::DeserializeFromStr;
 use validated::Validated;
 use zirbana::app::process::{Restart, Start, Supervision};
@@ -38,11 +37,11 @@ use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::Hosting;
-use zirbana_registry::PinnedImage;
+use zirbana_registry::{Client, PinnedImage};
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
-use crate::application::image::{BuildInput, registry_client};
+use crate::application::image::BuildInput;
 use crate::containers::{declared, expiry};
 use crate::development::cleanup::{self, Installation};
 use crate::development::guest;
@@ -332,10 +331,10 @@ async fn observe<'project>(
         })
         .collect::<BTreeMap<_, _>>();
     let references = iter::chain(placement.resources.containers.iter().map(|container| &container.image), apps.values().copied());
-    let registry = registry_client(held.docker_auth_config.as_ref())?;
+    let registry = Client::new(host.registries(held.docker_auth_config.as_ref()))?;
     let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
         inventory(document, named, &placement, &accounts, bound, missing),
-        registry.inspect_all(references, bound),
+        registry.inspect_all(references),
         crate::remote::access(document, named, host, &held, &accounts, &named.machines, bound),
         SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );
@@ -561,11 +560,9 @@ pub(crate) async fn container_plan(
     let deadlines = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect::<BTreeMap<_, _>>();
     let has_expired = |container: &Container<Supervision<Start, Restart, NonZero<u16>>>| expired.get(&project.container_name(container.id.name())).is_some_and(|file| read.contains_key(file));
     let pending = containers.iter().filter(|container| !has_expired(container)).collect::<Vec<_>>();
-    let answers = OptionFuture::from(
-        (resolved.is_none() && !pending.is_empty()).then(|| resolve_images((docker, &daemon.platform), pending.iter().map(|container| &container.image), host.auth_config.as_ref(), bound)),
-    )
-    .await
-    .transpose()?;
+    let answers = OptionFuture::from((resolved.is_none() && !pending.is_empty()).then(|| resolve_images((docker, &daemon.platform), pending.iter().map(|container| &container.image), host, bound)))
+        .await
+        .transpose()?;
     let now = Timestamp::now();
     let (wanted, acquired): (Vec<_>, Vec<_>) = pending
         .iter()
@@ -619,17 +616,16 @@ async fn read_deadlines(host: &zirbana_docker::Host, files: BTreeSet<&PathBuf>, 
 pub(crate) async fn resolve_images<'read>(
     (docker, platform): (&Docker, &Platform),
     references: impl IntoIterator<Item = &'read Reference>,
-    held: Option<&SecretString>,
+    host: &Host,
     bound: NonZero<usize>,
 ) -> Result<HashMap<&'read Reference, PinnedImage>, DeploymentError> {
-    let registry = registry_client(held)?;
+    let registry = Client::new(host.registries(None))?;
     let (mut images, missing): (HashMap<_, _>, Vec<_>) = stream::iter(references.into_iter().unique())
         .map(async |reference| {
             if reference.digest().is_some() {
-                let mut pinned = PinnedImage::parse(&reference.whole())?;
+                let pinned = PinnedImage::parse(&reference.whole())?;
                 if docker.image(&pinned.reference, Some(platform)).await?.is_some_and(|image| image.has_digest(&pinned.digest)) {
-                    pinned.credential = registry.credential(reference).ok().flatten();
-                    return Ok(Either::Left((reference, pinned)));
+                    return Ok(Either::Left((reference, pinned.with_credentials(registry.credentials()).await?)));
                 }
             }
             Ok::<_, DeploymentError>(Either::Right(reference))
@@ -640,7 +636,7 @@ pub(crate) async fn resolve_images<'read>(
         .into_iter()
         .partition_map(core::convert::identity);
     let (resolved, failures): (Vec<_>, Vec<_>) =
-        registry.inspect_all(missing, bound).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
+        registry.inspect_all(missing).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
             Ok(found) => Either::Left((reference, found.image)),
             Err(error) => Either::Right(error),
         });
