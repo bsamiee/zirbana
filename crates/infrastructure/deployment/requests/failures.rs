@@ -8,11 +8,13 @@ use zirbana_configuration::ProjectError;
 use zirbana_docker::DockerError;
 use zirbana_leases::LeaseError;
 use zirbana_machine::MachineError;
+use zirbana_monitoring::storage::WebhookError;
 use zirbana_object_storage::StorageError;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
+use zirbana_telemetry::storage::StoreError;
 use zirbana_terminal::TerminalError;
 
 use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Unlock};
@@ -99,11 +101,12 @@ impl DeploymentError {
                 _ => FailureClass::Refused,
             },
             Self::Delivery(error) => delivery(error),
-            Self::Webhook(status) => Some(*status).into(),
+            Self::Notification { source: WebhookError::Status(status), .. } => Some(*status).into(),
             Self::Store(error) => state(error),
             Self::Repository(RepositoryError::Storage(source)) | Self::ObjectStorage(source) => storage(source),
             Self::Configuration(ProjectError::Unread { source, .. }) => source.as_ref().into(),
-            Self::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
+            Self::Telemetry(StoreError::Query(_))
+            | Self::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
             | Self::Image(BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. }) => FailureClass::Refused,
             Self::Docker(source) => docker(source),
             Self::Registry(source) => registry(source),
@@ -128,17 +131,16 @@ impl DeploymentError {
             | Self::Machine(_)
             | Self::Elapsed { .. }
             | Self::Export(_)
-            | Self::Http(_)
             | Self::IncompleteBackup
             | Self::MissingReceiver { .. }
-            | Self::Monitoring(_)
             | Self::PartialPlan(_)
             | Self::Postgres(_)
             | Self::Private(_)
             | Self::Queues { .. }
             | Self::Regroup
             | Self::ProbeUnavailable
-            | Self::RejectedMetrics { .. }
+            | Self::Notification { .. }
+            | Self::RefusedBatch(_)
             | Self::Repository(_)
             | Self::ReverseProxy(_)
             | Self::Service(_)

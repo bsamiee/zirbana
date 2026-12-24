@@ -10,8 +10,8 @@ use zirbana::app::process::Ready;
 use zirbana::quantities::{Duration, Size};
 use zirbana_deployment::host::STARTED;
 use zirbana_deployment::requests::{
-    Adopt, Apply, BackupCreate, BackupList, BackupTest, Connect, Cost, Daemon, Delivery, Destroy, Exec, Generate, History, Inspect, Logs, Metrics, Objective, Plan, Probe, Query, ReleaseImport,
-    Repair, Request, Review, Revisions, Rollback, Unlock,
+    Adopt, Apply, BackupCreate, BackupList, BackupTest, Connect, Cost, Daemon, Delivery, Destroy, Exec, Generate, Inspect, Logs, Metrics, Objective, Plan, Probe, Query, ReleaseImport, Repair,
+    Request, Retention, Review, Revisions, Rollback, Unlock,
 };
 use zirbana_deployment::worker;
 use zirbana_telemetry::receive::Limits;
@@ -147,7 +147,7 @@ pub(crate) enum Backup {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Telemetry {
     #[command(about = Query::ABOUT)]
-    Query(Report<Query>),
+    Query(Box<Report<Query>>),
     #[command(about = Probe::ABOUT)]
     Probe(Box<Report<Probe>>),
     #[command(about = Objective::ABOUT)]
@@ -156,19 +156,21 @@ pub(crate) enum Telemetry {
     Serve(Serve),
     #[command(about = ReleaseImport::ABOUT)]
     Releases(Report<ReleaseImport>),
+    #[command(about = Retention::ABOUT)]
+    Retention(Report<Retention>),
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct Serve {
-    #[command(flatten)]
-    pub(crate) history: History,
+    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
+    pub(crate) history: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:4318")]
     pub(crate) bind: SocketAddr,
     #[arg(long, default_value_t = Limits::default().body_bytes, value_parser = body_size, help = "Maximum encoded and decoded OTLP body size")]
     pub(crate) request_bytes: NonZero<u32>,
     #[arg(long, default_value_t = Limits::default().requests, help = "Maximum concurrent ingestion and query requests")]
     pub(crate) in_flight: NonZero<u16>,
-    #[arg(long, help = "Time for one exporter to send its request body")]
+    #[arg(long, help = "Time to receive and store one request")]
     pub(crate) request_timeout: Option<Duration>,
     #[command(flatten)]
     pub(crate) format: Format,

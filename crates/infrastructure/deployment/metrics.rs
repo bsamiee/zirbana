@@ -77,8 +77,10 @@ impl Collection {
     #[must_use]
     pub fn has_failures(&self) -> bool {
         let machine = |sample: &MachineSample| sample.containers.as_ref().map_or(true, ContainerSamples::has_failures) || matches!(sample.host, Some(Err(_)));
-        self.machines.values().any(machine) || self.prometheus.iter().any(|sample| sample.outcome.is_err())
+        self.machines.values().any(machine) || self.prometheus.iter().any(|sample| sample.outcome.is_err() || !sample.refused.is_empty())
     }
+
+    pub(crate) fn subject(&self) -> String { format!("{}/{}", self.namespace, self.environment) }
 
     #[must_use]
     pub fn batch(&self) -> Batch {
@@ -137,9 +139,12 @@ impl fmt::Display for Collection {
                 Err(error) => writeln!(out, "host metrics failed: {}", Report::new(error)),
             })
         })?;
-        self.prometheus.iter().try_for_each(|EndpointSample { service, endpoint, outcome }| match outcome {
-            Ok(_) => writeln!(out, "Prometheus {service} at {endpoint}"),
-            Err(error) => writeln!(out, "Prometheus {service} at {endpoint} failed: {}", Report::new(error)),
+        self.prometheus.iter().try_for_each(|EndpointSample { service, endpoint, outcome, refused }| {
+            match outcome {
+                Ok(_) => writeln!(out, "Prometheus {service} at {endpoint}"),
+                Err(error) => writeln!(out, "Prometheus {service} at {endpoint} failed: {}", Report::new(error)),
+            }?;
+            refused.iter().try_for_each(|error| writeln!(out, "  {}", Report::new(error)))
         })
     }
 }

@@ -4,9 +4,7 @@ use std::error::Report;
 use std::io;
 
 use itertools::Itertools;
-use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use reqwest::StatusCode;
 use tokio::time::error::Elapsed;
 use validated::Validated;
 use zirbana::app::process::Signal;
@@ -25,6 +23,8 @@ use zirbana_jobs::JobsError;
 use zirbana_leases::LeaseError;
 use zirbana_lima::LimaError;
 use zirbana_machine::docker::GROUP;
+use zirbana_monitoring::alerts::AlertIdentity;
+use zirbana_monitoring::storage::WebhookError;
 use zirbana_object_storage::StorageError;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
@@ -33,6 +33,7 @@ use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_state::StateFailure;
+use zirbana_telemetry::storage::RefusedBatch;
 use zirbana_valkey::ValkeyError;
 
 use crate::accounts::AccountError;
@@ -174,21 +175,15 @@ pub enum DeploymentError {
     #[error(transparent)]
     Telemetry(#[from] zirbana_telemetry::storage::StoreError),
     #[error(transparent)]
-    Monitoring(#[from] zirbana_monitoring::storage::StoreError),
-    #[error(transparent)]
     MonitoringSetting(#[from] zirbana_monitoring::InvalidSetting),
     #[error(transparent)]
     Export(#[from] zirbana_telemetry::export::DeliveryError),
-    #[error(transparent)]
-    Http(#[from] reqwest::Error),
-    #[error("objective end {through} is later than its evaluation at {evaluated_at}")]
-    Period { through: Timestamp, evaluated_at: Timestamp },
-    #[error("the endpoint did not meet its HTTP availability expectation")]
+    #[error("the endpoint did not answer as the probe expects")]
     ProbeUnavailable,
-    #[error("the availability webhook returned HTTP {0}")]
-    Webhook(StatusCode),
-    #[error("OTLP receiver rejected {points} measurements: {message}")]
-    RejectedMetrics { points: u64, message: String },
+    #[error("deliver the {} alert", alert.rule)]
+    Notification { alert: Box<AlertIdentity>, source: WebhookError },
+    #[error("the collector refused {} records of {}: {}", _0.records, _0.signal, _0.reason)]
+    RefusedBatch(RefusedBatch),
     #[error("metrics deadline elapsed while attempting to {operation}")]
     Elapsed { operation: &'static str, source: Elapsed },
     #[error(transparent)]

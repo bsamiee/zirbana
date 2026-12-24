@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use core::time::Duration;
 use std::io;
 
@@ -8,7 +7,6 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use opentelemetry_proto::tonic::metrics::v1::{Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use tiny_http::Header;
-use zirbana_telemetry::storage::Retention;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -43,5 +41,3 @@ pub(crate) fn gauge(service: &str, points: impl IntoIterator<Item = (u64, i64)>)
         }],
     }
 }
-
-pub(crate) const fn retention() -> Retention { Retention { age: Duration::from_secs(60), batches: NonZero::<u32>::MAX, bytes: NonZero::<u64>::MAX } }
