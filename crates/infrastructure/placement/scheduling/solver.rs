@@ -79,14 +79,9 @@ impl<'model> Program<'model> {
             }
             error => error,
         })?;
-        let placed = self.slots.iter().filter_map(|slot| {
-            let copies = solution.var_value(slot.count).round().to_u32().filter(|copies| (1..=slot.most).contains(copies))?;
-            Some((&slot.demand.workload, (slot.demand, [(slot.machine.clone(), usize::try_from(copies).ok()?)])))
-        });
-        let placed = placed.chunk_by(|(workload, _)| *workload);
-        let demands = placed.into_iter().filter_map(|(_, slots)| {
-            let (demands, hosts): (Vec<_>, Vec<_>) = slots.map(|(_, slot)| slot).unzip();
-            Some(demands.first().copied()?.clone().assigned(hosts.into_iter().flatten()))
+        let demands = self.slots.chunk_by(|left, right| left.demand.workload == right.demand.workload).filter_map(|slots| {
+            let hosts = slots.iter().filter_map(|slot| Some((slot.machine.clone(), solution.var_value(slot.count).round().to_usize().filter(|copies| *copies > 0)?)));
+            Some(slots.first()?.demand.clone().assigned(hosts))
         });
         Ok((demands.collect(), termination))
     }

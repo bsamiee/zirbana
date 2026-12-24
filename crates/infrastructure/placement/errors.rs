@@ -46,7 +46,7 @@ impl PlanError {
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum PlacementConflict {
-    #[display("nothing here is declared as {_0}")]
+    #[display("{_0} is not declared here")]
     Unknown(Address),
     #[display("{_0}, which the change removes")]
     Stranded(Link),

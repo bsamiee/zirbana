@@ -95,7 +95,7 @@ fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
     assert_eq!(hosted, [(ServiceKind::ObjectStorage, &HostedService::CloudflareR2)]);
     for (source, destination, address) in [(&web, &storage, Ipv4Addr::new(10, 30, 1, 8)), (&storage, &web, Ipv4Addr::new(10, 30, 1, 7))] {
         let paths = placement
-            .paths()
+            .paths
             .between(source, destination)
             .iter()
             .map(|path| (path.network.as_ref().map(Name::as_ref), path.source.to_string(), path.destination.to_string(), path.kind.as_ref(), path.observed));

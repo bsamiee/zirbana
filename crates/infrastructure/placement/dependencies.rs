@@ -1,9 +1,7 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use petgraph::Direction::Incoming;
-use petgraph::algo::tarjan_scc;
-use petgraph::graphmap::DiGraphMap;
 use serde::Serialize;
 use zirbana::app::App;
 use zirbana::daemon::OUTBOX_RELAY;
@@ -122,18 +120,18 @@ impl Dependencies {
 
     #[must_use]
     pub fn waves(&self) -> Vec<Vec<Id<{ Kind::App }>>> {
-        let mut graph = DiGraphMap::<_, ()>::from_edges(self.calls().map(|(app, called)| (&called.app, app)));
-        self.links.iter().filter(|link| link.relation == Relation::Runs).for_each(|link| {
-            if let Address::App(app) = &link.from {
-                graph.add_node(app);
-            }
+        let apps = self.roots.iter().filter_map(|root| match root {
+            Address::App(app) => Some(app),
+            _ => None,
         });
-        let layers = tarjan_scc(&graph).into_iter().rev().flatten().scan(BTreeMap::new(), |depths, app| {
-            let depth = graph.neighbors_directed(app, Incoming).filter_map(|producer| depths.get(producer).map(|depth: &usize| depth + 1)).max().unwrap_or_default();
-            depths.insert(app, depth);
-            Some((depth, [app.clone()]))
+        let mut waiting = apps.collect::<BTreeSet<_>>();
+        let waves = iter::from_fn(|| {
+            let ready = waiting.iter().copied().filter(|app| !self.producers(app).any(|called| waiting.contains(&called.app))).collect::<BTreeSet<_>>();
+            let wave = if ready.is_empty() { waiting.clone() } else { ready };
+            waiting.retain(|app| !wave.contains(app));
+            (!wave.is_empty()).then(|| wave.into_iter().cloned().collect())
         });
-        grouped::<_, _, Vec<_>>(layers).into_values().collect()
+        waves.collect()
     }
 
     #[must_use]

@@ -472,7 +472,7 @@ impl Plan {
             images,
             inventory: Box::new(inventory),
             ingress: environment.ingress.clone().map(Box::new),
-            private_paths: placement.paths().clone(),
+            private_paths: placement.paths.clone(),
             basis: None,
             source_tree: None,
             schemas: Vec::new(),

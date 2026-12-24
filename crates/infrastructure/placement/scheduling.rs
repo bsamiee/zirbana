@@ -166,7 +166,7 @@ impl Schedule {
         routes.retain(|routed| target(routed).is_none_or(|workload| workloads.get(&workload).is_some()));
         dependencies.links.extend(workloads.demands().flat_map(|demand| demand.hosts().map(|(machine, _)| Link::new(&demand.workload, Relation::RunsOn, machine))));
         let (selection, paths) = (dependencies.select(change, &self.evidence)?, self.paths.clone().selected(&workloads.connections().collect()));
-        Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), paths, workloads, termination })
+        Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), paths, termination, workloads })
     }
 }
 

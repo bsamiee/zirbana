@@ -36,20 +36,12 @@ pub struct Placement<Machines = Id<{ Kind::Machine }>, Processes = NEBTreeMap<Id
     pub dependencies: Dependencies,
     pub selection: Selection,
     pub refused: BTreeMap<Address, NEVec<PlacementConflict>>,
-    pub(crate) paths: Routes,
+    pub paths: Routes,
+    pub termination: Option<TerminationReason>,
     pub(crate) workloads: Workloads,
-    pub(crate) termination: Option<TerminationReason>,
-}
-
-impl<Machines, Processes> Placement<Machines, Processes> {
-    #[must_use]
-    pub const fn paths(&self) -> &Routes { &self.paths }
 }
 
 impl Placement {
-    #[must_use]
-    pub const fn termination(&self) -> Option<TerminationReason> { self.termination }
-
     #[must_use]
     pub fn path(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Option<&PrivatePath> { self.paths.between(source, destination).first() }
 
@@ -105,7 +97,7 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     let entered = routes.iter().filter_map(|routed| Some(Link::new(&routed.address.fqdn, Relation::RunsOn, ingress.as_ref()?)));
     dependencies.links.extend(answered.chain(entered));
     let (selection, refused, paths, workloads) = (Selection::default(), BTreeMap::new(), Routes::default(), Workloads::default());
-    Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused, paths, workloads, termination: None })
+    Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused, paths, termination: None, workloads })
 }
 
 fn routes(document: &Document, environment: &Environment) -> (Vec<AddressedRoute>, Vec<Refusal>) {

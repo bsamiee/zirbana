@@ -1,71 +1,90 @@
 # [PLACEMENT]
 
-`zirbana-placement` resolves a Zirbana definition to service instances, connections and machines. It assigns a whole environment, or changes selected apps and leaves their neighbors in place.
+`zirbana-placement` resolves a Zirbana definition to service instances, connections and machines. It places a whole environment or one app in it, and names what a change covers, needs and affects.
 
-## [01]-[SELECT_AND_PLACE]
+## [01]-[DEPLOY_ONE_APP]
 
-Deploy one app out of an environment. `Evidence` holds what the caller observed on its machines.
+State what changes and what you observed. `placed` reads the definition alone, so its result can tell you which machines to observe.
 
 ```rust
 use microlp::SolveOptions;
-use nonempty_collections::NEBTreeSet;
+use nonempty_collections::nebts;
 use zirbana::reference::{Id, Kind};
 use zirbana::{Document, Environment};
 use zirbana_placement::PlanError;
-use zirbana_placement::placement::placed;
+use zirbana_placement::address::Address;
+use zirbana_placement::placement::{Placement, placed};
 use zirbana_placement::scheduling::Evidence;
-use zirbana_placement::selection::{Operation, Role};
+use zirbana_placement::selection::Change;
 
-fn deploy(document: &Document, environment: &Environment, app: Id<{ Kind::App }>, evidence: Evidence) -> Result<Vec<String>, PlanError> {
-    let apps = NEBTreeSet::new(app);
+fn deploy(document: &Document, environment: &Environment, app: &Id<{ Kind::App }>, evidence: Evidence) -> Result<Placement, PlanError> {
     let candidates = placed(document, environment).map_err(PlanError::Refused)?;
-    let selection = candidates.dependencies(document).select(&apps, Operation::Deploy)?;
-    let placement = candidates.schedule(document, environment, evidence, Some(&selection))?.solve(SolveOptions::default())?;
-    let selection = placement.dependencies(document).select(&apps, Operation::Deploy)?;
-    println!("{selection}");
-    let started = placement.processes.iter().filter(|run| selection.role(run.process.clone()) == Some(Role::Included));
-    Ok(started.flat_map(|run| run.on.iter().map(|(machine, copies)| format!("{machine} runs {copies} of {}", run.process))).collect())
+    let change = Change { chosen: Some(nebts![Address::from(app)]), removed: false };
+    let placement = candidates.schedule(document, environment, change, evidence).solve(SolveOptions::default())?;
+    println!("{}", placement.selection);
+    Ok(placement)
 }
 ```
 
-Pass `None` in place of the selection to assign every workload of the environment.
+Printed for `app:shop`, whose database shares the server `main` with other apps, before any of them ran:
+
+```text
+included app:shop: chosen
+included process `web` of `app:shop`: app:shop runs process `web` of `app:shop`
+included instance:main: absent, shop.db needs instance:main
+included shop.db: app:shop needs shop.db
+required machine:web: process `web` of `app:shop` runs on machine:web, instance:main runs on machine:web
+```
+
+`solve` can run on a blocking thread, because `Schedule` borrows nothing.
 
 ## [02]-[SELECTIONS]
 
-`Dependencies` links each app to its processes, tasks, databases, buckets, queues, streams, routes, daemons, instances and machines, and to the processes it calls in other apps. `select` gives each address one role and the links that explain it.
+Everything outside `Change::chosen` stays as it is, so the addresses you name decide how far a change goes.
 
-| [INDEX] | [ROLE]     | [MEANING]                                                               |
-| :-----: | :--------- | :---------------------------------------------------------------------- |
-|  [01]   | `Included` | Operation creates, changes or removes it                                |
-|  [02]   | `Required` | Must be present, and stays as it is                                     |
-|  [03]   | `Affected` | Belongs to another app that calls, sends to or shares a part of the app |
+| [INDEX] | [CHOSEN]                         | [CHANGE]                                                             |
+| :-----: | :------------------------------- | :------------------------------------------------------------------- |
+|  [01]   | App                              | Processes, tasks, routes, and resources and instances it alone holds |
+|  [02]   | Process                          | Resize, restart or roll back, with tasks and resources left alone    |
+|  [03]   | Container, daemon, instance      | That workload                                                        |
+|  [04]   | `None`                           | Whole environment                                                    |
+|  [05]   | App with `removed`               | Processes, tasks, routes and caches. Stored data stays               |
+|  [06]   | App and database, with `removed` | Data as well                                                         |
 
-| [INDEX] | [OPERATION]          | [INCLUDED]                                                                     |
-| :-----: | :------------------- | :----------------------------------------------------------------------------- |
-|  [01]   | `Deploy`             | Processes, tasks and routes, with the resources and machines no other app uses |
-|  [02]   | `Resize`, `RollBack` | Continuous processes and routes                                                |
-|  [03]   | `Remove`             | Processes, tasks, routes and caches                                            |
+`Placement::selection` gives each address one role and the reasons for it.
 
-- Shared instances are `Required`, and the other apps they serve are `Affected`
-- Senders to a queue are consumers of the app that receives it
-- `Remove` keeps databases, buckets, key-value data, declared instances and machines under `Reason::Retained` or their links
-- `Remove` returns `PlanError::Stranded` while an app outside the selection calls the removed app or sends to its queue
-- Select an app from the document that declares it. Use the recorded document to remove an app the current one lacks
-- `resources::resolved` computes what one computer runs from `local`, and its `dependencies` answer the same questions
+| [INDEX] | [ROLE]     | [MEANING]                                                                |
+| :-----: | :--------- | :----------------------------------------------------------------------- |
+|  [01]   | `Included` | Change creates, alters or removes it                                     |
+|  [02]   | `Required` | Must be present, and stays as it is                                      |
+|  [03]   | `Affected` | Outside the change, and uses something the change or its server includes |
+
+Whatever a change needs and `Evidence` does not list is created with it, under `Reason::Absent`.
+
+- Absent shared instances start with the shares the change needs. Other apps on them stay out of the selection
+- Absent named queues bring the receiver's database, and leave the receiver out
+- Absent producers bring their whole app, because a process needs its tasks and resources first
+- Stopped producers refuse the change while their app runs, because deploying that app would replace its version
+- Outbox relays and storage proxies are included with any share or instance they serve, because they hold its configuration
+- Running PostgreSQL instances are included when an extension needs a library that `Evidence::installed` lacks. The restart affects their other apps
+- Machines are included while `Evidence::allocating` names them, and required once they exist
+
+Removal is refused with `PlacementConflict::Stranded` while anything outside the change uses a removed address, senders to a removed app's queue included. `resources::resolved` computes what one computer runs, and its `dependencies` answer the same questions through `Dependencies::select`.
 
 ## [03]-[ASSIGNMENT]
 
-Unselected workloads keep the machines `Evidence` finds them on. They hold their processors, memory, accelerators and ports, and a selected app must stay reachable from the machines of its callers.
+Workloads outside the change keep the machines `Evidence` finds them on. They hold their processors, memory, accelerators and ports, and a changed app must stay reachable from its callers.
 
-- `Evidence::running` names each workload on a machine. `Evidence::retained` names the machine that stores an instance's data
-- `PlacementConflict::Absent` names a required workload that `Evidence` does not find
-- `Limits::disk_bytes` is the space left to write, which excludes what neighbors store
+- `Evidence::running` counts copies per machine, and `Evidence::present` lists what has no machine (databases, hosted instances)
+- `Evidence::retained` names the machine that stores an instance's data
+- Resources of an app with a running process count as present
+- `Placement::refused` holds each chosen address that has no place, with its conflicts. `solve` places the others, and fails when none fits
 - `Schedule::eligibility` states for each machine how many copies of a workload fit, or what it lacks
 - `Placement::termination` is set where the solver stopped before it proved the best assignment
 - `Placement::admit` compares a placement with newer evidence and returns its private paths
+- `Placement::dependencies` orders app starts with `waves`
+- `Limits::disk_bytes` is the space left to write, which excludes what neighbors store
 - Solver units are at most a millionth of a machine's capacity. An assignment within one unit per workload of a full machine can be refused
-
-`PlanError::Refused` holds faults of the definition and `PlanError::Conflicts` those of the machines.
 
 ## [04]-[SERVICES]
 
