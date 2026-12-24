@@ -2,17 +2,16 @@
 
 pub mod claim;
 pub mod encryption;
-mod environment;
-pub mod environments;
+pub mod environment;
 pub mod errors;
 pub mod records;
 pub mod store;
 
 pub use claim::{Claim, Holder, Scope};
 pub use encryption::{Readers, StateKey};
-pub use environments::Environments;
+pub use environment::{Environment, Inspection};
 pub use errors::StateFailure;
-pub use records::{Model, Snapshot};
+pub use records::{Address, Snapshot, Value};
 #[cfg(feature = "postgres")]
 pub use store::Postgres;
 pub use store::{Files, Store};
