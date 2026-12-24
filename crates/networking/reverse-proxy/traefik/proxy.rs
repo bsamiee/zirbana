@@ -3,11 +3,11 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use backon::{BackoffBuilder, ExponentialBuilder};
+use backon::{ExponentialBuilder, Retryable};
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 use super::certificates::Certificate;
 use super::configuration::{Http, Router};
@@ -117,21 +117,14 @@ impl<H: Host> Proxy<H> {
 
     async fn until<T>(&self, within: Duration, observe: impl AsyncFn() -> Result<Option<T>, H::Error>) -> Result<Option<T>, H::Error> {
         let deadline = Instant::now() + within;
-        let mut pauses = ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(Duration::from_secs(1)).without_max_times().build();
-        let mut failure = None;
-        loop {
-            match timeout_at(deadline.max(Instant::now() + Duration::from_secs(1)), observe()).await {
-                Ok(Ok(Some(found))) => return Ok(Some(found)),
-                Ok(Ok(None)) => failure = None,
-                Ok(Err(error)) => failure = Some(error),
-                Err(_) => {}
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return failure.map_or(Ok(None), Err);
-            }
-            sleep(pauses.next().unwrap_or_default().min(remaining)).await;
-        }
+        let attempt = async || match timeout_at(deadline.max(Instant::now() + Duration::from_secs(1)), observe()).await {
+            Ok(Ok(Some(found))) => Ok(found),
+            Ok(Ok(None)) | Err(_) => Err(None),
+            Ok(Err(error)) => Err(Some(error)),
+        };
+        let waits = ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(Duration::from_secs(1)).without_max_times();
+        let observed = attempt.retry(waits).adjust(|_, wait| wait.filter(|wait| Instant::now() + *wait < deadline)).await;
+        observed.map_or_else(|failure| failure.map_or(Ok(None), Err), |found| Ok(Some(found)))
     }
 }
 

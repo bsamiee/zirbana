@@ -2,10 +2,8 @@ use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use async_trait::async_trait;
-use derive_more::Deref;
 use jiff::Timestamp;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -62,7 +60,7 @@ impl EnrollmentKeySpec<'_> {
 }
 
 #[async_trait]
-pub trait MeshProvider: Scope {
+pub trait Peers: Scope {
     fn discover(&self) -> Discovery<'_, Peer>;
 
     async fn read(&self, id: &str) -> Result<Option<Observation<Peer>>, ProviderError>;
@@ -72,13 +70,6 @@ pub trait MeshProvider: Scope {
     async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError>;
 
     async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError>;
-}
-
-#[derive(Debug, Clone, Deref)]
-pub struct Peers(Arc<dyn MeshProvider>);
-
-impl<P: MeshProvider + 'static> From<P> for Peers {
-    fn from(provider: P) -> Self { Self(Arc::new(provider)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -8,7 +8,7 @@ use serde_json::json;
 use serde_with::{DefaultOnNull, NoneAsEmptyString, serde_as};
 use zirbana_accounts::{Discovery, Location, Observation, Operation, Progress, Provider, ProviderError, Scope, http};
 
-use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, MeshProvider, Peer, member};
+use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, member};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -46,7 +46,7 @@ impl Scope for Client {
 }
 
 #[async_trait]
-impl MeshProvider for Client {
+impl Peers for Client {
     fn discover(&self) -> Discovery<'_, Peer> {
         let listed = stream::once(self.api.get::<Vec<Native>>(["peers"], &[]));
         listed.map_ok(|peers| stream::iter(peers.into_iter().map(|peer| Ok(self.observe(peer))))).try_flatten().boxed()

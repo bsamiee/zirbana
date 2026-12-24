@@ -29,11 +29,11 @@ impl Accounts {
         })
     }
 
-    pub(crate) fn mesh_peers(&self, mesh: &Mesh) -> Result<Peers, AccountError> {
+    pub(crate) fn mesh_peers(&self, mesh: &Mesh) -> Result<Arc<dyn Peers>, AccountError> {
         let account = self.scope(mesh.credential_scope());
         Ok(match mesh {
-            Mesh::Netbird { endpoint, .. } => netbird::Client::connect(endpoint.clone(), account.token(NETBIRD, mesh)?)?.into(),
-            Mesh::Tailscale { tailnet, .. } => account.tailscale(mesh)?.tailnet(tailnet).into(),
+            Mesh::Netbird { endpoint, .. } => Arc::new(netbird::Client::connect(endpoint.clone(), account.token(NETBIRD, mesh)?)?),
+            Mesh::Tailscale { tailnet, .. } => Arc::new(account.tailscale(mesh)?.tailnet(tailnet)),
         })
     }
 

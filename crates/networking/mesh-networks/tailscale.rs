@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use zirbana_accounts::{Discovery, Location, Observation, Operation, Progress, Provider, ProviderError, Scope, http};
 
-use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, MeshProvider, Peer, member};
+use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, member};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -137,7 +137,7 @@ impl Scope for Tailnet {
 }
 
 #[async_trait]
-impl MeshProvider for Tailnet {
+impl Peers for Tailnet {
     fn discover(&self) -> Discovery<'_, Peer> {
         #[derive(Deserialize)]
         struct Listing {
