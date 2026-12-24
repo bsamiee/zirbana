@@ -240,7 +240,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     let authorities = iter::chain(named.zone.iter(), named.routes.iter().filter_map(|route| route.zone.as_ref())).collect::<BTreeSet<_>>();
     let dns = stream::iter(authorities).map(async |zone| (zone.id(), accounts.zone_client(zone).await.map(|client| client.zone().clone()))).buffered(bound.get()).collect::<Vec<_>>();
     let overlay = document.network.as_ref();
-    let access = OptionFuture::from(overlay.map(async |network| Ok::<_, AccountError>(accounts.mesh_peers(network)?.list().await?)));
+    let access = OptionFuture::from(overlay.map(|network| accounts.mesh_peers(network)));
     let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
         Hosting::Provider(offering) => Some((instance, offering)),
         Hosting::Machine { .. } => None,
@@ -313,6 +313,13 @@ fn credentialed<T>(answer: Result<T, impl Into<DeploymentError>>) -> Result<Opti
 impl Inventory {
     pub(crate) fn settle<T>(&mut self, subject: impl Into<Subject>, reading: Result<T, impl Into<DeploymentError>>) -> Option<T> {
         reading.map_err(|source| self.failures.push(Failure::Unread { subject: subject.into(), source: source.into() })).ok()
+    }
+
+    pub(crate) fn unread(&self) -> impl Iterator<Item = &DeploymentError> {
+        self.failures.iter().filter_map(|failure| match failure {
+            Failure::Unread { source, .. } => Some(source),
+            Failure::Refused(_) => None,
+        })
     }
 
     pub(crate) async fn observe_machines(

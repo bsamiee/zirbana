@@ -19,11 +19,12 @@ use zirbana_deployment::accounts::requirements::unheld;
 use zirbana_deployment::development::cleanup::{Installation, timer};
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::host::paths::EngineHome;
-use zirbana_deployment::inventory::Inventory;
+use zirbana_deployment::inventory::{self, Inventory};
 use zirbana_deployment::machines::daemons::{manager, service};
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_deployment::report::local::Action;
 use zirbana_deployment::report::{Local, Plan, Scope};
+use zirbana_deployment::{DeploymentError, Recovery};
 use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{ContainerSpec, ImageReference, Project};
@@ -38,6 +39,7 @@ use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
 use zirbana_service_manager::{FileKind, Manager, ProcessState, ServiceError, ServiceId, ServiceManager, ServiceStatus};
 use zirbana_ssh_tests::with_host;
+use zirbana_state::StateFailure;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -429,6 +431,11 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     for output in [&text, &rendered.to_string()] {
         assert!(!["registry-reader", "pull-only-fixture", "base banner", "environment banner"].into_iter().any(|value| output.contains(value)), "{output}");
     }
+    let held = StateFailure::Changed { environment: "production".to_owned(), address: "app:portfolio".to_owned() };
+    let mut unread = Inventory::default();
+    unread.failures.push(inventory::Failure::Unread { subject: Subject::from(&environment.id), source: held.into() });
+    let partial = DeploymentError::PartialPlan(Box::new(Plan::named(&document, environment, &placement, &images, unread)));
+    assert_eq!(partial.recovery(), Some(Recovery::Replan), "a failed observation keeps the recovery its error advises");
     let main = plan.instances.get("main").ok_or(Failure::Missing("the declared PostgreSQL instance"))?;
     assert_fields(
         &serde_json::to_value(main)?,

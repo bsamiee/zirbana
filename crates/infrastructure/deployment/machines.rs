@@ -38,7 +38,7 @@ use zirbana_registry::PinnedImage;
 use zirbana_ssh::forwarding::Forward;
 use zirbana_state::records::Revision;
 
-use crate::accounts::{AccountError, Accounts};
+use crate::accounts::Accounts;
 use crate::host::Host;
 use crate::host::paths::{EngineHome, Location};
 use crate::inventory::{demand, ssh};
@@ -90,10 +90,7 @@ impl Rollout<'_> {
             })
             .buffer_unordered(self.bound.get())
             .collect::<BTreeMap<_, _>>();
-        let overlay = OptionFuture::from(self.document.network.as_ref().filter(|_| !endpoints.is_empty()).map(async |network| {
-            let accounts = Accounts::new(self.secrets, self.native);
-            Ok::<_, AccountError>(accounts.mesh_peers(network)?.list().await?)
-        }));
+        let overlay = OptionFuture::from(self.document.network.as_ref().filter(|_| !endpoints.is_empty()).map(async |network| Accounts::new(self.secrets, self.native).mesh_peers(network).await));
         let (observed, peers) = tokio::join!(hosts, overlay);
         let live = observed.iter().filter_map(|(&name, (_, result, _))| Some((name, result.as_ref().ok()?)));
         let (evidence, mut diagnostics) = demand::evidence(live, peers.iter().flatten().flatten());
