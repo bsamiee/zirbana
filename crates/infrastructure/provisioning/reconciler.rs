@@ -182,8 +182,9 @@ impl Repetition {
             (Dispatch::Prepared | Dispatch::Sending(_) | Dispatch::Expired(_), _) if creates && found => Next::Wait,
             (Dispatch::Prepared, _) => Next::Submit,
             (Dispatch::Sending(at), Self::Token { valid }) if now.duration_since(*at) < valid => Next::Submit,
-            (Dispatch::Sending(_) | Dispatch::Expired(_), _) if creates => Next::Recover,
-            (Dispatch::Sending(_) | Dispatch::Expired(_) | Dispatch::Submitted(_), _) => Next::Wait,
+            (Dispatch::Sending(_), _) if creates => Next::Recover,
+            (Dispatch::Expired(_), _) => Next::Recover,
+            (Dispatch::Sending(_) | Dispatch::Submitted(_), _) => Next::Wait,
         }
     }
 }
@@ -279,17 +280,7 @@ where
         J: Journal<Address>,
         E: From<J::Error> + From<Refusal<Address>>,
     {
-        let requests = run.journal.requests(&key.address).await?;
-        let history = History::read(&requests).map_err(|error| Refusal { address: key.address.clone(), fault: error.into() })?;
-        let request = run.request::<Address, E>(&key, intent, Basis::default(), &requests).await?;
-        let work = Work { run, key, request, history, step: None };
-        match self.reach(&work, self.within).await? {
-            Poll::Ready((found, receipt)) => {
-                work.record::<E>(&receipt, Some(Outcome::Applied)).await?;
-                Ok((work.request.id, Poll::Ready(found)))
-            }
-            Poll::Pending => Ok((work.request.id, Poll::Pending)),
-        }
+        self.settle(run, key, intent).await.map(|(request, _, reached)| (request, reached))
     }
 
     pub async fn retire<J, Address>(&self, run: &Provisioning<J>, address: Address, intent: Intent<Address>) -> Result<Uuid, E>
@@ -298,10 +289,9 @@ where
         J: Journal<Address>,
         E: From<J::Error> + From<Refusal<Address>>,
     {
-        let unfinished = |request| Refusal { address: address.clone(), fault: Fault::Unfinished { request, reason: "its removal is unconfirmed".to_owned() } };
-        match self.converge(run, Key { address: address.clone(), action: Action::Retire }, intent).await? {
-            (request, Poll::Ready(_)) => Ok(request),
-            (request, Poll::Pending) => Err(unfinished(request).into()),
+        match self.settle(run, Key { address: address.clone(), action: Action::Retire }, intent).await? {
+            (request, _, Poll::Ready(_)) => Ok(request),
+            (request, dispatch, Poll::Pending) => Err(Refusal { address, fault: Fault::Unfinished { request, reason: dispatch.to_string() } }.into()),
         }
     }
 
@@ -315,17 +305,35 @@ where
         let requests = step.run.journal.requests(&change.address).await?;
         let history = History::read(&requests).map_err(|error| step.task.refused(error.into()))?;
         let work = Work { run: step.run, key: change.key(), request: step.request.clone(), history, step: Some(step) };
-        match self.reach(&work, change.within.or(self.within)).await? {
-            Poll::Ready((found, receipt)) => {
-                let receipt = serde_json::to_value(receipt).map_err(|error| work.refused(error))?;
-                step.receipt.get_or_init(|| receipt);
+        let (receipt, reached) = self.reach(&work, change.within.or(self.within)).await?;
+        match reached {
+            Poll::Ready(found) => {
+                let proof = serde_json::to_value(receipt).map_err(|error| work.refused(error))?;
+                step.receipt.get_or_init(|| proof);
                 Ok(found)
             }
-            Poll::Pending => Err(work.refused(Fault::Unfinished { request: work.request.id, reason: "the policy submits nothing".to_owned() }).into()),
+            Poll::Pending => Err(work.refused(Fault::Unfinished { request: work.request.id, reason: receipt.dispatch.to_string() }).into()),
         }
     }
 
-    async fn reach<J, Address>(&self, work: &Work<'_, J, Address>, within: Option<SignedDuration>) -> Result<Poll<(Option<Observation<T>>, Receipt)>, E>
+    async fn settle<J, Address>(&self, run: &Provisioning<J>, key: Key<Address>, intent: Intent<Address>) -> Result<(Uuid, Dispatch, Poll<Option<Observation<T>>>), E>
+    where
+        Address: Clone + Debug + Display + PartialEq,
+        J: Journal<Address>,
+        E: From<J::Error> + From<Refusal<Address>>,
+    {
+        let requests = run.journal.requests(&key.address).await?;
+        let history = History::read(&requests).map_err(|error| Refusal { address: key.address.clone(), fault: error.into() })?;
+        let request = run.request::<Address, E>(&key, intent, Basis::default(), &requests).await?;
+        let work = Work { run, key, request, history, step: None };
+        let (receipt, reached) = self.reach(&work, self.within).await?;
+        if reached.is_ready() {
+            work.record::<E>(&receipt, Some(Outcome::Applied)).await?;
+        }
+        Ok((work.request.id, receipt.dispatch, reached))
+    }
+
+    async fn reach<J, Address>(&self, work: &Work<'_, J, Address>, within: Option<SignedDuration>) -> Result<(Receipt, Poll<Option<Observation<T>>>), E>
     where
         Address: Clone + Debug + Display + PartialEq,
         J: Journal<Address>,
@@ -336,10 +344,11 @@ where
         let supplier = within.and_then(|within| Instant::now().checked_add(within.unsigned_abs()));
         let advancing = self.advance(work, &mut receipt, &mut seen);
         let Some(deadline) = [work.run.deadline, supplier].into_iter().flatten().min() else {
-            return Ok(advancing.await?.map(|found| (found, receipt)));
+            let reached = advancing.await?;
+            return Ok((receipt, reached));
         };
         match timeout_at(deadline, advancing).await {
-            Ok(outcome) => Ok(outcome?.map(|found| (found, receipt))),
+            Ok(outcome) => outcome.map(|reached| (receipt, reached)),
             Err(_) => {
                 let request = work.request.id;
                 let predecessor = work.history.identity().filter(|&held| work.key.action == Action::Replace && seen.as_ref() == Some(held));

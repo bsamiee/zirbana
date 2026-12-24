@@ -4,12 +4,13 @@ use core::num::NonZero;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::change::{Action, Basis, Key, Prior};
+use crate::change::{Action, Basis, Key, Prior, differences};
 use crate::execution::{Event, Execution, Outputs, Status, Task};
 use crate::graph::Graph;
 
@@ -67,7 +68,7 @@ pub trait Journal<Address> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Fault {
-    #[error("is {}, and {} was expected", described(observed.as_ref()), described(expected.as_ref()))]
+    #[error("{}", drift(expected.as_ref(), observed.as_ref()))]
     Drifted { expected: Option<Value>, observed: Option<Value> },
     #[error("is visible without a recorded request{}", owner.map_or_else(String::new, |owner| format!(", and belongs to {owner}")))]
     Unowned { owner: Option<Uuid> },
@@ -81,6 +82,8 @@ pub enum Fault {
     Superseded { request: Uuid },
     #[error("has no recorded request to observe")]
     Unrequested,
+    #[error("is protected. Apply a change that clears its protection first")]
+    Protected,
     #[error("rejected request {request}: {reason}")]
     Rejected { request: Uuid, reason: String },
     #[error("has request {request} with an unknown outcome, as {reason}. Settle it as absent or as a named object before ordering again")]
@@ -170,20 +173,20 @@ impl<J> Provisioning<J> {
         let (change, key, intent) = (task.change, task.change.key(), task.intent());
         let requests = self.journal.requests(&change.address).await?;
         let decided = change.basis.request.and_then(|basis| requests.iter().position(|request| request.id == basis)).map_or(0, |basis| basis + 1);
-        let mut since = requests.iter().skip(decided);
-        let performed = since.clone().rev().find(|request| request.action == change.action && request.intent == intent && !matches!(request.outcome, Some(Outcome::Rejected { .. } | Outcome::Absent)));
+        let mut since = requests.iter().skip(decided).filter(|request| !matches!(request.outcome, Some(Outcome::Rejected { .. } | Outcome::Absent)));
+        let performed = since.clone().rev().find(|request| request.action == change.action && request.intent == intent);
         let request = match performed {
             Some(request) => {
                 self.journal.require_current().await?;
                 request.clone()
             }
             None => {
-                let planned = |action: Action| graph.changes().any(|other| other.address == change.address && other.action == action);
-                since.find(|request| !planned(request.action)).map_or(Ok(()), |request| Err(task.refused(Fault::Superseded { request: request.id })))?;
+                let expected = |action: Action| matches!(action, Action::Backup | Action::Retain) || graph.changes().any(|other| other.address == change.address && other.action == action);
+                since.find(|request| !expected(request.action)).map_or(Ok(()), |request| Err(task.refused(Fault::Superseded { request: request.id })))?;
                 self.request::<Address, E>(&key, intent, change.basis.clone(), &requests).await?
             }
         };
-        task.report(Status::Requested { request: request.id, resumed: performed.is_some() });
+        task.report(Status::Requested { request: request.id, resumed: requests.iter().any(|recorded| recorded.id == request.id) });
         if request.outcome.is_some() && request.outputs.differs(&change.outputs).is_none() {
             return Ok(request.outputs);
         }
@@ -218,6 +221,7 @@ impl<J> Provisioning<J> {
             (Some(open), _) if open.action == key.action && open.intent == intent => Ok(open.clone()),
             (Some(open), _) => refused(Fault::Open { request: open.id }),
             (None, Policy::Observe) => refused(Fault::Unrequested),
+            (None, Policy::Submit) if matches!(key.action, Action::Replace | Action::Retire) && protects(requests) => refused(Fault::Protected),
             (None, Policy::Submit) => {
                 let id = self.journal.intend(key, &intent, &basis).await?;
                 Ok(Request { id, action: key.action, intent, basis, receipt: None, outputs: Outputs::default(), outcome: None })
@@ -250,6 +254,16 @@ pub(crate) fn since_removal<Address>(requests: &[Request<Address>]) -> &[Request
     removed.and_then(|removed| requests.get(removed + 1..)).unwrap_or(requests)
 }
 
-fn described(observed: Option<&Value>) -> String {
-    observed.map_or_else(|| "absent".to_owned(), |observed| observed.pointer("/identity/id").and_then(Value::as_str).map_or_else(|| observed.to_string(), str::to_owned))
+fn protects<Address>(requests: &[Request<Address>]) -> bool {
+    let applied = since_removal(requests).iter().rev().find(|request| matches!(request.outcome, Some(Outcome::Applied | Outcome::Found)));
+    applied.is_some_and(|request| request.intent.protected)
+}
+
+fn drift(expected: Option<&Value>, observed: Option<&Value>) -> String {
+    match (expected, observed) {
+        (Some(expected), Some(observed)) => format!("differs from its recorded or reviewed state in {}", differences(expected, observed).into_iter().join(", ")),
+        (Some(_), None) => "no longer exists".to_owned(),
+        (None, Some(_)) => "exists in a state its record does not describe".to_owned(),
+        (None, None) => "does not exist".to_owned(),
+    }
 }

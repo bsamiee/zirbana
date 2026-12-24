@@ -250,6 +250,17 @@ impl<Address: Ord> Change<Address> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[must_use]
+pub fn differences(expected: &Value, observed: &Value) -> BTreeSet<String> {
+    match (expected, observed) {
+        (Value::Object(held), Value::Object(live)) => {
+            let fields = held.keys().chain(live.keys()).map(|name| (name, differences(held.get(name).unwrap_or(&Value::Null), live.get(name).unwrap_or(&Value::Null))));
+            fields.flat_map(|(name, nested)| nested.into_iter().map(move |path| if path.is_empty() { name.clone() } else { format!("{name}.{path}") })).collect()
+        }
+        _ => (expected != observed).then(String::new).into_iter().collect(),
+    }
+}
+
 impl fmt::Display for Charge {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{} {}", self.amount, self.currency)?;

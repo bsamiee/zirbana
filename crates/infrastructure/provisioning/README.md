@@ -60,7 +60,9 @@ Changes read values with `Task::input` and secrets with `Task::secret`. Plans, e
 - Requests from another plan refuse the change as superseded
 - Different evidence at the first submission refuses it as drifted
 
-Plans made after drift name the newer request, so an unchanged definition repairs the resource.
+Plans made after drift name the newer request, so an unchanged definition repairs the resource. `change::differences` names the fields that drifted.
+
+`Change::protected` refuses a later replacement or removal of its address before anything is submitted, until an applied change clears it.
 
 ## [02]-[JOURNAL]
 
@@ -72,7 +74,7 @@ Feature `claims` adds `claim::Shared`, which lets concurrent changes share one `
 
 ## [03]-[SUPPLIERS]
 
-Feature `suppliers` adds `Reconciler`, which brings one supplier resource to a requested state. The caller supplies four operations: read the resource, decide whether it reached the state, submit a request and read an accepted operation. Call `Reconciler::apply` inside a step, or `ensure`, `converge` and `retire` with a journal alone.
+Feature `suppliers` adds `Reconciler`, which brings one supplier resource to a requested state. The caller supplies four operations: read the resource, decide whether it reached the state, submit a request and read an accepted operation. Call `Reconciler::apply` once inside a step, or `ensure`, `converge` and `retire` with a journal alone.
 
 | [INDEX] | [REPETITION]  | [AFTER_A_LOST_REPLY]                                      |
 | :-----: | :------------ | :-------------------------------------------------------- |
@@ -81,7 +83,7 @@ Feature `suppliers` adds `Reconciler`, which brings one supplier resource to a r
 |  [03]   | `Owner`       | Find the object by its owner mark                         |
 |  [04]   | `Never`       | Wait for the state the request asked for                  |
 
-Creations with no visible object are refused as unresolved. `Provisioning::decide` settles it as absent, or as the native object an operator names.
+Creations with no visible object are refused as unresolved, and so are expired operations that cannot be repeated. `Provisioning::decide` settles it as absent, or as the native object an operator names.
 
 | [INDEX] | [OUTCOME]     | [MEANING]                                                      |
 | :-----: | :------------ | :------------------------------------------------------------- |
