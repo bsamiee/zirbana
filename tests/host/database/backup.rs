@@ -5,10 +5,15 @@ use std::process::Stdio;
 
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::CreateContainerOptions;
+use jiff::Timestamp;
 use serde_json::json;
+use sqlx::{Connection, PgConnection};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use zirbana::hosting::{ResourceKind, ServiceKind};
+use zirbana_deployment::continuity;
+use zirbana_deployment::host::Run;
+use zirbana_deployment::plan::Target;
 use zirbana_deployment::record::Record;
 use zirbana_deployment::worker::VARIABLE;
 use zirbana_docker_tests::Object;
@@ -17,7 +22,7 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_registry::PinnedImage;
 
 use crate::support::endpoint::docker_host;
-use crate::support::services::{LocalServices, shared};
+use crate::support::services::{LocalServices, decoded, endpoints, shared};
 use crate::support::{own, unique};
 
 const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
@@ -81,5 +86,20 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
     kept.sort_unstable();
     newest.sort_unstable();
     assert_eq!(kept, newest, "each run adds one copy and the oldest leaves");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_database_restores_with_its_rows_in_a_disposable_server_that_leaves_with_the_run() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-restore").await?;
+    let document = case.document(&json!({"docs": {"db": {"postgres": {}}}}), &shared(ResourceKind::Postgres, &[]));
+    case.apply_document(&document).await?;
+    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let mut session = PgConnection::connect_with(&endpoints(&held)?.options("docs_db")?).await?;
+    sqlx::raw_sql("CREATE TABLE public.note (id int PRIMARY KEY); INSERT INTO public.note SELECT generate_series(1, 37)").execute(&mut session).await?;
+    session.close().await?;
+    let run = Run::new("restore", Timestamp::now());
+    let recovery = Box::pin(continuity::recover(&run, &decoded(&document)?, &Target::Local, &case.host, &"app:docs/database:db".parse()?)).await?;
+    assert_eq!((recovery.restored.rows, recovery.restored.changed.len()), (37, 0), "{:?}", recovery.restored);
     Ok(())
 }

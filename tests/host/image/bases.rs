@@ -361,8 +361,8 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Box<dyn 
             "http://127.0.0.1:80/notes.txt",
         ];
         let host = HostConfig { network_mode: Some(format!("container:{server}")), ..HostConfig::default() };
-        let body = ContainerCreateBody { image: Some(curl.id.to_string()), host_config: Some(host), ..ContainerCreateBody::default() };
-        let probe = Temporary::start(&engine, &NAMESPACE, body, Some(&platform)).await?;
+        let probing = ContainerCreateBody { image: Some(curl.id.to_string()), host_config: Some(host), ..ContainerCreateBody::default() };
+        let probe = Temporary::start(&engine, &NAMESPACE, probing, Some(&platform)).await?;
         let answered = probe.run(command.map(str::to_owned).into(), Limits { .. }).await;
         let released_probe = probe.close().await;
         let released_server = engine.remove(&server).await;

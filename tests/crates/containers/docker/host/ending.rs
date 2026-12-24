@@ -1,6 +1,5 @@
 use core::error::Error;
 use core::time::Duration;
-use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -60,7 +59,7 @@ async fn a_reaper_removes_its_scope_once_its_caller_is_gone_though_the_engine_la
     let container = docker.api().create_container(None::<CreateContainerOptions>, body).await?.id;
     docker.api().start_container(&container, None).await?;
 
-    let folder = fcntl_dupfd_cloexec(File::open("/var/run")?, 1 << 10)?;
+    let folder = fcntl_dupfd_cloexec(fs_err::File::open("/var/run")?, 1 << 10)?;
     let caller = Docker::connect(Host::socket(Path::new(&format!("/proc/self/fd/{}/docker.sock", folder.as_raw_fd()))))?;
     let reaper = caller.reaper(Scope { namespace: &namespace, home: &owner.home, engine: &owner.engine, session: None, project: None }).await?;
     assert!(docker.container(&container).await?.is_some(), "the scope stays while its caller lives");

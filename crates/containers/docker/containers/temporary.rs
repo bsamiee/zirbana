@@ -54,8 +54,8 @@ impl Docker {
             let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await?;
             warn(&id, warnings);
             let started = async {
-                let options = AttachContainerOptions { stream: true, stdin: true, stdout: true, ..AttachContainerOptions::default() };
-                let attached = docker.api().attach_container(&id, Some(options)).await?;
+                let streams = AttachContainerOptions { stream: true, stdin: true, stdout: true, ..AttachContainerOptions::default() };
+                let attached = docker.api().attach_container(&id, Some(streams)).await?;
                 docker.launch(&id).await.map(|_| attached)
             };
             match started.await {

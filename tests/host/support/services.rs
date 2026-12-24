@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::project::Project as Definition;
+use zirbana::project::{Document, Project as Definition};
 use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
@@ -51,15 +51,15 @@ impl LocalServices {
         Ok(Self { docker, backend, project, host, _folder: folder })
     }
 
-    pub(crate) async fn apply(&self, resources: Value, local: Value) -> Result<(), Box<dyn Error>> {
+    pub(crate) async fn apply(&self, resources: Value, local: Value) -> Result<(), Box<dyn Error>> { self.apply_document(&self.document(&resources, &local)).await }
+
+    pub(crate) fn document(&self, resources: &Value, local: &Value) -> Value {
         let apps = resources.as_object().into_iter().flatten().map(|(app, resources)| json!({"id": format!("app:{app}"), "source": {"node": {"path": format!("./{app}")}}, "resources": resources}));
-        let document = json!({"schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "local": local, "apps": apps.collect::<Vec<_>>()});
-        self.apply_document(&document).await?;
-        Ok(())
+        json!({"schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "local": local, "apps": apps.collect::<Vec<_>>()})
     }
 
     pub(crate) async fn apply_document(&self, document: &Value) -> Result<(), Box<dyn Error>> {
-        let document = Definition::from_json(document.to_string().as_bytes()).map_err(|error| io::Error::other(format!("{error:?}")))?.into_document();
+        let document = decoded(document)?;
         let host = Host { started: Timestamp::now(), ..self.host.clone() };
         let applied = Box::pin(rollout::apply(&Run::new("apply", host.started).with_parallel(NonZero::new(2)), &document, &Target::Local, &host)).await?;
         applied.outcome.failures.into_iter().next().map_or(Ok(()), |failure: DeploymentError| Err(failure.into()))
@@ -76,6 +76,8 @@ impl LocalServices {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn decoded(document: &Value) -> io::Result<Document> { Ok(Definition::from_json(document.to_string().as_bytes()).map_err(|error| io::Error::other(format!("{error:?}")))?.into_document()) }
 
 pub(crate) fn shared(service: ResourceKind, self_hosted: &[SelfHostedService]) -> Value {
     json!({"selfHosted": self_hosted, "instances": [{"service": service, "id": format!("instance:{}", instance(service.into()))}]})

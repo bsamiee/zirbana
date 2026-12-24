@@ -64,13 +64,13 @@ Local lease processes track holders by connection and allocations by handle. Exi
 
 One lease process serves each home and engine version. It removes a session's containers, networks and session volumes 10 seconds after the last holder leaves, however that holder ended. A starting lease process first removes what earlier sessions left, those of other engine versions included.
 
-Each lease process starts one reaper container, which removes the same objects once Docker closes the connection to its lease process. A killed process closes it at once. A laptop that sleeps keeps it, so its sessions continue after it wakes. Sessions do not wait for the reaper to start.
+Each lease process starts one reaper container, which removes the same objects once Docker closes the connection to its lease process. A killed process closes it at once. A laptop that sleeps with its own engine or guest keeps it, so its sessions continue after it wakes. An engine on another machine keeps it until the network connection expires. Sessions do not wait for the reaper to start.
 
-The reaper holds the Docker socket as root, has no network, and stops and removes only objects labeled with its home, its engine version and a session. Sessions end with their lease process and with its reaper, a session that is still starting included. Volumes that `up` keeps, applied services and expiring containers carry no session label.
+Each reaper holds the Docker socket as root, has no network, and stops and removes only objects labeled with its home, its engine version and a session. Sessions end with their lease process and with its reaper, a session that is still starting included. Volumes that `up` keeps, applied services and expiring containers carry no session label.
 
 Set `ZIRBANA_REAPER=false` to run without the reaper. When Docker cannot run it, the lease process logs the cause and continues. Without a reaper, a killed lease process leaves its objects until the next session of that home or `zirbana prune`.
 
-The reaper mounts the socket its lease process uses, and `/var/run/docker.sock` where the engine has no such socket. It starts once the engine behind the mounted socket lists the reaper itself. This covers Docker Engine, rootless Docker, Docker Desktop and the managed guest. `DOCKER_HOST` takes a local Unix socket. Sessions refuse a `tcp://` or `ssh://` engine, whose published ports are on another machine.
+Each reaper mounts the socket its lease process uses, and `/var/run/docker.sock` where the engine has no such socket. It starts once the engine behind the mounted socket lists the reaper itself. This covers Docker Engine, rootless Docker, Docker Desktop and the managed guest. `DOCKER_HOST` takes a local Unix socket. Sessions refuse a `tcp://` or `ssh://` engine, whose published ports are on another machine.
 
 Helper containers of readiness probes, file changes, connection counts, dependency readings and PostgreSQL programs end when the command that started them does, also when it is killed. A command killed while Docker creates a helper leaves a container that never ran, which cleanup removes after 15 minutes.
 

@@ -167,6 +167,7 @@ pub(super) async fn with_disposable<T>(
     let outcome = async {
         docker.upload(id, &uploads).await?;
         tokio::select! {
+            biased;
             ended = serving => ended.map_err(PostgresError::from),
             outcome = async {
                 wait_for_server(docker, id).await?;
@@ -174,7 +175,7 @@ pub(super) async fn with_disposable<T>(
             } => outcome,
         }
     };
-    PostgresError::cleaned(outcome.await, container.close().await.map_err(PostgresError::from))
+    PostgresError::cleaned(Box::pin(outcome).await, container.close().await.map_err(PostgresError::from))
 }
 
 fn body(image: String, network: String, mounts: Option<Vec<Mount>>) -> ContainerCreateBody {
