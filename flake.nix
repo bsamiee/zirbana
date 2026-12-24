@@ -70,6 +70,8 @@
                 DOPPLER_CONFIG = "dev";
                 DOPPLER_PROJECT = "zirbana";
                 PYTHONPATH = "$PRJ_ROOT/sdks/python/zirbana/python";
+                RUST_BACKTRACE = "1";
+                RUST_LIB_BACKTRACE = "0";
                 UV_NO_INSTALL_WORKSPACE = "1";
               };
               links = {
