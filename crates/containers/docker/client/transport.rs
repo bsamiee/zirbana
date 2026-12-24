@@ -19,6 +19,8 @@ use tokio::net::UnixStream;
 use tokio::time::timeout;
 use tower_service::Service;
 
+#[cfg(feature = "ssh")]
+use crate::client::ssh::Channels;
 use crate::client::{AUTHORITY, Host};
 use crate::errors::DockerError;
 
@@ -59,7 +61,7 @@ impl Connection for Stream {
 pub(super) struct Dialer {
     pub(super) host: Host,
     #[cfg(feature = "ssh")]
-    pub(super) channels: crate::client::ssh::Channels,
+    pub(super) channels: Channels,
 }
 
 impl Dialer {
@@ -71,8 +73,8 @@ impl Dialer {
             }
             #[cfg(feature = "ssh")]
             Host::Ssh(client) => {
-                let stream = self.channels.dial(client).await?;
-                Ok(Stream { io: Box::new(stream), reusable: !self.channels.uses_command() })
+                let (stream, reusable) = self.channels.dial(client).await?;
+                Ok(Stream { io: Box::new(stream), reusable })
             }
         }
     }
@@ -112,23 +114,28 @@ impl core::error::Error for DialError {}
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn connect(dialer: &Dialer) -> Result<bollard::Docker, Error> {
+    #[cfg(feature = "ssh")]
+    const SSH_IDLE: usize = 8;
     let build = |idle| Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(idle).build(dialer.clone());
-    let client = build(usize::MAX);
     #[cfg(feature = "ssh")]
     let (client, direct) = match dialer.host {
-        Host::Ssh(_) => (build(0), Some((dialer.channels.clone(), Arc::new(Mutex::new(Some(client)))))),
-        Host::Socket(_) | Host::VirtualMachine(_) => (client, None),
+        Host::Ssh(_) => {
+            let pooled = Arc::new(Mutex::new(Some(build(SSH_IDLE))));
+            let held = Arc::downgrade(&pooled);
+            dialer.channels.on_command(move || {
+                if let Some(slot) = held.upgrade() {
+                    slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+                }
+            });
+            (build(0), Some(pooled))
+        }
+        Host::Socket(_) | Host::VirtualMachine(_) => (build(usize::MAX), None),
     };
+    #[cfg(not(feature = "ssh"))]
+    let client = build(usize::MAX);
     let send = move |request: BollardRequest| {
         #[cfg(feature = "ssh")]
-        let client = match &direct {
-            Some((channels, pooled)) => {
-                let mut slot = pooled.lock().unwrap_or_else(PoisonError::into_inner);
-                slot.take_if(|_| channels.uses_command());
-                slot.as_ref().unwrap_or(&client).clone()
-            }
-            None => client.clone(),
-        };
+        let client = direct.as_ref().and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap_or_else(|| client.clone());
         #[cfg(not(feature = "ssh"))]
         let client = client.clone();
         async move {

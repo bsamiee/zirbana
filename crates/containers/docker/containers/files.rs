@@ -59,6 +59,8 @@ impl Upload {
     }
 }
 
+const ARCHIVE_BUFFER: usize = 64 * 1024;
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
@@ -88,7 +90,7 @@ impl Docker {
 
     pub async fn upload_archive(&self, container: &str, root: &str, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), DockerError> {
         let options = UploadToContainerOptions { path: root.to_owned(), no_overwrite_dir_non_dir: Some("true".to_owned()), ..UploadToContainerOptions::default() };
-        Ok(self.api().upload_to_container(container, Some(options), body_try_stream(ReaderStream::new(archive))).await?)
+        Ok(self.api().upload_to_container(container, Some(options), body_try_stream(ReaderStream::with_capacity(archive, ARCHIVE_BUFFER))).await?)
     }
 
     pub async fn put_files<'file>(&self, container: &str, root: &str, files: impl IntoIterator<Item = File<'file>, IntoIter: Send> + Send) -> Result<(), DockerError> {
@@ -151,7 +153,7 @@ fn archive<'file>(files: impl IntoIterator<Item = File<'file>>) -> Result<(Duple
             Ok(TarRegularFile::new(path, size, content).with_mode(mode).with_uid(uid).with_gid(gid))
         })
         .collect::<Result<Vec<_>, DockerError>>()?;
-    let (reader, writer) = duplex(64 * 1024);
+    let (reader, writer) = duplex(ARCHIVE_BUFFER);
     let write = async move {
         let mut archive = TarWriter::new(writer);
         for file in entries {

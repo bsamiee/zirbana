@@ -7,6 +7,7 @@ use std::path::Path;
 
 use bollard::container::StartContainerResult;
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointSettings, Mount, MountPoint, MountType, MountVolumeOptions, RestartPolicy, RestartPolicyNameEnum};
+use futures::future;
 use nonempty_collections::{NEVec, nev};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -198,10 +199,24 @@ impl Docker {
         ready: impl AsyncFnMut(&ContainerSpec, &str) -> Result<(), E>,
     ) -> Result<Vec<String>, Failure<E>> {
         let refused = |failure: DockerError| Failure { cause: E::from(failure), recovery: Ok(()) };
-        let mut resolved = Vec::new();
-        for member in members {
-            resolved.push((member.spec, self.predecessor(project, &member, retention).await.map_err(refused)?));
-        }
+        let resolved = future::join_all(members.into_iter().map(async |member| Ok::<_, DockerError>((member.spec, self.predecessor(project, &member, retention).await?))))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(refused)?;
+        self.replace_resolved(project, name, resolved, (retention, inputs), prepare, ready).await
+    }
+
+    async fn replace_resolved<E: From<DockerError> + From<NEVec<DockerError>>>(
+        &self,
+        project: &Project,
+        name: &str,
+        resolved: Vec<(&ContainerSpec, Option<ContainerInspectResponse>)>,
+        (retention, inputs): (Retention, &RwLock<Inputs>),
+        prepare: impl AsyncFn(&ContainerSpec, &str) -> Result<(), E>,
+        ready: impl AsyncFnMut(&ContainerSpec, &str) -> Result<(), E>,
+    ) -> Result<Vec<String>, Failure<E>> {
+        let refused = |failure: DockerError| Failure { cause: E::from(failure), recovery: Ok(()) };
         let token = match resolved.iter().find_map(|(_, held)| held.as_ref()) {
             Some(held) => id_of(held).map_err(refused)?.to_owned(),
             None => Uuid::new_v4().simple().to_string(),
@@ -219,19 +234,18 @@ impl Docker {
 
     async fn predecessor(&self, project: &Project, Member { spec, predecessor }: &Member<'_>, retention: Retention) -> Result<Option<ContainerInspectResponse>, DockerError> {
         let taken = |id: Option<String>| Conflict { name: spec.name.clone(), owner: ConflictOwner::Container(id) };
-        let current = self.container(&spec.name).await?;
-        let previous = match predecessor {
-            Some(id) => Some(self.container(id).await?.ok_or_else(|| DockerError::missing(&spec.name))?),
-            None => None,
+        let previous = match (self.container(&spec.name).await?, predecessor) {
+            (Some(current), Some(id)) if current.id.as_deref() == Some(id.as_str()) => Some(current),
+            (Some(current), Some(id)) => {
+                let previous = self.container(id).await?.ok_or_else(|| DockerError::missing(&spec.name))?;
+                Some((previous.id == current.id).then_some(previous).ok_or_else(|| taken(current.id))?)
+            }
+            (Some(current), None) => return Err(taken(current.id).into()),
+            (None, Some(id)) => Some(self.container(id).await?.ok_or_else(|| DockerError::missing(&spec.name))?),
+            (None, None) => None,
         };
-        if let Some(current) = current
-            && previous.as_ref().is_none_or(|previous| previous.id != current.id)
-        {
-            return Err(taken(current.id).into());
-        }
         if let Some(previous) = &previous {
-            project.shares(labels(previous)).ok_or_else(|| taken(previous.id.clone()))?;
-            (retention == Retention::Remove || !auto_removes(previous.host_config.as_ref())).ok_or_else(|| DockerError::Unretainable { name: spec.name.clone() })?;
+            validate_predecessor(project, spec, previous, retention)?;
         }
         Ok(previous)
     }
@@ -261,7 +275,12 @@ impl Docker {
     pub(super) async fn recreate(&self, spec: &ContainerSpec, id: &str, retention: Retention, inputs: &RwLock<Inputs>) -> Result<(), NEVec<DockerError>> {
         self.recover_replacements(&spec.project, Some(&spec.name)).await?;
         match self.container(&spec.name).await? {
-            Some(held) if held.id.as_deref() != Some(id) && spec.project.matches(labels(&held)) => {
+            Some(held) if held.id.as_deref() == Some(id) => {
+                validate_predecessor(&spec.project, spec, &held, retention)?;
+                let ready = async |member: &ContainerSpec, candidate: &str| self.wait_ready(member, candidate).await;
+                Ok(self.replace_resolved(&spec.project, &spec.name, vec![(spec, Some(held))], (retention, inputs), async |_, _| Ok(()), ready).await.map(drop)?)
+            }
+            Some(held) if spec.project.matches(labels(&held)) => {
                 let pinned = inputs.read().await;
                 let attached = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
                 let same = spec.networks().all(|(name, _)| {
@@ -311,6 +330,11 @@ impl Docker {
             outcome => outcome,
         }
     }
+}
+
+fn validate_predecessor(project: &Project, spec: &ContainerSpec, previous: &ContainerInspectResponse, retention: Retention) -> Result<(), DockerError> {
+    project.shares(labels(previous)).ok_or_else(|| Conflict { name: spec.name.clone(), owner: ConflictOwner::Container(previous.id.clone()) })?;
+    (retention == Retention::Remove || !auto_removes(previous.host_config.as_ref())).ok_or_else(|| DockerError::Unretainable { name: spec.name.clone() })
 }
 
 fn inherit_storage(spec: &ContainerSpec, body: &mut ContainerCreateBody, declared: &[String], previous: &[MountPoint]) -> Result<Vec<(String, String)>, DockerError> {

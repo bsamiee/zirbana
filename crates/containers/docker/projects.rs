@@ -170,6 +170,7 @@ pub struct Observation {
     pub network_members: BTreeMap<String, BTreeSet<String>>,
     pub listed: Vec<ContainerSummary>,
     pub volumes: Vec<Volume>,
+    pub volumes_complete: bool,
     pub pending_restart: BTreeSet<String>,
     pub home: Option<String>,
     pub retained_containers: BTreeSet<String>,
@@ -195,8 +196,10 @@ impl Docker {
         };
         let listed = self.containers(filters("name", vec![format!("^/{prefix}")]));
         let volumes = async {
-            let (by_name, by_label) = future::join(self.volumes(filters("name", vec![format!("^{prefix}")])), self.volumes(project.filter())).await;
-            Validated::from(by_name).map2(Validated::from(by_label), |named, owned| named.into_iter().chain(owned).unique_by(|volume| volume.name.clone()).collect())
+            let (by_name, by_label) = future::join(self.volume_inventory(filters("name", vec![format!("^{prefix}")])), self.volume_inventory(project.filter())).await;
+            Validated::from(by_name).map2(Validated::from(by_label), |(named, names_complete), (owned, labels_complete)| {
+                (named.into_iter().chain(owned).unique_by(|volume| volume.name.clone()).collect(), names_complete && labels_complete)
+            })
         };
         let networks = async {
             match self.api().list_networks(None::<ListNetworksOptions>).await {
@@ -210,21 +213,20 @@ impl Docker {
         let (inspections, listed, networks, volumes) = future::join4(inspections, listed, networks, volumes).await;
         inspections
             .map_or_else(Validated::Fail, Validated::Good)
-            .map4(Validated::from(listed), networks, volumes, |containers, listed, (networks, network_members), volumes| Observation {
-                containers,
-                networks,
-                network_members,
-                listed,
-                volumes,
-                ..Observation::default()
+            .map4(Validated::from(listed), networks, volumes, |containers, listed, (networks, network_members), (volumes, volumes_complete)| {
+                Observation { containers, networks, network_members, listed, volumes, volumes_complete, ..Observation::default() }
             })
             .ok()
     }
 
-    pub(crate) async fn volumes(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> {
+    pub(crate) async fn volumes(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> { Ok(self.volume_inventory(filters).await?.0) }
+
+    async fn volume_inventory(&self, filters: HashMap<String, Vec<String>>) -> Result<(Vec<Volume>, bool), DockerError> {
         let listed = self.api().list_volumes(Some(ListVolumesOptions { filters: Some(filters) })).await?;
-        warn("volumes", listed.warnings.into_iter().flatten());
-        Ok(listed.volumes.unwrap_or_default())
+        let warnings = listed.warnings.unwrap_or_default();
+        let complete = listed.volumes.is_some() && warnings.iter().all(String::is_empty);
+        warn("volumes", warnings);
+        Ok((listed.volumes.unwrap_or_default(), complete))
     }
 }
 

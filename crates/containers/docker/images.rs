@@ -3,12 +3,12 @@ use core::pin::pin;
 use bollard::auth::DockerCredentials;
 use bollard::models::{ImageConfig, ImageInspect, ImageManifestSummaryKindEnum, OciPlatform, SystemInfo};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions};
-use futures::{TryStreamExt, stream};
+use futures::{TryStreamExt, future};
 use nonempty_collections::NEVec;
 use oci_spec::image::{Arch, Digest, Os, Platform};
 use secrecy::ExposeSecret;
 use tempfile::NamedTempFile;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 use zirbana_registry::{Credential, Layout, PinnedImage, Variant, platforms};
 
@@ -169,23 +169,24 @@ fn credentials(credential: &Credential) -> DockerCredentials {
 
 // --- [LAYOUTS]
 
+const TRANSFER_BUFFER: usize = 256 * 1024;
+
 impl Docker {
     pub async fn export_image(&self, digest: &Digest, platforms: &NEVec<Platform>) -> Result<Layout, DockerError> {
-        let expected = stream::iter(platforms.iter().map(Ok))
-            .and_then(async |platform| {
-                let held = self.image(digest.as_ref(), Some(platform)).await?.filter(|held| held.has_digest(digest));
-                held.map(|held| (platform, held)).ok_or_else(|| DockerError::ImageMissing { digest: digest.clone() })
-            })
-            .try_collect::<Vec<_>>()
-            .await?;
+        let checked = future::join_all(platforms.iter().map(async |platform| {
+            let held = self.image(digest.as_ref(), Some(platform)).await?.filter(|held| held.has_digest(digest));
+            held.map(|held| (platform, held)).ok_or_else(|| DockerError::ImageMissing { digest: digest.clone() })
+        }));
+        let expected = checked.await.into_iter().collect::<Result<Vec<_>, _>>()?;
         let file = NamedTempFile::new()?;
-        let mut output = tokio::fs::File::from_std(file.reopen()?);
+        let mut output = BufWriter::with_capacity(TRANSFER_BUFFER, tokio::fs::File::from_std(file.reopen()?));
         let options = ExportImageOptions { platform: Some(platforms.iter().map(encode).collect::<Result<_, _>>()?) };
         let mut chunks = pin!(self.api().export_image(digest.as_ref(), Some(options)));
         while let Some(bytes) = chunks.try_next().await.map_err(DockerError::operation("export image", digest))? {
             output.write_all(&bytes).await?;
         }
         output.flush().await?;
+        drop(output);
         let layout = Layout::read(file).await?;
         expected.into_iter().try_for_each(|(platform, held)| {
             let variant = layout.variant(platform)?;
@@ -203,7 +204,7 @@ impl Docker {
         }
         let input = tokio::fs::File::from_std(layout.archive()?);
         let platform = (layout.variants().len().get() > 1).then(|| encode(&daemon.platform).map(|platform| vec![platform])).transpose()?;
-        let importing = self.api().import_image_stream(ImportImageOptions { quiet: true, platform }, ReaderStream::new(input), None);
+        let importing = self.api().import_image_stream(ImportImageOptions { quiet: true, platform }, ReaderStream::with_capacity(input, TRANSFER_BUFFER), None);
         importing.try_for_each(async |_| Ok(())).await.map_err(DockerError::operation("import image", digest))?;
         observe().await?.ok_or_else(|| DockerError::ImageMissing { digest: digest.clone() })
     }

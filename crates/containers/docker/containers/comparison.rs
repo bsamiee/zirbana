@@ -47,12 +47,13 @@ impl ContainerSpec {
         const COMPARED: [Label; 11] =
             [Label::Name, Label::Folder, Label::Readiness, Label::Uploads, Label::Time, Label::Renew, Label::Expiry, Label::Home, Label::Session, Label::Engine, Label::Manager];
         let namespace = &self.project.namespace;
-        let (wanted, actual) = (self.labels()?, labels(held));
+        let body = fields(&self.image.name, &self.body)?;
+        let stated = digests_of(&body)?;
+        let (wanted, actual) = (self.labels_with(&stated)?, labels(held));
         let differs = |key: &String| wanted.get(key) != actual.and_then(|labels| labels.get(key));
         let [configuration, image, deadline] = [Label::ConfigHash, Label::Image, Label::Deadline].map(|label| namespace.key(label));
-        let compared = COMPARED.map(|label| namespace.key(label)).into_iter().chain(self.body.labels.iter().flat_map(|stated| stated.keys().filter(|key| **key != deadline).cloned()));
+        let compared = COMPARED.map(|label| namespace.key(label)).into_iter().chain(self.body.labels.iter().flat_map(|declared| declared.keys().filter(|key| **key != deadline).cloned()));
         let receipts = compared.filter(differs).map(|key| Difference::Field(format!("Config.Labels.{key}").into()));
-        let (body, stated) = (fields(&self.configuration())?, digests(&self.configuration())?);
         let changed = match actual.and_then(|labels| labels.get(&configuration)).map(|text| decode::<BTreeMap<String, String>>(&configuration, text.as_bytes())) {
             Some(Ok(recorded)) => stated.keys().chain(recorded.keys()).filter(|field| stated.get(*field) != recorded.get(*field)).cloned().collect(),
             Some(Err(_)) | None => vec!["Config".to_owned()],
@@ -105,13 +106,12 @@ impl ContainerSpec {
     }
 }
 
-fn fields(body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerError> {
-    let ContainerCreateBody { image, host_config, .. } = body;
+fn fields(image: &str, body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerError> {
     let mut rest = ContainerCreateBody { image: None, labels: None, host_config: None, ..body.clone() };
     rest.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(std::collections::HashMap::values_mut)).for_each(|endpoint| endpoint.network_id = None);
     let named = |section: Option<&str>, field: &str| section.into_iter().chain([field]).join(".");
     let sections =
-        [(Some("Config"), serde_json::to_value(rest)?), (Some("HostConfig"), serde_json::to_value(host_config.clone().map(fixed))?), (None, Value::from_iter([("Image", image.as_deref())]))];
+        [(Some("Config"), serde_json::to_value(rest)?), (Some("HostConfig"), serde_json::to_value(body.host_config.clone().map(fixed))?), (None, Value::from_iter([("Image", Some(image))]))];
     let stated = sections.into_iter().flat_map(|(section, value)| match value {
         Value::Object(fields) => fields.into_iter().filter(|(_, stated)| !stated.is_null()).map(|(field, stated)| (named(section, &field), stated)).collect::<Vec<_>>(),
         _ => Vec::new(),
@@ -119,9 +119,11 @@ fn fields(body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerE
     Ok(stated.collect())
 }
 
-pub(super) fn digests(body: &ContainerCreateBody) -> Result<BTreeMap<String, String>, DockerError> {
-    fields(body)?.into_iter().map(|(field, value)| fingerprint(&value).map(|digest| (field, digest))).collect()
+fn digests_of(fields: &BTreeMap<String, Value>) -> Result<BTreeMap<String, String>, DockerError> {
+    fields.iter().map(|(field, value)| fingerprint(value).map(|digest| (field.clone(), digest))).collect()
 }
+
+pub(super) fn digests(image: &str, body: &ContainerCreateBody) -> Result<BTreeMap<String, String>, DockerError> { digests_of(&fields(image, body)?) }
 
 pub(super) fn inherited<'env>(environment: Option<&'env [String]>, stated: Option<&[String]>) -> BTreeSet<&'env String> {
     let own = stated.into_iter().flatten().map(|entry| variable(entry)).collect::<BTreeSet<_>>();

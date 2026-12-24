@@ -204,12 +204,18 @@ impl Waiting<'_> {
                             self.close_helper().await?;
                         }
                         if self.passes(&id, &held).await? {
-                            let current = self.inspect(&id).await?;
-                            if !(is_running(&current) && current.state.as_ref().is_some_and(|state| &state.started_at == started_at)) {
-                                held = current;
-                                continue;
-                            }
-                            if !matches!(self.docker.host(), Host::VirtualMachine(_)) || publishes(&id, &current, ends).await? {
+                            let checked = match self.probe.check {
+                                Some(_) => {
+                                    let current = self.inspect(&id).await?;
+                                    if !(is_running(&current) && current.state.as_ref().is_some_and(|state| &state.started_at == started_at)) {
+                                        held = current;
+                                        continue;
+                                    }
+                                    Some(current)
+                                }
+                                None => None,
+                            };
+                            if !matches!(self.docker.host(), Host::VirtualMachine(_)) || publishes(&id, checked.as_ref().unwrap_or(&held), ends).await? {
                                 return Ok(());
                             }
                             self.last = NotReady::Unpublished;
@@ -223,6 +229,9 @@ impl Waiting<'_> {
                 }
                 let timer = pin!(sleep(delay));
                 delay = delay.saturating_mul(2).min(retry);
+                if !self.docker.allows_idle() {
+                    events.set(None);
+                }
                 match events.as_mut().as_pin_mut() {
                     None => timer.await,
                     Some(mut stream) => match future::select(stream.next(), timer).await {

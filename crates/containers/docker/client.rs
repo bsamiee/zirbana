@@ -63,7 +63,7 @@ impl Docker {
     pub(crate) fn allows_idle(&self) -> bool {
         match self.host() {
             Host::Socket(_) | Host::VirtualMachine(_) => true,
-            Host::Ssh(_) => !self.dialer.channels.uses_command(),
+            Host::Ssh(_) => self.dialer.channels.allows_idle(),
         }
     }
 

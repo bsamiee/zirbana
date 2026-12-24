@@ -105,10 +105,13 @@ impl Docker {
 
     async fn restore(&self, project: &Project, key: &str, transaction: &Transaction<'_>) -> Result<(), NEVec<DockerError>> {
         let candidates = transaction.records.iter().filter(|record| record.is_candidate()).collect::<Vec<_>>();
-        let mut previous = Vec::new();
-        for record in transaction.predecessors() {
-            previous.push((record, self.container(record.id()?).await?.ok_or_else(|| DockerError::missing(record.name))?));
-        }
+        let previous = future::join_all(transaction.predecessors().map(async |record| {
+            let held = self.container(record.id()?).await?.ok_or_else(|| DockerError::missing(record.name))?;
+            Ok::<_, DockerError>((record, held))
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
         let overlaps = !previous.is_empty() && previous.iter().all(|(_, held)| is_running(held));
         let remove = async || {
             for record in candidates.iter().rev() {

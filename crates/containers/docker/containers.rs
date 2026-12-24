@@ -7,7 +7,7 @@ pub mod ports;
 pub mod temporary;
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bollard::container::StartContainerResult;
 use bollard::errors::Error;
@@ -16,7 +16,7 @@ use bollard::models::{
     RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RemoveVolumeOptions, RenameContainerOptions, WaitContainerOptions};
-use futures::TryStreamExt;
+use futures::{TryStreamExt, future};
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use secrecy::ExposeSecret;
@@ -65,9 +65,9 @@ impl fmt::Debug for ContainerSpec {
 }
 
 impl ContainerSpec {
-    pub(crate) fn configuration(&self) -> ContainerCreateBody { ContainerCreateBody { image: Some(self.image.name.clone()), ..self.body.clone() } }
+    pub fn labels(&self) -> Result<HashMap<String, String>, DockerError> { self.labels_with(&digests(&self.image.name, &self.body)?) }
 
-    pub fn labels(&self) -> Result<HashMap<String, String>, DockerError> {
+    pub(super) fn labels_with(&self, config: &BTreeMap<String, String>) -> Result<HashMap<String, String>, DockerError> {
         let namespace = &self.project.namespace;
         let uploads = self
             .uploads
@@ -79,7 +79,7 @@ impl ContainerSpec {
             .collect::<Vec<_>>();
         let derived = [
             (Label::Name, self.identity.clone()),
-            (Label::ConfigHash, serde_json::to_string(&digests(&self.configuration())?)?),
+            (Label::ConfigHash, serde_json::to_string(config)?),
             (Label::Image, self.image.digest.to_string()),
             (Label::Readiness, serde_json::to_string(&self.probe)?),
         ];
@@ -109,15 +109,17 @@ impl Docker {
     }
 
     pub(crate) async fn container_body(&self, spec: &ContainerSpec, inputs: &RwLock<Inputs>) -> Result<(ContainerCreateBody, Vec<String>), DockerError> {
-        let image = self.image_for(&spec.image).await?;
+        let pins =
+            future::join_all(spec.networks().map(async |(network, endpoint)| Ok::<_, DockerError>((network.as_str(), self.network_pin(network, endpoint.network_id.as_deref(), inputs).await?))));
+        let (image, pinned) = future::join(self.image_for(&spec.image), pins).await;
+        let (image, mut pinned) = (image?, pinned.into_iter().collect::<Result<HashMap<_, _>, _>>()?);
         let (environment, volumes) = image.config.map_or_default(|config| (config.env, config.volumes.unwrap_or_default()));
         let id = image.id.to_string();
         let extra = [(Label::ImageId, id.clone()), (Label::Inherited, fingerprint(&inherited(environment.as_deref(), spec.body.env.as_deref()))?)];
         let labels = spec.labels()?.into_iter().chain(extra.map(|(label, value)| (spec.project.namespace.key(label), value))).collect();
         let mut body = ContainerCreateBody { image: Some(id), labels: Some(labels), ..spec.body.clone() };
-        let networks = body.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(HashMap::iter_mut));
-        for (network, endpoint) in networks {
-            endpoint.network_id = Some(self.network_pin(network, endpoint.network_id.as_deref(), inputs).await?);
+        for (network, endpoint) in body.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(HashMap::iter_mut)) {
+            endpoint.network_id = pinned.remove(network.as_str());
         }
         Ok((body, volumes))
     }
@@ -130,12 +132,14 @@ impl Docker {
         is_inherited: impl Fn(&Mount) -> bool,
         inputs: &RwLock<Inputs>,
     ) -> Result<String, DockerError> {
-        for (volume, inherited) in volume_mounts(&body).filter_map(|mount| Some((mount.source.as_deref()?, is_inherited(mount)))).unique() {
+        let volumes = volume_mounts(&body).filter_map(|mount| Some((mount.source.as_deref()?, is_inherited(mount)))).unique();
+        let checked = future::join_all(volumes.map(async |(volume, inherited)| {
             let missing = || DockerError::InputChanged { resource: Resource::Volume(volume.to_owned()) };
             let held = self.volume(volume).await?.ok_or_else(missing)?;
             (inherited || owns_volume(spec, &held.labels)).ok_or_else(|| Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })?;
-            inputs.read().await.preserves(&held).ok_or_else(missing)?;
-        }
+            inputs.read().await.preserves(&held).ok_or_else(missing)
+        }));
+        checked.await.into_iter().try_for_each(core::convert::identity)?;
         let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
         let ContainerCreateResponse { id, warnings } = self.api().create_container(Some(options), body).await?;
         warn(name, warnings);
@@ -159,19 +163,26 @@ impl Docker {
     pub async fn stop(&self, container: &str) -> Result<(), DockerError> { found(self.api().stop_container(container, None).await).map(drop) }
 
     pub async fn stop_and_remove(&self, container: &str) -> Result<(), DockerError> {
-        const ANONYMOUS: &str = "com.docker.volume.anonymous";
-        let held = self.container(container).await?;
-        self.stop(container).await?;
-        self.remove(container).await?;
-        for name in held.iter().flat_map(|held| held.mounts.iter().flatten()).filter_map(|mount| mount.name.as_deref()) {
-            if self.volume(name).await?.is_some_and(|volume| volume.labels.contains_key(ANONYMOUS)) {
-                match found(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await) {
-                    Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => (),
-                    removed => removed.map(drop)?,
-                }
-            }
+        match self.container(container).await? {
+            Some(held) => self.stop_and_remove_held(&held).await,
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    async fn stop_and_remove_held(&self, held: &ContainerInspectResponse) -> Result<(), DockerError> {
+        const ANONYMOUS: &str = "com.docker.volume.anonymous";
+        let id = id_of(held)?;
+        self.stop(id).await?;
+        self.remove(id).await?;
+        let mounts = held.mounts.iter().flatten().filter(|mount| mount.typ.as_deref().is_none_or(|kind| kind == "volume")).filter_map(|mount| mount.name.as_deref()).unique();
+        let removed = future::join_all(mounts.map(async |name| match self.volume(name).await? {
+            Some(volume) if volume.labels.contains_key(ANONYMOUS) => match found(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await) {
+                Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => Ok(()),
+                removed => removed.map(drop),
+            },
+            _ => Ok(()),
+        }));
+        removed.await.into_iter().try_for_each(core::convert::identity)
     }
 
     pub async fn remove(&self, container: &str) -> Result<(), DockerError> {
@@ -192,14 +203,21 @@ impl Docker {
     pub async fn remove_owned_container(&self, project: &Project, id: &str) -> Result<(), DockerError> {
         match self.container(id).await? {
             None => Ok(()),
-            Some(held) if held.id.as_deref() == Some(id) && project.owns(labels(&held)) && project.label(labels(&held), Label::Session).is_none() => self.remove_confirmed(id).await,
+            Some(held) if held.id.as_deref() == Some(id) && project.owns(labels(&held)) && project.label(labels(&held), Label::Session).is_none() => self.remove_held_confirmed(&held, id).await,
             Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Container(held.id) }.into()),
         }
     }
 
     pub(crate) async fn remove_confirmed(&self, id: &str) -> Result<(), DockerError> {
-        self.stop_and_remove(id).await?;
-        self.container(id).await?.is_none().ok_or_else(|| DockerError::NotRemoved { subject: id.to_owned() })
+        match self.container(id).await? {
+            Some(held) if held.id.as_deref() == Some(id) => self.remove_held_confirmed(&held, id).await,
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    async fn remove_held_confirmed(&self, held: &ContainerInspectResponse, id: &str) -> Result<(), DockerError> {
+        self.stop_and_remove_held(held).await?;
+        self.container(id).await?.is_none_or(|remaining| remaining.id.as_deref() != Some(id)).ok_or_else(|| DockerError::NotRemoved { subject: id.to_owned() })
     }
 }
 
