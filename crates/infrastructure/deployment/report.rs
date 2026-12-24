@@ -354,12 +354,13 @@ impl Plan {
             })
             .collect::<BTreeMap<_, _>>();
         let up = applications.keys().cloned().collect();
+        let dependencies = resources.dependencies(document);
         let exec = document
             .apps
             .iter()
             .map(|app| {
-                let selected = bindings.needed(app);
-                (app.id.name().clone(), selected.into_iter().map(Instance::<ServiceEngine>::name).cloned().collect())
+                let needed = dependencies.needed(&app.id);
+                (app.id.name().clone(), resources.instances.iter().filter(|instance| needed.contains(&instance.address())).map(Instance::name).cloned().collect())
             })
             .collect();
         let proxy = resources.instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::<ServiceEngine>::name).cloned();
@@ -395,7 +396,7 @@ impl Plan {
         Self::project(document, environment, placement, images, inventory, |_| None, |_| BTreeMap::new())
     }
 
-    fn project<'image, M: Eq, P>(
+    fn project<'image, M, P>(
         document: &Document,
         environment: &Environment,
         placement: &Placement<M, P>,
@@ -471,7 +472,7 @@ impl Plan {
             images,
             inventory: Box::new(inventory),
             ingress: environment.ingress.clone().map(Box::new),
-            private_paths: placement.paths().clone(),
+            private_paths: placement.paths.clone(),
             basis: None,
             source_tree: None,
             schemas: Vec::new(),

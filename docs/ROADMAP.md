@@ -10,7 +10,7 @@ Carry a build between runners. In `deployment/application` and `containers/build
 
 Extend `deployment/plan`, `deployment/machines` and `deployment/network` to describe provisioning and traffic changes. Give each new machine, address and route a producer. Resolve the native identity and host key from the recorded result. Resume after a lost supplier reply without ordering a second machine or switching traffic early.
 
-Allow a team to select one app in `deployment/requests`, `cli/` and `infrastructure/mcp`. Resolve its processes, named resources and dependencies in `infrastructure/placement`. Show the affected consumers of a shared service, including senders in other apps. A resize leaves their databases intact. Removing one app leaves its peers connected.
+Allow a team to select one app in `deployment/requests`, `cli/` and `infrastructure/mcp`. Carry the [selection](../crates/infrastructure/placement/README.md#02-selections) of `infrastructure/placement` through plans, claims and execution, and observe every running workload that holds capacity. Show the affected consumers of a shared service, including senders in other apps.
 
 Generalize from those operations. Move shared scheduling, typed outputs, event reporting and dependency selection to `infrastructure/provisioning`. Use it for local apply, deployment, promotion, previews, rollback, moves and removal. Preserve capability-specific observation and recovery. A provider SDK stays in its capability package. Each effect reports its reason, interruption, costs, data impact and result.
 

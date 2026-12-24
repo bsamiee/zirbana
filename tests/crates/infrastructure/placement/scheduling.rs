@@ -10,10 +10,12 @@ use zirbana::names::Name;
 use zirbana::provider::{digitalocean, google};
 use zirbana::reference::{Id, Kind};
 use zirbana_placement::PlanError;
+use zirbana_placement::address::Address;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::placed;
-use zirbana_placement::scheduling::{Evidence, Limits, Resource, Workload};
+use zirbana_placement::scheduling::{Evidence, Limits, Resource};
+use zirbana_placement::selection::Change;
 use zirbana_placement::services::Hosting;
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
@@ -68,17 +70,17 @@ fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
     let mut evidence = observed(environment);
     evidence.addresses = BTreeMap::from([(web.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 7).into()])), (storage.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 8).into()]))]);
     let placement = solved(&definition, environment, evidence)?;
-    let got = placement.allocations().map(|allocation| (allocation.workload, allocation.machine.clone(), allocation.copies)).sorted_unstable().collect::<Vec<_>>();
+    let got = placement.allocations().map(|allocation| (allocation.workload.clone(), allocation.machine.clone(), allocation.copies)).sorted_unstable().collect::<Vec<_>>();
     let want = [
-        (Workload::Container("container:search".parse()?), storage.clone(), 1),
-        (Workload::Daemon("daemon:sync".parse()?), storage.clone(), 1),
-        (Workload::Instance(Name::try_new("main")?), storage.clone(), 1),
-        (Workload::Instance(Name::try_new("jobs")?), web.clone(), 1),
-        (Workload::Instance(Name::try_new("cache-app-portfolio-sessions")?), web.clone(), 1),
-        (Workload::Process(process("portfolio", "web")?), web.clone(), 1),
-        (Workload::Process(process("portfolio", "web")?), storage.clone(), 1),
-        (Workload::Process(process("portfolio", "work")?), storage.clone(), 1),
-        (Workload::Process(process("resize", "work")?), web.clone(), 2),
+        (Address::Container("container:search".parse()?), storage.clone(), 1),
+        (Address::Daemon("daemon:sync".parse()?), storage.clone(), 1),
+        (Address::Instance(Name::try_new("main")?), storage.clone(), 1),
+        (Address::Instance(Name::try_new("jobs")?), web.clone(), 1),
+        (Address::Instance(Name::try_new("cache-app-portfolio-sessions")?), web.clone(), 1),
+        (Address::Process(process("portfolio", "web")?), web.clone(), 1),
+        (Address::Process(process("portfolio", "web")?), storage.clone(), 1),
+        (Address::Process(process("portfolio", "work")?), storage.clone(), 1),
+        (Address::Process(process("resize", "work")?), web.clone(), 2),
     ];
     assert_eq!(got, want.into_iter().sorted_unstable().collect::<Vec<_>>());
     let hosted = placement
@@ -93,7 +95,7 @@ fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
     assert_eq!(hosted, [(ServiceKind::ObjectStorage, &HostedService::CloudflareR2)]);
     for (source, destination, address) in [(&web, &storage, Ipv4Addr::new(10, 30, 1, 8)), (&storage, &web, Ipv4Addr::new(10, 30, 1, 7))] {
         let paths = placement
-            .paths()
+            .paths
             .between(source, destination)
             .iter()
             .map(|path| (path.network.as_ref().map(Name::as_ref), path.source.to_string(), path.destination.to_string(), path.kind.as_ref(), path.observed));
@@ -132,21 +134,21 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
     let fields = format!(r#"{TWO}{CONTAINER},"place":[{{"workload":"container:search","on":["machine:box","machine:web"],"replicas":1}}]"#);
     let definition = decode(&document("", &fields))?;
     let environment = definition.environments.first().ok_or(Failure::Environment)?;
-    let workload = Workload::Container("container:search".parse()?);
+    let workload = Address::Container("container:search".parse()?);
     let (box_name, web) = (Name::try_new("box")?, Name::try_new("web")?);
     let mut evidence = observed(environment);
     evidence.machines.get_mut(&box_name).ok_or(Failure::Missing("box evidence"))?.available = false;
     let intent = placed(&definition, environment).map_err(PlanError::Refused)?;
-    let initial = intent.schedule(&definition, environment, evidence.clone())?;
+    let initial = intent.schedule(&definition, environment, Change::default(), evidence.clone());
     let unsuitable = |found: &PlacementConflict, name: &Name| matches!(found, PlacementConflict::Unsuitable { workload: refused, machine, .. } if *refused == workload && machine == name);
-    let eligible = initial.eligibility(&workload).map(|(host, bounds)| (host.name().as_ref(), bounds)).collect::<BTreeMap<_, _>>();
+    let eligible = initial.eligibility(&workload)?.into_iter().map(|(host, bounds)| (host.name().to_string(), bounds)).collect::<BTreeMap<_, _>>();
     assert_matches!((eligible.get("box"), eligible.get("web")), (Some(Err(conflict)), Some(Ok(bounds))) if unsuitable(conflict, &box_name) && *bounds == (0..=1), "{eligible:?}");
     let placement = initial.solve(microlp::SolveOptions::default())?;
-    assert_eq!(placement.allocations().map(|entry| (entry.workload, entry.machine.name(), entry.copies)).collect::<Vec<_>>(), [(workload.clone(), &web, 1)]);
+    assert_eq!(placement.allocations().map(|entry| (entry.workload.clone(), entry.machine.name(), entry.copies)).collect::<Vec<_>>(), [(workload.clone(), &web, 1)]);
 
     evidence.machines.remove(&web);
     assert_matches!(placement.admit(&definition, environment, &evidence).1, Err(PlanError::Conflicts(conflicts)) if matches!(conflicts.as_ref().as_slice(), [only] if unsuitable(only, &web)));
-    let outcome = intent.schedule(&definition, environment, evidence)?.solve(microlp::SolveOptions::default());
+    let outcome = intent.schedule(&definition, environment, Change::default(), evidence).solve(microlp::SolveOptions::default());
     assert_matches!(outcome, Err(PlanError::Conflicts(conflicts)) if matches!(
         conflicts.as_ref().as_slice(),
         [first, second, PlacementConflict::Count { copies: 1, assigned: 0, .. }] if unsuitable(first, &box_name) && unsuitable(second, &web)
@@ -177,14 +179,17 @@ fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Re
     let changed = placement.admit(&definition, environment, &evidence).1;
     assert_matches!(changed, Err(PlanError::Conflicts(conflicts)) if matches!(
         conflicts.as_ref().as_slice(),
-        [PlacementConflict::Capacity { machine: short, resource: Resource::Cpu, required: 2, observed: Some(1) }, PlacementConflict::Unreachable { machine: cut, .. }] if *short == web && *cut == web
+        [
+            PlacementConflict::Capacity { machine: short, resource: Resource::Cpu, required: 2, observed: Some(1), .. },
+            PlacementConflict::Unreachable { machine: cut, .. }
+        ] if *short == web && *cut == web
     ));
 
     evidence.machines.get_mut(&storage).ok_or(Failure::Missing("box evidence"))?.gpus = None;
     let unobserved = solved(&definition, environment, evidence);
     assert_matches!(unobserved, Err(PlanError::Conflicts(conflicts)) if conflicts.iter().any(|conflict| matches!(
         conflict,
-        PlacementConflict::Capacity { machine, resource: Resource::Gpu, required: 1, observed: None } if *machine == storage
+        PlacementConflict::Capacity { machine, resource: Resource::Gpu, required: 1, observed: None, .. } if *machine == storage
     )));
     Ok(())
 }

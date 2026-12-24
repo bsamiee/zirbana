@@ -10268,7 +10268,6 @@ dependencies = [
  "itertools 0.16.0",
  "microlp",
  "nonempty-collections",
- "petgraph",
  "rust_decimal",
  "secrecy",
  "serde",

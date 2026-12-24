@@ -51,7 +51,7 @@ impl Supervisor {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn kept<On>(
+pub(crate) fn supervised<On>(
     containers: &[Container],
     daemons: &[Daemon],
     os: Os,

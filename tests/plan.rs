@@ -32,6 +32,7 @@ use zirbana_placement::PlanError;
 use zirbana_placement::placement::placed;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::scheduling::{Evidence, Limits};
+use zirbana_placement::selection::Change;
 use zirbana_project_tests::decode;
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
@@ -415,7 +416,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         ]),
         ..Evidence::default()
     };
-    let placement = candidates.schedule(&document, environment, evidence)?.solve(microlp::SolveOptions::default())?;
+    let placement = candidates.schedule(&document, environment, Change::default(), evidence).solve(microlp::SolveOptions::default())?;
     let (busybox, index) = (format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)), "ghcr.io/bsamiee/index:2");
     let images = vec![signed(index, "ghcr.io", &format!("sha256:{}", "9".repeat(64)))?, PinnedImage::parse(&busybox)?];
     let plan = Plan::named(&document, environment, &placement, &images, Inventory::default());
