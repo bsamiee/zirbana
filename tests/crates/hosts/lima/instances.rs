@@ -13,7 +13,7 @@ use tokio::time;
 use zirbana_lima::configuration::Provision;
 use zirbana_lima::{Change, Configuration, Lima, LimaError};
 use zirbana_machine::MachineError;
-use zirbana_terminal::process::ExitStatus;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -71,8 +71,8 @@ async fn lima_step_failure_keeps_its_exit_and_stops_the_sequence(#[case] change:
     let lima = lima_runner(home.path(), "printf '%s\\n' 'guest disk unavailable' >&2\nexit 37")?;
     let configuration = Configuration { provision: vec![Provision::System { script: script.repeat(1 << 20) }], ..Configuration::default() };
     let outcome = time::timeout(Duration::from_secs(3), lima.apply(INSTANCE, &configuration, &change)).await?;
-    assert_matches!(outcome, Err(LimaError::Machine(MachineError::Command { source, .. }))
-        if source.status == ExitStatus::Exited(37) && source.stderr == "guest disk unavailable\n" && source.command.contains("bin/limactl "));
+    assert_matches!(outcome, Err(LimaError::Machine(MachineError::Command { source: CommandError { command, status: ExitStatus::Exited(37), stderr }, .. }))
+        if stderr == "guest disk unavailable\n" && command.contains("bin/limactl "));
     assert_eq!(calls(home.path()).await?, [words.join("\0")], "{change:?}");
     Ok(())
 }
@@ -103,8 +103,8 @@ async fn a_stopped_lima_guest_starts_only_after_its_edit_succeeds(#[case] edit_s
             assert_eq!(recorded, [edit, "start\0--tty=false\0zirbana".to_owned()]);
         }
         _ => {
-            assert_matches!(outcome, Err(LimaError::Machine(MachineError::Command { source, .. }))
-                if source.status == ExitStatus::Exited(edit_status) && source.stderr == "edit outcome\n" && source.command.contains("bin/limactl "));
+            assert_matches!(outcome, Err(LimaError::Machine(MachineError::Command { source: CommandError { command, status: ExitStatus::Exited(status), stderr }, .. }))
+                if status == edit_status && stderr == "edit outcome\n" && command.contains("bin/limactl "));
             assert_eq!(recorded, [edit]);
         }
     }
