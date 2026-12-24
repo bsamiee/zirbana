@@ -3,8 +3,8 @@ pub mod connections;
 pub mod exec;
 pub mod files;
 pub mod health;
+pub mod helpers;
 pub mod ports;
-pub mod temporary;
 
 use core::fmt;
 use core::time::Duration;
@@ -16,7 +16,7 @@ use bollard::models::{
     ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Mount, MountType,
     RestartPolicyNameEnum,
 };
-use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RemoveVolumeOptions, RenameContainerOptions, WaitContainerOptions};
+use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
 use futures::{TryStreamExt, future};
 use hmac_sha256::Hash;
 use itertools::Itertools;
@@ -27,7 +27,7 @@ use zirbana_registry::PinnedImage;
 use self::comparison::{fields, inherited, variable};
 use self::files::{Upload, UploadChange};
 use self::health::Probe;
-use crate::client::Docker;
+use crate::client::{Docker, joined};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
 use crate::projects::plan::Resource;
 use crate::projects::replacement::Retention;
@@ -175,18 +175,22 @@ impl Docker {
     pub async fn stop_and_remove(&self, container: &str) -> Result<(), DockerError> {
         const ANONYMOUS: &str = "com.docker.volume.anonymous";
         let Some(held) = self.container(container).await? else { return Ok(()) };
-        let id = id_of(&held)?;
-        self.stop(id).await?;
-        self.remove(id).await?;
-        let mounts = held.mounts.iter().flatten().filter(|mount| mount.typ.as_deref().is_none_or(|kind| kind == "volume")).filter_map(|mount| mount.name.as_deref()).unique();
-        let removed = future::join_all(mounts.map(async |name| match self.volume(name).await? {
-            Some(volume) if volume.labels.contains_key(ANONYMOUS) => match found(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await) {
-                Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => Ok(()),
-                removed => removed.map(drop),
-            },
-            _ => Ok(()),
-        }));
-        removed.await.into_iter().collect()
+        let id = id_of(&held)?.to_owned();
+        self.stop(&id).await?;
+        let mounts = held.mounts.into_iter().flatten().filter(|mount| mount.typ.as_deref().is_none_or(|kind| kind == "volume")).filter_map(|mount| mount.name).unique();
+        let (docker, volumes) = (self.clone(), mounts.collect::<Vec<_>>());
+        let removing = tokio::spawn(async move {
+            docker.remove(&id).await?;
+            let removed = future::join_all(volumes.iter().map(async |name| match docker.volume(name).await? {
+                Some(volume) if volume.labels.contains_key(ANONYMOUS) => match docker.remove_volume(name).await {
+                    Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => Ok(()),
+                    removed => removed,
+                },
+                _ => Ok(()),
+            }));
+            removed.await.into_iter().collect()
+        });
+        joined(removing.await)?
     }
 
     pub async fn remove(&self, container: &str) -> Result<(), DockerError> {

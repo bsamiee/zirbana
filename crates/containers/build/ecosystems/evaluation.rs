@@ -10,7 +10,7 @@ use oci_spec::image::Platform;
 use validated::Validated;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
-use zirbana_docker::containers::temporary::Temporary;
+use zirbana_docker::containers::helpers::HelperContainer;
 use zirbana_docker::{Docker, Namespace};
 use zirbana_filesystem::Cache;
 use zirbana_registry::{AuthConfig, PinnedImage};
@@ -66,7 +66,7 @@ impl Evaluator {
             host_config: Some(HostConfig { network_mode: Some("none".to_owned()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let container = Temporary::start(docker, &self.namespace, body, Some(platform)).await.map_err(BuildError::from)?;
+        let container = HelperContainer::start(docker, &self.namespace, body, Some(platform)).await.map_err(BuildError::from)?;
         let evaluated = async {
             let uploads = files.into_iter().map(|(path, content)| Upload { path: in_repository(path), bytes: content.to_vec().into(), mode: 0o644, .. });
             docker.upload(container.id(), &uploads.collect::<Vec<_>>()).await?;

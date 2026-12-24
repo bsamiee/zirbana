@@ -18,7 +18,7 @@ use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
 use zirbana_build::{Application, Build, BuildError, BuildInputs, Capture, Content, Destination, Ecosystem, EcosystemError, Image, SourceError, WorkingTree};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel};
 use zirbana_docker::containers::exec::{Limits, Output};
-use zirbana_docker::containers::temporary::{IMAGES, Temporary};
+use zirbana_docker::containers::helpers::{IMAGES, HelperContainer};
 use zirbana_docker::{Docker, DockerError, Label, Namespace, Project};
 use zirbana_docker_tests::Object;
 use zirbana_registry::{AuthConfig, Client, PinnedImage, RegistryError};
@@ -361,7 +361,7 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Box<dyn 
         ];
         let host = HostConfig { network_mode: Some(format!("container:{server}")), ..HostConfig::default() };
         let probing = ContainerCreateBody { image: Some(curl.id.to_string()), host_config: Some(host), ..ContainerCreateBody::default() };
-        let probe = Temporary::start(&engine, &NAMESPACE, probing, Some(&platform)).await?;
+        let probe = HelperContainer::start(&engine, &NAMESPACE, probing, Some(&platform)).await?;
         let answered = probe.run(command.map(str::to_owned).into(), Limits { .. }).await;
         let released_probe = probe.close().await;
         let released_server = engine.remove(&server).await;

@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::containers::temporary::{IMAGES, Temporary};
+use zirbana_docker::containers::helpers::{HelperContainer, IMAGES};
 use zirbana_docker::projects::removal::Scope;
 use zirbana_docker::{Docker, DockerError, Host, Label, Namespace, Owner};
 use zirbana_docker_tests::{Object, own};
@@ -38,7 +38,7 @@ async fn removed(docker: &Docker, id: &str) -> Result<(), Box<dyn Error>> {
 async fn a_helper_ends_with_its_callers_connection_while_its_command_runs() -> Result<(), Box<dyn Error>> {
     let (docker, namespace) = (Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?, namespace()?);
     let image = docker.acquire(&IMAGES.curl, None).await?.id.to_string();
-    let helper = Temporary::start(&docker, &namespace, ContainerCreateBody { image: Some(image), ..ContainerCreateBody::default() }, None).await?;
+    let helper = HelperContainer::start(&docker, &namespace, ContainerCreateBody { image: Some(image), ..ContainerCreateBody::default() }, None).await?;
     let id = helper.id().to_owned();
     let command = ["sh", "-c", "trap '' TERM INT HUP; sleep 600"].map(str::to_owned);
     assert!(timeout(Duration::from_secs(1), helper.run(command.into(), Limits { .. })).await.is_err(), "the command outlasts its caller");

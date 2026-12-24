@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::client::{Docker, joined};
 use crate::containers::exec::Limits;
+use crate::containers::helpers::HelperContainer;
 use crate::containers::id_of;
-use crate::containers::temporary::Temporary;
 use crate::errors::{DockerError, found};
 use crate::projects::Namespace;
 
@@ -131,7 +131,7 @@ impl Docker {
         match self.output(container, own).await {
             Err(DockerError::Exited { status, .. }) if NOT_FOUND.contains(&status) => {
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
-                let started = Temporary::with_curl(self, namespace, host).await?;
+                let started = HelperContainer::with_curl(self, namespace, host).await?;
                 started.scoped(async |helper| helper.run(words(ROOT), Limits { .. }).await?.success(container, words("").join(" "))).await
             }
             moved => moved,

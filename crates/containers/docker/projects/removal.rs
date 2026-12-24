@@ -7,7 +7,7 @@ use std::path::Path;
 
 use bollard::container::LogOutput;
 use bollard::models::{ContainerCreateBody, ContainerSummary, HostConfig, Mount, MountType, Network, Volume};
-use bollard::query_parameters::{CreateContainerOptions, ListNetworksOptions, RemoveVolumeOptions};
+use bollard::query_parameters::{CreateContainerOptions, ListNetworksOptions};
 use futures::{StreamExt, future};
 use hmac_sha256::Hash;
 use nonempty_collections::NEVec;
@@ -19,9 +19,9 @@ use crate::client::Docker;
 use crate::client::hosts::SYSTEM_SOCKET;
 use crate::containers::exec::Attached;
 use crate::containers::health::NotReady;
-use crate::containers::temporary::IMAGES;
+use crate::containers::helpers::IMAGES;
 use crate::containers::{labels, summary_id};
-use crate::errors::{Conflict, ConflictOwner, DockerError, all, found};
+use crate::errors::{Conflict, ConflictOwner, DockerError, all};
 use crate::projects::{Label, Namespace, Project, each, filters};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -161,7 +161,7 @@ impl Docker {
         let networks = networks.into_iter().filter(|held| scope.holds(held.labels.as_ref())).filter_map(|held| held.id).collect::<Vec<_>>();
         let volumes = volumes.into_iter().filter(|held| scope.holds(Some(&held.labels))).map(|held| held.name);
         let remove_volume = async |name: String| match self.volume(&name).await? {
-            Some(held) if scope.holds(Some(&held.labels)) => found(self.api().remove_volume(&name, None::<RemoveVolumeOptions>).await).map(drop),
+            Some(held) if scope.holds(Some(&held.labels)) => self.remove_volume(&name).await,
             Some(_) | None => Ok(()),
         };
         let (networks, volumes) = future::join(each(networks.iter().map(|id| self.remove_network(id, id)).collect(), bound), each(volumes.map(remove_volume).collect(), bound)).await;

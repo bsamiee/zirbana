@@ -1,6 +1,7 @@
 mod occupancy;
 mod transactions;
 
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -93,20 +94,25 @@ impl Docker {
     }
 
     async fn install(&self, transaction: &str, retention: Retention, members: &[(&ContainerSpec, Option<ContainerInspectResponse>)]) -> Result<Vec<String>, NEVec<DockerError>> {
-        let mut candidates = Vec::new();
-        for (position, (spec, predecessor)) in members.iter().enumerate() {
+        let requested = future::join_all(members.iter().zip(0_usize..).map(async |((spec, predecessor), position)| {
             let (mut body, volumes) = self.container_body(spec).await?;
             inherit_storage(spec, &mut body, &volumes, predecessor.as_ref().and_then(|held| held.mounts.as_deref()).unwrap_or_default())?;
             body.labels.get_or_insert_default().insert(spec.project.namespace.key(Label::Replacement), format!("{transaction}.{position}"));
-            let serves = spec.started && members.len() == 1 && predecessor.as_ref().is_some_and(|held| Occupancy::from(&body).can_run_beside(held));
-            (retention != Retention::KeepRunning || serves || !predecessor.as_ref().is_some_and(is_active)).ok_or_else(|| DockerError::Unretainable { name: spec.name.clone() })?;
-            let (aliases, restart_policy) = if serves { on_probation(&mut body) } else { Default::default() };
+            Ok::<_, DockerError>(body)
+        }));
+        let bodies = requested.await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let overlaps = matches!((members, bodies.as_slice()), ([(spec, Some(held))], [body]) if spec.started && Occupancy::from(body).can_run_beside(held));
+        let interrupted = members.iter().find(|(_, held)| retention == Retention::KeepRunning && !overlaps && held.as_ref().is_some_and(is_active));
+        interrupted.map_or(Ok(()), |(spec, _)| Err(DockerError::Unretainable { name: spec.name.clone() }))?;
+        let mut candidates = Vec::new();
+        for (position, ((spec, _), mut body)) in iter::zip(members, bodies).enumerate() {
+            let (aliases, restart_policy) = if overlaps { on_probation(&mut body) } else { Default::default() };
             let id = self.create_named(spec, &staged_address(&spec.project, transaction, Stage::Incoming, position, &spec.name), body).await?;
             for path in spec.uploads.iter().filter(|upload| upload.exclusive).map(|upload| &upload.path) {
                 self.file_status(&id, path).await?.is_none().ok_or_else(|| DockerError::Occupied { name: spec.name.clone(), path: path.clone() })?;
             }
             self.upload(&id, &spec.uploads).await?;
-            if serves {
+            if overlaps {
                 self.start(spec, &id).await?;
             }
             if !aliases.is_empty() {
@@ -116,7 +122,7 @@ impl Docker {
             if restart_policy.is_some() {
                 self.update(&id, ContainerUpdateBody { restart_policy, ..ContainerUpdateBody::default() }).await?;
             }
-            candidates.push((spec, id, serves));
+            candidates.push((*spec, id));
         }
         for (position, (spec, held)) in members.iter().enumerate().rev() {
             let Some(held) = held else { continue };
@@ -127,17 +133,17 @@ impl Docker {
             }
             let stage = if is_active(held) { Stage::Running } else { Stage::Stopped };
             self.rename(id, &staged_address(&spec.project, transaction, stage, position, name_of(held).unwrap_or_default())).await?;
-            if !candidates.iter().any(|(.., serves)| *serves) {
+            if !overlaps {
                 self.stop(id).await?;
             }
         }
-        for (spec, id, _) in candidates.iter().filter(|(.., serves)| !serves) {
+        for (spec, id) in candidates.iter().filter(|_| !overlaps) {
             self.start(spec, id).await?;
         }
-        for (spec, id, _) in &candidates {
+        for (spec, id) in &candidates {
             self.rename(id, &spec.name).await?;
         }
-        Ok(candidates.into_iter().map(|(_, id, _)| id).collect())
+        Ok(candidates.into_iter().map(|(_, id)| id).collect())
     }
 
     pub async fn start(&self, spec: &ContainerSpec, id: &str) -> Result<(), NEVec<DockerError>> {
@@ -210,7 +216,7 @@ impl Docker {
         }
         let leaving = transaction.predecessors().rev().filter(|_| handover != Handover::Resume || !transaction.keeps_predecessors());
         for Record { id, .. } in leaving {
-            self.withdraw(project, id).await?;
+            self.drain_and_stop(project, id).await?;
             match handover {
                 Handover::Archive => self.retain(project, id).await?,
                 _ => self.stop_and_remove(id).await?,
@@ -229,7 +235,7 @@ impl Docker {
         let remove = async || {
             for record in transaction.candidates().rev() {
                 if overlaps && record.stage.is_none() {
-                    self.withdraw(project, &record.id).await?;
+                    self.drain_and_stop(project, &record.id).await?;
                 }
                 self.stop_and_remove(&record.id).await?;
             }

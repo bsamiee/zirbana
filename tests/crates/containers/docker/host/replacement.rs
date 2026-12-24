@@ -8,7 +8,7 @@ use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::containers::temporary::IMAGES;
+use zirbana_docker::containers::helpers::IMAGES;
 use zirbana_docker::projects::replacement::{Handover, Member, Retention};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Project};
 use zirbana_docker_tests::{Object, own};

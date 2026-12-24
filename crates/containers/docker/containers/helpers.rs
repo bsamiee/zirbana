@@ -31,13 +31,13 @@ pub struct Images {
 
 #[derive(Debug)]
 #[must_use]
-pub struct Temporary {
+pub struct HelperContainer {
     docker: Docker,
     id: String,
     _input: SyncView<Pin<Box<dyn AsyncWrite + Send>>>,
 }
 
-impl Temporary {
+impl HelperContainer {
     pub async fn start(docker: &Docker, namespace: &Namespace, body: ContainerCreateBody, platform: Option<&Platform>) -> Result<Self, DockerError> {
         let body = ContainerCreateBody { entrypoint: Some(vec!["cat".to_owned()]), labels: Some(Project::helper(namespace.clone()).labels()), ..body };
         let options = CreateContainerOptions { platform: platform.map_or_default(|platform| platforms::display(platform).to_string()), ..CreateContainerOptions::default() };

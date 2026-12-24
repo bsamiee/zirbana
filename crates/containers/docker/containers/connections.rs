@@ -18,7 +18,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::client::{Docker, Host, pauses, within};
 use crate::containers::exec::Limits;
-use crate::containers::temporary::{IMAGES, Temporary};
+use crate::containers::helpers::{HelperContainer, IMAGES};
 use crate::containers::{is_running, labels};
 use crate::errors::{DockerError, decode};
 use crate::projects::{Label, Namespace, Project};
@@ -32,7 +32,7 @@ impl Docker {
         if endpoints.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let started = Temporary::in_network(self, &project.namespace, project.network().name).await?;
+        let started = HelperContainer::in_network(self, &project.namespace, project.network().name).await?;
         started.scoped(async |helper| Ok(self.reachable_from(helper.id(), endpoints, bound, window).await)).await
     }
 
@@ -119,20 +119,20 @@ impl Docker {
         Ok(sockets)
     }
 
-    pub(crate) async fn withdraw(&self, project: &Project, container: &str) -> Result<(), DockerError> {
+    pub(crate) async fn drain_and_stop(&self, project: &Project, container: &str) -> Result<(), DockerError> {
         let held = self.container(container).await?.filter(is_running);
         let within = held.as_ref().and_then(|held| project.label(labels(held), Label::Drain)?.parse().ok()).map_or(Duration::ZERO, Duration::from_millis);
         if !within.is_zero()
-            && let Err(error) = self.drained(&project.namespace, container, within).await
+            && let Err(error) = self.wait_idle(&project.namespace, container, within).await
         {
             tracing::warn!(container, %error, "could not watch the connections of a leaving container");
         }
         self.stop(container).await
     }
 
-    async fn drained(&self, namespace: &Namespace, container: &str, within: Duration) -> Result<(), DockerError> {
-        let started = Temporary::in_network(self, namespace, format!("container:{container}")).await?;
-        let idle = async |helper: &Temporary| {
+    async fn wait_idle(&self, namespace: &Namespace, container: &str, within: Duration) -> Result<(), DockerError> {
+        let started = HelperContainer::in_network(self, namespace, format!("container:{container}")).await?;
+        let idle = async |helper: &HelperContainer| {
             let mut pauses = pin!(pauses(Duration::from_millis(200), stream::pending::<()>()));
             loop {
                 let sockets = self.tcp_sockets(helper.id()).await?;
@@ -175,7 +175,7 @@ impl Docker {
             host_config: Some(HostConfig { network_mode: Some(format!("container:{id}")), cap_add: Some(vec!["NET_ADMIN".to_owned()]), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let started = Temporary::start(self, namespace, body, Some(&platform)).await?;
+        let started = HelperContainer::start(self, namespace, body, Some(&platform)).await?;
         let counted = started.scoped(async |helper| {
             let listing = helper.run(["sh", "-c", COUNT].map(str::to_owned).into(), limits).await?.success(helper.id(), "nft --json --file -".to_owned())?;
             let subject = format!("connection counter of container {id}");
