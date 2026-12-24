@@ -31,7 +31,7 @@ aws-sdk-s3.workspace = true
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
 derive_more = { workspace = true, features = ["display"] }
-futures = { workspace = true, features = ["alloc"] }
+futures = { workspace = true, features = ["alloc", "async-await"] }
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 nonempty-collections = { workspace = true, optional = true }
