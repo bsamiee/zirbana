@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
-use zirbana::provider::github::valid_branch;
+use zirbana::provider::github;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Id, Kind};
 use zirbana_state::journal::ReleaseSource;
@@ -64,12 +64,12 @@ impl<'client> GitHub<'client> {
 
     pub(crate) fn branch<'branch>(&'branch self, stated: Option<&'branch str>) -> Result<&'branch str, GitHubError> {
         let branch = stated.or(self.repository.default_branch.as_deref()).ok_or(GitHubError::MissingBranch(self.repository.id))?;
-        valid_branch(branch).ok_or_else(|| GitHubError::InvalidBranch(branch.to_owned()))?;
+        github::valid_branch(branch).ok_or_else(|| GitHubError::InvalidBranch(branch.to_owned()))?;
         Ok(branch)
     }
 
     pub(crate) async fn head(&self, branch: &str) -> Result<ReleaseSource, GitHubError> {
-        valid_branch(branch).ok_or_else(|| GitHubError::InvalidBranch(branch.to_owned()))?;
+        github::valid_branch(branch).ok_or_else(|| GitHubError::InvalidBranch(branch.to_owned()))?;
         let mut path = self.repository.url.clone();
         path.path_segments_mut().map_err(|()| GitHubError::MissingRepository)?.pop_if_empty().extend(["git", "ref", "heads"]).extend(branch.split('/'));
         let reference: Ref = self.client.get(path.path(), None::<&()>).await?;
@@ -121,7 +121,7 @@ impl<'client> GitHub<'client> {
     }
 }
 
-pub(crate) fn github_origin(root: &Path) -> Result<String, GitHubError> {
+pub(crate) fn github_origin(root: &Path) -> Result<github::Repository, GitHubError> {
     let checkout = gix::discover(root)?;
     let origin = checkout.find_remote("origin")?;
     let url = origin
@@ -133,11 +133,7 @@ pub(crate) fn github_origin(root: &Path) -> Result<String, GitHubError> {
         })
         .ok_or(GitHubError::Origin)?;
     let path = url.path_query_fragment().path.to_str().map_err(|_| GitHubError::Origin)?.trim_matches('/');
-    let name = path.strip_suffix(".git").unwrap_or(path);
-    match name.split_once('/') {
-        Some((owner, repository)) if valid_repository_segment(owner) && valid_repository_segment(repository) => Ok(name.to_owned()),
-        _ => Err(GitHubError::Origin),
-    }
+    path.parse().map_err(|_| GitHubError::Origin)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -177,8 +173,6 @@ pub enum GitHubError {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn valid_repository_segment(segment: &str) -> bool { !matches!(segment, "" | "." | "..") && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')) }
 
 pub(super) fn preview_namespace(repository: NonZero<u64>, production: &Name) -> String {
     let mut scope = Hash::new();

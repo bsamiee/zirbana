@@ -17,8 +17,9 @@ use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, Operat
 use super::github::{Preview, preview_namespace};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
-use crate::host::{Host, Run, processors};
+use crate::host::{Host, Run};
 use crate::inventory::access_inputs;
+use crate::machines::connections::Connections;
 use crate::record::Deployed;
 use crate::remote::environment_store;
 use crate::retirement::{self, Applied, Selection};
@@ -33,13 +34,14 @@ pub(crate) struct ActivePreview {
     pub(crate) revision: Revision,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub(crate) struct State {
     pub(crate) backend: Name,
     pub(crate) basis: StateBasis,
     pub(crate) applied: Option<ReleaseSource>,
     pub(crate) previews: BTreeMap<NonZero<u64>, ActivePreview>,
     pub(crate) generations: BTreeMap<NonZero<u64>, Revision>,
+    pub(crate) storage: ClaimStore,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -71,15 +73,14 @@ pub enum PreviewError {
 pub(crate) async fn state(document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<State, PreviewError> {
     let index = index(document, environment, repository)?;
     let storage = storage(document, environment, host).await?;
-    let store = &storage;
-    let (release, previews) = tokio::join!(store.read(environment), store.read(&index));
+    let (release, previews) = tokio::join!(storage.read(environment), storage.read(&index));
     let release = release?;
     let applied = applied_source(&release);
     let recorded = previews?;
     let entries = preview_index(&recorded, repository);
     let generations = entries.iter().map(|(&pull, entry)| (pull, entry.revision)).collect();
     let active = entries.into_iter().filter_map(|(pull, entry)| entry.active.map(|(active, _)| (pull, active))).collect();
-    Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied, previews: active, generations })
+    Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied, previews: active, generations, storage })
 }
 
 fn applied_source(release: &Snapshot<Deployed>) -> Option<ReleaseSource> {
@@ -132,7 +133,7 @@ fn preview_index(state: &Snapshot<Deployed>, repository: NonZero<u64>) -> BTreeM
 pub(crate) async fn apply_preview(
     run: &mut Run,
     (mut document, declaration): (Document, Value),
-    environment: &Name,
+    (environment, storage): (&Name, &ClaimStore),
     host: &Host,
     template: &Name,
     preview: Preview,
@@ -141,7 +142,6 @@ pub(crate) async fn apply_preview(
     let expires = preview.expires;
     (Timestamp::now() < expires).ok_or(PreviewError::Expired(expires))?;
     let index = index(&document, environment, preview.source.repository)?;
-    let storage = run.bounded(async || storage(&document, environment, host).await).await?;
     let holder = host.claimant(format_args!("preview {environment}")).map_err(StateFailure::from)?;
     let mut claim = storage.open(&index, &holder).await?;
     let result = Box::pin(async {
@@ -181,9 +181,14 @@ pub(crate) async fn apply_preview(
     claim.release_after(result, preview_release).await
 }
 
-pub(crate) async fn retire_preview(run: &mut Run, document: &Document, declaration: &Value, environment: &Name, host: &Host, active: &ActivePreview) -> Result<Option<Applied>, PreviewError> {
+pub(crate) async fn retire_preview(
+    run: &mut Run,
+    (document, declaration): (&Document, &Value),
+    (environment, storage): (&Name, &ClaimStore),
+    host: &Host,
+    active: &ActivePreview,
+) -> Result<Option<Applied>, PreviewError> {
     let index = index(document, environment, active.preview.source.repository)?;
-    let storage = run.bounded(async || storage(document, environment, host).await).await?;
     let holder = host.claimant(format_args!("retire preview {environment}")).map_err(StateFailure::from)?;
     let mut claim = storage.open(&index, &holder).await?;
     let current = preview_index(claim.state(), active.preview.source.repository)
@@ -260,23 +265,28 @@ async fn storage(document: &Document, environment: &Name, host: &Host) -> Result
 async fn detach(run: &mut Run, document: &Document, environment: &Name, host: &Host, revision: Revision) -> Result<(), PreviewError> {
     let preview = crate::plan::environment(document, environment)?;
     let Some(ingress) = preview.ingress.as_ref().filter(|_| !preview.routes.is_empty()) else { return Ok(()) };
-    let machine = preview.machines.iter().find(|machine| machine.id == ingress.machine).ok_or_else(|| PreviewError::Template(environment.clone()))?;
-    let (docker, store, holder) = run
+    let machine = preview.machines.iter().find(|machine| machine.id == ingress.machine && machine.uses_ssh()).ok_or_else(|| PreviewError::Template(environment.clone()))?;
+    let (held, native, store, holder) = run
         .bounded(async || {
             let (held, native) = access_inputs(document, preview, host).await;
-            let accounts = Accounts::new(&held.names, native);
-            let (mut machines, _) = crate::remote::access(document, preview, host, &held, &accounts, [machine], processors()?).await?;
-            let connection = machines.remove(machine.id.name()).ok_or_else(|| PreviewError::Template(environment.clone()))??.connected(machine.id.name())?;
-            let docker = zirbana_docker::Docker::connect(zirbana_docker::Host::from(&connection)).map_err(DeploymentError::from)?;
             let store = environment_store(document, host, &held).await?;
             let holder = host.claimant(format_args!("drain preview {environment}")).map_err(StateFailure::from)?;
-            Ok::<_, PreviewError>((docker, store, holder))
+            Ok::<_, PreviewError>((held, native, store, holder))
         })
         .await?;
     let mut claim = store.open(environment, &holder).await?;
     let project = crate::ownership::project(&document.backend, environment);
-    let within = run.readiness_deadline(document.timeout).saturating_duration_since(tokio::time::Instant::now());
-    let result = run.bounded(async || crate::ingress::detach(&project, &docker, &machine.id, &mut claim, revision, within).await).await;
+    let deadline = run.readiness_deadline(document.timeout);
+    let result = run
+        .bounded(async || {
+            let accounts = Accounts::new(&held.names, native);
+            let connections = Connections::new(&project, preview, &accounts, &held.names);
+            let connection = crate::remote::server::observe(&connections, machine, claim.state()).await?.connected(machine.id.name())?;
+            let docker = zirbana_docker::Docker::connect(zirbana_docker::Host::from(&connection))?;
+            let within = deadline.saturating_duration_since(tokio::time::Instant::now());
+            crate::ingress::detach(&project, &docker, &machine.id, &mut claim, revision, within).await
+        })
+        .await;
     claim.release_after(result.map_err(PreviewError::from), preview_release).await
 }
 

@@ -1,4 +1,5 @@
 use core::fmt;
+use core::str::FromStr;
 
 use schemars::JsonSchema;
 use serde::de::Unexpected;
@@ -63,6 +64,15 @@ impl fmt::Display for Repository {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}/{}", self.owner, self.name) }
 }
 
+impl FromStr for Repository {
+    type Err = InvalidValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (owner, name) = value.strip_suffix(".git").unwrap_or(value).split_once('/').ok_or_else(|| InvalidValue::new("a GitHub owner and repository", value))?;
+        Ok(Self { owner: segment(owner.to_owned())?, name: segment(name.to_owned())? })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewPolicy {
@@ -97,12 +107,13 @@ impl<'de> DeserializeAs<'de, String> for Runner {
 #[must_use]
 pub fn valid_branch(branch: &str) -> bool { !branch.starts_with('-') && gix_validate::reference::branch_name(format!("refs/heads/{branch}").as_str().into()).is_ok() }
 
-fn repository_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let found = String::deserialize(deserializer)?;
+fn repository_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> { segment(String::deserialize(deserializer)?).map_err(serde::de::Error::custom) }
+
+fn segment(found: String) -> Result<String, InvalidValue> {
     let name = found.as_str();
     if !matches!(name, "" | "." | ".." | ".git") && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')) {
         Ok(found)
     } else {
-        Err(serde::de::Error::custom(InvalidValue::new("one GitHub repository or owner name", found)))
+        Err(InvalidValue::new("one GitHub repository or owner name", found))
     }
 }

@@ -13,6 +13,7 @@ use tempfile::TempDir;
 use zirbana::app::process::CronExpression;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
+use zirbana_state::environment::ClaimStore;
 use zirbana_state::journal::ReleaseSource;
 
 use self::errors::DeliveryError;
@@ -111,6 +112,7 @@ struct Checkout<'delivery> {
 }
 
 struct Prepared {
+    source: ReleaseSource,
     host: Host,
     definition: Definition,
     document: Value,
@@ -140,9 +142,10 @@ pub async fn deliver(
             loaded => Some(loaded?),
         },
     };
+    let mut declared_repository = None;
     if let Some(zirbana::provider::github::Delivery::GitHub(config)) = loaded.and_then(|definition| definition.into_document().delivery) {
         settings.environment = settings.environment.or_else(|| Some(config.production.name().clone()));
-        settings.repository = settings.repository.or_else(|| config.repository.map(|repository| repository.to_string()));
+        declared_repository = config.repository;
         settings.branch = settings.branch.or(config.branch);
         let (preview, lifetime) = config.preview.map_or((None, None), |preview| (Some(preview.environment.name().clone()), Some(preview.lifetime)));
         settings.preview = settings.preview.or(preview);
@@ -169,10 +172,12 @@ pub async fn deliver(
     let token = stated(TOKEN).map(SecretString::from);
     let builder = stated("GITHUB_API_URL").map_or_else(|| Ok(Octocrab::builder()), |uri| Octocrab::builder().base_uri(uri)).map_err(GitHubError::from)?;
     let client = token.iter().fold(builder, |builder, token| builder.personal_token(token.clone())).build().map_err(GitHubError::from)?;
-    let repository = settings.repository.clone().map_or_else(|| github_origin(&host.root), Ok)?;
-    let (owner, name) =
-        repository.strip_suffix(".git").unwrap_or(&repository).split_once('/').filter(|(owner, name)| !owner.is_empty() && !name.is_empty() && !name.contains('/')).ok_or(DeliveryError::Repository)?;
-    let github = run.bounded(async || GitHub::open(&client, owner, name).await.map_err(DeploymentError::from)).await?;
+    let repository = match (settings.repository.as_deref(), declared_repository) {
+        (Some(repository), _) => repository.parse().map_err(|_| DeliveryError::Repository)?,
+        (None, Some(repository)) => repository,
+        (None, None) => github_origin(&host.root)?,
+    };
+    let github = run.bounded(async || GitHub::open(&client, &repository.owner, &repository.name).await.map_err(DeploymentError::from)).await?;
     let branch = github.branch(settings.branch.as_deref())?;
     if let Some(Action::Pipeline { runner, schedule, .. }) = &action {
         return emit(&pipeline(runner.as_deref(), schedule.as_ref(), branch)?);
@@ -182,7 +187,7 @@ pub async fn deliver(
     match trigger {
         Trigger::Branch => {
             let source = checkout.head(run, branch).await?;
-            Box::pin(promote(run, &checkout, branch, environment, source, &mut emit)).await
+            Box::pin(promote(run, &checkout, branch, environment, source, None, &mut emit)).await
         }
         Trigger::ChangeRequest(number) => Box::pin(reconcile_preview(run, &checkout, branch, environment, number, preview, &mut emit)).await,
         Trigger::Drift => watch(run, &checkout, branch, environment, &mut emit).await,
@@ -198,9 +203,10 @@ async fn promote(
     branch: &str,
     environment: &Name,
     source: ReleaseSource,
+    prepared: Option<Prepared>,
     emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>,
 ) -> Result<(), DeploymentError> {
-    let prepared = checkout.prepare(run, source).await?;
+    let prepared = checkout.reuse_or_prepare(run, source, prepared).await?;
     let state = prepared.state(run, environment, checkout.github.id()).await?;
     (checkout.head(run, branch).await? == source).ok_or(DeliveryError::RevisionAdvanced)?;
     let applied = async {
@@ -234,22 +240,31 @@ async fn reconcile_preview(
             same.ok_or(DeliveryError::RevisionAdvanced)?;
             let basis = observed.generations.get(&preview.pull).copied();
             let host = Host { root: source.path().to_owned(), ..trusted.host };
-            let applied = Box::pin(apply_preview(run, (trusted.definition.into_document(), trusted.document), environment, &host, template, preview, basis)).await?;
+            let applied = Box::pin(apply_preview(run, (trusted.definition.into_document(), trusted.document), (environment, &observed.storage), &host, template, preview, basis)).await?;
             report(Ok(applied), emit)
         }
         Pull::Retire(promotion) => {
-            let retired = async {
+            let prepared = async {
                 let source = checkout.head(run, branch).await?;
-                let trusted = checkout.prepare(run, source).await?;
-                let state = trusted.state(run, environment, github.id()).await?;
-                match state.previews.get(&number) {
-                    Some(active) => retire(run, &trusted, environment, active, emit).await,
-                    None => Ok(()),
-                }
+                checkout.prepare(run, source).await
             }
             .await;
+            let (trusted, retired) = match prepared {
+                Ok(trusted) => {
+                    let retired = async {
+                        let state = trusted.state(run, environment, github.id()).await?;
+                        match state.previews.get(&number) {
+                            Some(active) => retire(run, &trusted, (environment, &state.storage), active, emit).await,
+                            None => Ok(()),
+                        }
+                    }
+                    .await;
+                    (Some(trusted), retired)
+                }
+                Err(error) => (None, Err(error)),
+            };
             let promoted = match promotion {
-                Ok(Some(source)) => Box::pin(promote(run, checkout, branch, environment, source, emit)).await,
+                Ok(Some(source)) => Box::pin(promote(run, checkout, branch, environment, source, trusted, emit)).await,
                 Ok(None) => Ok(()),
                 Err(error) => Err(error.into()),
             };
@@ -258,8 +273,14 @@ async fn reconcile_preview(
     }
 }
 
-async fn retire(run: &mut Run, trusted: &Prepared, environment: &Name, active: &ActivePreview, emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-    match Box::pin(retire_preview(run, trusted.definition.document(), &trusted.document, environment, &trusted.host, active)).await? {
+async fn retire(
+    run: &mut Run,
+    trusted: &Prepared,
+    (environment, storage): (&Name, &ClaimStore),
+    active: &ActivePreview,
+    emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>,
+) -> Result<(), DeploymentError> {
+    match Box::pin(retire_preview(run, (trusted.definition.document(), &trusted.document), (environment, storage), &trusted.host, active)).await? {
         Some(applied) => {
             let partial = applied.partial().then_some(DeploymentError::Unresolved("preview removals"));
             let printed = emit(&Report::Removed(Box::new(applied))).err();
@@ -278,13 +299,13 @@ async fn watch(run: &mut Run, checkout: &Checkout<'_>, branch: &str, environment
     for active in state.previews.values() {
         let expiry = async {
             let expired = active.preview.expires <= now || matches!(checkout.pull(run, branch, active.preview.pull, None, now).await?, Pull::Retire(_) | Pull::OtherBranch);
-            if expired { retire(run, &trusted, environment, active, emit).await } else { Ok(()) }
+            if expired { retire(run, &trusted, (environment, &state.storage), active, emit).await } else { Ok(()) }
         }
         .await;
         failures.extend(expiry.err());
     }
     let drift = async {
-        let applied = checkout.prepare(run, state.applied.ok_or(DeliveryError::UnrecordedRelease)?).await?;
+        let applied = checkout.reuse_or_prepare(run, state.applied.ok_or(DeliveryError::UnrecordedRelease)?, Some(trusted)).await?;
         let actual = &applied.definition.document().backend;
         (*actual == state.backend).ok_or_else(|| DeliveryError::CheckoutBackend { expected: state.backend.clone(), actual: actual.clone() })?;
         let plan = crate::plan::inspect(run, applied.definition.document(), &Target::Named(environment.clone()), &applied.host).await.map_err(|error| applied.definition.with_source(error))?;
@@ -322,7 +343,20 @@ impl Checkout<'_> {
             .await?;
         let definition = Definition::load(run, &host, self.within).await?;
         let document = definition.value()?;
-        Ok(Prepared { host, definition, document, _checkout: checkout, _packages: packages })
+        Ok(Prepared { source: revision, host, definition, document, _checkout: checkout, _packages: packages })
+    }
+
+    async fn reuse_or_prepare(&self, run: &mut Run, revision: ReleaseSource, held: Option<Prepared>) -> Result<Prepared, DeploymentError> {
+        match held {
+            Some(prepared) if prepared.source == revision => {
+                run.bound(self.within.into_iter().chain(prepared.definition.document().timeout).min());
+                Ok(prepared)
+            }
+            other => {
+                drop(other);
+                self.prepare(run, revision).await
+            }
+        }
     }
 }
 
