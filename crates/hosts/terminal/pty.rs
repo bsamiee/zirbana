@@ -128,8 +128,8 @@ pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>
     let failed = |source: io::Error| Operation::Control("run the command").failure(source);
     let (mut interrupted, mut terminated) = (listen(SignalKind::interrupt())?, listen(SignalKind::terminate())?);
     let (output, diagnostics) = (Writer::stdout()?, Writer::stderr()?);
-    let (out, out_terminal) = Pty::open(Some(output.as_fd()))?;
-    let (err, err_terminal) = Pty::open(Some(diagnostics.as_fd()))?;
+    let (out, out_terminal) = Pty::open(Some(io::stdout().as_fd()))?;
+    let (err, err_terminal) = Pty::open(Some(io::stderr().as_fd()))?;
     let mut child = command.stdout(Stdio::from(out_terminal)).stderr(Stdio::from(err_terminal)).kill_on_drop(true).spawn().map_err(failed)?;
     drop(command);
     let pid = child.id().and_then(|id| Pid::from_raw(id.cast_signed()));

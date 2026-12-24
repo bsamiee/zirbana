@@ -7,14 +7,13 @@ use std::collections::btree_map::Entry;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::nonpoison::Mutex;
 
 use russh::client::{ChannelOpenHandle, Config, Msg};
 use russh::{Channel, ChannelOpenFailure, ChannelStream};
 use tokio::io::copy_bidirectional_with_sizes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::sync::SetOnce;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -85,44 +84,21 @@ impl Forward {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Routes {
-    serial: tokio::sync::Mutex<()>,
-    table: Mutex<BTreeMap<SocketAddr, Arc<Route>>>,
-}
+#[derive(Clone, Default)]
+pub(crate) struct Routes(Arc<Mutex<BTreeMap<SocketAddr, Route>>>);
 
+#[derive(Clone)]
 struct Route {
     target: Option<SocketAddr>,
-    port: SetOnce<NonZero<u16>>,
     ended: CancellationToken,
     relays: TaskTracker,
 }
 
 impl Routes {
-    pub(crate) fn incoming(&self, host: &str, port: u32, channel: Channel<Msg>, reply: ChannelOpenHandle) {
-        let Some(port) = u16::try_from(port).ok().filter(|port| *port > 0) else { return };
-        let hosts = match host {
-            "localhost" => vec![(Ipv4Addr::LOCALHOST, port).into(), (Ipv6Addr::LOCALHOST, port).into()],
-            host => host.parse::<IpAddr>().map(|ip| (ip, port).into()).or_else(|_| format!("[{host}]:{port}").parse::<SocketAddr>()).into_iter().collect::<Vec<_>>(),
-        };
-        let table = self.table.lock();
-        let matching = table.iter().filter_map(|(bound, route)| {
-            let exact = hosts.iter().any(|reached| *reached == with_port(*bound, port));
-            let any = hosts.iter().any(|reached| bound.ip().is_unspecified() && reached.is_ipv4() == bound.is_ipv4());
-            ((exact || any) && [0, port].contains(&bound.port())).then_some(((bound.port() == 0, !exact), route))
-        });
-        let mut matching = matching.collect::<Vec<_>>();
-        matching.sort_by_key(|(rank, _)| *rank);
-        let route = match matching.as_slice() {
-            [(best, route), rest @ ..] if rest.first().is_none_or(|(next, _)| next != best) => Arc::clone(route),
-            _ => return,
-        };
-        let Some(target) = route.target.filter(|_| !route.ended.is_cancelled()) else { return };
-        route.relays.clone().spawn(async move {
+    pub(crate) async fn incoming(self, host: String, port: u32, channel: Channel<Msg>, reply: ChannelOpenHandle) {
+        let Some(Route { target: Some(target), ended, relays }) = self.find(&host, port).await else { return };
+        relays.clone().spawn(async move {
             let relaying = async {
-                if route.port.wait().await.get() != port {
-                    return Ok(());
-                }
                 match TcpStream::connect(target).await {
                     Ok(socket) => {
                         reply.accept().await;
@@ -134,34 +110,23 @@ impl Routes {
                     }
                 }
             };
-            if let Some(Err(error)) = route.ended.run_until_cancelled(relaying).await {
+            if let Some(Err(error)) = ended.run_until_cancelled(relaying).await {
                 tracing::warn!(%target, %error, "could not relay a remote SSH forward");
             }
         });
     }
 
-    fn insert(&self, bound: SocketAddr, route: &Arc<Route>) -> bool {
-        match self.table.lock().entry(bound) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(entry) => {
-                entry.insert(route.clone());
-                true
-            }
-        }
-    }
-
-    fn remove(&self, bound: &SocketAddr, route: &Arc<Route>) -> bool {
-        let mut table = self.table.lock();
-        let held = table.get(bound).is_some_and(|held| Arc::ptr_eq(held, route));
-        held && table.remove(bound).is_some()
-    }
-}
-
-impl Route {
-    async fn end(&self) {
-        self.ended.cancel();
-        self.relays.close();
-        self.relays.wait().await;
+    async fn find(&self, host: &str, port: u32) -> Option<Route> {
+        let port = u16::try_from(port).ok()?;
+        let reached: Vec<SocketAddr> = match host {
+            "localhost" => vec![(Ipv4Addr::LOCALHOST, port).into(), (Ipv6Addr::LOCALHOST, port).into()],
+            host => vec![host.parse::<IpAddr>().map(|ip| (ip, port).into()).or_else(|_| format!("[{host}]:{port}").parse()).ok()?],
+        };
+        let any = |bound: &SocketAddr| bound.port() == port && bound.ip().is_unspecified() && reached.iter().any(|exact| exact.is_ipv4() == bound.is_ipv4());
+        let table = self.0.lock().await;
+        let exact = table.iter().filter(|(bound, _)| reached.contains(bound)).map(|(_, route)| route).collect::<Vec<_>>();
+        let matching = if exact.is_empty() { table.iter().filter(|(bound, _)| any(bound)).map(|(_, route)| route).collect() } else { exact };
+        matching.as_array::<1>().map(|&[route]| route.clone())
     }
 }
 
@@ -174,15 +139,15 @@ impl Client {
         let opened = match &target {
             Target::Tcp { host, port } => {
                 let (host, port) = (host.clone(), *port);
-                self.channel((), async move |connection| connection.0.handle.channel_open_direct_tcpip(host.as_ref(), u32::from(port), tcp_host(peer), u32::from(peer.port())).await).await
+                self.channel(None, async move |connection| connection.0.handle.channel_open_direct_tcpip(host.as_ref(), u32::from(port), tcp_host(peer), u32::from(peer.port())).await).await
             }
             Target::Unix(path) => {
                 let path = path.to_str().ok_or_else(|| SshError::Argument { found: path.display().to_string() })?.to_owned();
-                self.channel((), async move |connection| connection.0.handle.channel_open_direct_streamlocal(path).await).await
+                self.channel(None, async move |connection| connection.0.handle.channel_open_direct_streamlocal(path).await).await
             }
         };
         match opened {
-            Ok((channel, ())) => Ok(channel),
+            Ok((channel, _)) => Ok(channel),
             Err(russh::Error::ChannelOpenFailure(reason)) => Err(SshError::ChannelOpen { host: self.host().to_owned(), address: target, reason }),
             Err(source) => Err(self.failure("open a direct forwarding channel", source)),
         }
@@ -242,59 +207,38 @@ impl Client {
 }
 
 async fn bind(connection: Client, address: SocketAddr, target: Option<SocketAddr>) -> Result<Forward, SshError> {
-    let state = &connection.0.state;
-    let _serial = state.routes.serial.lock().await;
-    let route = Arc::new(Route { target, port: SetOnce::new(), ended: state.ended.child_token(), relays: TaskTracker::new() });
+    let state = connection.0.state.clone();
+    let mut routes = state.routes.0.lock().await;
     let denied = || SshError::Forward { host: connection.host().to_owned(), address };
-    state.routes.insert(address, &route).ok_or_else(denied)?;
+    (!routes.contains_key(&address)).ok_or_else(denied)?;
     let invalid = |port| SshError::ForwardPort { host: connection.host().to_owned(), address, port };
-    let assigned = match (NonZero::new(address.port()), connection.0.handle.tcpip_forward(tcp_host(address), u32::from(address.port())).await) {
+    let port = match (NonZero::new(address.port()), connection.0.handle.tcpip_forward(tcp_host(address), u32::from(address.port())).await) {
         (Some(port), Ok(reported)) if reported == 0 || reported == u32::from(port.get()) => Ok(port),
         (None, Ok(port)) => u16::try_from(port).ok().and_then(NonZero::new).ok_or_else(|| invalid(port)),
         (_, Ok(port)) => Err(invalid(port)),
         (_, Err(russh::Error::RequestDenied)) => Err(denied()),
         (_, Err(source)) => Err(connection.failure("bind the remote forward", source)),
+    }?;
+    let mut bound = address;
+    bound.set_port(port.get());
+    let route = Route { target, ended: state.ended.child_token(), relays: TaskTracker::new() };
+    match routes.entry(bound) {
+        Entry::Occupied(_) => return Err(denied()),
+        Entry::Vacant(entry) => entry.insert(route.clone()),
     };
-    let settled = assigned.and_then(|port| {
-        let bound = with_port(address, port.get());
-        (bound == address || state.routes.insert(bound, &route)).then_some((bound, port)).ok_or_else(denied)
-    });
-    if !matches!(settled, Ok((bound, _)) if bound == address) {
-        state.routes.remove(&address, &route);
-    }
-    match settled {
-        Ok((bound, port)) => {
-            route.port.set(port).unwrap_or_default();
-            Ok(Forward::new((bound, port), route.ended.clone(), cancel(connection.clone(), bound, route)))
-        }
-        Err(error) => {
-            route.end().await;
-            Err(error)
-        }
-    }
+    drop(routes);
+    Ok(Forward::new((bound, port), route.ended.clone(), cancel(connection, bound, route.relays)))
 }
 
-async fn cancel(connection: Client, bound: SocketAddr, route: Arc<Route>) -> Result<(), SshError> {
+async fn cancel(connection: Client, bound: SocketAddr, relays: TaskTracker) -> Result<(), SshError> {
     let state = &connection.0.state;
-    let _serial = state.routes.serial.lock().await;
-    if !state.routes.remove(&bound, &route) {
-        route.end().await;
-        return Ok(());
-    }
-    let cancelling = async {
-        let request = connection.0.handle.cancel_tcpip_forward(tcp_host(bound), u32::from(bound.port()));
-        match state.ended.run_until_cancelled(request).await {
-            Some(Err(source)) => Err(connection.failure("cancel the remote forward", source)),
-            Some(Ok(())) | None => Ok(()),
-        }
-    };
-    let ((), outcome) = tokio::join!(route.end(), cancelling);
-    outcome
-}
-
-const fn with_port(mut address: SocketAddr, port: u16) -> SocketAddr {
-    address.set_port(port);
-    address
+    let mut routes = state.routes.0.lock().await;
+    routes.remove(&bound);
+    relays.close();
+    let request = connection.0.handle.cancel_tcpip_forward(tcp_host(bound), u32::from(bound.port()));
+    let ((), cancelled) = tokio::join!(relays.wait(), state.ended.run_until_cancelled(request));
+    drop(routes);
+    cancelled.unwrap_or(Ok(())).map_err(|source| connection.failure("cancel the remote forward", source))
 }
 
 fn tcp_host(address: SocketAddr) -> String {

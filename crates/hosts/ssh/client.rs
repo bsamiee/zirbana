@@ -14,8 +14,9 @@ use russh::{Channel, Disconnect, Preferred};
 use rustix::net::sockopt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
+use tokio_util::either::Either;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::authentication::Auth;
@@ -73,23 +74,17 @@ impl Client {
             if let Some(jump) = options.jump.take_if(|jump| jump.is_closed()) {
                 options.jump = Some(Box::pin(jump.reconnect()).await?);
             }
-            match (caller, &options.jump) {
-                (Some(stream), _) => Self::connect(options, stream, true).await,
-                (None, Some(jump)) => {
-                    let stream = jump.direct(Target::Tcp { host: options.host.clone(), port: port.get() }).await?;
-                    Self::connect(options, stream, false).await
-                }
+            let caller_stream = caller.is_some();
+            let stream = match (caller, &options.jump) {
+                (Some(stream), _) => Either::Left(stream),
+                (None, Some(jump)) => Either::Right(Either::Left(jump.direct(Target::Tcp { host: options.host.clone(), port: port.get() }).await?)),
                 (None, None) => {
-                    let opened = async {
-                        let stream = TcpStream::connect((options.host.as_ref(), port.get())).await?;
-                        stream.set_nodelay(true)?;
-                        sockopt::set_socket_keepalive(&stream, true)?;
-                        Ok::<_, io::Error>(stream)
-                    };
-                    let stream = opened.await.map_err(unreached)?;
-                    Self::connect(options, stream, false).await
+                    let stream = TcpStream::connect((options.host.as_ref(), port.get())).await.map_err(unreached)?;
+                    stream.set_nodelay(true).and_then(|()| Ok(sockopt::set_socket_keepalive(&stream, true)?)).map_err(unreached)?;
+                    Either::Right(Either::Right(stream))
                 }
-            }
+            };
+            Self::connect(options, stream, caller_stream).await
         };
         timeout(limit, connecting).await.map_err(|elapsed| unreached(elapsed.into()))?
     }
@@ -122,18 +117,14 @@ impl Client {
         Ok(())
     }
 
-    pub(crate) fn failure(&self, operation: &'static str, source: russh::Error) -> SshError { self.0.state.context(self.host(), operation, source) }
+    pub(crate) fn failure(&self, operation: &'static str, source: russh::Error) -> SshError { self.0.state.context(operation, source) }
 
-    pub(crate) async fn channel<G, F>(&self, guard: G, open: impl FnOnce(Self) -> F) -> Result<(Channel<Msg>, G), russh::Error>
-    where
-        G: Send + 'static,
-        F: Future<Output = Result<Channel<Msg>, russh::Error>> + Send + 'static,
-    {
+    pub(crate) async fn channel<F>(&self, permit: Option<OwnedSemaphorePermit>, open: impl FnOnce(Self) -> F) -> Result<(Channel<Msg>, Option<OwnedSemaphorePermit>), russh::Error>
+    where F: Future<Output = Result<Channel<Msg>, russh::Error>> + Send + 'static {
         let opening = open(self.clone());
-        complete_or_release(async move { opening.await.map(|channel| (channel, guard)) }, async |opened| {
-            if let Ok((channel, held)) = opened {
+        complete_or_release(async move { opening.await.map(|channel| (channel, permit)) }, async |opened| {
+            if let Ok((channel, _permit)) = opened {
                 drop(channel.close().await);
-                drop(held);
             }
         })
         .await
@@ -142,8 +133,8 @@ impl Client {
     async fn connect(mut options: ClientConfig, stream: impl AsyncRead + AsyncWrite + Send + 'static, caller_stream: bool) -> Result<Self, SshError> {
         let keep = CancellationToken::new();
         let initializing = keep.clone().drop_guard();
-        let state = Arc::new(SessionState::default());
-        let remote = Handler { host: options.host.clone(), host_keys: options.host_keys.clone(), state: state.clone(), _lifetime: state.ended.clone().drop_guard() };
+        let state = Arc::new(SessionState::new(options.host.clone()));
+        let remote = Handler { host_keys: options.host_keys.clone(), state: state.clone(), _lifetime: state.ended.clone().drop_guard() };
         let mut config = client::Config::default();
         config.preferred = options.host_keys.preferred(options.preferred.clone());
         if let Some((interval, retries)) = options.keepalive {
@@ -152,11 +143,11 @@ impl Client {
         }
         let stream = CancellableStream::new(stream, keep);
         let mut handle = client::connect_stream(Arc::new(config), stream, remote).await.map_err(|error| match error {
-            SshError::Ssh(source) => state.context(&options.host, "negotiate the connection", *source),
+            SshError::Ssh(source) => state.context("negotiate the connection", *source),
             error => error,
         })?;
         let key = state.host_key.get().cloned().ok_or_else(|| SshError::HostIdentity { host: options.host.to_string(), source: None })?;
-        match options.auth.login(&mut handle, &options.user, &options.host, &state).await? {
+        match options.auth.login(&mut handle, &options.user, &state).await? {
             AuthResult::Success => (),
             AuthResult::Failure { remaining_methods, partial_success } => {
                 if remaining_methods.is_empty() && !partial_success && handle.is_closed() {
@@ -187,8 +178,8 @@ pub(crate) struct Inner {
     caller_stream: bool,
 }
 
-#[derive(Default)]
 pub(crate) struct SessionState {
+    pub(crate) host: Arc<str>,
     pub(crate) routes: Routes,
     pub(crate) ended: CancellationToken,
     pub(crate) failure: OnceLock<Arc<SshError>>,
@@ -196,16 +187,17 @@ pub(crate) struct SessionState {
 }
 
 impl SessionState {
-    pub(crate) fn context(&self, host: &str, operation: &'static str, source: russh::Error) -> SshError {
+    fn new(host: Arc<str>) -> Self { Self { host, routes: Routes::default(), ended: CancellationToken::new(), failure: OnceLock::new(), host_key: OnceLock::new() } }
+
+    pub(crate) fn context(&self, operation: &'static str, source: russh::Error) -> SshError {
         match self.failure.get().filter(|_| transport_loss(&source) || matches!(source, russh::Error::Inconsistent)) {
-            Some(cause) => SshError::Disconnected { host: host.to_owned(), operation, source: cause.clone() },
-            None => SshError::Transport { host: host.to_owned(), operation, source: Box::new(source) },
+            Some(cause) => SshError::Disconnected { host: self.host.to_string(), operation, source: cause.clone() },
+            None => SshError::Transport { host: self.host.to_string(), operation, source: Box::new(source) },
         }
     }
 }
 
 pub(crate) struct Handler {
-    host: Arc<str>,
     host_keys: HostKeyPolicy,
     state: Arc<SessionState>,
     _lifetime: tokio_util::sync::DropGuard,
@@ -215,7 +207,7 @@ impl client::Handler for Handler {
     type Error = SshError;
 
     fn check_server_key(&mut self, presented: &PublicKeyOrCertificate) -> impl Future<Output = Result<bool, SshError>> + Send {
-        ready(self.host_keys.verify(&self.host, &self.state.host_key, presented).map(|()| true))
+        ready(self.host_keys.verify(&self.state.host, &self.state.host_key, presented).map(|()| true))
     }
 
     fn disconnected(&mut self, reason: DisconnectReason<SshError>) -> impl Future<Output = Result<(), SshError>> + Send {
@@ -237,7 +229,7 @@ impl client::Handler for Handler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> impl Future<Output = Result<(), SshError>> + Send {
-        self.state.routes.incoming(connected_address, connected_port, channel, reply);
+        tokio::spawn(self.state.routes.clone().incoming(connected_address.to_owned(), connected_port, channel, reply));
         ready(Ok(()))
     }
 }

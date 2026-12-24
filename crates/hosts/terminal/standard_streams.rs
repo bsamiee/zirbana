@@ -5,12 +5,13 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::nonpoison::Mutex;
 
 use rustix::fs::{FileType, Mode, OFlags, fcntl_getfl, fcntl_setfl, fstat, open};
-use rustix::io::{Errno, fcntl_dupfd_cloexec, retry_on_intr, writev};
+use rustix::io::{Errno, fcntl_dupfd_cloexec, retry_on_intr};
 use rustix::pty::ptsname;
 use rustix::termios::isatty;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::unix::pipe::{Receiver, Sender};
+use tokio_util::either::Either;
 
 use crate::errors::{Operation, TerminalError};
 
@@ -23,15 +24,23 @@ static CHANGED: Mutex<Changed> = Mutex::new(Changed { users: 0, descriptors: Vec
 // --- [STREAMS]
 
 #[derive(Debug)]
-pub struct Reader(Transport<Receiver>);
+pub struct Reader {
+    stream: Either<Receiver, File>,
+    _changed: Option<Nonblocking>,
+}
 
 #[derive(Debug)]
-pub struct Writer(Transport<Sender>);
+pub struct Writer {
+    stream: Either<Sender, File>,
+    _changed: Option<Nonblocking>,
+}
 
 impl Reader {
     pub fn stdin() -> Result<Self, TerminalError> { Self::from_fd(io::stdin().as_fd()) }
 
-    pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> { Transport::open(fd, OFlags::RDONLY, Receiver::from_owned_fd_unchecked).map(Self).map_err(descriptor_error) }
+    pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> {
+        open_stream(fd, OFlags::RDONLY, Receiver::from_owned_fd_unchecked).map(|(stream, changed)| Self { stream, _changed: changed }).map_err(descriptor_error)
+    }
 }
 
 impl Writer {
@@ -39,93 +48,30 @@ impl Writer {
 
     pub fn stderr() -> Result<Self, TerminalError> { Self::from_fd(io::stderr().as_fd()) }
 
-    pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> { Transport::open(fd, OFlags::WRONLY, Sender::from_owned_fd_unchecked).map(Self).map_err(descriptor_error) }
+    pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> {
+        open_stream(fd, OFlags::WRONLY, Sender::from_owned_fd_unchecked).map(|(stream, changed)| Self { stream, _changed: changed }).map_err(descriptor_error)
+    }
 
-    pub(crate) fn from_nonblocking(fd: OwnedFd) -> io::Result<Self> { Sender::from_owned_fd_unchecked(fd).map(|stream| Self(Transport::Evented { stream, _flags: None })) }
-}
-
-impl AsFd for Reader {
-    fn as_fd(&self) -> BorrowedFd<'_> { self.0.as_fd() }
-}
-
-impl AsFd for Writer {
-    fn as_fd(&self) -> BorrowedFd<'_> { self.0.as_fd() }
+    pub(crate) fn from_nonblocking(fd: OwnedFd) -> io::Result<Self> { Sender::from_owned_fd_unchecked(fd).map(|stream| Self { stream: Either::Left(stream), _changed: None }) }
 }
 
 impl AsyncRead for Reader {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        match &mut self.0 {
-            Transport::File(file) => Pin::new(file).poll_read(cx, output),
-            Transport::Evented { stream, .. } => Pin::new(stream).poll_read(cx, output),
-        }
-    }
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.stream).poll_read(cx, output) }
 }
 
 impl AsyncWrite for Writer {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        match &mut self.0 {
-            Transport::Evented { stream, .. } => Pin::new(stream).poll_write(cx, bytes),
-            Transport::File(file) => Poll::Ready(retry_on_intr(|| rustix::io::write(&*file, bytes)).map_err(Into::into)),
-        }
-    }
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> { Pin::new(&mut self.stream).poll_write(cx, bytes) }
 
-    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffers: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
-        match &mut self.0 {
-            Transport::Evented { stream, .. } => Pin::new(stream).poll_write_vectored(cx, buffers),
-            Transport::File(file) => Poll::Ready(retry_on_intr(|| writev(&*file, buffers)).map_err(Into::into)),
-        }
-    }
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffers: &[IoSlice<'_>]) -> Poll<io::Result<usize>> { Pin::new(&mut self.stream).poll_write_vectored(cx, buffers) }
 
-    fn is_write_vectored(&self) -> bool { true }
+    fn is_write_vectored(&self) -> bool { self.stream.is_write_vectored() }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.stream).poll_flush(cx) }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.poll_flush(cx) }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.stream).poll_shutdown(cx) }
 }
 
 // --- [DESCRIPTORS]
-
-#[derive(Debug)]
-enum Transport<Stream> {
-    Evented { stream: Stream, _flags: Option<Nonblocking> },
-    File(File),
-}
-
-impl<Stream: AsFd> AsFd for Transport<Stream> {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        match self {
-            Self::Evented { stream, .. } => stream.as_fd(),
-            Self::File(file) => file.as_fd(),
-        }
-    }
-}
-
-impl<Stream> Transport<Stream> {
-    fn open(fd: BorrowedFd<'_>, access: OFlags, register: fn(OwnedFd) -> io::Result<Stream>) -> io::Result<Self> {
-        let flags = fcntl_getfl(fd)?;
-        let actual = flags & OFlags::ACCMODE;
-        let path_only = cfg_select! {
-            target_os = "linux" => flags.contains(OFlags::PATH),
-            _ => false,
-        };
-        let fallback = || duplicate(fd).map(|owned| Self::File(File::from_std(owned.into()))).map_err(io::Error::from);
-        match FileType::from_raw_mode(fstat(fd)?.st_mode) {
-            _ if path_only || (actual != access && actual != OFlags::RDWR) => Err(Errno::BADF.into()),
-            FileType::Directory => Err(Errno::ISDIR.into()),
-            FileType::RegularFile | FileType::BlockDevice => fallback(),
-            kind => {
-                let (owned, blocking) = match reopen(fd, kind, access) {
-                    Some(owned) => (owned, None),
-                    None => (duplicate(fd)?, Some(Nonblocking::acquire(fd)?)),
-                };
-                match register(owned) {
-                    Err(error) if kind == FileType::CharacterDevice && matches!(Errno::from_io_error(&error), Some(Errno::PERM | Errno::INVAL | Errno::NODEV | Errno::OPNOTSUPP)) => fallback(),
-                    registered => registered.map(|stream| Self::Evented { stream, _flags: blocking }),
-                }
-            }
-        }
-    }
-}
 
 #[derive(Debug)]
 struct Nonblocking;
@@ -163,6 +109,31 @@ struct Changed {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn open_stream<Stream>(fd: BorrowedFd<'_>, access: OFlags, register: fn(OwnedFd) -> io::Result<Stream>) -> io::Result<(Either<Stream, File>, Option<Nonblocking>)> {
+    let flags = fcntl_getfl(fd)?;
+    let actual = flags & OFlags::ACCMODE;
+    let path_only = cfg_select! {
+        target_os = "linux" => flags.contains(OFlags::PATH),
+        _ => false,
+    };
+    let blocking = || Ok((Either::Right(File::from_std(duplicate(fd)?.into())), None));
+    match FileType::from_raw_mode(fstat(fd)?.st_mode) {
+        _ if path_only || (actual != access && actual != OFlags::RDWR) => Err(Errno::BADF.into()),
+        FileType::Directory => Err(Errno::ISDIR.into()),
+        FileType::RegularFile | FileType::BlockDevice => blocking(),
+        kind => {
+            let (owned, changed) = match reopen(fd, kind, access) {
+                Some(owned) => (owned, None),
+                None => (duplicate(fd)?, Some(Nonblocking::acquire(fd)?)),
+            };
+            match register(owned) {
+                Err(error) if kind == FileType::CharacterDevice && matches!(Errno::from_io_error(&error), Some(Errno::PERM | Errno::INVAL | Errno::NODEV | Errno::OPNOTSUPP)) => blocking(),
+                registered => registered.map(|stream| (Either::Left(stream), changed)),
+            }
+        }
+    }
+}
 
 fn reopen(fd: BorrowedFd<'_>, kind: FileType, access: OFlags) -> Option<OwnedFd> {
     let terminal = || kind == FileType::CharacterDevice && isatty(fd) && ptsname(fd, Vec::new()).is_err();
