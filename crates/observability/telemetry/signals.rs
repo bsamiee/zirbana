@@ -1,4 +1,6 @@
 use core::error::Error;
+#[cfg(any(feature = "export", feature = "storage"))]
+use std::io;
 
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
@@ -43,22 +45,19 @@ macro_rules! signals {
             #[must_use]
             pub const fn signal(&self) -> Signal { match self { $(Self::$signal(_) => Signal::$signal),+ } }
 
-            pub fn decode(signal: Signal, encoding: Encoding, bytes: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> {
-                match (signal, encoding) {
-                    $((Signal::$signal, Encoding::Protobuf) => Ok(Self::$signal(Message::decode(bytes)?)),
-                    (Signal::$signal, Encoding::Json) => Ok(Self::$signal(decode_json(bytes)?)),)+
+            pub fn decode(signal: Signal, protocol: Protocol, bytes: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> {
+                match (signal, protocol) {
+                    $((Signal::$signal, Protocol::Grpc | Protocol::HttpProtobuf) => Ok(Self::$signal(Message::decode(bytes)?)),
+                    (Signal::$signal, Protocol::HttpJson) => Ok(Self::$signal(decode_json(bytes)?)),)+
                 }
             }
 
-            pub fn encode(&self, encoding: Encoding) -> serde_json::Result<Vec<u8>> {
-                match (self, encoding) {
-                    $((Self::$signal(request), Encoding::Protobuf) => Ok(request.encode_to_vec()),
-                    (Self::$signal(request), Encoding::Json) => serde_json::to_vec(request),)+
+            pub fn encode(&self, protocol: Protocol) -> serde_json::Result<Vec<u8>> {
+                match (self, protocol) {
+                    $((Self::$signal(request), Protocol::Grpc | Protocol::HttpProtobuf) => Ok(request.encode_to_vec()),
+                    (Self::$signal(request), Protocol::HttpJson) => serde_json::to_vec(request),)+
                 }
             }
-
-            #[must_use]
-            pub fn encoded_len(&self) -> usize { match self { $(Self::$signal(request) => request.encoded_len()),+ } }
 
             $(pub fn $records(&self) -> impl Iterator<Item = (&[KeyValue], &$record)> {
                 match self { Self::$signal(request) => request.$groups.as_slice(), _ => &[] }
@@ -67,11 +66,11 @@ macro_rules! signals {
             })+
 
             #[cfg(feature = "storage")]
-            pub(crate) fn index<'batch>(&'batch self, rows: &mut crate::storage::Rows<'batch>) {
-                match self { $(Self::$signal(request) => request.$groups.iter().for_each(|group| {
-                    group.$scopes.iter().flat_map(|scope| &scope.$records).for_each(|record| crate::storage::Record::index(record, rows));
-                    rows.describe(described(group.resource.as_ref()));
-                })),+ }
+            pub(crate) fn rows(&self, received: Timestamp) -> Vec<(&[KeyValue], Vec<Vec<crate::storage::RecordRow<'_>>>)> {
+                match self { $(Self::$signal(request) => request.$groups.iter().map(|group| {
+                    let records = group.$scopes.iter().flat_map(|scope| &scope.$records);
+                    (described(group.resource.as_ref()), records.flat_map(|record| crate::storage::Record::rows(record, received)).collect())
+                }).collect()),+ }
             }
 
             #[cfg(feature = "storage")]
@@ -103,12 +102,6 @@ signals!(
     trace: Traces(ExportTraceServiceRequest, "TraceService") resource_spans: ResourceSpans, scope_spans: ScopeSpans, spans: Span,
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Encoding {
-    Protobuf,
-    Json,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum::Display, strum::EnumString, strum::VariantArray)]
 #[strum(ascii_case_insensitive)]
 pub enum Protocol {
@@ -128,13 +121,6 @@ impl Protocol {
             Self::Grpc => "application/grpc",
             Self::HttpProtobuf => "application/x-protobuf",
             Self::HttpJson => "application/json",
-        }
-    }
-
-    pub(crate) const fn encoding(self) -> Encoding {
-        match self {
-            Self::Grpc | Self::HttpProtobuf => Encoding::Protobuf,
-            Self::HttpJson => Encoding::Json,
         }
     }
 
@@ -184,6 +170,13 @@ fn described(resource: Option<&Resource>) -> &[KeyValue] { resource.map_or(&[], 
 pub(crate) fn decode_json<'text, T: Deserialize<'text>>(text: &'text [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
     let mut json = serde_json::Deserializer::from_slice(text);
     serde_path_to_error::deserialize(&mut json).and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)))
+}
+
+#[cfg(any(feature = "export", feature = "storage"))]
+pub(crate) fn read(mut source: impl io::Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes Value> {

@@ -1,3 +1,5 @@
+#[cfg(feature = "storage")]
+use core::iter;
 use std::borrow::Cow;
 
 use jiff::Timestamp;
@@ -10,6 +12,10 @@ use opentelemetry_proto::transform::common::tonic::Attributes;
 use serde::Serialize;
 
 use crate::signals::unix_nanos;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const POPULATION: [&str; 2] = ["_count", "_sum"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -129,7 +135,10 @@ pub fn points<'metric>(metric: &'metric Metric) -> Vec<Point<'metric>> {
         });
         [reading("", &metric.unit, instrument, None, value)]
     };
-    let population = |instrument, count: u64, sum| [reading("_count", "", instrument, None, Some(count as f64)), reading("_sum", &metric.unit, instrument, None, sum)];
+    let population = |instrument, count: u64, sum| {
+        let [counted, summed] = POPULATION;
+        [reading(counted, "", instrument, None, Some(count as f64)), reading(summed, &metric.unit, instrument, None, sum)]
+    };
     let quantiles = |point: &SummaryDataPoint| point.quantile_values.iter().map(|held| reading("", &metric.unit, Instrument::Gauge, Some(held.quantile), Some(held.value))).collect::<Vec<_>>();
     match &metric.data {
         None => Vec::new(),
@@ -140,3 +149,6 @@ pub fn points<'metric>(metric: &'metric Metric) -> Vec<Point<'metric>> {
         Some(Data::Summary(summary)) => read!(summary, point => &[], population(Instrument::Counter, point.count, Some(point.sum)).into_iter().chain(quantiles(point))),
     }
 }
+
+#[cfg(feature = "storage")]
+pub(crate) fn families(reading: &str) -> impl Iterator<Item = &str> { iter::chain([reading], POPULATION.iter().filter_map(|suffix| reading.strip_suffix(suffix))) }

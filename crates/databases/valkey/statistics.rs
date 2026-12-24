@@ -3,8 +3,7 @@ use core::str::FromStr;
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
-use redis::aio::ConnectionLike;
-use redis::{InfoDict, RedisError, cmd, from_redis_value_ref};
+use redis::{InfoDict, from_redis_value_ref};
 use serde::Serialize;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -32,11 +31,6 @@ impl fmt::Display for ServerSample {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServerSample {
-    pub async fn observe(connection: &mut impl ConnectionLike) -> Result<Self, RedisError> {
-        let info = cmd("INFO").arg("ALL").query_async::<String>(connection).await?;
-        Ok(Self::from_info(&info, Timestamp::now()))
-    }
-
     #[must_use]
     pub fn from_info(reply: &str, received: Timestamp) -> Self {
         let fields = InfoDict::new(reply);

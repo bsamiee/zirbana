@@ -231,7 +231,9 @@ impl Connection {
     }
 }
 
-fn expiry(certificate: &[u8]) -> Option<Timestamp> { Timestamp::from_duration(Certificate::from_der(certificate).ok()?.tbs_certificate().validity().not_after.to_unix_duration().try_into().ok()?).ok() }
+fn expiry(certificate: &[u8]) -> Option<Timestamp> {
+    Timestamp::from_duration(Certificate::from_der(certificate).ok()?.tbs_certificate().validity().not_after.to_unix_duration().try_into().ok()?).ok()
+}
 
 // --- [PRESENTATION]
 

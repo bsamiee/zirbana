@@ -22,7 +22,7 @@ use url::Url;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::LOCAL;
-use zirbana_monitoring::objectives::AlertRule;
+use zirbana_monitoring::alerts::BurnRateRule;
 use zirbana_monitoring::probes::{Check, HttpRequest, Target};
 use zirbana_monitoring::storage::Webhook;
 use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
@@ -322,7 +322,7 @@ pub struct Objective {
     #[serde(default)]
     #[serde_as(as = "Vec<DisplayFromStr>")]
     #[schemars(with = "Vec<String>")]
-    pub alerts: Vec<AlertRule>,
+    pub alerts: Vec<BurnRateRule>,
     #[arg(long, requires = "alerts", help = "POST firing and recovery transitions to this URL")]
     pub webhook: Option<Url>,
     #[arg(long, default_value_t = Objective::webhook_limit())]

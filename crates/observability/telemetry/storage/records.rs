@@ -43,20 +43,19 @@ pub(super) const INSERT: &str = "
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) trait Record {
-    fn index<'batch>(&'batch self, rows: &mut Rows<'batch>);
+    fn rows(&self, received: Timestamp) -> Vec<Vec<RecordRow<'_>>>;
 
     fn retain(&mut self, held: &mut impl FnMut() -> bool) -> bool { held() }
 }
 
 impl Record for Metric {
-    fn index<'batch>(&'batch self, rows: &mut Rows<'batch>) {
-        for point in points(self) {
-            let at = timestamp(point.time_unix_nano).unwrap_or(rows.received);
+    fn rows(&self, received: Timestamp) -> Vec<Vec<RecordRow<'_>>> {
+        let rows = points(self).into_iter().map(|point| {
+            let at = timestamp(point.time_unix_nano).unwrap_or(received).into();
             let traces = point.exemplars.iter().filter_map(|sample| trace_id(&sample.trace_id)).map(Some);
-            let records = traces.chain([None]).map(|trace| RecordRow { trace, metric: Some(&self.name), ..rows.record([at; 2]) }).collect::<Vec<_>>();
-            rows.records.extend(records);
-            rows.position += 1;
-        }
+            traces.chain([None]).map(|trace| RecordRow { first: at, last: at, trace, metric: Some(&self.name), .. }).collect()
+        });
+        rows.collect()
     }
 
     fn retain(&mut self, held: &mut impl FnMut() -> bool) -> bool {
@@ -70,43 +69,37 @@ impl Record for Metric {
 }
 
 impl Record for LogRecord {
-    fn index<'batch>(&'batch self, rows: &mut Rows<'batch>) {
-        let at = record_time(self, rows.received);
+    fn rows(&self, received: Timestamp) -> Vec<Vec<RecordRow<'_>>> {
+        let at = record_time(self, received);
         let text = self.body.as_ref().and_then(|body| match body.value.as_ref()? {
             Value::StringValue(text) => Some(Cow::Borrowed(text.as_str())),
             _ => Some(Cow::Owned(json(body).to_string())),
         });
         let errors = ErrorRow::from_log(self, at).into_iter().collect();
-        rows.records.push(RecordRow { trace: trace_id(&self.trace_id), severity: Some(self.severity_number), text, errors, ..rows.record([at; 2]) });
-        rows.position += 1;
+        vec![vec![RecordRow { first: at.into(), last: at.into(), trace: trace_id(&self.trace_id), severity: Some(self.severity_number), text, errors, .. }]]
     }
 }
 
 impl Record for Span {
-    fn index<'batch>(&'batch self, rows: &mut Rows<'batch>) {
+    fn rows(&self, received: Timestamp) -> Vec<Vec<RecordRow<'_>>> {
         let (start, end) = (timestamp(self.start_time_unix_nano), timestamp(self.end_time_unix_nano));
-        let (start, end) = (start.or(end).unwrap_or(rows.received), end.or(start).unwrap_or(rows.received));
+        let (start, end) = (start.or(end).unwrap_or(received), end.or(start).unwrap_or(received));
         let span = <[u8; 8]>::try_from(self.span_id.as_slice()).ok().map(SpanId::from_bytes).filter(|span| *span != SpanId::INVALID).map(|span| span.to_string());
         let (request, errors) = (RequestRow::from_span(self), ErrorRow::from_span(self, end));
-        rows.records.push(RecordRow { trace: trace_id(&self.trace_id), span, request, errors, ..rows.record([start.min(end), start.max(end)]) });
-        rows.position += 1;
+        vec![vec![RecordRow { first: start.min(end).into(), last: start.max(end).into(), trace: trace_id(&self.trace_id), span, request, errors, .. }]]
     }
 }
 
 #[derive(Serialize)]
-pub(crate) struct Rows<'batch> {
-    #[serde(skip)]
-    received: Timestamp,
-    #[serde(skip)]
-    position: u64,
+pub(super) struct Rows<'batch> {
     resources: Vec<BTreeMap<String, serde_json::Value>>,
     records: Vec<RecordRow<'batch>>,
 }
 
 #[derive(Serialize)]
-struct RecordRow<'batch> {
-    resource: usize,
-    position: u64,
+pub(crate) struct RecordRow<'batch> {
+    resource: usize = 0,
+    position: usize = 0,
     first: UnixNanos,
     last: UnixNanos,
     trace: Option<String> = None,
@@ -122,14 +115,11 @@ struct RecordRow<'batch> {
 
 impl<'batch> Rows<'batch> {
     pub(super) fn new(batch: &'batch Batch, received: Timestamp) -> Self {
-        let mut rows = Self { received, position: 0, resources: Vec::new(), records: Vec::new() };
-        batch.index(&mut rows);
-        rows
+        let (resources, records): (Vec<_>, Vec<_>) = batch.rows(received).into_iter().map(|(attributes, records)| (labels(attributes), records)).unzip();
+        let records = records.into_iter().enumerate().flat_map(|(resource, records)| records.into_iter().map(move |rows| (resource, rows)));
+        let records = records.enumerate().flat_map(|(position, (resource, rows))| rows.into_iter().map(move |row| RecordRow { resource, position, ..row }));
+        Self { resources, records: records.collect() }
     }
-
-    fn record(&self, [first, last]: [Timestamp; 2]) -> RecordRow<'batch> { RecordRow { resource: self.resources.len(), position: self.position, first: first.into(), last: last.into(), .. } }
-
-    pub(crate) fn describe(&mut self, attributes: &[KeyValue]) { self.resources.push(labels(attributes)); }
 }
 
 pub(super) fn labels(attributes: &[KeyValue]) -> BTreeMap<String, serde_json::Value> { attributes.iter().map(|held| (held.key.clone(), held.value.as_ref().map_or_default(json))).collect() }

@@ -40,6 +40,7 @@ impl MonitoringStore {
             INSERT OR REPLACE INTO monitoring_check (probe, started, elapsed, failure, certificate_expires) SELECT id, ?2, ?3, ?4, ?5 FROM monitoring_probe WHERE subject = ?1;
             DELETE FROM monitoring_check WHERE started < ?2 - (SELECT age FROM retention WHERE subject = 'checks') AND probe IN (SELECT id FROM monitoring_probe)
                 AND NOT EXISTS (SELECT 1 FROM monitoring_alert JOIN monitoring_probe ON identity -> 'subject' = subject WHERE id = probe AND firing AND since <= started);
+            DELETE FROM monitoring_probe WHERE NOT EXISTS (SELECT 1 FROM monitoring_check WHERE probe = id);
             ",
         )
         .bind(Json(BTreeMap::from(*probe)))

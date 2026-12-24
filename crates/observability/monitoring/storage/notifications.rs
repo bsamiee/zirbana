@@ -1,4 +1,5 @@
 use core::time::Duration;
+use std::collections::VecDeque;
 
 use jiff::Timestamp;
 use reqwest::redirect::Policy;
@@ -95,21 +96,16 @@ impl MonitoringStore {
 
     pub async fn deliver(&self, destination: &str, webhook: &Webhook) -> Result<Deliveries, StoreError> {
         let mut deliveries = Deliveries::default();
-        for notification in self.pending(Some(destination)).await? {
-            if deliveries.failures.iter().any(|(alert, _)| *alert == notification.item.alert) {
-                continue;
-            }
+        let mut owed = VecDeque::from(self.pending(Some(destination)).await?);
+        while let Some(notification) = owed.pop_front() {
             match webhook.send(&notification.item).await {
                 Ok(()) => {
                     self.acknowledge(&notification).await?;
                     deliveries.accepted += 1;
                 }
                 Err(error) => {
-                    let is_unreachable = matches!(error, WebhookError::Transport(_));
+                    owed.retain(|later| matches!(error, WebhookError::Status(_)) && later.item.alert != notification.item.alert);
                     deliveries.failures.push((notification.item.alert, error));
-                    if is_unreachable {
-                        break;
-                    }
                 }
             }
         }

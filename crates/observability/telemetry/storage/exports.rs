@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::error::Report;
 
 use serde::{Serialize, Serializer};
@@ -42,11 +43,8 @@ impl Export {
 impl TelemetryStore {
     pub async fn deliver(&self, exporter: &OtlpExporter, destination: &str) -> Result<Export, StoreError> {
         let mut export = Export::default();
-        for Queued { sequence, item: (signal, batch), .. } in self.database.pending("telemetry", Some(destination)).await? {
-            if export.failures.iter().any(|failure| failure.signal == signal) {
-                export.pending += 1;
-                continue;
-            }
+        let mut owed = VecDeque::from(self.database.pending("telemetry", Some(destination)).await?);
+        while let Some(Queued { sequence, item: (signal, batch), .. }) = owed.pop_front() {
             let Some(held) = self.payloads([batch]).await?.remove(&batch) else { continue };
             let refused = |records, reason| RefusedBatch { sequence: batch, signal, records, reason };
             match exporter.send(&held).await {
@@ -57,7 +55,8 @@ impl TelemetryStore {
                 Ok(Delivery::Rejected { records, reason }) => export.refused.push(refused(records, reason)),
                 Err(error) if error.refuses_batch() => export.refused.push(refused(held.record_count() as u64, Report::new(error).to_string())),
                 Err(error) => {
-                    export.pending += 1;
+                    let waiting = owed.extract_if(.., |later| later.item.0 == signal);
+                    export.pending += 1 + waiting.count() as u64;
                     export.failures.push(ExportFailure { signal, error });
                     continue;
                 }

@@ -1,24 +1,30 @@
 use core::assert_matches;
 use core::error::Error;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::io;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber};
+use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, Histogram, HistogramDataPoint, Metric, metric};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::span::{Event, SpanKind};
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 use tempfile::TempDir;
+use tiny_http::{Response, Server};
 use uuid::Uuid;
+use zirbana_telemetry::export::{Destination, Destinations};
+use zirbana_telemetry::signals::resource_metrics;
 use zirbana_telemetry::storage::{ErrorGroup, Evidence, Query, RouteStatistics, StoreError};
-use zirbana_telemetry::{Batch, Signal, TelemetryStore};
+use zirbana_telemetry::{Batch, OtlpExporter, Signal, TelemetryStore};
 
-use crate::fixtures::{attribute, gauge};
+use crate::fixtures::{DEADLINE, attribute, gauge, header};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -245,5 +251,77 @@ async fn errors_group_exceptions_and_return_the_newest_failures_with_their_recor
     assert_matches!((newest.records.as_slice(), newest.omitted.map(NonZero::get)), ([ErrorGroup { evidence: Evidence::Exception, .. }], Some(2)));
     let traced = store.errors(&Query { trace: Some(hex::encode(&declined.trace_id)), ..query }, now).await?;
     assert_matches!(traced.records.as_slice(), [ErrorGroup { evidence: Evidence::Exception, log_records: 0, .. }]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_histogram_reads_as_series_whose_rate_survives_a_reset() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let store = TelemetryStore::new(&directory.path().join("events.sqlite"));
+    let at = Timestamp::from_second;
+    let histogram = |second: u64, route: &str, count, sum| {
+        let point = HistogramDataPoint { time_unix_nano: second * SECOND, count, sum: Some(sum), attributes: vec![attribute("http.route", route)], ..HistogramDataPoint::default() };
+        let data = Histogram { data_points: vec![point], aggregation_temporality: AggregationTemporality::Cumulative.into() };
+        let metric = Metric { name: "wait".to_owned(), unit: "s".to_owned(), data: Some(metric::Data::Histogram(data)), ..Metric::default() };
+        Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: vec![resource_metrics([], vec![metric])] })
+    };
+    for (second, count, sum) in [(10, 4, 2.0), (20, 24, 5.0), (30, 10, 1.0)] {
+        store.record(&histogram(second, "/cart", count, sum), at(30)?, None, &[]).await?;
+    }
+    store.record(&histogram(30, "/mail", 7, 1.0), at(30)?, None, &[]).await?;
+    store.record(&Batch::Metrics(gauge("cart", [(30 * SECOND, 1)])), at(30)?, None, &[]).await?;
+
+    let query = |metric: &str| Query { metric: Some(metric.to_owned()), since: Some(Timestamp::UNIX_EPOCH), ..Query::default() };
+    let read = async |asked: Query| {
+        let page = store.series(&asked, at(30)?).await?;
+        let series =
+            page.records.into_iter().map(|series| (series.to_string(), series.unit, series.samples.into_iter().map(|sample| (sample.at.as_second(), sample.value, sample.rate)).collect::<Vec<_>>()));
+        Ok::<_, Box<dyn Error>>(series.collect::<Vec<_>>())
+    };
+    let cart = "wait_count http.route=\"/cart\"".to_owned();
+    let mail = "wait_count http.route=\"/mail\"".to_owned();
+    assert_eq!(read(query("wait_count")).await?, [(cart.clone(), String::new(), vec![(30, Some(10.0), Some(1.5))]), (mail.clone(), String::new(), vec![(30, Some(7.0), None)])]);
+    let stepped = read(Query { step: Some(SignedDuration::from_secs(10)), limit: Some(NonZero::<u32>::MIN), ..query("wait_count") }).await?;
+    assert_eq!(stepped, [(cart, String::new(), vec![(10, Some(4.0), None), (20, Some(24.0), Some(2.0)), (30, Some(10.0), Some(1.0))])]);
+    let family = read(query("wait")).await?;
+    assert_eq!(
+        family.iter().map(|(name, unit, _)| (name.split(' ').next(), unit.as_str())).collect::<Vec<_>>(),
+        [(Some("wait_count"), ""), (Some("wait_count"), ""), (Some("wait_sum"), "s"), (Some("wait_sum"), "s")]
+    );
+    assert_eq!(store.batches(&query("wait_sum"), at(30)?).await?.records.len(), 4, "a derived name finds the batches of its histogram");
+    for refused in [Query { contains: Some("card".to_owned()), ..query("wait") }, Query { before: Some(1), ..query("wait") }] {
+        assert_matches!(store.series(&refused, at(30)?).await, Err(StoreError::Query(_)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreachable_signal_waits_while_the_others_are_delivered() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let store = TelemetryStore::new(&directory.path().join("events.sqlite"));
+    let at = Timestamp::from_second(30)?;
+    let metrics = |value| Batch::Metrics(gauge("cart", [(20 * SECOND, value)]));
+    for batch in [metrics(1), metrics(2), logs(vec![], vec![LogRecord { time_unix_nano: 21 * SECOND, ..LogRecord::default() }])] {
+        store.record(&batch, at, None, &["collector"]).await?;
+    }
+    let server = Server::http((Ipv4Addr::LOCALHOST, 0)).map_err(io::Error::other)?;
+    let destination = Destination { endpoint: format!("http://{}", server.server_addr()).parse()?, protocol: None };
+    let exporter = OtlpExporter::new(&Destinations { timeout: DEADLINE, ..destination.into() }, [])?;
+    let later = header("Retry-After", "60")?;
+    let peer = tokio::task::spawn_blocking(move || {
+        [503, 400, 200, 200].map(|status| {
+            let request = server.recv_timeout(DEADLINE)?.ok_or_else(|| io::Error::other("missing OTLP export"))?;
+            let path = request.url().to_owned();
+            request.respond(Response::empty(status).with_header(later.clone()))?;
+            Ok::<_, io::Error>(path)
+        })
+    });
+    let first = store.deliver(&exporter, "collector").await?;
+    let second = store.deliver(&exporter, "collector").await?;
+    let paths = peer.await?.into_iter().collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(paths, ["/v1/metrics", "/v1/logs", "/v1/metrics", "/v1/metrics"]);
+    assert_eq!((first.accepted, first.pending, first.failures.len()), (0, 2, 1));
+    assert_matches!(first.refused.as_slice(), [refused] if (refused.signal, refused.records) == (Signal::Logs, 1));
+    assert_eq!((second.accepted, second.pending, second.is_complete()), (2, 0, true));
     Ok(())
 }

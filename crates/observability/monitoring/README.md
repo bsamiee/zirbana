@@ -58,7 +58,8 @@ Rule name and subject identify an alert. Subjects are a probe or a metric series
 - Undecided evidence leaves an alert as it was
 - Alerts that no evaluation covered for 48 hours resolve when `record_alerts` next runs. Removing or renaming a rule has that effect
 - `deliver` posts notifications in order with `delivery` as the `Idempotency-Key`. Failed ones stay pending
-- `pending` and `acknowledge` serve any other transport
+- `pending` and `acknowledge` serve any other transport. Acknowledging a notification settles the earlier ones of its alert
+- `BurnRateRule` alerts on how fast an objective spends its error budget
 - `ThresholdRule` alerts on numbers that stay above or below a bound, or on their absence
 - `evaluate_series` reads the value or rate of a `zirbana-telemetry` series. `evaluate` reads any samples, such as days left on a certificate
 
