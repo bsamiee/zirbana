@@ -210,7 +210,7 @@ impl Waiting<'_> {
                 }
             };
             let words = check.command(address, within);
-            let answer = docker.capture(target, ExecConfig { cmd: Some(words.clone()), ..ExecConfig::default() }, None, Limits { within, bytes: 64 * 1024 }).await?;
+            let answer = docker.capture(target, ExecConfig { cmd: Some(words.clone()), ..ExecConfig::default() }, None, Limits { within: left, bytes: 64 * 1024 }).await?;
             Ok(Some((words, answer)))
         };
         match probing.await {
@@ -264,10 +264,13 @@ impl Waiting<'_> {
     }
 
     async fn close_helper(&mut self) -> Result<(), DockerError> {
-        let late = OptionFuture::from(self.creating.take()).await.map(|created| joined(created).flatten());
+        let late = OptionFuture::from(self.creating.as_mut()).await.map(|created| joined(created).flatten());
+        self.creating = None;
         let created = late.and_then(|created| created.inspect_err(|error| tracing::debug!(%error, "could not create a probe helper")).ok());
-        let helper = self.helper.take().or(created);
-        OptionFuture::from(helper.map(Temporary::close)).await.unwrap_or(Ok(()))
+        self.helper = self.helper.take().or(created);
+        let removed = OptionFuture::from(self.helper.as_ref().map(|helper| self.docker.remove(helper.id()))).await.unwrap_or(Ok(()));
+        self.helper = None;
+        removed
     }
 }
 
