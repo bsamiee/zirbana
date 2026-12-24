@@ -397,8 +397,10 @@ async fn receive(claim: &mut Claim<'_, Deployed>, id: &OperationId, evidence: Ev
 
 async fn finished(bound: &ZoneClient, operations: &[Operation]) -> Result<Option<()>, DeploymentError> {
     for operation in operations {
-        if bound.status(operation).await? == Progress::Pending {
-            return Ok(None);
+        match bound.status(operation).await? {
+            Progress::Finished | Progress::Expired => {}
+            Progress::Pending { .. } => return Ok(None),
+            Progress::Awaiting(reason) | Progress::Failed { reason } => return Err(DeploymentError::Destination { name: bound.zone().id.clone(), reason }),
         }
     }
     Ok(Some(()))

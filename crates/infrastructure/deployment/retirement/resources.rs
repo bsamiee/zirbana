@@ -124,18 +124,18 @@ impl Resources<'_> {
             OperationTarget::VirtualNetwork(_) if let Some(dependent) = held.find(|retained| depends_on(retained, target)) => return Ok(Err(format!("{dependent} remains"))),
             OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::Address(_) => {
                 let found = crate::storage::find(self.recorded, self.accounts, state, target).await?;
-                if matches!(found.as_ref().map(|asset| &asset.observed), Some(AssetDetails::Address(address)) if !address.release_supported) {
+                if found.as_ref().is_some_and(|asset| matches!(asset.observed, AssetDetails::Address(_)) && asset.owner.is_none() && asset.identity.id == asset.identity.immutable) {
                     return Ok(Err("the provider cannot identify this address reservation for release".to_owned()));
                 }
                 let attached = found.as_ref().and_then(|found| found.observed.attachments().first()).map(|attached| attached.machine.clone());
                 let described = found.map(|found| match found.observed {
                     AssetDetails::Address(address) => address.ip.map_or(found.identity.id, |ip| ip.to_string()),
                     AssetDetails::Disk(disk) => disk.bytes.map_or_else(|| found.identity.id.clone(), |bytes| format!("{} of {}", found.identity.id, bytesize::ByteSize(bytes))),
-                    AssetDetails::Snapshot | AssetDetails::Image => found.identity.id,
+                    AssetDetails::Snapshot(_) | AssetDetails::Image(_) => found.identity.id,
                 });
                 (described, attached)
             }
-            OperationTarget::ManagedDatabase(_) => (crate::hosted::find(self.accounts, state, target).await?.map(|server| server.id), None),
+            OperationTarget::ManagedDatabase(_) => (crate::hosted::find(self.accounts, state, target).await?.map(|server| server.identity.id), None),
             OperationTarget::Tunnel { .. } => (crate::ingress::edge::find(self.recorded, self.accounts, state, target).await?.map(|(_, tunnel)| tunnel.id.to_string()), None),
             _ => (self.topology().find(state, target).await?, None),
         };

@@ -10,9 +10,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 use uuid::Uuid;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::{Identity, Lookup, Operation, Progress, ProviderError, Submission};
-use zirbana_compute::machines::Machine;
 use zirbana_edge::Tunnel;
-use zirbana_managed_databases::servers::Server;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{self, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 use zirbana_virtual_networks::Outcome;
@@ -34,6 +32,8 @@ const ACQUISITIONS: [OperationAction; 3] = [OperationAction::Create, OperationAc
 
 pub(crate) trait Resource: Serialize {
     fn identity(&self) -> Identity;
+
+    fn failure(&self) -> Option<&str> { None }
 }
 
 macro_rules! identified {
@@ -49,7 +49,6 @@ macro_rules! identified {
 
 identified! {
     IpForwarding => |held| (held.interface, held.interface),
-    Machine => |held| (held.id, held.id),
     NatGateway => |held| (held.id, held.id),
     Network => |held| (held.id, held.identity),
     Route => |held| (held.id, held.identity),
@@ -57,12 +56,10 @@ identified! {
     TableIdentity => |held| (held.id, held.identity),
 }
 
-impl Resource for Server {
-    fn identity(&self) -> Identity { Identity { id: self.id.clone(), immutable: self.immutable_id.clone().unwrap_or_else(|| self.id.clone()) } }
-}
-
 impl<T: Serialize> Resource for zirbana_accounts::Observation<T> {
     fn identity(&self) -> Identity { self.identity.clone() }
+
+    fn failure(&self) -> Option<&str> { self.failure.as_deref() }
 }
 
 impl Resource for Tunnel<Uuid> {
@@ -84,6 +81,7 @@ pub(crate) struct Steps<Read, Reached, Send, Status> {
     pub send: Send,
     pub status: Status,
     pub repeats: bool,
+    pub insists: Option<Instant>,
 }
 
 impl<Read, Reached, Send, Status> Steps<Read, Reached, Send, Status> {
@@ -94,7 +92,7 @@ impl<Read, Reached, Send, Status> Steps<Read, Reached, Send, Status> {
         Send: AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
         Status: AsyncFn(&Operation) -> Result<Progress, ProviderError>,
     {
-        Self { machine: None, intent: Value::Null, read, reached, send, status, repeats: false }
+        Self { machine: None, intent: Value::Null, read, reached, send, status, repeats: false, insists: None }
     }
 }
 
@@ -176,6 +174,11 @@ pub(crate) struct Provisioning<'claim, 'store> {
 
 impl Provisioning<'_, '_> {
     pub(crate) const fn state(&self) -> &Snapshot<Deployed> { self.claim.state() }
+
+    pub(crate) fn halfway(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.deadline.map(|end| now + end.saturating_duration_since(now) / 2)
+    }
 
     pub(crate) fn operation(&self, target: &OperationTarget, action: OperationAction) -> OperationId {
         let pending = self.state().journal().unsettled_for(target, action).map(|(id, _)| id.clone());
@@ -301,16 +304,18 @@ impl Provisioning<'_, '_> {
         >,
         precondition: Option<impl Fn(Option<&T>) -> Result<(), DeploymentError>>,
     ) -> Result<Poll<Option<T>>, DeploymentError> {
-        match self.deadline {
-            Some(deadline) => timeout_at(deadline, self.advance(id, steps, precondition)).await.map_err(|_| refused(&id.target, format!("did not finish its {} before the deadline", id.action)))?,
-            None => self.advance(id, steps, precondition).await,
+        let deadline = self.deadline;
+        let advanced = Box::pin(self.advance(id, steps, precondition));
+        match deadline {
+            Some(deadline) => timeout_at(deadline, advanced).await.map_err(|_| refused(&id.target, format!("did not finish its {} before the deadline", id.action)))?,
+            None => advanced.await,
         }
     }
 
     async fn advance<T: Resource>(
         &mut self,
         id: &OperationId,
-        Steps { machine, intent, read, reached, send, status, repeats }: Steps<
+        Steps { machine, intent, read, reached, send, status, repeats, mut insists }: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
             impl Fn(Option<&T>, Uuid) -> bool,
             impl AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
@@ -328,12 +333,23 @@ impl Provisioning<'_, '_> {
         let mut identified = Allocation { submitted: evidence.submission().and_then(|sent| sent.id.clone()).or(held.submitted.clone()), ..held };
         let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
         loop {
-            if let Some(operation) = pending
-                && status(operation).await? != Progress::Pending
-            {
-                pending = None;
+            let insisting = evidence.submission().is_some() && insists.take_if(|at| Instant::now() >= *at).is_some();
+            pending = pending.filter(|_| !insisting);
+            let mut stated = None;
+            if let Some(operation) = pending.filter(|_| !settled) {
+                match status(operation).await? {
+                    Progress::Pending { after } => stated = after,
+                    Progress::Finished | Progress::Expired => pending = None,
+                    Progress::Awaiting(step) => return Err(refused(&id.target, step)),
+                    Progress::Failed { reason } => {
+                        if !creates || read(Some(identified.lookup())).await?.is_none() {
+                            self.claim.finish(id, OperationOutcome::Rejected { reason: reason.clone() }, Timestamp::now()).await?;
+                        }
+                        return Err(refused(&id.target, reason));
+                    }
+                }
             }
-            if pending.is_none() {
+            if settled || pending.is_none() {
                 let found = read(Some(identified.lookup())).await?;
                 if id.action != OperationAction::Replace || evidence.submission().is_none() {
                     identified.check(&id.target, found.as_ref())?;
@@ -360,6 +376,12 @@ impl Provisioning<'_, '_> {
                 if settled {
                     return Err(refused(&id.target, "is no longer in the state its operation reached"));
                 }
+                if creates
+                    && evidence.submission().is_some()
+                    && let Some(reason) = found.as_ref().and_then(Resource::failure)
+                {
+                    return Err(refused(&id.target, reason));
+                }
                 if self.deadline.is_none() {
                     return Ok(Poll::Pending);
                 }
@@ -369,7 +391,7 @@ impl Provisioning<'_, '_> {
                         return Err(refused(&id.target, "has an unresolved creation request with no visible resource. Recover the original request before ordering another")),
                     Dispatch::Sending if once => false,
                     Dispatch::Prepared | Dispatch::Sending => !creates || repeats || found.is_none(),
-                    Dispatch::Submitted(_) => repeats && observed != evidence.observed,
+                    Dispatch::Submitted(_) => insisting || repeats && observed != evidence.observed,
                 };
                 if due {
                     if once {
@@ -389,7 +411,7 @@ impl Provisioning<'_, '_> {
             if self.deadline.is_none() {
                 return Ok(Poll::Pending);
             }
-            sleep(delays.next().unwrap_or_default()).await;
+            sleep(stated.or_else(|| delays.next()).unwrap_or_default()).await;
         }
     }
 

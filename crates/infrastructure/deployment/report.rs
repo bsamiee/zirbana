@@ -304,7 +304,7 @@ impl Plan {
         }
     }
 
-    pub(crate) fn server(&self, name: &Name) -> Option<&zirbana_compute::machines::Machine> { self.inventory()?.machines.get(name)?.server.as_ref() }
+    pub(crate) fn server(&self, name: &Name) -> Option<&zirbana_accounts::Observation<zirbana_compute::machines::Machine>> { self.inventory()?.machines.get(name)?.server.as_ref() }
 
     pub(crate) fn observe_local(&mut self, project: &Observation) {
         if let Scope::Local { observed: evidence, .. } = &mut self.scope {

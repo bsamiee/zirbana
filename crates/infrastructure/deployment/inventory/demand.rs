@@ -54,10 +54,12 @@ pub(crate) fn overlaps<'machine>(hosts: impl IntoIterator<Item = (&'machine Name
 
 impl Machine {
     fn limits(&self, declaration: &zirbana::machine::Machine) -> Limits {
-        let catalog = self.observed.as_ref();
+        let catalog = self.observed.as_ref().map(|offering| &offering.offer);
         let actual = self.server.as_ref();
         let domain = actual
-            .and_then(|instance| Some(FailureDomain { provider: provider(&declaration.capacity)?.to_string(), location: instance.zone.as_ref().unwrap_or(&instance.region).clone() }))
+            .and_then(|instance| {
+                Some(FailureDomain { provider: provider(&declaration.capacity)?.to_string(), location: instance.location.zone.as_ref().or(instance.location.region.as_ref())?.clone() })
+            })
             .or_else(|| {
                 let offering = catalog?;
                 let solely = offering.locations.iter().filter(|location| location.availability == Availability::Offered).exactly_one().ok()?;
@@ -70,7 +72,7 @@ impl Machine {
         let resized = self.provision == Some(Provision::Resize);
         let capacity = self.host.as_ref().filter(|_| !resized).map_or_else(
             || {
-                let hardware = actual.filter(|_| !resized).map(|server| &server.hardware);
+                let hardware = actual.filter(|_| !resized).map(|server| &server.observed.hardware);
                 let needs_offering = matches!(self.provision, Some(Provision::Allocate | Provision::Resize)) || (self.provision.is_none() && actual.is_none());
                 Limits {
                     available: !matches!(declaration.capacity, Capacity::Ssh(_))
@@ -97,8 +99,8 @@ impl Machine {
             .as_ref()
             .filter(|_| !resized)
             .map(|host| core::slice::from_ref(&host.machine.architecture))
-            .or_else(|| self.server.as_ref().filter(|_| !resized).map(|instance| instance.hardware.architectures.as_slice()).filter(|arches| !arches.is_empty()))
-            .or_else(|| self.observed.as_ref().map(|offering| offering.hardware.architectures.as_slice()))
+            .or_else(|| self.server.as_ref().filter(|_| !resized).map(|instance| instance.observed.hardware.architectures.as_slice()).filter(|arches| !arches.is_empty()))
+            .or_else(|| self.observed.as_ref().map(|offering| offering.offer.hardware.architectures.as_slice()))
             .unwrap_or_default()
     }
 }
@@ -150,7 +152,7 @@ impl Inventory {
             .machines
             .iter()
             .filter_map(|(name, machine)| {
-                let native = &machine.server.as_ref()?.private;
+                let native = &machine.server.as_ref()?.observed.private;
                 (!native.is_empty()).then(|| (name.clone(), native.iter().copied().collect()))
             })
             .chain(live)
@@ -213,7 +215,7 @@ impl Inventory {
         let reported = offerings
             .clone()
             .filter_map(|(name, offering)| Some((name, offering?)))
-            .flat_map(|(machine, offering)| offering.quotas.iter().map(move |reading| ((offering.provider, &reading.scope, &reading.name), [(machine, reading)])));
+            .flat_map(|(machine, offering)| offering.quotas.iter().map(move |reading| ((offering.offer.provider, &reading.scope, &reading.name), [(machine, reading)])));
         let observed = grouped::<_, _, Vec<_>>(reported);
         let limits = observed.iter().map(|((provider, scope, name), readings)| {
             let remaining = readings.iter().map(|(_, reading)| reading.limit.saturating_sub(reading.used)).min().unwrap_or_default();
