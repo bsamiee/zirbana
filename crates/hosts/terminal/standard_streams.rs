@@ -58,7 +58,7 @@ impl AsyncRead for Reader {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match &mut self.0 {
             Transport::File(file) => Pin::new(file).poll_read(cx, output),
-            Transport::Evented { stream, .. } => poll_read(stream, cx, output),
+            Transport::Evented { stream, .. } => Pin::new(stream).poll_read(cx, output),
         }
     }
 }
@@ -66,14 +66,14 @@ impl AsyncRead for Reader {
 impl AsyncWrite for Writer {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         match &mut self.0 {
-            Transport::Evented { stream, .. } => poll_write(stream, cx, |stream| stream.try_write(bytes)),
+            Transport::Evented { stream, .. } => Pin::new(stream).poll_write(cx, bytes),
             Transport::File(file) => Poll::Ready(retry_on_intr(|| rustix::io::write(&*file, bytes)).map_err(Into::into)),
         }
     }
 
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffers: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
         match &mut self.0 {
-            Transport::Evented { stream, .. } => poll_write(stream, cx, |stream| stream.try_write_vectored(buffers)),
+            Transport::Evented { stream, .. } => Pin::new(stream).poll_write_vectored(cx, buffers),
             Transport::File(file) => Poll::Ready(retry_on_intr(|| writev(&*file, buffers)).map_err(Into::into)),
         }
     }
@@ -205,16 +205,6 @@ pub(crate) fn poll_read(stream: &Receiver, cx: &mut Context<'_>, output: &mut Re
                 Err(error) => return Poll::Ready(Err(error)),
             }
         },
-    }
-}
-
-fn poll_write(stream: &Sender, cx: &mut Context<'_>, write: impl Fn(&Sender) -> io::Result<usize>) -> Poll<io::Result<usize>> {
-    loop {
-        ready!(stream.poll_write_ready(cx))?;
-        match write(stream) {
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
-            outcome => return Poll::Ready(outcome),
-        }
     }
 }
 
