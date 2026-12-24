@@ -19,7 +19,7 @@ use zirbana_state::records::Fingerprint;
 
 use super::{Deployment, Proposal, Review, environment, observe};
 use crate::application::container::process_name;
-use crate::host::{Host, Run, processors};
+use crate::host::{Host, Run};
 use crate::inventory::ssh::current;
 use crate::journal::{NativeReceipt, OperationOutcome, OperationTarget};
 use crate::ownership::{project, unit};
@@ -34,7 +34,7 @@ use crate::{DeploymentError, hosted};
 #[serde(deny_unknown_fields)]
 pub struct Executable {
     backend: Name,
-    environment: Name,
+    pub(crate) environment: Name,
     engine: String,
     definition: Fingerprint,
     basis: Fingerprint,
@@ -75,7 +75,8 @@ struct Application {
 
 impl Executable {
     pub(super) async fn capture(deployment: &Deployment<'_>, plan: &Plan, state: &Snapshot) -> Result<Option<Self>, DeploymentError> {
-        let Deployment { document, named, host, images, placement, input, basis, .. } = deployment;
+        let Deployment { operator, named, images, placement, input, basis, .. } = deployment;
+        let (document, host) = (operator.document, operator.host);
         let Some(inventory) = plan.inventory() else { return Ok(None) };
         if input.is_some()
             || document.network.is_some()
@@ -148,14 +149,12 @@ impl Executable {
         }))
     }
 
-    pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>) -> Result<Applied, DeploymentError> {
+    pub async fn apply(&self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
         if self.backend != document.backend || self.definition != Fingerprint::of(document)? {
             return Err(self.stale("the backend definition changed"));
         }
         let named = environment(document, &self.environment)?;
-        let bound = parallel.map_or_else(processors, Ok)?;
-        let deadline = run.deadline();
-        let Proposal { plan, deployment, .. } = run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Execute(self))).await).await?;
+        let Proposal { plan, deployment, .. } = run.bounded(async || Box::pin(observe(run, document, named, host, Review::Execute(self))).await).await?;
         match deployment {
             Some(deployment) => Box::pin(crate::remote::apply(run, plan, deployment, None)).await,
             None => Err(DeploymentError::PartialPlan(Box::new(plan))),

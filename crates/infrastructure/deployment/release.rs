@@ -16,7 +16,7 @@ use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Id, Kind, Segment};
 use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_placement::resources::Run;
 use zirbana_registry::PinnedImage;
@@ -25,7 +25,6 @@ use zirbana_state::records::Revision;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
-use crate::application::LaunchFailure;
 use crate::application::container::process_name;
 use crate::application::image::{self, BuildInput, Runnable};
 use crate::host::Host;
@@ -343,4 +342,4 @@ async fn resident<'docker, 'digest>(platform: &Platform, sources: impl IntoItera
     unobserved.map_or(Ok(None), Err)
 }
 
-pub(crate) fn app_failure(app: &App, source: DeploymentError) -> DeploymentError { DeploymentError::Applications(NEVec::new(LaunchFailure { app: app.id.name().clone(), source: Box::new(source) })) }
+pub(crate) fn app_failure(app: &App, source: DeploymentError) -> DeploymentError { source.at(Segment::App(app.id.name().clone())) }

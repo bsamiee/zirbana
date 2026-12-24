@@ -18,7 +18,7 @@ use zirbana_postgres::tools::{ToolSession, Tools};
 use super::configuration::{ARGUMENT, CONFIG, access};
 use super::definition::{DISPOSABLE_SETTINGS, INITDB_ARGS, PASSWORD, USER, VOLUME};
 use super::{SERVER_SETTINGS, upload};
-use crate::DriverError;
+use crate::DeploymentError;
 use crate::containers::{read_file, write_file};
 use crate::journal::DatabaseIdentity;
 use crate::ownership::NAMESPACE;
@@ -53,18 +53,18 @@ impl<'run> PostgresTools<'run> {
 }
 
 impl Tools for PostgresTools<'_> {
-    type Failure = DriverError;
+    type Failure = DeploymentError;
 
-    async fn run(&self, program: &str, arguments: Vec<String>, environment: Vec<String>, input: Option<&[u8]>) -> Result<Vec<u8>, DriverError> {
+    async fn run(&self, program: &str, arguments: Vec<String>, environment: Vec<String>, input: Option<&[u8]>) -> Result<Vec<u8>, DeploymentError> {
         let cmd = core::iter::once(program.to_owned()).chain(arguments).collect();
         let config = ExecConfig { cmd: Some(cmd), env: Some(environment), ..ExecConfig::default() };
         let within = self.until.map_or(Duration::MAX, |until| until.saturating_duration_since(time::Instant::now()));
         Ok(self.docker.capture(self.id, config, input, Limits { within, .. }).await?.success(self.id, program.to_owned())?)
     }
 
-    async fn read(&self, file: &str) -> Result<Option<Vec<u8>>, DriverError> { Ok(read_file(self.docker, self.id, &format!("{WORKING_DIRECTORY}/{file}")).await?) }
+    async fn read(&self, file: &str) -> Result<Option<Vec<u8>>, DeploymentError> { Ok(read_file(self.docker, self.id, &format!("{WORKING_DIRECTORY}/{file}")).await?) }
 
-    async fn write(&self, file: &str, bytes: &[u8]) -> Result<(), DriverError> { Ok(write_file(self.docker, self.id, &format!("{WORKING_DIRECTORY}/{file}"), USER, bytes).await?) }
+    async fn write(&self, file: &str, bytes: &[u8]) -> Result<(), DeploymentError> { Ok(write_file(self.docker, self.id, &format!("{WORKING_DIRECTORY}/{file}"), USER, bytes).await?) }
 }
 
 pub(crate) enum HelperMode<'request> {
@@ -77,7 +77,7 @@ pub(crate) enum HelperMode<'request> {
 
 // --- [HELPERS]
 
-pub(crate) async fn with_helper<T>(target: ServiceTarget<'_>, mode: HelperMode<'_>, run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>) -> Result<T, DriverError> {
+pub(crate) async fn with_helper<T>(target: ServiceTarget<'_>, mode: HelperMode<'_>, run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let ServiceTarget { docker, project, .. } = target;
     let container = target.container(None)?;
     let missing = |what: &str| DockerError::Missing { subject: format!("{what} of container {container}") };
@@ -107,8 +107,8 @@ pub(crate) async fn with_restoration<T>(
     image: &str,
     password: &SecretString,
     until: Option<time::Instant>,
-    run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
-) -> Result<T, DriverError> {
+    run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DeploymentError>,
+) -> Result<T, DeploymentError> {
     helper(docker, server(image.to_owned(), "none".to_owned(), password, "postgres", vec!["postgres".to_owned()], false), &[], true, until, run).await
 }
 
@@ -145,8 +145,8 @@ async fn helper<T>(
     uploads: &[Upload],
     postgres: bool,
     until: Option<time::Instant>,
-    run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
-) -> Result<T, DriverError> {
+    run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DeploymentError>,
+) -> Result<T, DeploymentError> {
     let container = before(until, Temporary::create(docker, body, None)).await??;
     let id = container.id();
     let mut attachment = None;
@@ -161,21 +161,17 @@ async fn helper<T>(
     .await;
     let closed = container.close().await;
     drop(attachment);
-    match (started.flatten(), closed) {
-        (outcome, Ok(())) => outcome,
-        (Ok(_), Err(failure)) => Err(failure.into()),
-        (Err(source), Err(cleanup)) => Err(DriverError::HelperCleanup { source: Box::new(source), cleanup: Box::new(cleanup) }),
-    }
+    DeploymentError::cleaned(started.flatten(), closed.map_err(DeploymentError::from))
 }
 
-async fn before<T>(until: Option<time::Instant>, work: impl Future<Output = T>) -> Result<T, DriverError> {
+async fn before<T>(until: Option<time::Instant>, work: impl Future<Output = T>) -> Result<T, DeploymentError> {
     match until {
         Some(until) => time::timeout_at(until, work).await.map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed).into()),
         None => Ok(work.await),
     }
 }
 
-async fn wait_for_server(docker: &Docker, id: &str) -> Result<(), DriverError> {
+async fn wait_for_server(docker: &Docker, id: &str) -> Result<(), DeploymentError> {
     let cmd = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"].map(str::to_owned).into();
     let config = ExecConfig { cmd: Some(cmd), ..ExecConfig::default() };
     let mut delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).with_jitter().without_max_times().build();
@@ -196,12 +192,12 @@ fn command(database: &str, query: &str) -> ExecConfig {
     ExecConfig { cmd: Some(words.map(str::to_owned).into()), env: Some(vec![format!("PGOPTIONS={options}")]), ..ExecConfig::default() }
 }
 
-pub(crate) async fn database_identity(docker: &Docker, unit: &str, database: &str) -> Result<DatabaseIdentity, DriverError> {
+pub(crate) async fn database_identity(docker: &Docker, unit: &str, database: &str) -> Result<DatabaseIdentity, DeploymentError> {
     let query = "SELECT json_build_object('cluster', (pg_control_system()).system_identifier, 'oid', oid::bigint) FROM pg_database WHERE datname = current_database()";
     Ok(zirbana::decoding::read(&docker.output(unit, command(database, query)).await?).map_err(io::Error::other)?)
 }
 
-pub(crate) async fn system(docker: &Docker, unit: &str, expected: Option<u64>) -> Result<u64, DriverError> {
+pub(crate) async fn system(docker: &Docker, unit: &str, expected: Option<u64>) -> Result<u64, DeploymentError> {
     let DatabaseIdentity { cluster, .. } = database_identity(docker, unit, "postgres").await?;
     match expected {
         Some(previous) if previous != cluster => Err(io::Error::other(format!("PostgreSQL {unit} holds cluster {cluster}, expected {previous}")).into()),

@@ -87,8 +87,8 @@ export default backend('{backend}', {apps}, local(instance('postgres', '{postgre
         );
         let host = self.host();
         fs_err::write(host.root.join("backend.ts"), source)?;
-        let mut run = Run::new("apply", host.started);
-        let applied = Box::pin(defined(&mut run, &host, async |lifetime, definition| Box::pin(rollout::apply(lifetime, definition.document(), &Target::Local, NonZero::new(2), &host)).await)).await?;
+        let run = Run::new("apply", host.started).with_parallel(NonZero::new(2));
+        let applied = Box::pin(defined(&run, &host, async |lifetime, definition| Box::pin(rollout::apply(lifetime, definition.document(), &Target::Local, &host)).await)).await?;
         applied.failures.into_iter().next().map_or(Ok(()), |(_, failure)| Err(failure.into()))
     }
 
@@ -111,7 +111,7 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         );
         let exec = Exec { app: format!("app:{app}").parse()?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
-        let ended = Box::pin(exec.capture(&mut Run::new(Exec::NAME, host.started), &host, (&mut stdout, &mut stderr))).await?;
+        let ended = Box::pin(exec.capture(&Run::new(Exec::NAME, host.started), &host, (&mut stdout, &mut stderr))).await?;
         match ended.status {
             Some(ExitStatus::Exited(0)) => Ok(zirbana::decoding::read(&stdout)?),
             _ => Err(format!("{app} printed no connections: {ended:?}\n{}", String::from_utf8_lossy(&stderr)).into()),
@@ -156,7 +156,7 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
             stdin: Some(format!("\\set QUIET on\n\\pset format unaligned\n\\pset tuples_only on\n{input}")),
         };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
-        let ended = Box::pin(connect.capture(&mut Run::new(Connect::NAME, host.started), &host, (&mut stdout, &mut stderr))).await?;
+        let ended = Box::pin(connect.capture(&Run::new(Connect::NAME, host.started), &host, (&mut stdout, &mut stderr))).await?;
         let printed = String::from_utf8(stdout)?;
         let outcomes = printed.lines().collect::<Vec<_>>();
         let outcomes = outcomes.split_inclusive(|line| line.starts_with("= ")).filter_map(|lines| lines.split_last()).map(|(state, rows)| match state.trim_start_matches("= ") {

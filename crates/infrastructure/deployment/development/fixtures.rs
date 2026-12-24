@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::{io, slice};
 
 use futures::future::OptionFuture;
-use nonempty_collections::NEVec;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -77,7 +76,7 @@ impl Lease {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let postgres = match &asked.request {
             Request::Postgres(postgres) => postgres,
-            other => return Err(DeploymentError::Unfixed { category: ServiceKind::from(other) }),
+            other => return Err(DeploymentError::Unsupported { target: instance(other.into()), reason: format!("this engine makes no fixture of a {} yet", ServiceKind::from(other)) }),
         };
         let (category, engine) = SERVICE;
         let instance = instance(category);
@@ -103,7 +102,7 @@ impl Lease {
             let request = DatabaseRequest { schema: schema.as_ref(), ..DatabaseRequest::new((&backend, &database), (&postgres.extensions, &postgres.settings), postgres.limits, 1) };
             let target = ServiceTarget { docker, project: &project, stored: record.stored(&instance)?, bound };
             let (_, failures) = postgres::reconcile(target, &[request], &BTreeSet::new(), async |_| Ok(())).await?;
-            NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))?;
+            DeploymentError::all(failures)?;
             record.instances.remove(&instance).ok_or_else(|| DeploymentError::from(PlanError::unrecorded(&instance)))
         };
         let mut lease = Self { allocation: None, docker: docker.clone(), runtime, bound };
@@ -226,7 +225,7 @@ async fn fixture_server(
     let selected = ServiceRuntime::new(category, engine)?;
     let (daemon, observed) = tokio::join!(docker.daemon(), docker.observe_project(project, bound));
     let (daemon, observed) = Validated::from(daemon).map2(observed.map_or_else(Validated::Fail, Validated::Good), |daemon, observed| (daemon, observed)).ok()?;
-    let units = [None, Some(POOLER)].map(|unit| ownership::unit(project, instance, unit)).into_iter().collect::<Result<Vec<_>, _>>().map_err(PlanError::from)?;
+    let units = [None, Some(POOLER)].map(|unit| ownership::unit(project, instance, unit)).into_iter().collect::<Result<Vec<_>, _>>()?;
     let [primary, pooler] = units.iter().map(|unit| observed.containers.iter().find(|held| name_of(held) == Some(unit))).collect::<Vec<_>>()[..] else {
         return Err(PlanError::unrecorded(instance).into());
     };
@@ -260,6 +259,6 @@ async fn fixture_server(
         Ok((record, Operations { plan, ..Operations::default() }))
     });
     let (mut record, failed) = applying.await?;
-    NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
+    DeploymentError::all(failed)?;
     record.instances.remove(instance).ok_or_else(|| PlanError::unrecorded(instance).into())
 }

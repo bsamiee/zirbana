@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::models::{ContainerInspectResponse, ContainerSummary, RestartPolicyNameEnum};
 use futures::future::join_all;
 use futures::{StreamExt, stream};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use tokio::sync::Semaphore;
@@ -15,7 +15,7 @@ use zirbana::app::source::Source;
 use zirbana::environment::Environment;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::reference::{Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::{is_completed, is_running};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
@@ -44,13 +44,6 @@ pub(crate) mod seeds;
 pub(crate) mod task;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-#[error("app `{app}` could not start: {source}")]
-pub struct LaunchFailure {
-    pub app: Name,
-    pub source: Box<DeploymentError>,
-}
 
 struct AppRequest<'document> {
     app: &'document App,
@@ -111,16 +104,14 @@ pub(crate) async fn launched(
             None => true,
         });
         let seed_failures = seeds::run((docker, daemon, project), (document, instances), (claim, record), &image, &wave).await?;
-        wave.retain(|app| !seed_failures.iter().any(|failed| failed.app == *app.name()));
+        wave.retain(|app| !seed_failures.iter().any(|(failed, _)| failed == app.name()));
         rejected.extend(seed_failures);
         let current = wave.iter().filter_map(|app| requested.remove(app)).collect();
         let (running, failures) = reconciled((docker, daemon, project), host, current, Mode::Session, &image, bound).await?;
         rejected.extend(failures);
         started.extend(running);
     }
-    if let Some(rejected) = NEVec::try_from_vec(rejected) {
-        return Err(DeploymentError::Applications(rejected));
-    }
+    DeploymentError::each(Segment::App, rejected)?;
     retire(docker, project, &started, false, bound).await?;
     Ok(started)
 }
@@ -133,7 +124,7 @@ pub(crate) async fn deployed(
     (machine, placement): (&Id<{ Kind::Machine }>, &Placement),
     runtime: &Runtime<'_>,
     bound: NonZero<usize>,
-) -> Result<(Vec<Launch>, Vec<LaunchFailure>), DeploymentError> {
+) -> Result<(Vec<Launch>, Vec<(Name, DeploymentError)>), DeploymentError> {
     let placement = placement.runs_on(machine).map(|(run, count)| (&run.process, count)).collect::<BTreeMap<_, _>>();
     let requests = document
         .apps
@@ -160,12 +151,12 @@ pub(crate) async fn deployed(
     reconciled(target, host, requests, mode, image, bound).await
 }
 
-pub(crate) fn missing_producer(app: &Id<{ Kind::App }>, needed: &[ProcessReference], started: &[Launch]) -> Option<LaunchFailure> {
+pub(crate) fn missing_producer(app: &Id<{ Kind::App }>, needed: &[ProcessReference], started: &[Launch]) -> Option<(Name, DeploymentError)> {
     let missing = needed.iter().filter(|need| !started.iter().any(|process| process.continuous() && process.reference == **need)).collect::<Vec<_>>();
     (!missing.is_empty()).then(|| {
         let app = app.name();
         let reason = format!("has no ready producer for {}", missing.iter().format(", "));
-        LaunchFailure { app: app.clone(), source: Box::new(DeploymentError::AppOption { app: app.clone(), reason }) }
+        (app.clone(), DeploymentError::Unsupported { target: app.clone(), reason })
     })
 }
 
@@ -178,7 +169,7 @@ async fn reconciled(
     mode: Mode<'_>,
     image: impl AsyncFn(&App) -> Result<image::Runnable, DeploymentError>,
     bound: NonZero<usize>,
-) -> Result<(Vec<Launch>, Vec<LaunchFailure>), DeploymentError> {
+) -> Result<(Vec<Launch>, Vec<(Name, DeploymentError)>), DeploymentError> {
     let desired = requested.iter().flat_map(|AppRequest { app, rows, .. }| rows.iter().map(move |(name, _, replica)| process_name(project, app.id.name(), name, *replica))).collect();
     if requested.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -211,13 +202,13 @@ async fn reconciled(
             answers.extend(join_all(continuous.into_iter().map(|process| Box::pin(launcher.launch(process)))).await);
             Ok::<_, DeploymentError>(answers)
         };
-        let failed = |source| LaunchFailure { app: app.id.name().clone(), source: Box::new(source) };
-        match Box::pin(attempt).await {
-            Ok(outcomes) => outcomes.into_iter().map(|outcome| outcome.map_err(failed)).collect(),
-            Err(source) => vec![Err(failed(source))],
-        }
+        let outcomes = Box::pin(attempt).await.unwrap_or_else(|failure| vec![Err(failure)]);
+        outcomes.into_iter().map(|outcome| (app.id.name().clone(), outcome))
     });
-    Ok(join_all(launching).await.into_iter().flatten().partition_result())
+    Ok(join_all(launching).await.into_iter().flatten().partition_map(|(app, outcome)| match outcome {
+        Ok(launch) => Either::Left(launch),
+        Err(failure) => Either::Right((app, failure)),
+    }))
 }
 
 fn has_ended(held: &ContainerInspectResponse) -> bool {
@@ -229,7 +220,7 @@ fn has_ended(held: &ContainerInspectResponse) -> bool {
 pub(crate) async fn promote(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<Vec<ContainerSummary>, DeploymentError> {
     let handovers = stream::iter(launched.iter().filter(|launch| launch.continuous())).map(async |launch| docker.settle(project, &launch.name, Handover::Archive).await);
     let failures = handovers.buffer_unordered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await;
-    NEVec::try_from_vec(failures.into_iter().flatten().collect()).map_or(Ok(()), |failures: NEVec<DockerError>| Err(DeploymentError::from(failures)))?;
+    DeploymentError::all(failures.into_iter().map(DeploymentError::from))?;
     retire(docker, project, launched, true, bound).await
 }
 

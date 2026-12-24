@@ -31,10 +31,10 @@ use self::definition::{LIMITS, USER};
 use self::queues::{QueuePlan, QueueRequest, SCHEMA};
 use self::schemas::SchemaInput;
 use super::containers::ServiceContainer;
-use super::{ContainerRequest, Service, ServiceShares, ServiceTarget, ShareRequest, raised};
+use super::{ContainerRequest, Service, ServiceShares, ServiceTarget, ShareRequest};
 use crate::containers::write_file;
 use crate::record::{Instance, InstanceRecord};
-use crate::{DeploymentError, DriverError, RecordError};
+use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -102,7 +102,7 @@ impl Service for Postgres {
         target: ServiceTarget<'_>,
         shares: ServiceShares<'_>,
         before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
+    ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
         reconcile(target, &shares.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>(), shares.draining, before).await
     }
 }
@@ -160,9 +160,9 @@ pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desire
     PlanError::Refused(refusals.collect())
 }
 
-pub(crate) fn failures(applied: BTreeMap<ChangeTarget<'_>, ChangeOutcome<'_>>) -> impl Iterator<Item = DriverError> {
+pub(crate) fn failures(applied: BTreeMap<ChangeTarget<'_>, ChangeOutcome<'_>>) -> impl Iterator<Item = DeploymentError> {
     applied.into_values().filter_map(|outcome| match outcome.failure {
-        Some(ApplyError::Failed(error)) => Some(DriverError::from(error)),
+        Some(ApplyError::Failed(error)) => Some(DeploymentError::from(error)),
         Some(ApplyError::Blocked { .. }) | None => None,
     })
 }
@@ -182,10 +182,10 @@ pub(crate) async fn reconcile(
     desired: &[DatabaseRequest<'_>],
     draining: &BTreeSet<String>,
     before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
+) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
     let (plan, work, mut refused) = match review(target, desired, draining).await {
         Ok(reviewed) => reviewed,
-        Err(failures) => return Ok((BTreeSet::new(), failures.into_iter().collect())),
+        Err(failure) => return Ok((BTreeSet::new(), vec![failure])),
     };
     before(&created(&plan.changes)).await?;
     let (created, failed) = apply(target, &plan, &work).await?;
@@ -193,15 +193,15 @@ pub(crate) async fn reconcile(
     Ok((created, refused))
 }
 
-async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>], draining: &BTreeSet<String>) -> Result<(ServerPlan, BTreeMap<String, QueuePlan>, Vec<DriverError>), NEVec<DriverError>> {
+async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>], draining: &BTreeSet<String>) -> Result<(ServerPlan, BTreeMap<String, QueuePlan>, Vec<DeploymentError>), DeploymentError> {
     let ServiceTarget { stored, bound, .. } = target;
-    let server = server(endpoints(stored).map_err(DriverError::from)?, bound);
+    let server = server(endpoints(stored)?, bound);
     let (open_files, free_bytes) = tokio::join!(open_files(target), free_bytes(target));
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let mut logins = queues::logins(desired);
     let recorded = recorded_roles(desired, stored.instance);
     let spec = ServerSpec { databases: &databases, logins: &[], recorded: &recorded, open_files: Some(open_files?), free_bytes };
-    let observed = server.observe(&ServerSpec { logins: &logins, ..spec }, &passwords(stored.instance)).await.map_err(raised)?;
+    let observed = server.observe(&ServerSpec { logins: &logins, ..spec }, &passwords(stored.instance)).await?;
     let definitions = desired.iter().map(|request| (request.native_name, request.queues.definitions.as_slice())).collect::<BTreeMap<_, _>>();
     let homes = recorded.iter().filter_map(|(database, roles)| {
         let held = observed.databases.get(database);
@@ -223,7 +223,7 @@ async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>], drai
     });
     logins.extend(relay);
     let spec = ServerSpec { logins: &logins, ..spec };
-    let mut planned = spec.plan(&observed, bound).map_err(|refusals| DriverError::from(refused(&refusals, stored.name, desired)))?;
+    let mut planned = spec.plan(&observed, bound).map_err(|refusals| refused(&refusals, stored.name, desired))?;
     let changing = planned
         .changes
         .iter()
@@ -249,7 +249,7 @@ async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>], drai
     Ok((planned, work, errors.into_iter().map(|failed| failed.1).collect()))
 }
 
-async fn open_files(target: ServiceTarget<'_>) -> Result<u64, DriverError> {
+async fn open_files(target: ServiceTarget<'_>) -> Result<u64, DeploymentError> {
     let command = r#"for executable in /proc/[0-9]*/exe; do
 case "$(readlink "$executable")" in
     */pgbouncer|*/pgbouncer\ \(deleted\)) exec cat "${executable%/*}/limits";;
@@ -279,7 +279,7 @@ async fn compared(
     server: &Server<'_>,
     (observed, changing): (&LiveState, &BTreeSet<String>),
     change: DatabaseChange,
-) -> Result<Option<DatabaseChange>, Box<(String, DriverError)>> {
+) -> Result<Option<DatabaseChange>, Box<(String, DeploymentError)>> {
     let DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout } = change else { return Ok(Some(change)) };
     let Some(found) = observed.databases.get(&database).filter(|_| !changing.contains(&database)) else {
         return Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout }));
@@ -291,7 +291,7 @@ async fn compared(
     }
 }
 
-async fn apply(target: ServiceTarget<'_>, ServerPlan { changes, pooler_limits }: &ServerPlan, work: &BTreeMap<String, QueuePlan>) -> Result<(BTreeSet<String>, Vec<DriverError>), DriverError> {
+async fn apply(target: ServiceTarget<'_>, ServerPlan { changes, pooler_limits }: &ServerPlan, work: &BTreeMap<String, QueuePlan>) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
     let ServiceTarget { docker, stored, bound, .. } = target;
     let server = server(endpoints(stored)?, bound);
     let applied = server.apply(changes, &|role| stored.instance.share_secret(role, Generated::Password)).await;
@@ -310,7 +310,7 @@ async fn apply(target: ServiceTarget<'_>, ServerPlan { changes, pooler_limits }:
         .map(async |(database, roles, wanted, digest, lock_timeout)| {
             let password = stored.credential(&roles.owner, Generated::Password)?;
             Box::pin(schemas::apply(target, (database, &roles.owner), (server.endpoints.password, password), wanted, lock_timeout)).await?;
-            Ok::<_, DriverError>(server.record_schema_digest(database, roles, digest).await?)
+            Ok::<_, DeploymentError>(server.record_schema_digest(database, roles, digest).await?)
         })
         .buffered(bound.get())
         .collect::<Vec<_>>()

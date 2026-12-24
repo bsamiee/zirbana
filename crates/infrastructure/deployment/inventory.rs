@@ -13,7 +13,7 @@ use secrecy::ExposeSecret;
 use serde::Serialize;
 use serde_with::serde_as;
 use zirbana::environment::Environment;
-use zirbana::errors::{Refusal, Site, Subject};
+use zirbana::errors::{Site, Subject};
 use zirbana::hosting::{HostedService, Replicas, ServiceKind};
 use zirbana::names::Name;
 use zirbana::network::Vpc;
@@ -29,7 +29,7 @@ use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, hosted_servi
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, Secret};
-use crate::accounts::requirements::{Scope, input_variables, required, unheld};
+use crate::accounts::requirements::{input_variables, unheld};
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering, Secrets};
 use crate::host::Host;
 use crate::journal::OperationTarget;
@@ -63,17 +63,9 @@ pub struct Inventory {
     #[serde(rename = "quotaDiagnostics", skip_serializing_if = "Vec::is_empty")]
     quota_diagnostics: Vec<String>,
     #[serde_as(as = "Vec<ErrorReport>")]
-    pub failures: Vec<Failure>,
+    pub failures: Vec<DeploymentError>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub undeclared: Vec<OperationTarget>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum Failure {
-    #[error("{subject}")]
-    Unread { subject: Subject, source: DeploymentError },
-    #[error(transparent)]
-    Refused(#[from] Refusal),
 }
 
 #[derive(Debug, Serialize)]
@@ -181,15 +173,6 @@ impl fmt::Display for Inventory {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) async fn inputs<Machines, Processes>(document: &Document, named: &Environment, placement: &Placement<Machines, Processes>, host: &Host) -> (Secrets, Vec<String>, bool) {
-    load_inputs(document, named, required(document, named, Scope::deploy(placement)), host).await
-}
-
-pub(crate) async fn access_inputs(document: &Document, named: &Environment, host: &Host) -> (Secrets, bool) {
-    let (held, _, native) = load_inputs(document, named, required(document, named, Scope::Access), host).await;
-    (held, native)
-}
 
 pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted: BTreeSet<(Secret, Subject)>, host: &Host) -> (Secrets, Vec<String>, bool) {
     let managed = matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {}));
@@ -311,14 +294,7 @@ fn credentialed<T>(answer: Result<T, impl Into<DeploymentError>>) -> Result<Opti
 
 impl Inventory {
     pub(crate) fn settle<T>(&mut self, subject: impl Into<Subject>, reading: Result<T, impl Into<DeploymentError>>) -> Option<T> {
-        reading.map_err(|source| self.failures.push(Failure::Unread { subject: subject.into(), source: source.into() })).ok()
-    }
-
-    pub(crate) fn unread(&self) -> impl Iterator<Item = &DeploymentError> {
-        self.failures.iter().filter_map(|failure| match failure {
-            Failure::Unread { source, .. } => Some(source),
-            Failure::Refused(_) => None,
-        })
+        reading.map_err(|source| self.failures.push(source.into().at(subject))).ok()
     }
 
     pub(crate) async fn observe_machines(

@@ -3,6 +3,7 @@ use core::marker::ConstParamTy;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -11,21 +12,21 @@ use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana::reference::{Id, Kind, LOCAL, Segment};
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::{Scope, Start};
 use zirbana_service_manager::{Control, Manager, ProcessState, ServiceId, ServiceManager, ServiceStatus};
 
 use super::{Effect, Reply, Request, defined};
-use crate::accounts::{Accounts, Secrets};
-use crate::host::{Host, Run, processors, released};
+use crate::DeploymentError;
+use crate::accounts::requirements;
+use crate::host::{Host, Run};
 use crate::journal::{OperationAction, OperationOutcome, OperationTarget};
-use crate::machines::connections::Connections;
 use crate::machines::daemons::{manager, service_prefix};
-use crate::ownership::{checkout, project};
+use crate::operator::Operator;
+use crate::ownership::checkout;
 use crate::plan::Target;
 use crate::state::Snapshot;
-use crate::{DeploymentError, inventory, remote};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -108,7 +109,9 @@ impl<const ACTION: DaemonAction> Request for Daemon<ACTION> {
         DaemonAction::Restart => Effect::Run,
     };
 
-    async fn answer(self, runtime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    fn environment(&self) -> Option<&Name> { self.environment.name() }
+
+    async fn answer(self, runtime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(runtime, host, async |run, definition| {
             let document = definition.document();
             let named = self.environment.environment(document)?;
@@ -125,7 +128,7 @@ impl<const ACTION: DaemonAction> Request for Daemon<ACTION> {
 }
 
 impl<const ACTION: DaemonAction> Daemon<ACTION> {
-    async fn local(&self, run: &mut Run, document: &Document, host: &Host, report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
+    async fn local(&self, run: &Run, document: &Document, host: &Host, report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
         self.machine.is_none().then_some(()).ok_or(DaemonError::LocalMachine)?;
         let ownership = checkout(&document.backend, &host.root);
         let _holding = match ACTION {
@@ -133,21 +136,16 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
             DaemonAction::Restart => Some(run.bounded(async || host.register(&ownership).await).await?),
         };
         let name = format!("{}{}", service_prefix(&ownership), self.name.name());
-        run.bounded(async || self.complete(report, installed(None, &manager(Machine::Local, &host.home), &name).await).await).await
+        run.bounded(async || self.complete(run, report, installed(None, &manager(Machine::Local, &host.home), &name).await).await).await
     }
 
-    async fn named(&self, run: &mut Run, context: (&Document, &Environment, &Host), report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
-        let (document, named, host) = context;
-        let target = named.id.name();
-        let inputs = run.bounded(async || Ok::<_, DeploymentError>(inventory::access_inputs(document, named, host).await)).await?;
-        let storage = run.bounded(async || remote::environment_store(document, host, &inputs.0).await).await?;
+    async fn named(&self, run: &Run, (document, named, host): (&Document, &Environment, &Host), report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
+        let operator = Operator::open(run, document, Some(named), host, requirements::Scope::Access).await?;
         match ACTION {
-            DaemonAction::Status => run.bounded(async || self.remote(context, &storage.read(target).await?, inputs, report).await).await,
+            DaemonAction::Status => run.bounded(async || self.remote(run, (&operator, named), &operator.state().await?, report).await).await,
             DaemonAction::Restart => {
-                let holder = host.claimant(format_args!("daemon restart {}", self.name));
-                let claim = storage.open(target, &holder).await?;
-                let result = run.bounded(async || self.remote(context, &claim.state(), inputs, report).await).await;
-                match released(claim, result).await {
+                let restarted = operator.claimed(run, format_args!("daemon restart {}", self.name), async |claim| self.remote(run, (&operator, named), &claim.state(), report).await).await;
+                match restarted {
                     Err(error) if !report.instances.is_empty() => Ok(Some(error)),
                     outcome => outcome,
                 }
@@ -155,45 +153,38 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         }
     }
 
-    async fn remote(
-        &self,
-        (document, named, host): (&Document, &Environment, &Host),
-        state: &Snapshot,
-        inputs: (Secrets, bool),
-        report: &mut DaemonReport<'_>,
-    ) -> Result<Option<DeploymentError>, DeploymentError> {
+    async fn remote(&self, run: &Run, (operator, named): (&Operator<'_>, &Environment), state: &Snapshot, report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
         let deployment = Environment { machines: machines(named, state), ..named.clone() };
         let eligible = deployment.machines.iter().filter(|machine| machine.uses_ssh() && self.machine.as_ref().is_none_or(|selected| machine.id == *selected));
         let Some(targets) = NEVec::try_from_vec(eligible.collect()) else {
             return Err(DaemonError::Machine { environment: named.id.name().clone(), machine: self.machine.clone() }.into());
         };
-        let (held, native) = if deployment.machines == named.machines { inputs } else { inventory::access_inputs(document, &deployment, host).await };
-        let accounts = Accounts::new(&held.names, native);
-        let ownership = project(&document.backend, named.id.name());
-        let connections = Connections::new(&host.home, &ownership, &deployment, &accounts, &held.names);
-        let name = format!("{}{}", service_prefix(&ownership), self.name.name());
+        let widened = (deployment.machines != named.machines).then(|| Operator::open(run, operator.document, Some(&deployment), operator.host, requirements::Scope::Access));
+        let widened = OptionFuture::from(widened).await.transpose()?;
+        let operator = widened.as_ref().unwrap_or(operator);
+        let connections = operator.connections(&deployment);
+        let name = format!("{}{}", service_prefix(&operator.project), self.name.name());
         let reached = stream::iter(targets.iter().copied())
             .map(async |machine| {
                 let target = machine.id.name();
                 let found = async {
-                    let access = remote::server::observe(&connections, machine, state).await?;
-                    let platform = Machine::Ssh(access.connected(target)?);
+                    let platform = Machine::Ssh(connections.client(machine, state).await?);
                     let home = platform.home().await?;
                     Ok(installed(Some(target), &manager(platform, &home), &name).await)
                 };
                 found.await.unwrap_or_else(|error| vec![Err(on_machine(Some(target), error))])
             })
-            .buffered(processors()?.get())
+            .buffered(run.parallel.get())
             .collect::<Vec<_>>()
             .await;
-        self.complete(report, reached.into_iter().flatten().collect()).await
+        self.complete(run, report, reached.into_iter().flatten().collect()).await
     }
 
-    async fn complete(&self, report: &mut DaemonReport<'_>, found: Vec<Result<Installation, DeploymentError>>) -> Result<Option<DeploymentError>, DeploymentError> {
+    async fn complete(&self, run: &Run, report: &mut DaemonReport<'_>, found: Vec<Result<Installation, DeploymentError>>) -> Result<Option<DeploymentError>, DeploymentError> {
         let (units, failures): (Vec<_>, Vec<_>) = found.into_iter().partition_result();
         match ACTION {
             DaemonAction::Status => {
-                let observed = stream::iter(units).map(async |unit| unit.answer(ACTION).await).buffered(processors()?.get()).collect::<Vec<_>>().await;
+                let observed = stream::iter(units).map(async |unit| unit.answer(ACTION).await).buffered(run.parallel.get()).collect::<Vec<_>>().await;
                 let (instances, unavailable): (Vec<_>, Vec<_>) = observed.into_iter().partition_result();
                 report.instances = instances;
                 Ok(DeploymentError::all(failures.into_iter().chain(unavailable)).err())
@@ -265,7 +256,7 @@ impl Installation {
 
 fn on_machine(machine: Option<&Name>, error: DeploymentError) -> DeploymentError {
     match machine {
-        Some(name) => DeploymentError::Machines(NEVec::new((name.clone(), error))),
+        Some(name) => error.at(Segment::Machine(name.clone())),
         None => error,
     }
 }

@@ -6,13 +6,14 @@ use std::sync::Arc;
 use enum_dispatch::enum_dispatch;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::SecretString;
 use zirbana::app::process::{Ready, Restart, Start, Supervision};
 use zirbana::container::Container;
+use zirbana::errors::{Site, Subject};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::resource::postgres::Setting;
@@ -36,7 +37,7 @@ use crate::ingress::ContainerScope;
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::state::Claim;
 use crate::worker::draining_receivers;
-use crate::{DeploymentError, DriverError, RecordError};
+use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -60,7 +61,7 @@ trait Service {
         target: ServiceTarget<'_>,
         shares: ServiceShares<'_>,
         before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError>;
+    ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError>;
 }
 
 #[enum_dispatch(Service)]
@@ -150,7 +151,8 @@ pub(crate) struct ServiceRuntime {
 
 impl ServiceRuntime {
     pub(crate) fn new(category: ServiceKind, engine: ServiceEngine) -> Result<Self, DeploymentError> {
-        let (provider, requirements) = provider(engine).zip(requirements(category, engine)).ok_or(DeploymentError::UnsupportedEngine { category, engine })?;
+        let (provider, requirements) =
+            provider(engine).zip(requirements(category, engine)).ok_or_else(|| Site::from(Subject::Backend).refuse(format!("cannot run {engine} on a machine for {category}")))?;
         Ok(Self { category, provider, requirements })
     }
 
@@ -201,7 +203,7 @@ impl<'definition> Services<'definition> {
                 Ok::<_, DeploymentError>(ServicePlan { runtime, source, volume, installation, requests })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
+        DeploymentError::all(failures)?;
         let overwritable = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied).flat_map(|instance| {
             instance.shares.iter().filter(|share| matches!(share.kind, ShareKind::Bucket(policy) if !policy.lock)).map(|share| (instance.name().clone(), share.native_name.clone()))
         });
@@ -285,7 +287,7 @@ impl<'definition> Services<'definition> {
         docker: &Docker,
         record: &Record,
         before: impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<(Name, String)>, Option<NEVec<DriverError>>), DeploymentError> {
+    ) -> Result<(BTreeSet<(Name, String)>, Vec<DeploymentError>), DeploymentError> {
         let draining = &draining_receivers(self.entries.iter().map(|plan| plan.source), record, self.bound).await?;
         let empty = &BTreeSet::new();
         let before = &before;
@@ -331,7 +333,7 @@ impl<'definition> Services<'definition> {
             let (_, errors) = plan.runtime.provider.reconcile(target, shares, async |_| Ok(())).await?;
             failures.extend(errors);
         }
-        Ok((created, NEVec::try_from_vec(failures)))
+        Ok((created, failures))
     }
 }
 
@@ -343,7 +345,7 @@ fn request<'definition>(
     inputs: &SchemaInputs,
     bindings: &Bindings<'_, ServiceEngine>,
     relay_targets: usize,
-) -> Result<ShareRequest<'definition>, DriverError> {
+) -> Result<ShareRequest<'definition>, DeploymentError> {
     let (instance, owner) = (source.name(), &share.owner);
     match &share.kind {
         ShareKind::Database { structure, queues, streams, .. } => {
@@ -351,17 +353,12 @@ fn request<'definition>(
             let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings, relay_targets)?;
             Ok(ShareRequest { share, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
         }
-        ShareKind::Identity(_) => Err(DriverError::Unshared { owner: owner.clone(), category: source.category }),
+        ShareKind::Identity(_) => Err(Site::from(owner.clone()).refuse(format!("requests a {}, which this engine cannot provision", source.category)).into()),
         ShareKind::Bucket(_) | ShareKind::Prefix => Ok(ShareRequest { share, schema: None, queues: QueueRequest::default() }),
     }
 }
 
 pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { provider(engine).map_or_else(BTreeMap::new, |service| service.readiness()) }
-
-pub(crate) fn raised<E>(failures: NEVec<E>) -> NEVec<DriverError>
-where DriverError: From<E> {
-    failures.into_nonempty_iter().map(DriverError::from).collect()
-}
 
 pub(crate) async fn record_services(claim: &Claim, record: &Record) -> Result<(), DeploymentError> {
     claim

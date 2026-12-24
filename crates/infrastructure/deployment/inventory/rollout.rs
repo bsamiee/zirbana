@@ -20,7 +20,7 @@ use zirbana_postgres::Endpoints;
 use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::{ExtensionChange, ExtensionRequest};
 
-use super::{Failure, Inventory};
+use super::Inventory;
 use crate::containers::{pinned, with_loopback};
 use crate::record::InstanceRecord;
 use crate::services::postgres::configuration::{ARGUMENT, changes};
@@ -141,9 +141,12 @@ impl Machine<'_> {
         let known = stored.filter(|_| answer(compatible, &mut failures) == Some(true));
         let requests = databases.iter().map(|(database, _, (extensions, settings))| (*database, ExtensionRequest { extensions, settings })).collect();
         let (parameters, proposed) = tokio::join!(
-            OptionFuture::from(identity.zip(desired.as_ref()).zip(stored).map(async |((id, settings), record)| {
-                Ok::<_, DeploymentError>(changes(&self.docker, id, record.secret(Generated::Password)?, settings, record.instance.system_identifier).await?)
-            })),
+            OptionFuture::from(
+                identity
+                    .zip(desired.as_ref())
+                    .zip(stored)
+                    .map(async |((id, settings), record)| { changes(&self.docker, id, record.secret(Generated::Password)?, settings, record.instance.system_identifier).await })
+            ),
             OptionFuture::from(known.map(|record| self.extensions(record, &requests))),
         );
         let pull = answer(cached, &mut failures).map(|cached| !cached);
@@ -200,7 +203,7 @@ impl Inventory {
             let mut plans = BTreeMap::new();
             for (instance, service) in self.settle(machine, services).into_iter().flatten() {
                 if let Some((service, failures)) = self.settle(instance.address(), service) {
-                    self.failures.extend(failures.into_iter().map(|source| Failure::Unread { subject: instance.address().into(), source }));
+                    self.failures.extend(failures.into_iter().map(|error| error.at(instance.address())));
                     plans.insert(instance.name().clone(), service);
                 }
             }

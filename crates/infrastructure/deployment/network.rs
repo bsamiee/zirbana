@@ -6,13 +6,13 @@ use futures::{StreamExt, stream};
 use hmac_sha256::Hash;
 use ipnet::IpNet;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde::Serialize;
 use validated::Validated;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
+use zirbana::reference::Segment;
 use zirbana::route::Ingress;
 use zirbana_accounts::Provider;
 use zirbana_compute::machines::NetworkAttachment;
@@ -95,7 +95,7 @@ impl<'deployment> Topology<'deployment> {
         let instance = vpc.read().await?;
         let policies = tokio::join!(nat::observe(self, &vpc), Box::pin(peering::observe(self, &vpc, instance.as_ref(), state)), internet_access::observe(self, &vpc, instance.as_ref(), ingress));
         let policies = Validated::from(policies.0).map3(policies.1.into(), policies.2.into(), |nat, peerings, internet_access| (nat, peerings, internet_access));
-        let (nat, peerings, internet_access) = policies.ok().map_err(DeploymentError::observations)?;
+        let (nat, peerings, internet_access) = policies.ok()?;
         let retirements = state.map_or_default(|state| routes::undeclared(self.environment, &vpc, state));
         let (mut subnets, mut routes) = (BTreeMap::new(), BTreeMap::new());
         for subnet in &declared.subnets {
@@ -248,10 +248,7 @@ fn keep<T>(failures: &mut Vec<(Name, DeploymentError)>, name: &Name, result: Res
     }
 }
 
-fn settled(failures: Vec<(Name, DeploymentError)>) -> Result<(), DeploymentError> {
-    let failures = failures.into_iter().map(|(name, error)| (OperationTarget::VirtualNetwork(name), error)).collect();
-    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Provisioning(failures)))
-}
+fn settled(failures: Vec<(Name, DeploymentError)>) -> Result<(), DeploymentError> { DeploymentError::all(failures.into_iter().map(|(name, error)| error.at(Segment::Network(name)))) }
 
 fn refuse(target: &Name, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: target.clone(), reason: reason.into() } }
 

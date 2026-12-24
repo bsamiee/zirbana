@@ -6,7 +6,6 @@ use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use zirbana::diagnostics::{Diagnostic, SourceMap, SourcePosition};
 use zirbana::project::{Document, Project};
-use zirbana::quantities::Duration;
 
 use self::evaluation::evaluate;
 use self::languages::Language;
@@ -27,12 +26,7 @@ pub struct Definition {
 }
 
 impl Definition {
-    pub async fn load(run: &mut Run, host: &Host, within: Option<Duration>) -> Result<Self, DeploymentError> {
-        run.bound(within);
-        let definition = run.bounded(async || evaluate(&host.root, &host.path).await).await?;
-        run.bound(within.into_iter().chain(definition.document().timeout).min());
-        Ok(definition)
-    }
+    pub async fn load(run: &Run, host: &Host) -> Result<Self, DeploymentError> { run.bounded(async || evaluate(&host.root, &host.path).await).await }
 
     #[must_use]
     pub const fn document(&self) -> &Document { self.project.document() }
@@ -51,14 +45,13 @@ impl Definition {
     pub fn with_source(&self, error: DeploymentError) -> DeploymentError {
         match error {
             DeploymentError::Cleanup { source, cleanup } => DeploymentError::Cleanup { source: Box::new(self.with_source(*source)), cleanup: Box::new(self.with_source(*cleanup)) },
-            DeploymentError::Observations(errors) => DeploymentError::Observations(errors.into_nonempty_iter().map(|failure| self.with_source(failure)).collect()),
-            error => match error.into_refusals() {
-                Ok((environment, refusals)) => {
-                    let scope = environment.as_ref().and_then(|name| self.document().environment(name));
-                    DefinitionError::Refused(self.source.locate(self.document(), scope, refusals)).into()
-                }
-                Err(other) => other,
-            },
+            DeploymentError::Failed(errors) => DeploymentError::Failed(errors.into_nonempty_iter().map(|failure| self.with_source(failure)).collect()),
+            DeploymentError::At { subject, source } => DeploymentError::At { subject, source: Box::new(self.with_source(*source)) },
+            DeploymentError::Refused { refusals, environment } => {
+                let scope = environment.as_ref().and_then(|name| self.document().environment(name));
+                DefinitionError::Refused(self.source.locate(self.document(), scope, refusals)).into()
+            }
+            other => other,
         }
     }
 }

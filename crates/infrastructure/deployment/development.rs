@@ -7,7 +7,6 @@ use std::path::PathBuf;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use tokio::net::UnixStream;
 use validated::Validated;
 use zirbana::app::source::Source;
@@ -31,6 +30,7 @@ use crate::application::image::capture;
 use crate::application::process::Launch;
 use crate::application::{launched, seeds};
 use crate::development::checkouts::CheckoutDocker;
+use crate::errors::both;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, released};
 use crate::machines::bootstrap::{Installation, install_local, installations};
@@ -95,7 +95,7 @@ impl fmt::Debug for Session {
 impl Session {
     pub async fn start(document: &Document, host: &Host, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let environment = LocalEnvironment::declared(document, host, Lifetime::Session, bound).await?;
-        Box::pin(environment.start()).await?.1.map_err(DeploymentError::observations)
+        Box::pin(environment.start()).await?.1
     }
 
     pub async fn wait(&mut self) -> DeploymentError {
@@ -105,7 +105,7 @@ impl Session {
         }
     }
 
-    pub async fn hold(mut self, run: &mut crate::host::Run) -> Result<(), DeploymentError> {
+    pub async fn hold(mut self, run: &crate::host::Run) -> Result<(), DeploymentError> {
         let result = run.held(async || Err(self.wait().await)).await;
         self.finish(result).await
     }
@@ -150,7 +150,7 @@ impl<'run> LocalEnvironment<'run> {
 
     async fn services(&self) -> Result<Services<'_>, DeploymentError> {
         let (inputs, failures) = SchemaInputs::capture(&self.host.root, &self.resources.instances, self.bound).await;
-        NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
+        DeploymentError::all(failures)?;
         Services::resolve(&self.project, &self.resources.instances, &self.document.local.postgres, self.bound, &inputs)
     }
 
@@ -189,8 +189,7 @@ impl<'run> LocalEnvironment<'run> {
         let Self { document, host, project, bound, .. } = self;
         let (home, services) = (EngineHome::User(&host.home), self.services().await?);
         let (supervised, guested) = tokio::join!(self.supervision(), guest::needed(document, host, self.needs_docker()));
-        let supervised = Validated::from(supervised).map2(Validated::from(guested.map_err(DeploymentError::from)), |supervised, guest| (supervised, guest));
-        let ((install, daemons), guest) = supervised.ok().map_err(DeploymentError::observations)?;
+        let ((install, daemons), guest) = both(supervised, guested)?;
         let daemons = daemons.then(guest::agent(host, document.local.docker.start).await?);
         let restarted = guest::restarted(home, guest.as_ref()).await?;
         let (observed, containers) = match guest::observe(home).await? {
@@ -208,7 +207,7 @@ impl<'run> LocalEnvironment<'run> {
         Ok(Plan::local(document, &self.resources, &report, observed.as_ref())?)
     }
 
-    pub(crate) async fn start(&self) -> Result<(Plan, Result<Session, NEVec<DeploymentError>>), DeploymentError> {
+    pub(crate) async fn start(&self) -> Result<(Plan, Result<Session, DeploymentError>), DeploymentError> {
         let services = self.services().await?;
         let store = ClaimStore::checkout(self.host, &self.project, &self.document.backend);
         let _holding = self.host.register(&self.project).await?;
@@ -217,7 +216,7 @@ impl<'run> LocalEnvironment<'run> {
         released(claim, started).await
     }
 
-    async fn converge(&self, services: &Services<'_>, claim: &Claim) -> Result<(Plan, Result<Session, NEVec<DeploymentError>>), DeploymentError> {
+    async fn converge(&self, services: &Services<'_>, claim: &Claim) -> Result<(Plan, Result<Session, DeploymentError>), DeploymentError> {
         let Self { document, host, resources, lifetime, project, bound } = self;
         let (home, prefix, supervisor) = (EngineHome::User(&host.home), service_prefix(project), manager(Machine::Local, &host.home));
         let relay = routes(&resources.instances, &document.backend)?;
@@ -247,10 +246,10 @@ impl<'run> LocalEnvironment<'run> {
         let lease = OptionFuture::from(engine.as_ref().filter(|_| *lifetime != Lifetime::Kept).map(|_| sessions::held(&host.home, &host.engine, &label))).await.transpose()?;
         let serving = OptionFuture::from(engine.as_ref().map(|(docker, daemon)| Box::pin(self.serve(services, (docker, daemon), claim, &mut plan))));
         let (served, supervised) = tokio::join!(serving, supervisor.apply(&report.daemons, *bound));
-        let served = Validated::from(served.transpose()).map2(Validated::from(supervised.map_err(DeploymentError::from)), |moved, ()| moved.unwrap_or_default()).ok();
-        let started = match (served, engine, lease) {
+        let started = match (both(served.transpose(), supervised.map_err(DeploymentError::from)), engine, lease) {
             (Err(failures), ..) => Err(failures),
-            (Ok(moved), Some((docker, daemon)), Some(lease)) => {
+            (Ok((moved, ())), Some((docker, daemon)), Some(lease)) => {
+                let moved = moved.unwrap_or_default();
                 let running = async {
                     let (record, mut relay) = (claim.state().contents.record.clone(), relay);
                     let ports = services.names().map(|name| Ok((name.clone(), record.stored(name)?.instance.ports.clone()))).collect::<Result<_, PlanError>>()?;
@@ -264,7 +263,7 @@ impl<'run> LocalEnvironment<'run> {
                         Err(error) => finish(relays, Err(error)).await,
                     }
                 };
-                running.await.map_err(NEVec::new)
+                running.await
             }
             (Ok(_), ..) => Ok(Session { files, ..Session::default() }),
         };
@@ -295,7 +294,7 @@ impl<'run> LocalEnvironment<'run> {
         })
         .await?;
         record_services(claim, &record).await?;
-        NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
+        DeploymentError::all(failed)?;
         let failures = seeds::reconcile(services, (docker, &record), (document, &resources.instances), (Revision::new(host.started), None), claim).await?;
         DeploymentError::all(failures).map(|()| moved)
     }

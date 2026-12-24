@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
@@ -31,14 +30,13 @@ use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKin
 use zirbana_postgres::{DatabaseSpec, Endpoints};
 use zirbana_state::records::Revision;
 
+use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::provisioning::{Allocation, Provisioning, Steps, allocation, dispatched, intent, origin, refused, requested};
 use crate::record::{CredentialKind, InstanceRecord, draw_credentials};
 use crate::services::postgres::{self, DatabaseRequest};
-use crate::services::raised;
 use crate::state::{Claim, Snapshot};
-use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -370,10 +368,10 @@ impl Cluster<'_> {
             ..
         };
         let server = postgres::server(endpoints, bound);
-        let observed = server.observe(&spec, &postgres::passwords(record)).await.map_err(raised)?;
+        let observed = server.observe(&spec, &postgres::passwords(record)).await?;
         let planned = spec.plan(&observed, bound).map_err(|refusals| postgres::refused(&refusals, name, &requests))?;
         let applied = server.apply(&planned.changes, &|role| record.share_secret(role, Generated::Password)).await;
-        NEVec::try_from_vec(postgres::failures(applied).collect()).map_or(Ok(()), |failures: NEVec<DriverError>| Err(DeploymentError::Driver(failures)))?;
+        DeploymentError::all(postgres::failures(applied))?;
         let held = pools.discover().try_filter(|pool| ready(pool.observed.server == cluster.identity.id)).try_collect::<Vec<_>>().await?;
         let owner = |database: &str| Uuid::new_v5(&attempt, database.as_bytes());
         let kept = |database: &str| {

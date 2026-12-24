@@ -22,11 +22,11 @@ use zirbana_postgres::statistics::ServerSample as PostgresSample;
 use zirbana_valkey::ServerSample as ValkeySample;
 
 use super::Sampling;
+use crate::DeploymentError;
 use crate::containers::with_loopback;
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::record::{InstanceRecord, Record};
 use crate::report::outcomes::ErrorReport;
-use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -162,20 +162,20 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     (Some((id.clone(), ContainerSample { name, application, postgres, redis, pooler, status })), failures)
 }
 
-async fn postgres(docker: &Docker, id: &str) -> Result<PostgresSample, DriverError> {
+async fn postgres(docker: &Docker, id: &str) -> Result<PostgresSample, DeploymentError> {
     let command = ["psql", "-XqAt", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"];
     let options = ExecConfig { cmd: Some(command.map(str::to_owned).into()), ..ExecConfig::default() };
     let output = docker.capture(id, options, Some(PostgresSample::QUERY.as_bytes()), Limits { .. }).await?;
     Ok(PostgresSample::from_json(&output.success(id, command.iter().join(" "))?).map_err(io::Error::other)?)
 }
 
-async fn valkey(docker: &Docker, id: &str, engine: ServiceEngine) -> Result<ValkeySample, DriverError> {
+async fn valkey(docker: &Docker, id: &str, engine: ServiceEngine) -> Result<ValkeySample, DeploymentError> {
     let command = [format!("{engine}-cli"), "-e".to_owned(), "--raw".to_owned(), "INFO".to_owned(), "ALL".to_owned()];
     let output = docker.output(id, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
     Ok(ValkeySample::from_info(core::str::from_utf8(&output).map_err(io::Error::other)?, Timestamp::now()))
 }
 
-async fn pool_sample(docker: &Docker, stored: InstanceRecord<'_>) -> Result<PoolerSample, DriverError> {
+async fn pool_sample(docker: &Docker, stored: InstanceRecord<'_>) -> Result<PoolerSample, DeploymentError> {
     let password = stored.secret(Generated::Password)?;
     with_loopback(docker, stored.port(POOLER_PORT)?, async |port| Ok(pgbouncer::with_session(port, password, async |connection| PoolerSample::observe(connection).await).await?)).await
 }

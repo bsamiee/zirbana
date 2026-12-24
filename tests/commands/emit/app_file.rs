@@ -198,29 +198,29 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
     RUST,
     &[("apps/tiler/Cargo.toml", cargo!("\n[lib]\nname = \"resources\"\n")), ("apps/tiler/src/lib.rs", ""), MAIN],
     ExitCode::DataErr,
-    &["app `shop`", "its library takes its name"],
+    &["app:shop", "its library takes its name"],
 )]
 #[case::rust_dependency_renamed_resources(
     RUST,
     &[("apps/tiler/Cargo.toml", cargo!("\n[dependencies]\nresources = { package = \"tiles\", version = \"1\" }\n")), MAIN],
     ExitCode::DataErr,
-    &["app `shop`", "its dependency `tiles` takes its name"],
+    &["app:shop", "its dependency `tiles` takes its name"],
 )]
 #[case::rust_user_module_file(
     RUST, &[("apps/tiler/Cargo.toml", cargo!("")), OWN_MODULE, ("apps/tiler/src/resources.rs", "pub const OWNED: u32 = 7;\n")],
     ExitCode::DataErr,
-    &["app `shop`", "its own module", "src/resources.rs` takes its name"],
+    &["app:shop", "its own module", "src/resources.rs` takes its name"],
 )]
 #[case::rust_user_module_directory(
     RUST, &[("apps/tiler/Cargo.toml", cargo!("")), OWN_MODULE, ("apps/tiler/src/resources/mod.rs", "pub const OWNED: u32 = 9;\n")],
     ExitCode::DataErr, &["app `shop` needs its own directory at", "src/resources/.gitignore"],
 )]
-#[case::rust_ambiguous_binary(RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, IMPORT], ExitCode::DataErr, &["app `shop`", "no unique binary", "import, tiler"])]
+#[case::rust_ambiguous_binary(RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, IMPORT], ExitCode::DataErr, &["app:shop", "no unique binary", "import, tiler"])]
 #[case::rust_missing_explicit_binary(
     r#"{ rust: { path: "./apps/tiler", bin: "tiles" } }"#,
     &[("apps/tiler/Cargo.toml", cargo!("default-run = \"tiler\"\n")), MAIN],
     ExitCode::DataErr,
-    &["app `shop`", "no binary `tiles`"],
+    &["app:shop", "no binary `tiles`"],
 )]
 fn app_layout_refusal_preserves_every_existing_file(#[case] source: &str, #[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] parts: &[&str]) -> io::Result<()> {
     let definition = app(source);
@@ -258,7 +258,7 @@ fn two_apps_cannot_claim_the_same_binding_through_a_directory_alias() -> io::Res
     fs_err::os::unix::fs::symlink("shared", root.path().join("alias"))?;
     let before = listed(root.path())?;
     let output = engine(root.path(), &["generate"]).output()?;
-    assert_failed(&output, ExitCode::DataErr, &["app `admin`", "alias/zirbana/resources.ts", "app `shop` takes its name"]);
+    assert_failed(&output, ExitCode::DataErr, &["app:admin", "alias/zirbana/resources.ts", "app `shop` takes its name"]);
     assert_eq!(listed(root.path())?, before);
     Ok(())
 }

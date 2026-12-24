@@ -1,5 +1,4 @@
 use core::fmt;
-use core::num::NonZero;
 use core::ops::Range;
 use std::collections::BTreeMap;
 use std::io;
@@ -16,12 +15,11 @@ use zirbana::project::Document;
 use zirbana::reference::Origin;
 use zirbana_costs::charges::Statement;
 
-use super::Failure;
 use crate::DeploymentError;
-use crate::accounts::{AccountError, Accounts, BillingScope, Offering};
-use crate::host::Host;
-use crate::inventory::access_inputs;
-use crate::plan::Target;
+use crate::accounts::requirements::Scope;
+use crate::accounts::{AccountError, BillingScope, Offering};
+use crate::host::{Host, Run};
+use crate::operator::Operator;
 use crate::report::outcomes::Outcome;
 
 #[derive(Debug, Serialize)]
@@ -143,18 +141,17 @@ fn write_statement(out: &mut fmt::Formatter<'_>, statement: &Statement) -> fmt::
     statement.warnings.iter().try_for_each(|warning| writeln!(out, "    Unknown · {warning}"))
 }
 
-pub async fn read<'document>(document: &'document Document, target: &Target, host: &Host, parallel: NonZero<usize>, billed: Option<Range<Date>>) -> Result<Report<'document>, DeploymentError> {
-    let environment = target.environment(document)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, Failure::Environment))?;
+pub async fn read<'document>(run: &Run, document: &'document Document, environment: &Name, host: &Host, billed: Option<Range<Date>>) -> Result<Report<'document>, DeploymentError> {
+    let environment = crate::plan::environment(document, environment)?;
     billed.as_ref().filter(|dates| dates.is_empty()).map_or(Ok(()), |_| Err(io::Error::new(io::ErrorKind::InvalidInput, "The first billing date must precede the exclusive end date")))?;
-    let (held, native) = access_inputs(document, environment, host).await;
-    let accounts = Accounts::new(&held.names, native);
+    let Operator { accounts, .. } = Operator::open(run, document, Some(environment), host, Scope::Access).await?;
     let existing_machines = environment.machines.iter().filter(|machine| machine.origin.id().is_some()).map(|machine| machine.id.name()).collect();
     let priced = environment.machines.iter().filter(|machine| !matches!(machine.origin, Origin::Existing(_)));
     let catalog = zirbana::errors::grouped::<_, _, Vec<_>>(priced.map(|machine| (&machine.capacity, [machine.id.name()])));
     let at = Timestamp::now();
     let quotes = stream::iter(catalog)
         .map(async |(capacity, machines)| Quote { machines, account: capacity.credential_scope(), evidence: accounts.offering(capacity, at).await })
-        .buffered(parallel.get())
+        .buffered(run.parallel.get())
         .collect();
     let billing = OptionFuture::from(billed.map(async |dates| {
         let mut requested = BTreeMap::<_, Vec<_>>::new();
@@ -171,7 +168,7 @@ pub async fn read<'document>(document: &'document Document, target: &Target, hos
                 environment_machines.dedup();
                 Account { scope, environment_machines, evidence: accounts.statement(scope, dates.clone(), at).await }
             })
-            .buffered(parallel.get())
+            .buffered(run.parallel.get())
             .collect()
             .await;
         Billing { dates, accounts, unsupported }

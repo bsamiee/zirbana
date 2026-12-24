@@ -73,8 +73,7 @@ impl program::Failure for CliError {
 
     fn next_command(&self) -> Option<String> {
         let Self::Deployment(error) = self else { return None };
-        let recovery = error.recovery()?;
-        let (request, environment) = recovery.request();
-        Some(format!("{} {request} {}", env!("CARGO_BIN_NAME"), environment.unwrap_or("<environment>")))
+        let (recovery, environment) = error.recovery()?;
+        Some(format!("{} {} {}", env!("CARGO_BIN_NAME"), recovery.request(), environment.unwrap_or("<environment>")))
     }
 }

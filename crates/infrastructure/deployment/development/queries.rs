@@ -36,7 +36,7 @@ pub async fn describe(root: &Path, host: &Host, postgres: &Postgres, statements:
         return Ok(Vec::new());
     }
     let home = EngineHome::User(&host.home);
-    let docker = guest::reached(home).await?;
+    let docker = guest::connect(home).await?;
     let key = LeaseKey::from(Process::current().map_err(|source| DeploymentError::Session { exchange: Exchange::Hold, source })?);
     let owner = ownership::session(home, &host.engine.version, key.as_ref())?;
     let mut holding = sessions::held(&host.home, &host.engine, &key).await?;

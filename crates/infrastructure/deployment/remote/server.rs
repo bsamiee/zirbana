@@ -528,8 +528,8 @@ pub(super) async fn provision(
     machines: &mut BTreeMap<Name, zirbana_ssh::Client>,
     claim: &Claim,
 ) -> Result<Vec<(Name, DeploymentError)>, DeploymentError> {
-    let accounts = Accounts::new(rollout.secrets, rollout.native);
-    let connections = Connections::new(&rollout.host.home, rollout.project, rollout.environment, &accounts, rollout.secrets);
+    let accounts = &rollout.operator.accounts;
+    let connections = rollout.operator.connections(rollout.environment);
     let revision = claim.state().pending().map(|pending| pending.revision).ok_or_else(|| unsupported_environment(rollout, "machine allocation requires a recorded release identity"))?;
     let mut failures = Vec::new();
     let mut launches = Vec::new();
@@ -555,7 +555,7 @@ pub(super) async fn provision(
                     verify_scope(&machine.capacity, Some(held))?;
                     let observed = observed()?;
                     identity(machine, record_identity(held), &observed.identity.immutable)?;
-                    let ready = match assets(rollout, &accounts, machine, observed, revision, claim).await? {
+                    let ready = match assets(rollout, accounts, machine, observed, revision, claim).await? {
                         Some(instance) => connections.open_instance(machine, &instance, &claim.state()).await?,
                         None => ssh.clone(),
                     };
@@ -565,7 +565,7 @@ pub(super) async fn provision(
                 }
                 (_, Origin::Create, Some(held), None) => {
                     let request = Request::of(machine)?;
-                    let found = request.recover(&accounts, &claim.state(), held).await?;
+                    let found = request.recover(accounts, &claim.state(), held).await?;
                     let planned = plan.server(name).map(|instance| instance.identity.immutable.as_str());
                     let recorded = record_identity(held).or_else(|| found.as_ref().map(|found| found.identity.immutable.as_str()));
                     recorded.map(|native| identity(machine, planned, native)).transpose()?;
@@ -588,7 +588,7 @@ pub(super) async fn provision(
 
     let boots = stream::iter(launches)
         .map(async |launch| {
-            let booted = launch.boot(&accounts, rollout.deadline).await;
+            let booted = launch.boot(accounts, rollout.deadline).await;
             (launch, booted)
         })
         .buffer_unordered(rollout.bound.get());
@@ -598,7 +598,7 @@ pub(super) async fn provision(
         let machine = launch.machine;
         let ready = async {
             let instance = launch.settled(claim, booted).await?;
-            Ok(assets(rollout, &accounts, machine, &instance, revision, claim).await?.unwrap_or(instance))
+            Ok(assets(rollout, accounts, machine, &instance, revision, claim).await?.unwrap_or(instance))
         };
         match ready.await {
             Ok(instance) => started.push((machine, instance)),

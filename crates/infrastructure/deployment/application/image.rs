@@ -86,7 +86,7 @@ pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'
     let located = crate::configuration::source_tree(host, &view_root, bound)
         .locate_all(apps)
         .await
-        .map_err(|errors| DeploymentError::Resources(errors.into_nonempty_iter().map(|(name, error)| (name, rewrite_error(error, &view_root, &canonical_root))).collect()))?;
+        .map_err(|errors| errors.into_nonempty_iter().map(|(name, error)| (name, rewrite_error(error, &view_root, &canonical_root))).collect::<NEVec<_>>())?;
     let rendered = Box::pin(crate::configuration::render(host, &view_root, located, bound)).await?;
     drop(view);
     let generated = rendered.into_iter().map(|(app, file, text)| {

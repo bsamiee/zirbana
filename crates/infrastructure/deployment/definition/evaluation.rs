@@ -6,7 +6,6 @@ use std::process::Stdio;
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use validated::Validated;
 use zirbana::diagnostics::SourceMap;
 use zirbana::project::{DocumentError, Project};
 use zirbana_terminal::process::Group;
@@ -14,6 +13,7 @@ use zirbana_terminal::process::Group;
 use super::languages::{Language, Runtime};
 use super::{Definition, DefinitionError, DefinitionOutput};
 use crate::DeploymentError;
+use crate::errors::both;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -37,7 +37,7 @@ pub(super) async fn evaluate(folder: &Path, path: &OsStr) -> Result<Definition, 
         })
     };
     let (bytes, positions) = tokio::join!(read("document.json", DefinitionOutput::Document), read("positions.json", DefinitionOutput::Positions));
-    let (bytes, positions) = Validated::from(bytes).map2(Validated::from(positions), |bytes, positions| (bytes, positions)).ok().map_err(DeploymentError::observations)?;
+    let (bytes, positions) = both(bytes, positions)?;
     let source = SourceMap::read(&positions).map_err(|failure| DefinitionError::Positions { language, source: failure })?;
     let project = Project::from_json(&bytes).map_err(|error| match error {
         DocumentError::Shape(failure) => DefinitionError::Malformed { position: source.shape(&failure).cloned(), source: failure },

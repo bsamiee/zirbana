@@ -16,7 +16,7 @@ use zirbana_deployment::accounts::credentials::{Secret, TAILSCALE};
 use zirbana_deployment::accounts::requirements::unheld;
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::host::paths::EngineHome;
-use zirbana_deployment::inventory::{self, Inventory};
+use zirbana_deployment::inventory::Inventory;
 use zirbana_deployment::machines::bootstrap::{Installation, timer};
 use zirbana_deployment::machines::daemons::{manager, service};
 use zirbana_deployment::ownership::NAMESPACE;
@@ -427,9 +427,10 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     }
     let held = StateFailure::Changed { environment: "production".to_owned(), address: "app:portfolio".to_owned() };
     let mut unread = Inventory::default();
-    unread.failures.push(inventory::Failure::Unread { subject: Subject::from(&environment.id), source: held.into() });
+    unread.failures.push(DeploymentError::from(held).at(&environment.id));
     let partial = DeploymentError::PartialPlan(Box::new(Plan::named(&document, environment, &placement, &images, unread)));
-    assert_eq!(partial.recovery(), Some(Recovery::Replan), "a failed observation keeps the recovery its error advises");
+    assert_eq!(partial.recovery(), Some((Recovery::Replan, Some("production"))), "a failed observation keeps the recovery its error advises");
+    assert_eq!(DeploymentError::IncompleteBackup.at(&environment.id).recovery(), Some((Recovery::VerifyBackup, Some("production"))), "an environment names itself where its error does not");
     let main = plan.instances.get("main").ok_or(Failure::Missing("the declared PostgreSQL instance"))?;
     assert_fields(
         &serde_json::to_value(main)?,

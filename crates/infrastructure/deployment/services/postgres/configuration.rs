@@ -22,7 +22,7 @@ use zirbana_postgres::{Endpoints, pgbouncer};
 use super::definition::{USER, VOLUME};
 use super::tools::PostgresTools;
 use super::{SERVER_SETTINGS, upload};
-use crate::DriverError;
+use crate::DeploymentError;
 use crate::containers::{read_file, with_loopback, write_file};
 use crate::services::containers::ServiceContainer;
 
@@ -57,16 +57,16 @@ pub(crate) struct Reload {
 #[error("could not restore the PostgreSQL configuration for `{unit}`: {rollback}")]
 struct ConfigurationRollback {
     unit: String,
-    source: DriverError,
-    rollback: DriverError,
+    source: DeploymentError,
+    rollback: DeploymentError,
 }
 
 impl Reload {
-    pub(crate) async fn apply(self, docker: &Docker) -> Result<(), DriverError> {
+    pub(crate) async fn apply(self, docker: &Docker) -> Result<(), DeploymentError> {
         let Self { name, id, bytes, was_loaded, password, drain } = self;
         let missing = |what: &str| DockerError::Missing { subject: format!("{what} of container {name}") };
         let reconnect = async || {
-            let draining = drain.map(|port| with_loopback(docker, port, async |local| Ok::<_, DriverError>(pgbouncer::reconnect(local, &password, None).await?)));
+            let draining = drain.map(|port| with_loopback(docker, port, async |local| Ok::<_, DeploymentError>(pgbouncer::reconnect(local, &password, None).await?)));
             OptionFuture::from(draining).await.transpose().map(drop)
         };
         let current = docker.container(&name).await?.and_then(|active| active.id).ok_or_else(|| missing("ID"))?;
@@ -103,7 +103,7 @@ const fn session<'session>(tools: &'session PostgresTools<'session>, password: &
     ToolSession { settings: &SERVER_SETTINGS, ..tools.administrator("/var/run/postgresql", ADMINISTRATOR, password) }
 }
 
-pub(crate) async fn changes(docker: &Docker, id: &str, password: &SecretString, desired: &BTreeMap<String, String>, expected: Option<u64>) -> Result<SettingChanges, DriverError> {
+pub(crate) async fn changes(docker: &Docker, id: &str, password: &SecretString, desired: &BTreeMap<String, String>, expected: Option<u64>) -> Result<SettingChanges, DeploymentError> {
     SETTINGS_FILE.plan(session(&PostgresTools::running(docker, id), password), desired, expected).await
 }
 
@@ -122,7 +122,7 @@ pub(crate) async fn configure(
     observed: &mut Observation,
     mut servers: BTreeMap<String, Server<'_>>,
     bound: NonZero<usize>,
-) -> Result<Vec<Reload>, NEVec<DriverError>> {
+) -> Result<Vec<Reload>, DeploymentError> {
     let existing = observed.containers.iter().filter_map(|held| Some((name_of(held)?, held))).collect::<BTreeMap<_, _>>();
     let managed = groups.iter_mut().filter_map(|group| {
         let row = group.first_mut();
@@ -140,7 +140,7 @@ pub(crate) async fn configure(
             }
             let drain = endpoints.pooler.filter(|_| !changes.reconnect.is_empty());
             let reload = (!changes.loaded || !changes.reload.is_empty()).then(|| Reload { name, id, bytes, was_loaded: changes.loaded, password: endpoints.password.clone(), drain });
-            Ok::<_, DriverError>((None, reload))
+            Ok::<_, DeploymentError>((None, reload))
         })
         .buffered(bound.get())
         .collect::<Vec<_>>()
