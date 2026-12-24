@@ -54,6 +54,13 @@ pub struct Selection(pub BTreeMap<Address, Member>);
 impl Selection {
     #[must_use]
     pub fn role(&self, address: &Address) -> Option<Role> { self.0.get(address).map(|member| member.role) }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    pub fn affected(&self) -> impl Iterator<Item = (&Address, &BTreeSet<Reason>)> {
+        self.0.iter().filter(|(_, member)| member.role == Role::Affected).map(|(address, member)| (address, &member.because))
+    }
 }
 
 impl fmt::Display for Selection {

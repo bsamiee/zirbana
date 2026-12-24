@@ -4,23 +4,24 @@
 
 ```rust
 use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::plan::{Target, inspect};
+use zirbana_deployment::plan::{Apps, Target, inspect};
 use zirbana_deployment::{Definition, DeploymentError};
 
 async fn preview(host: &Host, environment: &Target) -> Result<String, DeploymentError> {
     let run = Run::new("plan", host.started).with_signals()?;
     let definition = Definition::load(&run, host).await?;
-    let plan = inspect(&run.within(definition.document().timeout), definition.document(), environment, host, false).await?;
+    let plan = inspect(&run.within(definition.document().timeout), definition.document(), (environment, &Apps::new()), host, false).await?;
     Ok(plan.to_string())
 }
 ```
 
 `Host` identifies the project directory, user home, engine executable and program search path. `Run` holds the cancellation, time limit and concurrency limit of one request. Clone it to share them between operations. Choose `Target::Local` for this computer or `Target::Named` for an environment in the definition.
 
-- `inspect` returns a report. Use `Plan::partial()` to distinguish incomplete observations
+- `inspect` returns a report. Use `Plan::partial()` to distinguish incomplete observations and `Plan::changes()` to read the graph `apply` runs
+- Name apps in `Apps` to plan and apply those alone. An empty set covers the environment
 - `rollout::apply` plans and applies a change from the document
 - `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
-- Save [supported deployments](../../../cli/README.md) from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
+- Save any complete plan from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
 - Pass `true` to `inspect` when saving, which publishes the captured source a second runner needs
 - `rollback` and `retirement` support saved plans. `continuity` archives and restores data separately
 - `requests::Connect` opens a shell or service client. `metrics` samples machines, containers and services
@@ -31,7 +32,7 @@ After an interruption, inspect `DeploymentError::recovery()`. A provider can acc
 
 ## [01]-[NAMED_APPLY]
 
-`apply` on a named environment runs one [graph](../provisioning/README.md) of changes. Each change starts once the changes it needs are done, and independent machines, databases and apps proceed at the same time. At most `--parallel` changes run on one machine.
+`plan` builds one [graph](../provisioning/README.md) of changes for a named environment, and `apply` runs it. Each change starts once the changes it needs are done, and independent machines, databases and apps proceed at the same time. At most `--parallel` changes run on one machine.
 
 | [INDEX] | [ADDRESS]                              | [STARTS_AFTER]                                                | [TIME]     |
 | :-----: | :------------------------------------- | :------------------------------------------------------------ | :--------- |
@@ -53,6 +54,10 @@ Time counts from the start of the change. `timeout` and `--timeout` alone limit 
 Services of a machine wait for another machine only when that machine calls them and is new in this run.
 
 Failed changes withhold their dependents. Unreadable zones, prices, images and machines count as failures of what needs them. A refused schema, an unreadable database, a service that does not start or a route without a private path concerns its own app alone, also on a shared server.
+
+Services, databases, queues, containers, daemons and processes have a record too, with their image or program digest, settings and containers. A change is planned when the declaration differs from the record, or when a recorded container is gone. Anything else is checked during the run and left out of the review. Release tasks run whenever a plan holds a change.
+
+Runs for chosen apps change what [placement](../placement/README.md#02-selections) includes. What those apps need and already have stays as it is. Undeclared apps, containers and open ports are left to a run for the whole environment.
 
 Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.
 

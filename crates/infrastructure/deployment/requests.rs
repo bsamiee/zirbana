@@ -31,7 +31,7 @@ pub use backups::{BackupCreate, BackupList, BackupTest};
 pub use daemons::{Daemon, DaemonAction, DaemonError, DaemonInstance, DaemonReport};
 pub use failures::FailureClass;
 pub(crate) use releases::deployed;
-pub use releases::{Apply, Delivery, Destroy, Generate, Plan, Review, Rollback};
+pub use releases::{Apply, Delivery, Destroy, Generate, Plan, Review, Rollback, Selected};
 pub use state::{Adopt, Inspect, Move, Repair, Revisions, Share, StateLocation, Unlock};
 pub use telemetry::{BillingPeriod, Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
 

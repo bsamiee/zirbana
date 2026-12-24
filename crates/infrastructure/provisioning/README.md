@@ -81,13 +81,14 @@ Graphs hold one change per address. Give a part its own address when something e
 - `Change::work` states what a change orders, in any `Serialize` type. The review prints it, the record keeps it and the running change receives it
 - `Change::inputs` names outputs of earlier changes that complete the work, such as a generated password
 - `Change::after` names changes that finish first, whatever their result. `Step::incomplete` lists those that did not complete
+- `Action::Keep` passes on what stands without running. `Action::Check` runs each time and tells the review that nothing changes
 - `Change::part_of` names a larger change that completes this one while it runs, such as a server that prepares each of its databases
 - `Graph::new` takes the changes and the records of what already stands
 - Unknown producers, mismatched output types and cycles are refused, and so is removal or replacement of a protected address
 - Removals wait for the changes that stop using them. One that would strand a consumer is refused
 - `select` returns the chosen changes with their dependencies and names the consumers they affect
 - `cost` totals charges per currency and unit. One unknown price makes the total unknown
-- Graphs serialize as their changes in dependency order, and print as the review
+- Graphs serialize as their changes in dependency order. They print the changes alone, with what each waits for
 
 ## [02]-[EXECUTION]
 

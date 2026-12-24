@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::{io, thread};
 
-use futures::future::OptionFuture;
+use futures::future::{LocalBoxFuture, OptionFuture};
 use jiff::{SignedDuration, Timestamp};
 use secrecy::SecretString;
 use tokio::signal::unix::{self, SignalKind, signal};
@@ -150,10 +150,14 @@ impl Run {
 
     pub async fn bounded<T, E>(&self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where E: From<DeploymentError> {
+        self.raced(Box::pin(async { work().await })).await.unwrap_or_else(|cancel| Err(self.ended(cancel).into()))
+    }
+
+    async fn raced<T>(&self, work: LocalBoxFuture<'_, T>) -> Result<T, Cancel> {
         tokio::select! {
             biased;
-            cancel = self.interrupted() => Err(self.ended(cancel).into()),
-            done = Box::pin(async { work().await }) => done,
+            cancel = self.interrupted() => Err(cancel),
+            done = work => Ok(done),
         }
     }
 

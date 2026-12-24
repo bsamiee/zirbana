@@ -14,7 +14,7 @@ use serde_with::serde_as;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{Id, Kind, LOCAL};
 use zirbana_state::Readers;
 
 use super::{Answer, Effect, Reply, Request, defined};
@@ -55,12 +55,22 @@ impl Request for Generate {
     }
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct Selected {
+    #[arg(value_name = "APP", help = "Change these apps alone, with what they need, such as `app:shop`. Defaults to every app")]
+    #[serde(default)]
+    pub apps: Vec<Id<{ Kind::App }>>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
     pub environment: Target,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub selected: Selected,
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Save the plan to this file for `apply`")]
     pub out: Option<PathBuf>,
 }
@@ -75,18 +85,15 @@ impl Request for Plan {
 
     async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let plan = crate::plan::inspect(run, definition.document(), &self.environment, host, self.out.is_some()).await?;
+            let apps = self.selected.apps.iter().cloned().collect();
+            let plan = crate::plan::inspect(run, definition.document(), (&self.environment, &apps), host, self.out.is_some()).await?;
             let readers = sealing(self.out.as_deref().zip(self.environment.name()), run, definition.document(), host).await;
             reply.send_partial(plan, |plan| match (self.out, plan) {
                 (_, plan) if plan.partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),
                 (None, _) => None,
                 (Some(path), report::Plan { executable: Some(executable), .. }) => readers.and_then(|readers| Saved::Deployment(executable).write(host, &path, readers.as_ref())).err(),
-                (Some(_), report::Plan { environment, .. }) => Some(DeploymentError::Unsupported {
-                    target: environment,
-                    reason: "saving a plan requires existing SSH machines with Docker and PostgreSQL. \
-                             Queues, streams, extra containers, daemons, backups, infrastructure and traffic changes require a fresh plan"
-                        .into(),
-                }),
+                (Some(_), report::Plan { environment, .. }) =>
+                    Some(DeploymentError::Unsupported { target: environment, reason: "local plans run from their own checkout. Save the plan of a named environment".into() }),
             })
         })
         .await
@@ -98,6 +105,9 @@ impl Request for Plan {
 pub struct Apply {
     #[arg(help = "The environment. Defaults to local")]
     pub environment: Option<Target>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub selected: Selected,
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Apply or resume the plan that `plan`, `rollback` or `destroy` saved to this file")]
     pub plan: Option<PathBuf>,
     #[arg(long, help = "Maximum concurrent operations of a deployment. Defaults to the controller's available processors")]
@@ -121,7 +131,10 @@ impl Request for Apply {
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
             match requested {
-                Either::Left(environment) => deployed(Box::pin(crate::rollout::apply(&run.with_parallel(self.parallel), document, &environment, host)).await, reply),
+                Either::Left(environment) => {
+                    let apps = self.selected.apps.into_iter().collect();
+                    deployed(Box::pin(crate::rollout::apply(&run.with_parallel(self.parallel), document, (&environment, &apps), host)).await, reply)
+                }
                 Either::Right(saved) => Box::pin(saved.apply(run, document, host, self.parallel, reply)).await,
             }
         })

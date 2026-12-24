@@ -7,16 +7,15 @@ use bollard::models::DeviceRequest;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use tokio::sync::{OnceCell, Semaphore};
+use zirbana::daemon::OUTBOX_RELAY;
 use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
-use zirbana::reference::{Address, Kind, ProcessReference, Segment};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::ports::published;
-use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
-use zirbana_docker::{Daemon, Docker, Label};
+use zirbana_docker::{Daemon, Docker};
 use zirbana_placement::PlanError;
 use zirbana_placement::errors::PlacementConflict;
-use zirbana_placement::postgres::POOLER;
 use zirbana_placement::services::Hosting;
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_ssh::forwarding::Forward;
@@ -25,12 +24,11 @@ use super::Deploying;
 use crate::application::{launching, seeds};
 use crate::ingress::{ContainerScope, Gateway};
 use crate::inventory::ssh::GpuWorkloads;
-use crate::inventory::{Provision, Reached, demand, ssh};
+use crate::inventory::{Inventory, Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
 use crate::machines::connections::enrolled;
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
-use crate::ownership::{labelled, unit};
 use crate::record::{Instance, Record};
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, start};
@@ -43,7 +41,7 @@ use crate::{DeploymentError, continuity, worker};
 pub(super) struct Host<'run> {
     pub machine: &'run Machine,
     pub target: Target,
-    pub planned: Option<Reached>,
+    pub planned: Option<&'run Reached>,
     pub facts: Option<&'run ssh::Observation>,
     pub login: OnceCell<zirbana_ssh::Client>,
     pub runtime: OnceCell<Runtime>,
@@ -64,7 +62,8 @@ pub(super) struct Runtime {
 }
 
 impl<'run> Host<'run> {
-    pub(super) fn new(machine: &'run Machine, planned: Option<Reached>, facts: Option<&'run ssh::Observation>) -> Self {
+    pub(super) fn new(machine: &'run Machine, planned: Option<&'run Reached>, inventory: &'run Inventory) -> Self {
+        let facts = inventory.machines.get(machine.id.name()).and_then(|held| held.host.as_ref());
         let (login, runtime, settled, unrestored, proxies) = Default::default();
         Self { machine, target: Target::default(), planned, facts, login, runtime, settled, unrestored, proxies }
     }
@@ -81,15 +80,13 @@ impl<'run> Deploying<'run> {
 
     pub(super) fn provision(&self, name: &Name) -> Option<Provision> { self.plan.inventory()?.machines.get(name)?.provision }
 
-    pub(super) fn is_known(&self, name: &Name) -> bool { self.provision(name).is_none() && self.hosts.get(name).is_some_and(|host| host.planned.is_some() && host.facts.is_some()) }
-
     // --- [CONNECTIONS]
 
     pub(super) async fn login(&self, host: &'run Host<'run>) -> Result<&'run zirbana_ssh::Client, DeploymentError> {
         host.login
             .get_or_try_init(async || {
                 let changes = matches!(self.provision(host.machine.id.name()), Some(Provision::Allocate | Provision::Initialize | Provision::Resize));
-                match (host.planned.as_ref().filter(|_| !changes), &host.machine.capacity) {
+                match (host.planned.filter(|_| !changes), &host.machine.capacity) {
                     (Some(planned), _) => Ok(planned.connection.clone()),
                     (None, Capacity::Ssh(_)) => Err(servers::unsupported(host.machine, "the SSH connection was not resolved")),
                     (None, _) => Box::pin(servers::first_login(&self.connections, host.machine, &self.claim.state())).await,
@@ -104,14 +101,13 @@ impl<'run> Deploying<'run> {
         let (host, project) = (self.host(name)?, &self.operator.project);
         let (connection, recorded) = (self.login(host).await?.clone(), self.claim.state());
         let trusted = enrolled(host.machine, &recorded, &connection)?;
-        self.reviewed.map_or(Ok(()), |reviewed| reviewed.require_ssh(name, &trusted))?;
         let connection = servers::initialized(host.machine, connection, &recorded, expected(Kind::Runtime).unwrap_or_default()).await?;
         if recorded.contents.hosts.get(name) != Some(&trusted) {
             servers::record_host(self.claim, name, trusted).await?;
         }
         let requested = self.placement.runs_on(&host.machine.id).filter(|(placed, _)| placed.gpus.is_some());
         let workloads = GpuWorkloads::from_runs(project, requested);
-        let standing = host.planned.as_ref().filter(|planned| planned.connection.host() == connection.host()).and_then(|planned| planned.engine.as_ref());
+        let standing = host.planned.filter(|planned| planned.connection.host() == connection.host()).and_then(|planned| planned.engine.as_ref());
         let (connection, (docker, daemon, observed), facts) = match standing {
             Some(engine) => (connection, engine.clone(), None),
             None => {
@@ -122,8 +118,7 @@ impl<'run> Deploying<'run> {
                 (connection, (docker, daemon, observed), Some(facts))
             }
         };
-        self.reviewed.map_or(Ok(()), |reviewed| reviewed.require_machine(name, daemon.info.id.as_deref()))?;
-        if self.gateway.as_ref() == Some(&host.machine.id) {
+        if self.planning.gateway.as_ref() == Some(&host.machine.id) {
             let unrestored = Gateway::new(&docker, project, &host.machine.id).restore_unfinished(self.claim, self.release.identity.revision).await;
             host.unrestored.lock().unwrap_or_else(PoisonError::into_inner).extend(unrestored);
         }
@@ -138,7 +133,7 @@ impl<'run> Deploying<'run> {
         let state = self.claim.state();
         let supervised = worker::routes(&host.target.instances, name)?.needs_engine(&state.contents.record) || continuity::schedule::required(self.named, &host.target.instances).is_some();
         let scopes = host.target.engine_scopes(&host.machine.id, &self.placement.resources.daemons, supervised);
-        let installed = OptionFuture::from((self.reviewed.is_none() && !scopes.is_empty()).then(async || {
+        let installed = OptionFuture::from((!scopes.is_empty()).then(async || {
             let destination = destination(&connection.clone().into(), name).await?;
             let version = install_remote(&connection, name, &destination, &self.host.engine, &self.checksums, &scopes).await?;
             Ok::<_, DeploymentError>((destination, version))
@@ -174,7 +169,8 @@ impl<'run> Deploying<'run> {
     }
 
     pub(super) fn paths<T>(&self, read: impl FnOnce(&Paths<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let known = self.hosts.iter().filter(|(name, host)| host.runtime.initialized() || self.is_known(name)).filter_map(|(&name, host)| Some((name, host.facts()?))).collect::<BTreeMap<_, _>>();
+        let known =
+            self.hosts.iter().filter(|(name, host)| host.runtime.initialized() || self.planning.is_known(name)).filter_map(|(&name, host)| Some((name, host.facts()?))).collect::<BTreeMap<_, _>>();
         let peers = self.plan.inventory().map_or(&[][..], |inventory| &inventory.peers);
         let (evidence, _) = demand::evidence(known.iter().map(|(&name, &facts)| (name, facts)), peers);
         let (routes, _) = self.placement.admit(self.operator.document, self.named, &evidence);
@@ -199,7 +195,7 @@ impl<'run> Deploying<'run> {
         let connectivity = self.paths(|paths| Ok(Connectivity::observe(self.operator.document, paths)))?;
         let prepare = async |taken: &BTreeSet<_>, owners: Option<&BTreeSet<Address>>| {
             let (record, operations) = self.drawn(host, &services, &connectivity, (taken, owners)).await?;
-            Ok((record, operations.without_removals()))
+            Ok((record, operations.without_removals().of(|owner| self.planning.includes(owner))))
         };
         let record = async |instance: &Name, held: &Instance| record_instance(self.claim, instance, held).await;
         start((&runtime.docker, &self.operator.project), self.bound, services.reserved_ports(), prepare, record, settled).await
@@ -226,7 +222,7 @@ impl<'run> Deploying<'run> {
                 None => observed.clone(),
                 Some(_) => docker.observe_project(project, self.bound).await?,
             };
-            observed.retain_others = self.reviewed.is_some() || !self.is_complete;
+            observed.retain_others = !self.planning.is_complete();
             let (mut record, refused) = services.credentials(self.claim.state().contents.record.clone(), &observed);
             let is_drawn = |instance: &Name| {
                 let address = Segment::Instance(instance.clone()).into();
@@ -277,7 +273,7 @@ impl<'run> Deploying<'run> {
         refused.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
         let apps = self.placement.runs_on(&host.machine.id).map(|(placed, _)| placed.process.app.clone()).collect::<BTreeSet<_>>();
         let scope = (self.release.identity.revision, Some((&apps, &host.machine.id)));
-        let services = services.contents(instance);
+        let services = services.contents(instance, |owner| self.planning.includes(owner));
         let _writing = OptionFuture::from(services.shares_a_proxy().then(|| host.proxies.lock())).await;
         let record = self.claim.state().contents.record.clone();
         let target = (&host.ready()?.docker, &record);
@@ -305,7 +301,8 @@ impl<'run> Deploying<'run> {
         let desired = self.placement.resources.daemons.iter().cloned().chain(relay).collect::<Vec<_>>();
         let archived = continuity::schedule::required(self.named, &host.target.instances);
         let secrets = &self.operator.held.names;
-        let supervising = Box::pin(crate::machines::daemons::deploy((&runtime.connection, home), &self.host.root, project, target, &host.machine.id, &desired, self.bound));
+        let is_included = |daemon: &Id<{ Kind::Daemon }>| daemon.name().as_ref() == OUTBOX_RELAY || self.planning.includes(&daemon.into());
+        let supervising = Box::pin(crate::machines::daemons::deploy((&runtime.connection, home), &self.host.root, project, target, &host.machine.id, (&desired, &is_included), self.bound));
         let scheduling = continuity::schedule::schedule((&runtime.connection, home), (&self.operator.document.backend, target), archived, record, secrets);
         let (supervised, scheduled) = tokio::join!(supervising, scheduling);
         crate::errors::both(supervised, scheduled).map(drop)
@@ -320,24 +317,13 @@ impl<'run> Deploying<'run> {
         let kept = host.target.containers.iter().map(|container| &container.id).collect();
         let scope = ContainerScope { origin: None, routed: &self.routed_containers, retained: Some(&settled.serving) };
         scope.completed((docker, project), &docker.observe_project(project, self.bound).await?, &kept).await?;
-        if !self.has_undeclared(host) {
+        if !self.planning.has_undeclared(name) {
             return Ok(());
         }
         let connectivity = self.paths(|paths| Ok(Connectivity::observe(self.operator.document, paths)))?;
         let (_, operations) = self.drawn(host, &self.resolved(host).0, &connectivity, (&BTreeSet::new(), Some(&BTreeSet::new()))).await?;
         docker.apply_plan(project, operations.removals(), self.bound).await?;
         Ok(())
-    }
-
-    pub(super) fn has_undeclared(&self, host: &Host<'_>) -> bool {
-        let project = &self.operator.project;
-        let instances = host.target.instances.iter().flat_map(|instance| [None, Some(POOLER)].into_iter().filter_map(|role| unit(project, instance.name(), role).ok()));
-        let declared = instances.chain(host.target.containers.iter().map(|container| project.container_name(container.id.name()))).collect::<BTreeSet<_>>();
-        let observed = host.planned.as_ref().and_then(|planned| planned.engine.as_ref());
-        observed.is_some_and(|(_, _, observed)| {
-            let ours = observed.containers.iter().filter(|held| project.owns(labels(held)) && [Label::Session, Label::Manager].into_iter().all(|label| labelled(labels(held), label).is_none()));
-            ours.filter_map(name_of).any(|name| !declared.contains(name))
-        })
     }
 
     // --- [DATABASES]
@@ -349,7 +335,7 @@ impl<'run> Deploying<'run> {
             return Box::pin(self.contents(on.name(), name, false, settled)).await;
         }
         let change = self.plan.inventory().and_then(|inventory| inventory.managed.get(name)).ok_or_else(|| PlanError::unrecorded(name))?;
-        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.operator.accounts, self.claim, self.bound)).await?;
+        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.operator.accounts, self.claim, (&|owner| self.planning.includes(owner), self.bound))).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         failed.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
         Ok(())

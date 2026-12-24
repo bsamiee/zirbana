@@ -16,7 +16,7 @@ use crate::application::process::Launch;
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run};
 use crate::journal::ReleaseSource;
-use crate::plan::Target;
+use crate::plan::{Apps, Target};
 use crate::report::Plan;
 use crate::report::outcomes::ErrorReport;
 use crate::state::DeploymentIdentity;
@@ -126,10 +126,11 @@ impl fmt::Display for Applied {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn apply(run: &Run, document: &Document, environment: &Target, host: &Host) -> Result<Applied, DeploymentError> {
+pub async fn apply(run: &Run, document: &Document, (environment, apps): (&Target, &Apps), host: &Host) -> Result<Applied, DeploymentError> {
     if let Target::Named(name) = environment {
-        return Box::pin(crate::plan::Proposal::prepare(run, document, name, host).await?.apply(run, None)).await;
+        return Box::pin(crate::plan::Proposal::prepare(run, document, (name, apps), host).await?.apply(run, None)).await;
     }
+    apps.is_empty().ok_or_else(crate::plan::unselectable)?;
     run.bounded(async || {
         let local = LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?;
         let (plan, started) = Box::pin(local.start()).await?;

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, MutexGuard, watch};
 use uuid::Uuid;
 
 use crate::encryption::{Readers, Seal};
@@ -85,22 +85,26 @@ impl<A: Address, V: Value> Claim<A, V> {
 
     pub async fn update<T, E>(&self, change: impl FnOnce(&mut Draft<'_, A, V>) -> Result<T, E>) -> Result<T, E>
     where E: From<StateFailure> {
-        let output = {
-            let mut log = self.log.lock().await;
-            (!log.is_released).ok_or_else(|| self.environment.ended())?;
-            self.append(&mut log).await?;
-            let mut draft = Draft { state: self.state(), changes: Vec::new(), scope: &self.scope };
-            let output = change(&mut draft)?;
-            let Draft { state, changes, .. } = draft;
-            if !changes.is_empty() {
-                let contents = serde_json::to_vec(&changes).map_err(StateFailure::from)?;
-                log.unanswered = Some((self.seal.seal(&self.environment.entry(self.id, log.next), contents)?, state));
-                self.append(&mut log).await?;
-            }
-            output
-        };
-        self.require_current().await?;
+        let (log, mut draft) = self.begin().await?;
+        let output = change(&mut draft)?;
+        self.commit(log, draft).await?;
         Ok(output)
+    }
+
+    async fn begin(&self) -> Result<(MutexGuard<'_, Log<A, V>>, Draft<'_, A, V>), StateFailure> {
+        let mut log = self.log.lock().await;
+        (!log.is_released).ok_or_else(|| self.environment.ended())?;
+        self.append(&mut log).await?;
+        Ok((log, Draft { state: self.state(), changes: Vec::new(), scope: &self.scope }))
+    }
+
+    async fn commit(&self, mut log: MutexGuard<'_, Log<A, V>>, Draft { state, changes, .. }: Draft<'_, A, V>) -> Result<(), StateFailure> {
+        if !changes.is_empty() {
+            log.unanswered = Some((self.seal.seal(&self.environment.entry(self.id, log.next), serde_json::to_vec(&changes)?)?, state));
+            self.append(&mut log).await?;
+        }
+        drop(log);
+        self.require_current().await
     }
 
     pub async fn require_current(&self) -> Result<(), StateFailure> {

@@ -144,6 +144,7 @@ pub(crate) struct Services<'definition> {
     pub(crate) project: &'definition Project,
     bound: NonZero<usize>,
     entries: Vec<ServicePlan<'definition>>,
+    unselected: BTreeSet<String>,
     overwritable: Vec<(Name, String)>,
     postgres: &'definition BTreeMap<String, Setting>,
 }
@@ -181,16 +182,18 @@ impl<'definition> Services<'definition> {
         let overwritable = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied).flat_map(|instance| {
             instance.shares.iter().filter(|share| matches!(share.kind, ShareKind::Bucket(policy) if !policy.lock)).map(|share| (instance.name().clone(), share.native_name.clone()))
         });
-        (Self { project, bound, entries, overwritable: overwritable.collect(), postgres }, failures)
+        (Self { project, bound, entries, unselected: BTreeSet::new(), overwritable: overwritable.collect(), postgres }, failures)
     }
 
-    pub(crate) fn contents(self, instance: &Name) -> Self {
+    pub(crate) fn contents(self, instance: &Name, is_included: impl Fn(&Address) -> bool) -> Self {
         let is_proxied = self.entries.iter().any(|plan| plan.source.name() == instance && interface(plan.source.category).routing == Routing::Proxied);
-        let is_included = |plan: &ServicePlan<'_>| match plan.provider {
+        let is_kept = |plan: &ServicePlan<'_>| match plan.provider {
             Some(Provider::Traefik(_)) => is_proxied,
             _ => plan.source.name() == instance,
         };
-        Self { entries: self.entries.into_iter().filter(is_included).collect(), ..self }
+        let entries = self.entries.into_iter().filter(is_kept).collect::<Vec<_>>();
+        let unselected = entries.iter().flat_map(|plan| &plan.source.shares).filter(|share| !is_included(&share.owner)).map(|share| share.native_name.clone()).collect();
+        Self { entries, unselected, ..self }
     }
 
     pub(crate) fn shares_a_proxy(&self) -> bool { self.entries.iter().any(|plan| matches!(plan.provider, Some(Provider::Traefik(_)))) }
@@ -348,7 +351,7 @@ impl<'definition> Services<'definition> {
                             Some(request) => settled((name, database), &request.share.owner, result).await,
                             None => undeclared.lock().unwrap_or_else(PoisonError::into_inner).extend(result.err()),
                         };
-                        let reconciled = postgres::reconcile(target, &databases, draining.get(name).unwrap_or(empty), async |created| before(name, created).await, finished).await;
+                        let reconciled = postgres::reconcile(target, (&databases, &self.unselected), draining.get(name).unwrap_or(empty), async |created| before(name, created).await, finished).await;
                         let left = DeploymentError::contained(reconciled)?.unwrap_or_else(|error| vec![error]);
                         left.into_iter().chain(undeclared.into_inner().unwrap_or_else(PoisonError::into_inner)).collect()
                     }

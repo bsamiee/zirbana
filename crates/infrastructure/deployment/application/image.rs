@@ -38,6 +38,8 @@ pub(crate) struct BuildInput {
 }
 
 impl BuildInput {
+    pub(crate) fn tree(&self) -> impl core::fmt::Display { self.working.tree() }
+
     pub(crate) async fn write(&self, host: &Host, apps: &[App]) -> io::Result<Vec<PathBuf>> {
         let files = apps.iter().filter_map(|app| {
             let (path, text) = self.generated.get(&app.id)?;

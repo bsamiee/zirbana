@@ -189,6 +189,12 @@ impl ServerPlan {
     }
 
     #[must_use]
+    pub fn of(mut self, spec: &ServerSpec<'_>, is_selected: impl Fn(&str) -> bool) -> Self {
+        let pooler_limits = self.pooler_limits.take();
+        Self { pooler_limits, ..self.without(spec, |database| !is_selected(database)) }
+    }
+
+    #[must_use]
     pub fn created(&self) -> BTreeSet<String> {
         self.changes.iter().filter_map(|change| if let DatabaseChange::CreateDatabase { database, .. } = change { Some(database.clone()) } else { None }).collect()
     }

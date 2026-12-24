@@ -5,6 +5,7 @@ use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use oci_spec::image::Digest;
 use serde::Serialize;
+use serde_json::Value;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::app::App;
 use zirbana::app::process::{Ready, Restart, Start, Supervision};
@@ -25,7 +26,9 @@ use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::resources::{Resources, Run};
+use zirbana_placement::selection::Selection;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
+use zirbana_provisioning::graph::Graph;
 use zirbana_registry::PinnedImage;
 use zirbana_state::records::Fingerprint;
 
@@ -65,6 +68,10 @@ pub enum Scope {
         observed: Option<BTreeMap<String, ObservedContainer>>,
     },
     Named {
+        #[serde(skip_serializing_if = "Selection::is_empty")]
+        selection: Selection,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        changes: Option<Graph<Address, Value>>,
         scheduling: Scheduling,
         basis: Option<Fingerprint>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -84,8 +91,7 @@ pub enum Scope {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Schema {
     pub instance: Name,
     pub owner: Address,
@@ -220,12 +226,14 @@ impl Plan {
         }
     }
 
-    pub(crate) fn schemas(&self) -> &[Schema] {
-        match &self.scope {
-            Scope::Named { schemas, .. } => schemas,
-            Scope::Local { .. } => &[],
+    pub(crate) fn propose(&mut self, selected: Selection, proposed: Graph<Address, Value>) {
+        if let Scope::Named { selection, changes, .. } = &mut self.scope {
+            (*selection, *changes) = (selected, Some(proposed));
         }
     }
+
+    #[must_use]
+    pub const fn changes(&self) -> Option<&Graph<Address, Value>> { if let Scope::Named { changes, .. } = &self.scope { changes.as_ref() } else { None } }
 
     pub(crate) fn observe_local(&mut self, project: &Observation) {
         if let Scope::Local { observed: evidence, .. } = &mut self.scope {
@@ -278,6 +286,8 @@ impl Plan {
         copies: impl Fn(&P) -> BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>,
     ) -> Self {
         let scope = Scope::Named {
+            selection: Selection::default(),
+            changes: None,
             scheduling: environment.scheduling,
             routes: placement.routes.clone(),
             images: images.into_iter().cloned().sorted_unstable_by(|left, right| left.reference.cmp(&right.reference)).collect(),

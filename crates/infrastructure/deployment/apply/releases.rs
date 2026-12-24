@@ -267,14 +267,21 @@ impl<'run> Deploying<'run> {
         if let Some(ingress) = self.ingress.get() {
             ingress.gateway.restore(&ingress.gateway.publication(&id.into(), self.release.identity.revision), self.claim, reason.clone()).await?;
         }
-        let is_serving = self.running_apps().contains_key(id.name());
+        let is_serving = self.planning.running_apps().contains_key(id.name());
         let restored = join_all(self.hosts.iter().filter_map(|(&on, host)| {
             let (runtime, observed) = (host.runtime.get()?, host.settled.get()?);
             let names = self.wanted().filter(|(process, machine, _)| process.app == *id && machine.name() == on).map(|(.., name)| name).collect::<Vec<_>>();
             Some(async move { withdraw((&runtime.docker, &self.operator.project), &names, (observed, is_serving)).await.map_err(|error| error.at(Segment::Machine(on.clone()))) })
         }));
         DeploymentError::all(restored.await.into_iter().filter_map(Result::err))?;
-        self.claim.update(|draft| self.settle_processes(draft.journal_mut(), id, &OperationOutcome::Rejected { reason }, Timestamp::now())).await.map_err(|error: StateFailure| error)?;
+        let is_process = |address: &Address| matches!(address.segments(), [Segment::App(name), Segment::Process(_)] if name == id.name());
+        let undone = self.claim.update(|draft| {
+            let before = &self.planning.state.records;
+            draft.records.extract_if(.., |address, _| is_process(address) && !before.contains_key(address)).for_each(drop);
+            draft.records.extend(before.iter().filter(|(address, _)| is_process(address)).map(|(address, record)| (address.clone(), record.clone())));
+            self.settle_processes(draft.journal_mut(), id, &OperationOutcome::Rejected { reason }, Timestamp::now())
+        });
+        undone.await.map_err(|error: StateFailure| error)?;
         Err(DeploymentError::Unreleased { app: id.name().clone(), needs })
     }
 

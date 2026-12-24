@@ -1,7 +1,7 @@
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
@@ -87,7 +87,7 @@ export default backend('{backend}', {apps}, local(instance('postgres', '{postgre
         let host = self.host();
         fs_err::write(host.root.join("backend.ts"), source)?;
         let run = Run::new("apply", host.started).with_parallel(NonZero::new(2));
-        let applied = Box::pin(defined(&run, &host, async |lifetime, definition| Box::pin(rollout::apply(lifetime, definition.document(), &Target::Local, &host)).await)).await?;
+        let applied = Box::pin(defined(&run, &host, async |lifetime, definition| Box::pin(rollout::apply(lifetime, definition.document(), (&Target::Local, &BTreeSet::new()), &host)).await)).await?;
         applied.outcome.failures.into_iter().next().map_or(Ok(()), |failure| Err(failure.into()))
     }
 

@@ -189,12 +189,19 @@ pub(crate) async fn deploy(
     project: &Project,
     environment: &Name,
     machine: &Id<{ Kind::Machine }>,
-    daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>],
+    (daemons, is_included): (&[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>], &dyn Fn(&Id<{ Kind::Daemon }>) -> bool),
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
     let (host, prefix) = (Machine::from(connection.clone()), service_prefix(project));
     let wanted = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| Daemon { on: (), ..daemon.clone() }).collect();
     let wanted = located(&host, Manager::Systemd.default_path().as_ref(), wanted, Some(environment), bound).await?;
     let services = wanted.iter().map(|daemon| service(&prefix, daemon, home, root)).collect::<Vec<_>>();
-    manager(host, home).reconcile(&prefix, &services, bound).await.map_err(|failures| refused(failures, &prefix, Some(environment)))
+    let concerns = |service: &ServiceId| service.name.strip_prefix(&prefix).and_then(|name| Id::parse_name(name).ok()).is_some_and(|daemon| is_included(&daemon));
+    let reconciled = async {
+        let manager = manager(host, home);
+        manager.recover(&prefix, bound).await?;
+        let observed = manager.observe(&prefix, &services).await?;
+        manager.apply(&manager.plan(&prefix, &services, &observed)?.of(concerns), bound).await
+    };
+    reconciled.await.map_err(|failures| refused(failures, &prefix, Some(environment)))
 }

@@ -20,7 +20,7 @@ use zirbana_accounts::Recorded;
 use zirbana_docker::Project;
 use zirbana_provisioning::execution::{Ledger, Outputs};
 use zirbana_provisioning::record::Record;
-use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_state::records::{Draft, Fingerprint, Revision};
 use zirbana_state::{Environment, Files, Holder, Readers, Scope, StateFailure, StateKey, Store};
 
 use crate::DeploymentError;
@@ -70,8 +70,6 @@ pub struct Snapshot {
     releases: Vec<DeploymentIdentity>,
     #[serde(skip_serializing_if = "Journal::is_empty")]
     journal: Journal,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) execution: Option<Fingerprint>,
     #[serde_as(serialize_as = "Option<Exposed>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     release_key: Option<SecretString>,
@@ -96,8 +94,19 @@ impl Snapshot {
 
     pub fn basis(&self) -> Result<Fingerprint, StateFailure> { Ok(Fingerprint::of(self)?) }
 
+    pub(crate) fn parts(&self) -> Result<BTreeMap<String, Fingerprint>, StateFailure> {
+        let parts = self.clone().split().into_iter().filter(|(target, _)| *target != OperationTarget::Release);
+        Ok(parts.map(|(target, part)| Ok((target.to_string(), Fingerprint::of(&part)?))).collect::<Result<_, serde_json::Error>>()?)
+    }
+
+    pub(crate) fn key(&self) -> Option<SecretString> { self.release_key.clone() }
+
+    pub(crate) fn fresh_key() -> SecretString { format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()).into() }
+
+    pub(crate) fn keep_key(&mut self, key: &SecretString) { _ = self.release_key.get_or_insert_with(|| key.clone()); }
+
     pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> {
-        let key = self.release_key.get_or_insert_with(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()).into());
+        let key = self.release_key.get_or_insert_with(Self::fresh_key);
         Ok(Fingerprint::of(&(key.expose_secret(), inputs))?)
     }
 
@@ -112,7 +121,7 @@ impl Snapshot {
     pub fn history(&self) -> impl DoubleEndedIterator<Item = &DeploymentIdentity> { self.releases.iter().rev() }
 
     pub fn abandon_release(&mut self, at: Timestamp) {
-        (self.pending, self.execution) = (None, None);
+        self.pending = None;
         self.journal.replace_releases(None, at);
     }
 
@@ -140,7 +149,7 @@ impl Snapshot {
         }
         self.journal.begin(&id, at, None, receipt)?;
         self.journal.replace_releases(Some(revision), at);
-        (self.pending, self.execution) = (Some(identity), None);
+        self.pending = Some(identity);
         Ok(id)
     }
 
@@ -155,9 +164,15 @@ impl Snapshot {
         Ok(identity)
     }
 
+    fn store(self, state: &mut Draft<'_, OperationTarget, Self>) -> Result<(), StateFailure> {
+        let (parts, held) = (self.split(), zirbana_state::Snapshot::clone(state));
+        held.iter().filter(|(target, _)| !parts.contains_key(target)).try_for_each(|(target, _)| state.set(target.clone(), None))?;
+        parts.into_iter().try_for_each(|(target, part)| state.set(target, Some(part)))
+    }
+
     fn split(self) -> BTreeMap<OperationTarget, Self> {
-        let Self { contents, records, pending, releases, journal, execution, release_key } = self;
-        let environment = Self { pending, releases, execution, release_key, ..Self::default() };
+        let Self { contents, records, pending, releases, journal, release_key } = self;
+        let environment = Self { pending, releases, release_key, ..Self::default() };
         let contents = contents.split().into_iter().map(|(target, contents)| (target, Self { contents, ..Self::default() }));
         let journals = journal.split().into_iter().map(|(target, journal)| (target, Self { journal, ..Self::default() }));
         let records = records.into_iter().map(|(address, record)| (OperationTarget::Resource(address.clone()), Self { records: BTreeMap::from([(address, record)]), ..Self::default() }));
@@ -168,12 +183,12 @@ impl Snapshot {
         })
     }
 
-    fn with(mut self, Self { contents, records, pending, releases, journal, execution, release_key }: Self) -> Self {
+    fn with(mut self, Self { contents, records, pending, releases, journal, release_key }: Self) -> Self {
         self.contents.join(contents);
         self.records.extend(records);
         self.journal.join(journal);
         self.releases.extend(releases);
-        Self { pending: self.pending.or(pending), execution: self.execution.or(execution), release_key: self.release_key.or(release_key), ..self }
+        Self { pending: self.pending.or(pending), release_key: self.release_key.or(release_key), ..self }
     }
 }
 
@@ -258,9 +273,7 @@ impl Claim {
             .update(|state| {
                 let mut draft = Snapshot::clone(&self.joined(state));
                 let output = change(&mut draft)?;
-                let (parts, held) = (draft.split(), zirbana_state::Snapshot::clone(state));
-                held.iter().filter(|(target, _)| !parts.contains_key(target)).try_for_each(|(target, _)| state.set(target.clone(), None))?;
-                parts.into_iter().try_for_each(|(target, part)| state.set(target, Some(part)))?;
+                draft.store(state)?;
                 Ok(output)
             })
             .await
@@ -270,6 +283,13 @@ impl Claim {
         self.held.require_current().await?;
         let unchanged = self.state().basis()? == expected;
         unchanged.ok_or_else(|| StateFailure::Changed { environment: self.environment.to_string(), address: OperationTarget::Release.to_string() })
+    }
+
+    pub(crate) async fn require_parts(&self, expected: &BTreeMap<String, Fingerprint>) -> Result<(), StateFailure> {
+        self.held.require_current().await?;
+        let current = self.state().parts()?;
+        let changed = current.keys().chain(expected.keys()).find(|part| current.get(*part) != expected.get(*part));
+        changed.map_or(Ok(()), |part| Err(StateFailure::Changed { environment: self.environment.to_string(), address: part.clone() }))
     }
 
     pub async fn require_current(&self) -> Result<(), StateFailure> { self.held.require_current().await }
