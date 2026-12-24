@@ -40,7 +40,7 @@ impl Entrance {
     pub(super) fn record(&self, host: &Domain) -> Result<RecordSet, DeploymentError> { Ok(RecordSet::parse(host.as_ref(), "CNAME", Ttl::Automatic, [self.hostname.as_str()])?.proxied()?) }
 
     pub(super) async fn cache(&self, host: &Domain, owner: Uuid) -> Result<(), DeploymentError> {
-        Ok(if self.caches { self.cache_rules.respect_origin(host.as_ref(), owner).await.map(drop) } else { self.cache_rules.delete(host.as_ref(), owner).await }?)
+        Ok(if self.caches { self.cache_rules.respect_origin(host.as_ref(), owner).await.map(drop) } else { self.cache_rules.withdraw(host.as_ref(), owner).await }?)
     }
 }
 

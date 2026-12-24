@@ -7,8 +7,8 @@ use zirbana_accounts::aws::Account;
 use zirbana_accounts::azure::Subscription;
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Location, Observation};
-use zirbana_mesh_networks::peers::{Peer, Peers};
+use zirbana_accounts::{Location, Observation, Supplier};
+use zirbana_mesh_networks::peers::Peer;
 use zirbana_mesh_networks::{netbird, tailscale};
 use zirbana_virtual_networks::Networks;
 
@@ -32,7 +32,7 @@ impl Accounts {
 
     pub(crate) async fn mesh_peers(&self, mesh: &Mesh) -> Result<Vec<Observation<Peer>>, AccountError> {
         let account = self.scope(mesh.credential_scope());
-        let peers: Arc<dyn Peers> = match mesh {
+        let peers: Arc<dyn Supplier<Peer>> = match mesh {
             Mesh::Netbird { endpoint, .. } => Arc::new(netbird::Client::connect(endpoint.clone(), account.token(NETBIRD, mesh)?)?),
             Mesh::Tailscale { tailnet, .. } => Arc::new(account.tailscale(mesh)?.tailnet(tailnet)),
         };
