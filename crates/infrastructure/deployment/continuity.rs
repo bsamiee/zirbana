@@ -11,12 +11,13 @@ use tempfile::NamedTempFile;
 use tokio::time::Instant;
 use uuid::Uuid;
 use zirbana::environment::{BackupPolicy, Environment};
+use zirbana::errors::Site;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::ExistingBucket;
 use zirbana::reference::{Id, Kind, Owner};
-use zirbana_backup::{Archive, ArchiveFormat, Repository, RepositoryError, Subject};
+use zirbana_backup::{Archive, ArchiveFormat, Repository, Subject};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
@@ -29,7 +30,7 @@ use crate::accounts::Accounts;
 use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
-use crate::plan::Target;
+use crate::plan::{Target, placement};
 use crate::record::Deployed;
 use crate::requests::ArchiveId;
 use crate::services::ServiceTarget;
@@ -100,7 +101,7 @@ pub struct Failure {
 
 impl Backups {
     #[must_use]
-    pub fn failure(&self) -> Option<DeploymentError> { (!self.failures.is_empty()).then(|| BackupError::Incomplete.into()) }
+    pub fn failure(&self) -> Option<DeploymentError> { (!self.failures.is_empty()).then_some(DeploymentError::IncompleteBackup) }
 }
 
 impl fmt::Display for Backups {
@@ -109,24 +110,6 @@ impl fmt::Display for Backups {
         self.failures.iter().try_for_each(|failure| writeln!(formatter, "{}: {}", failure.database, failure.reason))?;
         self.excluded.iter().try_for_each(|share| writeln!(formatter, "Outside archive coverage, {share}"))
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum BackupError {
-    #[error("no retained archive for {0}")]
-    NoArchive(Database),
-    #[error("environment `{0}` has no backup destination")]
-    NoBucket(Name),
-    #[error("environment `{0}` has no host-managed PostgreSQL database to archive")]
-    NoDatabases(Name),
-    #[error("`{0}` is not a host-managed PostgreSQL database in this environment")]
-    Database(Database),
-    #[error(transparent)]
-    Repository(#[from] RepositoryError),
-    #[error("PostgreSQL image `{0}` has no portable repository digest")]
-    Image(String),
-    #[error("one or more PostgreSQL backups failed")]
-    Incomplete,
 }
 
 impl Database {
@@ -173,8 +156,8 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
     let coverage = Coverage::of(&placement(document, named)?.resources.instances);
     let requested = match selected {
         Some(database) if coverage.databases.contains(database) => Coverage { databases: BTreeSet::from([database.clone()]), ..Coverage::default() },
-        Some(database) => return Err(BackupError::Database(database.clone()).into()),
-        None if coverage.databases.is_empty() => return Err(BackupError::NoDatabases(environment.clone()).into()),
+        Some(database) => return Err(unmanaged(database)),
+        None if coverage.databases.is_empty() => return Err(Site::from(&named.id).key("backup").refuse("covers no host-managed PostgreSQL database").into()),
         None => coverage,
     };
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
@@ -194,13 +177,12 @@ async fn saved(
 ) -> Result<Backups, DeploymentError> {
     let mut report = Backups { excluded, ..Backups::default() };
     for database in databases {
-        let failure = match save(&database).await {
+        let failure = match DeploymentError::contained(save(&database).await)? {
             Ok(saved) => {
                 let expired = OptionFuture::from(policy.map(|policy| storage.retain(&saved.subject, policy.keep, bound))).await.transpose();
                 report.archives.push(saved);
                 expired.err().map(DeploymentError::from)
             }
-            Err(error @ DeploymentError::Store(_)) => return Err(error),
             Err(source) => Some(source),
         };
         report.failures.extend(failure.map(|source| Failure { database, reason: std::error::Report::new(source).to_string() }));
@@ -283,15 +265,8 @@ fn exclusion(instance: &Instance<impl ServicePlacement>, share: &Share) -> Optio
     Some(Exclusion { resource: share.owner.clone(), instance: instance.name().clone(), reason })
 }
 
-pub(super) fn placement(
-    document: &Document,
-    named: &Environment,
-) -> Result<zirbana_placement::placement::Placement<zirbana_placement::placement::Candidates, zirbana_placement::placement::Candidates>, DeploymentError> {
-    zirbana_placement::placement::placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
-}
-
 async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository<Metadata>, DeploymentError> {
-    let bucket = named.backup.as_ref().ok_or_else(|| BackupError::NoBucket(named.id.name().clone()))?;
+    let bucket = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no backup destination"))?;
     repository((&operator.document.backend, named.id.name()), bucket, &operator.accounts).await
 }
 
@@ -309,7 +284,7 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
         let subject = database.subject();
         let id = match archive {
             ArchiveId::Exact(id) => id,
-            ArchiveId::Latest => storage.list(Some(&subject)).await?.first().map(|latest| latest.id).ok_or_else(|| BackupError::NoArchive(database.clone()))?,
+            ArchiveId::Latest => storage.list(Some(&subject)).await?.first().map(|latest| latest.id).ok_or_else(|| DeploymentError::NoArchive(database.clone()))?,
         };
         let state = OptionFuture::from(machine.map(|_| operator.state())).await.transpose()?.unwrap_or_default();
         let docker = operator.docker(machine, &state).await?;
@@ -348,7 +323,11 @@ fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>],
     let key = key.parse().map_err(|_| missing())?;
     match Bindings::new(instances).get(app, &key)?.ok_or_else(missing)? {
         Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) =>
-            database(binding.instance, binding.share).ok_or_else(|| BackupError::Database(Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() }).into()),
+            database(binding.instance, binding.share).ok_or_else(|| unmanaged(&Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() })),
         _ => Err(missing()),
     }
+}
+
+fn unmanaged(database: &Database) -> DeploymentError {
+    DeploymentError::Destination { name: database.to_string(), reason: "the environment runs no host-managed PostgreSQL database with this name".to_owned() }
 }

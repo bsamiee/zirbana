@@ -3,11 +3,10 @@ use std::path::Path;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
-use zirbana_telemetry::Batch;
 use zirbana_telemetry::signals::{record_time, timestamp};
 use zirbana_telemetry::storage::{Latency, Page, Query, QueryKind, QueryResult};
+use zirbana_telemetry::{Batch, TelemetryStore};
 
-use super::{Failure, open_read_only};
 use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -85,7 +84,7 @@ pub async fn search(file: &Path, kind: QueryKind, query: Query, baseline: Option
         (QueryKind::All, Some(_)) => QueryKind::Services,
         _ => kind,
     };
-    Ok(QueryReport(open_read_only(file).await?.search(kind, &query, baseline, now).await.map_err(Failure::from)?))
+    Ok(QueryReport(TelemetryStore::open_read_only(file).await?.search(kind, &query, baseline, now).await?))
 }
 
 fn elapsed(nanos: impl Into<i128>) -> impl fmt::Display {

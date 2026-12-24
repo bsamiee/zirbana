@@ -270,13 +270,7 @@ impl Recovery<'_> {
     }
 }
 
-fn isolated<T>(result: Result<T, DeploymentError>) -> Result<Result<T, String>, DeploymentError> {
-    match result {
-        Err(error @ DeploymentError::Store(_)) => Err(error),
-        Err(error) => Ok(Err(Report::new(error).to_string())),
-        Ok(value) => Ok(Ok(value)),
-    }
-}
+fn isolated<T>(result: Result<T, DeploymentError>) -> Result<Result<T, String>, DeploymentError> { Ok(DeploymentError::contained(result)?.map_err(|error| Report::new(error).to_string())) }
 
 const fn independent(id: &OperationId) -> bool {
     match (&id.target, id.action) {

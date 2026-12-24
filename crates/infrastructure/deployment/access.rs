@@ -34,7 +34,7 @@ use crate::application::container::process_name;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled};
-use crate::plan::{Target, local_resources};
+use crate::plan::{Target, local_resources, placement};
 use crate::record::{Deployed, Record};
 use crate::requests::{Connect, Logs, Moment, defined};
 use crate::{Cancel, DeploymentError, RecordError};
@@ -272,9 +272,7 @@ impl Address {
         let project = &operator.project;
         let services = match (&self.subject, environment) {
             (Subject::Name(_) | Subject::Instance(_) | Subject::Request { .. }, scope) if referenced.is_none() => match scope {
-                Some(named) => zirbana_placement::placement::placed(document, named)
-                    .map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
-                    .and_then(|placement| self.subject.services(document, &placement.resources.instances)),
+                Some(named) => placement(document, named).and_then(|placement| self.subject.services(document, &placement.resources.instances)),
                 None => local_resources(document).and_then(|resources| self.subject.services(document, &resources.instances)),
             },
             _ => Ok(BTreeMap::new()),

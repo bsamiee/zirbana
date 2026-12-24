@@ -131,11 +131,7 @@ pub(crate) async fn acknowledge(
         })
         .collect::<Vec<_>>();
     for (known, owner) in pending {
-        match repair(docker, project, claim, &known).await {
-            Err(error @ DeploymentError::Store(_)) => return Err(error),
-            Err(source) => failures.push((owner, source)),
-            Ok(_) => (),
-        }
+        failures.extend(DeploymentError::contained(repair(docker, project, claim, &known).await)?.err().map(|source| (owner, source)));
     }
     DeploymentError::each(Kind::App, failures)
 }
@@ -208,13 +204,9 @@ pub(super) async fn run(
                 Box::pin(task::run(target, app, (&name, process), prepare, (None, None), &operation, claim)).await
             }
             .await;
-            match outcome {
-                Err(error @ DeploymentError::Store(_)) => return Err(error),
-                Err(source) => {
-                    blocked.insert(app.id.clone());
-                    failures.push((app.id.name().clone(), source));
-                }
-                Ok(()) => (),
+            if let Err(source) = DeploymentError::contained(outcome)? {
+                blocked.insert(app.id.clone());
+                failures.push((app.id.name().clone(), source));
             }
         }
         Ok(failures)

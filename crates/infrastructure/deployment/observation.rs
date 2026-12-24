@@ -1,5 +1,4 @@
 use core::time::Duration;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::future::OptionFuture;
@@ -8,15 +7,15 @@ use url::Url;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana_monitoring::objectives::AlertRule;
-use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
+use zirbana_monitoring::{MonitoringStore, ServiceLevelObjective};
 use zirbana_telemetry::TelemetryStore;
-use zirbana_telemetry::export::{Delivery, DeliveryError};
-use zirbana_telemetry::storage::{Retention, StoreError};
+use zirbana_telemetry::export::Delivery;
+use zirbana_telemetry::storage::Retention;
 
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run};
-use crate::metrics::{Collection, CollectionError};
+use crate::metrics::Collection;
 use crate::plan::Target;
 use crate::requests::ProbeArguments;
 
@@ -28,43 +27,15 @@ pub mod telemetry;
 
 pub const HISTORY: &str = "ZIRBANA_OBSERVATIONS";
 
-#[derive(Debug, thiserror::Error)]
-pub enum Failure {
-    #[error(transparent)]
-    Telemetry(#[from] StoreError),
-    #[error(transparent)]
-    Monitoring(#[from] zirbana_monitoring::storage::StoreError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Setting(#[from] InvalidSetting),
-    #[error("objective end {through} is later than its evaluation at {evaluated_at}")]
-    Period { through: Timestamp, evaluated_at: Timestamp },
-    #[error("the endpoint did not meet its HTTP availability expectation")]
-    ProbeUnavailable,
-    #[error(transparent)]
-    Http(#[from] reqwest::Error),
-    #[error("encode objective notification")]
-    NotificationPayload(#[from] serde_json::Error),
-    #[error("the availability webhook returned HTTP {0}")]
-    Webhook(reqwest::StatusCode),
-    #[error(transparent)]
-    Export(#[from] DeliveryError),
-    #[error("some release batches failed to reach observation history or the collector")]
-    PartialRelease,
-}
-
 #[must_use]
 pub fn history_file(home: &Path) -> PathBuf { EngineHome::User(home).path(Location::Directory(Directory::Store)).join("observations.sqlite3") }
 
-pub async fn open(path: &Path, retention: Retention) -> Result<TelemetryStore, Failure> {
+pub async fn open(path: &Path, retention: Retention) -> Result<TelemetryStore, DeploymentError> {
     if let Some(directory) = path.parent().filter(|directory| !directory.as_os_str().is_empty()) {
         fs_err::tokio::create_dir_all(directory).await?;
     }
     Ok(TelemetryStore::open(path, retention).await?)
 }
-
-pub async fn open_read_only(path: &Path) -> Result<TelemetryStore, Failure> { Ok(TelemetryStore::open_read_only(path).await?) }
 
 #[must_use]
 pub fn history_path(host: &Host, stated: Option<PathBuf>) -> PathBuf {
@@ -78,7 +49,7 @@ pub async fn objective<'identity>(
     window: zirbana::quantities::Duration,
     until: Option<Timestamp>,
     rules: &[AlertRule],
-) -> Result<availability::Report<'identity>, Failure> {
+) -> Result<availability::Report<'identity>, DeploymentError> {
     let objective = ServiceLevelObjective::new(target, window.into(), identity.every.into(), rules.iter().copied())?;
     let now = Timestamp::now();
     availability::objective(history, identity.identity(), &objective, until.unwrap_or(now), now).await
@@ -86,7 +57,7 @@ pub async fn objective<'identity>(
 
 pub async fn notify(checks: &MonitoringStore, endpoint: Url, timeout: Duration, rules: Vec<AlertRule>, report: &availability::Report<'_>) -> Result<(), DeploymentError> {
     let outcomes = futures::future::join_all(rules.into_iter().map(|rule| availability::notify(checks, endpoint.clone(), timeout, rule, report))).await;
-    DeploymentError::all(outcomes.into_iter().filter_map(Result::err).map(DeploymentError::from))
+    DeploymentError::all(outcomes.into_iter().filter_map(Result::err))
 }
 
 pub async fn import_releases<'document>(
@@ -98,7 +69,7 @@ pub async fn import_releases<'document>(
     host: &Host,
 ) -> Result<release::Import<'document>, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
-    let exporter = otlp.then(|| telemetry::exporter(named.telemetry.as_ref().or(document.telemetry.as_ref()))).transpose().map_err(Failure::from)?;
+    let exporter = otlp.then(|| telemetry::exporter(named.telemetry.as_ref().or(document.telemetry.as_ref()))).transpose()?;
     run.bounded(async || release::import(run, history, exporter.as_ref(), document, named, host).await).await
 }
 
@@ -109,19 +80,19 @@ pub async fn publish(run: &Run, report: &Collection, document: &Document, target
     let batch = report.batch();
     let received = Timestamp::now();
     run.bounded(async || {
-        let storing = OptionFuture::from(retained.map(async |(file, limits)| open(&file, limits).await?.record(&batch, received, None).await.map(drop).map_err(Failure::from)));
+        let storing = OptionFuture::from(retained.map(async |(file, limits)| open(&file, limits).await?.record(&batch, received, None).await.map(drop).map_err(DeploymentError::from)));
         let exporting = OptionFuture::from(otlp.then(async || {
             let settings = target.environment(document)?.and_then(|environment| environment.telemetry.as_ref()).or(document.telemetry.as_ref());
-            match telemetry::exporter(settings).map_err(CollectionError::from)?.send(&batch).await.map_err(CollectionError::from)? {
+            match telemetry::exporter(settings)?.send(&batch).await? {
                 Delivery::Accepted { warning } => {
                     warning.into_iter().for_each(|warning| tracing::warn!(%warning, "OTLP receiver accepted metrics with a warning"));
                     Ok(())
                 }
-                Delivery::Rejected { records, reason } => Err(DeploymentError::from(CollectionError::Rejected { points: records, message: reason })),
+                Delivery::Rejected { records, reason } => Err(DeploymentError::RejectedMetrics { points: records, message: reason }),
             }
         }));
         let (stored, exported) = tokio::join!(storing, exporting);
-        DeploymentError::all(stored.and_then(Result::err).map(DeploymentError::from).into_iter().chain(exported.and_then(Result::err)))
+        DeploymentError::all(stored.and_then(Result::err).into_iter().chain(exported.and_then(Result::err)))
     })
     .await
 }

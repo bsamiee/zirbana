@@ -15,7 +15,6 @@ use opentelemetry_semantic_conventions::attribute::{CONTAINER_ID, CONTAINER_NAME
 use serde::Serialize;
 use serde_with::serde_as;
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
-use tokio::time::error::Elapsed;
 use tokio::time::{Instant, timeout_at};
 use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
@@ -172,32 +171,18 @@ impl Sampling {
 
     async fn within<T, E>(&self, operation: &'static str, work: impl Future<Output = Result<T, E>>) -> Result<T, DeploymentError>
     where DeploymentError: From<E> {
-        Ok(timeout_at(self.deadline(), work).await.map_err(|source| CollectionError::Deadline { operation, source })??)
+        Ok(timeout_at(self.deadline(), work).await.map_err(|source| DeploymentError::Elapsed { operation, source })??)
     }
 
     async fn slot(&self) -> Result<SemaphorePermit<'_>, DeploymentError> {
         let waiting = OptionFuture::from(self.until.map(|until| timeout_at(until, self.slots.acquire()))).await.transpose();
-        let waited = waiting.map_err(|source| CollectionError::Deadline { operation: "acquire a container sampling slot", source })?;
+        let waited = waiting.map_err(|source| DeploymentError::Elapsed { operation: "acquire a container sampling slot", source })?;
         let slot = match waited {
             Some(slot) => slot,
             None => self.slots.acquire().await,
         };
         slot.map_err(|closed: AcquireError| std::io::Error::other(closed).into())
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum CollectionError {
-    #[error("metrics deadline elapsed while attempting to {operation}")]
-    Deadline {
-        operation: &'static str,
-        #[source]
-        source: Elapsed,
-    },
-    #[error(transparent)]
-    Export(#[from] zirbana_telemetry::export::DeliveryError),
-    #[error("OTLP receiver rejected {points} measurements: {message}")]
-    Rejected { points: u64, message: String },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

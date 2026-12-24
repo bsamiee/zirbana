@@ -215,7 +215,7 @@ pub(crate) async fn retire_preview(
 fn scope(document: &mut Document, production: &Name, template: &Name, preview: Preview, action: OperationAction, at: Timestamp) -> Result<(Name, OperationId), DeploymentError> {
     let (repository, pull) = (preview.source.repository, preview.pull);
     let original = crate::plan::environment(document, template)?;
-    let placement = zirbana_placement::placement::placed(document, original).map_err(|refusals| DeploymentError::Refused { environment: Some(template.clone()), refusals })?;
+    let placement = crate::plan::placement(document, original)?;
     let feasible = original.scheduling == Scheduling::Machine
         && original.machines.iter().all(|machine| machine.uses_ssh() && machine.provisioning().is_none())
         && original.machine_assets.0.is_empty()

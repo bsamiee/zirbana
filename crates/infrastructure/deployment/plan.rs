@@ -34,6 +34,7 @@ use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Project};
 use zirbana_lima::Change;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
+use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::Hosting;
 use zirbana_registry::PinnedImage;
@@ -161,7 +162,7 @@ pub(crate) struct Deployment<'project> {
     pub native: bool,
     pub basis: StateBasis,
     pub images: HashMap<Reference, PinnedImage>,
-    pub placement: zirbana_placement::placement::Placement,
+    pub placement: Placement,
     pub held: crate::accounts::Secrets,
     pub machines: BTreeMap<Name, zirbana_ssh::Client>,
 }
@@ -174,6 +175,10 @@ pub(crate) fn environment<'document>(document: &'document Document, name: &Name)
         name: name.clone(),
         held: document.environments.iter().map(|item| item.id.name().clone()).collect(),
     })
+}
+
+pub(crate) fn placement(document: &Document, named: &Environment) -> Result<Placement<Candidates, Candidates>, DeploymentError> {
+    placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
 }
 
 pub(crate) fn local_resources(document: &Document) -> Result<Resources, DeploymentError> { resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None }) }
@@ -260,8 +265,7 @@ async fn observe<'project>(
     deadline: Option<tokio::time::Instant>,
     review: Review<'_>,
 ) -> Result<Proposal<'project>, DeploymentError> {
-    let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) };
-    let mut placement = zirbana_placement::placement::placed(document, named).map_err(refused)?;
+    let mut placement = placement(document, named)?;
     let Operator { held, missing, native, accounts, .. } = Operator::open(run, document, Some(named), host, requirements::Scope::deploy(&placement)).await?;
     let running = placement.processes.iter().map(|placed| &placed.process.app).collect::<BTreeSet<_>>();
     let apps = document

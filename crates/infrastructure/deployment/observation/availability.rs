@@ -11,7 +11,7 @@ use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective}
 use zirbana_telemetry::storage::{Query, WriteResult};
 use zirbana_telemetry::{Signal, TelemetryStore};
 
-use super::Failure;
+use crate::DeploymentError;
 
 #[derive(Debug, Serialize)]
 pub struct Measurement<'probe> {
@@ -77,7 +77,7 @@ impl fmt::Display for Report<'_> {
     }
 }
 
-pub async fn record<'probe>(store: &TelemetryStore, check: Check<'probe>) -> Result<Measurement<'probe>, Failure> {
+pub async fn record<'probe>(store: &TelemetryStore, check: Check<'probe>) -> Result<Measurement<'probe>, DeploymentError> {
     let stored = store.record(&check.to_batch(), check.observed, None).await?;
     Ok(Measurement { check, stored })
 }
@@ -88,8 +88,8 @@ pub async fn objective<'probe>(
     objective: &ServiceLevelObjective,
     through: Timestamp,
     evaluated_at: Timestamp,
-) -> Result<Report<'probe>, Failure> {
-    (through <= evaluated_at).then_some(()).ok_or(Failure::Period { through, evaluated_at })?;
+) -> Result<Report<'probe>, DeploymentError> {
+    (through <= evaluated_at).then_some(()).ok_or(DeploymentError::Period { through, evaluated_at })?;
     let range = objective.range(through);
     let query = Query {
         since: Some(*range.start()),
@@ -108,7 +108,7 @@ pub async fn objective<'probe>(
     Ok(Report { probe, evaluated_at, through, evidence: objective.evaluate(results, through) })
 }
 
-pub async fn notify(store: &MonitoringStore, endpoint: Url, timeout: Duration, rule: AlertRule, report: &Report<'_>) -> Result<(), Failure> {
+pub async fn notify(store: &MonitoringStore, endpoint: Url, timeout: Duration, rule: AlertRule, report: &Report<'_>) -> Result<(), DeploymentError> {
     #[derive(Serialize)]
     struct Declared {
         target: f64,
@@ -137,7 +137,7 @@ pub async fn notify(store: &MonitoringStore, endpoint: Url, timeout: Duration, r
             .await
             .map_err(reqwest::Error::without_url)?
             .status();
-        status.is_success().then_some(()).ok_or(Failure::Webhook(status))?;
+        status.is_success().then_some(()).ok_or(DeploymentError::Webhook(status))?;
         store.acknowledge_notification(notification.sequence).await?;
         pending = store.pending_notification(&identity).await?;
     }

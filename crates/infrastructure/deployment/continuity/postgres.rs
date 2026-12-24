@@ -10,14 +10,14 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
-use zirbana_docker::Docker;
+use zirbana_docker::{Docker, DockerError};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::PORT;
 use zirbana_postgres::backup::{self, DIRECTORY, Snapshot, VerifiedRestore};
 use zirbana_postgres::{Endpoints, PostgresError};
 
-use super::{BackupError, Database};
+use super::Database;
 use crate::DeploymentError;
 use crate::application::image::registry_client;
 use crate::containers::with_loopback;
@@ -34,11 +34,11 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    pub(super) fn portable(&self) -> Result<(), BackupError> { portable_reference(&self.image).map(drop) }
+    pub(super) fn portable(&self) -> Result<(), DeploymentError> { portable_reference(&self.image).map(drop) }
 }
 
-fn portable_reference(image: &str) -> Result<Reference, BackupError> {
-    image.parse::<Reference>().ok().filter(|reference| reference.digest().is_some()).ok_or_else(|| BackupError::Image(image.to_owned()))
+fn portable_reference(image: &str) -> Result<Reference, DeploymentError> {
+    image.parse::<Reference>().ok().filter(|reference| reference.digest().is_some()).ok_or_else(|| DockerError::Missing { subject: format!("a portable repository digest of `{image}`") }.into())
 }
 
 pub(crate) async fn capture(target: ServiceTarget<'_>, database: &str, deadline: Option<Instant>) -> Result<(Metadata, NamedTempFile), DeploymentError> {
@@ -46,7 +46,7 @@ pub(crate) async fn capture(target: ServiceTarget<'_>, database: &str, deadline:
     let expected = stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(stored.name))?;
     let password = stored.secret(Generated::Password)?;
     let container = target.container(None)?;
-    let held = docker.api().inspect_container(&container, None).await?.image.ok_or(BackupError::Image(container))?;
+    let held = docker.api().inspect_container(&container, None).await?.image.ok_or_else(|| DockerError::Missing { subject: format!("the image of `{container}`") })?;
     let image = docker.api().inspect_image(&held, None::<InspectImageOptions>).await?;
     let image = image.repo_digests.into_iter().flatten().find(|value| portable_reference(value).is_ok()).unwrap_or(held);
     let file = NamedTempFile::new()?;

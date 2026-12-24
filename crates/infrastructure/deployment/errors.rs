@@ -4,7 +4,10 @@ use std::error::Report;
 use std::io;
 
 use itertools::Itertools;
+use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use reqwest::StatusCode;
+use tokio::time::error::Elapsed;
 use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
@@ -34,16 +37,16 @@ use zirbana_state::journal::OperationTarget;
 use zirbana_valkey::ValkeyError;
 
 use crate::accounts::AccountError;
+use crate::continuity::Database;
 use crate::definition::DefinitionError;
 use crate::definition::packages::PackageError;
 use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
-use crate::metrics::CollectionError;
 use crate::network::connectivity::PathError;
 use crate::ownership::CheckoutError;
 use crate::report::Plan;
-use crate::{continuity, retirement, rollback};
+use crate::{retirement, rollback};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -147,8 +150,6 @@ pub enum DeploymentError {
     Resource { target: Box<OperationTarget>, reason: String },
     #[error("some {0} remain unresolved")]
     Unresolved(&'static str),
-    #[error("one or more machines, containers or endpoints could not be sampled")]
-    PartialMetrics,
     #[error("the plan contains unresolved observations or unsatisfied placement constraints")]
     PartialPlan(Box<Plan>),
     #[error("the session process failed during {exchange}")]
@@ -187,9 +188,25 @@ pub enum DeploymentError {
     #[error(transparent)]
     Delivery(Box<DeliveryError>),
     #[error(transparent)]
-    Observation(#[from] crate::observation::Failure),
+    Telemetry(#[from] zirbana_telemetry::storage::StoreError),
     #[error(transparent)]
-    Metrics(Box<CollectionError>),
+    Monitoring(#[from] zirbana_monitoring::storage::StoreError),
+    #[error(transparent)]
+    MonitoringSetting(#[from] zirbana_monitoring::InvalidSetting),
+    #[error(transparent)]
+    Export(#[from] zirbana_telemetry::export::DeliveryError),
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    #[error("objective end {through} is later than its evaluation at {evaluated_at}")]
+    Period { through: Timestamp, evaluated_at: Timestamp },
+    #[error("the endpoint did not meet its HTTP availability expectation")]
+    ProbeUnavailable,
+    #[error("the availability webhook returned HTTP {0}")]
+    Webhook(StatusCode),
+    #[error("OTLP receiver rejected {points} measurements: {message}")]
+    RejectedMetrics { points: u64, message: String },
+    #[error("metrics deadline elapsed while attempting to {operation}")]
+    Elapsed { operation: &'static str, source: Elapsed },
     #[error(transparent)]
     Store(#[from] StateFailure),
     #[error(transparent)]
@@ -198,8 +215,12 @@ pub enum DeploymentError {
     Account(#[from] AccountError),
     #[error(transparent)]
     Private(#[from] std::sync::Arc<PathError>),
+    #[error("no retained archive for {0}")]
+    NoArchive(Database),
+    #[error("one or more PostgreSQL backups failed")]
+    IncompleteBackup,
     #[error(transparent)]
-    Backup(#[from] continuity::BackupError),
+    Repository(#[from] RepositoryError),
     #[error(transparent)]
     Retirement(Box<retirement::RemovalError>),
     #[error(transparent)]
@@ -277,8 +298,7 @@ impl DeploymentError {
                 retirement::RemovalError::Deploying(_) => Some(Recovery::InspectState),
                 _ => None,
             },
-            Self::Backup(continuity::BackupError::Repository(RepositoryError::Missing { .. }) | continuity::BackupError::NoArchive(_) | continuity::BackupError::Incomplete) =>
-                Some(Recovery::VerifyBackup),
+            Self::Repository(RepositoryError::Missing { .. }) | Self::NoArchive(_) | Self::IncompleteBackup => Some(Recovery::VerifyBackup),
             _ => None,
         })
     }
@@ -301,6 +321,13 @@ impl DeploymentError {
     pub(crate) fn each(kind: Kind, failures: impl IntoIterator<Item = (Name, Self)>) -> Result<(), Self> { Self::all(failures.into_iter().map(|(name, error)| error.at((kind, name)))) }
 
     pub(crate) fn at(self, subject: impl Into<FailedSubject>) -> Self { Self::At { subject: subject.into(), source: Box::new(self) } }
+
+    pub(crate) fn contained<T>(result: Result<T, Self>) -> Result<Result<T, Self>, Self> {
+        match result {
+            Err(error @ Self::Store(_)) => Err(error),
+            result => Ok(result),
+        }
+    }
 
     pub(crate) fn cleanup(self, cleanup: impl Into<Self>) -> Self { Self::Cleanup { source: Box::new(self), cleanup: Box::new(cleanup.into()) } }
 
@@ -343,7 +370,6 @@ macro_rules! converted {
 
 converted! {
     bollard::errors::Error => |value| DockerError::from(value).into(),
-    CollectionError => |value| Self::Metrics(Box::new(value)),
     crate::requests::DaemonError => |value| Self::Daemon(Box::new(value)),
     DefinitionError => |value| Self::Definition(Box::new(value)),
     DeliveryError => |value| Self::Delivery(Box::new(value)),
@@ -355,7 +381,6 @@ converted! {
     Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
     (Name, ProjectError) => |value| Self::from(value.1).at((Kind::App, value.0)),
     ProviderError => |value| AccountError::from(value).into(),
-    RepositoryError => |value| continuity::BackupError::from(value).into(),
     SourceError => |value| BuildError::from(value).into(),
 }
 

@@ -24,7 +24,7 @@ use zirbana_telemetry::storage::{self, QueryKind, Retention};
 
 use super::{AlertArgument, HeaderArgument, Moment, ProbeArguments, Reply, Request, defined};
 use crate::host::{Host, Run};
-use crate::observation::{self, Failure, availability, queries};
+use crate::observation::{self, availability, queries};
 use crate::plan::Target;
 use crate::{DeploymentError, metrics};
 
@@ -55,7 +55,7 @@ impl History {
         Retention { age: self.retain_for.map_or(defaults.age, Into::into), batches: self.retain_batches.unwrap_or(defaults.batches), bytes: self.retain_bytes.map_or(defaults.bytes, |size| size.0) }
     }
 
-    pub async fn open(&self, host: &Host) -> Result<TelemetryStore, DeploymentError> { Ok(observation::open(&self.path(host), self.retention()).await?) }
+    pub async fn open(&self, host: &Host) -> Result<TelemetryStore, DeploymentError> { observation::open(&self.path(host), self.retention()).await }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -89,7 +89,7 @@ impl Request for Metrics {
             let sampled = metrics::collect(run, document, &environment, host).await?;
             let sent = reply.send(&sampled).err();
             let published = observation::publish(run, &sampled, document, &environment, retain.then(|| (history.path(host), history.retention())), otlp).await.err();
-            DeploymentError::all(sent.into_iter().chain(published).chain(sampled.has_failures().then_some(DeploymentError::PartialMetrics)))
+            DeploymentError::all(sent.into_iter().chain(published).chain(sampled.has_failures().then_some(DeploymentError::Unresolved("metric samples"))))
         })
         .await
     }
@@ -153,7 +153,7 @@ impl Request for ReleaseImport {
         defined(lifetime, host, async |run, definition| {
             let store = self.history.open(host).await?;
             let imported = observation::import_releases(run, &store, self.otlp, definition.document(), &self.environment, host).await?;
-            reply.send_partial(&imported, imported.partial().then(|| Failure::PartialRelease.into()))
+            reply.send_partial(&imported, imported.partial().then(|| DeploymentError::Unresolved("release batches")))
         })
         .await
     }
@@ -269,7 +269,7 @@ impl Request for Probe {
             Ok::<_, DeploymentError>(measured.check.failure.is_none())
         };
         if *watch {
-            let mut results = pin!(probe.checks().map_err(Failure::from)?);
+            let mut results = pin!(probe.checks()?);
             run.held(async || {
                 while let Some(check) = results.next().await {
                     record(check).await?;
@@ -278,7 +278,7 @@ impl Request for Probe {
             })
             .await
         } else {
-            run.bounded(async || record(probe.check().await.map_err(Failure::from)?).await?.ok_or_else(|| Failure::ProbeUnavailable.into())).await
+            run.bounded(async || record(probe.check().await?).await?.ok_or_else(|| DeploymentError::ProbeUnavailable)).await
         }
     }
 }
@@ -328,13 +328,13 @@ impl Request for Objective {
         run.bounded(async || {
             let store = match &webhook {
                 Some(_) => history.open(host).await?,
-                None => observation::open_read_only(&path).await?,
+                None => TelemetryStore::open_read_only(&path).await?,
             };
             let evaluated = observation::objective(&store, &identity, target, window, until.map(|moment| moment.0), &rules).await?;
             let sent = reply.send(&evaluated).err();
             let notified = match webhook {
                 Some(endpoint) => async {
-                    let notifications = MonitoringStore::open(&path).await.map_err(Failure::from)?;
+                    let notifications = MonitoringStore::open(&path).await?;
                     observation::notify(&notifications, endpoint, webhook_timeout.into(), rules, &evaluated).await
                 }
                 .await

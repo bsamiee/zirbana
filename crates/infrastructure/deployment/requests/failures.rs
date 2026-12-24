@@ -18,11 +18,9 @@ use zirbana_terminal::TerminalError;
 
 use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Unlock};
 use crate::accounts::AccountError;
-use crate::continuity::BackupError;
 use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
-use crate::observation::Failure;
 use crate::ownership::CheckoutError;
 use crate::retirement::RemovalError;
 use crate::{DefinitionError, DeploymentError, Exchange, Recovery};
@@ -102,15 +100,9 @@ impl DeploymentError {
                 _ => FailureClass::Refused,
             },
             Self::Delivery(error) => delivery(error),
-            Self::Observation(error) => match error {
-                Failure::Io(source) => source.into(),
-                Failure::Webhook(status) => Some(*status).into(),
-                Failure::Setting(_) | Failure::Period { .. } => FailureClass::Refused,
-                Failure::NotificationPayload(_) => FailureClass::Defect,
-                _ => FailureClass::Unavailable,
-            },
+            Self::Webhook(status) => Some(*status).into(),
             Self::Store(error) => state(error),
-            Self::Backup(BackupError::Repository(RepositoryError::Storage(source))) | Self::ObjectStorage(source) => storage(source),
+            Self::Repository(RepositoryError::Storage(source)) | Self::ObjectStorage(source) => storage(source),
             Self::Configuration(ProjectError::Unread { source, .. }) => source.as_ref().into(),
             Self::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_)) | Self::Image(BuildError::Source(_) | BuildError::Ecosystem(_)) =>
                 FailureClass::Refused,
@@ -126,8 +118,7 @@ impl DeploymentError {
             Self::Ssh(error) | Self::Machine(MachineError::Ssh(error)) => ssh(error),
             Self::Ended { .. } | Self::Machine(MachineError::Timeout { .. }) | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
             Self::Encode(_) | Self::Undrawn { .. } => FailureClass::Defect,
-            Self::Backup(BackupError::Incomplete | BackupError::Repository(_))
-            | Self::Checkout(CheckoutError::Volumes { .. })
+            Self::Checkout(CheckoutError::Volumes { .. })
             | Self::Configuration(ProjectError::Unavailable { .. })
             | Self::DescribeStatement(zirbana_postgres::statements::DescribeError::Unavailable { .. })
             | Self::Device(_)
@@ -136,17 +127,24 @@ impl DeploymentError {
             | Self::Image(_)
             | Self::Lima(_)
             | Self::Machine(_)
-            | Self::Metrics(_)
+            | Self::Elapsed { .. }
+            | Self::Export(_)
+            | Self::Http(_)
+            | Self::IncompleteBackup
             | Self::MissingReceiver { .. }
-            | Self::PartialMetrics
+            | Self::Monitoring(_)
             | Self::PartialPlan(_)
             | Self::Postgres(_)
             | Self::Private(_)
             | Self::Queues { .. }
             | Self::Regroup
+            | Self::ProbeUnavailable
+            | Self::RejectedMetrics { .. }
+            | Self::Repository(_)
             | Self::ReverseProxy(_)
             | Self::Service(_)
             | Self::Session { .. }
+            | Self::Telemetry(_)
             | Self::Unresolved(_)
             | Self::Valkey(_) => FailureClass::Unavailable,
             _ => FailureClass::Refused,

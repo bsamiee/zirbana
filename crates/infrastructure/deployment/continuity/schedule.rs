@@ -21,7 +21,7 @@ use zirbana_placement::postgres::PORT;
 use zirbana_placement::services::Instance;
 use zirbana_service_manager::{Schedule, ScheduledService, Scope, ServiceId};
 
-use super::{BackupError, Backups, Coverage, Database, archive, databases, repository, saved};
+use super::{Backups, Coverage, Database, archive, databases, repository, saved};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::credentials::Secret;
@@ -124,7 +124,7 @@ async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Pr
 
 pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, bucket, policy, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
     if databases.is_empty() {
-        return Err(BackupError::NoDatabases(environment).into());
+        return Err(DeploymentError::Unsupported { target: environment, reason: "the backup schedule names no database".to_owned() });
     }
     let lifetime = &lifetime.within(Some(policy.every));
     let started = Timestamp::now();
