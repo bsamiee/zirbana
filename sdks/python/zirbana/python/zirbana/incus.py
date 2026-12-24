@@ -38,4 +38,4 @@ def machine(*, cpus: int | None = None, credential: str | None = None, endpoint:
         image: The image fingerprint or alias.
         memory_bytes: VM memory limit in bytes.
     """
-    return cast(zirbana.CapacityIncusMachine, zirbana._values.written("Capacity", {"cpus": cpus, "credential": credential, "endpoint": endpoint, "image": image, "memoryBytes": memory_bytes, "network": network, "pool": pool, "profiles": profiles, "project": project, "remote": remote}, tag="incus.machine"))
+    return cast(zirbana.CapacityIncusMachine, zirbana._values.build({"builder":"incus.machine","kind":"Capacity","tag":"incus.machine"}, {"cpus": cpus, "credential": credential, "endpoint": endpoint, "image": image, "memoryBytes": memory_bytes, "network": network, "pool": pool, "profiles": profiles, "project": project, "remote": remote}))

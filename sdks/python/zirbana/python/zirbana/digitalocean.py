@@ -42,6 +42,7 @@ class DigitaloceanZone(TypedDict):
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
     id: str
+    """Zone domain, serialized as `zone:<domain>`."""
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
 
@@ -56,7 +57,7 @@ def droplet(*, credential: str | None = None, image: str | None = None, ipv6: bo
         subnet: An existing subnet UUID. Omit when a declared subnet assigns this machine.
         vpc: VPC UUID. Omit to use the regional default VPC.
     """
-    return cast(zirbana.CapacityDigitaloceanDroplet, zirbana._values.written("Capacity", {"credential": credential, "image": image, "ipv6": ipv6, "region": region, "size": size, "subnet": subnet, "vpc": vpc}, tag="digitalocean.droplet"))
+    return cast(zirbana.CapacityDigitaloceanDroplet, zirbana._values.build({"builder":"digitalocean.droplet","kind":"Capacity","tag":"digitalocean.droplet"}, {"credential": credential, "image": image, "ipv6": ipv6, "region": region, "size": size, "subnet": subnet, "vpc": vpc}))
 
 def postgres(*, credential: str | None = None, region: str, size: str) -> zirbana.HostedServiceDigitaloceanPostgres:
     """DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams.
@@ -65,7 +66,7 @@ def postgres(*, credential: str | None = None, region: str, size: str) -> zirban
         region: The DigitalOcean region slug.
         size: The database plan size slug.
     """
-    return cast(zirbana.HostedServiceDigitaloceanPostgres, zirbana._values.written("HostedService", {"credential": credential, "region": region, "size": size}, tag="digitalocean.postgres"))
+    return cast(zirbana.HostedServiceDigitaloceanPostgres, zirbana._values.build({"builder":"digitalocean.postgres","kind":"HostedService","tag":"digitalocean.postgres"}, {"credential": credential, "region": region, "size": size}))
 
 def spaces(*, credential: str | None = None, region: str) -> zirbana.HostedServiceDigitaloceanSpaces:
     """DigitalOcean Spaces for app object storage. Provisioning is unavailable.
@@ -74,19 +75,19 @@ def spaces(*, credential: str | None = None, region: str) -> zirbana.HostedServi
         credential: Credential variable prefix for the provider account.
         region: Provider region for the bucket.
     """
-    return cast(zirbana.HostedServiceDigitaloceanSpaces, zirbana._values.written("HostedService", {"credential": credential, "region": region}, tag="digitalocean.spaces"))
+    return cast(zirbana.HostedServiceDigitaloceanSpaces, zirbana._values.build({"builder":"digitalocean.spaces","kind":"HostedService","tag":"digitalocean.spaces"}, {"credential": credential, "region": region}))
 
 def vpc(region: str, /, *, credential: str | None = None) -> zirbana.NetworkProviderDigitaloceanVpc:
-    return cast(zirbana.NetworkProviderDigitaloceanVpc, zirbana._values.written("NetworkProvider", {"region": region, "credential": credential}, tag="digitalocean.vpc"))
+    return cast(zirbana.NetworkProviderDigitaloceanVpc, zirbana._values.build({"builder":"digitalocean.vpc","kind":"NetworkProvider","tag":"digitalocean.vpc","arguments":["region"]}, {"region": region, "credential": credential}))
 
 def zone(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, credential: str | None = None, existing: str | None = None, protect: bool | None = None) -> zirbana.ZoneDigitaloceanZone:
     """DigitalOcean DNS zone in the account selected by the credentials.
 
     Args:
+        domain: Zone domain, serialized as `zone:<domain>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
-    identity = f"zone:{domain}"
-    return cast(zirbana.ZoneDigitaloceanZone, zirbana._values.written("Zone", {"id": identity, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "protect": protect}, tag="digitalocean.zone"))
+    return cast(zirbana.ZoneDigitaloceanZone, zirbana._values.build({"builder":"digitalocean.zone","kind":"Zone","tag":"digitalocean.zone","arguments":["id"],"identity":["id","zone"]}, {"id": domain, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "protect": protect}))

@@ -7,8 +7,6 @@ import manifest from '#manifest' with { type: 'json' };
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-export const version: string = manifest.version;
-
 export const declaration: unique symbol = Symbol.for(`${manifest.name}.declaration`);
 
 const choices = new Intl.ListFormat('en', { type: 'disjunction' });
@@ -26,7 +24,32 @@ export type Referenced = { readonly [declaration]: { readonly reference: string 
 
 type Rows<Row> = { readonly [key: string]: Row };
 
-type Parent = { readonly kind: string; readonly field: string; readonly implied: string };
+interface Child {
+    readonly kind: string;
+    readonly implied: string;
+    readonly field: string;
+    readonly row: string;
+    readonly builder: string;
+}
+
+type Conversion =
+    | { readonly children: Child }
+    | { readonly linked: { readonly tag: string; readonly shape: string; readonly child: Child } }
+    | { readonly sole: Child }
+    | { readonly copied: { readonly tag: string; readonly dropped: string } };
+
+interface Call {
+    readonly builder: string;
+    readonly kind: string;
+    readonly tag?: string;
+    readonly arguments?: ReadonlyArray<string>;
+    readonly leading?: string;
+    readonly identity?: readonly [field: string, kind: string];
+    readonly shared?: readonly [field: string, kind: string];
+    readonly constants?: Rows<string>;
+    readonly declarations?: Rows<string | readonly [string]>;
+    readonly converted?: Rows<Conversion>;
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -43,52 +66,68 @@ const site = (): Declaration['site'] =>
         return line > 0 && isAbsolute(file) && (isAbsolute(path) || path.startsWith(`..${sep}`));
     });
 
-export const written = <Value extends object>(kind: string, value: Value, stated?: Omit<Declaration, 'kind' | 'site'>): Value =>
-    Object.defineProperty(value, declaration, { value: { ...stated, kind, site: site() } satisfies Declaration });
+const written = (kind: string, record: object, reference?: string): object =>
+    Object.defineProperty(record, declaration, { value: { kind, reference, site: site() } satisfies Declaration });
 
-export const compose = <Options extends object>(
-    builder: string,
-    given: ReadonlyArray<unknown>,
-    lists: Rows<string>,
-    singles: Rows<string>,
-): Options => {
+const compose = ({ builder, declarations = {} }: Call, given: ReadonlyArray<unknown>): object => {
     const last = given.at(-1);
     const options = held(last) && !Array.isArray(last) && declared(last) === undefined ? last : undefined;
-    const accepted: Rows<string> = { ...lists, ...singles };
-    const groups = Object.groupBy(options === undefined ? given : given.slice(0, -1), (item) => {
-        const field = accepted[declared(item)?.kind ?? ''];
-        if (field === undefined) throw new TypeError(`${builder}() takes ${choices.format(Object.keys(accepted))} as its builder returns it, and was given ${inspect(item)}`);
-        return field;
+    const rows = Object.groupBy(options === undefined ? given : given.slice(0, -1), (item) => {
+        const kind = declared(item)?.kind;
+        if (kind !== undefined && kind in declarations) return kind;
+        throw new TypeError(`${builder}() takes ${choices.format(Object.keys(declarations))} as its builder returns it, and was given ${inspect(item)}`);
     });
-    const single = ([kind, field]: readonly [string, string]) => {
-        const [first, second] = groups[field] ?? [];
-        if (second !== undefined) throw new TypeError(`${builder}() takes one ${kind}`);
-        return first === undefined ? [] : [[field, first] as const];
-    };
-    return { ...options, ...groups, ...Object.fromEntries(Object.entries(singles).flatMap(single)) } as Options;
+    const placed = Object.entries(declarations).flatMap(([kind, field]) => {
+        const [first, ...rest] = rows[kind] ?? [];
+        if (typeof field === 'string' && rest.length > 0) throw new TypeError(`${builder}() takes one ${kind}`);
+        return first === undefined ? [] : [typeof field === 'string' ? [field, first] : [field[0], [first, ...rest]]];
+    });
+    return { ...options, ...Object.fromEntries(placed) };
 };
 
-export const children = <const Entries extends Rows<object>>(parent: string, kind: string, shape: string, rows: Entries): { readonly [Key in keyof Entries]: Entries[Key] & Referenced } =>
-    Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, written(shape, { ...row }, { reference: `${parent}/${kind}:${key}` })])) as never;
-
-export const sole = <Printed>(value: unknown, { kind, field, implied }: Parent): Printed => {
+const sole = (value: unknown, { builder, field, kind, implied }: Child): unknown => {
     const parent = declared(value);
-    if (!held(value) || parent?.kind !== kind) return value as Printed;
+    if (!held(value) || parent?.kind !== builder) return value;
     const rows = Object.entries(value[field] ?? {});
     if (rows.length > 1) throw new TypeError(`${parent.reference} has several ${field}. Choose ${choices.format(rows.map(([key]) => key))}`);
-    return (rows[0]?.[1] ?? `${parent.reference}/${implied}`) as Printed;
+    return rows[0]?.[1] ?? `${parent.reference}/${kind}:${implied}`;
 };
 
-export const linked = <Row>(rows: Rows<unknown>, tag: string, shape: string, child: string, parent: Parent): Rows<Row> =>
-    Object.fromEntries(Object.entries(rows).map(([key, row]) => {
-        const target: unknown = sole(row, parent);
-        return [key, typeof target === 'string' || declared(target)?.kind === child ? written(shape, { [tag]: target }) : target];
-    })) as Rows<Row>;
+const mapped = (rows: unknown, change: (row: unknown, key: string) => unknown): object =>
+    Object.fromEntries(Object.entries(rows as object).map(([key, row]) => [key, change(row, key)]));
 
-export const leading = <Options extends object>(field: string, given: ReadonlyArray<unknown>): Options => {
-    const [first, options] = given;
-    return { ...(given.length === 0 || held(first) ? first as object : { ...options as object, [field]: first }) } as Options;
+const converted = (value: unknown, conversion: Conversion, parent: string | undefined): unknown => {
+    if ('sole' in conversion) return sole(value, conversion.sole);
+    if ('copied' in conversion) {
+        const { [conversion.copied.dropped]: _, ...kept } = (value as Rows<Rows<unknown>>)[conversion.copied.tag] ?? {};
+        return kept;
+    }
+    if ('children' in conversion) {
+        const { kind, row: shape } = conversion.children;
+        return mapped(value, (row, key) => written(shape, { ...row as object }, `${parent}/${kind}:${key}`));
+    }
+    const { tag, shape, child } = conversion.linked;
+    return mapped(value, (row) => {
+        const target = sole(row, child);
+        return typeof target === 'string' || declared(target)?.kind === child.row ? written(shape, { [tag]: target }) : target;
+    });
 };
 
-export const without = <Value extends object, Key extends string>(value: Value, key: Key): Omit<Value, Key> =>
-    Object.fromEntries(Object.entries(value).filter(([field]) => field !== key)) as Omit<Value, Key>;
+export const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
+    const { kind, tag, leading, identity, shared, declarations, constants, arguments: required = [], converted: changes = {} } = call;
+    const names = leading !== undefined && stated.length > 0 && !held(stated[0]) ? [leading] : required;
+    const options = declarations === undefined ? stated[names.length] : compose(call, stated.slice(names.length));
+    const given: Rows<unknown> = { ...options as object, ...Object.fromEntries(names.slice(0, stated.length).map((name, index) => [name, stated[index]])), ...constants };
+    const id = identity && `${identity[1]}:${given[identity[0]]}`;
+    const changed = Object.entries(changes).filter(([field]) => given[field] !== undefined).map(([field, conversion]) => [field, converted(given[field], conversion, id)]);
+    const record = { ...given, ...(identity && { [identity[0]]: id }), ...Object.fromEntries(changed) };
+    const lists = Object.values(declarations ?? {}).flatMap((field) => typeof field === 'string' ? [] : field);
+    const maps = Object.entries(changes).flatMap(([field, conversion]) => 'children' in conversion || 'linked' in conversion ? [field] : []);
+    const value: Declaration = {
+        kind,
+        reference: tag === undefined ? id : shared && shared[0] in given ? `${shared[1]}:${given[shared[0]]}` : undefined,
+        collections: [...lists, ...maps],
+        site: site(),
+    };
+    return Object.defineProperty(tag === undefined ? record : { [tag]: record }, declaration, { value });
+};

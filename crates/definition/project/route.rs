@@ -136,11 +136,10 @@ pub(crate) fn check(root: &Site, environment: &Environment, declared: &BTreeMap<
                     Ok(_) => None,
                     Err(reason) => Some(reason),
                 },
-            [Segment::Container(name)] => match environment.containers.iter().filter(|container| container.id.name() == name).at_most_one() {
-                Ok(None) => Some(format!("`{}` holds no `{address}`", environment.id)),
-                Ok(Some(container)) if container.port.is_none() => Some(format!("`{address}` states no `port`")),
-                Ok(Some(_)) | Err(_) => None,
-            },
+            [Segment::Container(name)] => {
+                let mut containers = environment.containers.iter().filter(|container| container.id.name() == name);
+                environment.absent(address.clone()).or_else(|| containers.all(|container| container.port.is_none()).then(|| format!("`{address}` states no `port`")))
+            }
             _ => Some(format!("a route reaches a process, a container or `identity`, and `{address}` is none of them")),
         }
     };

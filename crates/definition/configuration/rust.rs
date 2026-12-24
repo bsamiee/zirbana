@@ -3,7 +3,6 @@ use genco::quote;
 use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase};
 use itertools::Itertools;
-use zirbana::app::App;
 use zirbana::resource::connection::{Connection, Encoding};
 
 use crate::location::Library;
@@ -62,22 +61,22 @@ fn public(need: &Connection<'_>) -> Vec<Field> {
     fields.collect()
 }
 
-pub(crate) fn render(app: &App, variables: &Variables<'_>, library: Library) -> String {
-    let name = app.id.name().as_ref();
+pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
+    let name = variables.app.as_ref();
     let entries = variables
-        .entries()
-        .into_iter()
+        .entries
+        .iter()
         .map(|entry| {
             let typed = match &entry.typed {
                 Typed::Plain(encoding) => typed(*encoding).to_owned(),
                 Typed::Secret => "Secret".to_owned(),
-                Typed::Connection(record) => record.clone(),
-                Typed::Public(record) => format!("Public{record}"),
+                Typed::Connection { record, public: false } => record.clone(),
+                Typed::Connection { record, public: true } => format!("Public{record}"),
             };
             (AsShoutySnakeCase(entry.key.as_ref()).to_string(), typed, entry)
         })
         .collect::<Vec<_>>();
-    let shared = entries.iter().filter_map(|(_, typed, entry)| matches!(entry.typed, Typed::Connection(_)).then_some(typed.as_str()));
+    let shared = entries.iter().filter_map(|(_, typed, entry)| matches!(entry.typed, Typed::Connection { public: false, .. }).then_some(typed.as_str()));
     let imports = shared.chain(["Fault", "Resource", "Secret", "Unset", "Value", "Variables"]).sorted_unstable().dedup().format(", ").to_string();
     let fields = entries.iter().map(|(constant, typed, entry)| Field { name: identifier(entry.key.as_ref()), typed: typed.clone(), read: quote!($constant.find(variables)) });
     let tokens: rust::Tokens = quote! {

@@ -275,14 +275,13 @@ pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App], declar
         [Segment::App(app)] => Id::try_from(app.clone()).map_err(|invalid| invalid.to_string()).and_then(|app| environment.app(declared, &app).map(drop)).err(),
         _ => unrequested(apps.iter().filter(|app| environment.runs(&app.id)), serve).map(|reason| format!("{reason} in `{}`", environment.id)),
     });
-    let absent = |found: bool, id: &dyn fmt::Display| (!found).then(|| format!("`{}` holds no `{id}`", environment.id));
     let unhosted = environment.instances.iter().enumerate().filter_map(|(index, instance)| {
         let offering = instance.hosted.as_ref().filter(|offering| offering.serves() != ServiceKind::from(instance.service).server())?;
         Some(instances.index(index).key("hosted").refuse(format!("{offering} does not serve `{}`", instance.service)))
     });
     let volumes = environment.instances.iter().enumerate().filter_map(|(index, instance)| {
         let volume = instance.volume.as_ref()?;
-        Some(instances.index(index).key("volume").refuse(absent(environment.volumes.iter().any(|held| held.id == *volume), volume)?))
+        Some(instances.index(index).key("volume").refuse(environment.absent(volume)?))
     });
     let placing = environment.place.iter().enumerate().flat_map(|(index, Place { workload, on, .. })| {
         let at = places.index(index);
@@ -291,13 +290,11 @@ pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App], declar
             Workload::Declared(address) => match address.segments() {
                 [Segment::App(_), Segment::Process(_)] =>
                     ProcessReference::try_from(address).map_err(|invalid| invalid.to_string()).and_then(|reference| environment.process(declared, &reference).map(drop)).err(),
-                [Segment::Container(name)] => absent(environment.containers.iter().any(|held| held.id.name() == name), address),
-                [Segment::Daemon(name)] => absent(environment.daemons.iter().any(|held| held.id.name() == name), address),
-                [Segment::Instance(name)] => absent(environment.instances.iter().any(|held| held.id.name() == name), address),
+                [Segment::Container(_) | Segment::Daemon(_) | Segment::Instance(_)] => environment.absent(address.clone()),
                 _ => Some(format!("`{address}` is no process, container, daemon or instance")),
             },
         };
-        let misplaced = on.iter().flatten().filter_map(|id| absent(environment.machines.iter().any(|machine| machine.id == *id), id)).map(|reason| at.key("on").refuse(reason));
+        let misplaced = on.iter().flatten().filter_map(|id| environment.absent(id)).map(|reason| at.key("on").refuse(reason));
         missing.map(|reason| at.key("workload").refuse(reason)).into_iter().chain(misplaced).collect_vec()
     });
     let twice = repeated(environment.place.iter().enumerate().map(|(index, row)| (&row.workload, places.index(index))), |workload| format!("{workload} is placed more than once"));

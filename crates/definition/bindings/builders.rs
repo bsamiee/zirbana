@@ -5,8 +5,12 @@ use std::path::PathBuf;
 
 use genco::Tokens;
 use genco::lang::Lang;
+use heck::AsUpperCamelCase;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
+use serde::Serialize;
+use serde_json::{Value, json};
+use serde_with::skip_serializing_none;
 use zirbana::errors::grouped;
 use zirbana::schema::Annotation;
 
@@ -18,7 +22,7 @@ use crate::{python, typescript};
 #[derive(Debug, Clone, Copy)]
 pub struct Language {
     pub header: &'static str,
-    pub(crate) modules: fn(&Bindings<'_>, &str) -> Vec<Artifact>,
+    pub(crate) file: for<'read, 'description> fn(Site<'read, 'description>, &'read [Builder<'description>]) -> (PathBuf, String),
 }
 
 impl Language {
@@ -58,6 +62,13 @@ impl<'description> From<&'description str> for Module<'description> {
         let mut segments = value.split('/');
         Self { package: segments.next().unwrap_or(value), segments: segments.collect() }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Site<'read, 'description> {
+    pub(crate) read: &'read Bindings<'description>,
+    pub(crate) module: &'read Module<'description>,
+    pub(crate) version: &'read str,
 }
 
 // --- [BUILDERS]
@@ -120,34 +131,46 @@ pub(crate) struct Builder<'description> {
 }
 
 impl<'description> Builder<'description> {
-    pub(crate) fn kind(&self) -> &'description str { if self.forms.first().member.is_some() { self.shape } else { self.name } }
-
     pub(crate) fn leading(&self) -> Option<&'description str> { self.forms.first().arguments().last().filter(|_| self.forms.len().get() > 1).map(|parameter| parameter.key) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Target<'description> {
-    Shape(&'description str),
-    Child(&'description str),
-    Built { builder: &'description str, form: usize },
-}
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub(crate) struct Child<'description> {
     pub(crate) kind: &'description str,
     pub(crate) implied: &'description str,
     pub(crate) field: &'description str,
     pub(crate) row: &'description str,
+    #[serde(skip)]
     pub(crate) parent: &'description str,
     pub(crate) builder: &'description str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Conversion<'description> {
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Conversion<'description> {
     Children(Child<'description>),
     Linked { tag: &'description str, shape: &'description str, child: Child<'description> },
     Sole(Child<'description>),
     Copied { tag: &'description str, dropped: &'description str },
+}
+
+#[skip_serializing_none]
+#[derive(Debug, Serialize)]
+struct Call<'description> {
+    builder: String,
+    kind: &'description str,
+    tag: Option<&'description str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arguments: Vec<&'description str>,
+    leading: Option<&'description str>,
+    identity: Option<(&'description str, &'description str)>,
+    shared: Option<(&'description str, &'description str)>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    constants: BTreeMap<&'description str, &'description str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    declarations: BTreeMap<&'description str, Value>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    converted: BTreeMap<&'description str, Conversion<'description>>,
 }
 
 // --- [COMPILED_SCHEMA]
@@ -185,7 +208,10 @@ impl<'description> Bindings<'description> {
     }
 
     #[must_use]
-    pub fn render(&self, language: Language, version: &str) -> Vec<Artifact> { (language.modules)(self, version) }
+    pub fn render(&self, language: Language, version: &str) -> Vec<Artifact> {
+        let files = self.modules.iter().map(|(module, builders)| (language.file)(Site { read: self, module, version }, builders));
+        files.map(|(path, source)| Artifact { path, source: [language.header, &source].concat() }).collect()
+    }
 
     pub(crate) fn home(&self, shape: &str) -> Option<&Module<'description>> { self.shapes.get(shape).map(|(home, _)| home) }
 
@@ -205,21 +231,67 @@ impl<'description> Bindings<'description> {
 
     fn child(&self, kind: &str) -> Option<Child<'description>> { self.children().find(|child| child.kind == kind) }
 
-    pub(crate) fn identified(&self, name: &str) -> Option<&'description str> { self.kinds.get(name).copied() }
-
-    pub(crate) fn targets(&self, kind: &str) -> Vec<Target<'description>> {
+    fn targets(&self, kind: &str) -> Vec<SchemaNode<'description>> {
         let own = self.builders().find_map(|(_, builder)| {
             let named = builder.tag.is_none() && builder.forms.first().naming().is_some_and(|(_, held, _)| held == kind);
-            let shared = || builder.forms.iter().position(|form| form.shared().is_some_and(|(_, held)| held == kind)).map(|form| Target::Built { builder: builder.name, form });
-            named.then_some(Target::Shape(builder.shape)).or_else(shared)
+            let shared = || builder.forms.iter().find(|form| form.shared().is_some_and(|(_, held)| held == kind)).map(|form| self.returned(builder, form));
+            named.then(|| SchemaNode::bare(SchemaType::Named(builder.shape))).or_else(shared)
         });
-        let child = self.child(kind).into_iter().flat_map(|child| [Target::Shape(child.parent), Target::Child(child.row)]);
-        own.into_iter().chain(child).collect()
+        let child = self.child(kind).into_iter().flat_map(|child| [SchemaType::Named(child.parent), SchemaType::Handle(child.row)]);
+        own.into_iter().chain(child.map(SchemaNode::bare)).collect()
     }
 
-    pub(crate) fn tagged(&self, tag: &str) -> Option<&Builder<'description>> { self.builders().map(|(_, builder)| builder).find(|builder| builder.tag == Some(tag)) }
+    fn tagged(&self, tag: &str) -> Option<&Builder<'description>> { self.builders().map(|(_, builder)| builder).find(|builder| builder.tag == Some(tag)) }
 
-    pub(crate) fn conversion(&self, node: &SchemaNode<'description>) -> Option<Conversion<'description>> {
+    pub(crate) fn typed(&self, node: &SchemaNode<'description>, home: &'description str, name: &str) -> SchemaNode<'description> {
+        let held = |item: &SchemaNode<'description>, suffix: &str| self.typed(item, home, &format!("{name}{suffix}"));
+        match (&node.role, &node.shape) {
+            (Some(Annotation::Reference(kinds)), shape) => {
+                let targets = SchemaNode::union(kinds.iter().flat_map(|kind| self.targets(kind)));
+                if let &SchemaType::List { non_empty, .. } = shape { SchemaNode::bare(SchemaType::List { item: targets.into(), non_empty }) } else { targets }
+            }
+            (Some(Annotation::Key(tag)), _) => SchemaNode::union(iter::once(SchemaNode::bare(SchemaType::String)).chain(self.tagged(tag).map(|built| self.returned(built, built.forms.first())))),
+            (Some(Annotation::Children { .. }), SchemaType::Map(item)) if let Some(row) = item.shape.named() => SchemaNode::bare(SchemaType::Map(SchemaNode::bare(SchemaType::Handle(row)).into())),
+            (role, SchemaType::Named(shape)) if let Some(kind) = self.kinds.get(shape) => match if *role == Some(Annotation::Identity) { Vec::new() } else { self.targets(kind) } {
+                targets if targets.is_empty() => SchemaNode::bare(SchemaType::Identifier(kind)),
+                targets => SchemaNode::union(targets),
+            },
+            (_, SchemaType::List { item, non_empty }) => SchemaNode::bare(SchemaType::List { item: held(item, "Item").into(), non_empty: *non_empty }),
+            (_, SchemaType::Map(item)) => {
+                let linked = if let Some(Conversion::Linked { child, .. }) = self.conversion(node) { self.targets(child.kind) } else { Vec::new() };
+                SchemaNode::bare(SchemaType::Map(SchemaNode::union(iter::once(held(item, "Value")).chain(linked)).into()))
+            }
+            (_, SchemaType::Record(fields)) => {
+                let payload = node.tagged().is_some_and(|(_, payload)| payload.shape.record().is_some());
+                let fields = fields.iter().map(|(&key, field)| {
+                    let inner = if payload { format!("{name}Fields") } else { suffixed(name, [key]) };
+                    (key, Field { required: field.required, node: SchemaNode { doc: field.node.doc, ..self.typed(&field.node, home, &inner) } })
+                });
+                SchemaNode { doc: node.doc, name: Some((home, name.to_owned())), ..SchemaNode::bare(SchemaType::Record(fields.collect())) }
+            }
+            (_, SchemaType::Union(members)) => SchemaNode::union(members.iter().map(|member| self.typed(member, home, &variant(name, member, members)))),
+            (_, shape) => SchemaNode::bare(shape.clone()),
+        }
+    }
+
+    pub(crate) fn returned(&self, built: &Builder<'description>, form: &Form<'description>) -> SchemaNode<'description> {
+        form.member.as_ref().map_or(SchemaNode::bare(SchemaType::Named(built.shape)), |member| self.typed(member, built.shape, &self.variant(built, member)))
+    }
+
+    pub(crate) fn accepted(&self, built: &Builder<'description>, form: &Form<'description>, parameter: &Parameter<'description>) -> SchemaNode<'description> {
+        match (&parameter.node.role, &parameter.node.shape) {
+            (Some(Annotation::Copied(tag)), _) if let Some(source) = self.tagged(tag) => self.returned(source, source.forms.first()),
+            (Some(Annotation::Children { .. }), shape) => SchemaNode::bare(shape.clone()),
+            _ => {
+                let owner = form.owner.map_or_else(|| form.member.as_ref().map_or_else(|| built.shape.to_owned(), |member| format!("{}Fields", self.variant(built, member))), str::to_owned);
+                self.typed(&parameter.node, built.shape, &suffixed(&owner, [parameter.key]))
+            }
+        }
+    }
+
+    fn variant(&self, built: &Builder<'description>, member: &SchemaNode<'description>) -> String { variant(built.shape, member, self.shapes.get(built.shape).map_or(&[], |(_, node)| node.members())) }
+
+    fn conversion(&self, node: &SchemaNode<'description>) -> Option<Conversion<'description>> {
         let referred = |target: &SchemaNode<'description>| match &target.role {
             Some(Annotation::Reference(kinds)) if !matches!(target.shape, SchemaType::List { .. }) => kinds.iter().find_map(|kind| self.child(kind)),
             _ => None,
@@ -243,15 +315,23 @@ impl<'description> Bindings<'description> {
         }
     }
 
-    pub(crate) fn collections<'read>(&'read self, form: &'read Form<'description>) -> impl Iterator<Item = &'description str> + 'read {
-        let built = |item: &SchemaNode<'_>| item.shape.named().and_then(|name| self.shapes.get(name)).is_some_and(|(_, shape)| shape.members().iter().any(|member| member.tagged().is_some()));
-        let collected = move |parameter: &&Parameter<'description>| match (&parameter.kind, &parameter.node.role, &parameter.node.shape) {
-            (ParameterKind::Declarations { single, .. }, ..) => !single,
-            (_, Some(Annotation::Children { .. }), _) => true,
-            (_, _, SchemaType::Map(item)) => built(item),
-            _ => false,
+    #[expect(clippy::expect_used, reason = "A call holds text alone, which JSON writes")]
+    pub(crate) fn call(Site { read, module, version }: Site<'_, 'description>, built: &Builder<'description>) -> String {
+        let form = built.forms.first();
+        let leading = built.leading();
+        let call = Call {
+            builder: module.provider().into_iter().chain([built.name]).join("."),
+            kind: if form.member.is_some() { built.shape } else { built.name },
+            tag: built.tag,
+            arguments: form.arguments().map(|parameter| parameter.key).filter(|key| leading != Some(*key)).collect(),
+            leading,
+            identity: form.naming().map(|(field, kind, _)| (field, kind)),
+            shared: form.shared(),
+            constants: form.parameters.iter().filter(|parameter| matches!(parameter.kind, ParameterKind::Version)).map(|parameter| (parameter.key, version)).collect(),
+            declarations: form.declarations().map(|(field, builder, _, single)| (builder, if single { json!(field) } else { json!([field]) })).collect(),
+            converted: form.parameters.iter().filter_map(|parameter| Some((parameter.key, read.conversion(&parameter.node)?))).collect(),
         };
-        form.parameters.iter().filter(collected).map(|parameter| parameter.key)
+        serde_json::to_string(&call).expect("a call JSON writes")
     }
 }
 
@@ -340,6 +420,17 @@ fn homes<'description>(shapes: &BTreeMap<&'description str, SchemaNode<'descript
     let shared = found.get(root).and_then(BTreeSet::first).cloned();
     let home = |name: &str| found.get(name).filter(|modules| modules.len() == 1).and_then(BTreeSet::first).cloned().or_else(|| shared.clone());
     shapes.keys().filter_map(|&name| Some((name, home(name)?))).collect()
+}
+
+fn suffixed(name: &str, words: impl IntoIterator<Item: AsRef<str>>) -> String { iter::once(name.to_owned()).chain(words.into_iter().map(|word| AsUpperCamelCase(word).to_string())).collect() }
+
+fn variant(name: &str, member: &SchemaNode<'_>, members: &[SchemaNode<'_>]) -> String {
+    let Some(fields) = member.shape.record() else { return name.to_owned() };
+    let twin = |(tag, payload): (&str, &SchemaNode<'_>)| {
+        let shared = members.iter().filter_map(SchemaNode::tagged).filter(|(held, _)| *held == tag).count() > 1;
+        payload.shape.named().filter(|_| shared).map(|payload| format!("{name}{payload}"))
+    };
+    member.tagged().and_then(twin).unwrap_or_else(|| suffixed(name, fields.iter().filter(|(_, field)| field.required).map(|(key, _)| key)))
 }
 
 pub(crate) fn lines(doc: Option<&str>) -> Vec<Cow<'_, str>> { doc.into_iter().flat_map(str::lines).map(Cow::Borrowed).collect() }

@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {written} from "#/values";
+import {build} from "#/values";
 
 /** A five-field GitHub Actions cron expression. */
 export type Cron = string;
@@ -38,10 +38,11 @@ export type Repository = {
  *
  * @param production Environment deployed when a revision reaches the production branch.
  */
-function delivery(production: import("#/definition").Environment, options: Omit<GitHubDelivery, "production"> = {}): {
+function delivery(production: import("#/definition").Environment, options?: Omit<GitHubDelivery, "production">): {
     readonly "github.delivery": GitHubDelivery;
-} {
-    return written("Delivery", { "github.delivery": { ...options, production } });
+};
+function delivery(...stated: unknown[]): unknown {
+    return build({"builder":"github.delivery","kind":"Delivery","tag":"github.delivery","arguments":["production"]}, stated);
 }
 
 export const github: { readonly delivery: typeof delivery } = { delivery };
