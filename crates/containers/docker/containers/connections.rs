@@ -1,4 +1,6 @@
 use core::iter;
+#[cfg(feature = "ssh")]
+use core::net::Ipv4Addr;
 use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use core::pin::pin;
@@ -12,6 +14,8 @@ use procfs_core::{ExplicitSystemInfo, FromBufReadSI};
 use tokio::time::{Instant, timeout};
 use zirbana_registry::{PinnedImage, RegistryError};
 
+#[cfg(feature = "ssh")]
+use crate::client::Host;
 use crate::client::{Docker, pauses, within};
 use crate::containers::temporary::Temporary;
 use crate::containers::{is_running, labels};
@@ -81,6 +85,23 @@ impl Docker {
 // --- [CONNECTIONS]
 
 impl Docker {
+    pub async fn with_loopback<T, E: From<DockerError>>(&self, port: NonZero<u16>, run: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, E> {
+        #[cfg(feature = "ssh")]
+        if let Host::Ssh(connection) = self.host() {
+            let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port.get()));
+            let forward = connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), target.into()).await.map_err(DockerError::from)?;
+            let result = run(forward.port()).await;
+            return match (result, forward.close().await.map_err(DockerError::from)) {
+                (Ok(_), Err(error)) => Err(error.into()),
+                (result, closed) => {
+                    closed.unwrap_or_else(|error| tracing::warn!(%error, "could not close the forwarded port"));
+                    result
+                }
+            };
+        }
+        run(port).await
+    }
+
     pub async fn tcp_peers(&self, container: &str) -> Result<BTreeSet<SocketAddr>, DockerError> {
         let sockets = self.tcp_sockets(container).await?.into_iter().filter(|socket| socket.state == TcpState::Established);
         Ok(sockets.map(|socket| SocketAddr::new(socket.remote_address.ip().to_canonical(), socket.remote_address.port())).collect())

@@ -180,7 +180,7 @@ async fn deploy(
                     let requested = instance.postgres_installation().map_err(crate::services::postgres::invalid(name))?;
                     let image = inventory.machines.get(on.name()).and_then(|machine| machine.services.get(name)).map_or_else(
                         || {
-                            let reference = requested.map_or_else(|| engine.image().clone(), |installation| installation.image());
+                            let reference = requested.map_or_else(|| engine.image().clone(), |installation| zirbana_placement::postgres::image(&installation));
                             crate::containers::pinned(&reference).reference
                         },
                         |service| service.image.clone(),
@@ -348,7 +348,7 @@ async fn deploy(
                     crate::application::ready_bridge(&outcome.docker, project).await?;
                 }
                 if let Some((resolved, installed)) = entry {
-                    workers.retain(&outcome.docker, record, bound).await?;
+                    workers.retain((&outcome.docker, project), record, bound).await?;
                     let mover = match installed.as_deref() {
                         Some(version) => workers.daemon(id, record, version)?,
                         None => None,

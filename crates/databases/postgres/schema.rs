@@ -1,158 +1,160 @@
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Path, PathBuf};
 
-use itertools::Itertools;
-use secrecy::{ExposeSecret, SecretString};
+use hmac_sha256::Hash;
+use secrecy::SecretString;
+use sqlx::types::Json;
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use walkdir::WalkDir;
 
-use self::dependencies::SchemaCatalog;
-use self::hazards::{HazardKind, SchemaPlan};
-use crate::connection::MAINTENANCE_SETTINGS;
+use self::changes::{Catalog, Changes, HazardKind};
+use crate::connection::{LOCK_TIMEOUT, MAINTENANCE_SETTINGS};
+use crate::databases::DatabaseChange;
 use crate::errors::PostgresError;
-use crate::tools::{ToolSession, Tools, decode};
+use crate::server::Server;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod comparison;
-pub mod definition;
-mod dependencies;
-pub mod hazards;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PLANNER_SETTINGS: &str = "pgschema.toml";
-const PLAN: &str = "plan.json";
+pub mod changes;
+pub mod installation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Comparison {
-    Deferred { files: Vec<(PathBuf, Vec<u8>)>, allowed_hazards: BTreeSet<HazardKind> },
-    Planned(Vec<SchemaPlan>),
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("could not apply schema {schema}{}", match completed.as_slice() {
-    [] => String::new(),
-    names => format!(" after applying {}", names.iter().format(", ")),
-})]
-pub struct InterruptedApply<E>
-where E: core::error::Error + 'static
-{
-    pub schema: String,
-    pub completed: Vec<String>,
-    pub source: E,
-}
-
 #[derive(Debug, Clone, Copy)]
-pub struct PlanRequest<'request> {
-    pub owner: &'request str,
-    pub files: &'request [(PathBuf, Vec<u8>)],
-    pub allowed_hazards: &'request BTreeSet<HazardKind>,
-    pub reserved_schemas: &'request [&'request str],
-    pub fence: &'request SecretString,
+pub struct Declaration<'files> {
+    pub files: &'files BTreeMap<PathBuf, Vec<u8>>,
+    pub allowed_hazards: &'files BTreeSet<HazardKind>,
+    pub lock_timeout: Duration = LOCK_TIMEOUT,
+}
+
+impl<'files> Declaration<'files> {
+    pub fn ordered(self) -> impl Iterator<Item = Result<(&'files PathBuf, &'files Vec<u8>), &'files PathBuf>> {
+        self.sql().map(|(path, bytes)| (path.extension() == Some(OsStr::new("sql")) && path.parent() == Some(Path::new(""))).then_some((path, bytes)).ok_or(path))
+    }
+
+    #[must_use]
+    pub fn digest(self) -> String { digest(self.sql().flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes])) }
+
+    #[must_use]
+    pub fn approval_digest(self) -> String {
+        let content = self.digest();
+        digest(core::iter::once(content).chain(self.allowed_hazards.iter().map(ToString::to_string)))
+    }
+
+    fn sql(self) -> impl Iterator<Item = (&'files PathBuf, &'files Vec<u8>)> { self.files.iter().filter(|(path, _)| is_sql(path)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [PLANNING]
+pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PostgresError> {
+    let root = folder.to_owned();
+    tokio::task::spawn_blocking(move || {
+        fs_err::read_dir(&root)?;
+        WalkDir::new(&root)
+            .follow_links(true)
+            .into_iter()
+            .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
+            .filter(|entry| match entry {
+                Ok(entry) => entry.file_type().is_file() && is_sql(entry.path()),
+                Err(error) => {
+                    let is_absent = error.io_error().is_some_and(|source| source.kind() == io::ErrorKind::NotFound);
+                    !(is_absent && error.path().is_some_and(|path| !is_sql(path) && fs_err::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())))
+                }
+            })
+            .map(|entry| {
+                let entry = entry.map_err(io::Error::from)?;
+                let relative = entry.path().strip_prefix(&root).map_err(io::Error::other)?.to_path_buf();
+                Ok((relative, fs_err::read(entry.path())?))
+            })
+            .collect()
+    })
+    .await
+    .map_err(io::Error::from)?
+}
 
-pub async fn plan<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_, T>, request: PlanRequest<'_>) -> Result<Vec<SchemaPlan>, T::Failure> {
-    let PlanRequest { owner, files, allowed_hazards, reserved_schemas, fence } = request;
-    prepare(target, scratch, owner).await?;
-    let settings = MAINTENANCE_SETTINGS.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect::<Vec<_>>();
-    let sql = transaction(files, fence)?;
-    ToolSession { user: owner, settings: &settings, ..scratch }.psql(&sql, &[]).await?;
-    let desired = catalog(scratch, reserved_schemas).await?;
-    let refusals = [("reserved", &desired.reserved), ("unsupported", &desired.unsupported)].into_iter().filter(|(_, objects)| !objects.is_empty());
-    let refusal = refusals.format_with(", ", |(kind, objects), out| out(&format_args!("declares {kind} {}", objects.iter().format(", ")))).to_string();
-    refusal.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{}`", target.database), refusal))?;
-    let live = catalog(target, reserved_schemas).await?;
-    let retained = live.retained_tables.keys().filter(|schema| !desired.names.contains(*schema)).map(String::as_str).collect::<Vec<_>>();
-    if !retained.is_empty() {
-        let schemas = format!("schemas={}", serde_json::Value::from(retained));
-        scratch.psql(br"SELECT format('CREATE SCHEMA IF NOT EXISTS %I', value) FROM jsonb_array_elements_text(:'schemas'::jsonb) \gexec", &["-v", &schemas]).await?;
+fn is_sql(path: &Path) -> bool { path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")) }
+
+pub(crate) fn digest(pieces: impl IntoIterator<Item = impl AsRef<[u8]>>) -> String {
+    let digest = pieces.into_iter().fold(Hash::new(), |mut digest, piece| {
+        digest.update((piece.as_ref().len() as u64).to_be_bytes());
+        digest.update(piece);
+        digest
+    });
+    hex::encode(digest.finalize())
+}
+
+pub(crate) const fn milliseconds(duration: Duration) -> u128 { duration.as_nanos().div_ceil(Duration::from_millis(1).as_nanos()) }
+
+// --- [RECONCILIATION]
+
+impl Catalog {
+    pub(crate) const QUERY: &str = include_str!("schema/catalog.sql");
+
+    pub(crate) async fn read(connection: &mut PgConnection, reserved_schemas: &[&str], schema: Option<&str>) -> Result<Self, sqlx::Error> {
+        let mut transaction = connection.begin().await?;
+        sqlx::raw_sql("SET LOCAL search_path = ''").execute(&mut *transaction).await?;
+        let Json(catalog) = sqlx::query_scalar(Self::QUERY).bind(reserved_schemas).bind(schema).fetch_one(&mut *transaction).await?;
+        transaction.rollback().await?;
+        Ok(catalog)
     }
-    let port = scratch.port.to_string();
-    let options = [
-        "--plan-db-state",
-        "--plan-host",
-        scratch.host,
-        "--plan-port",
-        &port,
-        "--plan-db",
-        scratch.database,
-        "--plan-user",
-        scratch.user,
-        "--plan-sslmode",
-        "disable",
-        "--output-json",
-        "stdout",
-        "--no-color",
-    ];
-    let mut plans = BTreeMap::new();
-    for name in live.names.union(&desired.names) {
-        let ignored_tables = live.ignored_tables(&desired, name);
-        write_settings(target.tools, reserved_schemas, &ignored_tables).await?;
-        let native = target.pgschema("plan", name, &options, Some(scratch.password)).await?;
-        let plan = SchemaPlan::decode(name.clone(), native, ignored_tables).map_err(|source| PostgresError::Decode { tool: "pgschema", source })?;
-        plans.extend(plan.map(|plan| (name.as_str(), plan)));
+}
+
+impl Server<'_> {
+    async fn schema_changes(&self, database: &str, desired: &Catalog, allowed: &BTreeSet<HazardKind>) -> Result<Changes, PostgresError> {
+        let live = self.endpoints.with_session(database, async |connection| Ok(Catalog::read(connection, self.reserved_schemas, None).await?));
+        live.await?.changes(desired, database, allowed)
     }
-    Ok(live.order(&desired, target.database, plans, allowed_hazards)?)
-}
 
-async fn catalog<T: Tools>(session: ToolSession<'_, T>, reserved_schemas: &[&str]) -> Result<SchemaCatalog, T::Failure> {
-    let reserved = format!("reserved={}", serde_json::Value::from(reserved_schemas));
-    let answer = session.psql(include_bytes!("schema/dependencies.sql"), &["-v", &reserved]).await?;
-    Ok(decode(&answer).map_err(|source| PostgresError::Decode { tool: "psql", source })?)
-}
-
-async fn prepare<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_, T>, owner: &str) -> Result<(), T::Failure> {
-    let create = br#"\getenv owner_password PGPASSWORD
-CREATE ROLE :"owner" LOGIN PASSWORD :'owner_password';
-ALTER DATABASE :"database" OWNER TO :"owner";
-ALTER DEFAULT PRIVILEGES FOR ROLE :"owner" REVOKE EXECUTE ON ROUTINES FROM PUBLIC;
-"#;
-    scratch.psql(create, &["-v", &format!("owner={owner}"), "-v", &format!("database={}", scratch.database)]).await?;
-    let extensions = target.psql(include_bytes!("schema/extensions.sql"), &[]).await?;
-    let settings = target.psql(include_bytes!("schema/settings.sql"), &[]).await?;
-    let copied = [extensions, settings].concat();
-    if !copied.is_empty() {
-        scratch.psql(&copied, &[]).await?;
+    pub(crate) async fn compared(&self, change: DatabaseChange, (is_ready, recorded): (bool, Option<&str>)) -> Result<Option<DatabaseChange>, PostgresError> {
+        match change {
+            DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, desired: None } if is_ready => {
+                let desired = self.declared((&database, &roles.owner), &files).await?;
+                let is_current = self.schema_changes(&database, &desired, &allowed_hazards).await?.is_empty() && recorded == Some(&digest);
+                Ok((!is_current).then_some(DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, desired: Some(desired) }))
+            }
+            settled => Ok(Some(settled)),
+        }
     }
-    Ok(())
-}
 
-fn transaction(files: &[(PathBuf, Vec<u8>)], fence: &SecretString) -> Result<Vec<u8>, PostgresError> {
-    let fence = fence.expose_secret();
-    let texts =
-        files.iter().map(|(file, bytes)| core::str::from_utf8(bytes).map_err(|source| PostgresError::refused(format_args!("SQL file `{}`", file.display()), source))).collect::<Result<Vec<_>, _>>()?;
-    Ok(format!("\\restrict {fence}\nBEGIN;\n{}\nCOMMIT;\n\\unrestrict {fence}\n", texts.join("\n")).into_bytes())
-}
-
-async fn write_settings<T: Tools>(tools: &T, reserved_schemas: &[&str], ignored_tables: &[String]) -> Result<(), T::Failure> {
-    let literal = |name: &str| name.chars().flat_map(|ch| matches!(ch, '!' | '*' | '?' | '[' | ']' | '\\').then_some('\\').into_iter().chain([ch])).collect::<String>();
-    let schemas = serde_json::Value::from(reserved_schemas.iter().map(|name| literal(name)).collect::<Vec<_>>());
-    let tables = serde_json::Value::from(ignored_tables.iter().map(|name| literal(name)).collect::<Vec<_>>());
-    let text = format!("[ignore]\nschemas = {schemas}\ntables = {tables}\nprivileges = [\"*\"]\ndefault_privileges = [\"*\"]\n").replace('\u{7f}', "\\u007f");
-    tools.write(PLANNER_SETTINGS, text.as_bytes()).await
-}
-
-// --- [EXECUTION]
-
-pub async fn apply<T: Tools>(target: ToolSession<'_, T>, plans: &[SchemaPlan], lock_timeout: Duration, reserved_schemas: &[&str]) -> Result<(), InterruptedApply<T::Failure>>
-where T::Failure: core::error::Error + 'static {
-    let executable = || plans.iter().filter(|plan| plan.is_executable());
-    let wait = format!("{}ms", milliseconds(lock_timeout));
-    for (index, plan) in executable().enumerate() {
-        let applied = async {
-            write_settings(target.tools, reserved_schemas, &plan.ignored_tables).await?;
-            target.tools.write(PLAN, &plan.native).await?;
-            target.pgschema("apply", &plan.schema, &["--plan", PLAN, "--auto-approve", "--lock-timeout", &wait], None).await
+    pub(crate) async fn apply_schema<'credentials>(&self, change: &DatabaseChange, credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync)) -> Result<(), PostgresError> {
+        let DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, desired } = change else { return Ok(()) };
+        let owner = roles.owner.as_str();
+        let password = credential(owner).ok_or_else(|| PostgresError::refused(format_args!("role `{owner}`"), "has no recorded password"))?;
+        let compared;
+        let wanted = match desired {
+            Some(wanted) => wanted,
+            None => {
+                compared = Box::pin(self.declared((database, owner), files)).await?;
+                &compared
+            }
         };
-        applied.await.map_err(|source| InterruptedApply { schema: plan.schema.clone(), completed: executable().take(index).map(|prior| prior.schema.clone()).collect(), source })?;
+        let Changes { before, together, online } = self.schema_changes(database, wanted, allowed_hazards).await?;
+        let options = self.endpoints.login(owner, password, database)?.options(MAINTENANCE_SETTINGS.iter().copied());
+        let options = options.options([("lock_timeout", format!("{}ms", milliseconds(*lock_timeout))), ("check_function_bodies", "off".to_owned())]);
+        let applied = self.endpoints.opened((self.endpoints.server, options), (owner, database), async |connection| {
+            let run = async |held: &mut PgConnection, statement: &String| {
+                let ran = sqlx::raw_sql(AssertSqlSafe(statement.as_str())).execute(held).await;
+                ran.map(drop).map_err(|source| PostgresError::SchemaApply { database: database.clone(), statement: statement.clone(), source: Box::new(source.into()) })
+            };
+            for statement in &before {
+                run(connection, statement).await?;
+            }
+            let mut transaction = connection.begin().await?;
+            for statement in &together {
+                run(&mut transaction, statement).await?;
+            }
+            transaction.commit().await?;
+            for statement in &online {
+                run(connection, statement).await?;
+            }
+            Ok(())
+        });
+        applied.await?;
+        let remaining = self.schema_changes(database, wanted, allowed_hazards).await?;
+        remaining.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), format_args!("still differs from its declared schema: {remaining}")))?;
+        self.record_schema_digest(database, roles, digest).await
     }
-    Ok(())
 }
-
-const fn milliseconds(duration: Duration) -> u128 { duration.as_nanos().div_ceil(Duration::from_millis(1).as_nanos()) }

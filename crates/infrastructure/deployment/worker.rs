@@ -8,7 +8,6 @@ use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
-use sqlx::error::DatabaseError;
 use sqlx::postgres::PgConnectOptions;
 use zirbana::app::process::{Attempts, Restart, Start, Supervision};
 use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY, Scope};
@@ -16,7 +15,7 @@ use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
-use zirbana_docker::Docker;
+use zirbana_docker::{Docker, Project};
 use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::schema::{QueueWork, RelayWork, RemoteQueue, Schema};
 use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
@@ -27,13 +26,13 @@ use zirbana_placement::services::{DeliveryMode, Instance, Share, ShareKind, reso
 use zirbana_postgres::Endpoints;
 
 use crate::DeploymentError;
-use crate::containers::with_loopback;
 use crate::continuity::schedule::{self, Scheduled};
 use crate::continuity::{Backups, Database};
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
-use crate::services::postgres::{endpoints, recorded_roles};
+use crate::services::ServiceTarget;
+use crate::services::postgres::recorded_roles;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -114,13 +113,12 @@ fn historical<'record>(instances: impl IntoIterator<Item = &'record Name>, recor
 }
 
 async fn observed<'record>(
+    (docker, project): (&Docker, &Project),
     databases: impl Iterator<Item = (InstanceRecord<'record>, Vec<String>)>,
     bound: NonZero<usize>,
-    read: impl AsyncFn(InstanceRecord<'record>, Vec<String>) -> Result<Vec<(Database, RelayWork)>, DeploymentError>,
 ) -> Result<BTreeMap<Database, RelayWork>, DeploymentError> {
-    let read = &read;
-    let databases = stream::iter(databases).map(async |(stored, names)| read(stored, names).await).buffered(bound.get()).try_collect::<Vec<_>>().await?;
-    Ok(databases.into_iter().flatten().collect())
+    let read = async |(stored, names)| relay_work(ServiceTarget { docker, project, stored, bound }.postgres()?.endpoints, stored.name, names).await;
+    Ok(stream::iter(databases).map(read).buffered(bound.get()).try_collect::<Vec<_>>().await?.into_iter().flatten().collect())
 }
 
 async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<String>) -> Result<Vec<(Database, RelayWork)>, DeploymentError> {
@@ -135,7 +133,7 @@ async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<St
         match found {
             Ok(Ok(work)) => observed.extend(work.map(|work| (Database { instance: instance.clone(), name }, work))),
             Ok(Err(source)) => return Err(DeploymentError::Queues { database: name, source }),
-            Err(source) if source.query().and_then(sqlx::Error::as_database_error).and_then(DatabaseError::code).as_deref() == Some("3D000") => {}
+            Err(source) if source.code() == Some("3D000") => {}
             Err(source) => return Err(source.into()),
         }
     }
@@ -153,13 +151,14 @@ fn receiver<'held>(observed: &'held BTreeMap<Database, RelayWork>, queue: &str, 
 }
 
 pub(crate) async fn draining_receivers<'record>(
+    runtime: (&Docker, &Project),
     instances: impl IntoIterator<Item = &'record Instance> + Clone,
     record: &'record Record,
     bound: NonZero<usize>,
 ) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> {
     let declared = databases(instances.clone()).flat_map(|(database, share)| messages(&share.kind).map(move |(queue, delivery)| (database.clone(), queue, delivery))).collect::<Vec<_>>();
     let names = instances.into_iter().filter(|instance| instance.placed == ServiceEngine::Postgres).map(Instance::name);
-    let observed = &observed(historical(names, record), bound, async |stored, databases| relay_work(endpoints(stored)?, stored.name, databases).await).await?;
+    let observed = &observed(runtime, historical(names, record), bound).await?;
     let holders = declared.iter().flat_map(|(database, queue, delivery)| {
         let is_active = observed.get(database).and_then(|work| work.queues.get(queue)).is_some_and(|held| held.destination.is_none() && !held.retired);
         let holds = move |held: &QueueWork, holder: &Database| match (&held.destination, delivery) {
@@ -215,12 +214,8 @@ pub(crate) fn routes(instances: &[Instance], target: &Name) -> Result<Routes, De
 impl Routes {
     pub(crate) fn needs_engine(&self, record: &Record) -> bool { !self.bindings.is_empty() || historical(&self.postgres, record).next().is_some() }
 
-    pub(crate) async fn retain(&mut self, docker: &Docker, record: &Record, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-        let observed = observed(historical(&self.postgres, record), bound, async |stored, databases| {
-            let endpoints = endpoints(stored)?;
-            with_loopback(docker, endpoints.server, async |server| relay_work(Endpoints { server, ..endpoints }, stored.name, databases).await).await
-        })
-        .await?;
+    pub(crate) async fn retain(&mut self, runtime: (&Docker, &Project), record: &Record, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+        let observed = observed(runtime, historical(&self.postgres, record), bound).await?;
         for (source, work) in &observed {
             let outbound = work.queues.iter().filter_map(|(queue, held)| Some((queue, held.destination.as_ref().filter(|_| held.retained)?))).collect::<Vec<_>>();
             if work.local || !outbound.is_empty() {

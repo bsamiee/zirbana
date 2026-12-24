@@ -8,10 +8,9 @@ use sqlx::PgPool;
 use tokio::time::{interval, timeout};
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
-use zirbana_docker::DockerError;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::schema::comparison::{SchemaChange, SchemaObjects, is_current, reconcile};
+use zirbana_postgres::schema::installation::{SchemaChange, SchemaObjects, is_current, reconcile};
 
 use super::server::options;
 use super::worker::{Failed, on, stored};
@@ -77,15 +76,15 @@ async fn assert_orders(pool: &PgPool, expected: &[&str]) -> Result<(), sqlx::Err
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::column_behind_a_reader("SELECT FROM payments.invoice", "1us", "payments", &[], &[])]
-#[case::index_behind_a_table_lock("LOCK TABLE orders.line IN SHARE MODE", "250ms", "orders", &["payments"], &[])]
-#[case::index_behind_a_writer(WRITER, "1us", "orders", &["payments"], &[(INDEX.to_owned(), false, false)])]
+#[case::column_behind_a_reader("SELECT FROM payments.invoice", "1us", "ADD COLUMN paid", false, &[])]
+#[case::index_behind_a_table_lock("LOCK TABLE orders.line IN SHARE MODE", "250ms", "INDEX CONCURRENTLY line_sku", true, &[])]
+#[case::index_behind_a_writer(WRITER, "1us", "INDEX CONCURRENTLY line_sku", true, &[(INDEX.to_owned(), false, false)])]
 #[tokio::test]
-async fn an_expired_lock_wait_keeps_completed_schemas_and_the_next_apply_finishes(
+async fn an_expired_lock_wait_keeps_the_committed_changes_and_the_next_apply_finishes(
     #[case] blocker: &'static str,
     #[case] budget: &str,
     #[case] blocked: &str,
-    #[case] prefix: &[&str],
+    #[case] is_committed: bool,
     #[case] interrupted: &[(String, bool, bool)],
 ) -> Result<(), Box<dyn Error>> {
     let (case, pool) = shop().await?;
@@ -93,9 +92,8 @@ async fn an_expired_lock_wait_keeps_completed_schemas_and_the_next_apply_finishe
     sqlx::raw_sql(blocker).execute(&mut *holder).await?;
     let failure = timeout(BACKSTOP, apply(&case, budget)).await?.err().ok_or("apply succeeded while blocked")?.downcast::<DeploymentError>()?;
     assert_matches!(
-        *failure,
-        DeploymentError::SchemaApply { database, schema, completed, source: deref!(DeploymentError::Docker(DockerError::Exited { command, stderr, .. })) }
-            if database == DATABASE && schema == blocked && completed == prefix && command == "pgschema" && stderr.contains("(SQLSTATE 55P03)"),
+        &*failure,
+        DeploymentError::Postgres(refused @ PostgresError::SchemaApply { database, statement, .. }) if database == DATABASE && statement.contains(blocked) && refused.code() == Some("55P03"),
         "{blocker} with a {budget} lock timeout"
     );
     assert_eq!(indexes(&pool, "orders.line").await?, interrupted, "state after {blocker} interrupted apply");
@@ -105,7 +103,7 @@ async fn an_expired_lock_wait_keeps_completed_schemas_and_the_next_apply_finishe
 
     apply(&case, "3s").await?;
     let recovered = paid().fetch_one(&pool).await?;
-    assert_eq!(completed, prefix.contains(&"payments").then_some(recovered), "retry must preserve the completed column after {blocker}");
+    assert_eq!(completed, is_committed.then_some(recovered), "retry must preserve the completed column after {blocker}");
     assert_orders(&pool, &["bolt", "nut"]).await?;
     Ok(())
 }

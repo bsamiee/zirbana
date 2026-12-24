@@ -19,10 +19,12 @@ name = "postgres"
 path = "../../../tests/crates/databases/postgres/main.rs"
 
 [features]
+docker = ["dep:bollard", "dep:rand", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry", "tokio/io-util"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
 backon.workspace = true
+bollard = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
@@ -30,21 +32,25 @@ hex.workspace = true
 hmac-sha256.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-jiff-sqlx.workspace = true
 nonempty-collections.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 petgraph = { workspace = true, features = ["graphmap", "std"] }
+rand = { workspace = true, features = ["sys_rng"], optional = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["json", "postgres", "tls-rustls-aws-lc-rs"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing = { workspace = true, optional = true }
 validated.workspace = true
 walkdir.workspace = true
+zirbana-docker = { workspace = true, optional = true }
+zirbana-filesystem = { workspace = true, optional = true }
+zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -1,6 +1,6 @@
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyArrayExt};
@@ -12,7 +12,7 @@ use zirbana_object_storage::seaweedfs::Server;
 use zirbana_placement::catalog::{Generated, REGION};
 use zirbana_placement::services::{BucketPolicy, ShareKind};
 
-use super::containers::ServiceContainer;
+use super::containers::{ServiceContainer, volume};
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
 use crate::DeploymentError;
 
@@ -27,7 +27,7 @@ const READY: Ready<NonZero<u16>> = Ready::Probe { probe: Probe::Http(Http { port
 pub(super) struct Seaweedfs;
 
 impl Service for Seaweedfs {
-    fn containers(&self, ContainerRequest { mode, secrets, .. }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
+    fn containers(&self, ContainerRequest { secrets, .. }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
         let port = format!("-s3.port={PORT}");
         let command = [
             "mini",
@@ -52,7 +52,7 @@ impl Service for Seaweedfs {
             env: env.into_iter().filter_map(|(word, variable)| secrets.get(&word).map(|secret| (word, (variable, secret.clone())))).collect(),
             variables: &[("WEED_MASTER_VOLUME_GROWTH_COPY_1", "1")],
             port: PORT,
-            storage: mode.storage("/data", None),
+            storage: Some(volume("/data")),
             ready: READY,
             stop: Stop { .. },
             ..
@@ -61,18 +61,13 @@ impl Service for Seaweedfs {
 
     fn readiness(&self) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { BTreeMap::from([(PORT, READY)]) }
 
-    async fn reconcile(
-        &self,
-        target: ServiceTarget<'_>,
-        shares: ServiceShares<'_>,
-        _: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
+    async fn reconcile(&self, target: ServiceTarget<'_>, shares: ServiceShares<'_>) -> Vec<DeploymentError> {
         let wanted = shares.requests.iter().filter_map(|request| {
             let ShareKind::Bucket(BucketPolicy { public, expire, lock }) = request.share.kind else { return None };
             let expiration_days = expire.map(|days| NonZero::<u32>::try_from(days.0).unwrap_or(NonZero::<u32>::MAX));
             Some((request.share.native_name.as_str(), BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() }))
         });
-        Ok((BTreeSet::new(), reconcile_buckets(target, &wanted.collect()).await.unwrap_or_else(|failure| vec![failure])))
+        reconcile_buckets(target, &wanted.collect()).await.unwrap_or_else(|failure| vec![failure])
     }
 }
 

@@ -38,9 +38,9 @@ Issue and renew certificates. In `networking/dns` and `networking/certificates`,
 
 Apply network access grants. Derive cloud firewalls and host nftables rules in `networking/virtual-networks` and `hosts/machine`. Preserve operator access during changes. Make ingress, private links, fixed egress and provider charges visible.
 
-Change a busy database safely. In `databases/postgres/schema`, add explicit renames, per-change hazards, resumable backfills and hosted execution. Carry the current `structure.lockTimeout` into the final schema API. Reobserve interrupted DDL and explain incompatible application versions.
+Change a busy database safely. In `databases/postgres/schema`, add explicit renames, hazards approved per object, resumable backfills and a scratch database for hosted servers. Explain incompatible application versions.
 
-Recover to a selected time. Add physical backup and WAL archiving in `databases/postgres`, archive key-value stores through the `databases/valkey` snapshot, restore into a separate destination in `deployment/continuity`, verify recovery against declared targets and switch writers explicitly. Schedule rehearsals and retention locks in `storage/backup`.
+Put a recovered database into service. Expose the recovery and name exchange of `databases/postgres` through `deployment/continuity`, `cli/` and `infrastructure/mcp`. Archive key-value stores through the `databases/valkey` snapshot. Add physical backup and WAL archiving to recover to a selected time, and verify recovery against declared targets. Schedule rehearsals and retention locks in `storage/backup`.
 
 Deploy a merge from a clean runner. Split code-host operations into `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on GitHub, GitLab and Forgejo.
 
@@ -78,7 +78,7 @@ PostgreSQL. In `databases/managed-databases`, match extension versions, prerequi
 
 Extend the [named SQL queries](design/postgresql.md) available to Node and Python apps to Rust and .NET. Use `databases/postgres/statements` for catalog evidence and `definition/configuration` for each driver. Carry custom codecs, schema identity and evidence for nullability through generation. A changed signature, missing privilege or ambiguous overload must identify the app, database, file and offending expression. Cover an extension operator and an overloaded function with a custom result type. Keep the native transaction in the caller's hands.
 
-Database continuity. In `databases/postgres` and `deployment/services`, coordinate standbys, read routing, failover, logical replication and change capture. Support major upgrades, repacking, reindexing and partition retention. Report the acknowledged writes at risk for each replication mode.
+Database continuity. In `databases/postgres` and `deployment/services`, coordinate standbys, read routing, failover, logical replication and change capture. Support major upgrades, scheduled repacking and partition retention. Report the acknowledged writes at risk for each replication mode.
 
 Caches and key-value storage. In `databases/valkey` and `databases/managed-databases`, keep eviction policy separate from durable storage. Complete persistence, replication, clusters, hosted selection, transfer and recovery. Preserve key expiration and isolation.
 

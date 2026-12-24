@@ -253,7 +253,7 @@ impl<'run> LocalEnvironment<'run> {
                 let running = async {
                     let (record, mut relay) = (claim.state().contents.record.clone(), relay);
                     let ports = services.names().map(|name| Ok((name.clone(), record.stored(name)?.instance.ports.clone()))).collect::<Result<_, PlanError>>()?;
-                    relay.retain(&docker, &record, *bound).await?;
+                    relay.retain((&docker, project), &record, *bound).await?;
                     let relays = relay.start(&record).await?;
                     let launching = OptionFuture::from(
                         (*lifetime == Lifetime::Session).then(|| Box::pin(launched((&docker, &daemon, project), (document, input.as_ref()), host, resources, (claim, &record), *bound))),

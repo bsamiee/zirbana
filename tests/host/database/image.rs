@@ -11,7 +11,7 @@ use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::{ContainerSpec, Docker, Project};
 use zirbana_docker_tests::Object;
-use zirbana_placement::postgres::Installation;
+use zirbana_placement::postgres::{image, installation, parameters};
 use zirbana_registry::PinnedImage;
 
 use crate::support::endpoint::local_docker;
@@ -29,15 +29,15 @@ async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&s
 async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queries() -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
     let extensions = BTreeSet::from(["postgis", "pg_stat_statements", "pg_squeeze", "pgactive", "pg_textsearch", "pg_cron", "pgaudit", "pg_net", "pg_tle", "pg_ivm", "vchord"].map(Extension::from));
-    let installation = Installation::requested([("extensions", &extensions)]).map_err(io::Error::other)?;
-    let image = installation.image();
+    let requested = installation([("extensions", &extensions)]).map_err(io::Error::other)?;
+    let image = image(&requested);
     let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
     let server = unique("host-extensions");
     own(&docker, &[Object::Named(&server)])?;
     let project = Project::new(NAMESPACE, server.clone());
     let (offered, created, evidence) = async {
         docker.acquire(&image, None).await?;
-        let settings = installation.parameters(&BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))])).map_err(io::Error::other)?;
+        let settings = parameters(&requested, &BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))])).map_err(io::Error::other)?;
         let body = ContainerCreateBody {
             cmd: Some(iter::chain(["postgres".to_owned()], settings.into_iter().flat_map(|(name, value)| ["-c".to_owned(), format!("{name}={value}")])).collect()),
             env: Some(vec![format!("POSTGRES_PASSWORD={PASSWORD}")]),

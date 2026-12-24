@@ -50,7 +50,6 @@ petgraph = { workspace = true, features = ["std"] }
 opentelemetry.workspace = true
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
-procfs-core.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true, features = ["rustls", "json"] }
 russh.workspace = true
@@ -91,7 +90,7 @@ zirbana-placement.workspace = true
 zirbana-registry.workspace = true
 zirbana-jobs = { workspace = true, features = ["postgres"] }
 zirbana-leases.workspace = true
-zirbana-postgres = { workspace = true, features = ["opentelemetry"] }
+zirbana-postgres = { workspace = true, features = ["docker", "opentelemetry"] }
 zirbana-secret-stores = { workspace = true, features = ["doppler"] }
 zirbana-reverse-proxy.workspace = true
 zirbana-backup.workspace = true

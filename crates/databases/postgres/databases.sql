@@ -18,6 +18,9 @@ select pg_get_userbyid(d.datdba)::text as owner, shobj_description(d.oid, 'pg_da
                  from pg_db_role_setting s, unnest(s.setconfig) setting
                  where s.setdatabase = d.oid and s.setrole = r.oid and starts_with(setting, 'temp_file_limit=')
              ) observed on true) as temp_file_limits,
+       (select coalesce(jsonb_object_agg(extname, extversion), '{}') from pg_extension) as extensions,
+       coalesce(case when d.datcollversion <> pg_database_collation_actual_version(d.oid) then d.datcollversion end,
+                (select min(c.collversion) from pg_collation c where c.collversion <> pg_collation_actual_version(c.oid))) as outdated_collation,
        exists (select from objects o join pg_namespace s on s.oid = o.namespace
                where not starts_with(s.nspname, 'pg_') and s.nspname <> 'information_schema' and s.nspname <> all($2)
                  and not exists (select from extension_members e where e.classid = o.classid and e.oid = o.oid)) as has_objects

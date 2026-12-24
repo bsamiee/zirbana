@@ -16,7 +16,7 @@ use zirbana_deployment::record::Instance;
 use zirbana_docker::DockerError;
 use zirbana_placement::catalog::Generated;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::schema::hazards::HazardKind;
+use zirbana_postgres::schema::changes::HazardKind;
 
 use super::server::{login, sqlstate};
 use crate::support::services::{LocalServices, credential, deployment_failure, endpoints, shared};
@@ -209,7 +209,7 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     let failed = deployment_failure(blog().await);
     assert_matches!(
         failed,
-        Some(DeploymentError::Docker(DockerError::Exited { command, status: 3, stderr, .. })) if command == "psql" && stderr.contains("type \"nonexistent_type\" does not exist")
+        Some(DeploymentError::Postgres(PostgresError::Docker(deref!(DockerError::Exited { command, status: 3, stderr, .. })))) if command == "psql" && stderr.contains("type \"nonexistent_type\" does not exist")
     );
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let address = endpoints(&held)?;

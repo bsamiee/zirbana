@@ -29,10 +29,8 @@ let
             pg_ivm
             pg_net
             pg_partman
-            pg_repack
             pg_roaringbitmap
             pg_safeupdate
-            pg_squeeze
             pg_textsearch
             pg_tle
             pg_topn
@@ -103,21 +101,6 @@ let
         }
       )
     );
-  pgschema = (pkgs.pgschema.override { inherit postgresql; }).overrideAttrs (
-    final: previous: {
-      version = "2.0.2";
-      src = previous.src.override {
-        tag = "v${final.version}";
-        hash = "sha256-kAhwjeErE+ve7FCNAIIwLHDRSIJory3tKw5yI4TRJ4U=";
-      };
-      patches = [
-        ./pgschema-postgres-19.patch
-        ./pgschema.patch
-        ./pgschema-index-recovery.patch
-      ];
-      doCheck = false;
-    }
-  );
   pgbouncer = pkgs.pgbouncer.overrideAttrs (
     final: _: {
       version = "1.26.2";
@@ -167,7 +150,6 @@ let
           "PATH=${
             lib.makeBinPath [
               (server spatial)
-              pgschema
               pgbouncer
               pgbackrest
               pkgs.bash

@@ -4,7 +4,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortBinding};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::process::{Ready, Restart, Start, Stop, Supervision};
@@ -14,29 +14,19 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Segment};
 use zirbana_docker::containers::files::Upload;
+use zirbana_docker::containers::ports::bindings;
 use zirbana_docker::projects::Owner;
 use zirbana_docker::{ContainerSpec, Daemon, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
 use zirbana_registry::PinnedImage;
 
-use super::ServiceMode;
 use super::traefik::listeners;
 use crate::DeploymentError;
 use crate::containers::spec;
 use crate::ownership::{NAMESPACE, WorkloadLabel, unit_name};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-impl ServiceMode {
-    pub(super) fn storage(self, target: &str, fixture: Option<MountType>) -> Option<Mount> {
-        let typ = match self {
-            Self::Deployed => Some(MountType::VOLUME),
-            Self::Fixture => fixture,
-        };
-        typ.map(|kind| Mount { target: Some(target.to_owned()), typ: Some(kind), ..Mount::default() })
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct ServiceContainer {
@@ -53,12 +43,18 @@ pub(crate) struct ServiceContainer {
 }
 
 #[derive(Debug)]
+pub(crate) enum Definition {
+    Described(NEVec<ServiceContainer>),
+    Specified(NEVec<ContainerSpec>),
+}
+
+#[derive(Debug)]
 pub(crate) struct ServiceInstance<'record> {
     pub(crate) name: Name,
     pub(crate) image: PinnedImage,
     pub(crate) category: ServiceKind,
     pub(crate) engine: ServiceEngine,
-    pub(crate) containers: NEVec<ServiceContainer>,
+    pub(crate) containers: Definition,
     pub(crate) ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>,
 }
 
@@ -78,7 +74,7 @@ enum Exposure {
 struct Unit {
     alias: Name,
     exposure: Exposure,
-    container: ServiceContainer,
+    container: Either<ServiceContainer, ContainerSpec>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -95,7 +91,10 @@ pub(crate) fn specs(
         .into_iter()
         .map(|instance| {
             let ServiceInstance { name, image, category, engine, containers, ports } = instance;
-            let (units, refused): (Vec<_>, Vec<_>) = containers.into_iter().map(|container| unit(&name, category, ports, container)).partition_result();
+            let (units, refused): (Vec<_>, Vec<_>) = match containers {
+                Definition::Described(containers) => containers.into_iter().map(|container| unit(&name, category, ports, container)).partition_result(),
+                Definition::Specified(containers) => containers.into_iter().map(|spec| specified(&name, spec)).partition_result(),
+            };
             failures.extend(refused.into_iter().map(DeploymentError::from));
             (name, engine, image, units)
         })
@@ -114,7 +113,7 @@ pub(crate) fn specs(
     let fronts = units
         .iter()
         .filter_map(|&(name, unit)| match unit.exposure {
-            Exposure::Proxied(listen) => Some((name, &unit.alias, listen, unit.container.port)),
+            Exposure::Proxied(listen) => Some((name, &unit.alias, listen, unit.container.as_ref().left()?.port)),
             Exposure::Proxy | Exposure::Direct(_) => None,
         })
         .collect::<Vec<_>>();
@@ -126,6 +125,17 @@ pub(crate) fn specs(
         let (lifetime, restart, owner) = match lifetime {
             ServiceLifetime::Session { owner, durable } if !durable.contains(&project.container_name(instance)) => (Lifetime::Ephemeral, Restart::Never, Some(owner)),
             ServiceLifetime::Session { .. } | ServiceLifetime::Durable => (Lifetime::Stable, Restart::Always, None),
+        };
+        let label = || (NAMESPACE.key(WorkloadLabel::ServiceEngine), engine.to_string());
+        let project = owner.map_or_else(|| project.clone(), |owner| project.clone().owned_by(owner.clone()));
+        let container = match container {
+            Either::Left(container) => container,
+            Either::Right(ContainerSpec { body, probe, uploads, .. }) => {
+                let labels = (alias == *instance).then(label).into_iter().collect();
+                let row = Container { id: Id::try_from(alias)?, image: (), lifetime, keep: Supervision { start: Start::Manual, restart, ready: None, .. }, on: (), .. };
+                let body = ContainerCreateBody { labels: Some(labels), ..body };
+                return Ok(ContainerSpec { started: true, probe, uploads, ..spec(&project, &row, body, daemon.gateway, image, &nev![shared.clone()])? });
+            }
         };
         let ServiceContainer { name, mut command, env, variables, user, port, storage, ready, stop, mut uploads } = container;
         let (networks, bindings) = match exposure {
@@ -149,13 +159,12 @@ pub(crate) fn specs(
             env: Some(secrets.chain(variables.iter().map(|(variable, value)| format!("{variable}={value}"))).collect()),
             user: user.map(str::to_owned),
             exposed_ports: (!exposed.is_empty()).then_some(exposed),
-            labels: Some(name.is_none().then(|| (NAMESPACE.key(WorkloadLabel::ServiceEngine), engine.to_string())).into_iter().collect()),
+            labels: Some(name.is_none().then(label).into_iter().collect()),
             host_config: Some(HostConfig { mounts, port_bindings: (!port_bindings.is_empty()).then_some(port_bindings), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
         let keep = Supervision { start: Start::Manual, restart, ready: Some(ready), stop, .. };
         let row = Container { id: Id::try_from(alias)?, image: (), command: Some(command), lifetime, keep, port: Some(port), on: (), .. };
-        let project = owner.map_or_else(|| project.clone(), |owner| project.clone().owned_by(owner.clone()));
         Ok(ContainerSpec { started: true, uploads, ..spec(&project, &row, base, daemon.gateway, image, &networks)? })
     };
     let (assembled, errors): (Vec<_>, Vec<_>) = services
@@ -168,6 +177,8 @@ pub(crate) fn specs(
     DeploymentError::all(errors.into_iter().flatten()).map(|()| assembled.into_iter().flatten().collect())
 }
 
+pub(super) fn volume(target: &str) -> Mount { Mount { target: Some(target.to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() } }
+
 fn unit(instance: &Name, category: ServiceKind, ports: &BTreeMap<NonZero<u16>, NonZero<u16>>, container: ServiceContainer) -> Result<Unit, PlanError> {
     let alias = unit_name(instance, container.name).map_err(|invalid: InvalidValue| PlanError::Refused(NEVec::new(Refusal::from(invalid))))?;
     let listen = || ports.get(&container.port).copied().ok_or_else(|| PlanError::unpublished(&alias, &[container.port]));
@@ -176,5 +187,12 @@ fn unit(instance: &Name, category: ServiceKind, ports: &BTreeMap<NonZero<u16>, N
         (_, _, Routing::Proxied) => Exposure::Proxied(listen()?),
         (_, _, Routing::Direct) => Exposure::Direct(listen()?),
     };
-    Ok(Unit { alias, exposure, container })
+    Ok(Unit { alias, exposure, container: Either::Left(container) })
+}
+
+fn specified(instance: &Name, spec: ContainerSpec) -> Result<Unit, PlanError> {
+    let alias = spec.identity.parse::<Name>().map_err(|invalid: InvalidValue| PlanError::Refused(NEVec::new(Refusal::from(invalid))))?;
+    let published = bindings(spec.body.host_config.as_ref().and_then(|host| host.port_bindings.as_ref())).find_map(|(_, _, port)| port);
+    let listen = published.ok_or_else(|| PlanError::unpublished(instance, &[]))?;
+    Ok(Unit { alias, exposure: Exposure::Direct(listen), container: Either::Right(spec) })
 }

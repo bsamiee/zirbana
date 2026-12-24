@@ -25,8 +25,9 @@ use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Endpoint, Engine, Server};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
-use zirbana_placement::postgres::{EngineRole, IDLE_IN_TRANSACTION, engine_role};
+use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
+use zirbana_postgres::installation::IDLE_IN_TRANSACTION;
 use zirbana_postgres::{DatabaseSpec, Endpoints};
 use zirbana_state::records::Revision;
 
@@ -361,6 +362,7 @@ impl Cluster<'_> {
             host: &access.endpoint.host,
             server: port,
             ssl_mode: PgSslMode::Require,
+            authority: access.authority.as_deref(),
             administrator: &administrator.user,
             superuser: false,
             password: &administrator.password,
@@ -370,8 +372,8 @@ impl Cluster<'_> {
         let server = postgres::server(endpoints, bound);
         let observed = server.observe(&spec, &postgres::passwords(record)).await?;
         let planned = spec.plan(&observed, bound).map_err(|refusals| postgres::refused(&refusals, name, &requests))?;
-        let applied = server.apply(&planned.changes, &|role| record.share_secret(role, Generated::Password)).await;
-        DeploymentError::all(postgres::failures(applied))?;
+        let (_, failures) = server.apply(&planned, &|role| record.share_secret(role, Generated::Password), async |_| Vec::new()).await;
+        DeploymentError::all(failures)?;
         let held = pools.discover().try_filter(|pool| ready(pool.observed.server == cluster.identity.id)).try_collect::<Vec<_>>().await?;
         let owner = |database: &str| Uuid::new_v5(&attempt, database.as_bytes());
         let kept = |database: &str| {

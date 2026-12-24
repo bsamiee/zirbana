@@ -7,7 +7,7 @@ with recursive target as (
 ), wanted(code, kind, writer, reader) as (values
     ('d'::"char", 'DATABASE', '{CONNECT,TEMPORARY}'::text[], '{CONNECT}'::text[]),
     ('n', 'SCHEMA', '{USAGE}', '{USAGE}'),
-    ('r', 'TABLE', '{SELECT,INSERT,UPDATE,DELETE}', '{SELECT}'),
+    ('r', 'TABLE', '{SELECT,INSERT,UPDATE,DELETE,MAINTAIN}', '{SELECT}'),
     ('S', 'SEQUENCE', '{USAGE,SELECT}', '{SELECT}'),
     ('f', 'ROUTINE', '{EXECUTE}', '{}')
 ), extension_members(classid, objid) as (
@@ -17,29 +17,29 @@ with recursive target as (
 ), objects as (
     select o.*, n.nspname, (pg_identify_object(o.classid, o.oid, 0)).identity as name
     from (
-        select 'pg_database'::regclass::oid as classid, database as oid, 'd'::"char" as code, owner, (select datacl from pg_database where oid = database) as acl, null::oid as namespace from target
-        union all select 'pg_namespace'::regclass, oid, 'n', nspowner, nspacl, oid from pg_namespace
+        select 'pg_database'::regclass::oid as classid, database as oid, 'd'::"char" as code, owner, (select datacl from pg_database where oid = database) as acl, null::oid as namespace, false as is_query from target
+        union all select 'pg_namespace'::regclass, oid, 'n', nspowner, nspacl, oid, false from pg_namespace
             where nspname = 'public' or nspowner = (select owner from target) or oid not in (select extnamespace from pg_extension)
-        union all select 'pg_class'::regclass, oid, case relkind when 'S' then 'S' else 'r' end::"char", relowner, relacl, relnamespace
+        union all select 'pg_class'::regclass, oid, case relkind when 'S' then 'S' else 'r' end::"char", relowner, relacl, relnamespace, false
             from pg_class where relkind in ('r', 'p', 'v', 'm', 'f', 'S')
-        union all select 'pg_proc'::regclass, oid, 'f', proowner, proacl, pronamespace from pg_proc
+        union all select 'pg_proc'::regclass, oid, 'f', proowner, proacl, pronamespace, provolatile <> 'v' and not prosecdef from pg_proc
     ) o left join pg_namespace n on n.oid = o.namespace
     where (n.oid is null or n.nspname <> 'information_schema' and not starts_with(n.nspname, 'pg_')) and (o.classid, o.oid) not in (select classid, objid from extension_members)
-), grants(scope, command, columns, object, code, owner, acl) as (
-    select case when nspname = any($6) then 'reserved' else 'granted' end, '', '', format('%s %s', kind, name), code, owner, coalesce(acl, acldefault(lower(code::text)::"char", owner))
+), grants(scope, command, columns, object, code, is_query, owner, acl) as (
+    select case when nspname = any($6) then 'reserved' else 'granted' end, '', '', format('%s %s', kind, name), code, is_query, owner, coalesce(acl, acldefault(lower(code::text)::"char", owner))
     from objects join wanted using (code)
     union all
-    select 'reserved', '', format(' (%I)', attname), 'TABLE ' || name, code, owner, attacl
+    select 'reserved', '', format(' (%I)', attname), 'TABLE ' || name, code, false, owner, attacl
     from objects join pg_attribute on attrelid = oid where classid = 'pg_class'::regclass and attacl is not null
     union all
-    select case when s.oid = 0 then 'granted' else 'revoked' end, format('ALTER DEFAULT PRIVILEGES FOR ROLE %s%s ', t.owner_name, ' IN SCHEMA ' || s.name), '', w.kind || 'S', w.code, t.owner,
+    select case when s.oid = 0 then 'granted' else 'revoked' end, format('ALTER DEFAULT PRIVILEGES FOR ROLE %s%s ', t.owner_name, ' IN SCHEMA ' || s.name), '', w.kind || 'S', w.code, false, t.owner,
            coalesce(d.defaclacl, acldefault(lower(w.code::text)::"char", t.owner))
     from target t cross join wanted w cross join (select 0::oid as oid, null as name union all select oid, name from objects where code = 'n') s
     left join pg_default_acl d on d.defaclrole = t.owner and d.defaclobjtype = w.code and d.defaclnamespace = s.oid
     where w.code <> 'd' and (s.oid = 0 or d.oid is not null)
 ), permissions as (
     select g.*, r.part, r.name, r.oid,
-           case when g.scope <> 'granted' then '{}' when r.part = 'writer' then w.writer when r.part = 'reader' then w.reader else '{}' end as privileges
+           case when g.scope <> 'granted' then '{}' when r.part = 'writer' then w.writer when r.part = 'reader' and g.is_query then '{EXECUTE}' when r.part = 'reader' then w.reader else '{}' end as privileges
     from grants g join wanted w using (code) cross join roles r
 ), changes(priority, statement) as (
     select 0, format('ALTER ROLE %I NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', rolname) from pg_roles r

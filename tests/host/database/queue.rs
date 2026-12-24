@@ -8,7 +8,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use rstest::rstest;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{Connection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -267,7 +267,7 @@ async fn a_lease_blocks_a_move_after_receipts_expire_until_the_worker_finishes_a
 #[tokio::test]
 async fn a_receipt_keeps_its_home_after_the_job_expires_and_the_source_is_restored_from_before_the_send() -> Result<(), Box<dyn Error>> {
     let queues = Queues::new().await?;
-    let mut admin = endpoints(&queues.held)?.connect("postgres").await?;
+    let mut admin = PgConnection::connect_with(&endpoints(&queues.held)?.options("postgres")?).await?;
     sqlx::query("CREATE DATABASE api_restored TEMPLATE api_db").execute(&mut admin).await?;
     let (job, token) = queues.leased_upload().await?;
     assert!(Schema::default().complete(&queues.media.app, &lease(&job, &token)).await?, "delivery {token} of {job}");
@@ -287,7 +287,7 @@ async fn a_receipt_keeps_its_home_after_the_job_expires_and_the_source_is_restor
 async fn an_unreachable_home_stops_a_move_until_postgres_accepts_connections_again() -> Result<(), Box<dyn Error>> {
     let queues = Queues::new().await?;
     let neighbor = queues.archive.send("archive_copies", 43).await?;
-    let mut admin = endpoints(&queues.held)?.connect("postgres").await?;
+    let mut admin = PgConnection::connect_with(&endpoints(&queues.held)?.options("postgres")?).await?;
     let before = queues.rows().await?;
     sqlx::query("ALTER DATABASE media_db ALLOW_CONNECTIONS false").execute(&mut admin).await?;
     let outcome = place(&queues.case, Some(("archive", "db"))).await;

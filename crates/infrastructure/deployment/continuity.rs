@@ -8,7 +8,6 @@ use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
-use tokio::time::Instant;
 use uuid::Uuid;
 use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::errors::Site;
@@ -21,7 +20,7 @@ use zirbana_backup::{Archive, ArchiveFormat, Repository, Subject};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
-use zirbana_postgres::backup::VerifiedRestore;
+use zirbana_postgres::backup::{Snapshot, VerifiedRestore};
 use zirbana_state::records::Revision;
 
 use crate::DeploymentError;
@@ -37,8 +36,6 @@ use crate::state::Claim;
 
 pub(super) mod postgres;
 pub mod schedule;
-
-pub use self::postgres::Metadata;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -117,8 +114,7 @@ impl Database {
 #[serde(rename_all = "camelCase")]
 pub struct Recovery {
     pub database: Database,
-    #[serde(flatten)]
-    pub source: Metadata,
+    pub source: Snapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,7 +124,7 @@ pub struct Recovery {
 
 impl fmt::Display for Recovery {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "Restored `{}` as captured on cluster {} at {}", self.database, self.source.source_system, self.source.captured)?;
+        write!(formatter, "Restored `{}` as captured on cluster {} at {}", self.database, self.source.system, self.source.captured)?;
         if let Some(archive) = &self.archive {
             write!(formatter, " from archive {archive}")?;
         }
@@ -170,7 +166,7 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
 
 async fn saved(
     Coverage { databases, excluded }: Coverage,
-    storage: &Repository<Metadata>,
+    storage: &Repository<Snapshot>,
     schedule: Option<BackupSchedule>,
     bound: NonZero<usize>,
     mut save: impl AsyncFnMut(&Database) -> Result<Archive, DeploymentError>,
@@ -190,7 +186,7 @@ async fn saved(
     Ok(report)
 }
 
-async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Metadata>, database: &Database, claim: &Claim) -> Result<Archive, DeploymentError> {
+async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snapshot>, database: &Database, claim: &Claim) -> Result<Archive, DeploymentError> {
     let subject = database.subject();
     let target = OperationTarget::Backup { instance: database.instance.clone(), database: database.name.clone() };
     let pending = claim.state().journal().unsettled_for(&target, OperationAction::Backup).map(|(id, operation)| (id.clone(), operation.request()));
@@ -206,7 +202,7 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Metad
             OptionFuture::from(pending.as_ref().map(|_| claim.intend(&operation, Timestamp::now(), owner.clone()))).await.transpose()?;
             let docker = operator.docker(machine.as_ref(), &claim.state()).await?;
             let service = ServiceTarget { docker: &docker, project: &operator.project, stored, bound: run.parallel };
-            archive(service, storage, database, run.deadline(), async || match pending {
+            archive(service, storage, database, async || match pending {
                 Some((_, id)) => {
                     claim.require_current().await?;
                     storage.discard_unfinished(&subject, |upload, _| upload == id).await?;
@@ -221,15 +217,9 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Metad
     Ok(archive)
 }
 
-async fn archive(
-    service: ServiceTarget<'_>,
-    storage: &Repository<Metadata>,
-    database: &Database,
-    deadline: Option<Instant>,
-    request: impl AsyncFnOnce() -> Result<Uuid, DeploymentError>,
-) -> Result<Archive, DeploymentError> {
-    let (captured, file) = Box::pin(postgres::capture(service, &database.name, deadline)).await?;
-    captured.portable()?;
+async fn archive(service: ServiceTarget<'_>, storage: &Repository<Snapshot>, database: &Database, request: impl AsyncFnOnce() -> Result<Uuid, DeploymentError>) -> Result<Archive, DeploymentError> {
+    let (captured, file) = Box::pin(postgres::capture(service, &database.name)).await?;
+    postgres::portable(&captured)?;
     Ok(storage.save(&database.subject(), request().await?, &captured, file.path(), None).await?)
 }
 
@@ -265,12 +255,12 @@ fn exclusion(instance: &Instance<impl ServicePlacement>, share: &Share) -> Optio
     Some(Exclusion { resource: share.owner.clone(), instance: instance.name().clone(), reason })
 }
 
-async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository<Metadata>, DeploymentError> {
+async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository<Snapshot>, DeploymentError> {
     let backups = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no backup destination"))?;
     repository((&operator.document.backend, named.id.name()), &backups.store, &operator.accounts).await
 }
 
-async fn repository((backend, environment): (&Name, &Name), bucket: &Store, accounts: &Accounts) -> Result<Repository<Metadata>, DeploymentError> {
+async fn repository((backend, environment): (&Name, &Name), bucket: &Store, accounts: &Accounts) -> Result<Repository<Snapshot>, DeploymentError> {
     Ok(Repository::new(accounts.bucket_storage(bucket).await?, bucket.name().to_owned(), format!("{backend}/{environment}/backups/"), FORMAT))
 }
 
@@ -290,8 +280,8 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
         let docker = operator.docker(machine, &state).await?;
         let file = NamedTempFile::new()?;
         let source = storage.open(&subject, id, file.reopen()?).await?;
-        source.portable()?;
-        let restored = postgres::restore(&docker, database, &source, &file, run.deadline(), operator.registries()).await?;
+        postgres::portable(&source)?;
+        let restored = Box::pin(postgres::restore(&docker, &source, &file, operator.registries())).await?;
         Ok(Recovery { database: database.clone(), source, archive: Some(id), machine: machine.cloned(), restored })
     })
     .await
@@ -309,8 +299,8 @@ pub async fn recover(run: &Run, document: &Document, target: &Target, host: &Hos
         let machine = operator.machine_of(&database.instance, &state)?;
         let docker = operator.docker(machine, &state).await?;
         let service = ServiceTarget { docker: &docker, project: &operator.project, stored: state.contents.record.stored(&database.instance)?, bound: run.parallel };
-        let (source, file) = Box::pin(postgres::capture(service, &database.name, run.deadline())).await?;
-        let restored = postgres::restore(&docker, &database, &source, &file, run.deadline(), operator.registries()).await?;
+        let (source, file) = Box::pin(postgres::capture(service, &database.name)).await?;
+        let restored = Box::pin(postgres::restore(&docker, &source, &file, operator.registries())).await?;
         Ok(Recovery { database, source, archive: None, machine: machine.cloned(), restored })
     })
     .await

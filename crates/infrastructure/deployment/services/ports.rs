@@ -9,10 +9,11 @@ use zirbana::names::Name;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::PlanError;
-use zirbana_placement::postgres::Installation;
+use zirbana_postgres::installation::Installation;
+use zirbana_postgres::{PostgresError, docker};
 
-use super::postgres::configuration::Reload;
-use super::postgres::tools::system;
+use super::ServiceTarget;
+use super::postgres::InstalledServer;
 use crate::record::{Record, created};
 use crate::{DeploymentError, RecordError};
 
@@ -27,7 +28,7 @@ pub(crate) struct Volume {
 #[derive(Default)]
 pub(crate) struct Operations {
     pub(crate) plan: Plan,
-    pub(crate) reloads: Vec<Reload>,
+    pub(crate) servers: Vec<(Name, InstalledServer)>,
     pub(crate) volumes: Vec<Volume>,
 }
 
@@ -42,9 +43,15 @@ pub(crate) async fn apply_with_ports(
     mut prepare: impl AsyncFnMut(&Docker, &Daemon, &BTreeSet<NonZero<u16>>, Record) -> Result<(Record, Operations), DeploymentError>,
 ) -> Result<(Record, Vec<DeploymentError>), DeploymentError> {
     loop {
-        let (mut next, Operations { plan, reloads, volumes }) = prepare(docker, daemon, &refused, record).await?;
+        let (mut next, Operations { plan, servers, volumes }) = prepare(docker, daemon, &refused, record).await?;
         let mut failed = match docker.apply_plan(project, plan, bound).await {
-            Ok(_) => stream::iter(reloads).map(async |reload| reload.apply(docker).await).buffered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await,
+            Ok(_) => {
+                let reloading = stream::iter(&servers).map(async |(instance, installed)| {
+                    let server = ServiceTarget { docker, project, stored: next.stored(instance)?, bound }.postgres()?;
+                    Ok::<_, DeploymentError>(server.reload(&installed.configuration()).await?)
+                });
+                reloading.buffered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await
+            }
             Err(errors) => {
                 let pending = services.iter().filter_map(|instance| next.instances.get(instance)).flat_map(|instance| instance.ports.values()).collect::<BTreeSet<_>>();
                 let occupied = errors
@@ -80,7 +87,12 @@ async fn record_volumes(docker: &Docker, record: &mut Record, volumes: Vec<Volum
                 observed => observed?,
             };
             stored.volume_conflict(&unit, Some(&observed)).map_or(Ok(()), |reason| Err(RecordError::Retained(NEVec::new(reason))))?;
-            let cluster = OptionFuture::from(postgres.as_ref().map(|_| system(docker, &unit, stored.system_identifier))).await.transpose();
+            let cluster = OptionFuture::from(postgres.as_ref().map(async |_| {
+                let found = docker::identity(docker, &unit, "postgres").await?.system;
+                stored.system_identifier.filter(|&expected| expected != found).map_or(Ok(found), |expected| Err(PostgresError::ClusterMismatch { expected, found }))
+            }))
+            .await
+            .transpose();
             Ok::<_, DeploymentError>(Some((instance, created(&observed), postgres, cluster)))
         })
         .buffered(bound.get())

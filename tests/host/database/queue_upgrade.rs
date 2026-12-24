@@ -1,6 +1,6 @@
 use core::assert_matches;
 use core::error::Error;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use serde_json::{Value, json};
@@ -12,8 +12,8 @@ use zirbana_jobs::postgres::schema::{Definition, Privileges, Schema};
 use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role};
-use zirbana_postgres::roles::privileges::SchemaGrant;
-use zirbana_postgres::schema::comparison::{SchemaChange, reconcile};
+use zirbana_postgres::roles::privileges::{SchemaGrant, grant_schema};
+use zirbana_postgres::schema::installation::{SchemaChange, reconcile};
 
 use super::server::{login, sqlstate};
 use crate::support::services::{LocalServices, credential, deployment_failure, endpoints, shared};
@@ -110,7 +110,8 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     assert_eq!(reconcile(&mut owner, &previous.schema_objects()).await?, SchemaChange::Repaired, "install the previous declaration");
     owner.close().await?;
     let Privileges { tables, sequences, routines } = Privileges::WORKER;
-    SchemaGrant { schema: "jobs", tables, sequences, routines }.grant(&mut admin, DATABASE, DATABASE).await?;
+    let granted = BTreeMap::from([(DATABASE, SchemaGrant { tables, sequences, routines }), (PRODUCER, SchemaGrant { tables: &[], sequences: &[], routines: Privileges::PRODUCER.routines })]);
+    grant_schema(&mut admin, "jobs", "zirbana", (&granted, &[])).await?;
     sqlx::raw_sql(REFUSE_COMPLETING_GRANT).execute(&mut admin).await?;
 
     let (mut worker, mut producer) = (open(DATABASE).await?, open(PRODUCER).await?);

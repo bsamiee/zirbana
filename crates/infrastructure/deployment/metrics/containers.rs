@@ -5,28 +5,27 @@ use std::io;
 use bollard::models::{ContainerSummary, ExecConfig};
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
-use itertools::{Either, Itertools};
+use itertools::Either;
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use serde::{Serialize, Serializer};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 use zirbana::reference::ProcessReference;
-use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::statistics::ContainerUsage;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, ServiceEngine};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::{POOLER, POOLER_PORT};
-use zirbana_postgres::pgbouncer::{self, PoolerSample};
+use zirbana_postgres::pgbouncer::PoolerSample;
 use zirbana_postgres::statistics::ServerSample as PostgresSample;
 use zirbana_valkey::ServerSample as ValkeySample;
 
 use super::Sampling;
 use crate::DeploymentError;
-use crate::containers::with_loopback;
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::record::{InstanceRecord, Record};
 use crate::report::outcomes::ErrorReport;
+use crate::services::ServiceTarget;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,7 +67,7 @@ impl ContainerSamples {
             .into_iter()
             .flat_map(|record| &record.instances)
             .filter(|(_, instance)| instance.postgres.is_some() || instance.ports.contains_key(&POOLER_PORT))
-            .filter_map(|(name, instance)| Some((unit(project, name, Some(POOLER)).ok()?, InstanceRecord { name, instance })))
+            .filter_map(|(name, instance)| Some((unit(project, name, Some(POOLER)).ok()?, ServiceTarget { docker, project, stored: InstanceRecord { name, instance }, bound: sampling.parallel })))
             .collect::<BTreeMap<_, _>>();
         let sampled = stream::iter(held.into_iter().filter(|container| project.runs_currently(container)))
             .map(|container| read(docker, container, &pools, sampling))
@@ -109,9 +108,9 @@ impl fmt::Display for ContainerSamples {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<String, InstanceRecord<'_>>, sampling: &Sampling) -> (Option<(String, ContainerSample)>, Vec<SampleFailure>) {
+async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<String, ServiceTarget<'_>>, sampling: &Sampling) -> (Option<(String, ContainerSample)>, Vec<SampleFailure>) {
     let names = container.names.iter().flatten().map(|raw| raw.trim_start_matches('/')).collect::<Vec<_>>();
-    let pool = names.iter().find_map(|name| pools.get(*name).map(|stored| (*name, *stored)));
+    let pool = names.iter().find_map(|name| pools.get(*name).map(|target| (*name, *target)));
     let name = pool.map(|(name, _)| name).or_else(|| names.first().copied()).map(str::to_owned);
     let Some(id) = container.id.as_ref().filter(|id| !id.is_empty()) else {
         let subject = name.unwrap_or_else(|| "an unnamed container".to_owned());
@@ -131,17 +130,18 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     let server = OptionFuture::from(selected.map(async |engine| {
         let sampled = async {
             match engine {
-                ServiceEngine::Postgres => postgres(docker, id).await.map(Either::Left),
+                ServiceEngine::Postgres => Ok(Either::Left(zirbana_postgres::docker::sample(docker, id).await?)),
                 _ => valkey(docker, id, engine).await.map(Either::Right),
             }
         };
         sampling.within("sample the service", sampled).await.map_err(|error| failure(&engine.to_string(), error))
     }));
     let pooler = OptionFuture::from(
-        pool.filter(|_| running).map(async |(_, stored)| sampling.within("sample PgBouncer", pool_sample(docker, stored)).await.map(Box::new).map_err(|error| failure("PgBouncer", error))),
+        pool.filter(|_| running)
+            .map(async |(_, target)| sampling.within("sample PgBouncer", pool_sample(target)).await.map(|sample| sample.map(Box::new)).map_err(|error| failure("PgBouncer", error))),
     );
     let (status, server, pooler) = tokio::join!(docker.statistics(id, None, sampling.deadline()), server, pooler);
-    let (server, pooler) = (server.transpose(), pooler.transpose());
+    let (server, pooler) = (server.transpose(), pooler.transpose().map(Option::flatten));
     let mut failures = Vec::new();
     let mut answered = |failed| failures.push(failed);
     let application = application.unwrap_or_else(|failed| {
@@ -162,22 +162,14 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     (Some((id.clone(), ContainerSample { name, application, postgres, redis, pooler, status })), failures)
 }
 
-async fn postgres(docker: &Docker, id: &str) -> Result<PostgresSample, DeploymentError> {
-    let command = ["psql", "-XqAt", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"];
-    let options = ExecConfig { cmd: Some(command.map(str::to_owned).into()), ..ExecConfig::default() };
-    let output = docker.capture(id, options, Some(PostgresSample::QUERY.as_bytes()), Limits { .. }).await?;
-    Ok(PostgresSample::from_json(&output.success(id, command.iter().join(" "))?).map_err(io::Error::other)?)
-}
-
 async fn valkey(docker: &Docker, id: &str, engine: ServiceEngine) -> Result<ValkeySample, DeploymentError> {
     let command = [format!("{engine}-cli"), "-e".to_owned(), "--raw".to_owned(), "INFO".to_owned(), "ALL".to_owned()];
     let output = docker.output(id, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
     Ok(ValkeySample::from_info(core::str::from_utf8(&output).map_err(io::Error::other)?, Timestamp::now()))
 }
 
-async fn pool_sample(docker: &Docker, stored: InstanceRecord<'_>) -> Result<PoolerSample, DeploymentError> {
-    let password = stored.secret(Generated::Password)?;
-    with_loopback(docker, stored.port(POOLER_PORT)?, async |port| Ok(pgbouncer::with_session(port, password, async |connection| PoolerSample::observe(connection).await).await?)).await
+async fn pool_sample(target: ServiceTarget<'_>) -> Result<Option<PoolerSample>, DeploymentError> {
+    Ok(target.postgres()?.endpoints.with_pooler(async |connection| PoolerSample::observe(connection).await).await?)
 }
 
 #[expect(clippy::ref_option, reason = "serde hands each field to its serializer by reference")]

@@ -12,6 +12,7 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::Instance;
+use zirbana_postgres::docker::{Identity, identity};
 use zirbana_state::records::Revision;
 
 use super::{image, task};
@@ -19,7 +20,6 @@ use crate::DeploymentError;
 use crate::journal::{DatabaseIdentity, NativeReceipt, Operation, OperationAction, OperationId, OperationTarget};
 use crate::record::Record;
 use crate::services::Services;
-use crate::services::postgres::tools;
 use crate::state::{Claim, Snapshot};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -178,7 +178,8 @@ fn latest_tasks(entry: &Operation, instance: &Name) -> Result<Option<BTreeSet<Pr
 
 pub(crate) async fn database_identity(docker: &Docker, project: &Project, instance: &Name, database: &str) -> Result<DatabaseIdentity, DeploymentError> {
     let unit = crate::ownership::unit(project, instance, None)?;
-    tools::database_identity(docker, &unit, database).await
+    let Identity { system: cluster, oid } = identity(docker, &unit, database).await?;
+    Ok(DatabaseIdentity { cluster, oid })
 }
 
 pub(crate) fn check_cluster(record: &Record, instance: &Name, native_name: &str, database: DatabaseIdentity) -> Result<(), DeploymentError> {

@@ -1,13 +1,18 @@
 use core::fmt::Display;
-use core::time::Duration;
 use std::error::Report;
 use std::io;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use serde::Deserialize;
+use sqlx::postgres::PgDatabaseError;
+#[cfg(feature = "docker")]
+use zirbana_docker::DockerError;
 
 use crate::backup::InventoryDifference;
-use crate::schema::hazards::Hazard;
+use crate::databases::DatabaseRefusal;
+use crate::schema::changes::Hazard;
+use crate::statements::DescribeError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -15,28 +20,38 @@ use crate::schema::hazards::Hazard;
 pub enum PostgresError {
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Independent(NEVec<Self>),
-    #[error("`PGOPTIONS` is set, and its settings would reach every administration session")]
-    SessionOptions,
     #[error("PostgreSQL {subject} {reason}")]
     Refused { subject: String, reason: String },
+    #[error("PostgreSQL runs cluster {found} in place of the recorded cluster {expected}")]
+    ClusterMismatch { expected: u64, found: u64 },
+    #[error(transparent)]
+    Database(#[from] DatabaseRefusal),
+    #[error(transparent)]
+    Statement(#[from] DescribeError),
     #[error("schema `{schema}` already exists without the installation identity required by this declaration")]
     UnmanagedSchema { schema: String },
     #[error("schema `{schema}` differs from this installation. Reconcile it explicitly as the schema owner")]
     SchemaChanged { schema: String },
     #[error("database `{database}` requires approval of {}", hazards.iter().format(", "))]
     Hazards { database: String, hazards: NEVec<Hazard> },
+    #[error("could not change the schema of database {database} with `{statement}`")]
+    SchemaApply { database: String, statement: String, source: Box<Self> },
     #[error("PostgreSQL's session of `{role}` on database `{database}` failed")]
     Session { role: String, database: String, source: Box<sqlx::Error> },
     #[error(transparent)]
     Query(Box<sqlx::Error>),
-    #[error("PostgreSQL did not load its configuration file within {0:?}")]
-    NotLoaded(Duration),
     #[error("could not decode the answer of {tool}")]
     Decode { tool: &'static str, source: serde_path_to_error::Error<serde_json::Error> },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("{}", _0.iter().format("\n"))]
     Restore(NEVec<InventoryDifference>),
+    #[cfg(feature = "docker")]
+    #[error(transparent)]
+    Docker(Box<DockerError>),
+    #[cfg(feature = "docker")]
+    #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
+    Cleanup { source: Box<Self>, cleanup: Box<Self> },
 }
 
 impl PostgresError {
@@ -62,9 +77,42 @@ impl PostgresError {
         match self {
             Self::Independent(failures) => failures.first().query(),
             Self::Session { source, .. } | Self::Query(source) => Some(source),
+            Self::SchemaApply { source, .. } => source.query(),
             _ => None,
         }
     }
+
+    pub(crate) fn decode<'answer, T: Deserialize<'answer>>(tool: &'static str, answer: &'answer [u8]) -> Result<T, Self> {
+        let mut json = serde_json::Deserializer::from_slice(answer);
+        let mut track = serde_path_to_error::Track::new();
+        let value = T::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).map_err(|source| serde_path_to_error::Error::new(track.path(), source));
+        let complete = value.and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)));
+        complete.map_err(|source| Self::Decode { tool, source })
+    }
+
+    pub(crate) fn answer(&self) -> Option<&PgDatabaseError> { self.query()?.as_database_error()?.try_downcast_ref() }
+
+    #[must_use]
+    pub fn code(&self) -> Option<&str> { self.answer().map(PgDatabaseError::code) }
+
+    #[cfg(feature = "docker")]
+    pub(crate) fn cleaned<T>(outcome: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
+        match (outcome, cleanup) {
+            (outcome, Ok(())) => outcome,
+            (Ok(_), Err(cleanup)) => Err(cleanup),
+            (Err(source), Err(cleanup)) => Err(Self::Cleanup { source: Box::new(source), cleanup: Box::new(cleanup) }),
+        }
+    }
+}
+
+#[cfg(feature = "docker")]
+impl From<DockerError> for PostgresError {
+    fn from(source: DockerError) -> Self { Self::Docker(Box::new(source)) }
+}
+
+#[cfg(feature = "docker")]
+impl From<NEVec<DockerError>> for PostgresError {
+    fn from(failures: NEVec<DockerError>) -> Self { Self::independent(failures.into_nonempty_iter().map(Self::from).collect()) }
 }
 
 impl From<sqlx::Error> for PostgresError {

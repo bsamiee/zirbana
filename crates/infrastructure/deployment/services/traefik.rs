@@ -48,14 +48,9 @@ impl Service for Traefik {
 
     fn readiness(&self) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { BTreeMap::from([(PING_PORT, READY)]) }
 
-    async fn reconcile(
-        &self,
-        target: ServiceTarget<'_>,
-        shares: ServiceShares<'_>,
-        _: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
+    async fn reconcile(&self, target: ServiceTarget<'_>, shares: ServiceShares<'_>) -> Vec<DeploymentError> {
         let buckets = shares.overwritable.iter().map(|(front, bucket)| (front, bucket.as_str()));
-        Ok((BTreeSet::new(), load_buckets(target, overwritable(buckets)).await.err().into_iter().collect()))
+        load_buckets(target, overwritable(buckets)).await.err().into_iter().collect()
     }
 }
 
@@ -93,13 +88,13 @@ fn bucket_route(front: &Name, bucket: &str) -> (String, Router) {
     (format!("{front}{BUCKET}{bucket}"), router)
 }
 
-fn serving(target: ServiceTarget<'_>) -> Result<Proxy<ProxyContainer<'_>>, DeploymentError> {
-    let host = ProxyContainer { docker: target.docker, container: target.container(None)? };
-    Ok(Proxy { host, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() })
+fn serving(target: ServiceTarget<'_>) -> Proxy<ProxyContainer<'_>> {
+    let host = ProxyContainer { docker: target.docker, container: target.container() };
+    Proxy { host, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() }
 }
 
 pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DeploymentError> {
-    let proxy = serving(target)?;
+    let proxy = serving(target);
     let (held, active) = (proxy.installed(BUCKETS).await?, proxy.loaded().await?);
     let recorded = held.filter(|held| active.has(held, |id, _| id.contains(BUCKET))).unwrap_or_default();
     let retained = desired.iter().filter_map(|entry| {
@@ -112,5 +107,5 @@ pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: 
 }
 
 async fn load_buckets(target: ServiceTarget<'_>, wanted: Routes) -> Result<(), DeploymentError> {
-    serving(target)?.install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await
+    serving(target).install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await
 }

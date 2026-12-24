@@ -9,7 +9,7 @@ use zirbana_placement::catalog::{Generated, ServiceEngine, memory_limit};
 use zirbana_valkey::Server;
 use zirbana_valkey::container::{DATA, Engine, PORT, ServerConfig, Storage};
 
-use super::containers::ServiceContainer;
+use super::containers::{ServiceContainer, volume};
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
 use crate::{DeploymentError, RecordError};
 
@@ -18,7 +18,7 @@ use crate::{DeploymentError, RecordError};
 pub(super) struct Valkey(pub(super) Engine);
 
 impl Service for Valkey {
-    fn containers(&self, ContainerRequest { mode, category, secrets, .. }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
+    fn containers(&self, ContainerRequest { category, secrets }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
         let password = &secrets[&Generated::Password];
         let storage = match category {
             ServiceKind::KeyValue => Storage::Durable,
@@ -29,7 +29,7 @@ impl Service for Valkey {
             command: server.command(),
             env: BTreeMap::from([(Generated::Password, (Engine::PASSWORD_VARIABLE, password.clone()))]),
             port: PORT,
-            storage: mode.storage(DATA, None),
+            storage: Some(volume(DATA)),
             ready: self.ready(),
             stop: Stop { .. },
             uploads: vec![server.users()],
@@ -39,14 +39,9 @@ impl Service for Valkey {
 
     fn readiness(&self) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { BTreeMap::from([(PORT, self.ready())]) }
 
-    async fn reconcile(
-        &self,
-        target: ServiceTarget<'_>,
-        shares: ServiceShares<'_>,
-        _: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DeploymentError>), DeploymentError> {
+    async fn reconcile(&self, target: ServiceTarget<'_>, shares: ServiceShares<'_>) -> Vec<DeploymentError> {
         let wanted = shares.requests.iter().map(|request| request.share.native_name.as_str()).collect();
-        Ok((BTreeSet::new(), reconcile_users(target, &wanted).await.unwrap_or_else(|failure| vec![failure])))
+        reconcile_users(target, &wanted).await.unwrap_or_else(|failure| vec![failure])
     }
 }
 

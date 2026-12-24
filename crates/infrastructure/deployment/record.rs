@@ -24,7 +24,7 @@ use zirbana::route::Route;
 use zirbana_accounts::Submission;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
-use zirbana_placement::postgres::Installation;
+use zirbana_postgres::installation::Installation;
 
 use crate::RecordError;
 use crate::journal::{Journal, OperationId, OperationTarget};

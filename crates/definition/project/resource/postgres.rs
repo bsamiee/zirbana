@@ -4,7 +4,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use schemars::{JsonSchema, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_untagged::UntaggedEnumVisitor;
@@ -186,15 +185,11 @@ pub struct InvalidSetting {
     pub reason: Cow<'static, str>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{}", _0.iter().format(", "))]
-pub struct InvalidSettings(pub NEVec<InvalidSetting>);
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = InvalidSetting> {
     const OWNED: &[&str] =
-        &["port", "listen_addresses", "unix_socket_directories", "data_directory", "config_file", "hba_file", "ident_file", "include", "include_if_exists", "include_dir", "zirbana.revision"];
+        &["port", "listen_addresses", "unix_socket_directories", "data_directory", "config_file", "hba_file", "ident_file", "include", "include_if_exists", "include_dir", "configuration.revision"];
     let is_identifier = |segment: &str| segment.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_') && segment.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_');
     let spelled = settings.keys().map(|name| name.to_ascii_lowercase()).counts();
     settings

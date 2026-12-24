@@ -90,11 +90,10 @@ impl DeploymentError {
             | Self::Terminal(TerminalError { source, .. })
             | Self::Checkout(CheckoutError::Record { source, .. })
             | Self::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
-            | Self::Machine(MachineError::Io(source))
-            | Self::Postgres(PostgresError::Io(source)) => source.into(),
+            | Self::Machine(MachineError::Io(source)) => source.into(),
+            Self::Postgres(source) => postgres(source),
             Self::Failed(errors) => most(errors.iter().map(Self::class)),
-            Self::At { source, .. } | Self::Cleanup { source, .. } | Self::QueryFiles { source, .. } | Self::SchemaApply { source, .. } | Self::Checkout(CheckoutError::Cleanup { source, .. }) =>
-                source.class(),
+            Self::At { source, .. } | Self::Cleanup { source, .. } | Self::QueryFiles { source, .. } | Self::Checkout(CheckoutError::Cleanup { source, .. }) => source.class(),
             Self::Definition(error) => match error.as_ref() {
                 DefinitionError::Read(source) | DefinitionError::Workspace(source) => source.into(),
                 DefinitionError::Start { .. } => FailureClass::Unavailable,
@@ -105,9 +104,7 @@ impl DeploymentError {
             Self::Store(error) => state(error),
             Self::Repository(RepositoryError::Storage(source)) => provider(source),
             Self::Configuration(ProjectError::Unread { source, .. }) => source.as_ref().into(),
-            Self::Telemetry(StoreError::Query(_))
-            | Self::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
-            | Self::Image(BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. }) => FailureClass::Refused,
+            Self::Telemetry(StoreError::Query(_)) | Self::Image(BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. }) => FailureClass::Refused,
             Self::Docker(source) => docker(source),
             Self::Registry(source) => registry(source),
             Self::Account(error) => account(error),
@@ -122,10 +119,8 @@ impl DeploymentError {
             Self::Encode(_) | Self::Undrawn { .. } => FailureClass::Defect,
             Self::Checkout(CheckoutError::Volumes { .. })
             | Self::Configuration(ProjectError::Unavailable { .. })
-            | Self::DescribeStatement(zirbana_postgres::statements::DescribeError::Unavailable { .. })
             | Self::Device(_)
             | Self::DockerPreparation(_)
-            | Self::FixtureConnection
             | Self::Image(_)
             | Self::Lima(_)
             | Self::Machine(_)
@@ -134,7 +129,6 @@ impl DeploymentError {
             | Self::IncompleteBackup
             | Self::MissingReceiver { .. }
             | Self::PartialPlan(_)
-            | Self::Postgres(_)
             | Self::Private(_)
             | Self::Queues { .. }
             | Self::Regroup
@@ -221,6 +215,21 @@ fn docker(error: &DockerError) -> FailureClass {
         | DockerError::Exited { .. }
         | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
         DockerError::Encode(_) => FailureClass::Defect,
+        _ => FailureClass::Unavailable,
+    }
+}
+
+fn postgres(error: &PostgresError) -> FailureClass {
+    match error {
+        PostgresError::Independent(errors) => most(errors.iter().map(postgres)),
+        PostgresError::Cleanup { source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
+        PostgresError::Docker(source) => docker(source),
+        PostgresError::Io(source) => source.into(),
+        PostgresError::Database(_)
+        | PostgresError::Hazards { .. }
+        | PostgresError::Refused { .. }
+        | PostgresError::Restore(_)
+        | PostgresError::Statement(zirbana_postgres::statements::DescribeError::Rejected { .. }) => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }

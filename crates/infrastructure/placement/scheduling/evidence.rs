@@ -7,9 +7,9 @@ use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana_postgres::installation::Installation;
 
 use crate::errors::PlacementConflict;
-use crate::postgres::Installation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

@@ -81,6 +81,8 @@ impl ServerSample {
             database("postgresql.deadlocks", "{deadlock}", |held| held.deadlocks, Counter),
             database("postgresql.temp.io", "By", |held| held.temp_bytes, Counter),
             database("postgresql.database.transaction_age", "{transaction}", |held| held.transaction_age, Gauge),
+            database("postgresql.database.multixact_age", "{multixact}", |held| held.multixact_age, Gauge),
+            database("postgresql.db_size", "By", |held| held.size_bytes, UpDownCounter),
             delay.metric(delays, Gauge),
             lag.metric(lags.collect(), Gauge),
             states("postgresql.wal_sender.count", "{process}", "postgresql.wal_sender.state", senders.into_iter().map(|(state, count)| (state, count as u64)).collect()),

@@ -91,7 +91,7 @@ Instances with `serves` select requests from listed apps and stand-alone named q
 
 - Self-hosted instances use the pinned major version of their engine from `images.toml`
 - Hosted placement passes an explicit `major` to the provider
-- `extensions.toml` names the PostgreSQL extensions that need a preloaded library, a background worker or the spatial image
+- `postgres` chooses the image and server parameters for the extensions its databases request, through `zirbana_postgres::installation`
 - `shared_preload_libraries` and `output_plugin_libraries` settings list plain names, and extensions add their own
 - AWS bucket name reservations apply to the Amazon S3 global namespace
 - `connection::Bindings` resolves each app request to its connection values

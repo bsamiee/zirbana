@@ -1,98 +1,42 @@
-use bollard::query_parameters::InspectImageOptions;
-use jiff::Timestamp;
 use oci_spec::distribution::Reference;
-use rand::rand_core::UnwrapErr;
-use rand::rngs::SysRng;
-use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
-use tokio::time::Instant;
 use zirbana_docker::{Docker, DockerError};
-use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Generated;
-use zirbana_placement::postgres::PORT;
-use zirbana_postgres::backup::{self, DIRECTORY, Snapshot, VerifiedRestore};
-use zirbana_postgres::{Endpoints, PostgresError};
+use zirbana_postgres::backup::{Snapshot, VerifiedRestore};
+use zirbana_postgres::docker::rehearse;
 use zirbana_registry::{AuthConfig, Client};
 
-use super::Database;
 use crate::DeploymentError;
-use crate::containers::with_loopback;
-use crate::record::draw;
+use crate::ownership::NAMESPACE;
 use crate::services::ServiceTarget;
-use crate::services::postgres::tools::{HelperMode, WORKING_DIRECTORY, with_helper, with_restoration};
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Metadata {
-    pub captured: Timestamp,
-    pub source_system: u64,
-    pub image: String,
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn portable(snapshot: &Snapshot) -> Result<Reference, DeploymentError> {
+    snapshot
+        .image
+        .parse::<Reference>()
+        .ok()
+        .filter(|reference| reference.digest().is_some())
+        .ok_or_else(|| DockerError::Missing { subject: format!("a portable repository digest of `{}`", snapshot.image) }.into())
 }
 
-impl Metadata {
-    pub(super) fn portable(&self) -> Result<(), DeploymentError> { portable_reference(&self.image).map(drop) }
-}
-
-fn portable_reference(image: &str) -> Result<Reference, DeploymentError> {
-    image.parse::<Reference>().ok().filter(|reference| reference.digest().is_some()).ok_or_else(|| DockerError::Missing { subject: format!("a portable repository digest of `{image}`") }.into())
-}
-
-pub(crate) async fn capture(target: ServiceTarget<'_>, database: &str, deadline: Option<Instant>) -> Result<(Metadata, NamedTempFile), DeploymentError> {
-    let ServiceTarget { docker, stored, .. } = target;
-    let expected = stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(stored.name))?;
-    let password = stored.secret(Generated::Password)?;
-    let container = target.container(None)?;
-    let held = docker.api().inspect_container(&container, None).await?.image.ok_or_else(|| DockerError::Missing { subject: format!("the image of `{container}`") })?;
-    let image = docker.api().inspect_image(&held, None::<InspectImageOptions>).await?;
-    let image = image.repo_digests.into_iter().flatten().find(|value| portable_reference(value).is_ok()).unwrap_or(held);
+pub(super) async fn capture(target: ServiceTarget<'_>, database: &str) -> Result<(Snapshot, NamedTempFile), DeploymentError> {
     let file = NamedTempFile::new()?;
-    let captured = Box::pin(with_loopback(docker, stored.port(PORT)?, async |port| {
-        let dumping = with_helper(target, HelperMode::Client(deadline), async |helper| {
-            let session = helper.administrator("127.0.0.1", database, password);
-            let captured = Snapshot::hold(Endpoints { server: port, password, .. }, database, async |snapshot| {
-                (snapshot.system == expected).ok_or_else(|| PostgresError::Refused {
-                    subject: format!("server `{}`", stored.name),
-                    reason: format!("is cluster {} in place of the recorded cluster {expected}", snapshot.system),
-                })?;
-                snapshot.dump(session).await?;
-                Ok::<_, DeploymentError>(snapshot.captured)
-            })
-            .await?;
-            let mut archive = tokio::fs::File::from_std(file.reopen()?);
-            docker.download_archive(helper.id, &format!("{WORKING_DIRECTORY}/{DIRECTORY}"), &mut archive).await?;
-            archive.flush().await?;
-            Ok(captured)
-        });
-        Box::pin(dumping).await
-    }))
-    .await?;
-    Ok((Metadata { captured, source_system: expected, image }, file))
+    let mut archive = tokio::fs::File::from_std(file.reopen()?);
+    let snapshot = Box::pin(target.postgres()?.dump(database, &mut archive)).await?;
+    archive.flush().await?;
+    Ok((snapshot, file))
 }
 
-pub(crate) async fn restore(
-    docker: &Docker,
-    database: &Database,
-    metadata: &Metadata,
-    file: &NamedTempFile,
-    deadline: Option<Instant>,
-    credentials: AuthConfig,
-) -> Result<VerifiedRestore, DeploymentError> {
-    let image = &metadata.image;
+pub(super) async fn restore(docker: &Docker, snapshot: &Snapshot, file: &NamedTempFile, credentials: AuthConfig) -> Result<VerifiedRestore, DeploymentError> {
     let platform = docker.daemon().await?.platform;
-    let acquired = match docker.image(image, Some(&platform)).await? {
+    let image = match docker.image(&snapshot.image, Some(&platform)).await? {
         Some(found) => found,
         None => {
-            let reference = portable_reference(image)?;
-            let resolved = Client::new(credentials)?.inspect(&reference).await?;
+            let resolved = Client::new(credentials)?.inspect(&portable(snapshot)?).await?;
             docker.acquire(&resolved.image, Some(&platform)).await?
         }
     };
-    let password = draw(Generated::Password, &mut UnwrapErr(SysRng));
-    with_restoration(docker, acquired.id.as_ref(), &password, deadline, async |helper| {
-        let file = tokio::fs::File::from_std(file.reopen()?);
-        docker.upload_archive(helper.id, WORKING_DIRECTORY, file).await?;
-        backup::restore(helper.administrator("127.0.0.1", "postgres", &password), &database.name).await
-    })
-    .await
+    Ok(Box::pin(rehearse(docker, &NAMESPACE, image.id.as_ref(), snapshot, tokio::fs::File::from_std(file.reopen()?))).await?)
 }

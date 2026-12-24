@@ -20,6 +20,7 @@ use zirbana_deployment::development::sessions::held;
 use zirbana_deployment::host::Host;
 use zirbana_deployment::{DeploymentError, configuration};
 use zirbana_leases::{LeaseKey, Process};
+use zirbana_postgres::PostgresError;
 use zirbana_postgres::statements::{DescribeError, Position};
 
 use crate::support::endpoint::docker_host;
@@ -258,7 +259,7 @@ async fn a_rejected_statement_identifies_its_query_and_sql_character(
         write(host, "shop", &[TYPESCRIPT.manifest, ("sql/records.sql", schema), ("queries/search.sql", &search)])?;
         assert_matches!(
             generated(host, backend, extensions).await?,
-            Err(DeploymentError::QueryFiles { app, resource, directory, source: deref!(DeploymentError::DescribeStatement(DescribeError::Rejected { name, position, error })) })
+            Err(DeploymentError::QueryFiles { app, resource, directory, source: deref!(DeploymentError::Postgres(PostgresError::Statement(DescribeError::Rejected { name, position, error }))) })
                 if (app.as_ref(), resource.as_ref(), &directory, name.as_str(), position, error.code()) == ("shop", "db", &host.root.join("shop/queries"), "search", Some(at), state),
             "expected SQLSTATE {state} at {at:?} for {search:?} against {schema} with {extensions:?}"
         );

@@ -140,19 +140,12 @@ pub enum DeploymentError {
     Queries { app: Name, source: Box<zirbana_configuration::queries::QueryError> },
     #[error("cannot describe queries for `{app}.{resource}` in `{}`", .directory.display())]
     QueryFiles { app: Name, resource: zirbana::names::Key, directory: std::path::PathBuf, source: Box<Self> },
-    #[error("the PostgreSQL fixture returned no direct application connection")]
-    FixtureConnection,
     #[error("the record for `{instance}` lacks the required credentials {}", secrets.iter().format(", "))]
     Undrawn { instance: Name, secrets: NEVec<Generated> },
     #[error("no running container of `{instance}` holds its {secret}")]
     Unexposed { instance: Name, secret: Generated },
     #[error("{queue} has no receiving database on the same machine as {database}")]
     MissingReceiver { queue: Address, database: String },
-    #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
-        [] => String::new(),
-        names => format!(" after applying {}", names.iter().format(", ")),
-    })]
-    SchemaApply { database: String, schema: String, completed: Vec<String>, source: Box<Self> },
     #[error("could not reconcile the queues of database `{database}`")]
     Queues { database: String, source: JobsError },
     #[error(transparent)]
@@ -200,8 +193,6 @@ pub enum DeploymentError {
     #[error(transparent)]
     Rollback(Box<rollback::RestoreError>),
     #[error(transparent)]
-    DescribeStatement(#[from] zirbana_postgres::statements::DescribeError),
-    #[error(transparent)]
     Checkout(#[from] CheckoutError),
     #[error(transparent)]
     Docker(#[from] DockerError),
@@ -246,7 +237,7 @@ impl DeploymentError {
         match self {
             Self::Failed(errors) => Box::new(errors.iter().flat_map(Self::leaves)),
             Self::Cleanup { source, cleanup } => Box::new(source.leaves().chain(cleanup.leaves())),
-            Self::At { source, .. } | Self::QueryFiles { source, .. } | Self::SchemaApply { source, .. } | Self::Checkout(CheckoutError::Cleanup { source, .. }) => source.leaves(),
+            Self::At { source, .. } | Self::QueryFiles { source, .. } | Self::Checkout(CheckoutError::Cleanup { source, .. }) => source.leaves(),
             leaf => Box::new(iter::once(leaf)),
         }
     }

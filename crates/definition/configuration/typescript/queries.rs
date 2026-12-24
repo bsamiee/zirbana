@@ -84,13 +84,13 @@ fn parameter(data_type: &Type) -> js::Tokens {
     quote!($value | Parameter<unknown> | null)
 }
 
-fn result(Column { data_type, .. }: &Column) -> js::Tokens {
+fn result(Column { data_type, is_nullable, .. }: &Column) -> js::Tokens {
     let value = match shape(data_type) {
         Some(Shape { column, array: true, .. }) => quote!(ArrayValue<$column>),
         Some(Shape { column, array: false, .. }) => quote!($column),
         None => quote!(unknown),
     };
-    quote!($value | null)
+    quote!($value$(if *is_nullable { $[' ']| null }))
 }
 
 fn shape(Type { schema, name }: &Type) -> Option<Shape> {

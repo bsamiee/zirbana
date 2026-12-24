@@ -8,7 +8,7 @@ use sqlx::{Connection, FromRow, PgConnection};
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::schema::hazards::HazardKind;
+use zirbana_postgres::schema::changes::HazardKind;
 
 use super::server::login;
 use crate::support::services::{LocalServices, deployment_failure, endpoints, shared};

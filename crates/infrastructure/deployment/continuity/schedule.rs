@@ -18,7 +18,7 @@ use zirbana_docker::{DockerError, Host, Project};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
-use zirbana_placement::postgres::PORT;
+use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_placement::services::Instance;
 use zirbana_service_manager::supervision::{Scope, Stop};
 use zirbana_service_manager::{Schedule, Service, ServiceId};
@@ -77,7 +77,7 @@ pub(crate) async fn schedule(
                     let system_identifier = stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(name))?;
                     let source = crate::record::Instance {
                         secrets: [(Generated::Password, stored.secret(Generated::Password)?.clone())].into(),
-                        ports: [(PORT, stored.port(PORT)?)].into(),
+                        ports: [(PORT, stored.port(PORT)?), (POOLER_PORT, stored.port(POOLER_PORT)?)].into(),
                         system_identifier: Some(system_identifier),
                         ..crate::record::Instance::default()
                     };
@@ -138,7 +138,7 @@ pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store,
             let archived = saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), NonZero::<usize>::MIN, async |database| {
                 let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
                 storage.discard_unfinished(&database.subject(), |_, initiated| initiated < abandoned).await?;
-                archive(target, &storage, database, lifetime.deadline(), async || Ok(id)).await
+                archive(target, &storage, database, async || Ok(id)).await
             });
             Box::pin(archived).await
         })

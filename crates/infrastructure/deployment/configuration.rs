@@ -8,7 +8,7 @@ use zirbana::names::{Key, Name};
 use zirbana::resource::Request;
 use zirbana_configuration::queries::Query;
 use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain};
-use zirbana_postgres::schema::definition::read;
+use zirbana_postgres::schema::read;
 
 use crate::DeploymentError;
 use crate::development::queries::describe;
@@ -26,7 +26,7 @@ pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app Ap
 pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Vec<PathBuf>, DeploymentError> {
     let tree = source_tree(host, &host.root, bound);
     let located = tree.locate_all(apps).await?;
-    let generated = render(host, &host.root, located, bound).await?;
+    let generated = render(host, &host.root, located).await?;
     let files = tree.write(generated.into_iter().map(|(app, path, text)| (app.id.name(), path, text))).await?;
     if !files.is_empty() {
         host.register(&checkout(backend, &host.root)).await?;
@@ -34,7 +34,7 @@ pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<
     Ok(files)
 }
 
-pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app App, GeneratedFile)>, bound: NonZero<usize>) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
+pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app App, GeneratedFile)>) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
     let mut files = Vec::with_capacity(located.len());
     for (app, file) in located {
         let mut prepared = Vec::new();
@@ -44,7 +44,7 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
             let folder_root = app.source.folder().ok_or_else(|| Site::from(&app.id).keys(&["resources", key.as_ref(), "queries"]).refuse("needs an app with source files"))?;
             let directory = root.join(&*folder_root.join(folder));
             let statements = statements(app, key, &directory).await?;
-            let described = Box::pin(describe(root, host, &app.fixture(database), statements, bound)).await.map_err(|source| DeploymentError::QueryFiles {
+            let described = Box::pin(describe(root, host, &app.fixture(database), statements)).await.map_err(|source| DeploymentError::QueryFiles {
                 app: app.id.name().clone(),
                 resource: key.clone(),
                 directory,
