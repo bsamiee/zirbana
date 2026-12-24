@@ -4,16 +4,13 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use jiff::Timestamp;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStoreExt, Result, UpdateVersion};
-use serde_json::json;
-use zirbana_state::records::Intent;
 use zirbana_state::store::Stored;
-use zirbana_state::{Files, StateFailure, Store};
+use zirbana_state::{Files, Scope, StateFailure, Store};
 
-use crate::{Services, environments, holder, over, writing};
+use crate::{Claim, environment, held, holder, over};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -88,67 +85,63 @@ async fn every_store_checks_its_conditions() -> Result<(), Box<dyn core::error::
 
 #[tokio::test]
 async fn a_lost_reply_neither_repeats_nor_drops_a_change() -> Result<(), StateFailure> {
-    let environments = over(Lossy { held: InMemory::new(), writes: AtomicU8::new(0) });
-    let claim = environments.claim::<Services>("production", writing(""), &holder("ann")).await?;
-    let mut requests = Vec::new();
-    for address in 0..9 {
-        requests.push(claim.intend(address.to_string(), "create".into(), Intent::new(json!(address)), (), Timestamp::UNIX_EPOCH).await?);
+    let environment = over(Lossy { held: InMemory::new(), writes: AtomicU8::new(0) });
+    let claim: Claim = environment.claim(Scope::everything(), &holder("ann")).await?;
+    for value in ["w1", "w2", "w3", "w4", "w5", "w6", "w7"] {
+        claim.set("web".into(), Some(value.into())).await?;
     }
     claim.release().await?;
-    let state = environments.read::<Services>("production").await?;
-    assert_eq!(state.requests().map(|request| request.id).collect::<Vec<_>>(), requests);
+    assert_eq!(held(&environment.inspect().await?.state), [("web", "w7")]);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_store_that_ignores_conditions_holds_no_claim() {
-    let refused = over(Overwriting(InMemory::new())).claim::<Services>("production", writing(""), &holder("ann")).await;
+    let refused = over(Overwriting(InMemory::new())).claim::<String, String>(Scope::everything(), &holder("ann")).await;
     assert_matches!(refused, Err(StateFailure::Unconditional { .. }));
 }
 
 #[tokio::test]
 async fn a_local_claim_ends_with_its_process() -> Result<(), Box<dyn core::error::Error>> {
     let folder = tempfile::tempdir()?;
-    let environments = over(Files::new(folder.path().to_owned()));
-    let crashed = environments.claim::<Services>("production", writing("web"), &holder("ann")).await?;
-    let request = crashed.intend("web".into(), "create".into(), Intent::new(json!(1)), (), Timestamp::UNIX_EPOCH).await?;
-    assert_matches!(environments.claim::<Services>("production", writing("web"), &holder("bob")).await, Err(StateFailure::Held { .. }));
+    let environment = over(Files::new(folder.path().to_owned()));
+    let crashed: Claim = environment.claim(Scope::write(["web"]), &holder("ann")).await?;
+    crashed.set("web".into(), Some("w1".into())).await?;
+    assert_matches!(environment.claim::<String, String>(Scope::write(["web"]), &holder("bob")).await, Err(StateFailure::Held { .. }));
     drop(crashed);
-    let next = environments.claim::<Services>("production", writing("web"), &holder("bob")).await?;
-    assert!(next.state().request(request).is_some());
+    let next: Claim = environment.claim(Scope::write(["web"]), &holder("bob")).await?;
+    assert_eq!(held(&next.state()), [("web", "w1")]);
     next.release().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn an_entry_costs_its_own_size() -> Result<(), StateFailure> {
-    let environments = environments();
-    let claim = environments.claim::<Services>("production", writing(""), &holder("ann")).await?;
+    let environment = environment();
+    let claim: Claim = environment.claim(Scope::everything(), &holder("ann")).await?;
     for address in 0..64 {
-        claim.intend(address.to_string(), "create".into(), Intent::new(json!("x".repeat(256))), (), Timestamp::UNIX_EPOCH).await?;
+        claim.set(address.to_string(), Some("x".repeat(256))).await?;
     }
-    let entries = environments.store.list(&Path::from("shop/production/journal")).await?;
+    claim.set("0".into(), Some("x".repeat(256))).await?;
     let mut sizes = Vec::new();
-    for entry in &entries {
-        sizes.extend(environments.store.read(entry).await?.map(|held| held.bytes.len()));
+    for entry in environment.store.list(&Path::from("shop/production/claims")).await? {
+        sizes.extend(environment.store.read(&entry).await?.map(|stored| stored.bytes.len()));
     }
-    assert_eq!((sizes.len(), sizes.iter().max().is_some_and(|largest| *largest < 1024)), (64, true), "each request writes its own entry and no earlier one");
-    claim.release().await?;
-    Ok(())
+    assert_eq!((sizes.len(), sizes.iter().all(|size| *size < 512)), (65, true), "each change writes its own entry beside the lease, and an equal value writes none");
+    claim.release().await
 }
 
 #[tokio::test]
 async fn every_operation_can_run_on_another_task() -> Result<(), Box<dyn core::error::Error>> {
-    let (environments, target) = (environments(), environments());
+    let (environment, target) = (environment(), environment());
     let deployment = async move {
-        let claim = environments.claim::<Services>("production", writing(""), &holder("ann")).await?;
-        claim.intend("web".into(), "create".into(), Intent::new(json!(1)), (), Timestamp::UNIX_EPOCH).await?;
-        claim.checkpoint().await?;
+        let claim: Claim = environment.claim(Scope::everything(), &holder("ann")).await?;
+        claim.set("web".into(), Some("w1".into())).await?;
         claim.release().await?;
-        environments.take_over::<Services>("production", [String::new()]).await?;
-        environments.transfer::<Services>("production", &target, &holder("ann")).await?;
-        target.read::<Services>("production").await
+        environment.take_over(&Scope::everything()).await?;
+        environment.transfer::<String, String>(&target, &holder("ann")).await?;
+        target.inspect::<String, String>().await
     };
-    assert_eq!(tokio::spawn(deployment).await??.requests().count(), 1);
+    assert_eq!(held(&tokio::spawn(deployment).await??.state), [("web", "w1")]);
     Ok(())
 }
