@@ -12,7 +12,6 @@ use zirbana_placement::postgres::POOLER;
 use super::Selection;
 use super::discovery::Runtime;
 use super::report::{Asset, Kept, Reason, Removal, Stage};
-use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::state::Snapshot;
 
@@ -27,38 +26,10 @@ pub(super) struct Desired {
     pub(super) public_domains: BTreeSet<Domain>,
 }
 
-pub(super) fn protected(state: &Snapshot) -> BTreeMap<&Id<{ Kind::Machine }>, BTreeSet<&str>> {
-    let mut retained = BTreeMap::<_, BTreeSet<_>>::new();
-    for (_, operations) in state.journal().revisions().into_iter().filter(|(_, operations)| {
-        operations.iter().any(|(id, operation)| {
-            id.target == OperationTarget::Release && matches!(id.action, OperationAction::Apply | OperationAction::Rollback) && operation.outcome() == Some(&OperationOutcome::Applied)
-        })
-    }) {
-        for (id, operation) in operations {
-            if let OperationTarget::Process { machine, .. } = &id.target
-                && operation.outcome() == Some(&OperationOutcome::Applied)
-            {
-                retained.entry(machine).or_default().extend(
-                    operation
-                        .receipts()
-                        .iter()
-                        .flat_map(|receipt| match receipt {
-                            NativeReceipt::Process { id: active, predecessor } => [Some(active.as_str()), predecessor.as_deref()],
-                            _ => [None, None],
-                        })
-                        .flatten(),
-                );
-            }
-        }
-    }
-    retained
-}
-
 pub(super) struct Impact {
     pub(super) remove: Vec<Removal>,
     pub(super) kept: Vec<Kept>,
     pub(super) volumes: BTreeSet<String>,
-    pub(super) settle: Vec<OperationId>,
 }
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
@@ -71,14 +42,13 @@ pub(super) fn present(view: &Observation, id: &str) -> bool {
 
 pub(super) fn observed(
     project: &Project,
-    machine: &Id<{ Kind::Machine }>,
     runtime: &Runtime,
     desired: &Desired,
     snapshot: &Snapshot,
-    (upstreams, protected, retained): (&BTreeSet<SocketAddr>, Option<&BTreeSet<&str>>, Option<&BTreeSet<String>>),
+    (upstreams, protected, retained): (&BTreeSet<SocketAddr>, Option<&BTreeSet<String>>, Option<&BTreeSet<String>>),
     selection: &Selection,
 ) -> Impact {
-    let Runtime { engine, view, upstreams: local, .. } = runtime;
+    let Runtime { view, upstreams: local, .. } = runtime;
     let previous = snapshot.contents.record.instances.keys().chain(desired.instances.iter()).collect::<BTreeSet<_>>();
     let primary = previous.iter().map(|instance| (project.container_name(instance), *instance)).collect::<BTreeMap<_, _>>();
     let secondary = previous.iter().filter_map(|instance| Some((unit(project, instance, Some(POOLER)).ok()?, *instance))).collect::<BTreeMap<_, _>>();
@@ -114,7 +84,7 @@ pub(super) fn observed(
             };
             let classify = |held, replacement, stage| match (held, replacement) {
                 (true, false) => Err(Reason::Declared),
-                _ if obsolete && protected.is_some_and(|ids| ids.contains(asset.id.as_str())) => Err(Reason::Recovery),
+                _ if obsolete && protected.is_some_and(|ids| ids.contains(&asset.id)) => Err(Reason::Recovery),
                 _ if routed() => Err(Reason::Ingress),
                 _ if activity.is_none() || replacement || obsolete && replacing.contains(asset.name.as_str()) => Err(Reason::Transition),
                 _ if container.host_config.as_ref().is_none_or(|configuration| configuration.auto_remove == Some(true)) => Err(Reason::AutoRemove),
@@ -193,19 +163,7 @@ pub(super) fn observed(
         .flat_map(|container| container.mounts.iter().flatten())
         .filter(|mount| mount.typ.as_deref().and_then(|kind| kind.parse::<MountType>().ok()) == Some(MountType::VOLUME))
         .filter_map(|mount| mount.name.clone());
-    let settle = snapshot
-        .journal()
-        .iter()
-        .filter_map(|(id, operation)| match (&id.target, id.action, operation.outcome()) {
-            (
-                OperationTarget::Container { machine: owner, engine: observed_engine, identity } | OperationTarget::Network { machine: owner, engine: observed_engine, identity },
-                OperationAction::Retire,
-                None,
-            ) if owner == machine && observed_engine == engine && !present(view, identity) => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    Impact { remove, kept, volumes: claimed.chain(mounted).collect(), settle }
+    Impact { remove, kept, volumes: claimed.chain(mounted).collect() }
 }
 
 fn container_labels(container: &ContainerInspectResponse) -> Option<&HashMap<String, String>> { container.config.as_ref()?.labels.as_ref() }

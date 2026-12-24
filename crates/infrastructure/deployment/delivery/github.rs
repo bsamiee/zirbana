@@ -19,8 +19,8 @@ use zirbana::quantities::Duration;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::http::Client;
+use crate::state::ReleaseSource;
 
-use crate::journal::ReleaseSource;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

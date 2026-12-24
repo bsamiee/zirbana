@@ -23,11 +23,10 @@ use crate::DeploymentError;
 use crate::definition::packages::{Installed, install};
 use crate::definition::{Definition, DefinitionError};
 use crate::host::{Host, Run};
-use crate::journal::ReleaseSource;
 use crate::plan::{Proposal, Target};
 use crate::requests::{Reply, deployed};
 use crate::rollout::Promotion;
-use crate::state::ClaimStore;
+use crate::state::{ClaimStore, ReleaseSource};
 
 mod checkout;
 pub(crate) mod errors;
@@ -175,7 +174,7 @@ async fn promote(checkout: &Checkout<'_>, branch: &str, environment: &Name, sour
     (checkout.head(run, branch).await? == source).ok_or(DeliveryError::RevisionAdvanced)?;
     let applied = async {
         let proposal = Proposal::prepare(run, prepared.definition.document(), environment, &prepared.host).await?;
-        deployed(Box::pin(proposal.apply(run, Some(Promotion { source, expected: Some(state.basis) }))).await, reply)
+        deployed(Box::pin(proposal.apply(run, Some(Promotion { source: Some(source), expected: Some(state.basis) }))).await, reply)
     };
     Box::pin(applied).await.map_err(|error| prepared.definition.with_source(error))
 }

@@ -34,6 +34,7 @@ use crate::host::{Host, Run, SYSTEM};
 use crate::inventory::{Reached, inventory, unread};
 use crate::network::Topology;
 use crate::operator::Operator;
+use crate::release::{Contents, Running};
 use crate::report::Plan;
 use crate::services::postgres::schemas::SchemaInputs;
 
@@ -79,12 +80,14 @@ enum Review<'plan> {
     Direct,
     Capture { saves: bool },
     Execute(&'plan Executable),
+    Restore(&'plan BTreeMap<Name, (Contents, Running)>),
 }
 
 pub struct Proposal<'project> {
     plan: Plan,
     deployment: Option<Deployment<'project>>,
     opening: Option<Opening<'project>>,
+    restored: Option<&'project BTreeMap<Name, (Contents, Running)>>,
 }
 
 impl core::fmt::Debug for Proposal<'_> {
@@ -97,15 +100,30 @@ impl<'project> Proposal<'project> {
         run.bounded(async || Box::pin(observe(run, document, named, host, Review::Direct)).await).await
     }
 
+    pub(crate) async fn restoring(
+        run: &Run,
+        document: &'project Document,
+        name: &Name,
+        host: &'project Host,
+        restored: &'project BTreeMap<Name, (Contents, Running)>,
+    ) -> Result<Self, DeploymentError> {
+        let named = environment(document, name)?;
+        let proposal = run.bounded(async || Box::pin(observe(run, document, named, host, Review::Restore(restored))).await).await?;
+        Ok(Self { restored: Some(restored), ..proposal })
+    }
+
     #[must_use]
     pub const fn report(&self) -> &Plan { &self.plan }
+
+    pub(crate) fn into_report(self) -> Plan { self.plan }
 
     pub async fn apply(self, run: &Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
         let (Self { plan, deployment, .. }, promotion) = match self.opening {
             Some(opening) => {
                 let promotion = crate::apply::admit_operators(run, &self.plan, &opening, promotion).await?;
                 let Opening { operator: Operator { document, host, .. }, named, .. } = opening;
-                (run.bounded(async || Box::pin(observe(run, document, named, host, Review::Direct)).await).await?, promotion)
+                let review = || self.restored.map_or(Review::Direct, Review::Restore);
+                (run.bounded(async || Box::pin(observe(run, document, named, host, review())).await).await?, promotion)
             }
             None => (self, promotion),
         };
@@ -278,7 +296,7 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     if let Some(accepted) = &assigned {
         inventory.failures.extend(crate::ingress::unreachable(named, accepted).into_iter().map(|(subject, error)| error.at(subject)));
         if let Some(state) = &state {
-            if !matches!(review, Review::Direct) {
+            if matches!(review, Review::Capture { .. } | Review::Execute(_)) {
                 inventory.rollout(project, accepted, &named.postgres, &machines, state, bound).await;
             }
             let managed = accepted.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
@@ -304,13 +322,23 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     let (backend, repository) = (&document.backend, document.registry(named).map(AsRef::as_ref));
-    let mut builds = Builds { registry, repository, backend, project: project.clone(), input: None, planned: BTreeMap::new() };
+    let mut builds = Builds { registry, repository, backend, project: project.clone(), input: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
     if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.blocked()) {
         let built = document.apps.iter().filter(|app| running.contains(&app.id) && !matches!(app.source, Source::Image(_)));
+        let hosts = |app: &App| {
+            let on = accepted.processes.iter().filter(|placed| placed.process.app == app.id).flat_map(|placed| placed.on.keys()).map(Id::name).unique();
+            on.map(|name| (name, machines.get(name).and_then(|machine| machine.engine.as_ref()).map(|(docker, daemon, _)| (docker, &daemon.platform)))).collect::<Vec<_>>()
+        };
+        let recorded = if let Review::Restore(recorded) = review { recorded } else { &BTreeMap::new() };
+        for app in document.apps.iter().filter(|app| running.contains(&app.id)) {
+            let Some((contents, earlier)) = recorded.get(app.id.name()) else { continue };
+            let engines = if matches!(app.source, Source::Image(_)) { Vec::new() } else { hosts(app) };
+            let restored = builds.restore(contents, engines, app.id.name(), &earlier.images).await;
+            inventory.settle(Segment::App(app.id.name().clone()), restored);
+        }
+        let built = built.filter(|app| !recorded.contains_key(app.id.name()));
         let engines = |app: &App| {
-            let hosts = accepted.processes.iter().filter(|placed| placed.process.app == app.id).flat_map(|placed| placed.on.keys()).map(Id::name).unique();
-            let engines = hosts.map(|name| machines.get(name)?.engine.as_ref().map(|(docker, daemon, _)| (docker, &daemon.platform)));
-            NEVec::try_from_vec(engines.collect::<Option<Vec<_>>>()?)
+            NEVec::try_from_vec(hosts(app).into_iter().map(|(_, engine)| engine).collect::<Option<Vec<_>>>()?)
         };
         let host = Host { auth_config: operator.held.docker_auth_config.clone().or_else(|| host.auth_config.clone()), ..host.clone() };
         let reviewed = |app: &Name| if let Review::Execute(saved) = review { saved.capture_of(app) } else { None };
@@ -329,7 +357,7 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
         (_, Some((_, basis))) if excluded => (None, Some(Opening { operator, named, basis })),
         (Some(chosen), Some((state, basis))) if plan.inventory().is_some_and(|reviewed| !reviewed.blocked()) => {
             let mut deployment = Deployment { operator, named, execution: None, builds, schemas, basis, images, placement: chosen, machines };
-            if !matches!(review, Review::Direct) && !plan.partial() {
+            if matches!(review, Review::Capture { .. } | Review::Execute(_)) && !plan.partial() {
                 plan.executable = Executable::capture(&deployment, &plan, state).await?.map(Box::new);
                 if let Review::Execute(saved) = review {
                     deployment.execution = Some(saved.compare(&plan, state)?);
@@ -339,7 +367,7 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
         }
         _ => (None, None),
     };
-    Ok(Proposal { plan, deployment, opening })
+    Ok(Proposal { plan, deployment, opening, restored: None })
 }
 
 pub async fn inspect(run: &Run, document: &Document, environment: &Target, host: &Host, saves: bool) -> Result<Plan, DeploymentError> {

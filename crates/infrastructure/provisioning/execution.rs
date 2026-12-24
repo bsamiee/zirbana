@@ -260,7 +260,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub(crate) async fn settle(&mut self, outcome: Result<Outputs, String>, stands: bool) -> Result<(), ChangeError<Address>> {
         let is_removed = outcome.is_ok() && !stands;
-        self.request.outcome = Some(outcome);
+        (self.request.outcome, self.request.ended) = (Some(outcome), Some(Timestamp::now()));
         let request = self.request.clone();
         let record = if stands { Record { standing: Some(request), latest: None } } else { Record { standing: self.standing.clone().filter(|_| !is_removed), latest: Some(request) } };
         self.save(record).await
@@ -371,7 +371,7 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
         let inputs = held.as_ref().filter(|_| change.inputs.is_empty()).map_or(inputs, |held| held.inputs.clone());
         let step = Step {
             change,
-            request: Request { id, at, action: *action, work, inputs, dependencies, scope: scope.clone(), protected: *protected, basis: *basis, receipt, outcome: None },
+            request: Request { id, at, action: *action, work, inputs, dependencies, scope: scope.clone(), protected: *protected, basis: *basis, receipt, outcome: None, ended: None },
             standing: record.standing,
             scheduler: self,
             deadline: change.within.and_then(|within| Instant::now().checked_add(within.unsigned_abs())),

@@ -27,7 +27,6 @@ use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::record::Record as Requests;
 
 use crate::RecordError;
-use crate::journal::OperationTarget;
 use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -52,15 +51,14 @@ pub struct Deployed {
 }
 
 impl Deployed {
-    pub(crate) fn split(self) -> BTreeMap<OperationTarget, Self> {
+    pub(crate) fn split(self) -> BTreeMap<Address, Self> {
         let Self { hosts, volumes, service_containers, record, declared } = self;
-        let machine = |name: &Name| Id::try_from(name.clone()).map_or(OperationTarget::Release, OperationTarget::Machine);
-        let hosts = hosts.into_iter().map(|(name, held)| (machine(&name), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
-        let volumes = volumes.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
+        let hosts = hosts.into_iter().map(|(name, held)| (Segment::Machine(name.clone()).into(), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
+        let volumes = volumes.into_iter().map(|(name, held)| (Segment::Instance(name.clone()).into(), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
         let instances =
-            record.instances.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
+            record.instances.into_iter().map(|(name, held)| (Segment::Instance(name.clone()).into(), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
         let environment = Self { service_containers, declared, ..Self::default() };
-        hosts.chain(volumes).chain(instances).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
+        hosts.chain(volumes).chain(instances).chain([(Segment::Release.into(), environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
             parts.entry(target).or_insert_with(Self::default).join(part);
             parts
         })

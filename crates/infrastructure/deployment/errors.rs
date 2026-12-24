@@ -12,6 +12,7 @@ use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
 use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::Name;
+use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Kind, Segment, reserved};
 use zirbana_accounts::ProviderError;
@@ -333,6 +334,15 @@ where Self: From<E>
         match failures.len() {
             NonZero::<usize>::MIN => failures.into_nonempty_iter().next().0.into(),
             _ => Self::Failed(failures.into_nonempty_iter().map(Self::from).collect()),
+        }
+    }
+}
+
+impl From<DocumentError> for DeploymentError {
+    fn from(error: DocumentError) -> Self {
+        match error {
+            DocumentError::Rules { refusals, .. } => Self::Refused { refusals, environment: None },
+            DocumentError::Shape(source) => source.into(),
         }
     }
 }

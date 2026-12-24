@@ -12,7 +12,6 @@ use std::sync::PoisonError;
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
-use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -21,12 +20,10 @@ use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Stop};
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
-use zirbana::hosting::Workload;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana::route::{Target, Visibility};
-use zirbana_compute::machines::NetworkAttachment;
+use zirbana::route::Target;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::placement::Placement;
@@ -38,10 +35,9 @@ use zirbana_registry::PinnedImage;
 use zirbana_state::StateFailure;
 use zirbana_state::records::Fingerprint;
 
-use self::releases::AppRelease;
+use self::releases::{AppRelease, ReleaseRecord};
 use crate::host::{Host, Run};
 use crate::ingress::Ingress;
-use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, ReleaseSource};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
@@ -51,7 +47,7 @@ use crate::release::Release;
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::state::{Claim, DeploymentIdentity, Snapshot};
+use crate::state::{Claim, DeploymentIdentity, ReleaseSource, Snapshot};
 use crate::suppliers::{Suppliers, change, failed};
 use crate::{Cancel, DeploymentError};
 
@@ -79,6 +75,7 @@ struct Deploying<'run> {
     desired: BTreeSet<String>,
     hosts: &'run BTreeMap<&'run Name, hosts::Host<'run>>,
     apps: BTreeMap<&'run Name, AppRelease<'run>>,
+    removed: BTreeMap<Name, ReleaseRecord>,
     databases: BTreeMap<&'run Name, OnceCell<HostedEndpoint>>,
     ingress: OnceCell<Ingress<'run>>,
     checksums: OnceCell<Vec<u8>>,
@@ -144,7 +141,7 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
         {
             return Ok(Outcome { release: Some(release.clone()), ..Outcome::default() });
         }
-        let source = promotion.map(|promotion| promotion.source);
+        let source = promotion.and_then(|promotion| promotion.source);
         Box::pin(deploy(run, deployment, (&plan, approved.as_deref()), source, &claim)).await
     };
     let result = result.await;
@@ -184,11 +181,14 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, reviewed): (&Plan,
         let host = hosts.get_mut(container.on.name()).ok_or_else(|| DeploymentError::Unplaced { environment: container.on.name().clone() })?;
         host.target.containers.push(zirbana::container::Container { on: (), ..container.clone() });
     }
-    let intended = Intended::new(document, named, &placement, plan, &images, &captured, &claim.state())?;
-    let (release, operation) = intended.begin(&authenticated, (builds, inventory), (source, execution), &operator.held.names, claim).await?;
+    claim.retain().await?;
+    let release = begin((document, named, &placement), &authenticated, (inventory, &images, &captured), (builds, &operator.held.names), (source, execution), claim).await?;
+    let begun = claim.state();
     let runs = |app: &Id<{ Kind::App }>| {
         placement.processes.iter().filter(|placed| placed.process.app == *app).flat_map(|placed| placed.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>()
     };
+    let apps = document.apps.iter().filter_map(|app| Some((app, release.contents.get(app.id.name())?)));
+    let apps = apps.map(|(app, contents)| Ok((app.id.name(), AppRelease::new(app, contents, runs(&app.id), &begun)?))).collect::<Result<_, DeploymentError>>()?;
     let mut deploying = Deploying {
         operator,
         named,
@@ -206,16 +206,18 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, reviewed): (&Plan,
         bound: run.parallel,
         is_complete: placement.refused.is_empty() && !inventory.partial() && refused.is_empty(),
         refused,
-        gateway: crate::ingress::owner(named, &placement, &claim.state())?,
+        gateway: crate::ingress::owner(named, &placement, &begun)?,
         routed_containers: placement.routes.iter().filter_map(|route| if let Target::Declared(address) = &route.route.target { address.try_into().ok() } else { None }).collect(),
         desired: BTreeSet::new(),
         hosts: &hosts,
-        apps: document.apps.iter().map(|app| (app, runs(&app.id))).filter(|(_, on)| !on.is_empty()).map(|(app, on)| (app.id.name(), AppRelease::new(app, on))).collect(),
+        apps,
+        removed: BTreeMap::new(),
         databases: placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| (instance.name(), OnceCell::new())).collect(),
         ingress: OnceCell::new(),
         checksums: OnceCell::new(),
     };
     deploying.desired = deploying.wanted().map(|(.., name)| name).collect();
+    deploying.removed = deploying.undeclared(&begun)?;
     let (graph, refusals) = deploying.graph()?;
     let limits = BTreeMap::from([(None, NonZero::<usize>::MAX)]);
     let executing = Execute { limit: run.parallel, limits, stop: deploying.stop.clone(), records: claim.into(), events: Some(&|address, event| reported(address, &event)), .. };
@@ -240,7 +242,7 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, reviewed): (&Plan,
         deploying.recover(&mut applied).await;
     }
     let is_finished = applied.failed.is_empty() && applied.withheld.is_empty() && ended.is_none();
-    deploying.conclude(&intended, &operation, is_finished).await?;
+    deploying.conclude(is_finished).await?;
     Ok(deploying.report(run, release.identity.clone(), applied, ended))
 }
 
@@ -268,6 +270,12 @@ impl Deploying<'_> {
         if let [Segment::App(_), Segment::Process(_)] = address.segments() {
             return Box::pin(self.run_process(&ProcessReference::try_from(address)?, step)).await;
         }
+        if let [Segment::Container(_), Segment::Ingress] = address.segments() {
+            return Box::pin(self.publish_container(&address.parent().unwrap_or_else(|| address.clone()), step)).await;
+        }
+        if let [Segment::App(name), Segment::Release] = address.segments() {
+            return Box::pin(self.release_app(name, step.incomplete().into_iter().cloned().collect())).await;
+        }
         let performed = match address.segments() {
             [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name))).await?,
             [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
@@ -278,8 +286,7 @@ impl Deploying<'_> {
             [Segment::Instance(name)] => step.bounded(self.database(name, step)).await?,
             [Segment::Instance(name), Segment::Release] => step.bounded(Box::pin(self.release_shares(name))).await?,
             [Segment::App(name), Segment::Artifacts] => step.bounded(self.acquire(name)).await?,
-            [Segment::App(_) | Segment::Container(_), Segment::Ingress] => step.bounded(self.publish(&address.parent().unwrap_or_else(|| address.clone()))).await?,
-            [Segment::App(name), Segment::Release] => self.release_app(name, step.incomplete().into_iter().cloned().collect()).await,
+            [Segment::App(name), Segment::Ingress] => step.bounded(Box::pin(self.publish_app(name))).await?,
             _ if step.change.recorded || matches!(address.segments(), [Segment::Network(_), ..]) => return self.supply(step).await,
             _ => Ok(()),
         };
@@ -311,8 +318,8 @@ impl Deploying<'_> {
         });
         join_all(recovering).await;
         let routes = crate::ingress::routed(self.placement);
-        let releasing = self.apps.values().map(|state| (Address::from(&state.app.id), state.app.id.name())).filter(|(id, _)| execution.withheld.contains_key(&id.child(Segment::Release)));
-        let releasing = releasing.map(async |(id, name)| {
+        let releasing = self.apps.values().filter(|state| execution.withheld.contains_key(&state.record.address)).map(async |state| {
+            let (id, name, record) = (Address::from(&state.app.id), state.app.id.name(), &state.record);
             let hosts = routes.get(&id).into_iter().flatten().map(|route| &route.address.fqdn).collect::<BTreeSet<_>>();
             let concerns = |address: &&Address| match address.segments() {
                 [Segment::App(app), part] => app == name && *part != Segment::Release,
@@ -320,43 +327,36 @@ impl Deploying<'_> {
                 _ => false,
             };
             let needs = execution.withheld.keys().chain(execution.failed.keys()).filter(concerns).cloned().collect();
-            Some((id.child(Segment::Release), timeout(within, Box::pin(self.release_app(name, needs))).await.ok()?))
+            let released = timeout(within, Box::pin(self.release_app(name, needs))).await.ok()?;
+            let completed = match released {
+                Ok(outputs) => record.complete(self.claim, outputs.clone()).await.map(|()| outputs),
+                Err(error) => Err(error),
+            };
+            Some((&record.address, completed))
         });
         for (address, released) in join_all(releasing).await.into_iter().flatten() {
-            execution.withheld.remove(&address);
+            execution.withheld.remove(address);
             match released {
-                Ok(()) => drop(execution.completed.insert(address, Outputs::default())),
-                Err(error) => drop(execution.failed.insert(address, Failure::Effect(error))),
+                Ok(outputs) => drop(execution.completed.insert(address.clone(), outputs)),
+                Err(error) => drop(execution.failed.insert(address.clone(), Failure::Effect(error))),
             }
         }
     }
 
-    async fn conclude(&self, intended: &Intended<'_>, operation: &OperationId, is_finished: bool) -> Result<(), DeploymentError> {
-        let listed = self.hosts.iter().filter(|_| is_finished).filter_map(|(&name, host)| Some((name, host.runtime.get()?, self.reviewed?))).map(async |(name, runtime, reviewed)| {
+    async fn conclude(&self, is_finished: bool) -> Result<(), DeploymentError> {
+        if !is_finished {
+            return Ok(());
+        }
+        let listed = self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?, self.reviewed?))).map(async |(name, runtime, reviewed)| {
             let project = &self.operator.project;
             reviewed.running_services(name, project, &runtime.docker.project_containers(project).await?)
         });
         let service_containers = join_all(listed).await.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<BTreeMap<_, _>>();
-        let attachments = self.topology.attachments(&self.claim.state())?;
-        let completed = self.hosts.values().filter(|_| is_finished).filter_map(|host| Some((&host.machine.id, host.runtime.get()?.daemon.info.id.clone()?))).collect::<Vec<_>>();
-        self.claim
-            .update(|state| {
-                let guard = intended.guard(state, &attachments)?;
-                state.journal_mut().receive(operation, NativeReceipt::ReleaseGuard { digest: guard })?;
-                if !is_finished {
-                    return Ok(());
-                }
-                let now = Timestamp::now();
-                for (id, identity) in &completed {
-                    let applied = self.release.operation(OperationTarget::Machine((*id).clone()), OperationAction::Apply);
-                    state.journal_mut().intend(&applied, now, Some((*id).clone()))?;
-                    state.journal_mut().complete(&applied, NativeReceipt::Machine { identity: identity.clone() }, now)?;
-                }
-                state.contents.service_containers = service_containers;
-                state.commit_release(operation, guard, now).map(drop)
-            })
-            .await
-            .map_err(|error: StateFailure| error.into())
+        let committing = self.claim.update(|state| {
+            state.contents.service_containers = service_containers;
+            state.commit_release().map(drop)
+        });
+        Ok(committing.await.map_err(|error: StateFailure| error)?)
     }
 
     fn report(&self, run: &Run, release: DeploymentIdentity, Execution { completed, failed, withheld }: Execution<Address, DeploymentError>, ended: Option<Cancel>) -> Outcome {
@@ -388,88 +388,42 @@ impl Deploying<'_> {
 
 // --- [IDENTITY]
 
-struct Intended<'run> {
-    document: &'run Document,
-    named: &'run Environment,
-    placement: &'run Placement,
-    services: Value,
-    schemas: Vec<crate::report::Schema>,
-    images: BTreeMap<String, String>,
-    containers: BTreeMap<String, String>,
-}
-
-impl<'run> Intended<'run> {
-    fn new(
-        document: &'run Document,
-        named: &'run Environment,
-        placement: &'run Placement,
-        plan: &Plan,
-        images: &HashMap<Reference, PinnedImage>,
-        captured: &SchemaInputs,
-        state: &Snapshot,
-    ) -> Result<Self, DeploymentError> {
-        let inventory = plan.inventory();
+async fn begin<'run>(
+    (document, named, placement): (&'run Document, &'run Environment, &'run Placement),
+    host: &Host,
+    (inventory, images, captured): (&crate::inventory::Inventory, &HashMap<Reference, PinnedImage>, &SchemaInputs),
+    built: (crate::application::image::Builds<'run>, &BTreeMap<String, secrecy::SecretString>),
+    (source, execution): (Option<ReleaseSource>, Option<Fingerprint>),
+    claim: &Claim,
+) -> Result<Release<'run>, DeploymentError> {
+    let scheduled = placement.processes.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
+    let apps = document.apps.iter().filter(|app| scheduled.contains(&app.id)).collect::<Vec<_>>();
+    let (images, schemas) = (images.iter().map(|(reference, image)| (reference.to_string(), &image.digest)).collect::<BTreeMap<_, _>>(), captured.digests().collect::<Vec<_>>());
+    let beginning = claim.update(|state| {
         let services = placement.resources.instances.iter().map(|instance| {
-            let name = instance.name();
             let location = match &instance.placed.hosting {
                 Hosting::Machine { engine, on } => {
                     let image = installed(instance, state).ok().flatten().map_or_else(|| engine.image().clone(), |installation| zirbana_placement::postgres::image(&installation));
-                    Some((engine, on, crate::containers::pinned(&image).reference))
+                    Some((*engine, on, crate::containers::pinned(&image).reference))
                 }
                 Hosting::Provider(_) => None,
             };
-            (name, instance.placed.major, location, inventory.and_then(|inventory| inventory.managed.get(name)).map(|change| &change.configuration))
+            (instance.name(), instance.placed.major, location, inventory.managed.get(instance.name()).map(|change| &change.configuration))
         });
         let services = serde_json::to_value(services.collect::<Vec<_>>())?;
-        let containers = placement.resources.containers.iter().filter_map(|container| Some((container.id.to_string(), images.get(&container.image)?.digest.to_string())));
-        let images = images.iter().map(|(reference, image)| (reference.to_string(), image.digest.to_string())).collect();
-        Ok(Self { document, named, placement, services, schemas: captured.digests().collect(), images, containers: containers.collect() })
-    }
-
-    async fn begin(
-        &self,
-        host: &Host,
-        built: (crate::application::image::Builds<'run>, &crate::inventory::Inventory),
-        (source, execution): (Option<ReleaseSource>, Option<Fingerprint>),
-        names: &BTreeMap<String, secrecy::SecretString>,
-        claim: &Claim,
-    ) -> Result<(Release<'run>, OperationId), DeploymentError> {
-        let Self { document, named, placement, .. } = *self;
-        let scheduled = placement.processes.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
-        let apps = document.apps.iter().filter(|app| scheduled.contains(&app.id)).collect::<Vec<_>>();
-        let processes = placement.processes.iter().map(|run| (&run.process, &run.on)).collect::<Vec<_>>();
-        let declared = (&document.schema, &document.backend, &document.hosted, &document.network, &document.telemetry, &apps, named);
-        let intent = (declared, processes, &self.services, &placement.ingress, source, &self.schemas, &self.images);
+        let declared = (&document.schema, &document.backend, &document.hosted, &document.network, &document.telemetry, named);
+        let stated = (declared, services, &placement.ingress, &schemas, &images);
+        state.contents.declared = Some(Box::new(state.contents.declaration(&state.records, named)));
+        let release = Release::begin(host, apps, (named, placement, &schemas), (&stated, source), built, state)?;
         let owned = placement.resources.instances.iter().map(|instance| {
             let engine = if let Hosting::Machine { engine, .. } = instance.placed.hosting { engine } else { ServiceEngine::Postgres };
             (instance, engine)
         });
-        claim
-            .update(|state| {
-                state.contents.declared = Some(Box::new(state.contents.declaration(&state.records, named)));
-                let release = Release::new((document, named), host, &placement.processes, &intent, names, state, built)?;
-                state.contents.record = core::mem::take(&mut state.contents.record).place(owned).0;
-                let operation = release.begin(state, source, Timestamp::now())?;
-                state.execution = execution;
-                let guard = self.guard(state, &BTreeMap::new())?;
-                state.journal_mut().receive(&operation, NativeReceipt::ReleaseGuard { digest: guard })?;
-                Ok((release, operation))
-            })
-            .await
-    }
-
-    fn guard(&self, state: &mut Snapshot, attachments: &BTreeMap<Name, NetworkAttachment>) -> Result<Fingerprint, StateFailure> {
-        let Self { document, named, placement, services, schemas, containers, .. } = self;
-        let place = named.place.iter().filter(|rule| !matches!(&rule.workload, Workload::Declared(address) if address.kind() == Kind::Process)).cloned().collect();
-        let infrastructure = Environment { apps: None, place, routes: Vec::new(), overrides: Vec::new(), telemetry: None, prometheus: Vec::new(), backup: None, ..(*named).clone() };
-        let public = placement.routes.iter().filter(|route| route.route.visibility == Visibility::Public);
-        let public = public.map(|route| (&route.address.fqdn, (named.route_zone(&route.route), &route.route.edge))).collect::<BTreeMap<_, _>>();
-        let guarded = (infrastructure, &document.hosted, &document.network, services, &placement.ingress, schemas, containers, attachments, public);
-        let held = &state.contents;
-        let servers = state.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::Machine(_)])).map(|(address, record)| (address, record.outputs())).collect::<BTreeMap<_, _>>();
-        let inputs = serde_json::to_value((&guarded, (servers, &held.hosts, &held.volumes, &held.record)))?;
-        state.fingerprint(&inputs)
-    }
+        state.contents.record = core::mem::take(&mut state.contents.record).place(owned).0;
+        state.execution = execution;
+        Ok(release)
+    });
+    beginning.await
 }
 
 fn installed(instance: &zirbana_placement::services::Instance<zirbana_placement::services::InstancePlacement>, state: &Snapshot) -> Result<Option<Installation>, DeploymentError> {

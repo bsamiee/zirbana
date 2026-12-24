@@ -14,7 +14,6 @@ use zirbana::project::{Document, DocumentError, Project};
 use zirbana::reference::{Address, Segment};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::journal::OperationTarget;
 use zirbana_deployment::retirement::report::{self, Outcome};
 use zirbana_deployment::retirement::{Retirement, Selection, plan};
 use zirbana_deployment::state::ClaimStore;
@@ -47,7 +46,7 @@ impl Request {
             Self::Refused => Some(Err("peering limit".to_owned())),
         };
         let request =
-            record::Request { id, at, action, work: Value::Null, inputs: Outputs::default(), dependencies: BTreeSet::new(), scope: None, protected: false, basis: None, receipt: None, outcome };
+            record::Request { id, at, action, work: Value::Null, inputs: Outputs::default(), dependencies: BTreeSet::new(), scope: None, protected: false, basis: None, receipt: None, outcome, ended: None };
         if self == Self::Confirmed { Record { standing: Some(request), latest: None } } else { Record { standing: None, latest: Some(request) } }
     }
 }
@@ -84,8 +83,8 @@ async fn withdrawn(peerings: &[([&str; 2], Request)], document: &Document) -> Re
     Ok(Box::pin(plan(&Run::new("retire", started), document, &environment, &host, Selection::Obsolete { data: BTreeSet::new() })).await?)
 }
 
-fn endpoints(target: &OperationTarget) -> Option<(&str, Option<&str>)> {
-    let OperationTarget::Resource(address) = target else { return None };
+fn endpoints(target: &report::Target) -> Option<(&str, Option<&str>)> {
+    let report::Target::Resource(address) = target else { return None };
     match address.segments() {
         [Segment::Network(network)] => Some((network.as_ref(), None)),
         [Segment::Network(network), Segment::Peering(peer)] => Some((network.as_ref(), Some(peer.as_ref()))),

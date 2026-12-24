@@ -13,17 +13,15 @@ use zirbana::route::Visibility;
 use zirbana_docker::Docker;
 use zirbana_docker::projects::Observation;
 use zirbana_placement::services::Hosting;
-use zirbana_state::records::Revision;
 
-use super::observation::{Desired, observed, protected};
-use super::report::{Effect, Location, Outcome, Retained, Stage};
+use super::observation::{Desired, observed};
+use super::report::{Effect, Location, Outcome, Retained, Stage, Target};
 use super::resources::Resources;
 use super::{RemovalError, Selection, provider, unavailable};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
 use crate::ingress::dns;
-use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::operator::Operator;
@@ -69,7 +67,7 @@ pub(super) struct Runtime {
 
 pub(super) struct Discovery {
     pub(super) machines: BTreeMap<Id<{ Kind::Machine }>, Runtime>,
-    pub(super) actions: Vec<(OperationTarget, Effect)>,
+    pub(super) actions: Vec<(Target, Effect)>,
     pub(super) outcomes: Vec<Outcome>,
 }
 
@@ -144,12 +142,12 @@ impl Inputs<'_> {
         let mut actions = Vec::new();
         for (address, withdrawn) in dns {
             match withdrawn {
-                Ok(Some(records)) => actions.push((OperationTarget::Resource(address), Effect::Dns { records })),
+                Ok(Some(records)) => actions.push((Target::Resource(address), Effect::Dns { records })),
                 Ok(None) => (),
-                Err(error) => outcomes.push(unavailable(Location::Native(OperationTarget::Resource(address)), error)),
+                Err(error) => outcomes.push(unavailable(Location::Native(Target::Resource(address)), error)),
             }
         }
-        let history = protected(state);
+        let needed = crate::release::kept(state)?;
         let upstreams = machines.values().flat_map(|runtime| runtime.upstreams.iter().copied()).collect::<BTreeSet<_>>();
         let backends = match selection {
             Selection::Workloads if machines.len() == named.machines.len() => BTreeMap::new(),
@@ -158,11 +156,10 @@ impl Inputs<'_> {
         let mut docker = Vec::new();
         for (machine, runtime) in &machines {
             if matches!(selection, Selection::Workloads) {
-                actions.push((OperationTarget::Machine(machine.clone()), Effect::Supervisor));
+                actions.push((Target::Daemons(machine.clone()), Effect::Supervisor));
             }
-            let impact = observed(project, machine, runtime, &self.desired, state, (&upstreams, history.get(machine), backends.get(machine.name())), selection);
-            actions.extend(impact.settle.into_iter().map(|id| (id.target.clone(), Effect::Recover(id))));
-            docker.extend(impact.remove.into_iter().map(|step| (step.stage, target(machine, &runtime.engine, &step.asset.id, step.stage), Effect::Docker(step))));
+            let impact = observed(project, runtime, &self.desired, state, (&upstreams, needed.get(machine.name()), backends.get(machine.name())), selection);
+            docker.extend(impact.remove.into_iter().map(|step| (step.stage, target(machine, &step.asset.id, step.stage), Effect::Docker(step))));
             let retained = impact.kept.into_iter().map(Retained::Workload).chain(impact.volumes.into_iter().map(Retained::Volume));
             outcomes.extend(retained.map(|resource| Outcome::Retained { machine: machine.name().clone(), resource }));
         }
@@ -173,7 +170,7 @@ impl Inputs<'_> {
             match probe {
                 Ok(impact) => {
                     retiring.insert(machine.name().clone());
-                    actions.push((OperationTarget::Machine(machine), Effect::Machine(impact)));
+                    actions.push((Target::Resource((&machine).into()), Effect::Machine(impact)));
                 }
                 Err(error) => outcomes.push(unavailable(Location::Machine(machine.name().clone()), error)),
             }
@@ -198,13 +195,7 @@ impl Inputs<'_> {
     }
 }
 
-fn target(machine: &Id<{ Kind::Machine }>, engine: &str, id: &str, stage: Stage) -> OperationTarget {
-    match stage {
-        Stage::Network => OperationTarget::Network { machine: machine.clone(), engine: engine.to_owned(), identity: id.to_owned() },
-        Stage::Workload | Stage::ServiceFrontend | Stage::Service => OperationTarget::Container { machine: machine.clone(), engine: engine.to_owned(), identity: id.to_owned() },
-    }
-}
-
-pub(super) fn operation(state: &Snapshot, target: &OperationTarget, revision: Revision) -> OperationId {
-    state.journal().unsettled_for(target, OperationAction::Retire).map_or_else(|| OperationId { revision, target: target.clone(), action: OperationAction::Retire }, |(id, _)| id.clone())
+fn target(machine: &Id<{ Kind::Machine }>, id: &str, stage: Stage) -> Target {
+    let (machine, id) = (machine.clone(), id.to_owned());
+    if stage == Stage::Network { Target::Network { machine, id } } else { Target::Container { machine, id } }
 }

@@ -14,7 +14,7 @@ use zirbana::app::process::Stop;
 use zirbana_terminal::process::{ExitStatus, Group};
 
 use super::github::GitHubError;
-use crate::journal::ReleaseSource;
+use crate::state::ReleaseSource;
 
 // --- [CHECKOUT] ------------------------------------------------------------------------
 

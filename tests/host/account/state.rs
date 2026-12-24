@@ -18,7 +18,6 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana_deployment::journal::OperationAction;
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Holder, StateFailure, StateKey};
@@ -78,8 +77,8 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         previous.update(|draft| Ok::<_, StateFailure>(draft.contents.hosts.insert(host.clone(), "predecessor".to_owned()))).await?;
         for revision in revisions {
             let fingerprint = Fingerprint::of(&revision)?;
-            let id = previous.begin_release(DeploymentIdentity { revision, fingerprint }, OperationAction::Apply, None, revision.at).await?;
-            previous.update(|draft| draft.commit_release(&id, fingerprint, revision.at)).await?;
+            previous.update(|draft| draft.begin_release(DeploymentIdentity { revision, fingerprint, source: None })).await?;
+            previous.update(|draft| draft.commit_release()).await?;
         }
         assert_matches!(opened(StateKey::generate().expose_secret())?.read(&environment).await, Err(StateFailure::Key { .. }));
 
@@ -102,7 +101,7 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         let (state, holder) = store.inspect(&environment).await?;
         let state = state.ok_or_else(|| io::Error::other("the released environment holds no state"))?;
         assert_eq!(state.contents.hosts.get(&host).map(String::as_str), Some("successor"), "{environment} state after release");
-        assert_eq!((state.history().map(|release| release.revision).collect::<Vec<_>>(), holder), (revisions.into_iter().rev().collect(), None), "{environment} revision order");
+        assert_eq!((state.history().map(|committed| committed.release.revision).collect::<Vec<_>>(), holder), (revisions.into_iter().rev().collect(), None), "{environment} revision order");
         for found in native.list(Some(&Path::from(backend.as_ref()))).try_collect::<Vec<_>>().await? {
             let stored = native.get(&found.location).await?.bytes().await?;
             assert!(!stored.windows(b"successor".len()).any(|window| window == b"successor"), "{} holds state in the clear", found.location);

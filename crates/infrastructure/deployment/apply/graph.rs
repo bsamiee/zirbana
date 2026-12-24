@@ -19,9 +19,11 @@ use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
 use zirbana_provisioning::graph::{Action, Change, Graph, Invalid, Reason};
 
 use super::Deploying;
+use super::releases::ReleaseRecord;
 use crate::application::application;
-use crate::ingress::{published, retained_backends, routed};
+use crate::ingress::{Publication, ROUTES, published, retained_backends, routed};
 use crate::machines::servers;
+use crate::release::{Running, evidence, is_resumed};
 use crate::state::Snapshot;
 use crate::suppliers::{acquisition, change};
 use crate::{DeploymentError, storage};
@@ -45,6 +47,11 @@ impl Changes<'_> {
     fn record(&mut self, address: Address, needs: impl IntoIterator<Item = Address>) {
         let run = change(&self.state, address.clone(), Action::Run, Value::Null);
         self.ordered.insert(address, Change { dependencies: needs.into_iter().collect(), ..run });
+    }
+
+    fn replace(&mut self, address: Address, action: Action, work: Value, needs: impl IntoIterator<Item = Address>) {
+        let replacing = change(&self.state, address.clone(), action, work);
+        self.ordered.insert(address, Change { action, dependencies: needs.into_iter().collect(), ..replacing });
     }
 
     fn supply(&mut self, address: Address, acquisition: Action, needs: impl IntoIterator<Item = Address>, work: Value) {
@@ -167,6 +174,7 @@ impl Deploying<'_> {
     }
 
     fn machines(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
+        let restoring = self.unfinished()?.into_iter().map(|(_, publication)| publication.gateway.name().clone()).collect::<BTreeSet<_>>();
         for (&name, host) in self.hosts {
             let subnets = changes.all(|segments| matches!(segments, [Segment::Network(network), Segment::Subnet(cidr)] if self.is_member(network, cidr, name)));
             let networks = |of: &Name| self.topology.members().filter(|(_, member)| member.name() == of).map(|(network, _)| network.clone()).collect::<Vec<_>>();
@@ -182,6 +190,7 @@ impl Deploying<'_> {
             changes.need(&runtime, admitted(name));
             let jump = host.machine.connection.jump.as_ref().map(Id::name);
             changes.need(&runtime, jump.into_iter().flat_map(|jump| admitted(jump).into_iter().chain([machine(jump, None)])));
+            changes.follow(&runtime, restoring.iter().filter(|gateway| *gateway != name).map(|gateway| machine(gateway, Some(Segment::Runtime))));
         }
         for asset in self.named.assets() {
             let Some(target) = asset.attachment() else { continue };
@@ -319,7 +328,14 @@ impl Deploying<'_> {
         for (owner, routes) in &owners {
             let publication = owner.child(Segment::Ingress);
             let processes = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] if owner.segments() == segments.get(..1).unwrap_or_default()));
-            changes.add(publication.clone(), Action::Update, processes.into_iter().chain([proxy.clone()]));
+            let needs = processes.into_iter().chain([proxy.clone()]);
+            match owner.kind() {
+                Kind::Container => {
+                    let is_standing = changes.state.record(&publication).is_some_and(|record| record.standing.is_some());
+                    changes.replace(publication.clone(), if is_standing { Action::Update } else { Action::Create }, Value::Null, needs);
+                }
+                _ => _ = changes.add(publication.clone(), Action::Update, needs),
+            }
             for route in routes.iter().filter(|route| route.route.visibility == Visibility::Public) {
                 let host = Address::from(Segment::Route(route.address.fqdn.clone()));
                 let zone = Address::from(&route.address.zone);
@@ -331,7 +347,13 @@ impl Deploying<'_> {
                 changes.need(&host, iter::once(zone).chain(tunnel));
             }
         }
-        withdrawn.into_iter().for_each(|owner| _ = changes.add(owner.child(Segment::Ingress), Action::Remove, [proxy.clone()]));
+        for owner in withdrawn {
+            let publication = owner.child(Segment::Ingress);
+            match owner.kind() {
+                Kind::Container => changes.replace(publication, Action::Remove, Value::Null, [proxy.clone()]),
+                _ => _ = changes.add(publication, Action::Remove, [proxy.clone()]),
+            }
+        }
         Ok(())
     }
 
@@ -363,7 +385,7 @@ impl Deploying<'_> {
                 .map(|route| Address::from(Segment::Route(route.address.fqdn.clone())))
                 .filter(|host| changes.ordered.contains_key(host))
                 .collect::<Vec<_>>();
-            changes.add(release.clone(), Action::Update, []);
+            changes.replace(release.clone(), state.record.action, state.record.work.clone(), []);
             let held = running.get(state.app.id.name()).into_iter().flatten().map(|on| machine(on, Some(Segment::Runtime)));
             changes.follow(&release, parts.into_iter().chain(hosts).chain(held));
         }
@@ -371,11 +393,10 @@ impl Deploying<'_> {
             return Ok(());
         }
         let retained = retained_backends(&self.claim.state())?;
-        for (name, on) in running.iter().filter(|(name, _)| !self.apps.contains_key(*name)) {
-            let id = Address::from(Segment::App(name.clone()));
-            let withdrawal = Some(id.child(Segment::Ingress)).filter(|withdrawal| changes.ordered.contains_key(withdrawal));
-            let hosts = on.iter().map(|host| machine(host, Some(Segment::Runtime)));
-            changes.add(id.child(Segment::Release), Action::Remove, withdrawal.into_iter().chain(hosts));
+        for (name, record) in &self.removed {
+            let withdrawal = Some(Address::from(Segment::App(name.clone())).child(Segment::Ingress)).filter(|withdrawal| changes.ordered.contains_key(withdrawal));
+            let hosts = running.get(name).into_iter().flatten().map(|host| machine(host, Some(Segment::Runtime)));
+            changes.replace(record.address.clone(), record.action, record.work.clone(), withdrawal.into_iter().chain(hosts));
         }
         let released = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Release]));
         let published = changes.all(|segments| matches!(segments, [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]));
@@ -415,6 +436,26 @@ impl Deploying<'_> {
         let held =
             observed.flat_map(|(on, listed)| listed.iter().filter(|held| self.operator.project.runs_currently(held)).filter_map(move |held| Some((application(held)?.parse().ok()?, [on.clone()]))));
         grouped(held)
+    }
+
+    pub(super) fn undeclared(&self, state: &Snapshot) -> Result<BTreeMap<Name, ReleaseRecord>, DeploymentError> {
+        let recorded = state.records.iter().filter(|(_, record)| !record.is_vacant()).filter_map(|(address, _)| if let [Segment::App(name), Segment::Release] = address.segments() { Some(name.clone()) } else { None });
+        let undeclared = self.running_apps().into_keys().chain(recorded).filter(|name| !self.apps.contains_key(name)).collect::<BTreeSet<_>>();
+        undeclared.into_iter().map(|name| ReleaseRecord::new(&Segment::App(name.clone()).into(), None, state).map(|record| (name, record))).collect()
+    }
+
+    pub(super) fn unfinished(&self) -> Result<Vec<(Address, Publication)>, DeploymentError> {
+        let (state, routes) = (self.claim.state(), routed(self.placement));
+        let open = state.records.iter().filter_map(|(address, record)| Some((address, record, record.open()?)));
+        let held = open.map(|(address, record, open)| {
+            let publication = match address.segments() {
+                [Segment::App(name), Segment::Release] if !is_resumed(record, self.release.contents.get(name))? => Running::read(open)?.and_then(|running| running.routes),
+                [container @ Segment::Container(_), Segment::Ingress] if routes.contains_key(&container.clone().into()) == (open.action == Action::Remove) => evidence(open, ROUTES)?,
+                _ => None,
+            };
+            Ok(publication.map(|publication| (address.clone(), publication)))
+        });
+        held.filter_map(Result::transpose).collect()
     }
 
     fn holds_unclaimed(&self, instance: &Instance<InstancePlacement>) -> bool {

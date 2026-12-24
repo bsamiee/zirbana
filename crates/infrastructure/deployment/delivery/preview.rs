@@ -20,12 +20,11 @@ use super::github::{Preview, preview_namespace};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run, released};
-use crate::journal::{NativeReceipt, OperationTarget, ReleaseSource};
 use crate::operator::Operator;
 use crate::plan::Proposal;
 use crate::retirement::{self, Selection};
 use crate::rollout::{Applied, Promotion};
-use crate::state::{ClaimStore, Snapshot};
+use crate::state::{ClaimStore, ReleaseSource, Snapshot};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -72,16 +71,7 @@ pub(crate) async fn state(run: &Run, document: &Document, environment: &Name, ho
     let storage = Operator::open(run, document, Some(crate::plan::environment(document, environment)?), host, Scope::Access).await?.store().await?;
     let (release, recorded) = tokio::join!(storage.read(environment), storage.read(&index));
     let (release, recorded) = (release?, recorded?);
-    Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied: applied_source(&release), previews: active(&recorded)?, storage })
-}
-
-fn applied_source(release: &Snapshot) -> Option<ReleaseSource> {
-    crate::release::lineage(release, release.applied()?.revision).find_map(|revision| {
-        release.journal().for_revision(revision).filter(|(id, _)| id.target == OperationTarget::Release).flat_map(|(_, operation)| operation.receipts()).find_map(|receipt| match receipt {
-            NativeReceipt::ReleaseSource(source) => Some(*source),
-            _ => None,
-        })
-    })
+    Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied: release.applied().and_then(|applied| applied.source), previews: active(&recorded)?, storage })
 }
 
 fn active(state: &Snapshot) -> Result<BTreeMap<NonZero<u64>, ActivePreview>, DeploymentError> {
@@ -126,7 +116,7 @@ pub(crate) async fn apply_preview(
         if !is_staged {
             claim.record(&address, |record| record.intend(Action::Create, Value::Null, staged.clone())).await?;
         }
-        let applied = Box::pin(Proposal::prepare(run, &document, &target, host).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
+        let applied = Box::pin(Proposal::prepare(run, &document, &target, host).await?.apply(run, Some(Promotion { source: Some(preview.source), expected: None }))).await?;
         if applied.outcome.failures.is_empty() {
             let outputs = Outputs { values: BTreeMap::from([(ACTIVE.to_owned(), staged)]), ..Outputs::default() };
             claim.record(&address, |record| record.complete(outputs)).await?;

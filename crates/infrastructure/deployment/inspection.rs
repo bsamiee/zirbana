@@ -11,9 +11,9 @@ use zirbana::environment::Environment;
 use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::project::{Document, DocumentError};
+use zirbana::project::Document;
 use zirbana::provider::Store;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_placement::services::hosted_service;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Fingerprint, Revision};
@@ -23,13 +23,11 @@ use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
 use crate::host::{Host, Run};
-use crate::journal::{Journal, OperationOutcome};
 use crate::record::{Deployed, Ownership};
 use crate::state::{ClaimStore, DeploymentIdentity, OBJECT, Snapshot, state_key};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod receipts;
 mod repair;
 
 pub use repair::{Adoption, RepairReport, adopt, repair};
@@ -65,7 +63,6 @@ pub struct StateRecord {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub service_containers: BTreeMap<String, String>,
     pub instances: BTreeMap<Name, Instance>,
-    pub journal: Journal,
 }
 
 #[derive(Debug, Serialize)]
@@ -80,8 +77,7 @@ pub struct Instance {
 impl StateRecord {
     fn from_state(state: Snapshot, holder: Option<Holder>) -> Result<Self, StateFailure> {
         let basis = state.basis()?;
-        let revisions = state.history().map(|release| release.revision).collect();
-        let journal = state.journal().clone();
+        let revisions = state.history().map(|committed| committed.release.revision).collect();
         let (pending, applied) = (state.pending().cloned(), state.applied().cloned());
         let resources = state.records;
         let Deployed { hosts, volumes, service_containers, record, .. } = state.contents;
@@ -93,7 +89,7 @@ impl StateRecord {
                 (name, Instance { ports, system_identifier, volume_created_at, ownership })
             })
             .collect();
-        Ok(Self { basis, holder, revisions, pending, applied, resources, hosts, volumes, service_containers, instances, journal })
+        Ok(Self { basis, holder, revisions, pending, applied, resources, hosts, volumes, service_containers, instances })
     }
 }
 
@@ -115,6 +111,7 @@ impl fmt::Display for Inspection {
         }
         recorded.revisions.iter().try_for_each(|revision| writeln!(out, "Committed revision {revision}"))?;
         for (address, record) in &recorded.resources {
+            record.standing.iter().filter(|_| address.kind() == Kind::Release).try_for_each(|request| writeln!(out, "{address} is {} since {}", request.id, request.at))?;
             object(record).iter().try_for_each(|id| writeln!(out, "{address} is {id}"))?;
             record.open().iter().try_for_each(|request| {
                 let state = if request.receipt.is_some() { "sent" } else { "not sent" };
@@ -124,15 +121,6 @@ impl fmt::Display for Inspection {
         recorded.hosts.keys().try_for_each(|name| writeln!(out, "Machine {name} has a recorded SSH identity"))?;
         recorded.volumes.iter().try_for_each(|(instance, machine)| writeln!(out, "Instance {instance} on {machine}"))?;
         recorded.service_containers.iter().try_for_each(|(unit, id)| writeln!(out, "Service container {unit} uses {id}"))?;
-        for (id, operation) in recorded.journal.iter().sorted_by_key(|(_, operation)| operation.at()) {
-            write!(out, "{} {id} · {} · ", operation.at(), operation.request())?;
-            match operation.outcome() {
-                Some(OperationOutcome::Applied) => write!(out, "applied")?,
-                Some(OperationOutcome::Rejected { reason }) => write!(out, "rejected ({reason})")?,
-                None => write!(out, "pending")?,
-            }
-            writeln!(out, " · {} native receipts", operation.receipts().len())?;
-        }
         Ok(())
     }
 }
@@ -229,7 +217,7 @@ pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &
 pub async fn history(run: &Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
     run.bounded(async || {
         let retained = stored(document, host, environment).await?.read(environment).await?;
-        let revisions = retained.history().map(|release| release.revision).sorted_unstable_by(|left, right| right.cmp(left)).take(limit.map_or(usize::MAX, NonZero::get)).collect();
+        let revisions = retained.history().map(|committed| committed.release.revision).sorted_unstable_by(|left, right| right.cmp(left)).take(limit.map_or(usize::MAX, NonZero::get)).collect();
         Ok(History { environment: environment.clone(), revisions })
     })
     .await
@@ -277,11 +265,7 @@ pub async fn transfer(run: &Run, document: &Document, host: &Host, to: Option<St
         let reason = "the definition already keeps its state there. Move with the definition that names the previous store".to_owned();
         return Err(DeploymentError::Destination { name: placed(to.as_ref()), reason });
     }
-    let target = Document { state: to, ..document.clone() }.compile().map_err(|error| match error {
-        DocumentError::Rules { refusals, .. } => DeploymentError::Refused { refusals, environment: None },
-        DocumentError::Shape(source) => source.into(),
-    })?;
-    let target = target.into_document();
+    let target = Document { state: to, ..document.clone() }.compile()?.into_document();
     run.bounded(async || ClaimStore::declared(&target, host, &state_inputs(document, host, leading(document)).await?).await).await?;
     let (environments, failure) = each(run, document, host, async |origin, environment, held| {
         let destination = ClaimStore::declared(&target, host, held).await?;

@@ -20,10 +20,8 @@ use zirbana_placement::services::ServicePlacement;
 use zirbana_state::records::Fingerprint;
 
 use super::{Deployment, Proposal, Review, environment, observe};
-use crate::application::container::process_name;
 use crate::host::{Host, Run};
 use crate::inventory::ssh::current;
-use crate::journal::{NativeReceipt, OperationOutcome, OperationTarget};
 use crate::ownership::{project, unit};
 use crate::report::{Plan, Process, Schema, Supplier};
 use crate::rollout::Applied;
@@ -99,7 +97,6 @@ impl Executable {
             || placement.resources.instances.iter().flat_map(|instance| &instance.shares).any(|share| share.kind.messages().next().is_some())
             || !placement.routes.is_empty()
             || placement.ingress.is_some()
-            || state.journal().unsettled().any(|(id, _)| matches!(id.target, OperationTarget::Ingress { .. }))
             || !crate::ingress::retained_backends(state)?.is_empty()
             || !plan.containers.is_empty()
             || !plan.daemons.is_empty()
@@ -228,7 +225,6 @@ impl Executable {
                 return Err(self.stale(format_args!("the account, owner, identity, version or capacity of {name} changed")));
             }
         }
-        let project = project(&self.backend, &self.environment);
         for (name, reviewed) in &self.machines {
             let live = current.machines.get(name).ok_or_else(|| self.stale(format_args!("machine {name} is missing")))?;
             self.require_ssh(name, &live.host)?;
@@ -260,27 +256,13 @@ impl Executable {
                 }
             }
             let mut expected = reviewed.containers.clone();
-            if let Some(release) = state.releases().next().filter(|_| resuming) {
-                let operations = || state.journal().for_revision(release.revision);
-                if operations().any(|(operation, entry)| matches!(&operation.target, OperationTarget::Machine(id) if id.name() == name) && entry.outcome() == Some(&OperationOutcome::Applied)) {
-                    expected.clear();
-                }
-                for (operation, entry) in operations() {
-                    let OperationTarget::Process { machine, app, process, replica } = &operation.target else { continue };
-                    if machine.name() != name {
-                        continue;
-                    }
-                    let unit = process_name(&project, app.name(), process, *replica);
-                    let deployed = match entry.receipts().last() {
-                        _ if matches!(entry.outcome(), Some(OperationOutcome::Rejected { .. })) => None,
-                        Some(NativeReceipt::Process { id, .. }) => Some(id),
-                        None => observed.get(&unit).filter(|held| held.release == Some(release.revision.id)).map(|held| &held.id),
-                        _ => None,
-                    };
-                    if let Some(id) = deployed {
-                        expected.insert(unit, id.clone());
-                    }
-                }
+            if resuming {
+                let pending = state.pending().map(|pending| pending.revision.id);
+                expected.retain(|unit, _| pending.is_some() && live.containers.contains_key(unit));
+                let recorded = crate::release::recorded(state)?.into_iter().flat_map(|running| running.containers).filter(|(_, replica)| replica.machine == *name);
+                expected.extend(recorded.map(|(unit, replica)| (unit, replica.id)).filter(|(unit, _)| pending.is_none() || live.containers.contains_key(unit)));
+                let labelled = observed.iter().filter(|(unit, held)| live.containers.contains_key(*unit) && pending.is_some() && held.release == pending);
+                expected.extend(labelled.map(|(unit, held)| (unit.clone(), held.id.clone())));
             }
             if expected != live.containers {
                 return Err(self.stale(format_args!("the deployed containers on {name} changed")));

@@ -224,7 +224,7 @@ impl<Address> Record<Address> {
                 let named = Receipt { call, sent, submission: Some(Submission::new(object, None)) };
                 open.receipt = Some(serde_json::to_value(named).map_err(|source| Fault::unusable("receipt", source))?);
             }
-            None => open.outcome = Some(Err("an operator found that it created nothing".to_owned())),
+            None => (open.outcome, open.ended) = (Some(Err("an operator found that it created nothing".to_owned())), Some(Timestamp::now())),
         }
         Ok(())
     }

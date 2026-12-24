@@ -9,7 +9,7 @@ use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana_docker::{Docker, Project};
 use zirbana_provisioning::graph::Action;
 
-use super::report::{Effect, Location, Outcome};
+use super::report::{Effect, Location, Outcome, Target};
 use super::unavailable;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
@@ -17,7 +17,6 @@ use crate::accounts::compute::AssetDetails;
 use crate::accounts::requirements::{Scope, required};
 use crate::host::Host;
 use crate::ingress::edge;
-use crate::journal::OperationTarget;
 use crate::machines::connections::Connections;
 use crate::network::{ADOPTED, Topology};
 use crate::state::{Claim, Snapshot};
@@ -69,7 +68,7 @@ pub(super) struct Resources<'recorded> {
 impl Resources<'_> {
     const fn topology(&self) -> Topology<'_> { Topology { backend: self.backend, environment: self.recorded, accounts: self.accounts } }
 
-    pub(super) async fn discover(&self, state: &Snapshot, hosted: &BTreeSet<Name>, data: &BTreeSet<String>) -> Result<(Vec<(OperationTarget, Effect)>, Vec<Outcome>), DeploymentError> {
+    pub(super) async fn discover(&self, state: &Snapshot, hosted: &BTreeSet<Name>, data: &BTreeSet<String>) -> Result<(Vec<(Target, Effect)>, Vec<Outcome>), DeploymentError> {
         let (mut effects, mut outcomes, mut defaults) = (Vec::new(), Vec::new(), Vec::new());
         for target in undeclared(state, self.named, hosted) {
             if self.is_default_subnet(state, &target)? {
@@ -77,14 +76,14 @@ impl Resources<'_> {
                 continue;
             }
             match self.effect(state, &target, data, &outcomes).await {
-                Ok(Ok(effect)) => effects.push((OperationTarget::Resource(target), effect)),
-                Ok(Err(reason)) => outcomes.push(Outcome::Kept { target: OperationTarget::Resource(target), reason }),
+                Ok(Ok(effect)) => effects.push((Target::Resource(target), effect)),
+                Ok(Err(reason)) => outcomes.push(Outcome::Kept { target: Target::Resource(target), reason }),
                 Err(error @ DeploymentError::Store(_)) => return Err(error),
-                Err(error) => outcomes.push(unavailable(Location::Native(OperationTarget::Resource(target)), error)),
+                Err(error) => outcomes.push(unavailable(Location::Native(Target::Resource(target)), error)),
             }
         }
-        let retained = defaults.into_iter().filter(|subnet| !effects.iter().any(|(target, _)| matches!(target, OperationTarget::Resource(target) if target.contains(subnet))));
-        outcomes.extend(retained.map(|target| Outcome::Kept { target: OperationTarget::Resource(target), reason: "the default subnet belongs to its network".to_owned() }));
+        let retained = defaults.into_iter().filter(|subnet| !effects.iter().any(|(target, _)| matches!(target, Target::Resource(target) if target.contains(subnet))));
+        outcomes.extend(retained.map(|target| Outcome::Kept { target: Target::Resource(target), reason: "the default subnet belongs to its network".to_owned() }));
         let unknown = data.iter().filter(|name| !effects.iter().any(|(target, _)| target.to_string() == **name)).join(", ");
         if !unknown.is_empty() {
             let reason = format!(
@@ -107,7 +106,7 @@ impl Resources<'_> {
             return Ok(Err(format!("machine {machine} runs in it")));
         }
         let mut held = outcomes.iter().filter_map(|outcome| match outcome {
-            Outcome::Kept { target: OperationTarget::Resource(retained), .. } | Outcome::Unavailable { location: Location::Native(OperationTarget::Resource(retained)), .. } => Some(retained),
+            Outcome::Kept { target: Target::Resource(retained), .. } | Outcome::Unavailable { location: Location::Native(Target::Resource(retained)), .. } => Some(retained),
             _ => None,
         });
         let is_data = matches!(target.segments(), [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] | [Segment::Instance(_), Segment::Runtime]);

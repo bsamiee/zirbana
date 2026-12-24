@@ -214,6 +214,9 @@ impl Plan {
             *basis = state;
             *schemas = definitions.digests().collect();
         }
+        for (app, (_, images)) in &builds.restored {
+            self.applications.get_mut(app).into_iter().for_each(|report| report.image = images.values().next().cloned().or_else(|| report.image.take()));
+        }
         for (app, planned) in &builds.planned {
             let Some((report, planned)) = self.applications.get_mut(app).zip(planned.as_ref()) else { continue };
             (report.capture, report.image) = (Some(planned.capture.clone()), planned.image().cloned());

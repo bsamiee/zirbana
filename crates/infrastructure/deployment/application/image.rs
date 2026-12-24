@@ -28,6 +28,7 @@ use crate::containers::resolve_images;
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::ownership::{NAMESPACE, WorkloadLabel};
+use crate::release::Contents;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,6 +93,7 @@ pub(crate) struct Builds<'definition> {
     pub project: Project,
     pub input: Option<BuildInput>,
     pub planned: BTreeMap<Name, Option<Planned>>,
+    pub restored: BTreeMap<Name, (Contents, BTreeMap<Name, PinnedImage>)>,
 }
 
 impl Builds<'_> {
@@ -151,22 +153,44 @@ impl Builds<'_> {
         Ok(Planned { capture, artifact })
     }
 
-    pub(crate) fn identities(&self) -> Result<NEVec<Value>, serde_json::Error> {
-        let identity = |built| serde_json::to_value((self.repository.map(ToString::to_string), built));
-        let tree = self.input.as_ref().map(|input| serde_json::to_value((input.working.tree().to_string(), &input.generated)).and_then(identity)).transpose()?;
-        let captures = self.planned.iter().map(|(app, planned)| Some((app, &planned.as_ref()?.capture))).collect::<Option<BTreeMap<_, _>>>();
-        Ok(match (captures, tree) {
-            (None, Some(tree)) => NEVec::new(tree),
-            (captures, tree) => NEVec::from((identity(serde_json::to_value(captures)?)?, Vec::from_iter(tree))),
-        })
+    pub(crate) fn identities(&self, app: &Name) -> Result<Vec<Value>, serde_json::Error> {
+        let capture = self.planned.get(app).and_then(Option::as_ref).map(|planned| serde_json::to_value(&planned.capture)).transpose()?;
+        let tree = self.input.as_ref().map(|input| serde_json::to_value((input.working.tree().to_string(), input.generated.values().collect::<Vec<_>>()))).transpose()?;
+        let known = capture.into_iter().chain(tree).collect::<Vec<_>>();
+        Ok(if known.is_empty() { vec![Value::Null] } else { known })
     }
 
-    pub(crate) fn still_holds(&self, app: &Name, released: &Digest) -> bool {
-        let planned = self.planned.get(app).and_then(Option::as_ref).filter(|_| self.repository.is_some());
-        planned.is_none_or(|planned| planned.image().is_some_and(|image| image.digest == *released))
+    pub(crate) async fn restore(
+        &mut self,
+        contents: &Contents,
+        engines: impl IntoIterator<Item = (&Name, Option<(&Docker, &Platform)>)>,
+        app: &Name,
+        images: &BTreeMap<Name, Digest>,
+    ) -> Result<(), DeploymentError> {
+        let named = |repository: &Reference, digest: &Digest| PinnedImage::new(repository, digest.clone(), None);
+        let mut restored = BTreeMap::new();
+        for (machine, engine) in engines {
+            let digest = images.get(machine).or_else(|| images.values().next()).ok_or_else(|| missing(app))?;
+            let places = [Some(local(self.backend, app)), self.repository.cloned()].into_iter().flatten().map(|repository| named(&repository, digest)).collect::<Vec<_>>();
+            let mut found = None;
+            for (place, (docker, platform)) in places.iter().filter_map(|place| Some((place, engine?))) {
+                found = found.or(docker.image(&place.reference, Some(platform)).await?.filter(|held| held.has_digest(digest)).map(|_| place.clone()));
+            }
+            let image = match (found, self.repository) {
+                (Some(image), _) => image,
+                (None, Some(repository)) => self.registry.resolve(&repository.clone_with_digest(digest.to_string())).await.map_err(|error| unkept(app, machine, digest, &Report::new(error)))?.0,
+                (None, None) => return Err(unkept(app, machine, digest, &"the definition names no `registry`, which keeps every image")),
+            };
+            restored.insert(machine.clone(), image);
+        }
+        self.restored.insert(app.clone(), (contents.clone(), restored));
+        Ok(())
     }
 
     pub(crate) async fn image(&self, app: &App, engines: &NEVec<Engine<'_>>) -> Result<PinnedImage, DeploymentError> {
+        if let Some(image) = self.restored.get(app.id.name()).and_then(|(_, images)| images.get(engines.first().machine.name())) {
+            return Ok(image.clone());
+        }
         let offered = engines.nonempty_iter().map(|engine| (engine.docker, engine.platform)).collect::<NEVec<_>>();
         let capture = match self.planned.get(app.id.name()).and_then(Option::as_ref).map(|planned| &planned.artifact) {
             Some(Artifact::Image(image)) => return Ok(image.clone()),
@@ -311,7 +335,13 @@ pub(crate) async fn image(
     Ok(docker.acquire(&image, Some(platform)).await?.into())
 }
 
+fn local(backend: &Name, app: &Name) -> Reference { Reference::with_tag("docker.io".to_owned(), format!("{NAMESPACE}/{backend}/{app}"), String::new()) }
+
+fn unkept(app: &Name, machine: &Name, digest: &Digest, reason: &dyn core::fmt::Display) -> DeploymentError {
+    DeploymentError::Unsupported { target: app.clone(), reason: format!("{machine} no longer holds the image {digest} of this release: {reason}") }
+}
+
 async fn loaded(capture: &Capture, registry: &Client, (backend, app): (&Name, &App), engines: &NEVec<&Docker>) -> Result<PinnedImage, DeploymentError> {
-    let repository = Reference::with_tag("docker.io".to_owned(), format!("{NAMESPACE}/{backend}/{}", app.id.name()), String::new());
+    let repository = local(backend, app.id.name());
     Ok(Box::pin(capture.build(&Build { registry, repository: &repository, destination: Destination::Engines(engines), .. })).await?)
 }
