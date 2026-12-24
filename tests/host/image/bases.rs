@@ -17,9 +17,8 @@ use tokio::time::{interval, timeout};
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
 use zirbana_build::{Application, Build, BuildError, BuildInputs, Capture, Content, Destination, Ecosystem, EcosystemError, Image, SourceError, WorkingTree};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel};
-use zirbana_docker::containers::connections::probe_image;
 use zirbana_docker::containers::exec::{Limits, Output};
-use zirbana_docker::containers::temporary::Temporary;
+use zirbana_docker::containers::temporary::{IMAGES, Temporary};
 use zirbana_docker::{Docker, DockerError, Label, Namespace, Project};
 use zirbana_docker_tests::Object;
 use zirbana_registry::{AuthConfig, Client, PinnedImage, RegistryError};
@@ -337,7 +336,7 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Box<dyn 
     own_project(&engine, &project.to_string())?;
     let outcome = async {
         let platform = engine.daemon().await?.platform;
-        let curl = engine.acquire(&probe_image()?, Some(&platform)).await?;
+        let curl = engine.acquire(&IMAGES.curl, Some(&platform)).await?;
         let body = ContainerCreateBody { image: Some(tag.clone()), env: Some(vec!["SERVER_ROOT=/public".to_owned()]), labels: Some(project.labels()), ..ContainerCreateBody::default() };
         let server = engine.api().create_container(None::<CreateContainerOptions>, body).await?.id;
         engine.api().start_container(&server, None).await?;

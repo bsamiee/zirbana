@@ -12,7 +12,6 @@ use oci_spec::image::{Arch, Platform};
 use rawzip::ZipArchiveWriter;
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::ecosystems::Images;
 use zirbana_build::ecosystems::dotnet::RollForward;
 use zirbana_build::ecosystems::evaluation::Evaluation;
 use zirbana_build::{Application, BuildInputs, Ecosystem, EcosystemError};
@@ -607,7 +606,7 @@ fn node_and_pnpm_are_the_newest_pins_the_apps_manifests_admit_else_the_workspace
         };
         let app = format!(r#"{{ "name": "portfolio", "packageManager": "yarn@4.5.0"{} }}"#, engines(own));
         let root = format!(r#"{{ "name": "studio", "packageManager": "pnpm@11.4.2+sha512.{}"{} }}"#, "0f".repeat(64), engines(above));
-        read(node("./apps/portfolio"), &stated(workspace(), &[("apps/portfolio/package.json", &app), ("package.json", &root)]), ran).map(|(closure, _)| closure.images)
+        read(node("./apps/portfolio"), &stated(workspace(), &[("apps/portfolio/package.json", &app), ("package.json", &root)]), ran).map(|(closure, _)| closure)
     };
     let newest = read(None, None)?;
     let version = |image: &str| -> Result<Version, Box<dyn Error>> {
@@ -615,13 +614,13 @@ fn node_and_pnpm_are_the_newest_pins_the_apps_manifests_admit_else_the_workspace
         let tag = reference.tag().ok_or("an image version tag")?;
         Ok(Version::parse(tag.strip_suffix("-trixie-slim").ok_or("the build image's variant")?)?)
     };
-    let newest_node = version(&newest.builder)?;
+    let newest_node = version(&newest.images.builder.reference)?;
     let below = format!("<{}", newest_node.major());
     let older = read(Some(&below), Some(">=0"))?;
-    let older_node = version(&older.builder)?;
-    assert_eq!(read(Some(">=0"), None)?, older, "a stable range excludes the current alpha");
-    assert!(older_node < newest_node && Range::parse(&below)?.satisfies(&older_node), "the app's range over the workspace's: {older:?}");
-    assert_eq!(read(None, Some(&below))?, older, "the workspace's range where the app states none");
+    let older_node = version(&older.images.builder.reference)?;
+    assert_eq!(read(Some(">=0"), None)?.images, older.images, "a stable range excludes the current alpha");
+    assert!(older_node < newest_node && Range::parse(&below)?.satisfies(&older_node), "the app's range over the workspace's: {:?}", older.images);
+    assert_eq!(read(None, Some(&below))?.images, older.images, "the workspace's range where the app states none");
     assert_eq!(newest.package_manager, Some(Version::from((11, 4, 2))), "the build installs the pnpm the root's `packageManager` names, its hash left off, and a member's is not read");
     Ok(())
 }
@@ -639,7 +638,7 @@ fn node_and_pnpm_are_the_newest_pins_the_apps_manifests_admit_else_the_workspace
 #[case::exact_version_the_lockfile_records_not(r#"{ "devEngines": { "packageManager": { "name": "pnpm", "version": "12.24.0" } } }"#, (12, 24, 0))]
 fn pnpm_is_the_release_pnpm_itself_switches_to_for_its_workspace(#[case] root: &str, #[case] want: (u64, u64, u64)) -> Result<(), Read> {
     let (read, _) = read(node("./apps/portfolio"), &stated(workspace(), &[("package.json", root)]), ran)?;
-    assert_eq!(read.images.package_manager, Some(Version::from(want)), "{root}");
+    assert_eq!(read.package_manager, Some(Version::from(want)), "{root}");
     Ok(())
 }
 
@@ -657,8 +656,8 @@ fn uv_project_its_export_installs_none_of_is_built_from_its_own_folder() -> Resu
 #[case::major_to_the_next_band_first(Some(r#"{ "sdk": { "version": "10.0.100", "rollForward": "major" } }"#), [10, 0, 4])]
 #[case::major_past_its_major(Some(r#"{ "sdk": { "version": "10.0.500", "rollForward": "major" } }"#), [11, 0, 1])]
 fn dotnet_sdk_is_the_band_global_json_rolls_forward_to(#[case] global: Option<&str>, #[case] band: [u64; 3]) -> Result<(), Box<dyn Error>> {
-    let (BuildInputs { images: Images { builder, .. }, .. }, _) = read(project("./apps/api/Api.csproj"), &solution(global), sdk)?;
-    let reference: Reference = builder.parse()?;
+    let (BuildInputs { images, .. }, _) = read(project("./apps/api/Api.csproj"), &solution(global), sdk)?;
+    let reference: Reference = images.builder.reference.parse()?;
     let semver::Version { major, minor, patch, .. } = semver::Version::parse(reference.tag().ok_or("the SDK image's version")?)?;
     assert_eq!([major, minor, patch / 100], band, "the catalog pins SDK bands 10.0.4xx and 11.0.1xx, chosen by .NET's `rollForward` rules");
     Ok(())

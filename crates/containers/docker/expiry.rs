@@ -1,6 +1,5 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use bollard::models::{ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum};
@@ -13,6 +12,7 @@ use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use tokio::task;
 use validated::Validated;
+use zirbana_filesystem::existing;
 
 use crate::client::{Docker, joined};
 use crate::containers::{labels, name_of, summary_id};
@@ -73,7 +73,7 @@ pub struct Deadline {
 }
 
 impl Deadline {
-    pub async fn read(file: &Path) -> Result<Option<Self>, DockerError> { present(fs_err::tokio::read(file).await)?.map(|bytes| Self::decode(file, &bytes)).transpose() }
+    pub async fn read(file: &Path) -> Result<Option<Self>, DockerError> { existing(fs_err::tokio::read(file).await)?.map(|bytes| Self::decode(file, &bytes)).transpose() }
 
     pub fn decode(file: &Path, bytes: &[u8]) -> Result<Self, DockerError> { decode(&file.display().to_string(), bytes) }
 
@@ -118,7 +118,7 @@ impl Docker {
             failures.extend(expired.err().into_iter().flatten());
         }
         let ended = records.into_iter().filter(|id| !holding.contains(id)).map(|id| sweep.deadlines.join(id));
-        let cleared = each(ended.map(async |file| present(fs_err::tokio::remove_file(file).await)).collect(), sweep.bound).await;
+        let cleared = each(ended.map(async |file| Ok(existing(fs_err::tokio::remove_file(file).await)?)).collect(), sweep.bound).await;
         failures.extend(cleared.err().into_iter().flatten());
         all(failures)
     }
@@ -166,20 +166,13 @@ impl Docker {
 }
 
 async fn recorded(deadlines: &Path) -> Result<Vec<String>, DockerError> {
-    let Some(mut entries) = present(fs_err::tokio::read_dir(deadlines).await)? else { return Ok(Vec::new()) };
+    let Some(mut entries) = existing(fs_err::tokio::read_dir(deadlines).await)? else { return Ok(Vec::new()) };
     let mut ids = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
         let regular = entry.file_type().await?.is_file();
         ids.extend(entry.file_name().into_string().ok().filter(|name| regular && !name.starts_with('.')));
     }
     Ok(ids)
-}
-
-fn present<T>(answer: io::Result<T>) -> Result<Option<T>, DockerError> {
-    match answer {
-        Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(None),
-        answer => Ok(answer.map(Some)?),
-    }
 }
 
 fn record(deadlines: &Path, lifetime: &str) -> PathBuf {

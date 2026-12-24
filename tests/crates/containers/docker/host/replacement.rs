@@ -7,8 +7,8 @@ use bollard::models::ContainerCreateBody;
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
-use zirbana_docker::containers::connections::probe_image;
 use zirbana_docker::containers::health::{Check, Probe};
+use zirbana_docker::containers::temporary::IMAGES;
 use zirbana_docker::projects::replacement::{Handover, Member, Retention};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Project};
 use zirbana_docker_tests::{Object, own};
@@ -39,7 +39,7 @@ impl Trial {
         };
         let check = Check::Command(NEVec::new(if ready { "true" } else { "false" }.to_owned()));
         let probe = Probe { check: Some(check), within: Duration::from_secs(5) };
-        Ok(ContainerSpec { project: self.project.clone(), identity: self.name(name), name: self.name(name), image: probe_image()?, body, probe, drain: Duration::ZERO, .. })
+        Ok(ContainerSpec { project: self.project.clone(), identity: self.name(name), name: self.name(name), image: IMAGES.curl.clone(), body, probe, drain: Duration::ZERO, .. })
     }
 
     async fn first(&self, name: &str) -> Result<String, Box<dyn Error>> { self.docker.converge(&self.spec(name, "first", true)?).await.map_err(shown) }

@@ -1,8 +1,11 @@
+use std::collections::HashMap;
+
 use bollard::models::{Volume, VolumeCreateRequest};
+use bollard::query_parameters::ListVolumesOptions;
 
 use crate::client::Docker;
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
-use crate::projects::{Namespace, ensured};
+use crate::projects::{Namespace, ensured, warn};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -18,5 +21,15 @@ impl Docker {
             && request.driver_opts.iter().flatten().all(|(key, value)| observed.options.get(key) == Some(value));
         matches.ok_or_else(|| Conflict { name: name.to_owned(), owner: ConflictOwner::Volume })?;
         Ok(observed)
+    }
+
+    pub(crate) async fn volumes(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> { Ok(self.volume_inventory(filters).await?.0) }
+
+    pub(crate) async fn volume_inventory(&self, filters: HashMap<String, Vec<String>>) -> Result<(Vec<Volume>, bool), DockerError> {
+        let listed = self.api().list_volumes(Some(ListVolumesOptions { filters: Some(filters) })).await?;
+        let warnings = listed.warnings.unwrap_or_default();
+        let complete = listed.volumes.is_some() && warnings.iter().all(String::is_empty);
+        warn("volumes", warnings);
+        Ok((listed.volumes.unwrap_or_default(), complete))
     }
 }

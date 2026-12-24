@@ -5,48 +5,25 @@ use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
+use bollard::models::{ContainerCreateBody, EndpointSettings, ExecConfig, HostConfig};
 use futures::{StreamExt, stream};
+use ipnet::IpNet;
+use itertools::Itertools;
 use procfs_core::net::{TcpNetEntries, TcpNetEntry, TcpState};
 use procfs_core::{ExplicitSystemInfo, FromBufReadSI};
+use serde_json::Value;
 use tokio::time::{Instant, timeout};
-use zirbana_registry::{PinnedImage, RegistryError};
 
-#[cfg(feature = "ssh")]
-use crate::client::Host;
-use crate::client::{Docker, pauses, within};
-use crate::containers::temporary::Temporary;
+use crate::client::{Docker, Host, pauses, within};
+use crate::containers::exec::Limits;
+use crate::containers::temporary::{IMAGES, Temporary};
 use crate::containers::{is_running, labels};
-use crate::errors::DockerError;
+use crate::errors::{DockerError, decode};
 use crate::projects::{Label, Namespace, Project};
 
-static_toml::static_toml! {
-    #[static_toml(auto_doc = false)]
-    pub(crate) const IMAGES = include_toml!("images.toml");
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [HELPER]
-
-pub fn probe_image() -> Result<PinnedImage, RegistryError> { PinnedImage::parse(IMAGES.curl) }
-
-pub(super) fn dial(address: IpAddr, port: u16, limit: Duration) -> Vec<String> { ["nc", "-z", "-w", &seconds(limit), &address.to_string(), &port.to_string()].map(str::to_owned).into() }
-
-pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
-
-impl Docker {
-    pub(crate) async fn network_helper(&self, namespace: &Namespace, network: String) -> Result<Temporary, DockerError> {
-        let body = ContainerCreateBody {
-            image: Some(self.acquire(&probe_image()?, None).await?.id.to_string()),
-            host_config: Some(HostConfig { network_mode: Some(network), ..HostConfig::default() }),
-            ..ContainerCreateBody::default()
-        };
-        Temporary::start(self, namespace, body, None).await
-    }
-}
 
 // --- [REACHABILITY]
 
@@ -55,7 +32,7 @@ impl Docker {
         if endpoints.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let helper = self.network_helper(&project.namespace, project.network().name).await?;
+        let helper = Temporary::in_network(self, &project.namespace, project.network().name).await?;
         let reached = self.reachable_from(helper.id(), endpoints, bound, window).await;
         helper.close().await.map(|()| reached)
     }
@@ -74,26 +51,61 @@ impl Docker {
     }
 }
 
-// --- [CONNECTIONS]
+pub(super) fn dial(address: IpAddr, port: u16, limit: Duration) -> Vec<String> { ["nc", "-z", "-w", &seconds(limit), &address.to_string(), &port.to_string()].map(str::to_owned).into() }
+
+pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
+
+// --- [TUNNELS]
+
+struct Tunnel {
+    port: NonZero<u16>,
+    #[cfg(feature = "ssh")]
+    forward: Option<zirbana_ssh::forwarding::Forward>,
+}
+
+impl Tunnel {
+    async fn close(self) -> Result<(), DockerError> {
+        #[cfg(feature = "ssh")]
+        if let Some(forward) = self.forward {
+            forward.close().await?;
+        }
+        Ok(())
+    }
+}
 
 impl Docker {
     pub async fn with_loopback<T, E: From<DockerError>>(&self, port: NonZero<u16>, run: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, E> {
-        #[cfg(feature = "ssh")]
-        if let Host::Ssh(connection) = self.host() {
-            let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port.get()));
-            let forward = connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), target.into()).await.map_err(DockerError::from)?;
-            let result = run(forward.port()).await;
-            return match (result, forward.close().await.map_err(DockerError::from)) {
-                (Ok(_), Err(error)) => Err(error.into()),
-                (result, closed) => {
-                    closed.unwrap_or_else(|error| tracing::warn!(%error, "could not close the forwarded port"));
-                    result
-                }
-            };
+        let tunnel = self.open_tunnel(port).await?;
+        let result = run(tunnel.port).await;
+        match tunnel.close().await {
+            Err(error) if result.is_ok() => Err(error.into()),
+            closed => {
+                closed.unwrap_or_else(|error| tracing::warn!(%error, "could not close the forwarded port"));
+                result
+            }
         }
-        run(port).await
     }
 
+    #[cfg_attr(not(feature = "ssh"), expect(clippy::unused_async, reason = "The `ssh` feature opens a forwarded port here"))]
+    async fn open_tunnel(&self, port: NonZero<u16>) -> Result<Tunnel, DockerError> {
+        Ok(match self.host() {
+            #[cfg(feature = "ssh")]
+            Host::Ssh(connection) => {
+                let forward = connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, port.get())).into()).await?;
+                Tunnel { port: forward.port(), forward: Some(forward) }
+            }
+            Host::Socket(_) | Host::VirtualMachine(_) => Tunnel {
+                port,
+                #[cfg(feature = "ssh")]
+                forward: None,
+            },
+        })
+    }
+}
+
+// --- [ESTABLISHED]
+
+impl Docker {
     pub async fn tcp_peers(&self, container: &str) -> Result<BTreeSet<SocketAddr>, DockerError> {
         let sockets = self.tcp_sockets(container).await?.into_iter().filter(|socket| socket.state == TcpState::Established);
         Ok(sockets.map(|socket| SocketAddr::new(socket.remote_address.ip().to_canonical(), socket.remote_address.port())).collect())
@@ -120,7 +132,7 @@ impl Docker {
     }
 
     async fn drained(&self, namespace: &Namespace, container: &str, within: Duration) -> Result<(), DockerError> {
-        let helper = self.network_helper(namespace, format!("container:{container}")).await?;
+        let helper = Temporary::in_network(self, namespace, format!("container:{container}")).await?;
         let idle = timeout(within, async {
             let mut pauses = pin!(pauses(Duration::from_millis(200), stream::pending::<()>()));
             loop {
@@ -134,4 +146,61 @@ impl Docker {
         });
         DockerError::cleaned(idle.await.unwrap_or(Ok(())), helper.close().await)
     }
+}
+
+// --- [ACCEPTED]
+
+impl Docker {
+    pub(crate) async fn accepted_connections(&self, namespace: &Namespace, id: &str) -> Result<Option<u64>, DockerError> {
+        const COUNT: &str = r#"for link in /sys/class/net/*; do link=${link##*/}; [ "$link" = lo ] || devices="${devices:+$devices, }\"$link\""; done
+{
+    echo 'add table netdev activity'
+    echo 'add counter netdev activity accepted'
+    [ -z "$devices" ] || printf '%s\n' "add chain netdev activity egress { type filter hook egress devices = { $devices } priority 0; policy accept; }" \
+        'flush chain netdev activity egress' "$RULES"
+    echo 'list counter netdev activity accepted'
+} | nft --json --file -"#;
+        let target = self.container(id).await?.ok_or_else(|| DockerError::missing(id))?;
+        if !is_running(&target) {
+            return Ok(None);
+        }
+        let mode = target.host_config.as_ref().and_then(|host| host.network_mode.as_deref()).unwrap_or_default();
+        (mode != "host" && !mode.starts_with("container:")).ok_or_else(|| DockerError::SharedNetwork { container: id.to_owned() })?;
+        let platform = self.platform().await?;
+        let image = self.acquire(&IMAGES.kube_proxy, Some(&platform)).await?;
+        let networks = target.network_settings.and_then(|settings| settings.networks).unwrap_or_default();
+        let limits = Limits { within: Duration::from_secs(30), bytes: 64 * 1024 };
+        let body = ContainerCreateBody {
+            image: Some(image.id.to_string()),
+            env: Some(vec![format!("RULES={}", rules(id, &networks)?)]),
+            host_config: Some(HostConfig { network_mode: Some(format!("container:{id}")), cap_add: Some(vec!["NET_ADMIN".to_owned()]), ..HostConfig::default() }),
+            ..ContainerCreateBody::default()
+        };
+        let helper = Temporary::start(self, namespace, body, Some(&platform)).await?;
+        let counted = async {
+            let listing = helper.run(["sh", "-c", COUNT].map(str::to_owned).into(), limits).await?.success(helper.id(), "nft --json --file -".to_owned())?;
+            let subject = format!("connection counter of container {id}");
+            decode::<Value>(&subject, &listing)?.pointer("/nftables/1/counter/packets").and_then(Value::as_u64).ok_or_else(|| DockerError::missing(subject))
+        }
+        .await;
+        DockerError::cleaned(counted, helper.close().await).map(Some)
+    }
+}
+
+fn rules(container: &str, networks: &HashMap<String, EndpointSettings>) -> Result<String, DockerError> {
+    let destinations = networks.values().flat_map(|endpoint| {
+        [
+            ("ip daddr", &endpoint.gateway, Some(32)),
+            ("ip daddr !=", &endpoint.ip_address, endpoint.ip_prefix_len),
+            ("ip6 daddr", &endpoint.ipv6_gateway, Some(128)),
+            ("ip6 daddr !=", &endpoint.global_ipv6_address, endpoint.global_ipv6_prefix_len),
+        ]
+    });
+    let parsed = destinations.filter_map(|(destination, address, length)| {
+        let network = format!("{}/{}", address.as_deref().filter(|address| !address.is_empty())?, length?).parse::<IpNet>();
+        Some(network.map(|network| (destination, network.trunc())).map_err(|source| DockerError::malformed(format!("address of container {container}"), source)))
+    });
+    let grouped = parsed.collect::<Result<BTreeSet<_>, _>>()?.into_iter().into_group_map().into_iter().sorted();
+    let rules = grouped.map(|(destination, set)| format!("add rule netdev activity egress {destination} {{ {} }} tcp flags & (syn | ack) == syn | ack counter name accepted", set.iter().join(", ")));
+    Ok(rules.into_iter().join("\n"))
 }

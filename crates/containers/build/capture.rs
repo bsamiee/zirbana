@@ -192,7 +192,7 @@ impl Capture {
         let layout = OnceCell::new();
         let lacking = iter::zip(engines, held).filter(|(docker, held)| !ptr::eq(**docker, origin) && held.as_ref() != Some(&digest));
         let copied = stream::iter(lacking).map(async |(docker, _)| {
-            let layout = layout.get_or_try_init(|| origin.export_image(&digest, platforms)).await?;
+            let layout = layout.get_or_try_init(|| origin.export_image(&name, platforms)).await?;
             stream::iter(platforms).map(Ok).try_for_each(async |platform| docker.import_image(layout, platform).await.map(drop)).await
         });
         copied.buffer_unordered(bound).try_collect::<()>().await?;

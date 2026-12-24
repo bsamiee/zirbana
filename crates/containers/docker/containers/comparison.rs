@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 use itertools::Itertools;
+use oci_spec::image::Digest;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -41,7 +42,7 @@ impl ContainerSpec {
         let namespace = &self.project.namespace;
         let (wanted, actual) = (self.labels()?, labels(held));
         let differs = |key: &String| wanted.get(key) != actual.and_then(|labels| labels.get(key));
-        let [configuration, image, deadline] = [Label::ConfigHash, Label::Image, Label::Deadline].map(|label| namespace.key(label));
+        let [configuration, deadline] = [Label::ConfigHash, Label::Deadline].map(|label| namespace.key(label));
         let compared = COMPARED.map(|label| namespace.key(label)).into_iter().chain(self.body.labels.iter().flat_map(|declared| declared.keys().filter(|key| **key != deadline).cloned()));
         let receipts = compared.filter(differs).map(|key| Difference::Field(format!("Config.Labels.{key}").into()));
         let digests = |labels: Option<&HashMap<String, String>>| decode::<BTreeMap<String, String>>(&configuration, labels?.get(&configuration)?.as_bytes()).ok();
@@ -51,10 +52,10 @@ impl ContainerSpec {
         };
         let (config, host) = (object(&held.config)?, object(&held.host_config)?);
         let matches_live = |field: &str, value: &Value| {
-            let (section, name) = field.split_once('.').unwrap_or_default();
+            let Some((section, name)) = field.split_once('.') else { return held.image.as_deref() == value.as_str() };
             let live = if section == "HostConfig" { host.get(name) } else { config.get(name) }.unwrap_or(&Value::Null);
             match name {
-                "" | "NetworkingConfig" | "Env" | "PortBindings" => true,
+                "NetworkingConfig" | "Env" | "PortBindings" => true,
                 "User" | "WorkingDir" | "StopSignal" if empty(value) => true,
                 "Cmd" if empty(value) && self.body.entrypoint.as_ref().is_none_or(Vec::is_empty) => true,
                 "Entrypoint" if *value == json!([""]) => empty(live),
@@ -63,19 +64,13 @@ impl ContainerSpec {
                 _ => agrees(value, live),
             }
         };
-        let tampered = fields(&self.image.reference, &self.request())?.into_iter().filter(|(field, value)| !matches_live(field, value)).map(|(field, _)| field);
+        let tampered = fields(&self.image.digest, &self.request())?.into_iter().filter(|(field, value)| !matches_live(field, value)).map(|(field, _)| field);
         let environment = held.config.as_ref().and_then(|settings| settings.env.as_deref());
         let recorded = namespace.value(actual, Label::Inherited);
         let extended = recorded.map(|recorded| fingerprint(&inherited(environment, self.body.env.as_deref())).map(|digest| recorded != digest)).transpose()?;
         let expected = self.body.env.iter().flatten().filter(|entry| !self.provenance.variables.contains_key(variable(entry))).into_group_map_by(|entry| variable(entry));
         let current = environment.unwrap_or_default().iter().into_group_map_by(|entry| variable(entry));
         let environment_changed = extended == Some(true) || expected.iter().any(|(key, values)| current.get(key) != Some(values));
-        let wrong_image = differs(&image)
-            || match (namespace.value(actual, Label::ImageId), held.image.as_deref()) {
-                (Some(runtime_image), id) => id != Some(runtime_image),
-                (None, Some(id)) => id != self.image.digest.as_ref() && held.image_manifest_descriptor.as_ref().and_then(|manifest| manifest.digest.as_deref()) != Some(self.image.digest.as_ref()),
-                (None, None) => false,
-            };
         let ports = ports::matches(self.body.host_config.as_ref().unwrap_or(&HostConfig::default()), held);
         let dead = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::DEAD);
         let settings = changed
@@ -84,11 +79,11 @@ impl ContainerSpec {
             .chain(environment_changed.then(|| "Config.Env".to_owned()))
             .chain((!ports).then(|| "HostConfig.PortBindings".to_owned()))
             .map(|field| Difference::Field(field.into()));
-        Ok(receipts.chain(wrong_image.then_some(Difference::IMAGE)).chain(settings).chain(dead.then_some(Difference::Dead)).unique().collect())
+        Ok(receipts.chain(settings).chain(dead.then_some(Difference::Dead)).unique().collect())
     }
 }
 
-pub(super) fn fields(image: &str, body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerError> {
+pub(super) fn fields(image: &Digest, body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerError> {
     let mut rest = ContainerCreateBody { image: None, labels: None, host_config: None, ..body.clone() };
     rest.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(HashMap::values_mut)).for_each(|endpoint| endpoint.network_id = None);
     let live = body.host_config.as_ref().map(updatable).transpose()?.unwrap_or_default();

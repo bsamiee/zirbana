@@ -19,7 +19,7 @@ use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
 use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, WorkingTree};
 use zirbana_configuration::{ProjectError, SourceTree};
-use zirbana_docker::images::{Image, ImageReference};
+use zirbana_docker::images::Image;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_registry::{AuthConfig, Client, PinnedImage, platforms};
 
@@ -187,7 +187,7 @@ impl Builds<'_> {
 
 #[derive(Clone)]
 pub(crate) struct Runnable {
-    pub reference: ImageReference,
+    pub reference: PinnedImage,
     pub volumes: BTreeSet<String>,
 }
 

@@ -7,9 +7,9 @@ use bollard::models::{ContainerCreateBody, ExecConfig};
 use bollard::query_parameters::CreateContainerOptions;
 use uuid::Uuid;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
-use zirbana_docker::containers::connections::probe_image;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
+use zirbana_docker::containers::temporary::IMAGES;
 use zirbana_docker::{Docker, Host, Label, Namespace, Project};
 use zirbana_docker_tests::{Object, own};
 use zirbana_registry::PinnedImage;
@@ -51,7 +51,7 @@ async fn a_file_is_replaced_whole_with_its_mode_in_a_container_with_no_programs(
 
 #[tokio::test]
 async fn a_command_that_reads_none_of_its_input_still_returns_its_output_and_status() -> Result<(), Box<dyn Error>> {
-    let (docker, container) = started(&probe_image()?, &["sleep", "60"]).await?;
+    let (docker, container) = started(&IMAGES.curl, &["sleep", "60"]).await?;
     let config = ExecConfig { cmd: Some(["sh", "-c", "echo refused >&2; exit 9"].map(str::to_owned).into()), ..ExecConfig::default() };
     let captured = docker.capture(&container, config, Some(&vec![b'x'; 8 << 20]), Limits { .. }).await?;
     assert_eq!((captured.stderr.as_slice(), captured.status), (b"refused\n".as_slice(), 9));
@@ -61,7 +61,7 @@ async fn a_command_that_reads_none_of_its_input_still_returns_its_output_and_sta
 #[tokio::test]
 async fn the_peers_of_a_container_are_the_other_ends_of_its_established_connections() -> Result<(), Box<dyn Error>> {
     const CONNECTED: &str = "sleep 60 | nc -l -p 9000 & sleep 1; sleep 60 | nc 127.0.0.1 9000 & exec sleep 60";
-    let (docker, container) = started(&probe_image()?, &["sh", "-c", CONNECTED]).await?;
+    let (docker, container) = started(&IMAGES.curl, &["sh", "-c", CONNECTED]).await?;
     let connected = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             match docker.tcp_peers(&container).await {

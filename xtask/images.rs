@@ -8,7 +8,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use oci_spec::distribution::Reference;
 use toml_edit::DocumentMut;
-use zirbana_registry::{AuthConfig, Client};
+use zirbana_registry::{AuthConfig, Client, PinnedImage};
 
 use crate::files;
 
@@ -55,7 +55,7 @@ pub(crate) async fn pin(workspace: &Metadata, keys: &[String]) -> Result<(), Box
     let client = Client::new(AuthConfig { document: env::var(AuthConfig::VARIABLE).ok().map(Into::into), ..AuthConfig::default() });
     let changed = stream::iter(references)
         .map(async |(reference, rows)| {
-            let digest = client.digest(&reference).await?;
+            let (PinnedImage { digest, .. }, _) = client.resolve(&reference).await?;
             Ok::<_, Box<dyn Error>>(rows.into_iter().filter_map(|(index, tagged, setting)| files::substitute(setting, &format!("{tagged}@{digest}")).then_some(index)).collect_vec())
         })
         .buffer_unordered(thread::available_parallelism()?.get())

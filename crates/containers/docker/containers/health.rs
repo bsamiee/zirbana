@@ -21,10 +21,10 @@ use tokio::time::{Instant, timeout_at};
 use validated::Validated;
 
 use crate::client::{Docker, Host, joined, pauses};
-use crate::containers::connections::{dial, probe_image, seconds};
+use crate::containers::connections::{dial, seconds};
 use crate::containers::exec::{Limits, Output};
 use crate::containers::ports::bindings;
-use crate::containers::temporary::Temporary;
+use crate::containers::temporary::{IMAGES, Temporary};
 use crate::containers::{ContainerSpec, id_of, is_running, labels, name_of};
 use crate::errors::{DockerError, decode};
 use crate::projects::{Label, Project};
@@ -101,7 +101,7 @@ impl Docker {
 
     pub(crate) async fn acquire_probe(&self, probe: &Probe) -> Result<(), DockerError> {
         match probe.check {
-            Some(Check::Http { .. } | Check::Tcp(_)) => self.acquire(&probe_image()?, None).await.map(drop),
+            Some(Check::Http { .. } | Check::Tcp(_)) => self.acquire(&IMAGES.curl, None).await.map(drop),
             Some(Check::Command(_)) | None => Ok(()),
         }
     }
@@ -255,7 +255,7 @@ impl Waiting<'_> {
             Some(helper) => helper,
             None => {
                 let (docker, namespace, network) = (self.docker.clone(), self.project.namespace.clone(), format!("container:{target}"));
-                let created = self.creating.get_or_insert_with(|| tokio::spawn(async move { docker.network_helper(&namespace, network).await })).await;
+                let created = self.creating.get_or_insert_with(|| tokio::spawn(async move { Temporary::in_network(&docker, &namespace, network).await })).await;
                 self.creating = None;
                 joined(created)??
             }

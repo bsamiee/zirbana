@@ -25,20 +25,12 @@ use {
     tokio::net::TcpListener,
 };
 
-use crate::client::{Docker, Host};
+use crate::client::Docker;
+#[cfg(feature = "ssh")]
+use crate::client::Host;
 use crate::errors::{DockerError, all, found};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageReference {
-    pub name: String,
-    pub digest: Digest,
-}
-
-impl From<&PinnedImage> for ImageReference {
-    fn from(image: &PinnedImage) -> Self { Self { name: image.reference.clone(), digest: image.digest.clone() } }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Image {
@@ -54,7 +46,7 @@ impl Image {
     pub fn has_digest(&self, digest: &Digest) -> bool { &self.id == digest || self.manifest.as_ref() == Some(digest) }
 
     #[must_use]
-    pub fn reference(&self) -> ImageReference { ImageReference { name: self.id.to_string(), digest: self.id.clone() } }
+    pub fn reference(&self) -> PinnedImage { PinnedImage { reference: self.id.to_string(), digest: self.id.clone(), credential: None } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -120,42 +112,49 @@ fn credentials(credential: &Credential) -> DockerCredentials {
 const TRANSFER_BUFFER: usize = 256 * 1024;
 
 impl Docker {
-    pub async fn export_image(&self, digest: &Digest, platforms: &NEVec<Platform>) -> Result<Layout, DockerError> {
-        let mut held = Vec::new();
-        for platform in platforms {
-            held.push(self.image(digest.as_ref(), Some(platform)).await?.ok_or_else(|| DockerError::ImageMissing { digest: digest.clone() })?);
-        }
+    pub async fn export_image(&self, name: &str, platforms: &NEVec<Platform>) -> Result<Layout, DockerError> {
+        let missing = || DockerError::ImageMissing { image: name.to_owned() };
+        let held = stream::iter(platforms).then(async |platform| self.image(name, Some(platform)).await?.ok_or_else(missing)).try_collect::<Vec<_>>().await?;
         let file = NamedTempFile::new()?;
         let mut output = BufWriter::with_capacity(TRANSFER_BUFFER, tokio::fs::File::from_std(file.reopen()?));
         let options = ExportImageOptions { platform: Some(platforms.iter().map(encode).collect::<Result<_, _>>()?) };
-        let name = held.iter().flat_map(|held| &held.names).find(|name| !name.contains('@')).map_or_else(|| digest.as_ref(), String::as_str);
         let mut chunks = pin!(self.api().export_image(name, Some(options)));
-        while let Some(bytes) = chunks.try_next().await.map_err(DockerError::operation("export image", digest))? {
+        while let Some(bytes) = chunks.try_next().await.map_err(DockerError::operation("export image", name))? {
             output.write_all(&bytes).await?;
         }
         output.flush().await?;
         drop(output);
         let layout = Layout::read(file).await?;
-        let same = iter::zip(platforms, &held).all(|(platform, held)| layout.variant(platform).is_ok_and(|found| held.manifest.as_ref() == Some(&found.manifest)));
-        same.then_some(layout).ok_or_else(|| DockerError::ImageChanged { image: name.to_owned(), digest: digest.clone() })
+        let changed = iter::zip(platforms, &held).find(|(platform, held)| !layout.variant(platform).is_ok_and(|found| held.manifest.as_ref() == Some(&found.manifest)));
+        changed.map_or(Ok(layout), |(_, image)| Err(DockerError::ImageChanged { image: name.to_owned(), digest: image.id.clone() }))
     }
 
     pub async fn import_image(&self, layout: &Layout, platform: &Platform) -> Result<Image, DockerError> {
         layout.variant(platform)?;
-        let observe = async || self.image(layout.digest().as_ref(), Some(platform)).await;
-        if let Some(held) = observe().await? {
-            return Ok(held);
+        let digest = layout.digest().as_ref();
+        let served = match self.image(digest, Some(platform)).await? {
+            Some(_) => None,
+            None => self.send(layout, platform).await?,
+        };
+        for name in layout.names() {
+            self.tag_image(digest, name).await?;
         }
-        match self.host() {
-            #[cfg(feature = "ssh")]
-            Host::Ssh(client) =>
-                if let Err(unreachable) = self.pull_layout(client, layout, platform).await {
-                    tracing::debug!(error = %Report::new(unreachable), "sending the whole image");
-                    self.load(layout).await?;
-                },
-            Host::Socket(_) | Host::VirtualMachine(_) => self.load(layout).await?,
+        if let Some(served) = served.filter(|_| !layout.names().is_empty()) {
+            found(self.api().remove_image(&served, None::<RemoveImageOptions>, None).await)?;
         }
-        observe().await?.ok_or_else(|| DockerError::ImageMissing { digest: layout.digest().clone() })
+        self.image(digest, Some(platform)).await?.ok_or_else(|| DockerError::ImageMissing { image: digest.to_owned() })
+    }
+
+    #[cfg_attr(not(feature = "ssh"), expect(unused_variables, reason = "The `ssh` feature pulls the layers of one platform"))]
+    async fn send(&self, layout: &Layout, platform: &Platform) -> Result<Option<String>, DockerError> {
+        #[cfg(feature = "ssh")]
+        if let Host::Ssh(client) = self.host() {
+            match self.pull_layout(client, layout, platform).await {
+                Err(unreachable) => tracing::debug!(error = %Report::new(unreachable), "sending the whole image"),
+                served => return served.map(Some),
+            }
+        }
+        self.load(layout).await.map(|()| None)
     }
 
     async fn load(&self, layout: &Layout) -> Result<(), DockerError> {
@@ -165,7 +164,7 @@ impl Docker {
     }
 
     #[cfg(feature = "ssh")]
-    async fn pull_layout(&self, client: &zirbana_ssh::Client, layout: &Layout, platform: &Platform) -> Result<(), DockerError> {
+    async fn pull_layout(&self, client: &zirbana_ssh::Client, layout: &Layout, platform: &Platform) -> Result<String, DockerError> {
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let listener = TcpListener::bind(loopback).await?;
         let forward = client.forward_remote(loopback, Some(listener.local_addr()?)).await?;
@@ -175,17 +174,10 @@ impl Docker {
             tokio::select! {
                 stopped = serving => stopped,
                 pulled = self.pull(&served, Some(platform), None) => pulled,
-            }?;
-            for name in layout.names() {
-                self.tag_image(&served, name).await?;
             }
-            if !layout.names().is_empty() {
-                found(self.api().remove_image(&served, None::<RemoveImageOptions>, None).await)?;
-            }
-            Ok(())
         }
         .await;
-        DockerError::cleaned(pulled, forward.close().await.map_err(DockerError::from))
+        DockerError::cleaned(pulled, forward.close().await.map_err(DockerError::from)).map(|()| served)
     }
 }
 
@@ -198,11 +190,11 @@ impl Docker {
         Ok(self.api().tag_image(held, Some(target)).await?)
     }
 
-    pub async fn prune_images(&self, label: &str, keep: &[Digest], oldest: Timestamp, bound: NonZero<usize>) -> Result<Vec<Digest>, NEVec<DockerError>> {
+    pub async fn prune_images(&self, label: &str, keep: impl Fn(&Image) -> bool, bound: NonZero<usize>) -> Result<Vec<Digest>, NEVec<DockerError>> {
         let options = ListImagesOptions { filters: Some([("label".to_owned(), vec![label.to_owned()])].into()), ..ListImagesOptions::default() };
         let summaries = self.api().list_images(Some(options)).await.map_err(DockerError::from)?;
-        let removing = stream::iter(summaries.into_iter().map(|summary| summary.id).unique()).map(async |listed| {
-            let held = self.image(&listed, None).await?.filter(|held| held.tagged.is_none_or(|tagged| tagged < oldest) && !keep.iter().any(|digest| held.has_digest(digest)));
+        let removing = stream::iter(summaries.into_iter().filter(|summary| summary.containers == 0).map(|summary| summary.id).unique()).map(async |listed| {
+            let held = self.image(&listed, None).await?.filter(|held| !keep(held));
             let Some(Image { id, names, .. }) = held else { return Ok(None) };
             let names = if names.is_empty() { vec![id.to_string()] } else { names };
             for name in names {

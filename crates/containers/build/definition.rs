@@ -11,9 +11,9 @@ use oci_spec::image::{Digest, Platform};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serde_with::{DisplayFromStr, serde_as};
-use zirbana_registry::{platforms, sha256};
+use zirbana_registry::{PinnedImage, platforms, sha256};
 
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Images, in_repository, join_within, normalize};
+use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, in_repository, join_within, normalize, pinned};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -107,14 +107,14 @@ impl Recipe {
             let folder = served.unwrap_or_default();
             let outside = written.keys().find(|path| !Path::new(path).starts_with(&folder));
             outside.map_or(Ok(()), |path| Err(EcosystemError::Outside { path: PathBuf::from(path) }))?;
-            let dockerfile = assemble([], IMAGES.static_web_server, copy("src", &folder, PUBLIC));
+            let dockerfile = assemble([], pinned("static_web_server"), copy("src", &folder, PUBLIC));
             return Ok(Self { dockerfile, cross: true, paths: BTreeSet::from([PathBuf::from(folder)]), written });
         };
-        let BuildInputs { root, files, manifests, sources, placeholders, installed: _, images: Images { builder, runtime, package_manager }, steps } = inputs;
+        let BuildInputs { root, files, manifests, sources, placeholders, installed: _, images: BaseImages { builder, runtime }, package_manager, steps } = inputs;
         let custom = application.command.is_some();
         let paths = if custom { BTreeSet::from([PathBuf::new()]) } else { files.iter().chain(&manifests).chain(&sources).map(PathBuf::from).collect() };
         let packages = package_manager.as_ref().map(ToString::to_string);
-        let store = hash(json!([builder, packages]).to_string().as_bytes());
+        let store = hash(json!([builder.reference, packages]).to_string().as_bytes());
         let output = hash(json!([application.project, normalize(application.ecosystem.folder()), store.digest(), steps.build, application.arguments]).to_string().as_bytes());
         let kept = steps.outputs.iter().copied().map(str::to_owned).chain(application.cache.iter().map(|kept| in_repository(&normalize(kept)))).unique();
         let stores = steps.stores.iter().map(|target| cache_mount(target, &store, false)).collect::<Vec<_>>();
@@ -126,10 +126,10 @@ impl Recipe {
         let early = gather(iter::chain(&manifests, &placeholders));
         let sources = if custom { gather([&String::new()]) } else { gather(iter::chain(&sources, written.keys().filter(|path| !held(path)))) };
         let (runtime, last) = match &served {
-            Some(relative) => (IMAGES.static_web_server, copy("build", &normalize(&Path::new(&steps.output).join(relative)), PUBLIC)),
-            None => (runtime.as_ref(), steps.runtime),
+            Some(relative) => (pinned("static_web_server"), copy("build", &normalize(&Path::new(&steps.output).join(relative)), PUBLIC)),
+            None => (&runtime, steps.runtime),
         };
-        let stage = iter::once(format!("FROM {}{builder} AS build", if steps.native { "--platform=$BUILDPLATFORM " } else { "" }))
+        let stage = iter::once(format!("FROM {}{} AS build", if steps.native { "--platform=$BUILDPLATFORM " } else { "" }, builder.reference))
             .chain(["ARG BUILDPLATFORM\nARG TARGETPLATFORM\nARG TARGETARCH".to_owned()])
             .chain(steps.prelude)
             .chain([format!("WORKDIR {}", in_repository(&root))])
@@ -152,8 +152,8 @@ pub(crate) fn tagged(repository: &Reference, tag: String) -> Reference { Referen
 
 pub(crate) fn part(whole: &Reference, part: &str) -> Reference { tagged(whole, [whole.tag().unwrap_or("cache"), part].join("-").replace(['/', ','], "-")) }
 
-fn assemble(stage: impl IntoIterator<Item = String>, runtime: &str, last: String) -> String {
-    let lines = iter::once(format!("FROM scratch AS src\nCOPY --from={CONTEXT} . /")).chain(stage).chain([format!("FROM {runtime}"), last]);
+fn assemble(stage: impl IntoIterator<Item = String>, runtime: &PinnedImage, last: String) -> String {
+    let lines = iter::once(format!("FROM scratch AS src\nCOPY --from={CONTEXT} . /")).chain(stage).chain([format!("FROM {}", runtime.reference), last]);
     format!("{}\n", lines.format("\n"))
 }
 

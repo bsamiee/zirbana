@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerInspectResponse, ContainerSummary, Network, NetworkCreateRequest, Volume};
-use bollard::query_parameters::{ListNetworksOptions, ListVolumesOptions};
+use bollard::query_parameters::ListNetworksOptions;
 use futures::{StreamExt, future, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -58,8 +58,6 @@ pub enum Label {
     Project,
     Name,
     ConfigHash,
-    Image,
-    ImageId,
     Inherited,
     Readiness,
     Uploads,
@@ -210,16 +208,6 @@ impl Docker {
                 Observation { containers, networks, network_members, listed, volumes, volumes_complete, ..Observation::default() }
             })
             .ok()
-    }
-
-    pub(crate) async fn volumes(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> { Ok(self.volume_inventory(filters).await?.0) }
-
-    async fn volume_inventory(&self, filters: HashMap<String, Vec<String>>) -> Result<(Vec<Volume>, bool), DockerError> {
-        let listed = self.api().list_volumes(Some(ListVolumesOptions { filters: Some(filters) })).await?;
-        let warnings = listed.warnings.unwrap_or_default();
-        let complete = listed.volumes.is_some() && warnings.iter().all(String::is_empty);
-        warn("volumes", warnings);
-        Ok((listed.volumes.unwrap_or_default(), complete))
     }
 }
 

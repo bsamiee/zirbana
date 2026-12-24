@@ -81,7 +81,7 @@ impl fmt::Debug for ContainerSpec {
 
 impl ContainerSpec {
     pub fn labels(&self) -> Result<HashMap<String, String>, DockerError> {
-        let digests = fields(&self.image.reference, &self.request())?.into_iter().map(|(field, value)| Ok((field, fingerprint(&value)?))).collect::<Result<BTreeMap<_, _>, DockerError>>()?;
+        let digests = fields(&self.image.digest, &self.request())?.into_iter().map(|(field, value)| Ok((field, fingerprint(&value)?))).collect::<Result<BTreeMap<_, _>, DockerError>>()?;
         let namespace = &self.project.namespace;
         let uploads = self
             .uploads
@@ -92,7 +92,6 @@ impl ContainerSpec {
         let derived = [
             (Label::Name, self.identity.clone()),
             (Label::ConfigHash, serde_json::to_string(&digests)?),
-            (Label::Image, self.image.digest.to_string()),
             (Label::Readiness, serde_json::to_string(&self.probe)?),
             (Label::Drain, self.drain.as_millis().to_string()),
         ];
@@ -134,8 +133,8 @@ impl Docker {
         let image = probed.and(image)?;
         let (environment, volumes) = image.config.map_or_default(|config| (config.env, config.volumes.unwrap_or_default()));
         let (id, request) = (image.id.to_string(), spec.request());
-        let extra = [(Label::ImageId, id.clone()), (Label::Inherited, fingerprint(&inherited(environment.as_deref(), request.env.as_deref()))?)];
-        let labels = spec.labels()?.into_iter().chain(extra.map(|(label, value)| (spec.project.namespace.key(label), value))).collect();
+        let inherited = (spec.project.namespace.key(Label::Inherited), fingerprint(&inherited(environment.as_deref(), request.env.as_deref()))?);
+        let labels = spec.labels()?.into_iter().chain([inherited]).collect();
         let recorded = |entry: String| match spec.provenance.variables.get_key_value(variable(&entry)) {
             Some((name, value)) => format!("{name}={value}"),
             None => entry,

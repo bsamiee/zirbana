@@ -10,6 +10,7 @@ use itertools::Itertools;
 use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest, ImageIndexBuilder, MediaType, Platform, SCHEMA_VERSION};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
@@ -30,7 +31,8 @@ use crate::transfer::Transfer;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
 pub struct PinnedImage {
     pub reference: String,
     pub digest: Digest,
@@ -64,6 +66,12 @@ impl PinnedImage {
         let named = parse(&self.reference)?.clone_with_digest(digest.to_string());
         Ok(Self::new(&named, digest, self.credential.clone()))
     }
+}
+
+impl TryFrom<String> for PinnedImage {
+    type Error = RegistryError;
+
+    fn try_from(image: String) -> Result<Self, RegistryError> { Self::parse(&image) }
 }
 
 impl fmt::Display for PinnedImage {
@@ -128,7 +136,7 @@ impl Client {
     pub async fn resolve(&self, reference: &Reference) -> Result<(PinnedImage, Vec<Platform>), RegistryError> {
         self.read(reference, None, async |repository| {
             let document = repository.read(&repository.reference).await?;
-            let image = PinnedImage::new(&repository.reference, document.digest.clone(), repository.credential.clone());
+            let image = repository.pinned(document.digest.clone());
             let platforms = match document.platforms() {
                 Some(platforms) => platforms,
                 None => variants(&repository, document, None).await?.into_iter().map(|variant| variant.platform).collect(),
@@ -141,7 +149,7 @@ impl Client {
     pub async fn inspect(&self, reference: &Reference) -> Result<InspectedImage, RegistryError> {
         self.read(reference, None, async |repository| {
             let document = repository.read(&repository.reference).await?;
-            let image = PinnedImage::new(&repository.reference, document.digest.clone(), repository.credential.clone());
+            let image = repository.pinned(document.digest.clone());
             Ok(InspectedImage { image, variants: variants(&repository, document, None).await? })
         })
         .await
@@ -153,8 +161,6 @@ impl Client {
             found => found.map(Some),
         }
     }
-
-    pub async fn digest(&self, reference: &Reference) -> Result<Digest, RegistryError> { self.read(reference, None, async |repository| Ok(repository.read(&repository.reference).await?.digest)).await }
 
     pub async fn tags(&self, reference: &Reference) -> Result<Vec<String>, RegistryError> { self.read(reference, None, async |repository| repository.tags().await).await }
 

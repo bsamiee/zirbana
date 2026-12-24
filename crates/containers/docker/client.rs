@@ -110,7 +110,7 @@ pub(crate) async fn within<T, E: Into<DockerError>>(limit: Duration, subject: &s
 }
 
 pub(crate) fn pauses(longest: Duration, changes: impl Stream) -> impl Stream<Item = ()> {
-    let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(longest).with_jitter().without_max_times().build().chain(core::iter::repeat(longest));
+    let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(longest).with_jitter().without_max_times().build();
     stream::unfold((delays, Box::pin(changes.fuse())), async |(mut waits, mut events)| {
         tokio::select! {
             Some(_) = events.next() => (),

@@ -18,6 +18,10 @@ use crate::networks;
 use crate::projects::replacement::{Handover, Member, Occupancy, Record, Transaction};
 use crate::projects::{Label, Observation, Project};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const BOUND: NonZero<usize> = NonZero::new(8).unwrap();
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -386,13 +390,11 @@ fn ordered(steps: Vec<Step>) -> Vec<Step> {
 
 impl Docker {
     pub async fn converge(&self, spec: &ContainerSpec) -> Result<String, NEVec<DockerError>> {
-        const BOUND: NonZero<usize> = NonZero::new(8).unwrap();
         let observed = Observation { retain_others: true, ..Box::pin(self.observe_project(&spec.project, BOUND)).await? };
         self.converge_from(spec, &observed).await
     }
 
     pub async fn converge_from(&self, spec: &ContainerSpec, observed: &Observation) -> Result<String, NEVec<DockerError>> {
-        const BOUND: NonZero<usize> = NonZero::new(8).unwrap();
         let plan = Plan::new(&spec.project, core::slice::from_ref(spec), &[], observed)?;
         let mut applied = Box::pin(self.apply_plan(&spec.project, plan, BOUND)).await?;
         Ok(applied.remove(&Resource::Container(spec.name.clone())).ok_or_else(|| DockerError::missing(&spec.name))?)

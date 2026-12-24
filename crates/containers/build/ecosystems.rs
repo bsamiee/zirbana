@@ -9,7 +9,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Component, NormalizeError, Path, PathBuf};
+use std::sync::LazyLock;
 
+use itertools::Itertools;
 use nodejs_semver::{Range, Version};
 use nonempty_collections::NEVec;
 use serde::Deserialize;
@@ -19,14 +21,12 @@ use self::dotnet::RollForward;
 use self::evaluation::Evaluation;
 use crate::definition::{Steps, exec_form};
 
-static_toml::static_toml! {
-    #[static_toml(auto_doc = false)]
-    pub(crate) const IMAGES = include_toml!("images.toml");
-}
-
 // --- [VALUES] --------------------------------------------------------------------------
 
 const REPOSITORY: &str = "/repo";
+
+#[expect(clippy::expect_used, reason = "The bundled TOML names each image by digest")]
+static IMAGES: LazyLock<BTreeMap<String, PinnedImage>> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("pinned base images"));
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -79,12 +79,8 @@ impl Application {
         }
     }
 
-    fn images(&self, select: impl FnOnce() -> Result<[&'static str; 2], EcosystemError>) -> Result<Images, EcosystemError> {
-        let [builder, runtime] = match &self.images {
-            Some(BaseImages { builder, runtime }) => [builder, runtime].map(|image| Cow::Owned(image.reference.clone())),
-            None => select()?.map(Cow::Borrowed),
-        };
-        Ok(Images { builder, runtime, package_manager: None })
+    fn images(&self, select: impl FnOnce() -> Result<[&'static PinnedImage; 2], EcosystemError>) -> Result<BaseImages, EcosystemError> {
+        self.images.clone().map_or_else(|| select().map(|images| images.map(PinnedImage::clone)).map(|[builder, runtime]| BaseImages { builder, runtime }), Ok)
     }
 
     fn custom(&self) -> Option<String> { self.command.as_ref().map(|words| exec_form(words.iter().map(String::as_str))) }
@@ -104,15 +100,9 @@ pub struct BuildInputs {
     pub sources: BTreeSet<String>,
     pub placeholders: BTreeSet<String> = BTreeSet::new(),
     pub installed: bool = true,
-    pub images: Images,
+    pub images: BaseImages,
+    pub package_manager: Option<Version> = None,
     pub(crate) steps: Steps,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Images {
-    pub builder: Cow<'static, str>,
-    pub runtime: Cow<'static, str>,
-    pub package_manager: Option<Version>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -217,9 +207,17 @@ fn from_repository(path: &Path) -> Result<String, EcosystemError> {
     join_within("", path.strip_prefix(REPOSITORY).ok().and_then(Path::to_str).ok_or_else(outside)?)
 }
 
-// --- [MANIFESTS]
+// --- [IMAGES]
 
-fn release<V: FromStr>(image: &str) -> Option<V> { image.split('@').next()?.rsplit(':').next()?.trim_end_matches("-trixie-slim").parse().ok() }
+#[expect(clippy::expect_used, reason = "Callers name rows of the bundled TOML")]
+pub(crate) fn pinned(name: &str) -> &'static PinnedImage { IMAGES.get(name).expect("a pinned base image") }
+
+fn releases<V: FromStr + Ord>(prefix: &str) -> impl DoubleEndedIterator<Item = (V, &'static PinnedImage)> {
+    let version = |image: &PinnedImage| image.reference.split('@').next()?.rsplit(':').next()?.trim_end_matches("-trixie-slim").parse::<V>().ok();
+    IMAGES.iter().filter(|(name, _)| name.starts_with(prefix)).filter_map(|(_, image)| Some((version(image)?, image))).sorted_by(|(one, _), (other, _)| one.cmp(other))
+}
+
+// --- [MANIFESTS]
 
 fn text(bytes: &[u8]) -> &[u8] { bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes) }
 

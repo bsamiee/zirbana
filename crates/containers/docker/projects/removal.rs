@@ -15,11 +15,11 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines}
 use tokio_util::io::StreamReader;
 use validated::Validated;
 
+use crate::client::Docker;
 use crate::client::hosts::SYSTEM_SOCKET;
-use crate::client::{Docker, joined};
-use crate::containers::connections::probe_image;
 use crate::containers::exec::Attached;
 use crate::containers::health::NotReady;
+use crate::containers::temporary::IMAGES;
 use crate::containers::{labels, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, all, found};
 use crate::projects::{Label, Namespace, Project, each, filters};
@@ -89,8 +89,7 @@ impl Docker {
         let filter = serde_json::to_string(&scope.filter())?;
         let name = format!("{}.reaper.{}", scope.namespace, hex::encode(Hash::hash(filter.as_bytes())));
         let labels = Scope { session: scope.session.or(Some(&name)), ..scope }.stated().map(|(label, value)| (scope.namespace.key(label), value.to_owned())).collect::<HashMap<_, _>>();
-        let image = joined(tokio::task::spawn_blocking(probe_image).await)??;
-        let image = self.acquire(&image, None).await?.id.to_string();
+        let image = self.acquire(&IMAGES.curl, None).await?.id.to_string();
         let start = async |socket: &Path| {
             let socket = Mount { typ: Some(MountType::BIND), source: Some(socket.display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
             let body = ContainerCreateBody {

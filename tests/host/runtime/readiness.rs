@@ -16,7 +16,6 @@ use zirbana::project;
 use zirbana_deployment::containers::declared;
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_docker::containers::connections::probe_image;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, NotReady, Project};
 use zirbana_placement::resources::resolved;
 use zirbana_registry::PinnedImage;
@@ -24,6 +23,7 @@ use zirbana_registry::PinnedImage;
 use super::SOCAT;
 use crate::support::endpoint::local_docker;
 use crate::support::{own_project, unique};
+use zirbana_docker::containers::temporary::IMAGES;
 
 const WHOAMI: &str = "traefik/whoami@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44";
 
@@ -81,7 +81,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     let ports = format!("{backend}-ports");
     let listener = matches!(fixture, Fixture::Listener { .. });
     own_project(docker, &project.to_string())?;
-    let additional = iter::once(probe_image()).chain(listener.then(|| PinnedImage::parse(SOCAT))).collect::<Result<Vec<_>, _>>()?;
+    let additional = iter::once(Ok(IMAGES.curl.clone())).chain(listener.then(|| PinnedImage::parse(SOCAT))).collect::<Result<Vec<_>, _>>()?;
     stream::iter(iter::once(&pinned).chain(&additional)).map(async |needed| docker.acquire(needed, None).await).buffer_unordered(3).try_collect::<Vec<_>>().await?;
     let since = docker.api().info().await?.system_time.ok_or_else(|| io::Error::other("Docker reported no system time"))?;
     let since = since.parse::<Timestamp>().map_err(io::Error::other)?.as_second().to_string();
