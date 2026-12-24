@@ -19,7 +19,6 @@ use zirbana_docker::DockerError;
 use zirbana_jobs::JobsError;
 use zirbana_lima::LimaError;
 use zirbana_machine::docker::GROUP;
-use zirbana_object_storage::StorageError;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_postgres::PostgresError;
@@ -144,7 +143,7 @@ pub enum DriverError {
     #[error(transparent)]
     Valkey(#[from] ValkeyError),
     #[error(transparent)]
-    ObjectStorage(#[from] StorageError),
+    ObjectStorage(#[from] ProviderError),
     #[error(transparent)]
     ReverseProxy(#[from] RouteError),
     #[error(transparent)]
@@ -446,7 +445,6 @@ converted! {
     ServiceError => |value| DriverError::from(value).into(),
     zirbana_machine::MachineError => |value| DriverError::from(value).into(),
     PostgresError => |value| DriverError::from(value).into(),
-    StorageError => |value| DriverError::from(value).into(),
     RouteError => |value| DriverError::from(value).into(),
     RecordError => |value| DriverError::from(value).into(),
 }

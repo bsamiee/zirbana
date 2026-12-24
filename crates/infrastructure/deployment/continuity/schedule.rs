@@ -8,7 +8,7 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use uuid::{Builder, Version};
+use uuid::Builder;
 use zirbana::environment::{BackupPolicy, Environment};
 use zirbana::names::Name;
 use zirbana::provider::ExistingBucket;
@@ -134,8 +134,7 @@ pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, Deploymen
     let deadline = lifetime.deadline();
     let started = Timestamp::now();
     let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
-    let cutoff = started.saturating_sub(*policy.every.as_ref()).map_err(std::io::Error::other)?.as_millisecond().max(0).cast_unsigned();
-    let expired = Builder::from_unix_timestamp_millis(cutoff, &[0; 10]).into_uuid();
+    let abandoned = started.saturating_sub(*policy.every.as_ref()).map_err(std::io::Error::other)?;
     lifetime
         .bounded(async || {
             let socket = Path::new(SYSTEM_SOCKET);
@@ -146,10 +145,10 @@ pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, Deploymen
             let archived = saved(Coverage { databases, ..Coverage::default() }, &storage, Some(policy), async |database| {
                 let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
                 let subject = database.subject();
-                storage.discard_unfinished(&subject, |pending| pending.get_version() == Some(Version::SortRand) && pending < expired).await?;
+                storage.discard_unfinished(&subject, |_, initiated| initiated < abandoned).await?;
                 let (captured, file) = Box::pin(postgres::capture(target, &database.name, deadline)).await?;
                 captured.portable()?;
-                Ok(storage.save(&subject, id, &captured, file.path()).await?)
+                Ok(storage.save(&subject, id, &captured, file.path(), None).await?)
             });
             Box::pin(archived).await
         })

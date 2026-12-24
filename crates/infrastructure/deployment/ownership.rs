@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::reference::LOCAL;
@@ -117,6 +118,8 @@ fn docker_socket(docker: &Docker) -> String {
 
 #[must_use]
 pub fn project(backend: &Name, environment: &Name) -> Project { Project::new(NAMESPACE, format!("{backend}.{environment}")) }
+
+pub(crate) fn owner(project: &Project) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_OID, project.to_string().as_bytes()) }
 
 #[must_use]
 #[expect(clippy::expect_used, reason = "`local` and a digest form a name for every folder")]

@@ -320,6 +320,10 @@ async fn observe<'project>(
         },
         topology.observe(state.as_ref(), named.public_ingress(&placement.routes), bound),
     );
+    let networks = networks.unwrap_or_else(|error| {
+        inventory.failures.push(std::error::Report::new(error).to_string());
+        BTreeMap::new()
+    });
     inventory.connectivity = networks
         .into_iter()
         .filter_map(|(name, result)| match result {

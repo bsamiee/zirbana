@@ -87,16 +87,11 @@ pub enum ExclusionReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Archive {
-    pub database: Database,
-    pub id: Uuid,
-    pub stored: Timestamp,
-    pub bytes: u64,
-}
+#[serde(transparent)]
+pub struct Archive(pub zirbana_backup::Archive<Database>);
 
 impl fmt::Display for Archive {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}  {}  {}  {}", self.database, self.id, self.stored, bytesize::ByteSize(self.bytes)) }
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}  {}  {}  {}", self.0.subject, self.0.id, self.0.stored, bytesize::ByteSize(self.0.bytes)) }
 }
 
 #[derive(Debug, Serialize)]
@@ -153,8 +148,9 @@ impl Database {
 }
 
 impl Archive {
-    fn new(zirbana_backup::Archive { subject, id, stored, bytes }: zirbana_backup::Archive) -> Option<Self> {
-        Some(Self { database: Database { instance: subject.service.parse().ok()?, name: subject.name }, id, stored, bytes })
+    fn new(archive: zirbana_backup::Archive) -> Option<Self> {
+        let instance = archive.subject.service.parse().ok()?;
+        Some(Self(archive.map(|subject| Database { instance, name: subject.name })))
     }
 }
 
@@ -344,12 +340,12 @@ impl ArchiveSource<'_> {
                 let id = match existing {
                     Some(id) => {
                         claim.require_current().await?;
-                        self.storage.discard_unfinished(&subject, |upload| upload == id).await?;
+                        self.storage.discard_unfinished(&subject, |upload, _| upload == id).await?;
                         id
                     }
                     None => claim.intend(&operation, Timestamp::now(), Some(owner)).await?,
                 };
-                self.storage.save(&subject, id, &captured, file.path()).await?
+                self.storage.save(&subject, id, &captured, file.path(), None).await?
             }
         };
         claim.complete(&operation, NativeReceipt::Backup { key: self.storage.key(&subject, archive.id) }, Timestamp::now()).await?;

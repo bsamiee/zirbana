@@ -1,5 +1,7 @@
 use zirbana::hosting::HostedService;
 use zirbana::provider::ExistingBucket;
+use zirbana_accounts::Location;
+use zirbana_object_storage::buckets::backblaze::Buckets;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 
 use super::Accounts;
@@ -12,7 +14,7 @@ impl Accounts {
     pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<ObjectStorage>, DeploymentError> {
         let accounts = self.scope(offering.credential_scope());
         let storage = match offering {
-            HostedService::AwsObjectStorage(spec) => ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?),
+            HostedService::AwsObjectStorage(spec) => ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?, Location { region: Some(spec.region.clone()), zone: None }),
             HostedService::DigitaloceanSpaces(spec) => {
                 let [id, secret] = accounts.keys(SPACES, offering)?;
                 ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None })
@@ -27,7 +29,7 @@ impl Accounts {
         let accounts = self.scope(bucket.credential_scope());
         let name = bucket.name();
         match bucket {
-            ExistingBucket::Aws(spec) => Ok(ObjectStorage::aws(&accounts.aws_in(spec.region.as_deref(), name).await?)),
+            ExistingBucket::Aws(spec) => Ok(ObjectStorage::aws(&accounts.aws_in(spec.region.as_deref(), name).await?, Location { region: spec.region.clone(), zone: None })),
             ExistingBucket::Cloudflare(_) => accounts.r2(name),
             ExistingBucket::Compatible(spec) => {
                 let [id, secret] = accounts.keys(S3, name)?;
@@ -36,7 +38,7 @@ impl Accounts {
             }
             ExistingBucket::Backblaze(_) => {
                 let [id, secret] = accounts.keys(BACKBLAZE, name)?;
-                Ok(ObjectStorage::backblaze(AccessKey { id, secret, session_token: None }).await?)
+                Ok(Buckets::connect(AccessKey { id, secret, session_token: None }).await?.storage().clone())
             }
         }
     }

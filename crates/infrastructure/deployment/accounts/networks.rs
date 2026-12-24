@@ -1,6 +1,10 @@
 use core::fmt;
 
 use zirbana::network::{Mesh, Provider};
+use zirbana_accounts::Location;
+use zirbana_accounts::azure::Subscription;
+use zirbana_accounts::digitalocean::Team;
+use zirbana_accounts::google::Project;
 use zirbana_mesh_networks::peers::Peers;
 use zirbana_mesh_networks::{netbird, tailscale};
 use zirbana_virtual_networks::networks::{Networks, aws, azure, digitalocean, google};
@@ -13,12 +17,15 @@ use super::{AccountError, Accounts};
 impl Accounts {
     pub(crate) async fn networks(&self, provider: &Provider, target: impl fmt::Display) -> Result<Networks, AccountError> {
         let account = self.scope(provider.credential_scope());
+        let within = |region: &str| Location { region: Some(region.to_owned()), zone: None };
         Ok(match provider {
-            Provider::Aws { region, .. } => aws::Networks::new(account.aws(region, target).await?).into(),
-            Provider::Azure { subscription, resource_group, region, .. } =>
-                azure::Networks { client: account.azure(target)?, subscription: subscription.clone(), resource_group: resource_group.clone(), region: region.clone() }.into(),
-            Provider::Digitalocean { region, .. } => digitalocean::Networks { client: account.digitalocean(target)?, region: region.clone() }.into(),
-            Provider::Google { project, .. } => google::Networks { client: account.google(target)?, project: project.clone() }.into(),
+            Provider::Aws { region, .. } => aws::Networks::new(zirbana_accounts::aws::Account::new(&account.aws(region, target).await?, within(region))).into(),
+            Provider::Azure { subscription, resource_group, region, .. } => {
+                let scope = Subscription { client: account.azure(target)?, id: subscription.clone(), group: Some(resource_group.clone()), location: within(region) };
+                azure::Networks::from(scope).into()
+            }
+            Provider::Digitalocean { region, .. } => digitalocean::Networks::from(Team::new(account.digitalocean(target)?, Some(region.clone()))).into(),
+            Provider::Google { project, .. } => google::Networks::from(Project { client: account.google(target)?, id: project.clone(), location: Location::default() }).into(),
         })
     }
 

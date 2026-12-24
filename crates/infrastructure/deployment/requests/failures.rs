@@ -3,14 +3,13 @@ use std::io::{self, ErrorKind};
 use http::StatusCode;
 use serde::Serialize;
 use zirbana::names::Name;
-use zirbana_accounts::Refusal;
+use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_configuration::ProjectError;
 use zirbana_docker::DockerError;
 use zirbana_leases::LeaseError;
 use zirbana_machine::MachineError;
-use zirbana_object_storage::StorageError;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
@@ -108,7 +107,7 @@ impl DeploymentError {
                 _ => FailureClass::Unavailable,
             },
             Self::Store(error) => state(error),
-            Self::Backup(BackupError::Repository(RepositoryError::Storage(source))) => storage(source),
+            Self::Backup(BackupError::Repository(RepositoryError::Storage(source))) => provider(source),
             Self::Account(error) => account(error),
             Self::Retirement(error) => match error.as_ref() {
                 RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
@@ -178,13 +177,7 @@ fn project(error: &ProjectError) -> FailureClass {
     }
 }
 
-fn storage(error: &StorageError) -> FailureClass {
-    match error {
-        StorageError::Rejected { status, .. } => (*status).into(),
-        StorageError::Input { .. } | StorageError::Refused { .. } => FailureClass::Refused,
-        _ => FailureClass::Unavailable,
-    }
-}
+fn provider(error: &ProviderError) -> FailureClass { if error.refusal().is_some() { FailureClass::Refused } else { error.status().into() } }
 
 const fn ssh(error: &SshError) -> FailureClass {
     match error {
@@ -236,7 +229,7 @@ fn driver(error: &DriverError) -> FailureClass {
         | DriverError::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
         | DriverError::Record(_)
         | DriverError::Unshared { .. } => FailureClass::Refused,
-        DriverError::ObjectStorage(source) => storage(source),
+        DriverError::ObjectStorage(source) => provider(source),
         _ => FailureClass::Unavailable,
     }
 }

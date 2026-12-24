@@ -1,30 +1,27 @@
-use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 
-use backon::{ConstantBuilder, Retryable};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use tokio::time::timeout;
 use zirbana::app::process::{Http as HttpProbe, HttpPath, Probe, Ready, Stop};
 use zirbana::names::Name;
 use zirbana_docker::containers::files::Upload;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_reverse_proxy::traefik::configuration::{Headers, Http, LoadBalancer, Middleware, Router, Server, segment_rule};
-use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
-use zirbana_reverse_proxy::traefik::{Administration, configuration};
+use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
+use zirbana_reverse_proxy::traefik::{Administration, Proxy, configuration};
 
 use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
-use crate::containers::{read_file, write_file};
-use crate::ingress::observed;
+use crate::ingress::ProxyContainer;
 use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const BUCKETS: &str = "/etc/traefik/dynamic/buckets.toml";
+const DIRECTORY: &str = "/etc/traefik/dynamic";
+
+const BUCKETS: &str = "buckets";
 
 const BUCKET: &str = "_bucket_";
 
@@ -44,15 +41,9 @@ pub(super) struct Traefik;
 
 impl Service for Traefik {
     fn containers(&self, _: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
-        let ping = [format!("--entryPoints.traefik-ping.address=:{PING_PORT}"), "--ping=true".to_owned(), "--ping.entryPoint=traefik-ping".to_owned()];
-        let flags = ["--global.checkNewVersion=false", "--providers.file.directory=/etc/traefik/dynamic", "--providers.providersThrottleDuration=0s"].map(str::to_owned);
-        NEVec::new(ServiceContainer {
-            command: NEVec::from(("traefik".to_owned(), iter::chain(ADMINISTRATION.arguments(), ping).chain(flags).collect())),
-            port: PING_PORT,
-            ready: READY,
-            stop: Stop { .. },
-            ..
-        })
+        let ping = EntryPoint { name: "traefik-ping", port: PING_PORT.get(), .. };
+        let startup = Startup { administration: ADMINISTRATION, routes: DIRECTORY, entry_points: &[], ping: Some(ping), resolver: None };
+        NEVec::new(ServiceContainer { command: NEVec::from(("traefik".to_owned(), startup.arguments().collect())), port: PING_PORT, ready: READY, stop: Stop { .. }, .. })
     }
 
     fn readiness(&self) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { BTreeMap::from([(PING_PORT, READY)]) }
@@ -74,8 +65,8 @@ impl Service for Traefik {
 
 pub(super) fn listeners<'front>(fronts: impl IntoIterator<Item = (&'front Name, NonZero<u16>, NonZero<u16>)>) -> Result<(Vec<String>, Upload), RouteError> {
     let parts = fronts.into_iter().map(|(name, listen, upstream)| {
-        let (entry, writes) = (format!("--entryPoints.{name}"), format!("{name}_writes"));
-        let flags = [format!("{entry}.address=:{listen}"), format!("{entry}.http.sanitizePath=false"), format!("{entry}.transport.respondingTimeouts.readTimeout=0s")];
+        let writes = format!("{name}_writes");
+        let flags = EntryPoint { name: name.as_ref(), port: listen.get(), sanitizes_path: false, read_timeout: Some(Duration::ZERO) }.arguments();
         let listener = || Router { entry_points: BTreeSet::from([name.to_string()]), service: name.to_string(), ..Router::default() };
         let every = Router { rule: "PathPrefix(`/`)".to_owned(), priority: 1, ..listener() };
         let created = Router { rule: "Method(`PUT`) || Method(`POST`)".to_owned(), priority: 2, middlewares: vec![writes.clone()], ..listener() };
@@ -86,7 +77,7 @@ pub(super) fn listeners<'front>(fronts: impl IntoIterator<Item = (&'front Name, 
     let (flags, routers, middlewares, services): (Vec<_>, Vec<_>, _, _) = parts.multiunzip();
     let http = Http { routers: routers.into_iter().flatten().collect(), middlewares, services, ..Http::default() };
     let (uid, gid) = USER;
-    Ok((flags.into_iter().flatten().collect(), Upload { path: "/etc/traefik/dynamic/fronts.toml".to_owned(), uid, gid, bytes: http.render()?.into(), .. }))
+    Ok((flags.into_iter().flatten().collect(), Upload { path: format!("{DIRECTORY}/fronts.toml"), uid, gid, bytes: http.render()?.into(), .. }))
 }
 
 // --- [BUCKETS]
@@ -102,38 +93,22 @@ fn bucket_route(front: &Name, bucket: &str) -> (String, Router) {
     (format!("{front}{BUCKET}{bucket}"), router)
 }
 
-fn is_loaded(held: &LoadedConfiguration, wanted: &Http) -> bool { held.has_routers(&wanted.routers, |id| id.contains(BUCKET)) }
+fn serving(target: ServiceTarget<'_>) -> Result<Proxy<ProxyContainer<'_>>, DriverError> {
+    let host = ProxyContainer { docker: target.docker, container: target.container(None)? };
+    Ok(Proxy { host, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() })
+}
 
 pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DriverError> {
-    let proxy = target.container(None)?;
-    let previous = read_file(target.docker, &proxy, BUCKETS).await?;
-    let active = observed(target.docker, &proxy).await?;
-    let recorded = previous.as_deref().and_then(|file| Http::read(file).ok()).filter(|held| is_loaded(&active, held)).unwrap_or_default();
+    let proxy = serving(target)?;
+    let (held, active) = (proxy.installed(BUCKETS).await?, proxy.loaded().await?);
+    let recorded = held.filter(|held| active.has(held, |id, _| id.contains(BUCKET))).unwrap_or_default();
     let retained = desired.iter().filter_map(|entry| {
         let (name, route) = bucket_route(&entry.0, &entry.1);
         (recorded.routers.get(&name) == Some(&route)).then_some((entry, (name, route)))
     });
     let (retained, routers) = retained.unzip();
-    update_buckets(target, &proxy, previous.as_deref(), &active, &Http { routers, ..Http::default() }).await?;
+    load_buckets(target, Http { routers, ..Http::default() }).await?;
     Ok(retained)
 }
 
-async fn load_buckets(target: ServiceTarget<'_>, wanted: Http) -> Result<(), DriverError> {
-    let proxy = target.container(None)?;
-    let written = read_file(target.docker, &proxy, BUCKETS).await?;
-    let active = observed(target.docker, &proxy).await?;
-    update_buckets(target, &proxy, written.as_deref(), &active, &wanted).await
-}
-
-async fn update_buckets(target: ServiceTarget<'_>, proxy: &str, written: Option<&[u8]>, active: &LoadedConfiguration, wanted: &Http) -> Result<(), DriverError> {
-    let rendered = wanted.render()?;
-    let same = written.map_or(wanted.routers.is_empty(), |file| file == rendered.as_slice());
-    if same && is_loaded(active, wanted) {
-        return Ok(());
-    }
-    write_file(target.docker, proxy, BUCKETS, USER, &rendered).await?;
-    let unloaded = || DriverError::from(io::Error::new(io::ErrorKind::TimedOut, format!("Traefik has yet to load the bucket routes on {proxy}")));
-    let loading = async || is_loaded(&observed(target.docker, proxy).await?, wanted).ok_or_else(unloaded);
-    let polling = loading.retry(ConstantBuilder::default().without_max_times());
-    timeout(Duration::from(Ready::within()), polling).await.unwrap_or_else(|_| Err(unloaded()))
-}
+async fn load_buckets(target: ServiceTarget<'_>, wanted: Http) -> Result<(), DriverError> { serving(target)?.install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await }

@@ -1,12 +1,12 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
-use std::io;
 
+use async_trait::async_trait;
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
-use jiff::Timestamp;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
@@ -15,9 +15,9 @@ use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, Label, Project};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_reverse_proxy::traefik::certificates::Certificate;
 use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
+use zirbana_reverse_proxy::traefik::{Host, Proxy};
 
 use super::publication::BackendLocation;
 use super::refused;
@@ -56,7 +56,37 @@ impl Entry {
 }
 
 impl From<Entry> for EntryPoint<'static> {
-    fn from(entry: Entry) -> Self { Self { name: entry.into(), port: entry.port() } }
+    fn from(entry: Entry) -> Self { Self { name: entry.into(), port: entry.port(), .. } }
+}
+
+pub(crate) struct ProxyContainer<'docker> {
+    pub docker: &'docker Docker,
+    pub container: String,
+}
+
+impl ProxyContainer<'_> {
+    async fn run<const COUNT: usize>(&self, command: [&str; COUNT]) -> Result<Vec<u8>, DriverError> {
+        let command = ExecConfig { cmd: Some(command.map(str::to_owned).into()), ..ExecConfig::default() };
+        Ok(self.docker.output(&self.container, command).await?)
+    }
+}
+
+#[async_trait]
+impl Host for ProxyContainer<'_> {
+    type Error = DriverError;
+
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DriverError> { Ok(read_file(self.docker, &self.container, path).await?) }
+
+    async fn write(&self, path: &str, contents: Option<&[u8]>) -> Result<(), DriverError> {
+        match contents {
+            Some(contents) => Ok(write_file(self.docker, &self.container, path, USER, contents).await?),
+            None => self.run(["rm", "-f", path]).await.map(drop),
+        }
+    }
+
+    async fn get(&self, url: &str) -> Result<Vec<u8>, DriverError> { self.run(["wget", "-qO", "-", url]).await }
+
+    async fn peers(&self) -> Result<BTreeSet<SocketAddr>, DriverError> { Ok(self.docker.tcp_peers(&self.container).await?) }
 }
 
 pub(super) struct Gateway<'deployment> {
@@ -104,6 +134,7 @@ impl<'deployment> Gateway<'deployment> {
             administration: ADMINISTRATION,
             routes: DIRECTORY,
             entry_points: &[Some(Entry::Private), Some(Entry::Edge), http, https].into_iter().flatten().map(EntryPoint::from).collect::<Vec<_>>(),
+            ping: None,
             resolver: certificates.map(|account| Resolver { name: RESOLVER, email: account.email.as_str(), directory: directory.as_deref(), http: Entry::Public.into(), https: Entry::Tls.into() }),
         };
         let body = ContainerCreateBody {
@@ -173,8 +204,7 @@ impl<'deployment> Gateway<'deployment> {
     pub(super) async fn install(&self, proxy: &str, configuration: &[u8]) -> Result<(), DeploymentError> { Ok(write_file(self.docker, proxy, &routes_file(), USER, configuration).await?) }
 
     pub(super) async fn certificates<'name>(&self, proxy: &str, names: impl Iterator<Item = &'name Domain>) -> Result<Option<std::collections::BTreeMap<String, String>>, DeploymentError> {
-        let certificates = queried::<Vec<Certificate>>(self.docker, proxy, ADMINISTRATION.certificates_url()).await?;
-        Ok(Certificate::cover(certificates, names.map(AsRef::as_ref), Timestamp::now()))
+        Ok(serving(self.docker, proxy).certificates(&names.map(ToString::to_string).collect(), Duration::ZERO).await?)
     }
 }
 
@@ -192,10 +222,8 @@ pub(super) async fn retained_proxy(docker: &Docker, project: &Project) -> Result
     id.map(Some).ok_or_else(|| DeploymentError::Destination { name, reason: "the native ingress identity could not be confirmed".to_owned() })
 }
 
-pub(crate) async fn observed(docker: &Docker, proxy: &str) -> Result<LoadedConfiguration, DriverError> { queried(docker, proxy, ADMINISTRATION.configuration_url()).await }
+pub(crate) async fn observed(docker: &Docker, proxy: &str) -> Result<LoadedConfiguration, DriverError> { serving(docker, proxy).loaded().await }
 
-async fn queried<T: serde::de::DeserializeOwned>(docker: &Docker, proxy: &str, url: String) -> Result<T, DriverError> {
-    let command = ["wget", "-qO", "-"].map(str::to_owned).into_iter().chain([url]).collect();
-    let response = docker.output(proxy, ExecConfig { cmd: Some(command), ..ExecConfig::default() }).await?;
-    Ok(zirbana::decoding::read(&response).map_err(io::Error::other)?)
+fn serving<'docker>(docker: &'docker Docker, container: &str) -> Proxy<ProxyContainer<'docker>> {
+    Proxy { host: ProxyContainer { docker, container: container.to_owned() }, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() }
 }

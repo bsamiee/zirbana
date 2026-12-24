@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
 use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
@@ -18,11 +18,11 @@ use zirbana::machine::{ExistingPolicy, Server};
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::project::Document;
-use zirbana_accounts::Observation;
+use zirbana_accounts::{Observation, Refusal};
 use zirbana_compute::machines;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
-use zirbana_object_storage::buckets::BucketState;
+use zirbana_object_storage::buckets::Bucket;
 use zirbana_placement::placement::{Candidates, Placement, Replicas};
 use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, hosted_service};
 use zirbana_state::journal::OperationTarget;
@@ -51,9 +51,9 @@ pub struct Inventory {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub connectivity: BTreeMap<Name, crate::network::Network>,
     pub platforms: BTreeMap<String, Vec<Arch>>,
-    pub zones: Vec<zirbana_dns::zones::Zone>,
+    pub zones: Vec<Observation<zirbana_dns::zones::Zone>>,
     pub overlay: Option<String>,
-    pub peers: Vec<Peer>,
+    pub peers: Vec<Observation<Peer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unscheduled: Option<String>,
     #[serde(rename = "quotaDiagnostics", skip_serializing_if = "Vec::is_empty")]
@@ -68,7 +68,9 @@ pub struct BucketEvidence {
     pub offering: HostedService,
     pub name: String,
     #[serde(flatten)]
-    pub bucket: BucketState,
+    pub bucket: Bucket,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,7 +155,10 @@ impl fmt::Display for Inventory {
             }
         }
         self.databases.iter().try_for_each(|(name, offer)| writeln!(f, "database {name}: {offer}"))?;
-        self.buckets.iter().try_for_each(|BucketEvidence { offering, name, bucket }| writeln!(f, "bucket {name} in {offering}: {bucket}"))?;
+        self.buckets.iter().try_for_each(|BucketEvidence { offering, name, bucket, notes }| {
+            writeln!(f, "bucket {name} in {offering}: {bucket}")?;
+            notes.iter().try_for_each(|note| writeln!(f, "  unresolved: {note}"))
+        })?;
         self.platforms.iter().try_for_each(|(image, arches)| writeln!(f, "{image} runs on Linux {}", arches.iter().format(", ")))?;
         self.networks.iter().try_for_each(|network| {
             writeln!(f, "declared network {}: {}", network.name, network.blocks.iter().format(", "))?;
@@ -161,13 +166,15 @@ impl fmt::Display for Inventory {
                 writeln!(f, "  {}: {}", subnet.cidr, subnet.machines.iter().format(", "))?;
                 subnet.routes.iter().try_for_each(|route| writeln!(f, "    {} via {}", route.to, route.via))
             })?;
-            self.connectivity.get(&network.name).and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.name))
+            let observed = self.connectivity.get(&network.name);
+            observed.into_iter().flat_map(|observed| &observed.changes).try_for_each(|(key, action)| writeln!(f, "  {action} {key}"))?;
+            observed.and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.name))
         })?;
-        self.zones.iter().try_for_each(|zone| writeln!(f, "zone {zone}"))?;
+        self.zones.iter().try_for_each(|zone| writeln!(f, "zone {}", zone.observed))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
         self.peers.iter().try_for_each(|peer| {
-            let connected = peer.connected.map_or("unknown", |value| if value { "connected" } else { "disconnected" });
-            writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name, peer.id, peer.addresses.iter().format(", "))
+            let connected = peer.observed.connected.map_or("unknown", |value| if value { "connected" } else { "disconnected" });
+            writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name.as_deref().unwrap_or_default(), peer.identity.id, peer.observed.addresses.iter().format(", "))
         })?;
         self.undeclared.iter().try_for_each(|target| writeln!(f, "undeclared: {target} left the definition and stays"))?;
         self.quota_diagnostics.iter().try_for_each(|error| writeln!(f, "quota: {error}"))?;
@@ -242,7 +249,7 @@ pub(crate) async fn inventory<Machines, Processes>(
         .filter_map(core::future::ready)
         .collect::<Vec<_>>();
     let overlay = document.network.as_ref();
-    let access = OptionFuture::from(overlay.map(async |network| Ok::<_, AccountError>(accounts.mesh_peers(network)?.list().await?)));
+    let access = OptionFuture::from(overlay.map(async |network| Ok::<_, AccountError>(accounts.mesh_peers(network)?.discover().try_collect::<Vec<_>>().await?)));
     let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
         Hosting::Provider(offering) => Some((instance, offering)),
         Hosting::Machine { .. } => None,
@@ -265,17 +272,15 @@ pub(crate) async fn inventory<Machines, Processes>(
                 (offering, name),
                 async {
                     let Some(storage) = accounts.service_storage(offering).await? else { return Ok(None) };
-                    let mut observed = Box::pin(storage.observe_bucket(name)).await?;
-                    if policies.iter().any(|policy| policy.lock) {
-                        observed.unresolved.push("Version retention alone cannot prevent a new upload or delete marker from hiding an object".to_owned());
-                    }
-                    if policies.iter().any(|policy| policy.public) {
-                        observed.unresolved.push("Bucket policy status alone cannot establish anonymous object reads".to_owned());
-                    }
-                    if policies.iter().any(|policy| !observed.expiration_days.iter().copied().map(u64::from).eq(policy.expire.map(|days| days.0.get()))) {
-                        observed.unresolved.push("Current bucket expiration differs from the request".to_owned());
-                    }
-                    Ok::<_, DeploymentError>(Some(observed))
+                    let found = Box::pin(storage.bucket(name)).await?.ok_or_else(|| zirbana_accounts::Scope::provider(&storage).refuse(name, Refusal::Absent))?;
+                    let (expiration_days, _) = found.observed.expiration_days();
+                    let differs = policies.iter().any(|policy| !expiration_days.iter().copied().map(u64::from).eq(policy.expire.map(|days| days.0.get())));
+                    let notes = [
+                        policies.iter().any(|policy| policy.lock).then_some("Version retention alone cannot prevent a new upload or delete marker from hiding an object"),
+                        policies.iter().any(|policy| policy.public).then_some("Bucket policy status alone cannot establish anonymous object reads"),
+                        differs.then_some("Current bucket expiration differs from the request"),
+                    ];
+                    Ok::<_, DeploymentError>(Some((found.observed, notes.into_iter().flatten().map(str::to_owned).collect::<Vec<_>>())))
                 }
                 .await,
             )
@@ -311,7 +316,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     let (buckets, buckets_unread): (Vec<_>, Vec<_>) = objects
         .into_iter()
         .filter_map(|((offering, name), observation)| match observation {
-            Ok(Some(bucket)) => Some(Ok(BucketEvidence { offering: offering.clone(), name: name.clone(), bucket })),
+            Ok(Some((bucket, notes))) => Some(Ok(BucketEvidence { offering: offering.clone(), name: name.clone(), bucket, notes })),
             Ok(None) | Err(DeploymentError::Account(AccountError::MissingCredential { .. })) => None,
             Err(error) => Some(Err(format!("bucket {name} in {offering}: {}", Report::new(error)))),
         })
@@ -319,8 +324,8 @@ pub(crate) async fn inventory<Machines, Processes>(
     failures.extend(buckets_unread);
     let peers = match access {
         Some(Ok(peers)) => {
-            let candidates = peers.into_iter().filter(|peer| machines.contains_key(peer.name.as_str())).collect::<Vec<_>>();
-            let counts = candidates.iter().map(|peer| peer.name.as_str()).counts();
+            let candidates = peers.into_iter().filter(|peer| peer.name.as_deref().is_some_and(|name| machines.contains_key(name))).collect::<Vec<_>>();
+            let counts = candidates.iter().filter_map(|peer| peer.name.as_deref()).counts();
             failures.extend(machines.keys().filter_map(|machine| match counts.get(machine.as_ref()).copied().unwrap_or_default() {
                 1 => None,
                 0 => Some(format!("no private-network peer named {machine}")),
@@ -417,7 +422,7 @@ impl Inventory {
             || !self.missing.is_empty()
             || !self.failures.is_empty()
             || self.databases.values().any(|offer| !offer.warnings.is_empty())
-            || self.buckets.iter().any(|evidence| !evidence.bucket.unresolved.is_empty())
+            || self.buckets.iter().any(|evidence| !evidence.notes.is_empty() || evidence.bucket.unread().next().is_some() || !evidence.bucket.expiration_days().1.is_empty())
             || self.machines.values().any(|machine| {
                 !machine.constraints.is_empty()
                     || (machine.server.is_none() || machine.provision == Some(Provision::Resize))
@@ -426,13 +431,13 @@ impl Inventory {
     }
 }
 
-pub(crate) fn overlay_addresses<'peers>(addresses: &BTreeMap<Name, BTreeSet<IpAddr>>, peers: impl IntoIterator<Item = &'peers Peer>) -> BTreeMap<Name, BTreeSet<IpAddr>> {
-    let peers = peers.into_iter().into_group_map_by(|peer| peer.name.as_str());
+pub(crate) fn overlay_addresses<'peers>(addresses: &BTreeMap<Name, BTreeSet<IpAddr>>, peers: impl IntoIterator<Item = &'peers Observation<Peer>>) -> BTreeMap<Name, BTreeSet<IpAddr>> {
+    let peers = peers.into_iter().filter_map(|peer| Some((peer.name.as_deref()?, peer))).into_group_map();
     addresses
         .iter()
         .filter_map(|(name, addresses)| {
             let peer = peers.get(name.as_ref())?.iter().copied().exactly_one().ok()?;
-            let shared = (peer.connected != Some(false)).then(|| addresses.intersection(&peer.addresses).copied().collect::<BTreeSet<_>>())?;
+            let shared = (peer.observed.connected != Some(false)).then(|| addresses.intersection(&peer.observed.addresses).copied().collect::<BTreeSet<_>>())?;
             (!shared.is_empty()).then_some((name.clone(), shared))
         })
         .collect()

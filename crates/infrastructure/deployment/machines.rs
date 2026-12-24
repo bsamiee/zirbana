@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bollard::models::DeviceRequest;
 use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
@@ -92,7 +92,7 @@ impl Rollout<'_> {
             .collect::<BTreeMap<_, _>>();
         let overlay = OptionFuture::from(self.document.network.as_ref().filter(|_| !endpoints.is_empty()).map(async |network| {
             let accounts = Accounts::new(self.secrets, self.native);
-            Ok::<_, AccountError>(accounts.mesh_peers(network)?.list().await?)
+            Ok::<_, AccountError>(accounts.mesh_peers(network)?.discover().try_collect::<Vec<_>>().await?)
         }));
         let (observed, peers) = tokio::join!(hosts, overlay);
         let live = observed.iter().filter_map(|(&name, (_, result, _))| Some((name, result.as_ref().ok()?)));

@@ -26,7 +26,7 @@ use zirbana_reverse_proxy::{Listener, Route};
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
 
-use self::gateway::{Entry, Gateway, RESOLVER, retained_proxy};
+use self::gateway::{Entry, Gateway, RESOLVER, observed, retained_proxy};
 use self::publication::{BackendLocation, Release, backend_locations};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
@@ -43,7 +43,7 @@ mod publication;
 mod repair;
 mod rollback;
 
-pub(crate) use gateway::observed;
+pub(crate) use gateway::ProxyContainer;
 pub(crate) use publication::{detach, live_backends, occupied, recreated, retained_backends};
 pub(crate) use repair::repair;
 pub(crate) use rollback::{rollback, rollback_machines, rollback_source};
