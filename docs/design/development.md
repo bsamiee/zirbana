@@ -62,4 +62,10 @@ Templates key by service version and effective schema, extensions and settings. 
 
 Local lease processes track holders by connection and allocations by handle. Exit or disconnection releases that holder's references. Transient cleanup begins after the last release. Allocations that finish after cancellation return to their owner for release. Retain identity for failed releases. Delete transient allocations only after observing release or expiry.
 
+One lease process serves each home and engine version. It removes a session's containers, networks and session volumes 10 seconds after the last holder leaves, however that holder ended. A starting lease process first removes what earlier sessions left, those of other engine versions included.
+
+Each lease process starts one reaper container, which removes the same objects once its lease process is killed or sends it nothing for 10 seconds. It holds the Docker socket as root, has no network, and stops and removes only objects labeled with its home, its engine version and a session. Sessions end with their lease process and with its reaper, a session that is still starting included. Volumes that `up` keeps, applied services and expiring containers carry no session label.
+
+Set `ZIRBANA_REAPER=false` to run without the reaper. When Docker cannot run it, the lease process logs the cause and continues. Without a reaper, a killed lease process leaves its objects until the next session of that home or `zirbana prune`.
+
 Linux uses Docker Engine through a configured or local socket. macOS uses the selected Docker Engine or an engine-managed Lima guest. A managed guest owns its socket, ports and storage, and keeps existing user-managed guests separate. Changes to its CPU, memory, engine version or scripts report workloads that stop for a restart. Readiness on a Mac includes reachability through the guest's forwarded endpoint.

@@ -134,6 +134,7 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 |  [08]   | `backup create`, `backup list`, `backup test`           | Capture, list and rehearse recovery of supported databases             |
 |  [09]   | `cost`, `metrics`, `telemetry`                          | Read provider charges and runtime observations                         |
 |  [10]   | `daemon status`, `daemon restart`                       | Inspect a supervised process or restart one installed unit             |
+|  [11]   | `prune`                                                 | Remove what ended sessions, expired containers and unused engines left |
 
 For a named environment with published app images (`image(...)`), existing SSH hosts and PostgreSQL on Docker or DigitalOcean, save the plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists what saved plans exclude. The guestbook above builds from local source, so deploy it with `zirbana apply production`.
 

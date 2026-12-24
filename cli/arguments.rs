@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
-use clap::{ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueHint};
+use clap::{ArgAction, ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueHint};
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 use jiff::{SignedDuration, Timestamp};
 use zirbana::app::process::Ready;
@@ -182,6 +182,8 @@ pub(crate) enum Internal {
         grace: SignedDuration,
         #[arg(long, default_value = "1m", help = "Delay before exiting with no active keys or removals")]
         idle: SignedDuration,
+        #[arg(long, env = "ZIRBANA_REAPER", default_value_t = true, action = ArgAction::Set, help = "Run a container holding the Docker socket that removes session objects once this process is gone")]
+        reaper: bool,
     },
     #[command(about = "Hold a session for the caller's test runner until standard input closes and answer its fixture requests")]
     Hold,

@@ -45,7 +45,7 @@ impl Docker {
             entrypoint: Some(vec!["sleep".to_owned()]),
             cmd: Some(vec![seconds(left)]),
             labels: Some(helper_labels(namespace, left)?),
-            host_config: Some(HostConfig { auto_remove: Some(true), network_mode: Some(network), ..HostConfig::default() }),
+            host_config: Some(HostConfig { network_mode: Some(network), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
         let helper = Temporary::create(self, body, None).await?;

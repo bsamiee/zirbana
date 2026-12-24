@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 
+use futures::future::OptionFuture;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
@@ -19,7 +20,7 @@ use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest, Process};
 use zirbana_postgres::docker::Fixture;
 
 use crate::development::fixtures::{connection, lease as lease_fixture, source_root};
-use crate::development::guest;
+use crate::development::{cleanup, guest};
 use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use crate::host::{Engine, processors};
 use crate::ownership::{NAMESPACE, home_identity, session};
@@ -73,13 +74,16 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
     DeploymentError::all(ended.err().into_iter().chain(outcome.unreleased.into_iter().map(|(_, _, failure)| failure)))
 }
 
-pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
+pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, reaper: bool, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
     let home = EngineHome::User(home);
     let failed = |source| DeploymentError::Session { exchange: Exchange::Serve, source };
     let listening = async {
         let claim = endpoint(home, &engine.version).claim().map_err(failed)?;
         let (bound, identity, docker) = (processors(), home_identity(home)?, guest::connect(home).await?);
         docker.remove_scope(removable(&identity, engine, None), bound).await?;
+        cleanup::collect_sessions(Some(&docker), home, bound)
+            .await
+            .unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "could not remove the objects of other engines' ended sessions"));
         Ok::<_, DeploymentError>((claim.bind().map_err(failed)?, docker, identity, bound))
     };
     let (listener, docker, identity, bound) = match listening.await {
@@ -95,7 +99,20 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     };
     let transfer = Ready::within().into();
     let policy = Policy { grace: due, idle: Some(idle), cleanup_concurrency: bound, connection_timeout: Some(transfer), write_timeout: Some(transfer), .. };
-    let (outcome, guard) = listener.serve(policy, clean, shutdown).await;
+    let reaping = async {
+        let started = OptionFuture::from(reaper.then(|| docker.reaper(removable(&identity, engine, None), due))).await?;
+        let running = started
+            .inspect_err(|refused| tracing::warn!(error = %Report::new(refused), "Docker runs no session reaper, so the objects of a killed session process stay until the next session or `prune`"))
+            .ok()?;
+        Some(running.lost().await)
+    };
+    let stopped = async {
+        tokio::select! {
+            () = shutdown => (),
+            Some(lost) = reaping => tracing::warn!(error = %Report::new(lost), "the session reaper ended, so its sessions end with it"),
+        }
+    };
+    let (outcome, guard) = listener.serve(policy, clean, stopped).await;
     let ended = match guard {
         Ok(_guard) => docker.remove_scope(removable(&identity, engine, None), bound).await.map_err(DeploymentError::from),
         Err(source) => Err(failed(source)),

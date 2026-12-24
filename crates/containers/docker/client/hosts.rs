@@ -25,6 +25,14 @@ impl Host {
     #[must_use]
     pub fn socket(path: &Path) -> Self { Self::Socket(path.into()) }
 
+    #[must_use]
+    pub fn engine_socket(&self) -> &Path {
+        match self {
+            Self::Socket(path) if cfg!(target_os = "linux") => path,
+            _ => Path::new(SYSTEM_SOCKET),
+        }
+    }
+
     pub async fn answer(self) -> Result<Option<Docker>, DockerError> {
         let docker = Docker::connect(self)?;
         match docker.open_stream().await {

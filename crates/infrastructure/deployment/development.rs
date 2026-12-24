@@ -243,31 +243,35 @@ impl<'run> LocalEnvironment<'run> {
         let mut plan = Plan::local(document, resources, &report, None)?;
         #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
         let label = LeaseKey::try_new(&project.name).expect("a project's text");
-        let lease = OptionFuture::from(engine.as_ref().filter(|_| *lifetime != Lifetime::Kept).map(|_| sessions::held(&host.home, &host.engine, &label))).await.transpose()?;
-        let serving = OptionFuture::from(engine.as_ref().map(|(docker, daemon)| Box::pin(self.serve(services, (docker, daemon), claim, &mut plan))));
-        let (served, supervised) = tokio::join!(serving, supervisor.apply(&report.daemons, *bound));
-        let started = match (both(served.transpose(), supervised.map_err(DeploymentError::from)), engine, lease) {
-            (Err(failures), ..) => Err(failures),
-            (Ok((moved, ())), Some((docker, daemon)), Some(lease)) => {
-                let moved = moved.unwrap_or_default();
-                let running = async {
+        let leased = engine.as_ref().filter(|_| *lifetime != Lifetime::Kept);
+        let mut lease = OptionFuture::from(leased.map(|_| sessions::held(&host.home, &host.engine, &label))).await.transpose()?;
+        let starting = async {
+            let serving = OptionFuture::from(engine.as_ref().map(|(docker, daemon)| Box::pin(self.serve(services, (docker, daemon), claim, &mut plan))));
+            let (served, supervised) = tokio::join!(serving, supervisor.apply(&report.daemons, *bound));
+            match (both(served.transpose(), supervised.map_err(DeploymentError::from)), leased) {
+                (Err(failures), _) => Err(failures),
+                (Ok((moved, ())), Some((docker, daemon))) => {
                     let (record, mut relay) = (claim.state().contents.record.clone(), relay);
                     let ports = services.names().map(|name| Ok((name.clone(), record.stored(name)?.instance.ports.clone()))).collect::<Result<_, PlanError>>()?;
-                    relay.retain((&docker, project), &record, *bound).await?;
+                    relay.retain((docker, project), &record, *bound).await?;
                     let relays = relay.start(&record).await?;
                     let launching = OptionFuture::from(
-                        (*lifetime == Lifetime::Session).then(|| Box::pin(launched((&docker, &daemon, project), (document, input.as_ref()), host, resources, (claim, &record), *bound))),
+                        (*lifetime == Lifetime::Session).then(|| Box::pin(launched((docker, daemon, project), (document, input.as_ref()), host, resources, (claim, &record), *bound))),
                     );
                     match launching.await.transpose() {
-                        Ok(processes) => Ok(Session { held: Some((lease, relays)), files, processes: processes.unwrap_or_default(), ports, moved, record }),
+                        Ok(processes) => Ok((Some(relays), Session { files, processes: processes.unwrap_or_default(), ports, moved: moved.unwrap_or_default(), record, ..Session::default() })),
                         Err(error) => finish(relays, Err(error)).await,
                     }
-                };
-                running.await
+                }
+                (Ok(_), None) => Ok((None, Session { files, ..Session::default() })),
             }
-            (Ok(_), ..) => Ok(Session { files, ..Session::default() }),
         };
-        Ok((plan, started))
+        let started = tokio::select! {
+            biased;
+            Some(source) = OptionFuture::from(lease.as_mut().map(Client::closed)) => Err(DeploymentError::Session { exchange: Exchange::Hold, source }),
+            started = starting => started,
+        };
+        Ok((plan, started.map(|(relays, session)| Session { held: lease.zip(relays), ..session })))
     }
 
     async fn serve(&self, services: &Services<'_>, (docker, daemon): (&Docker, &Daemon), claim: &Claim, plan: &mut Plan) -> Result<BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, DeploymentError> {

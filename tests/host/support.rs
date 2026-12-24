@@ -62,7 +62,7 @@ pub(crate) fn own(docker: &Docker, objects: &[Object<'_>]) -> io::Result<()> {
     let engine = match docker.host() {
         Host::Socket(path) | Host::VirtualMachine(path) => format!("unix://{}", path.display()),
         Host::Ssh(client) => format!("ssh://{}@{}:{}", client.user(), client.host(), client.port()),
-        other => return Err(io::Error::other(format!("no keeper reaches {other:?}"))),
+        other => return Err(io::Error::other(format!("no reaper reaches {other:?}"))),
     };
     zirbana_docker_tests::own(Some(&engine), objects)
 }

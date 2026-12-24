@@ -116,7 +116,7 @@ async fn expire(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: No
     DeploymentError::all(expired.err().into_iter().chain(images.err()).map(DeploymentError::from))
 }
 
-async fn collect_sessions(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+pub(super) async fn collect_sessions(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let identity = home_identity(home)?;
     let labels = OptionFuture::from(docker.map(|docker| docker.engines(const { &NAMESPACE }, &identity)));
     let (sockets, labels) = future::join(entries(home.path(Location::Directory(Directory::Session))), labels).await;
