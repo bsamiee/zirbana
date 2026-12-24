@@ -9,7 +9,7 @@ use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::raw_mode::Terminal;
 
 use crate::client::Client;
-use crate::commands::{Event, describe, quoted};
+use crate::commands::{describe, quoted};
 use crate::errors::{NoExitStatus, SshError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -39,16 +39,7 @@ impl Client {
         session.request("request the interactive process", NoExitStatus::Refused, starting).await?;
         let ended = console.interact(
             write.make_writer(),
-            async |output| {
-                loop {
-                    match session.event().await {
-                        Event::Stdout(data) => output.stdout(&data).await.map_err(failed)?,
-                        Event::Stderr(data) => output.stderr(&data).await.map_err(failed)?,
-                        Event::OutputEnded => (),
-                        Event::Closed(ended) => break Ok(ended),
-                    }
-                }
-            },
+            async |output| session.relay(output).await.map_err(failed),
             async |window| {
                 let [cols, rows, width, height] = dimensions(window);
                 match write.window_change(cols, rows, width, height).await {

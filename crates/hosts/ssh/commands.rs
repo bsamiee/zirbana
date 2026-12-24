@@ -3,13 +3,14 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use nix::sys::signal::Signal;
 use russh::client::{Config, Msg};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
-use tokio::io::{AsyncRead, AsyncWriteExt, duplex};
+use tokio::io::{AsyncRead, AsyncWrite, duplex};
 use tokio::sync::OwnedSemaphorePermit;
+use zirbana_terminal::TerminalError;
 use zirbana_terminal::capture::Capture;
+use zirbana_terminal::console::OutputStreams;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
 
 use crate::client::{CancellableStream, Client};
@@ -17,20 +18,12 @@ use crate::errors::{NoExitStatus, SshError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) enum Event {
-    Stdout(Bytes),
-    Stderr(Bytes),
-    OutputEnded,
-    Closed(Result<ExitStatus, NoExitStatus>),
-}
-
 pub(crate) struct Session {
     read: ChannelReadHalf,
     pub(crate) write: Arc<ChannelWriteHalf<Msg>>,
     connection: Client,
     permit: Option<OwnedSemaphorePermit>,
     requests: VecDeque<NoExitStatus>,
-    completion: Result<ExitStatus, NoExitStatus>,
     closed: bool,
     runtime: tokio::runtime::Handle,
 }
@@ -55,50 +48,38 @@ impl Session {
         sending.await.map_err(|source| self.connection.failure(operation, source))
     }
 
-    pub(crate) async fn event(&mut self) -> Event {
+    pub(crate) async fn relay(&mut self, output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>) -> Result<Result<ExitStatus, NoExitStatus>, TerminalError> {
+        let mut completion = Err(NoExitStatus::Missing);
         loop {
-            let (ended, message) = match self.read.wait().await {
-                Some(ChannelMsg::Data { data }) => return Event::Stdout(data),
-                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => return Event::Stderr(data),
-                Some(ChannelMsg::Eof) => return Event::OutputEnded,
-                Some(ChannelMsg::Success) => {
-                    self.requests.pop_front();
-                    continue;
+            match self.read.wait().await {
+                Some(ChannelMsg::Data { data }) => output.stdout(&data).await?,
+                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => output.stderr(&data).await?,
+                Some(ChannelMsg::Eof) => output.close_stdout(),
+                Some(ChannelMsg::Success) => drop(self.requests.pop_front()),
+                Some(ChannelMsg::Failure) => return Ok(Err(self.requests.pop_front().unwrap_or(NoExitStatus::Refused))),
+                Some(ChannelMsg::ExitStatus { exit_status }) => completion = completion.or(Ok(ExitStatus::Exited(exit_status))),
+                Some(ChannelMsg::ExitSignal { signal_name, error_message, .. }) => {
+                    completion = completion.or_else(|_| signalled(signal_name));
+                    output.stderr(error_message.as_bytes()).await?;
                 }
-                Some(ChannelMsg::Failure) => return Event::Closed(Err(self.requests.pop_front().unwrap_or(NoExitStatus::Refused))),
-                Some(ChannelMsg::ExitStatus { exit_status }) => (Ok(ExitStatus::Exited(exit_status)), String::new()),
-                Some(ChannelMsg::ExitSignal { signal_name, error_message, .. }) => (signalled(signal_name), error_message),
                 Some(ChannelMsg::Close) | None => {
                     self.closed = true;
                     drop(self.permit.take());
-                    return Event::Closed(core::mem::replace(&mut self.completion, Err(NoExitStatus::Missing)));
+                    return Ok(completion);
                 }
-                Some(_) => continue,
-            };
-            if self.completion == Err(NoExitStatus::Missing) {
-                self.completion = ended;
-            }
-            if !message.is_empty() {
-                return Event::Stderr(message.into());
+                Some(_) => (),
             }
         }
     }
 
     fn process(mut self, command: String) -> Process<SshError> {
         let input = CancellableStream::new(self.write.make_writer(), self.connection.0.state.ended.clone());
-        let (output, mut sink) = duplex(Config::default().maximum_packet_size as usize);
+        let (output, sink) = duplex(Config::default().maximum_packet_size as usize);
         let (host, name) = (self.connection.host().to_owned(), command.clone());
         let ending = async move {
             let mut stderr = Capture::default();
-            let ended = loop {
-                match self.event().await {
-                    Event::Stdout(data) => drop(sink.write_all(&data).await),
-                    Event::Stderr(data) => stderr.push(&data),
-                    Event::OutputEnded => drop(sink.shutdown().await),
-                    Event::Closed(ended) => break ended,
-                }
-            };
-            match ended {
+            let relayed = self.relay(&mut OutputStreams::new(sink, &mut stderr)).await;
+            match relayed.map_err(|source| SshError::ShellIo { host: self.connection.host().to_owned(), source })? {
                 Ok(status) => Ok((status, stderr)),
                 Err(reason) => Err(self.connection.unended(name, reason, String::from_utf8_lossy_owned(stderr.finish().into()))),
             }
@@ -140,16 +121,7 @@ impl Client {
         };
         let (channel, permit) = self.channel(permit, async |connection| connection.0.handle.channel_open_session().await).await.map_err(failed)?;
         let (read, write) = channel.split();
-        Ok(Session {
-            read,
-            write: Arc::new(write),
-            connection: self.clone(),
-            permit,
-            requests: VecDeque::new(),
-            completion: Err(NoExitStatus::Missing),
-            closed: false,
-            runtime: tokio::runtime::Handle::current(),
-        })
+        Ok(Session { read, write: Arc::new(write), connection: self.clone(), permit, requests: VecDeque::new(), closed: false, runtime: tokio::runtime::Handle::current() })
     }
 
     pub(crate) fn unended(&self, command: String, reason: NoExitStatus, stderr: String) -> SshError {

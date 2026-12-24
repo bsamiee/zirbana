@@ -186,8 +186,11 @@ impl<Error: core::error::Error + Send + Sync + 'static> AsyncRead for Process<Er
         drop(ready!(self.as_mut().poll_shutdown(cx)));
         ready!(ending);
         let failure = match self.ended.take() {
-            None | Some(Ok((ExitStatus::Exited(0), _))) => None,
-            Some(Ok((status, stderr))) => Some((self.refused)(CommandError { command: self.command.as_ref().to_owned(), status, stderr: String::from_utf8_lossy_owned(stderr.finish().into()) })),
+            None => None,
+            Some(Ok((status, stderr))) => {
+                let output = CommandOutput { status, stdout: Vec::new(), stderr: stderr.finish().into() };
+                output.success(|| self.command.as_ref().to_owned()).map_err(|failure| (self.refused)(failure)).err()
+            }
             Some(Err(failure)) => Some(failure),
         };
         Poll::Ready(failure.map_or(Ok(()), |failure| Err(io::Error::other(failure))))

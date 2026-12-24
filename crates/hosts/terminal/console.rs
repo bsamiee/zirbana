@@ -85,6 +85,8 @@ impl<Stdout, Stderr> OutputStreams<Stdout, Stderr> {
 }
 
 impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdout, Stderr> {
+    pub fn close_stdout(&mut self) { self.stdout = None; }
+
     pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stdout, bytes).await.map_err(|source| Operation::WriteOutput.failure(source)) }
 
     pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stderr, bytes).await.map_err(|source| Operation::WriteError.failure(source)) }

@@ -14,6 +14,7 @@ use tokio::process::Child;
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use tokio_stream::wrappers::UnixListenerStream;
+use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock};
 
 use crate::server::{self, Outcome, Policy};
@@ -150,13 +151,11 @@ fn try_lock(path: &Path) -> Result<Option<Lock>, LeaseError> { Lock::try_acquire
 async fn lock(path: &Path, access: Access) -> Result<Lock, LeaseError> { Lock::acquire_async(path, access).await.map_err(at(path)) }
 
 fn unlink(path: &Path) -> Result<(), LeaseError> {
-    match fs_err::symlink_metadata(path) {
-        Ok(held) if held.file_type().is_socket() => fs_err::remove_file(path),
-        Ok(_) => Err(io::Error::new(ErrorKind::AlreadyExists, "the path holds a file that is not a socket")),
-        Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+    match existing(fs_err::symlink_metadata(path)).map_err(at(path))? {
+        None => Ok(()),
+        Some(held) if held.file_type().is_socket() => fs_err::remove_file(path).map_err(at(path)),
+        Some(_) => Err(at(path)(io::Error::new(ErrorKind::AlreadyExists, "the path holds a file that is not a socket"))),
     }
-    .map_err(at(path))
 }
 
 fn connections() -> Option<NonZero<usize>> {

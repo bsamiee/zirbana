@@ -15,7 +15,6 @@ doctest = false
 bench = false
 
 [dependencies]
-bytes.workspace = true
 derive_more = { workspace = true, features = ["display"] }
 fs-err.workspace = true
 nix = { workspace = true, features = ["signal"] }
