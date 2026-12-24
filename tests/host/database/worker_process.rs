@@ -164,6 +164,13 @@ impl<'pool> Job<'pool> {
         assert!(timeout(ANSWER, observed.try_any(ready)).await??, "PostgreSQL must block the settlement of {:?}", worker.lease);
         Ok(blocker)
     }
+
+    async fn unblock(&self, blocker: Transaction<'_, Postgres>) -> Result<(), Failed> {
+        const LEFT: &str = "SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND application_name = $1)";
+        let observed = stream::repeat(()).then(|()| sqlx::query_scalar::<_, bool>(LEFT).bind(PROCESS).fetch_one(self.pool));
+        assert!(timeout(ANSWER, observed.try_any(ready)).await??, "PostgreSQL ends the requests of a worker that left");
+        Ok(blocker.rollback().await?)
+    }
 }
 
 async fn queued(case: &str, attempts: u32, grace: &str, run: impl AsyncFnOnce(&Job<'_>, Worker) -> Result<(), Failed>) -> Result<(), Failed> {
@@ -285,7 +292,7 @@ async fn an_unconfirmed_job_without_a_receipt_can_retry(#[case] interruption: In
         let expired = "SELECT visible_at <= clock_timestamp() FROM jobs.job WHERE id = $1::uuid AND delivery = $2::uuid";
         assert!(sqlx::query_scalar::<_, bool>(expired).bind(&job.id).bind(&worker.lease.delivery).fetch_one(&mut *blocker).await?, "{interruption:?} abandoned a live settlement");
         assert_eq!(settlements(&mut *blocker).await?, BTreeSet::new(), "no receipt while blocked through exit");
-        blocker.rollback().await?;
+        job.unblock(blocker).await?;
         job.recover(&worker.lease).await?;
         assert_eq!(exit, (announced, ExitCode::Unavailable), "{interruption:?} while PostgreSQL could not confirm {:?}", worker.lease);
         Ok(())
@@ -302,7 +309,7 @@ async fn an_unconfirmed_replay_keeps_the_earlier_receipt() -> Result<(), Failed>
         worker.interrupt(Interruption::Request).await?;
         let exit = worker.exit().await?;
         assert_eq!(settlements(&mut *blocker).await?, BTreeSet::from([worker.lease.receipt("done")]), "the earlier receipt stands while its replay is blocked");
-        blocker.rollback().await?;
+        job.unblock(blocker).await?;
         let done = Job::send(job.pool, job.options, 29).await?.finish(1).await?;
         assert_eq!(job.state().await?, ("done".to_owned(), 1, None), "the committed job never reopens");
         assert_eq!(settlements(job.pool).await?, BTreeSet::from([worker.lease.receipt("done"), done.receipt("done")]), "the next worker receives only fresh work");
