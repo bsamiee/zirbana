@@ -1,7 +1,7 @@
 use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use crate::errors::JobsError;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DEFAULT_NAME: &str = "jobs";
+const ROWS: &str = "insert into jobs.installation default values on conflict (one) do nothing";
 const ROUTINES: &str = concat!(
     include_str!("schema/lookup.sql"),
     include_str!("schema/jobs.sql"),
@@ -92,11 +93,15 @@ pub struct RemoteDatabase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayWork {
     pub local: bool,
-    pub outbound: BTreeMap<String, RemoteQueue>,
-    pub publishing: BTreeMap<String, RemoteQueue>,
-    pub receivers: BTreeSet<String>,
-    pub active: BTreeSet<String>,
-    pub retained: BTreeSet<String>,
+    pub queues: BTreeMap<String, QueueWork>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueWork {
+    pub destination: Option<RemoteQueue>,
+    pub retired: bool,
+    pub retained: bool,
+    pub publishing: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -118,7 +123,7 @@ impl Schema {
 
     #[must_use]
     pub fn definition(&self) -> Definition {
-        let [objects, indexes, routines, rows] = [include_str!("schema/objects.sql"), include_str!("schema/indexes.sql"), ROUTINES, include_str!("schema/rows.sql")].map(|text| self.qualify(text));
+        let [objects, indexes, routines, rows] = [include_str!("schema/objects.sql"), include_str!("schema/indexes.sql"), ROUTINES, ROWS].map(|text| self.qualify(text));
         Definition { name: Arc::clone(&self.0), objects, indexes, routines, rows }
     }
 
@@ -188,20 +193,6 @@ impl Schema {
         Ok(())
     }
 
-    pub async fn record_destination(&self, executor: impl PgExecutor<'_>, queue: &str, app: &str, database: &RemoteDatabase) -> Result<(), JobsError> {
-        sqlx::query(self.sql(
-            "UPDATE jobs.queue SET remote_database = $3
-             WHERE name = $1 AND remote_app = $2 AND (remote_database IS NULL OR remote_database = $3)
-             RETURNING name",
-        ))
-        .bind(queue)
-        .bind(app)
-        .bind(Json(database))
-        .fetch_one(executor)
-        .await?;
-        Ok(())
-    }
-
     pub async fn retire(&self, executor: impl PgExecutor<'_>, name: &str) -> Result<bool, JobsError> {
         Ok(sqlx::query_scalar(self.sql("SELECT jobs.retire_queue($1)")).bind(name).fetch_one(executor).await?)
     }
@@ -222,45 +213,29 @@ impl Schema {
     }
 
     pub async fn relay_work<'connection>(&self, source: impl Acquire<'connection, Database = Postgres>) -> Result<RelayWork, JobsError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            name: String,
+            remote_app: Option<String>,
+            remote_database: Option<Json<RemoteDatabase>>,
+            retired: bool,
+            retained: bool,
+            publishing: bool,
+        }
         let mut connection = source.acquire().await?;
-        let work = sqlx::query_as::<_, (bool, Json<BTreeMap<String, RemoteQueue>>, Json<BTreeMap<String, RemoteQueue>>, Vec<String>, Vec<String>, Vec<String>, bool)>(self.sql(
-            "WITH remote AS (
-                SELECT q.*, jsonb_build_object('app', q.remote_app, 'database', to_jsonb(q)->'remote_database') AS destination
-                FROM jobs.queue q WHERE q.remote_app IS NOT NULL
-             )
-             SELECT EXISTS (SELECT 1 FROM jobs.job UNION ALL SELECT 1 FROM jobs.signal UNION ALL SELECT 1 FROM jobs.attempt_result
-                            UNION ALL SELECT 1 FROM jobs.stream_buffer UNION ALL SELECT 1 FROM jobs.stream_record
-                            UNION ALL SELECT 1 FROM jobs.stream_partition p JOIN jobs.stream s ON s.name = p.stream WHERE p.end_position <= s.next_position),
-                    coalesce((SELECT jsonb_object_agg(q.name, q.destination) FROM remote q
-                              WHERE (q.pruned_through > q.receipts_pruned_through OR EXISTS (SELECT FROM jobs.outbox o WHERE o.queue = q.name))), '{}'),
-                    coalesce((SELECT jsonb_object_agg(q.name, q.destination) FROM remote q WHERE (NOT q.retired OR EXISTS (
-                                  SELECT FROM jobs.outbox o WHERE o.queue = q.name AND o.acknowledged_at IS NULL AND o.conflicted_at IS NULL
-                              ))), '{}'),
-                    ARRAY(SELECT q.name FROM jobs.queue q WHERE q.remote_app IS NULL),
-                    ARRAY(SELECT q.name FROM jobs.queue q WHERE q.remote_app IS NULL AND NOT q.retired),
-                    ARRAY(SELECT q.name FROM jobs.queue q WHERE q.remote_app IS NULL AND
-                          (NOT q.retired AND (q.last_scheduled_at IS NOT NULL OR EXISTS (
-                              SELECT FROM jobs.job j WHERE j.queue = q.name
-                              UNION ALL SELECT FROM jobs.stream s WHERE s.name = q.name AND s.next_position > 0
-                              UNION ALL SELECT FROM jobs.consumer_group g WHERE g.stream = q.name
-                          )) OR EXISTS (
-                              SELECT FROM jobs.job j WHERE j.queue = q.name AND j.state <> 'done'
-                              UNION ALL SELECT FROM jobs.inbox r WHERE r.queue = q.name
-                              UNION ALL SELECT FROM jobs.signal s WHERE s.queue = q.name
-                              UNION ALL SELECT FROM jobs.stream_buffer b WHERE b.stream = q.name
-                              UNION ALL SELECT FROM jobs.stream_record r WHERE r.stream = q.name
-                          ))),
-                    to_regclass('jobs.schedule') IS NOT NULL",
+        let rows = sqlx::query_as::<_, Row>(self.sql(
+            "SELECT q.name, q.remote_app, q.remote_database, q.retired, jobs.holds_records(q) AS retained,
+                    q.remote_app IS NOT NULL AND (NOT q.retired OR EXISTS (SELECT FROM jobs.outbox o WHERE o.queue = q.name AND o.acknowledged_at IS NULL AND o.conflicted_at IS NULL)) AS publishing
+             FROM jobs.queue q",
         ));
-        let (local, Json(outbound), Json(publishing), receivers, active, retained, schedules) = work.fetch_one(&mut *connection).await?;
-        let named = if schedules {
-            sqlx::query_scalar::<_, String>(self.sql("SELECT DISTINCT s.queue FROM jobs.schedule s JOIN jobs.queue q ON q.name = s.queue WHERE q.remote_app IS NULL AND NOT q.retired"))
-                .fetch_all(&mut *connection)
-                .await?
-        } else {
-            Vec::new()
-        };
-        Ok(RelayWork { local, outbound, publishing, receivers: receivers.into_iter().collect(), active: active.into_iter().collect(), retained: retained.into_iter().chain(named).collect() })
+        let queues = rows.fetch_all(&mut *connection).await?.into_iter().map(|Row { name, remote_app, remote_database, retired, retained, publishing }| {
+            let destination = remote_app.map(|app| RemoteQueue { app, database: remote_database.map(|Json(database)| database) });
+            (name, QueueWork { destination, retired, retained, publishing })
+        });
+        let local = sqlx::query_scalar(self.sql(
+            "SELECT EXISTS (SELECT FROM jobs.job UNION ALL SELECT FROM jobs.signal UNION ALL SELECT FROM jobs.attempt_result UNION ALL SELECT FROM jobs.stream_buffer UNION ALL SELECT FROM jobs.stream_record)",
+        ));
+        Ok(RelayWork { local: local.fetch_one(&mut *connection).await?, queues: queues.collect() })
     }
 
     pub(crate) fn sql(&self, text: &'static str) -> SqlStr {

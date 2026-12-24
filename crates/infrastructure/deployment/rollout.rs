@@ -188,7 +188,7 @@ pub(crate) async fn applied_services(
             let revision = Revision::new(host.started);
             let claim = tokio::sync::Mutex::new(claim);
             let recording = async |instance: &Name, created: &BTreeSet<String>| seeds::intend(document, instances, instance, created, revision, None, *claim.lock().await).await;
-            let (created, failures) = services.reconcile(docker, &record, &BTreeSet::new(), recording).await?;
+            let (created, failures) = services.reconcile(docker, &record, recording).await?;
             let acknowledged = seeds::acknowledge((docker, project), document, instances, (&created, failures.is_none()), None, claim.into_inner()).await;
             DeploymentError::all(failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()))
         })

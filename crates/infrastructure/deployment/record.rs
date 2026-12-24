@@ -173,8 +173,6 @@ pub struct Instance {
 }
 
 impl Instance {
-    pub(crate) fn share_owner(&self, share: &str) -> Option<&Owner> { self.ownership.as_ref()?.shares.get(share) }
-
     #[must_use]
     pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {
         match (observed.map(created), self.volume_created_at) {

@@ -240,10 +240,12 @@ async def work(
     cancellation = asyncio.Event()
     stops = (cancellation,) if shutdown is None else (cancellation, shutdown)
     options = {
-        "source": {"queue": {"store": queue.store, "url": queue.url, "pool_url": queue.pool_url, "name": queue.name}},
-        "timeout": _duration(handler_timeout) if handler_timeout is not None else None,
-        "retry": {key: _duration(value) if isinstance(value, timedelta) else value for key, value in (retry or {}).items()},
-        "version": version,
+        "source": {"queue": {"url": queue.url, "pool_url": queue.pool_url, "name": queue.name}},
+        "worker": {
+            "timeout": _duration(handler_timeout) if handler_timeout is not None else None,
+            "retry": {key: _duration(value) if isinstance(value, timedelta) else value for key, value in (retry or {}).items()},
+            "version": version,
+        },
     }
 
     child: Process | None = None

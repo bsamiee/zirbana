@@ -30,7 +30,7 @@ use crate::plan::{Mode, local_daemons, local_workloads};
 use crate::record::Record;
 use crate::rollout::applied_services;
 use crate::services::Services;
-use crate::worker::{Maintenance, routes};
+use crate::worker::{Relays, routes};
 use crate::{DeploymentError, Exchange};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -44,7 +44,7 @@ pub mod sessions;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub struct Session {
-    work: Maintenance,
+    relays: Relays,
     lease: Option<Client<UnixStream>>,
     files: Vec<PathBuf>,
     apps: Vec<Launch>,
@@ -72,15 +72,9 @@ impl Session {
     }
 
     pub async fn wait(&mut self) -> Result<(), DeploymentError> {
-        let closed = async {
-            match &mut self.lease {
-                Some(session) => DeploymentError::Session { exchange: Exchange::Hold, source: session.closed().await },
-                None => pending().await,
-            }
-        };
-        tokio::select! {
-            failure = closed => Err(failure),
-            result = self.work.wait() => result,
+        match &mut self.lease {
+            Some(session) => Err(DeploymentError::Session { exchange: Exchange::Hold, source: session.closed().await }),
+            None => pending().await,
         }
     }
 
@@ -89,7 +83,7 @@ impl Session {
         self.finish(result).await
     }
 
-    pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.work.finish(result).await }
+    pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.relays.finish(result).await }
 
     pub const fn ports(&self) -> &BTreeMap<Name, BTreeMap<NonZero<u16>, PortAssignment>> { &self.ports }
 
@@ -168,9 +162,9 @@ pub(crate) async fn started(
         .collect::<Result<_, zirbana_placement::PlanError>>()?;
     OptionFuture::from(daemons.as_ref().map(|daemons| supervisor.apply(daemons, bound))).await.transpose()?;
     if let Some((docker, ..)) = &runtime {
-        work.retain(docker, &record, bound, |_| true).await?;
+        work.retain(docker, &record, bound).await?;
     }
-    let work = work.start(&record)?;
+    let relays = work.start(&record)?;
     let launched = OptionFuture::from(
         runtime.as_ref().zip(applications).map(|((docker, daemon), definition)| Box::pin(crate::application::launched((docker, daemon, &project), definition, host, instances, &record, bound))),
     )
@@ -178,8 +172,8 @@ pub(crate) async fn started(
     .transpose();
     let apps = match launched {
         Ok(apps) => apps.unwrap_or_default(),
-        Err(error) => return work.finish(Err(error)).await,
+        Err(error) => return relays.finish(Err(error)).await,
     };
     drop(runtime);
-    Ok(Session { work, lease: session, files, apps, ports, record })
+    Ok(Session { relays, lease: session, files, apps, ports, record })
 }

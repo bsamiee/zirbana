@@ -1,31 +1,39 @@
 # [JOBS]
 
-Queues, durable workflows, schedules and streams for a Rust service. Jobs commit with the application's own PostgreSQL rows, and a memory store runs the same handlers in a test or a single process.
+Queues, durable workflows, schedules and streams for a Rust service. Jobs commit with the application's own PostgreSQL rows.
 
 ```rust
 use std::num::NonZeroU16;
 
-use zirbana_jobs::{JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, Shutdown, WorkerConfig};
+use sqlx::PgPool;
+use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema};
+use zirbana_jobs::{JobsError, NewJob, Outcome, PositiveDuration, Postgres, Shutdown, WorkerConfig};
 
-async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsError> {
-    let queue = MemoryQueue::new(PositiveDuration::week());
-    let _id = queue.send(NewJob::new(&42_u32)?.with_key("receipt-42".to_owned()));
-    let worker = queue.worker(WorkerConfig::default());
-    let result = worker
-        .run::<u32>(NonZeroU16::MIN, Shutdown::default(), shutdown, async |delivery| match &delivery.envelope().payload {
-            Ok(order) => {
-                println!("receipt for order {order}");
-                Outcome::Completed
-            }
-            Err(_) => Outcome::Failed,
+async fn send_receipts(pool: PgPool, shutdown: impl Future<Output = ()>) -> Result<(), JobsError> {
+    let schema = Schema::default();
+    schema.install(&mut *pool.acquire().await?).await?;
+    let location = QueueLocation::Local { retention: PositiveDuration::week(), senders: Vec::new() };
+    schema.define(&pool, &QueueDefinition { name: "receipts".to_owned(), stream: None, location }).await?;
+
+    let mut transaction = pool.begin().await?;
+    sqlx::query("INSERT INTO orders (id) VALUES (42)").execute(&mut *transaction).await?;
+    schema.send(&mut *transaction, "receipts", &NewJob::new(&42_i32)?).await?;
+    transaction.commit().await?;
+
+    let worker = Postgres::new(pool, schema).queue("receipts".to_owned(), WorkerConfig::default());
+    worker
+        .run::<i32>(NonZeroU16::MIN, Shutdown::default(), shutdown, async |delivery| {
+            let Ok(order) = delivery.envelope().payload else { return Outcome::Failed };
+            let printed = delivery.complete_in_transaction(async |connection| {
+                sqlx::query("UPDATE orders SET receipt_sent = true WHERE id = $1").bind(order).execute(connection).await.map(drop)
+            });
+            printed.await.map_or(Outcome::Retry { delay: None }, |()| Outcome::Completed)
         })
-        .await;
-    match result {
-        Err(error) if error.is_transient() => Ok(()),
-        other => other,
-    }
+        .await
 }
 ```
+
+Enable `postgres`, for PostgreSQL 19. A worker renews its leases, appends streams, removes finished work past its retention and stops when its pool closes. The program runs nothing else.
 
 ## [01]-[QUEUES_AND_WORKERS]
 
@@ -36,26 +44,30 @@ async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsErr
 - `IncompleteShutdown` reports settlements the engine could not confirm before the deadline
 - `Worker::poll` and `Worker::complete` give a caller the slots directly, one poll at a time
 - Failed jobs are kept as dead letters with their cause. `replay` keeps the job's identity and recorded steps
-- `Cron` takes a time zone and a daylight saving rule. Replicas with the same schedule name in a queue enqueue each due time once
-- `WorkerConfig::missed` sends the newest time no worker ran for, all of them or none
+- `Cron` takes a time zone and a daylight saving rule. Its text reads back as the same schedule, for example `0 4 * * * [Europe/Vienna] all`
 
-Queues accept one unnamed schedule and any number of named schedules. Each has its own cursor. Changing an expression under the same name keeps its cursor. Replicas must agree on names, expressions and missed-time policies. Each job carries its due timestamp.
+Queues accept any number of schedules, one of them unnamed. Each has its own cursor. Changing an expression under the same name keeps its cursor. Replicas with the same schedule name enqueue each due time once and must agree on names, expressions and missed-time policies. `missed` sends the newest time no worker ran for, all of them or none. Each job carries its due timestamp.
 
 ```rust
-use zirbana_jobs::{Schedule, WorkerConfig};
+use zirbana_jobs::{Cron, MissedTimes, Schedule, WorkerConfig};
 
-let config = WorkerConfig {
-    schedule: Some(Schedule::Named {
-        name: "inventory".to_owned(),
-        cron: "0 4 * * *".parse()?,
-    }),
-    ..WorkerConfig::default()
-};
+let cron = "0 4 * * *".parse::<Cron>()?;
+let schedule = Schedule { name: "inventory".to_owned(), missed: MissedTimes::All, ..cron.into() };
+let config = WorkerConfig { schedule: Some(schedule), ..WorkerConfig::default() };
 ```
 
-Pass `schedule: Some(cron.into())` for an unnamed `Cron`. Existing unnamed schedules retain their cursor. Deployments reconcile the schema and its application grants together.
+`MemoryQueue` runs the same handlers in a test or a single process, with retries, schedules, steps and signals. Its jobs end with the process.
 
-### [01.1]-[DECLARED_QUEUES]
+### [01.1]-[TRANSACTIONS]
+
+- `Delivery::complete_in_transaction` runs its effect in a transaction and commits job completion with it
+- `Delivery::step_in_transaction` commits a step's result with its effect. Later attempts read the result back
+- Handler transactions can outlast the lease. The worker renews over connections of its own and lifts the session's idle transaction limit
+- Handler transactions use the pool passed to `Postgres::new`. Give it a connection for each slot that opens one
+- `Schema::complete` completes a delivery in a transaction the caller opened. The delivery stays with its worker while that transaction is open
+- `JobsError::CommitUnknown` reports a lost commit reply. Look the job up before repeating an effect
+
+### [01.2]-[DECLARED_QUEUES]
 
 Add `zirbana-resources` to the app and enable `resources` in `zirbana-jobs`. Generated readers then return the shared connection types that implement `Sender`, `Receiver` or `Subscriber`.
 
@@ -83,56 +95,32 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 
 - `Delivery::step` records a result once. Later attempts read it back
 - `Delivery::sleep` and `Delivery::wait` suspend the job and release the slot. Return from the handler when they report a suspended job
+- `Schema::signal` resumes the jobs waiting for a name and keeps the signal for a later wait
 - `idempotency_key` names an outside effect the same way on every attempt
 - `route_to_version` hands running workflows to a worker version
 
 ## [03]-[STREAMS]
 
-- `MemoryStream` and `Postgres::stream` give each consumer group its own position and every record of a stream
+- `Postgres::stream` gives each consumer group its own position and every record of a stream
 - Workers opening one group share its records. Records with one key are handled in order, others side by side
 - Failing records hold back their key alone, until they succeed or become dead letters
 - `seek` moves a group with no record in hand, including to a position future appends have yet to reach
 - `delete_group` removes a group with its waiting records and dead letters
+- `StreamStorage` sets entries per partition, 200,000 unless stated, and a byte limit that removes full partitions
 
 ## [04]-[POSTGRESQL]
-
-Enable `postgres`, for PostgreSQL 19.
-
-```rust
-use sqlx::PgPool;
-use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema};
-use zirbana_jobs::{JobsError, NewJob, PositiveDuration};
-
-async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
-    let schema = Schema::default();
-    schema.install(&mut *pool.acquire().await?).await?;
-    let location = QueueLocation::Local { retention: PositiveDuration::week(), senders: Vec::new() };
-    schema.define(pool, &QueueDefinition { name: "receipts".to_owned(), stream: None, location }).await?;
-
-    let mut transaction = pool.begin().await?;
-    let id = schema.send(&mut *transaction, "receipts", &NewJob::new(&42_u32)?).await?;
-    transaction.commit().await?;
-    Ok(id)
-}
-```
 
 - `Schema` defaults to `jobs`. Use `Schema::new` for another name and the owner's connection to install it
 - `install` creates an absent schema, accepts a matching installation and reports drift without applying repairs
 - `reconcile` updates owned objects and reports `Created`, `Unchanged` or `Repaired`. A matching name alone cannot establish ownership
 - `Schema::retire` stops new sends at that database. The relay can still deliver a send already committed at its source. `define` reopens the name
 - Retire and drain before changing a queue's purpose. Reopening for the same purpose preserves cursors. Changing it resets them
-- `StreamStorage` sets entries per partition, 200,000 unless stated, and a byte limit that removes full partitions
 - `definition` and `Privileges` give the same objects and grants as data for a tool that compares and applies schemas
 - Operations on an installed schema take a pool, a connection or an open transaction
-- `with_notifications` listens on a direct connection. Sends wake the workers of their queue
-- Listening workers sleep until the next job is due. Transaction pooling uses polling
-- `Delivery::step_in_transaction` joins the caller's transaction and rolls back a failing step to its savepoint
-- `Delivery::complete_in_transaction` commits database writes and job completion together
-- `JobsError::CommitUnknown` reports a lost commit reply. Look the job up before repeating an effect
-- `OutboxRelay` wakes on each send, transfers jobs and signals across databases and appends stream records
+- `with_notifications` listens on a direct connection and sleeps until the next job is due. Transaction pooling polls
+- `Schema::maintain` runs one pass of retention and stream upkeep and returns the wait before the next. Workers and relays call it
 - `Schema::relay_work` identifies local work, receiving queues and destinations with retained messages or receipts to remove
 - `Schema::has_worker_work` reports waiting jobs, replayable dead letters and retained stream data that workers can still process
-- Each source has its own receipt position for restoring lost messages. `conflicts` lists repeated messages with changed content
 
 | [INDEX] | [SQLSTATE] | `ErrorCode`        | [RAISED_WHEN]                                        |
 | :-----: | :--------- | :----------------- | :--------------------------------------------------- |
@@ -143,15 +131,60 @@ async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
 |  [05]   | `JB005`    | `WrongQueueKind`   | Queue kind or location conflicts                     |
 |  [06]   | `JB006`    | `QueueRetired`     | Queue or stream stopped accepting jobs or records    |
 
-Older installations record a signature alone. Run `reconcile` with the exact declaration that created it to record the installed functions before upgrading. Missing evidence or an unknown function stops the upgrade.
+### [04.1]-[RELAYS]
 
-## [05]-[FEATURES]
+Define a queue as `QueueLocation::Remote` to send to a queue in another database. Sends commit to an outbox, and `OutboxRelay` delivers them.
 
-| [INDEX] | [FEATURE]    | [ADDS]                                                             |
-| :-----: | :----------- | :----------------------------------------------------------------- |
-|  [01]   | `postgres`   | Durable store, transactions, relay and retention                   |
-|  [02]   | `bindings`   | Options and JSON Schema of the worker protocol for other languages |
-|  [03]   | `resources`  | Declared queues and streams as typed senders and workers           |
-|  [04]   | `time-zones` | Bundled time zone database                                         |
+```rust
+use sqlx::postgres::PgConnectOptions;
+use zirbana_jobs::JobsError;
+use zirbana_jobs::postgres::schema::Schema;
+use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
+
+async fn relay(shop: PgConnectOptions, mail: PgConnectOptions, shutdown: impl Future<Output = ()>) -> Result<(), JobsError> {
+    let receipts = OutboxRelay::new(shop, Schema::default()).with_destination(mail, Schema::default(), ["receipts"])?;
+    let relays = RelayGroup::start([("shop", receipts)]);
+    shutdown.await;
+    for ((source, database), failure) in relays.stop().await {
+        tracing::warn!(source, database, %failure, "Relay stopped while its database was unavailable");
+    }
+    Ok(())
+}
+```
+
+- Relays retry a missing database, a refused login and a lost connection with backoff. Other sources and destinations keep delivering
+- `RelayGroup::failures` holds the current failure of each source and database, and drops it on recovery
+- Second relays of one source wait on their connection and take over when the first one ends
+- Each source has its own receipt position for restoring lost messages. `conflicts` lists repeated messages with changed content
+
+## [05]-[OTHER_LANGUAGES]
+
+`bindings::serve` runs a worker for a handler in another process. It exchanges one JSON value per line over an input and an output, and takes one delivery at a time.
+
+```rust
+use zirbana_jobs::bindings::{ServeError, serve};
+
+async fn work(stopped: impl Future<Output = ()>) -> Result<(), ServeError> { serve(tokio::io::stdin(), tokio::io::stdout(), stopped).await }
+```
+
+| [INDEX] | [LINE]                                                               | [FROM] | [EFFECT]                                             |
+| :-----: | :------------------------------------------------------------------- | :----- | :--------------------------------------------------- |
+|  [01]   | `{"source":{"queue":{"url":…,"pool_url":…,"name":…}},"worker":{…}}`  | Client | Opens the worker with `WorkerConfig` under `worker`  |
+|  [02]   | `{"work":{"id":…,"delivery":…,"attempt":…,"headers":…,"payload":…}}` | Worker | Starts the handler                                   |
+|  [03]   | `{"cancel":{"id":…,"delivery":…,"attempt":…,"reason":"timeout"}}`    | Worker | Cancels it, for `timeout`, `shutdown` or `lost`      |
+|  [04]   | `{"complete":{"id":…,"delivery":…,"outcome":"completed"}}`           | Client | Settles the delivery, cancelled ones included        |
+|  [05]   | `{"shutdown":{"grace_period":"8s"}}`                                 | Client | Stops leasing and gives the handler its grace period |
+|  [06]   | `"shutdown"`                                                         | Worker | Ends the exchange                                    |
+
+Closing the input counts the open delivery as a failed attempt. Requests over 1 MiB end the exchange. `WorkerOptions`, `Request` and `WorkerEvent` derive the JSON Schema of each line.
+
+## [06]-[FEATURES]
+
+| [INDEX] | [FEATURE]    | [ADDS]                                                    |
+| :-----: | :----------- | :-------------------------------------------------------- |
+|  [01]   | `postgres`   | Durable store, transactions, streams, relay and retention |
+|  [02]   | `bindings`   | Worker protocol for other languages and its JSON Schema   |
+|  [03]   | `resources`  | Declared queues and streams as typed senders and workers  |
+|  [04]   | `time-zones` | Bundled time zone database                                |
 
 Use the nightly toolchain in `rust-toolchain.toml`.

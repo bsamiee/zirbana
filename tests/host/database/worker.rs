@@ -26,10 +26,9 @@ use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::{
-    CancellationReason, DeadLetter, DeadLetterCause, ErrorCode, HandlerResponse, InitialPosition, JobsError, NewJob, Outcome, Poll, PositiveDuration, Postgres, Replay, ScheduleError, Shutdown,
-    Worker, WorkerConfig, WorkerEvent,
+    Cron, DeadLetter, DeadLetterCause, ErrorCode, InitialPosition, JobsError, NewJob, Outcome, PositiveDuration, Postgres, Replay, ScheduleError, Shutdown, Worker, WorkerConfig, WorkerEvent,
 };
-use zirbana_jobs_tests::{Case, ONE, Store, completed, decoded, work};
+use zirbana_jobs_tests::{Case, Store, completed, decoded, work};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::PORT;
 use zirbana_registry::PinnedImage;
@@ -201,13 +200,6 @@ async fn delete_receipts(source: &PgPool, target: &PgPool) -> Result<i32, sqlx::
     sqlx::query_scalar("SELECT jobs.delete_receipts($1, $2::json)").bind(origin).bind(relayed).fetch_one(target).await
 }
 
-fn cancelled(answer: WorkerEvent) -> Option<(String, CancellationReason)> {
-    match answer {
-        WorkerEvent::Cancel(cancel) => Some((cancel.lease.id, cancel.reason)),
-        WorkerEvent::Work(_) | WorkerEvent::Shutdown => None,
-    }
-}
-
 async fn await_lock(pool: &PgPool, statement: &str, blocked: bool) -> Result<(), Failed> {
     const WAITING: &str = "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' AND query ILIKE $1)";
     time::timeout(Duration::from_secs(30), async {
@@ -223,7 +215,6 @@ pub(super) const UPLOADS: Local<'static> = {
 };
 const TRANSCODED: Local<'static> = Local { name: "transcoded", ..UPLOADS };
 const ACTIVITY: Local<'static> = Local { name: "activity", stream: Some(StreamStorage { partition_size: NonZero::new(10).unwrap(), max_bytes: None }), ..UPLOADS };
-const NONE: Poll = Poll { slots: 0 };
 
 async fn pair(server: &Served, case: u8) -> Result<(PgPool, PgPool), JobsError> {
     let api = server.database(&format!("api{case}"), &[TRANSCODED], &[(UPLOADS.name, "media", None)]).await?;
@@ -336,11 +327,11 @@ async fn one_lapsed_delivery_among_fifty_settles_alone_as_lost_and_its_siblings_
     Ok(())
 }
 
-async fn handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal(server: &Served) -> Result<(), Failed> {
+async fn a_row_held_past_a_whole_lease_keeps_its_delivery_and_stalls_no_sibling_renewal(server: &Served) -> Result<(), Failed> {
     const SIBLINGS: usize = 50;
     stored(server, "held", async |pool| {
         let sends = store(pool);
-        let queue = sends.queue(UPLOADS.name.to_owned(), WorkerConfig { lease: const { PositiveDuration::new(Duration::from_secs(8)).unwrap() }, ..WorkerConfig::default() });
+        let queue = sends.queue(UPLOADS.name.to_owned(), WorkerConfig { lease: const { PositiveDuration::new(Duration::from_secs(6)).unwrap() }, ..WorkerConfig::default() });
         stream::iter((0..=SIBLINGS).map(Ok))
             .try_for_each(async |index| {
                 Schema::default().send(pool, "uploads", &NewJob::new(&serde_json::json!({ "n": index }))?).await?;
@@ -352,16 +343,18 @@ async fn handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal(se
         let deadlines = "SELECT id::text, delivery::text, lease_until::text FROM jobs.job WHERE lease_until > clock_timestamp() AND id <> $1::uuid ORDER BY id";
         let before = sqlx::query_as::<_, (String, String, String)>(deadlines).bind(&holder.lease.id).fetch_all(pool).await?;
         let mut stepping = pool.begin().await?;
-        sqlx::query("SELECT jobs.step($1::uuid, $2::uuid, 'hold', NULL)").bind(&holder.lease.id).bind(&holder.lease.delivery).execute(&mut *stepping).await?;
-        let polled = cancelled(time::timeout(Duration::from_secs(16), queue.poll(NONE)).await??);
+        sqlx::query("SELECT FROM jobs.job WHERE id = $1::uuid AND delivery = $2::uuid FOR UPDATE").bind(&holder.lease.id).bind(&holder.lease.delivery).execute(&mut *stepping).await?;
+        let polled = time::timeout(Duration::from_secs(10), queue.poll(0)).await;
         let after = sqlx::query_as::<_, (String, String, String)>(deadlines).bind(&holder.lease.id).fetch_all(pool).await?;
         stepping.rollback().await?;
-        assert_eq!(polled, Some((holder.lease.id.clone(), CancellationReason::Lost)), "the held lease alone is lost");
+        assert_matches!(polled, Err(Elapsed { .. }), "no delivery is cancelled while its row stays locked");
         assert_eq!((before.len(), after.len()), (SIBLINGS, SIBLINGS), "every sibling keeps a live lease");
         assert!(
             before.iter().zip(&after).all(|((id, delivery, initial), (renewed, kept, deadline))| id == renewed && delivery == kept && deadline > initial),
             "each sibling renewed its original delivery"
         );
+        let pending = sqlx::query_scalar::<_, bool>("SELECT delivery = $2::uuid FROM jobs.job WHERE id = $1::uuid").bind(&holder.lease.id).bind(&holder.lease.delivery).fetch_one(pool).await?;
+        assert!(pending, "no other worker took the held delivery");
         Ok(())
     })
     .await
@@ -371,12 +364,12 @@ async fn completion_whose_row_another_transaction_holds_lets_other_work_go_out(s
     stored(server, "busy", async |pool| {
         let sends = store(pool);
         let queue = sends.queue(UPLOADS.name.to_owned(), WorkerConfig::default());
-        Schema::default().send(pool, "uploads", &decoded(r#"{"payload":{"n":1}}"#)?).await?;
+        Schema::default().send(pool, "uploads", &NewJob::new(&serde_json::json!({ "n": 1 }))?).await?;
         let held = work(&queue).await?;
         let mut stepping = pool.begin().await?;
-        sqlx::query("SELECT jobs.step($1::uuid, $2::uuid, 'hold', NULL)").bind(&held.lease.id).bind(&held.lease.delivery).execute(&mut *stepping).await?;
+        sqlx::query("SELECT FROM jobs.job WHERE id = $1::uuid AND delivery = $2::uuid FOR UPDATE").bind(&held.lease.id).bind(&held.lease.delivery).execute(&mut *stepping).await?;
         let mut completing = core::pin::pin!(completed(&queue, &held, Outcome::Completed));
-        let sibling = Schema::default().send(pool, "uploads", &decoded(r#"{"payload":{"n":2}}"#)?).await?;
+        let sibling = Schema::default().send(pool, "uploads", &NewJob::new(&serde_json::json!({ "n": 2 }))?).await?;
         let handed = tokio::select! {
             result = &mut completing => return Err(io::Error::other(format!("completion returned while its transaction held the row: {result:?}")).into()),
             handed = time::timeout(Duration::from_secs(20), work(&queue)) => handed??,
@@ -405,7 +398,7 @@ async fn a_poll_leases_only_its_slots_and_hands_them_in_visibility_order(server:
         let reversed = "UPDATE jobs.job j SET visible_at = clock_timestamp() - interval '1 min' + s.n * interval '1 s' \
              FROM (SELECT id, row_number() OVER (ORDER BY message->>'n' DESC) AS n FROM jobs.job) s WHERE j.id = s.id";
         sqlx::query(reversed).execute(pool).await?;
-        let first = match queue.poll(Poll { slots: 3 }).await? {
+        let first = match queue.poll(3).await? {
             WorkerEvent::Work(first) => Ok(first),
             WorkerEvent::Cancel(_) | WorkerEvent::Shutdown => Err(io::Error::other("a poll of three slots took no work")),
         }?;
@@ -440,8 +433,7 @@ async fn a_send_wakes_the_relay_and_the_workers_of_its_queue_alone() -> Result<(
         let channel = sqlx::query_scalar::<_, String>("SELECT jobs.channel('transcoded')").fetch_one(&media).await?;
         other.listen(&channel).await?;
         let shutdown = CancellationToken::new();
-        let relay = OutboxRelay::new(source, Schema::default());
-        let targets = [OutboxRelay::new(target, Schema::default()).destination([UPLOADS.name])];
+        let relay = OutboxRelay::new(source, Schema::default()).with_destination(target, Schema::default(), [UPLOADS.name])?;
         let sending = async {
             let _stopped = shutdown.clone().drop_guard();
             for number in 1..=3 {
@@ -453,9 +445,8 @@ async fn a_send_wakes_the_relay_and_the_workers_of_its_queue_alone() -> Result<(
             }
             Ok::<_, Failed>(())
         };
-        let (relayed, sent) = tokio::join!(relay.run(&targets, shutdown.clone()), sending);
+        let ((), sent) = tokio::join!(relay.run(shutdown.clone()), sending);
         sent?;
-        relayed?;
         assert_matches!(other.next_buffered(), None, "another queue's channel stays silent");
         assert_matches!(time::timeout(Duration::from_millis(100), other.recv()).await, Err(Elapsed { .. }), "another queue's channel stays silent");
         let snapshot = Schema::default().statistics(&media).await?;
@@ -517,15 +508,14 @@ async fn a_restored_destination_requeues_what_it_lost_and_nothing_deleted() -> R
         relay(&api, &pointed).await?;
         let media = server.restore(pointed, "media4").await?;
         sqlx::query("SELECT jobs.send('uploads', '{\"n\":\"C\"}')").execute(&api).await?;
-        let suspended = relay(&api, &media).await?;
         let local = sqlx::query_scalar::<_, String>("SELECT jobs.local_queues()::text").fetch_one(&media).await?;
         let reopened = sqlx::query_scalar::<_, i32>("SELECT jobs.requeue_after_restore($1::json)").bind(local).fetch_one(&api).await?;
         let moved = relay(&api, &media).await?;
         let jobs = sqlx::query_scalar::<_, String>("SELECT string_agg(message->>'n', ',' ORDER BY message->>'n') FROM jobs.job").fetch_one(&media).await?;
-        Ok((retired, suspended, reopened, moved, jobs))
+        Ok((retired, reopened, moved, jobs))
     })
     .await?;
-    assert_eq!(reopened, (1, Vec::new(), 1, vec!["job".to_owned(); 2], "B,C".to_owned()), "transfer waits until the restored home's high-water reopens B, which then moves before C");
+    assert_eq!(reopened, (1, 1, vec!["job".to_owned(); 2], "B,C".to_owned()), "the restored home's high-water reopens B alone, which then moves before C");
     Ok(())
 }
 
@@ -594,8 +584,8 @@ async fn a_rerun_after_its_destination_is_restored_sends_the_ids_of_its_first_ru
             let mut transaction = pool.begin().await?;
             Schema::default().complete(&mut *transaction, &id, holder).await?;
             let ids = vec![
-                Schema::default().send(&mut *transaction, "transcoded", &decoded(r#"{"payload":{"r":"720"}}"#)?).await?,
-                Schema::default().send(&mut *transaction, "transcoded", &decoded(r#"{"payload":{"r":"1080"}}"#)?).await?,
+                Schema::default().send(&mut *transaction, "transcoded", &NewJob::new(&serde_json::json!({ "r": "720" }))?).await?,
+                Schema::default().send(&mut *transaction, "transcoded", &NewJob::new(&serde_json::json!({ "r": "1080" }))?).await?,
             ];
             transaction.commit().await?;
             Ok::<_, Failed>(ids)
@@ -626,7 +616,7 @@ async fn answered(pool: &PgPool, call: &'static str, job: &str, delivery: &str) 
 
 #[tokio::test]
 async fn a_wait_and_a_signal_of_one_name_serialize_and_an_early_signal_is_kept() -> Result<(), Failed> {
-    const FIRST: &str = "SELECT jobs.wait($1::uuid, $2::uuid, 'approved:1', '1 hour')::text";
+    const FIRST: &str = "SELECT jobs.record_step($1::uuid, $2::uuid, 'wait', 'approved:1', delay => '1 hour')::text";
     let waited = on("w7", async |server| {
         let media = server.database("media7", &[UPLOADS], &[]).await?;
         sqlx::query("SELECT jobs.send('uploads', '{}')").execute(&media).await?;
@@ -646,7 +636,7 @@ async fn a_wait_and_a_signal_of_one_name_serialize_and_an_early_signal_is_kept()
         let replayed = answered(&media, FIRST, &id, &again).await?;
         let attempt = count(&media, "SELECT attempt::bigint FROM jobs.job").await?;
         sqlx::query("SELECT jobs.signal('uploads', 'approved:2', '{\"by\":\"bo\"}')").execute(&media).await?;
-        let early = answered(&media, "SELECT jobs.wait($1::uuid, $2::uuid, 'approved:2', '1 hour')::text", &id, &again).await?;
+        let early = answered(&media, "SELECT jobs.record_step($1::uuid, $2::uuid, 'wait', 'approved:2', delay => '1 hour')::text", &id, &again).await?;
         Ok((suspended, woken, visible, replayed, attempt, early))
     })
     .await?;
@@ -657,7 +647,7 @@ async fn a_wait_and_a_signal_of_one_name_serialize_and_an_early_signal_is_kept()
 
 #[tokio::test]
 async fn a_replayed_sleep_keeps_its_first_deadline() -> Result<(), Failed> {
-    const SLEEP: &str = "SELECT jobs.sleep($1::uuid, $2::uuid, '3 s')::text";
+    const SLEEP: &str = "SELECT jobs.record_step($1::uuid, $2::uuid, 'sleep', 'sleep', delay => '3 s')::text";
     let slept = on("w8", async |server| {
         let jobs = server.database("media8", &[UPLOADS], &[]).await?;
         sqlx::query("SELECT jobs.send('uploads', '{}')").execute(&jobs).await?;
@@ -676,29 +666,24 @@ async fn a_replayed_sleep_keeps_its_first_deadline() -> Result<(), Failed> {
         Ok((asleep, at_one, kept, past, count(&jobs, "SELECT attempt::bigint FROM jobs.job").await?))
     })
     .await?;
-    let (no, yes) = (Some("false".to_owned()), Some("true".to_owned()));
-    assert_eq!(slept, (no.clone(), no, true, yes, 1), "replayed before its deadline it keeps it, past it it returns, and its suspensions gave back their attempts");
+    assert_eq!(slept, (None, None, true, Some("true".to_owned()), 1), "replayed before its deadline it keeps it, past it it returns, and its suspensions gave back their attempts");
     Ok(())
 }
 
-async fn a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refused_and_a_key_is_derived(server: &Served) -> Result<(), Failed> {
+async fn a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refused(server: &Served) -> Result<(), Failed> {
     let refused = stored(server, "journal", async |pool| {
         sqlx::query("SELECT jobs.send('uploads', '{}')").execute(pool).await?;
         let (run, first) = leased(pool, "uploads", "1 min").await?;
-        sqlx::query("SELECT jobs.step($1::uuid, $2::uuid, 'charge', '{\"id\":\"ch_1\"}')").bind(&run).bind(&first).execute(pool).await?;
+        sqlx::query("SELECT jobs.record_step($1::uuid, $2::uuid, 'step', 'charge', '{\"id\":\"ch_1\"}')").bind(&run).bind(&first).execute(pool).await?;
         sqlx::query("UPDATE jobs.job SET visible_at = now(), lease_until = now()").execute(pool).await?;
         let (_, replay) = leased(pool, "uploads", "1 min").await?;
         let short = sqlstate(sqlx::query("SELECT jobs.complete($1::uuid, $2::uuid)").bind(&run).bind(&replay).execute(pool).await)?;
-        let unbounded = sqlstate(answered(pool, "SELECT jobs.wait($1::uuid, $2::uuid, 'approved', NULL)::text", &run, &replay).await)?;
-        let key = sqlx::query_scalar::<_, String>("SELECT jobs.idempotency_key($1::uuid, 'post')::text").bind(&run).fetch_one(pool).await?;
-        let core = match Schema::default().handle(pool, &decoded(&format!(r#"{{"key":{{"id":"{run}","name":"post"}}}}"#))?).await? {
-            HandlerResponse::Key(text) => Some(text),
-            HandlerResponse::Step { result: _ } | HandlerResponse::Sleep(_) | HandlerResponse::Wait(_) | HandlerResponse::Signal(_) => None,
-        };
-        Ok((short, unbounded, Some(key) == core))
+        sqlx::query("SELECT jobs.record_step($1::uuid, $2::uuid, 'step', 'charge')").bind(&run).bind(&replay).execute(pool).await?;
+        let unbounded = sqlstate(answered(pool, "SELECT jobs.record_step($1::uuid, $2::uuid, 'wait', 'approved')::text", &run, &replay).await)?;
+        Ok((short, unbounded))
     })
     .await?;
-    assert_eq!(refused, (Some("JB004".to_owned()), Some("22004".to_owned()), true), "a completion that replayed none of its one step, a wait with no timeout, and the core's key against the schema's");
+    assert_eq!(refused, (Some("JB004".to_owned()), Some("23514".to_owned())), "a completion that replayed none of its one step, and a wait with no timeout");
     Ok(())
 }
 
@@ -713,7 +698,7 @@ async fn sender_role_sends_and_emits_to_the_queue_admitting_it_and_to_no_other()
             .execute(&owner)
             .await?;
         let sender = server.pool("sender", "sending").await?;
-        Schema::default().send(&sender, "uploads", &decoded(r#"{"payload":{"n":1}}"#)?).await?;
+        Schema::default().send(&sender, "uploads", &NewJob::new(&serde_json::json!({ "n": 1 }))?).await?;
         let emitted = sqlstate(sqlx::query("SELECT jobs.signal('uploads', 'approved:1', '{}')").execute(&sender).await)?;
         let private = sqlstate(sqlx::query("SELECT jobs.send('private', '{}')").execute(&sender).await)?;
         let elsewhere = sqlstate(sqlx::query("SELECT jobs.send('transcoded', '{}')").execute(&sender).await)?;
@@ -775,17 +760,17 @@ async fn task_renews_a_lease_past_a_renewal_its_lock_wait_ended_and_keeps_its_de
 async fn schedule_copies_enqueue_each_slot_once_and_a_queue_stored_elsewhere_is_refused_at_its_lease(server: &Served) -> Result<(), Failed> {
     let slots = stored(server, "schedule", async |pool| {
         let database = store(pool);
-        let config = WorkerConfig { schedule: Some("0 3 * * *".parse()?), ..WorkerConfig::default() };
+        let config = WorkerConfig { schedule: Some("0 3 * * *".parse::<Cron>()?.into()), ..WorkerConfig::default() };
         let (first, copy) = (database.queue(UPLOADS.name.to_owned(), config.clone()), database.queue(UPLOADS.name.to_owned(), config));
         let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
         let at_three = |date: jiff::civil::Date| jiff::tz::Offset::UTC.to_timestamp(date.at(3, 0, 0, 0));
         let (this, last) = (at_three(today)?, at_three(today.yesterday()?)?);
         let due = if this <= jiff::Timestamp::now() { this } else { last };
         copy.shutdown(Shutdown::default());
-        let again = matches!(copy.poll(NONE).await?, WorkerEvent::Shutdown);
+        let again = matches!(copy.poll(0).await?, WorkerEvent::Shutdown);
         let payload = work(&first).await?.payload.get().to_owned();
         let held = count(pool, "SELECT count(*) FROM jobs.job").await?;
-        let refused = database.queue(TRANSCODED.name.to_owned(), WorkerConfig::default()).poll(ONE).await.err().and_then(|failure| failure.code());
+        let refused = database.queue(TRANSCODED.name.to_owned(), WorkerConfig::default()).poll(1).await.err().and_then(|failure| failure.code());
         Ok(((decoded::<jiff::Timestamp>(&payload)? == due, again, held), refused))
     })
     .await?;
@@ -887,8 +872,7 @@ async fn a_stream_past_its_allocation_drops_its_oldest_partitions_and_a_read_rep
             shutdown.cancel();
             Ok::<_, Failed>(())
         };
-        let (relayed, trimmed) = tokio::join!(relaying.run(&[], shutdown.clone()), trimmed);
-        relayed?;
+        let ((), trimmed) = tokio::join!(relaying.run(shutdown.clone()), trimmed);
         trimmed?;
         completed(&reader, &first, Outcome::Completed).await?;
         assert_eq!(work(&reader).await?.position, Some(20));
@@ -946,7 +930,7 @@ async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones
         let working = PgPoolOptions::new().max_connections(1).connect_with(through.clone()).await?;
         let config = WorkerConfig { lease: const { PositiveDuration::new(Duration::from_secs(4)).unwrap() }, ..WorkerConfig::default() };
         let worker = store(&working).with_notifications(through).queue(UPLOADS.name.to_owned(), config);
-        let mut receiving = core::pin::pin!(worker.poll(ONE));
+        let mut receiving = core::pin::pin!(worker.poll(1));
         assert!(time::timeout(Duration::from_secs(3), &mut receiving).await.is_err(), "the queue is empty");
         silent.cancel();
         let sent = Schema::default().send(&pool, UPLOADS.name, &NewJob::new(&serde_json::json!({ "n": 1 }))?).await?;
@@ -965,7 +949,7 @@ async fn a_listening_worker_sleeps_until_the_next_job_is_due() -> Result<(), Fai
         let worker = store(&working).with_notifications(direct).queue(UPLOADS.name.to_owned(), WorkerConfig::default());
         let delay = const { PositiveDuration::new(Duration::from_secs(8)).unwrap() };
         let sent = Schema::default().send(&pool, UPLOADS.name, &NewJob::new(&serde_json::json!({ "n": 1 }))?.with_delay(delay)).await?;
-        let asked = async || sqlx::query_scalar::<_, String>("SELECT query_start::text FROM pg_stat_activity WHERE application_name = 'worker'").fetch_one(&pool).await;
+        let asked = async || sqlx::query_scalar::<_, String>("SELECT max(query_start)::text FROM pg_stat_activity WHERE application_name = 'worker'").fetch_one(&pool).await;
         let started = time::Instant::now();
         let mut receiving = core::pin::pin!(work(&worker));
         assert!(time::timeout(Duration::from_secs(2), &mut receiving).await.is_err(), "the job is not due");
@@ -987,9 +971,9 @@ async fn a_queue_defined_after_its_messages_receives_them_at_once() -> Result<()
         let api = server.database("late_api", &[], &[(UPLOADS.name, "media", None)]).await?;
         let media = server.database("late_media", &[TRANSCODED], &[]).await?;
         sqlx::query("SELECT jobs.send('uploads', '{\"n\":1}')").execute(&api).await?;
-        let [source, target] = [&api, &media].map(|pool| OutboxRelay::new(PgConnectOptions::clone(&pool.connect_options()), Schema::default()));
+        let [source, target] = [&api, &media].map(|pool| PgConnectOptions::clone(&pool.connect_options()));
+        let relay = OutboxRelay::new(source, Schema::default()).with_destination(target, Schema::default(), [UPLOADS.name])?;
         let shutdown = CancellationToken::new();
-        let targets = [target.destination([UPLOADS.name])];
         let defining = async {
             let _stopped = shutdown.clone().drop_guard();
             time::sleep(Duration::from_secs(3)).await;
@@ -1004,8 +988,7 @@ async fn a_queue_defined_after_its_messages_receives_them_at_once() -> Result<()
             .await;
             received?
         };
-        let (relayed, received) = tokio::join!(source.run(&targets, shutdown.clone()), defining);
-        relayed?;
+        let ((), received) = tokio::join!(relay.run(shutdown.clone()), defining);
         received
     }))
     .await
@@ -1021,7 +1004,7 @@ async fn retention_removes_a_finished_job_with_its_operations_and_keeps_a_run_no
         stream::iter(0..2)
             .then(async |_| {
                 let (id, delivery) = leased(&jobs, "uploads", "1 min").await?;
-                sqlx::query("SELECT jobs.step($1::uuid, $2::uuid, 'one', '{}')").bind(&id).bind(&delivery).execute(&jobs).await?;
+                sqlx::query("SELECT jobs.record_step($1::uuid, $2::uuid, 'step', 'one', '{}')").bind(&id).bind(&delivery).execute(&jobs).await?;
                 Ok::<(), sqlx::Error>(())
             })
             .try_collect::<()>()
@@ -1076,14 +1059,14 @@ async fn worker_contracts_share_postgresql_with_separate_databases() -> Result<(
                 stringify!(one_lapsed_delivery_among_fifty_settles_alone_as_lost_and_its_siblings_apply),
                 one_lapsed_delivery_among_fifty_settles_alone_as_lost_and_its_siblings_apply(server).boxed_local(),
             ),
-            (stringify!(handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal), handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal(server).boxed_local()),
+            (
+                stringify!(a_row_held_past_a_whole_lease_keeps_its_delivery_and_stalls_no_sibling_renewal),
+                a_row_held_past_a_whole_lease_keeps_its_delivery_and_stalls_no_sibling_renewal(server).boxed_local(),
+            ),
             (stringify!(completion_whose_row_another_transaction_holds_lets_other_work_go_out), completion_whose_row_another_transaction_holds_lets_other_work_go_out(server).boxed_local()),
             (stringify!(a_poll_leases_only_its_slots_and_hands_them_in_visibility_order), a_poll_leases_only_its_slots_and_hands_them_in_visibility_order(server).boxed_local()),
             (stringify!(schedule_enqueues_an_occurrence_only_past_the_last_one_its_queue_enqueued), schedule_enqueues_an_occurrence_only_past_the_last_one_its_queue_enqueued(server).boxed_local()),
-            (
-                stringify!(a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refused_and_a_key_is_derived),
-                a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refused_and_a_key_is_derived(server).boxed_local(),
-            ),
+            (stringify!(a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refused), a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refused(server).boxed_local()),
             (
                 stringify!(schedule_copies_enqueue_each_slot_once_and_a_queue_stored_elsewhere_is_refused_at_its_lease),
                 schedule_copies_enqueue_each_slot_once_and_a_queue_stored_elsewhere_is_refused_at_its_lease(server).boxed_local(),

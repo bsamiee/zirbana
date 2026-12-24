@@ -1,7 +1,9 @@
 mod operations;
-pub(crate) mod queue;
+mod queue;
 mod relay;
 pub mod schema;
+pub mod statistics;
+mod transactions;
 
 use core::convert::identity;
 use core::time::Duration;
@@ -9,15 +11,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions};
-use sqlx::{PgPool, Transaction};
 use tokio::sync::{Notify, watch};
 use tokio::time::error::Elapsed;
 use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
 use self::queue::{QueueConsumer, Target};
-pub use self::relay::{ConflictResolution, ConflictingMessage, OutboxRelay, RelayDestination};
+pub use self::relay::{ConflictResolution, ConflictingMessage, OutboxRelay, RelayGroup};
 use self::schema::Schema;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::InitialPosition;
@@ -35,8 +37,10 @@ pub struct Postgres(Arc<Database>);
 #[derive(Debug)]
 struct Database {
     pool: PgPool,
+    leases: PgPool,
     schema: Schema,
     listener: OnceLock<AbortOnDropHandle<()>>,
+    maintenance: OnceLock<AbortOnDropHandle<()>>,
     subscriptions: Arc<Subscriptions>,
 }
 
@@ -75,11 +79,16 @@ impl Postgres {
     pub const DEFAULT_POOL_CONNECTIONS: u32 = 4;
 
     pub async fn connect_with(options: PgConnectOptions) -> Result<Self, JobsError> {
-        Ok(Self::new(PgPoolOptions::new().max_connections(Self::DEFAULT_POOL_CONNECTIONS).connect_with(options).await?, Schema::default()))
+        let postgres = Self::new(PgPoolOptions::new().max_connections(Self::DEFAULT_POOL_CONNECTIONS).connect_lazy_with(options), Schema::default());
+        drop(postgres.0.leases.acquire().await?);
+        Ok(postgres)
     }
 
     #[must_use]
-    pub fn new(pool: PgPool, schema: Schema) -> Self { Self(Arc::new(Database { pool, schema, listener: OnceLock::new(), subscriptions: Arc::default() })) }
+    pub fn new(pool: PgPool, schema: Schema) -> Self {
+        let leases = PgPoolOptions::new().max_connections(Self::DEFAULT_POOL_CONNECTIONS).connect_lazy_with((*pool.connect_options()).clone());
+        Self(Arc::new(Database { pool, leases, schema, listener: OnceLock::new(), maintenance: OnceLock::new(), subscriptions: Arc::default() }))
+    }
 
     #[must_use]
     pub fn pool(&self) -> &PgPool { &self.0.pool }
@@ -117,28 +126,28 @@ impl Postgres {
     }
 
     fn worker(&self, target: Target, config: WorkerConfig) -> Worker {
+        self.0.maintenance.get_or_init(|| {
+            let (pool, leases, schema) = (self.0.pool.clone(), self.0.leases.clone(), self.0.schema.clone());
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                let _closed = pool.close_event().do_until(schema.keep_maintained(&leases)).await;
+                leases.close().await;
+            }))
+        });
         let changed = self.0.subscriptions.subscribe(&target.name);
-        Worker::spawn(Arc::new(QueueConsumer::new(self.clone(), target, &config)), changed, config)
+        let mut worker = Worker::spawn(Arc::new(QueueConsumer::new(self.clone(), target, &config)), changed, config);
+        worker.postgres = Some(self.clone());
+        worker
     }
 
     fn hears(&self, queue: &str) -> bool { self.0.subscriptions.heard.borrow().contains(queue) }
 }
 
-pub(crate) async fn commit(transaction: Transaction<'_, sqlx::Postgres>) -> Result<(), JobsError> { commit_within(transaction, REQUEST_LIMIT).await }
-
-async fn commit_within(transaction: Transaction<'_, sqlx::Postgres>, limit: Duration) -> Result<(), JobsError> {
-    timeout(limit, transaction.commit()).await.map_err(timed_out).and_then(identity).map_err(|source| {
-        let is_unknown = match source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref().map(str::as_bytes) {
-            Some(code) => matches!(code, b"40003" | [b'0', b'8', ..] | [b'5', b'7' | b'8', ..]),
-            None => is_unanswered(&source),
-        };
-        if is_unknown { JobsError::CommitUnknown { source: Arc::new(source) } } else { source.into() }
-    })
-}
-
 const fn is_unanswered(source: &sqlx::Error) -> bool { matches!(source, sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) | sqlx::Error::WorkerCrashed) }
 
-async fn bounded<T>(request: impl Future<Output = Result<T, sqlx::Error>>) -> Result<T, JobsError> { Ok(timeout(REQUEST_LIMIT, request).await.map_err(timed_out).and_then(identity)?) }
+async fn bounded<T, E: From<sqlx::Error>>(request: impl Future<Output = Result<T, E>>) -> Result<T, JobsError>
+where JobsError: From<E> {
+    Ok(timeout(REQUEST_LIMIT, request).await.map_err(|elapsed| timed_out(elapsed).into()).and_then(identity)?)
+}
 
 fn timed_out(elapsed: Elapsed) -> sqlx::Error { sqlx::Error::Io(std::io::Error::new(ErrorKind::TimedOut, elapsed)) }
 

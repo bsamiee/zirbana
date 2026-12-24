@@ -1,89 +1,34 @@
-create or replace function jobs.find_step(got jobs.job, kind jobs.operation_kind, name text) returns jobs.workflow_step language plpgsql stable as $$
+create or replace function jobs.record_step(id uuid, delivery uuid, kind jobs.operation_kind, name text, result jsonb default null, delay interval default null) returns jsonb language plpgsql as $$
+#variable_conflict use_column
 declare
-    met jobs.workflow_step;
-begin
-    select * into met from jobs.workflow_step o where o.job = got.id and o.position = got.replayed + 1;
-    if found and (met.kind <> find_step.kind or met.name <> find_step.name) then
-        raise exception 'job % meets % %, where its run recorded % %', got.id, find_step.kind, find_step.name, met.kind, met.name using errcode = 'JB004';
-    end if;
-    return met;
-end $$;
-
-create or replace function jobs.record_step(got jobs.job, kind jobs.operation_kind, name text, deadline timestamptz, result jsonb) returns void language sql as $$
-    insert into jobs.workflow_step (job, position, kind, name, status, deadline, result)
-        values (record_step.got.id, record_step.got.replayed + 1, record_step.kind, record_step.name, case when record_step.result is null then 'pending' else 'completed' end::jobs.step_status,
-                record_step.deadline, record_step.result)
-        on conflict (job, position) do update set status = excluded.status, result = excluded.result;
-    update jobs.job j set run_version = j.lease_version where j.id = record_step.got.id and j.run_version is null;
-    update jobs.job j set replayed = j.replayed + 1 where j.id = record_step.got.id and record_step.result is not null;
-$$;
-
-create or replace function jobs.suspend_workflow(got jobs.job, due timestamptz) returns void language sql as $$
-    update jobs.job j set visible_at = greatest(suspend_workflow.due, jobs.visible_after(null)), delivery = null, lease_until = null, attempt = j.attempt - 1 where j.id = suspend_workflow.got.id;
-    select jobs.notify_workers(suspend_workflow.got.queue) where suspend_workflow.due < suspend_workflow.got.visible_at;
-$$;
-
-create or replace function jobs.step(id uuid, delivery uuid, name text, result jsonb) returns jsonb language plpgsql as $$
-declare
-    got jobs.job := jobs.lock_leased_job(step.id, step.delivery);
-    met jobs.workflow_step := jobs.find_step(got, 'step', step.name);
-begin
-    perform jobs.set_operation_context(step.id, got.replayed + 1);
-    if met.status = 'completed' then
-        update jobs.job j set replayed = got.replayed + 1 where j.id = step.id;
-        return met.result;
-    end if;
-    perform jobs.record_step(got, 'step', step.name, null, step.result);
-    return step.result;
-end $$;
-
-create or replace function jobs.sleep(id uuid, delivery uuid, duration interval) returns boolean language plpgsql as $$
-declare
-    got jobs.job := jobs.lock_leased_job(sleep.id, sleep.delivery);
-    met jobs.workflow_step := jobs.find_step(got, 'sleep', 'sleep');
-    due timestamptz := coalesce(met.deadline, clock_timestamp() + sleep.duration);
-begin
-    perform jobs.set_operation_context(sleep.id, got.replayed + 1);
-    if met.status = 'completed' then
-        update jobs.job j set replayed = got.replayed + 1 where j.id = sleep.id;
-        return true;
-    end if;
-    if due <= clock_timestamp() then
-        perform jobs.record_step(got, 'sleep', 'sleep', due, 'true');
-        return true;
-    end if;
-    perform jobs.record_step(got, 'sleep', 'sleep', due, null);
-    perform jobs.suspend_workflow(got, due);
-    return false;
-end $$;
-
-create or replace function jobs.wait(id uuid, delivery uuid, name text, timeout interval) returns jsonb language plpgsql as $$
-declare
-    queue_name text := (select j.queue from jobs.job j where j.id = wait.id);
     got jobs.job;
     met jobs.workflow_step;
     due timestamptz;
-    received jobs.signal;
     outcome jsonb;
 begin
-    if wait.timeout is null then
-        raise exception 'wait % of job % states no timeout', wait.name, wait.id using errcode = 'null_value_not_allowed';
+    if record_step.kind = 'wait' then
+        perform pg_advisory_xact_lock(hashtextextended(jsonb_build_array(j.queue, record_step.name)::text, 0)) from jobs.job j where j.id = record_step.id;
     end if;
-    perform pg_advisory_xact_lock(hashtextextended(jsonb_build_array(queue_name, wait.name)::text, 0));
-    got := jobs.lock_leased_job(wait.id, wait.delivery);
-    met := jobs.find_step(got, 'wait', wait.name);
-    perform jobs.set_operation_context(wait.id, got.replayed + 1);
-    if met.status = 'completed' then
-        update jobs.job j set replayed = got.replayed + 1 where j.id = wait.id;
-        return met.result;
+    got := jobs.lock_leased_job(record_step.id, record_step.delivery);
+    select * into met from jobs.workflow_step o where o.job = got.id and o.position = got.replayed + 1;
+    if found and (met.kind, met.name) <> (record_step.kind, record_step.name) then
+        raise exception 'job % meets % %, where its run recorded % %', got.id, record_step.kind, record_step.name, met.kind, met.name using errcode = 'JB004';
     end if;
-    due := coalesce(met.deadline, clock_timestamp() + wait.timeout);
-    select * into received from jobs.signal s where s.queue = got.queue and s.name = wait.name;
-    outcome := case when received.name is not null and received.sent_at <= due then jsonb_build_object('signal', received.payload)
-                    when due <= clock_timestamp() then to_jsonb('timeout'::text) end;
-    perform jobs.record_step(got, 'wait', wait.name, due, outcome);
-    if outcome is null then
-        perform jobs.suspend_workflow(got, due);
+    perform jobs.set_operation_context(got.id, got.replayed + 1);
+    due := coalesce(met.deadline, clock_timestamp() + record_step.delay);
+    outcome := coalesce(met.result, case record_step.kind
+        when 'step' then record_step.result
+        when 'sleep' then case when due <= clock_timestamp() then 'true'::jsonb end
+        when 'wait' then coalesce((select jsonb_build_object('signal', s.payload) from jobs.signal s where s.queue = got.queue and s.name = record_step.name and s.sent_at <= due),
+                                  case when due <= clock_timestamp() then '"timeout"'::jsonb end) end);
+    insert into jobs.workflow_step as o (job, position, kind, name, deadline, result) values (got.id, got.replayed + 1, record_step.kind, record_step.name, due, outcome)
+        on conflict (job, position) do update set result = excluded.result where o.result is null and excluded.result is not null;
+    update jobs.job j set run_version = coalesce(j.run_version, j.lease_version), replayed = j.replayed + case when outcome is null then 0 else 1 end where j.id = got.id;
+    if outcome is null and record_step.kind <> 'step' then
+        update jobs.job j set visible_at = greatest(due, jobs.visible_after(null)), delivery = null, lease_until = null, attempt = j.attempt - 1 where j.id = got.id;
+        if due < got.visible_at then
+            perform jobs.notify_workers(got.queue);
+        end if;
     end if;
     return outcome;
 end $$;
@@ -91,7 +36,6 @@ end $$;
 create or replace function jobs.deliver_signal(queue text, name text, payload jsonb) returns int language plpgsql as $$
 declare
     arrived timestamptz;
-    ready timestamptz;
     woken int;
 begin
     perform pg_advisory_xact_lock(hashtextextended(jsonb_build_array(deliver_signal.queue, deliver_signal.name)::text, 0));
@@ -100,10 +44,9 @@ begin
     if not found then
         return 0;
     end if;
-    ready := jobs.visible_after(null);
-    update jobs.job j set visible_at = ready from jobs.workflow_step o
-        where o.job = j.id and o.kind = 'wait' and o.status = 'pending' and o.name = deliver_signal.name
-          and o.deadline >= arrived and j.queue = deliver_signal.queue and j.state = 'waiting' and j.delivery is null and j.visible_at > ready;
+    update jobs.job j set visible_at = jobs.visible_after(null) from jobs.workflow_step o
+        where o.job = j.id and o.kind = 'wait' and o.result is null and o.name = deliver_signal.name and o.deadline >= arrived
+          and j.queue = deliver_signal.queue and j.state = 'waiting' and j.delivery is null and j.visible_at > arrived;
     get diagnostics woken = row_count;
     if woken > 0 then
         perform jobs.notify_workers(deliver_signal.queue);
@@ -115,9 +58,6 @@ create or replace function jobs.signal(queue text, name text, payload json) retu
 declare
     named jobs.queue := jobs.authorize_send(signal.queue);
 begin
-    if named.retired then
-        raise exception 'queue or stream % has retired', signal.queue using errcode = 'JB006';
-    end if;
     if named.stream then
         raise exception 'stream % takes no signal', signal.queue using errcode = 'JB003';
     end if;

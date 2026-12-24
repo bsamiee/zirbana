@@ -1,34 +1,34 @@
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeMap;
 
-use jiff::SignedDuration;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 use sqlx::postgres::PgBindIterExt;
 use sqlx::types::Json;
-use sqlx::{FromRow, PgExecutor};
+use sqlx::{FromRow, PgExecutor, PgPool};
+use tokio::time::sleep;
 use uuid::Uuid;
 
 use super::queue::{Attempt, parse_lease};
 use super::relay::{ConflictResolution, ConflictingMessage};
 use super::schema::Schema;
+use super::{REQUEST_LIMIT, bounded};
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
-use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, InitialPosition, JobStatus, NewJob, Replay, StreamOrigin, sender_context};
-use crate::statistics::{ConsumerGroup, Outbox, Queue, Snapshot};
-use crate::workflow::{HandlerRequest, HandlerResponse, SignalResult, idempotency_key};
+use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, InitialPosition, JobStatus, Lease, NewJob, Replay, StreamOrigin};
+use crate::workflow::OperationKind;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Schema {
     pub async fn send(&self, executor: impl PgExecutor<'_>, queue: &str, job: &NewJob) -> Result<String, JobsError> {
-        let NewJob { payload, key, delay, .. } = job;
+        let NewJob { payload, key, delay, headers } = job;
         let send = sqlx::query_scalar::<_, Uuid>(self.sql("SELECT jobs.send($1, $2::json, $3, $4, $5)")).bind(queue).bind(payload.get()).bind(key.as_deref());
-        Ok(send.bind(delay.map(PositiveDuration::get)).bind(Json(job.sender_headers(&sender_context()))).fetch_one(executor).await?.to_string())
+        Ok(send.bind(delay.map(PositiveDuration::get)).bind(Json(headers)).fetch_one(executor).await?.to_string())
     }
 
     pub async fn send_batch<'row>(&self, executor: impl PgExecutor<'_>, jobs: impl Iterator<Item = (&'row str, &'row NewJob)> + Clone + 'row) -> Result<Vec<String>, JobsError> {
-        let sender = sender_context();
         let send = sqlx::query_scalar::<_, Uuid>(self.sql(
             "SELECT jobs.send(s.name, s.message::json, s.key, s.delay, s.headers) \
              FROM unnest($1::text[], $2::text[], $3::text[], $4::interval[], $5::jsonb[]) \
@@ -38,15 +38,12 @@ impl Schema {
         .bind(jobs.clone().map(|(_, job)| job.payload.get()).bind_iter())
         .bind(jobs.clone().map(|(_, job)| job.key.as_deref()).bind_iter())
         .bind(jobs.clone().map(|(_, job)| job.delay.map(PositiveDuration::get)).bind_iter())
-        .bind(jobs.map(|(_, job)| Json(job.sender_headers(&sender))).bind_iter());
+        .bind(jobs.map(|(_, job)| Json(&job.headers)).bind_iter());
         Ok(send.fetch_all(executor).await?.into_iter().map(|id| id.to_string()).collect())
     }
 
     pub async fn signal(&self, executor: impl PgExecutor<'_>, queue: &str, name: &str, payload: &impl Serialize) -> Result<usize, JobsError> {
-        self.signal_raw(executor, queue, name, &to_raw_value(payload)?).await
-    }
-
-    async fn signal_raw(&self, executor: impl PgExecutor<'_>, queue: &str, name: &str, payload: &RawValue) -> Result<usize, JobsError> {
+        let payload = to_raw_value(payload)?;
         let woken = sqlx::query_scalar::<_, i32>(self.sql("SELECT jobs.signal($1, $2, $3::json)")).bind(queue).bind(name).bind(payload.get()).fetch_one(executor).await?;
         Ok(usize::try_from(woken).unwrap_or_default())
     }
@@ -58,26 +55,27 @@ impl Schema {
         Ok(sqlx::query_scalar(self.sql("SELECT jobs.complete($1, $2)")).bind(id).bind(delivery).fetch_one(executor).await?)
     }
 
-    pub async fn handle(&self, executor: impl PgExecutor<'_>, request: &HandlerRequest) -> Result<HandlerResponse, JobsError> {
-        match request {
-            HandlerRequest::Step { id, delivery, name, result } => {
-                let (id, delivery) = parse_lease(id, delivery)?;
-                let step = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql("SELECT jobs.step($1, $2, $3, $4)")).bind(id).bind(delivery).bind(name).bind(result.as_deref().map(Json));
-                Ok(HandlerResponse::Step { result: step.fetch_one(executor).await?.map(|Json(value)| value) })
-            }
-            HandlerRequest::Sleep { id, delivery, duration } => {
-                let (id, delivery) = parse_lease(id, delivery)?;
-                let sleep = sqlx::query_scalar(self.sql("SELECT jobs.sleep($1, $2, $3)")).bind(id).bind(delivery).bind(duration.get());
-                Ok(HandlerResponse::Sleep(sleep.fetch_one(executor).await?))
-            }
-            HandlerRequest::Wait { id, delivery, name, timeout } => {
-                let (id, delivery) = parse_lease(id, delivery)?;
-                let wait = sqlx::query_scalar::<_, Option<Json<SignalResult>>>(self.sql("SELECT jobs.wait($1, $2, $3, $4)")).bind(id).bind(delivery).bind(name).bind(timeout.get());
-                Ok(HandlerResponse::Wait(wait.fetch_one(executor).await?.map(|Json(result)| result)))
-            }
-            HandlerRequest::Signal { queue, name, payload } => self.signal_raw(executor, queue, name, payload).await.map(HandlerResponse::Signal),
-            HandlerRequest::Key { id, name } => Ok(HandlerResponse::Key(idempotency_key(id, name).to_string())),
-        }
+    pub async fn step(&self, executor: impl PgExecutor<'_>, lease: &Lease, name: &str, result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, JobsError> {
+        self.record_step(executor, lease, (OperationKind::Step, name), result, None).await
+    }
+
+    pub(super) async fn record_step(
+        &self,
+        executor: impl PgExecutor<'_>,
+        lease: &Lease,
+        (kind, name): (OperationKind, &str),
+        result: Option<&RawValue>,
+        delay: Option<PositiveDuration>,
+    ) -> Result<Option<Box<RawValue>>, JobsError> {
+        let (id, delivery) = parse_lease(&lease.id, &lease.delivery)?;
+        let recorded = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql("SELECT jobs.record_step($1, $2, $3::jobs.operation_kind, $4, $5, $6)")).bind(id).bind(delivery).bind(kind);
+        Ok(recorded.bind(name).bind(result.map(Json)).bind(delay.map(PositiveDuration::get)).fetch_one(executor).await?.map(|Json(value)| value))
+    }
+
+    pub(super) async fn open_operation(&self, executor: impl PgExecutor<'_>, lease: &Lease) -> Result<(), JobsError> {
+        let (id, delivery) = parse_lease(&lease.id, &lease.delivery)?;
+        let opened = sqlx::query(self.sql("SELECT jobs.set_operation_context(j.id, j.replayed + 1) FROM jobs.job j WHERE j.id = $1 AND j.delivery = $2")).bind(id).bind(delivery);
+        opened.fetch_optional(executor).await?.map(drop).ok_or_else(|| JobsError::LeaseLost { id: lease.id.clone(), delivery: lease.delivery.clone() })
     }
 
     // --- [JOBS]
@@ -160,23 +158,21 @@ impl Schema {
         Ok(sqlx::query_scalar(self.sql("SELECT jobs.delete_group($1, $2)")).bind(stream).bind(group).fetch_one(executor).await?)
     }
 
-    pub async fn statistics(&self, executor: impl PgExecutor<'_>) -> Result<Snapshot, JobsError> {
-        #[derive(Deserialize)]
-        struct Sample<Row> {
-            #[serde(flatten)]
-            row: Row,
-            age_micros: Option<i128>,
-        }
+    // --- [MAINTENANCE]
 
-        let sample = sqlx::query_as::<_, (jiff_sqlx::Timestamp, Json<Vec<Sample<Queue>>>, Json<Vec<ConsumerGroup>>, Json<Vec<Sample<Outbox>>>)>(self.sql(include_str!("statistics.sql")));
-        let (at, Json(queues), Json(consumer_groups), Json(outboxes)) = sample.fetch_one(executor).await?;
-        let duration = |micros: Option<i128>| micros.map(SignedDuration::from_micros_i128);
-        Ok(Snapshot {
-            at: at.to_jiff(),
-            queues: queues.into_iter().map(|Sample { row, age_micros }| Queue { oldest_ready: duration(age_micros), ..row }).collect(),
-            consumer_groups,
-            outboxes: outboxes.into_iter().map(|Sample { row, age_micros }| Outbox { oldest_pending: duration(age_micros), ..row }).collect(),
-        })
+    pub async fn maintain(&self, executor: impl PgExecutor<'_>) -> Result<Duration, JobsError> {
+        let seconds = sqlx::query_scalar::<_, f64>(self.sql("SELECT extract(epoch FROM jobs.maintain())::float8")).fetch_one(executor).await?;
+        Ok(Duration::try_from_secs_f64(seconds).unwrap_or(REQUEST_LIMIT))
+    }
+
+    pub(super) async fn keep_maintained(&self, pool: &PgPool) -> ! {
+        loop {
+            let next = bounded(self.maintain(pool)).await.unwrap_or_else(|error| {
+                tracing::warn!(schema = %self, %error, "Job maintenance interrupted");
+                REQUEST_LIMIT
+            });
+            sleep(next).await;
+        }
     }
 
     // --- [CONFLICTS]

@@ -37,7 +37,7 @@ use crate::host::Host;
 use crate::ingress::ContainerScope;
 use crate::plan::container_plan;
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
-use crate::worker::{QueueActivity, queue_activity};
+use crate::worker::draining_receivers;
 use crate::{DeploymentError, DriverError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -115,7 +115,7 @@ impl<'target> ServiceTarget<'target> {
 struct ServiceShares<'shares> {
     requests: &'shares [ShareRequest<'shares>],
     overwritable: &'shares [(Name, String)],
-    queue_activity: &'shares BTreeMap<String, QueueActivity>,
+    draining: &'shares BTreeSet<String>,
 }
 
 struct ShareRequest<'definition> {
@@ -308,11 +308,10 @@ impl<'definition> Services<'definition> {
         &self,
         docker: &Docker,
         record: &Record,
-        omitted_receivers: &BTreeSet<String>,
         before: impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
     ) -> Result<(BTreeSet<(Name, String)>, Option<NEVec<DriverError>>), DeploymentError> {
-        let activity = &queue_activity(self.entries.iter().map(|plan| plan.source), record, omitted_receivers, self.bound).await?;
-        let empty = &BTreeMap::new();
+        let draining = &draining_receivers(self.entries.iter().map(|plan| plan.source), record, self.bound).await?;
+        let empty = &BTreeSet::new();
         let before = &before;
         let mut failures = Vec::new();
         let mut proxies = Vec::new();
@@ -333,7 +332,7 @@ impl<'definition> Services<'definition> {
             .map(async |plan| {
                 let name = plan.source.name();
                 let target = ServiceTarget { docker, project: self.project, stored: record.stored(name)?, bound: self.bound };
-                let shares = ServiceShares { requests: &plan.requests, overwritable: &[], queue_activity: activity.get(name).unwrap_or(empty) };
+                let shares = ServiceShares { requests: &plan.requests, overwritable: &[], draining: draining.get(name).unwrap_or(empty) };
                 let (created, errors) = plan.runtime.provider.reconcile(target, shares, async |created| before(name, created).await).await?;
                 Ok::<_, DeploymentError>((name, created, errors))
             })
@@ -352,7 +351,7 @@ impl<'definition> Services<'definition> {
             if enabled.len() == retained.len() {
                 continue;
             }
-            let shares = ServiceShares { requests: &plan.requests, overwritable: &enabled, queue_activity: empty };
+            let shares = ServiceShares { requests: &plan.requests, overwritable: &enabled, draining: empty };
             let (_, errors) = plan.runtime.provider.reconcile(target, shares, async |_| Ok(())).await?;
             failures.extend(errors);
         }
