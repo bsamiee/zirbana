@@ -2,8 +2,8 @@ use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
+use serde_json::Map;
 
 use crate::errors::LimaError;
 use crate::instances::{Change, Instance, Status};
@@ -60,6 +60,7 @@ pub struct Configuration {
     pub images: Vec<Image>,
     pub cpus: Option<NonZero<u16>>,
     pub memory: Option<NonZero<u64>>,
+    pub disk: Option<NonZero<u64>>,
     pub parameters: BTreeMap<String, String>,
     pub provision: Vec<Provision>,
     pub hosts: BTreeMap<String, String>,
@@ -83,7 +84,11 @@ impl Serialize for Configuration {
             cpus: Option<NonZero<u16>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             memory: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            disk: Option<String>,
         }
+        const MEBIBYTE: u64 = 1 << 20;
+        let whole = |size: NonZero<u64>| (size.get().max(MEBIBYTE).div_euclid(MEBIBYTE) * MEBIBYTE).to_string();
         Template {
             vm_type: "vz",
             images: &self.images,
@@ -94,7 +99,8 @@ impl Serialize for Configuration {
             host_resolver: BTreeMap::from([("hosts", &self.hosts)]),
             port_forwards: &self.forwards,
             cpus: self.cpus,
-            memory: self.memory().map(|bytes| bytes.to_string()),
+            memory: self.memory.map(whole),
+            disk: self.disk.map(whole),
         }
         .serialize(serializer)
     }
@@ -102,29 +108,20 @@ impl Serialize for Configuration {
 
 impl Configuration {
     pub fn change(&self, name: &str, held: Option<&Instance>) -> Result<Change, LimaError> {
-        let Some(Instance { status, cpus, memory, param }) = held else { return Ok(Change::Create) };
+        let Some(Instance { status, errors, template }) = held else { return Ok(Change::Create) };
         let running = match status {
             Status::Running => true,
-            Status::Stopped | Status::Broken | Status::Uninitialized => false,
+            Status::Stopped | Status::Uninitialized => false,
+            Status::Broken => return Err(LimaError::Broken { instance: name.to_owned(), errors: errors.clone() }),
             Status::Installing => return Err(LimaError::Installing { instance: name.to_owned() }),
         };
-        let sizes =
-            [self.cpus.filter(|count| count.get() != *cpus).map(|count| format!(".cpus = {count}")), self.memory().filter(|bytes| bytes != memory).map(|bytes| format!(".memory = \"{bytes}\""))];
-        let parameters = self
-            .parameters
-            .iter()
-            .filter(|(key, value)| param.get(*key) != Some(value))
-            .map(|(key, value)| Ok::<_, serde_json::Error>(format!(".param[{}] = {}", serde_json::to_string(key)?, serde_json::to_string(value)?)));
-        let settings = sizes.into_iter().flatten().map(Ok).chain(parameters).collect::<Result<Vec<_>, _>>()?;
-        Ok(match (NEVec::try_from_vec(settings), running) {
-            (Some(settings), running) => Change::Edit { running, settings },
-            (None, false) => Change::Start,
-            (None, true) => Change::Unchanged,
+        let stated = serde_json::to_value(self)?;
+        let differing = stated.as_object().into_iter().flatten().filter(|&(key, value)| key != "images" && template.get(key) != Some(value));
+        let settings = differing.map(|(key, value)| (key.clone(), value.clone())).collect::<Map<_, _>>();
+        Ok(match (settings.is_empty(), running) {
+            (false, running) => Change::Edit { running, settings },
+            (true, false) => Change::Start,
+            (true, true) => Change::Unchanged,
         })
-    }
-
-    fn memory(&self) -> Option<u64> {
-        const MEBIBYTE: u64 = 1 << 20;
-        self.memory.map(|bytes| bytes.get().max(MEBIBYTE).div_euclid(MEBIBYTE) * MEBIBYTE)
     }
 }
