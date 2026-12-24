@@ -46,6 +46,16 @@ impl Ecosystem {
         }
     }
 
+    pub(crate) fn compiler_input(&self, path: &Path) -> bool {
+        let extension = path.extension().and_then(OsStr::to_str);
+        match self {
+            Self::Node { .. } => matches!(extension, Some("json" | "jsonc" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx")),
+            Self::Rust { .. } => extension == Some("rs"),
+            Self::Dotnet { .. } => path.to_str().is_some_and(dotnet::is_msbuild),
+            Self::Python { .. } => false,
+        }
+    }
+
     pub(crate) fn folder(&self) -> &Path {
         match self {
             Self::Dotnet { project } => project.parent().unwrap_or_else(|| Path::new("")),

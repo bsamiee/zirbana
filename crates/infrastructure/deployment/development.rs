@@ -8,19 +8,18 @@ use std::path::PathBuf;
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use tokio::net::UnixStream;
-use zirbana::app::App;
 use zirbana::app::process::{Restart, Start, Supervision};
+use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana_configuration::GeneratedFile;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::resources::Resources;
 use zirbana_placement::services::Instance;
 
+use crate::application::image::{BuildInput, capture};
 use crate::application::process::Launch;
-use crate::configuration::{locate, place};
 use crate::development::sessions::held;
 use crate::host::Host;
 use crate::host::paths::EngineHome;
@@ -67,8 +66,8 @@ impl fmt::Debug for Session {
 impl Session {
     pub async fn start(document: &Document, host: &Host, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let resources = local_workloads(document, host, bound).await?;
-        let located = locate(&document.apps, host).await?;
-        Box::pin(started(document, host, &resources.containers, &resources.instances, Some((&resources, &located)), bound)).await
+        let input = if document.apps.iter().any(|app| !matches!(app.source, Source::Image(_))) { Some(capture(host, &document.apps, bound).await?) } else { None };
+        Box::pin(started(document, host, &resources.containers, &resources.instances, Some((&resources, input.as_ref())), bound)).await
     }
 
     pub async fn wait(&mut self) -> Result<(), DeploymentError> {
@@ -116,7 +115,7 @@ pub(crate) async fn started(
     host: &Host,
     containers: &[Container<Supervision<Start, Restart, NonZero<u16>>>],
     instances: &[Instance],
-    served: Option<(&Resources, &[(&App, GeneratedFile)])>,
+    served: Option<(&Resources, Option<&BuildInput>)>,
     bound: NonZero<usize>,
 ) -> Result<Session, DeploymentError> {
     let project = checkout(&document.backend, &host.root);
@@ -124,15 +123,18 @@ pub(crate) async fn started(
     let services = Services::resolve(&host.root, &project, instances, &document.local.postgres, bound).await?;
     let _holding = host.register(&project).await?;
     let (files, daemons) = match served {
-        Some((resources, located)) => {
+        Some((resources, input)) => {
             let (install, daemons) = Box::pin(local_daemons(document, host, resources, bound, Mode::Apply)).await?;
-            let files = place(located, host).await?;
+            let files = match input {
+                Some(input) => input.write(host, &document.apps).await?,
+                None => Vec::new(),
+            };
             Box::pin(install_local(host, install, &resources.daemons, &service_prefix(&project))).await?;
             (files, Some(daemons))
         }
         None => (Vec::new(), None),
     };
-    let applications = served.filter(|_| !document.apps.is_empty()).map(|(_, located)| (document, located));
+    let applications = served.filter(|_| !document.apps.is_empty()).map(|(_, input)| (document, input));
     let needs = applications.is_some() || !containers.is_empty() || !instances.is_empty();
     let home = EngineHome::User(&host.home);
     let (change, guarding) = guest::prepare_guest(document, host, needs, bound).await?;

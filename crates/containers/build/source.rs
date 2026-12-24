@@ -25,7 +25,7 @@ use tokio::sync::OnceCell;
 use tokio::task;
 use zirbana_filesystem::cache::{self, Entry};
 
-use crate::ecosystems::is_manifest;
+use crate::ecosystems::{Ecosystem, is_manifest};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -174,7 +174,19 @@ impl WorkingTree {
             .await
     }
 
-    pub async fn scope(&self, inputs: BTreeSet<PathBuf>) -> Result<Snapshot, SourceError> {
+    pub async fn checkout(&self, projects: Vec<Ecosystem>) -> Result<TempDir, SourceError> {
+        let view = tempfile::tempdir()?;
+        if projects.is_empty() {
+            return Ok(view);
+        }
+        let folders = projects.iter().map(|project| project.folder().to_owned()).collect();
+        let snapshot = self.select(folders, projects).await?;
+        snapshot.checkout(view).await
+    }
+
+    pub async fn scope(&self, inputs: BTreeSet<PathBuf>) -> Result<Snapshot, SourceError> { self.select(inputs, Vec::new()).await }
+
+    async fn select(&self, inputs: BTreeSet<PathBuf>, projects: Vec<Ecosystem>) -> Result<Snapshot, SourceError> {
         let inputs = inputs
             .into_iter()
             .map(|path| match path.normalize_lexically() {
@@ -199,9 +211,39 @@ impl WorkingTree {
             } else {
                 let source = repository.find_tree(tree)?;
                 let mut selected = repository.edit_tree(ObjectId::empty_tree(repository.object_hash()))?;
-                for path in paths {
-                    let entry = source.lookup_entry_by_path(&path)?.ok_or_else(|| SourceError::Missing { path: path.clone() })?;
-                    selected.upsert(path.as_os_str().as_bytes().as_bstr(), entry.mode().kind(), entry.object_id())?;
+                for path in &paths {
+                    match source.lookup_entry_by_path(path)? {
+                        Some(entry) => selected.upsert(path.as_os_str().as_bytes().as_bstr(), entry.mode().kind(), entry.object_id())?,
+                        None if !projects.is_empty() => continue,
+                        None => return Err(SourceError::Missing { path: path.clone() }),
+                    };
+                }
+                if !projects.is_empty() {
+                    let mut error = None;
+                    let include = |path: &BStr, entry: &EntryRef<'_>| {
+                        let relative = Path::new(OsStr::from_bytes(path));
+                        if !relative.starts_with(&prefix) {
+                            return ControlFlow::Continue(prefix.starts_with(relative));
+                        }
+                        if paths.iter().any(|project| relative.starts_with(project)) {
+                            return ControlFlow::Continue(false);
+                        }
+                        if entry.mode.is_tree() {
+                            return ControlFlow::Continue(true);
+                        }
+                        let adjacent = relative.parent().is_some_and(|parent| paths.iter().any(|project| project.starts_with(parent)));
+                        let compiler = projects.iter().any(|project| project.compiler_input(relative));
+                        if (adjacent || compiler || is_manifest(relative, false) || entry.mode.is_link())
+                            && !entry.mode.is_commit()
+                            && let Err(cause) = selected.upsert(path, entry.mode.kind(), entry.oid.to_owned())
+                        {
+                            error = Some(cause);
+                            return ControlFlow::Break(());
+                        }
+                        ControlFlow::Continue(false)
+                    };
+                    let walked = source.traverse().depthfirst(&mut TreeWalk::new(include));
+                    error.map_or(walked.map_err(SourceError::from), |cause| Err(cause.into()))?;
                 }
                 selected.write()?.detach()
             };

@@ -21,6 +21,7 @@ path = "../../../tests/crates/definition/configuration/main.rs"
 [dependencies]
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
+futures = { workspace = true, features = ["alloc"] }
 genco.workspace = true
 globset.workspace = true
 heck.workspace = true
@@ -31,7 +32,7 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync"] }
 toml.workspace = true
 zirbana.workspace = true
 zirbana-filesystem.workspace = true

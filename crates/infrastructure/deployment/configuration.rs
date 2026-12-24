@@ -1,26 +1,26 @@
-use std::io;
-use std::path::PathBuf;
+use core::num::NonZero;
+use std::path::{Path, PathBuf};
 
 use zirbana::app::App;
 use zirbana::names::Name;
-use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain};
+use zirbana_configuration::{SourceTree, Toolchain};
 
 use crate::DeploymentError;
-use crate::host::Host;
+use crate::host::{Host, processors};
 use crate::ownership::checkout;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn source_tree(host: &Host) -> SourceTree<'_> { SourceTree::new(&host.root).with_toolchain(Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) }) }
-
-pub(crate) async fn locate<'app>(apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<(&'app App, GeneratedFile)>, DeploymentError> {
-    source_tree(host).locate_all(apps).await.map_err(DeploymentError::Resources)
+pub(crate) fn source_tree<'root>(host: &'root Host, root: &'root Path, bound: NonZero<usize>) -> SourceTree<'root> {
+    SourceTree::new(root).with_toolchain(Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) }).with_bound(bound)
 }
 
-pub(crate) async fn place(located: &[(&App, GeneratedFile)], host: &Host) -> io::Result<Vec<PathBuf>> { source_tree(host).write(located).await }
+pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<PathBuf>, DeploymentError> { write_bounded(backend, apps, host, processors()?).await }
 
-pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<PathBuf>, DeploymentError> {
-    let files = place(&locate(apps, host).await?, host).await?;
+pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Vec<PathBuf>, DeploymentError> {
+    let tree = source_tree(host, &host.root, bound);
+    let located = tree.locate_all(apps).await.map_err(DeploymentError::Resources)?;
+    let files = tree.write(&located).await?;
     if !files.is_empty() {
         host.register(&checkout(backend, &host.root)).await?;
     }

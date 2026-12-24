@@ -2,9 +2,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use futures::future::join_all;
 use globset::GlobBuilder;
 use itertools::Itertools;
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 
 use super::{GeneratedFile, Target, Toolchain, decode, run};
 use crate::csharp;
@@ -56,7 +58,7 @@ struct CompileGlob {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn locate(project: &Path, toolchain: Toolchain<'_>) -> Result<Option<GeneratedFile>, ProjectError> {
+pub(super) async fn locate(project: &Path, toolchain: Toolchain<'_>, slots: &Semaphore) -> Result<Option<GeneratedFile>, ProjectError> {
     let Some(stem) = project.file_stem().and_then(|stem| stem.to_str()).filter(|_| project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))) else { return Ok(None) };
     match fs_err::tokio::metadata(project).await {
         Ok(found) if found.is_file() => (),
@@ -71,15 +73,16 @@ pub(super) async fn locate(project: &Path, toolchain: Toolchain<'_>) -> Result<O
         Err(source) => return Err(unread(&path)(source)),
     };
 
-    let evaluated = evaluate(folder, project, None, toolchain).await?;
+    let evaluate = async |framework: Option<&str>| {
+        let _permit = slots.acquire().await.map_err(|error| unread(project)(std::io::Error::other(error)))?;
+        evaluate(folder, project, framework, toolchain).await
+    };
+    let evaluated = evaluate(None).await?;
     let frameworks = evaluated.properties.target_frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.target_framework.trim().is_empty());
-    let frameworks = frameworks.unique().map(str::to_owned).collect::<Vec<_>>();
-    let mut evaluations = Vec::new();
-    for framework in &frameworks {
-        evaluations.push(evaluate(folder, project, Some(framework), toolchain).await?);
-    }
+    let evaluations = join_all(frameworks.unique().map(|name| evaluate(Some(name)))).await;
     let mut namespaces = Vec::new();
-    for evaluation in if frameworks.is_empty() { vec![evaluated] } else { evaluations } {
+    for evaluation in evaluations.is_empty().then_some(Ok(evaluated)).into_iter().chain(evaluations) {
+        let evaluation = evaluation?;
         compiles(&evaluation, folder, &path, actual.as_deref())
             .await
             .then_some(())

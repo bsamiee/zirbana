@@ -382,7 +382,7 @@ async fn observe<'project>(
         }
     });
     let input = match &assigned {
-        Some(accepted) if !inventory.partial() => crate::release::capture(document, host, &accepted.processes).await.unwrap_or_else(|error| {
+        Some(accepted) if !inventory.partial() => crate::release::capture(document, host, &accepted.processes, bound).await.unwrap_or_else(|error| {
             inventory.failures.push(std::error::Report::new(error).to_string());
             None
         }),

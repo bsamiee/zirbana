@@ -165,7 +165,7 @@ fn state(error: &StateFailure) -> FailureClass {
 
 fn project(error: &ProjectError) -> FailureClass {
     match error {
-        ProjectError::Unread { source, .. } => source.into(),
+        ProjectError::Unread { source, .. } => source.as_ref().into(),
         ProjectError::Unavailable { .. } => FailureClass::Unavailable,
         ProjectError::Refused { .. } | ProjectError::Taken { .. } => FailureClass::Refused,
     }

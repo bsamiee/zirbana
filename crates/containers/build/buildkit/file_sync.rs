@@ -1,18 +1,21 @@
 use core::ops::ControlFlow;
 use std::collections::BTreeMap;
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bollard_buildkit_proto::fsutil::types::packet::PacketType;
 use bollard_buildkit_proto::fsutil::types::{Packet, Stat};
 use bollard_buildkit_proto::moby::filesync::v1::file_sync_server::FileSync;
+use fs_err::os::unix::fs::OpenOptionsExt;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::object::tree::EntryKind;
 use gix::objs::tree::EntryRef;
 use gix::{ObjectId, Repository, ThreadSafeRepository};
 use nonempty_collections::NEVec;
+use tempfile::TempDir;
 use tokio::task;
 use tonic::{Response, Status, Streaming};
 
@@ -28,6 +31,28 @@ struct SourceFile {
 
 #[derive(Clone)]
 pub(super) struct FileTree(Arc<[SourceFile]>);
+
+impl Snapshot {
+    pub(crate) async fn checkout(&self, view: TempDir) -> Result<TempDir, SourceError> {
+        let files = FileTree::read(self).await?;
+        task::spawn_blocking(move || {
+            for SourceFile { stat, content } in &*files.0 {
+                let file = view.path().join(&stat.path);
+                match content {
+                    Some((repository, object)) => {
+                        let blob = repository.to_thread_local().find_blob(*object)?.take_data();
+                        fs_err::OpenOptions::new().create_new(true).write(true).mode(stat.mode).open(file)?.write_all(&blob)?;
+                    }
+                    None if stat.linkname.is_empty() => fs_err::create_dir(file)?,
+                    None => fs_err::os::unix::fs::symlink(&stat.linkname, file)?,
+                }
+            }
+            Ok(view)
+        })
+        .await
+        .map_err(io::Error::from)?
+    }
+}
 
 impl FileTree {
     pub(super) async fn read(snapshot: &Snapshot) -> Result<Self, SourceError> {

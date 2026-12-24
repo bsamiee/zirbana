@@ -1,15 +1,18 @@
 use core::iter;
+use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::OsStr;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use futures::future::join_all;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 use zirbana::app::App;
 use zirbana::app::source::{Base, Files, Source};
 use zirbana::names::Name;
@@ -31,16 +34,20 @@ mod typescript;
 pub struct SourceTree<'root> {
     root: &'root Path,
     toolchain: Toolchain<'root>,
+    bound: Option<NonZero<usize>>,
 }
 
 impl<'root> SourceTree<'root> {
     #[must_use]
-    pub const fn new(root: &'root Path) -> Self { Self { root, toolchain: Toolchain { path: None, compiler_root: None } } }
+    pub const fn new(root: &'root Path) -> Self { Self { root, toolchain: Toolchain { path: None, compiler_root: None }, bound: None } }
 
     pub(crate) const fn root(&self) -> &'root Path { self.root }
 
     #[must_use]
     pub const fn with_toolchain(self, toolchain: Toolchain<'root>) -> Self { Self { toolchain, ..self } }
+
+    #[must_use]
+    pub const fn with_bound(self, bound: NonZero<usize>) -> Self { Self { bound: Some(bound), ..self } }
 
     pub async fn locate(&self, source: &Source) -> Result<Option<GeneratedFile>, ProjectError> { self.resolve([source]).await.pop().transpose().map(|located| located.flatten().map(|(file, _)| file)) }
 
@@ -66,30 +73,93 @@ impl<'root> SourceTree<'root> {
     }
 
     async fn resolve<'source>(&self, sources: impl IntoIterator<Item = &'source Source>) -> Vec<Result<Option<(GeneratedFile, PathBuf)>, ProjectError>> {
+        let queries = sources.into_iter().map(Query::from).collect::<Vec<_>>();
         let root = match fs_err::tokio::canonicalize(self.root).await.map_err(unread(self.root)) {
             Ok(root) => root,
-            Err(error) => return vec![Err(error)],
+            Err(error) => return vec![Err(error); queries.len()],
         };
-        let (mut projects, mut requests, mut found) = (cargo::Projects::default(), Vec::new(), Vec::new());
-        for source in sources {
-            found.push(match projects.place(source, &root, self.toolchain).await {
-                Ok(Discovery::Configured(request)) => {
-                    requests.push(request);
-                    None
+        let bound = self.bound.unwrap_or_else(|| std::thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN));
+        let slots = Semaphore::new(bound.get());
+        let permit = async || slots.acquire().await.map_err(|error| unread(&root)(io::Error::other(error)));
+        let (mut nodes, mut crates, mut independent) = (Vec::new(), Vec::new(), Vec::new());
+        for query in queries.iter().copied().unique() {
+            match query {
+                Query::Node(folder) => nodes.push((query, root.join(folder))),
+                Query::Rust(folder, bin) => crates.push((query, root.join(folder), bin)),
+                Query::Python(_) | Query::Dotnet(_) | Query::Files(_) | Query::Absent => independent.push(query),
+            }
+        }
+        let typescript = async {
+            let (mut found, mut requests, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+            for (query, folder) in nodes {
+                let discovery = async {
+                    let _permit = permit().await?;
+                    typescript::discover(&folder, &root).await
                 }
-                Ok(Discovery::Placed(file)) => Some(Ok(file)),
-                Err(error) => Some(Err(error)),
-            });
+                .await;
+                match discovery {
+                    Ok(Discovery::Configured(project)) => {
+                        requests.push(project);
+                        keys.push(query);
+                    }
+                    Ok(Discovery::Placed(file)) => found.push((query, Ok(file))),
+                    Err(error) => found.push((query, Err(error))),
+                }
+            }
+            let replies = async {
+                let _permit = permit().await?;
+                typescript::locate(&requests, &root, self.toolchain).await
+            }
+            .await;
+            found.extend(keys.into_iter().enumerate().map(|(index, query)| {
+                let reply = match &replies {
+                    Ok(replies) => replies.get(index).cloned().unwrap_or_else(|| Err(refused(&root, "TypeScript omitted a requested project"))),
+                    Err(error) => Err(error.clone()),
+                };
+                (query, reply.map(Some))
+            }));
+            found
+        };
+        let rust = async {
+            let mut projects = cargo::Projects::default();
+            let mut found = Vec::new();
+            for (query, folder, bin) in crates {
+                let located = async {
+                    let _permit = permit().await?;
+                    projects.locate(&folder, bin, self.toolchain).await
+                }
+                .await;
+                found.push((query, located.map(|path| path.map(|path| GeneratedFile { path, target: Target::Rust }))));
+            }
+            found
+        };
+        let resolve = async |query| {
+            let file = match query {
+                Query::Python(folder) =>
+                    async {
+                        let _permit = permit().await?;
+                        python::locate(&root.join(folder)).await.map(|path| path.map(|path| GeneratedFile { path, target: Target::Python }))
+                    }
+                    .await,
+                Query::Dotnet(project) => dotnet::locate(&root.join(project), self.toolchain, &slots).await,
+                Query::Files(folder) => Ok(Some(typescript::script(&root.join(folder), true))),
+                _ => Ok(None),
+            };
+            (query, file)
+        };
+        let other = join_all(independent.into_iter().map(resolve));
+        let (scripts, packages, other) = tokio::join!(typescript, rust, other);
+        let mut found = BTreeMap::new();
+        for (query, file) in scripts.into_iter().chain(packages).chain(other) {
+            found.insert(
+                query,
+                match file {
+                    Ok(file) => relative(&root, file).await,
+                    Err(error) => Err(error),
+                },
+            );
         }
-        let mut replies = typescript::locate(&requests, &root, self.toolchain).await.unwrap_or_else(|error| vec![Err(error)]).into_iter();
-        let mut located = Vec::with_capacity(found.len());
-        for file in found {
-            located.push(match file.unwrap_or_else(|| replies.next().transpose()) {
-                Ok(file) => relative(&root, file).await,
-                Err(error) => Err(error),
-            });
-        }
-        located
+        queries.into_iter().map(|query| found.get(&query).cloned().unwrap_or(Ok(None))).collect()
     }
 }
 
@@ -135,19 +205,28 @@ pub struct Toolchain<'root> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl cargo::Projects {
-    async fn place(&mut self, source: &Source, root: &Path, toolchain: Toolchain<'_>) -> Result<Discovery, ProjectError> {
-        let located = match source.base() {
-            Some(Base::Node(package)) => return typescript::discover(&root.join(package.folder.as_path()), root).await,
-            Some(Base::Python(package)) => python::locate(&root.join(package.folder.as_path())).await?.map(|path| GeneratedFile { path, target: Target::Python }),
-            Some(Base::Rust(krate)) => self.locate(&root.join(krate.folder.as_path()), krate.bin.as_deref(), toolchain).await?.map(|path| GeneratedFile { path, target: Target::Rust }),
-            Some(Base::Dotnet(project)) => dotnet::locate(&root.join(project.project.as_path()), toolchain).await?,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Query<'source> {
+    Node(&'source Path),
+    Python(&'source Path),
+    Rust(&'source Path, Option<&'source str>),
+    Dotnet(&'source Path),
+    Files(&'source Path),
+    Absent,
+}
+
+impl<'source> From<&'source Source> for Query<'source> {
+    fn from(source: &'source Source) -> Self {
+        match source.base() {
+            Some(Base::Node(package)) => Self::Node(package.folder.as_path()),
+            Some(Base::Python(package)) => Self::Python(package.folder.as_path()),
+            Some(Base::Rust(krate)) => Self::Rust(krate.folder.as_path(), krate.bin.as_deref()),
+            Some(Base::Dotnet(project)) => Self::Dotnet(project.project.as_path()),
             None => match source {
-                Source::Files(Files { folder, from: None }) => Some(GeneratedFile { path: root.join(folder.as_path()).join("zirbana/resources.js"), target: Target::JavaScript }),
-                _ => None,
+                Source::Files(Files { folder, from: None }) => Self::Files(folder.as_path()),
+                _ => Self::Absent,
             },
-        };
-        Ok(Discovery::Placed(located))
+        }
     }
 }
 
@@ -159,7 +238,7 @@ async fn relative(root: &Path, placement: Option<GeneratedFile>) -> Result<Optio
     Ok(Some((GeneratedFile { path: relative.into(), target }, canonical)))
 }
 
-async fn canonical_target(path: &Path) -> Result<PathBuf, ProjectError> {
+pub(crate) async fn canonical_target(path: &Path) -> Result<PathBuf, ProjectError> {
     let path = path.normalize_lexically().unwrap_or_else(|_| path.to_owned());
     for ancestor in path.ancestors() {
         match fs_err::tokio::canonicalize(ancestor).await {

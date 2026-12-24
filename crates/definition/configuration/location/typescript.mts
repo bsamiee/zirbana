@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { argv, cwd, stdout } from "node:process";
@@ -6,12 +6,13 @@ import type { FileSystemCallbacks, FileSystemEntries, serverFS as ServerFS } fro
 
 interface Request {
     folder: string;
+    file: string;
+    javascript: boolean;
     configs: readonly string[];
 }
 
 interface Placement {
-    path: string;
-    javascript: boolean;
+    root: string;
 }
 
 interface Failure {
@@ -33,7 +34,6 @@ interface Config {
     rootDir: string | undefined;
     raw: unknown;
     references: readonly string[];
-    listed: readonly string[];
 }
 
 interface Compiler {
@@ -44,6 +44,11 @@ interface Compiler {
 
 const missing = new Set(["MODULE_NOT_FOUND", "ERR_MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED"]);
 const applicationNames = new Set(["tsconfig.json", "tsconfig.app.json", "tsconfig.build.json", "jsconfig.json"]);
+
+function pathKey(path: string): string {
+    const normalized = resolve(path);
+    return sep === "\\" ? normalized.toLowerCase() : normalized;
+}
 
 function find(directory: string, request: string): string | undefined {
     try {
@@ -64,11 +69,43 @@ function configPaths(raw: unknown, key: "include" | "files"): string[] {
     return Array.isArray(value) ? value.filter((path): path is string => typeof path === "string") : [];
 }
 
+function expandConfigDir(directory: string, pattern: string): string {
+    if (pattern === "${configDir}") return directory;
+    if (pattern.startsWith("${configDir}/") || pattern.startsWith("${configDir}\\")) return join(directory, pattern.slice(13));
+    return pattern;
+}
+
+function includeRoot(directory: string, pattern: string): string | undefined {
+    const expanded = expandConfigDir(directory, pattern);
+    const wildcard = expanded.search(/[?*]/u);
+    if (wildcard >= 0) return resolve(directory, expanded.slice(0, wildcard).replace(/[^/\\]+$/u, ""));
+    if (expanded === "") return undefined;
+    const target = resolve(directory, expanded);
+    const entry = statSync(target, { throwIfNoEntry: false });
+    if (entry?.isFile() === true) return dirname(target);
+    return entry === undefined && /\.(?:[cm]?[jt]sx?|json)$/u.test(target) ? dirname(target) : target;
+}
+
+function fileRoot(directory: string, file: string): string | undefined {
+    const expanded = expandConfigDir(directory, file);
+    return expanded === "" ? undefined : dirname(resolve(directory, expanded));
+}
+
+function referencePath(target: string): string {
+    const entry = statSync(target, { throwIfNoEntry: false });
+    if (entry?.isDirectory() === true) return join(target, "tsconfig.json");
+    return entry === undefined && !target.endsWith(".json") ? join(target, "tsconfig.json") : target;
+}
+
 function common(roots: readonly string[], fallback: string): string {
     const [first, ...remaining] = roots;
     return first === undefined ? fallback : remaining.reduce((held, next) => {
         let ancestor = held;
-        while (!within(ancestor, next)) ancestor = dirname(ancestor);
+        while (!within(ancestor, next)) {
+            const parent = dirname(ancestor);
+            if (parent === ancestor) return fallback;
+            ancestor = parent;
+        }
         return ancestor;
     }, first);
 }
@@ -80,14 +117,16 @@ function priority(config: string): number {
 
 function placementRoots(folder: string, config: string, parsed: Config) {
     const directory = dirname(config);
-    const { rootDir, raw, listed } = parsed;
-    const includes = rootDir === undefined ? configPaths(raw, "include")
-        .map(pattern => pattern.split(/[?*]/u, 1)[0]?.replace(/[/\\]+$/u, "") ?? "")
-        .filter(prefix => prefix !== "").map(prefix => resolve(directory, prefix))
-        .filter(root => within(folder, root))
-        .map(root => /\.[cm]?[jt]sx?$/u.test(root) ? dirname(root) : root) : [];
-    const root = rootDir === undefined ? common(includes, directory) : resolve(directory, rootDir);
-    return { root, listed, candidates: new Set([within(root, folder) ? folder : root, ...includes].filter(candidate => within(folder, candidate))) };
+    const { rootDir, raw } = parsed;
+    const included = rootDir === undefined ? configPaths(raw, "include")
+        .map(pattern => includeRoot(directory, pattern))
+        .filter((root): root is string => root !== undefined && within(folder, root)) : [];
+    const listed = rootDir === undefined && included.length === 0 ? configPaths(raw, "files")
+        .map(file => fileRoot(directory, file))
+        .filter((root): root is string => root !== undefined && within(folder, root)) : [];
+    const roots = included.length > 0 ? included : listed;
+    const root = rootDir === undefined ? common(roots, directory) : resolve(directory, rootDir);
+    return { root, candidates: new Set([within(root, folder) ? folder : root, ...roots].filter(candidate => within(folder, candidate))) };
 }
 
 function projects({ folder, configs }: Request, compiler: Compiler, javascript: boolean): ReadonlyMap<string, ReturnType<typeof placementRoots>> {
@@ -104,8 +143,8 @@ function projects({ folder, configs }: Request, compiler: Compiler, javascript: 
 
 function placement(folder: string, loaded: ReturnType<typeof projects>, compiler: Compiler, resource: (root: string) => string): string {
     const depth = (root: string) => relative(folder, root).split(sep).filter(Boolean).length;
-    const owners = [...loaded].flatMap(([config, { candidates, listed }]) => [...candidates]
-        .filter(root => compiler.compiles(config, resource(root)) || listed.some(name => within(root, name)))
+    const owners = [...loaded].flatMap(([config, { candidates }]) => [...candidates]
+        .filter(root => compiler.compiles(config, resource(root)))
         .map(root => ({ config, root, priority: priority(config), depth: depth(root) })));
     const sorted = owners.toSorted((left, right) => left.priority - right.priority || right.depth - left.depth);
     const winner = sorted[0];
@@ -120,7 +159,7 @@ function placement(folder: string, loaded: ReturnType<typeof projects>, compiler
     if (winner === undefined && first.done !== true) {
         throw new ProjectError(first.value, `does not compile the generated file \`${path}\``);
     }
-    return path;
+    return winner?.root ?? folder;
 }
 
 function overlay(serverFS: typeof ServerFS) {
@@ -134,38 +173,41 @@ function overlay(serverFS: typeof ServerFS) {
         });
         const named = (file: boolean) => [...new Set([
             ...listed.filter(({ target }) => (file ? target?.isFile() : target?.isDirectory()) === true).map(({ name }) => name),
-            ...added.values().filter(name => generated.has(join(directory, name)) === file),
+            ...added.values().filter(name => generated.has(pathKey(join(directory, name))) === file),
         ])];
         return { files: named(true), directories: named(false), symlinks: listed.filter(({ symbolic, target }) => symbolic && target !== undefined).map(({ name }) => name) };
     };
     const generate = (files: Iterable<string>) => {
-        for (const file of files) {
-            generated.add(file);
+        for (const raw of files) {
+            const file = resolve(raw);
+            generated.add(pathKey(file));
             for (let child = file, parent = dirname(child); parent !== child; [child, parent] = [parent, dirname(parent)]) {
-                folders.getOrInsertComputed(parent, () => new Set()).add(basename(child));
+                folders.getOrInsertComputed(pathKey(parent), () => new Set()).add(basename(child));
             }
         }
     };
     const fs: FileSystemCallbacks = {
-        directoryExists: directory => folders.has(directory) || os,
-        fileExists: file => generated.has(file) || os,
-        readFile: file => generated.has(file) ? "export {};" : os,
+        directoryExists: directory => folders.has(pathKey(directory)) || os,
+        fileExists: file => generated.has(pathKey(file)) || os,
+        readFile: file => generated.has(pathKey(file)) ? "export {};" : os,
         getAccessibleEntries: directory => {
-            const added = folders.get(directory);
-            return added === undefined ? os : entries(directory, added);
+            const normalized = resolve(directory);
+            const added = folders.get(pathKey(normalized));
+            return added === undefined ? os : entries(normalized, added);
         },
         realpath: os, stat: os, writeFile: serverFS.noop, removeFile: serverFS.noop,
     };
-    return { generated, generate, fs };
+    return { generate, fs };
 }
 
 function compiler(entry: string, session: DisposableStack): Compiler {
     const load = createRequire(entry);
     const { API, formatDiagnostics } = load("typescript/sync") as typeof import("typescript/sync");
-    const { generated, generate, fs } = overlay((load("typescript/fs") as typeof import("typescript/fs")).serverFS);
+    const { generate, fs } = overlay((load("typescript/fs") as typeof import("typescript/fs")).serverFS);
     const api = session.use(new API({ cwd: cwd(), fs }));
     const configs = new Map<string, Config | ProjectError>();
-    const compiled = new Map<string, ReadonlySet<string>>();
+    const rootFiles = new Map<string, ReadonlySet<string>>();
+    const programFiles = new Map<string, ReadonlySet<string>>();
     const read = (wanted: readonly string[]) => {
         const parses = api.batch(...wanted.map(function* (config) {
             const { error } = yield* api.readConfigFile.gen(config);
@@ -174,12 +216,24 @@ function compiler(entry: string, session: DisposableStack): Compiler {
         for (const { config, error, parsed } of parses) {
             const faults = [...error === undefined ? [] : [error], ...parsed?.errors ?? []].filter(fault => fault.code !== 18003);
             configs.set(config, parsed === undefined || faults.length > 0 ? new ProjectError(config, "is refused by TypeScript: " + formatDiagnostics(faults, api)) : {
-                rootDir: parsed.options.rootDir,
+                rootDir: parsed.options.rootDir === undefined ? undefined : resolve(dirname(config), parsed.options.rootDir),
                 raw: parsed.raw,
-                references: (parsed.projectReferences ?? []).map(({ path }) => resolve(dirname(config), path)).map(path => path.endsWith(".json") ? path : join(path, "tsconfig.json")),
-                listed: configPaths(parsed.raw, "files").length > 0 ? parsed.fileNames : [],
+                references: (parsed.projectReferences ?? []).map(({ path }) => referencePath(path)),
             });
         }
+    };
+    const compiles = (config: string, file: string): boolean => {
+        const target = resolve(file);
+        const key = pathKey(target);
+        const roots = rootFiles.getOrInsertComputed(config, () => new Set(api.parseConfigFile(config).fileNames.map(name => pathKey(name))));
+        if (roots.has(key)) return true;
+        if (roots.size === 0) return false;
+        const members = programFiles.getOrInsertComputed(config, () => {
+            const snapshot = session.use(api.createSnapshot({ openProjects: [config] }));
+            const names = snapshot.getConfiguredProject(config)?.program.getSourceFileNames() ?? [];
+            return new Set(names.map(name => pathKey(name)));
+        });
+        return members.has(key) || (existsSync(target) && members.has(pathKey(realpathSync(target))));
     };
     return {
         generate,
@@ -191,7 +245,7 @@ function compiler(entry: string, session: DisposableStack): Compiler {
                 return held === undefined ? [] : [[config, held] as const];
             });
         },
-        compiles: (config, file) => compiled.getOrInsertComputed(config, () => generated.intersection(new Set<string>(api.parseConfigFile(config).fileNames))).has(file),
+        compiles,
     };
 }
 
@@ -208,17 +262,15 @@ function evaluate(requests: readonly Request[], compilerRoot: string): readonly 
     using session = new DisposableStack();
     const compilers = new Map<string, Compiler>();
     return requests.map(request => answer(() => {
-        const { configs } = request;
+        const { configs, file, javascript } = request;
         const folder = resolve(request.folder);
-        const javascript = configs.every(config => basename(config) === "jsconfig.json");
-        const file = javascript ? "zirbana/resources.js" : "zirbana/resources.ts";
         const entry = find(folder, "typescript/sync") ?? find(compilerRoot, "typescript/sync");
         if (entry === undefined) throw new ProjectError(folder, "no TypeScript compiler is installed to evaluate " + configs.join(", "), true);
-        const opened = compilers.getOrInsertComputed(entry + file, () => compiler(entry, session));
+        const opened = compilers.getOrInsertComputed(entry + "\0" + file, () => compiler(entry, session));
         const loaded = projects({ folder, configs }, opened, javascript);
         const resource = (root: string) => join(root, file);
         opened.generate([folder, ...loaded.values().flatMap(({ candidates }) => candidates)].map(root => resource(root)));
-        return () => ({ path: placement(folder, loaded, opened, resource), javascript });
+        return () => ({ root: placement(folder, loaded, opened, resource) });
     })).map(prepared => "ok" in prepared ? answer(prepared.ok) : prepared);
 }
 

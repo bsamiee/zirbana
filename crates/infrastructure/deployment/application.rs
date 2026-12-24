@@ -1,4 +1,3 @@
-use core::future::ready;
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +16,6 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
-use zirbana_configuration::GeneratedFile;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::scheduling::Applications;
@@ -73,7 +71,7 @@ pub(crate) struct Runtime<'deployment> {
 
 pub(crate) async fn launched(
     (docker, daemon, project): (&Docker, &Daemon, &Project),
-    (document, located): (&Document, &[(&App, GeneratedFile)]),
+    (document, input): (&Document, Option<&image::BuildInput>),
     host: &Host,
     instances: &[Instance],
     record: &Record,
@@ -98,13 +96,12 @@ pub(crate) async fn launched(
     if !document.apps.is_empty() {
         docker.ensure_network(&project.namespace, project.network()).await?;
     }
-    let input = OnceCell::new();
     let image = async |app: &App| {
-        let input = match app.source {
+        let source = match app.source {
             Source::Image(_) => None,
-            Source::Base(_) | Source::Files(_) => Some(input.get_or_try_init(|| image::input(host, ready(Ok(located.to_vec())))).await?),
+            Source::Base(_) | Source::Files(_) => input,
         };
-        Box::pin(image::image((docker, daemon), host, (&document.backend, project), app, input, &plain(app, None), (None, bound))).await
+        Box::pin(image::image((docker, daemon), host, (&document.backend, project), app, source, &plain(app, None), (None, bound))).await
     };
     let (mut started, mut rejected) = (Vec::new(), Vec::new());
     for mut wave in schedule.waves {

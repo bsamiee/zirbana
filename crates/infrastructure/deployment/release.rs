@@ -24,6 +24,7 @@ use zirbana_state::environment::{Claim, DeploymentIdentity, Snapshot};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource, Revision};
 
+use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::application::LaunchFailure;
 use crate::application::configuration::plain;
@@ -32,7 +33,6 @@ use crate::application::image::{self, BuildInput, Runnable};
 use crate::host::Host;
 use crate::inventory::Inventory;
 use crate::record::Deployed;
-use crate::{DeploymentError, configuration};
 
 // --- [RELEASE] -------------------------------------------------------------------------
 
@@ -273,9 +273,9 @@ impl<'definition> Release<'definition> {
     }
 }
 
-pub(crate) async fn capture(document: &Document, host: &Host, runs: &[Run]) -> Result<Option<BuildInput>, DeploymentError> {
+pub(crate) async fn capture(document: &Document, host: &Host, runs: &[Run], bound: NonZero<usize>) -> Result<Option<BuildInput>, DeploymentError> {
     let built = assigned(document, runs).filter(|app| !matches!(app.source, Source::Image(_))).collect::<Vec<_>>();
-    if built.is_empty() { Ok(None) } else { image::input(host, configuration::locate(built, host)).await.map(Some) }
+    if built.is_empty() { Ok(None) } else { image::capture(host, built, bound).await.map(Some) }
 }
 
 fn reusable_seed(state: &Snapshot<Deployed>, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {

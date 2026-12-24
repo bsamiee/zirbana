@@ -86,10 +86,10 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         .ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(document.apps.iter().map(|held| held.id.name().clone()).collect()) })?;
     let settings = crate::application::configuration::settings(app)?;
     let Resources { containers, instances, .. } = local_resources(document)?;
-    crate::configuration::write(&document.backend, [app], host).await?;
+    let bound = processors()?;
+    crate::configuration::write_bounded(&document.backend, [app], host, bound).await?;
     let bindings = Bindings::new(&instances);
     let parts = bindings.needed(app).into_iter().cloned().collect::<Vec<_>>();
-    let bound = processors()?;
     let holding = if parts.is_empty() {
         collect_if_due(&host.home, bound).await;
         Ok(None)

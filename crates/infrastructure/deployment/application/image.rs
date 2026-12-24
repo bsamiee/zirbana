@@ -1,8 +1,10 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io;
-use std::path::Path;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 
+use itertools::Itertools;
+use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
@@ -12,7 +14,7 @@ use zirbana::names::{Key, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
 use zirbana_build::{Application, Ecosystem, ImageBuild, ImageContent, ImageDefinition, WorkingTree, build};
-use zirbana_configuration::GeneratedFile;
+use zirbana_configuration::{ProjectError, SourceTree};
 use zirbana_docker::images::{Image, ImageReference};
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_registry::{Client, PinnedImage};
@@ -32,6 +34,14 @@ pub(crate) struct BuildInput {
 }
 
 impl BuildInput {
+    pub(crate) async fn write(&self, host: &Host, apps: &[App]) -> io::Result<Vec<PathBuf>> {
+        let files = apps.iter().filter_map(|app| {
+            let (path, text) = self.generated.get(&app.id)?;
+            Some((app.id.name(), Path::new(path), text.clone()))
+        });
+        SourceTree::new(&host.root).write_rendered(files).await
+    }
+
     pub(crate) fn identity(&self) -> (String, &Path, &BTreeMap<Id<{ Kind::App }>, (String, String)>) {
         let (tree, prefix) = self.working.identity();
         (tree.to_string(), prefix, &self.generated)
@@ -54,15 +64,64 @@ pub(crate) fn registry_client(config: Option<&SecretString>) -> Result<Client, D
 
 pub(crate) fn evaluator(home: EngineHome<'_>) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE) }
 
-pub(crate) async fn input<'app>(host: &Host, located: impl Future<Output = Result<Vec<(&'app App, GeneratedFile)>, DeploymentError>>) -> Result<BuildInput, DeploymentError> {
+pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'app App>, bound: NonZero<usize>) -> Result<BuildInput, DeploymentError> {
+    let apps = apps.into_iter().collect::<Vec<_>>();
     let home = EngineHome::User(&host.home);
     let snapshots = home.path(Location::Directory(Directory::Snapshots));
-    let (working, located) = tokio::join!(WorkingTree::capture(&snapshots, &host.root), located);
-    let generated = located?.into_iter().map(|(app, file)| {
-        let path = file.path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidFilename, file.path.display().to_string()))?;
+    let working = WorkingTree::capture(&snapshots, &host.root).await?;
+    let projects = apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect();
+    let view = working.checkout(projects).await?;
+    let view_root = fs_err::tokio::canonicalize(view.path()).await?;
+    let canonical_root = fs_err::tokio::canonicalize(&host.root).await?;
+    let packages = apps.iter().filter_map(|app| match app.source.base() {
+        Some(Base::Node(package)) => Some(package.folder.as_path()),
+        _ => None,
+    });
+    for directory in packages.flat_map(Path::ancestors).unique() {
+        let folder = view_root.join(directory);
+        let modules = directory.join("node_modules");
+        let installed = canonical_root.join(&modules);
+        let destination = view_root.join(&modules);
+        if fs_err::tokio::canonicalize(&folder).await.is_ok_and(|target| target.starts_with(&view_root))
+            && fs_err::tokio::metadata(&installed).await.is_ok_and(|held| held.is_dir())
+            && matches!(fs_err::tokio::symlink_metadata(&destination).await, Err(absent) if absent.kind() == ErrorKind::NotFound)
+        {
+            fs_err::tokio::symlink(&installed, &destination).await?;
+        }
+    }
+    let located = crate::configuration::source_tree(host, &view_root, bound)
+        .locate_all(apps)
+        .await
+        .map_err(|errors| DeploymentError::Resources(errors.into_nonempty_iter().map(|(name, error)| (name, rewrite_error(error, &view_root, &canonical_root))).collect()))?;
+    drop(view);
+    let generated = located.iter().map(|(app, file)| {
+        let path = file.path.to_str().ok_or_else(|| io::Error::new(ErrorKind::InvalidFilename, file.path.display().to_string()))?;
         Ok((app.id.clone(), (path.to_owned(), file.render(app))))
     });
-    Ok(BuildInput { working: working?, generated: generated.collect::<io::Result<_>>()?, evaluator: evaluator(home) })
+    Ok(BuildInput { working, generated: generated.collect::<io::Result<_>>()?, evaluator: evaluator(home) })
+}
+
+fn rewrite_path(path: PathBuf, from: &Path, to: &Path) -> PathBuf {
+    match path.strip_prefix(from) {
+        Ok(rest) => to.join(rest),
+        Err(_) => path,
+    }
+}
+
+fn rewrite_text(text: String, from: &Path, to: &Path) -> String {
+    match (from.to_str(), to.to_str()) {
+        (Some(from), Some(to)) => text.replace(from, to),
+        _ => text,
+    }
+}
+
+fn rewrite_error(error: ProjectError, from: &Path, to: &Path) -> ProjectError {
+    match error {
+        ProjectError::Refused { project, reason } => ProjectError::Refused { project: rewrite_path(project, from, to), reason: rewrite_text(reason, from, to) },
+        ProjectError::Unavailable { tool, project, reason } => ProjectError::Unavailable { tool, project: rewrite_path(project, from, to), reason: rewrite_text(reason, from, to) },
+        ProjectError::Taken { target, holder } => ProjectError::Taken { target: rewrite_path(target, from, to), holder: rewrite_text(holder, from, to) },
+        ProjectError::Unread { project, source } => ProjectError::Unread { project: rewrite_path(project, from, to), source },
+    }
 }
 
 pub(crate) async fn resident(docker: &Docker, digest: &Digest, platform: &Platform) -> Result<Option<Runnable>, DockerError> {
@@ -72,12 +131,19 @@ pub(crate) async fn resident(docker: &Docker, digest: &Digest, platform: &Platfo
     }
 }
 
+fn ecosystem(base: &Base) -> Ecosystem {
+    match base {
+        Base::Node(Package { folder, .. }) => Ecosystem::Node { folder: folder.to_path_buf() },
+        Base::Python(Package { folder, .. }) => Ecosystem::Python { folder: folder.to_path_buf() },
+        Base::Rust(Crate { folder, bin, .. }) => Ecosystem::Rust { folder: folder.to_path_buf(), binary: bin.clone() },
+        Base::Dotnet(Dotnet { project, .. }) => Ecosystem::Dotnet { project: project.to_path_buf() },
+    }
+}
+
 fn application(project: &Project, base: &Base, arguments: BTreeMap<String, String>) -> Application {
-    let (ecosystem, command, cache) = match base {
-        Base::Node(Package { folder, build, cache, .. }) => (Ecosystem::Node { folder: folder.to_path_buf() }, build, cache),
-        Base::Python(Package { folder, build, cache, .. }) => (Ecosystem::Python { folder: folder.to_path_buf() }, build, cache),
-        Base::Rust(Crate { folder, bin, build, cache, .. }) => (Ecosystem::Rust { folder: folder.to_path_buf(), binary: bin.clone() }, build, cache),
-        Base::Dotnet(Dotnet { project: file, build, cache, .. }) => (Ecosystem::Dotnet { project: file.to_path_buf() }, build, cache),
+    let ecosystem = ecosystem(base);
+    let (command, cache) = match base {
+        Base::Node(Package { build, cache, .. }) | Base::Python(Package { build, cache, .. }) | Base::Rust(Crate { build, cache, .. }) | Base::Dotnet(Dotnet { build, cache, .. }) => (build, cache),
     };
     Application { command: command.clone(), cache: cache.iter().map(|folder| folder.to_path_buf()).collect(), arguments, project: project.name.clone(), ecosystem }
 }
