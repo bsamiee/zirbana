@@ -19,7 +19,7 @@ Planning a selected change refreshes its targets, shared parents and any live de
 
 ## [02]-[STATE]
 
-Address records hold native identity, owner, dependencies, effective fields and protection. Release records name the addresses they cover and the requests that changed them. Journals record request intent, native receipt and result. Each claim appends to its own log, and a conditional write to one head per environment opens, merges and closes the logs. Checkpoints retain open requests and the requests of retained releases.
+Address records hold native identity, owner, dependencies, effective fields and protection. Each record also holds its open request with intent, native receipt and result. Releases name the addresses they cover and keep the values of those addresses. Each claim appends to its own log, and a conditional write to one head per environment opens, merges and closes the logs. Checkpoints keep every value and release until a caller removes it.
 
 | [INDEX] | [STORE]              | [CONDITIONAL_UPDATE]                |
 | :-----: | :------------------- | :---------------------------------- |
@@ -33,7 +33,7 @@ Stores support create-if-absent and compare-and-swap. The first claim on an envi
 
 ## [03]-[CLAIMS_AND_RECOVERY]
 
-Claims protect changed addresses exclusively and their dependencies against incompatible changes. One conditional write claims every address of a change. A holder renews its claim while it runs. The store's clock decides when an abandoned claim gives way, and a takeover closes the log of the previous holder, so its next write is refused. A controller stops dispatching when the claim is lost. Agents reject a stale generation. Provider operations use native preconditions where supported. Outstanding requests remain unresolved across generations until their receipts or the provider's repeat guarantees settle them.
+Claims protect changed addresses exclusively and their dependencies against incompatible changes. One conditional write claims every address of a change. A holder renews its claim while it runs. The store's clock decides when an abandoned claim gives way, and a takeover closes the log of the previous holder, so its next write is refused. A holder reads the head after each write, so a program that slept past a takeover learns of it before acting on the write. A controller stops dispatching when the claim is lost. Agents reject a stale generation. Provider operations use native preconditions where supported. Outstanding requests remain unresolved across generations until their receipts or the provider's repeat guarantees settle them.
 
 | [INDEX] | [INTERRUPTION]        | [RECOVERY_EVIDENCE]                          |
 | :-----: | :-------------------- | :------------------------------------------- |

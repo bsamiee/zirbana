@@ -2,15 +2,12 @@ use core::assert_matches;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
-use jiff::Timestamp;
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use secrecy::ExposeSecret;
-use serde_json::json;
-use zirbana_state::records::Intent;
-use zirbana_state::{Environments, Files, StateFailure, StateKey};
+use zirbana_state::{Environment, Files, Scope, StateFailure, StateKey};
 
-use crate::{Reply, Services, holder, over, writing};
+use crate::{Claim, held, holder, over};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -18,24 +15,26 @@ use crate::{Reply, Services, holder, over, writing};
 async fn state_moves_with_one_active_store() -> Result<(), Box<dyn core::error::Error>> {
     let (folder, memory) = (tempfile::tempdir()?, Arc::new(InMemory::new()));
     let laptop = over(Files::new(folder.path().to_owned()));
-    let team = Environments { key: Some(Arc::new(StateKey::generate().expose_secret().parse()?)), ..over(Arc::clone(&memory)) };
-    let claim = laptop.claim::<Services>("production", writing("web"), &holder("ann")).await?;
-    let open = claim.intend("web".into(), "create".into(), Intent::new(json!(1)), (), Timestamp::UNIX_EPOCH).await?;
-    assert_matches!(laptop.transfer::<Services>("production", &team, &holder("bob")).await, Err(StateFailure::Held { .. }));
+    let team = Environment { key: Some(Arc::new(StateKey::generate().expose_secret().parse()?)), ..over(Arc::clone(&memory)) };
+    let moving = async |from: &Environment, to: &Environment| from.transfer::<String, String>(to, &holder("bob")).await;
+    let claim: Claim = laptop.claim(Scope::write(["web"]), &holder("ann")).await?;
+    claim.set("web".into(), Some("w1".into())).await?;
+    assert_matches!(moving(&laptop, &team).await, Err(StateFailure::Held { .. }));
     claim.release().await?;
-    let paused = laptop.claim::<Services>("production", writing("api"), &holder("eve")).await?;
-    laptop.take_over::<Services>("production", ["api".to_owned()]).await?;
-    laptop.transfer::<Services>("production", &team, &holder("bob")).await?;
+    let paused: Claim = laptop.claim(Scope::write(["api"]), &holder("eve")).await?;
+    laptop.take_over(&Scope::everything()).await?;
+    moving(&laptop, &team).await?;
     assert_matches!(paused.require_current().await, Err(StateFailure::Ended { .. }), "a move keeps an earlier holder fenced");
-    assert_matches!(laptop.claim::<Services>("production", writing("web"), &holder("ann")).await, Err(StateFailure::Moved { to, .. }) if to.contains("InMemory"));
-    let moved = team.claim::<Services>("production", writing("web"), &holder("ann")).await?;
-    moved.receive(open, Reply::Accepted("w1".into())).await?;
-    let next = moved.state().latest(&"web".into()).map(|request| (request.id, request.receipts.len()));
-    assert_eq!(next, Some((open, 1)), "an open request keeps its identity in the new store");
+    assert_matches!(laptop.claim::<String, String>(Scope::write(["web"]), &holder("ann")).await, Err(StateFailure::Moved { to, .. }) if to.contains("InMemory"));
+    let moved: Claim = team.claim(Scope::write(["web"]), &holder("ann")).await?;
+    assert_eq!(held(&moved.state()), [("web", "w1")]);
+    moved.set("web".into(), Some("w2".into())).await?;
     moved.release().await?;
-    laptop.transfer::<Services>("production", &team, &holder("bob")).await?;
-    let elsewhere = over(InMemory::new());
-    assert_matches!(laptop.transfer::<Services>("production", &elsewhere, &holder("bob")).await, Err(StateFailure::Moved { .. }));
+    moving(&laptop, &team).await?;
+    assert_matches!(moving(&laptop, &over(InMemory::new())).await, Err(StateFailure::Moved { .. }));
     assert_eq!(memory.list(None).try_collect::<Vec<_>>().await?.len(), 2, "a head and one checkpoint remain after every release");
+    moving(&team, &laptop).await?;
+    assert_matches!(moved.require_current().await, Err(StateFailure::Ended { .. }));
+    assert_eq!(held(&Environment { key: team.key, ..laptop }.inspect().await?.state), [("web", "w2")], "state can move back");
     Ok(())
 }

@@ -105,13 +105,13 @@ impl<A: Address, V: Value> Snapshot<A, V> {
     #[must_use]
     pub fn within(&self, scope: &Scope) -> Self {
         let values = self.values.iter().filter(|(address, _)| scope.covers(address)).map(|(address, value)| (address.clone(), Arc::clone(value))).collect();
-        let releases = self.releases.iter().filter(|release| release.addresses.iter().any(|address| scope.meets(address))).cloned().collect();
+        let releases = self.releases.iter().filter(|release| scope.contested(&Scope::write(&release.addresses)).is_some()).cloned().collect();
         Self { values, releases }
     }
 
     pub(crate) fn replay(changes: impl IntoIterator<Item = Change<A, V>>) -> Self {
         changes.into_iter().fold(Self::default(), |mut state, change| {
-            state.apply(change);
+            state.apply(&change);
             state
         })
     }
@@ -121,12 +121,12 @@ impl<A: Address, V: Value> Snapshot<A, V> {
         values.chain(self.releases.iter().cloned().map(Change::Released)).collect()
     }
 
-    fn apply(&mut self, change: Change<A, V>) {
+    fn apply(&mut self, change: &Change<A, V>) {
         match change {
-            Change::Set(address, Some(value)) => self.values.insert_mut(address, value),
-            Change::Set(address, None) => _ = self.values.remove_mut(&address),
-            Change::Released(release) => self.releases.push_back_mut(release),
-            Change::Forgotten(revision) => self.releases = self.releases.iter().filter(|release| release.revision != revision).cloned().collect(),
+            Change::Set(address, Some(value)) => self.values.insert_mut(address.clone(), Arc::clone(value)),
+            Change::Set(address, None) => _ = self.values.remove_mut(address),
+            Change::Released(release) => self.releases.push_back_mut(Arc::clone(release)),
+            Change::Forgotten(revision) => self.releases = self.releases.iter().filter(|release| release.revision != *revision).cloned().collect(),
         }
     }
 }
@@ -139,16 +139,6 @@ pub(crate) enum Change<A, V> {
     Set(A, Option<Arc<V>>),
     Released(Arc<Release<A, V>>),
     Forgotten(Revision),
-}
-
-impl<A: Clone, V> Clone for Change<A, V> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Set(address, value) => Self::Set(address.clone(), value.clone()),
-            Self::Released(release) => Self::Released(Arc::clone(release)),
-            Self::Forgotten(revision) => Self::Forgotten(*revision),
-        }
-    }
 }
 
 #[derive(Debug, derive_more::Deref)]
@@ -195,11 +185,11 @@ impl<A: Address, V: Value> Draft<'_, A, V> {
     fn require<'address>(&self, addresses: impl IntoIterator<Item = &'address A>) -> Result<(), StateFailure>
     where A: 'address {
         let outside = addresses.into_iter().find(|address| !within(&self.scope.write, address));
-        outside.map_or(Ok(()), |address| Err(StateFailure::Unclaimed { address: address.to_string() }))
+        outside.map_or(Ok(()), |address| Err(StateFailure::conflict(address, "is outside the claimed addresses")))
     }
 
     fn record(&mut self, change: Change<A, V>) {
-        self.state.apply(change.clone());
+        self.state.apply(&change);
         self.changes.push(change);
     }
 }

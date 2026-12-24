@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use object_store::path::Path;
@@ -11,8 +11,8 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, LOCAL};
 use zirbana_docker::Project;
-use zirbana_state::records::{self, Fingerprint, Intent, Revision};
-use zirbana_state::{Environments, Files, Holder, Model, Scope, StateFailure, StateKey, Store};
+use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_state::{Environment, Files, Holder, Scope, StateFailure, StateKey, Store};
 
 use crate::host::Host;
 use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
@@ -67,7 +67,7 @@ impl Snapshot {
 
     pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> {
         let key = self.release_key.get_or_insert_with(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()).into());
-        Ok(Fingerprint::keyed(key.expose_secret().as_bytes(), inputs)?)
+        Ok(Fingerprint::of(&(key.expose_secret(), inputs))?)
     }
 
     #[must_use]
@@ -144,68 +144,43 @@ impl Snapshot {
 
 // --- [CLAIMS]
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Deployments;
-
-impl Model for Deployments {
-    type Account = ();
-    type Action = OperationAction;
-    type Address = OperationTarget;
-    type Basis = ();
-    type Inputs = ();
-    type Outputs = Snapshot;
-    type Receipt = NativeReceipt;
-
-    fn contains(parent: &OperationTarget, child: &OperationTarget) -> bool { *parent == OperationTarget::Release || parent == child }
-}
-
 #[derive(Debug, Clone)]
-pub struct ClaimStore(Environments);
+pub struct ClaimStore(Environment);
 
 impl ClaimStore {
     pub fn new(store: impl Store + 'static, backend: &Name, key: Option<StateKey>) -> Self {
-        Self(Environments { store: Arc::new(store), prefix: Path::from(backend.as_ref()), key: key.map(Arc::new), .. })
+        Self(Environment { store: Arc::new(store), root: Path::from(backend.as_ref()), key: key.map(Arc::new), .. })
     }
 
     pub(crate) fn checkout(host: &Host, project: &Project, backend: &Name) -> Self { Self::new(Files::new(host.records(project)), backend, None) }
 
-    pub async fn read(&self, environment: &Name) -> Result<Snapshot, StateFailure> { Ok(joined(&self.0.read::<Deployments>(environment.as_ref()).await?)) }
+    pub async fn read(&self, environment: &Name) -> Result<Snapshot, StateFailure> { Ok(self.inspect(environment).await?.0.unwrap_or_default()) }
 
     pub async fn inspect(&self, environment: &Name) -> Result<(Option<Snapshot>, Option<Holder>), StateFailure> {
-        let Some(held) = self.0.inspect::<Deployments>(environment.as_ref()).await? else { return Ok((None, None)) };
-        let recorded = held.state.records().next().is_some().then(|| joined(&held.state));
-        Ok((recorded, held.claims.into_iter().next().map(|(holder, _)| holder)))
+        let held = self.environment(environment).inspect().await?;
+        Ok(((!held.state.is_empty()).then(|| joined(&held.state)), held.claims.into_iter().next().map(|(holder, _)| holder)))
     }
 
     pub async fn open(&self, environment: &Name, holder: &Holder) -> Result<Claim, StateFailure> {
-        let held = self.0.claim(environment.as_ref(), Scope::write([OperationTarget::Release]), holder).await?;
-        let state = held.state();
-        Ok(Claim { environment: environment.clone(), held, view: Mutex::new((Arc::new(joined(&state)), state)) })
+        let held = self.environment(environment).claim(Scope::everything(), holder).await?;
+        Ok(Claim { environment: environment.clone(), held })
     }
 
-    pub async fn unlock(&self, environment: &Name) -> Result<Option<Holder>, StateFailure> {
-        Ok(self.0.take_over::<Deployments>(environment.as_ref(), [OperationTarget::Release]).await?.into_iter().next())
-    }
+    pub async fn unlock(&self, environment: &Name) -> Result<Option<Holder>, StateFailure> { Ok(self.environment(environment).take_over(&Scope::everything()).await?.into_iter().next()) }
+
+    fn environment(&self, name: &Name) -> Environment { Environment { root: self.0.root.clone().join(name.as_ref()), ..self.0.clone() } }
 }
 
 #[derive(Debug)]
 #[must_use]
 pub struct Claim {
     environment: Name,
-    held: zirbana_state::Claim<Deployments>,
-    view: Mutex<(Arc<Snapshot>, Arc<zirbana_state::Snapshot<Deployments>>)>,
+    held: zirbana_state::Claim<OperationTarget, Snapshot>,
 }
 
 impl Claim {
     #[must_use]
-    pub fn state(&self) -> Arc<Snapshot> {
-        let current = self.held.state();
-        let mut view = self.view.lock().unwrap_or_else(PoisonError::into_inner);
-        if !Arc::ptr_eq(&view.1, &current) {
-            *view = (Arc::new(joined(&current)), current);
-        }
-        Arc::clone(&view.0)
-    }
+    pub fn state(&self) -> Arc<Snapshot> { Arc::new(joined(&self.held.state())) }
 
     pub async fn update<T, E>(&self, change: impl FnOnce(&mut Snapshot) -> Result<T, E>) -> Result<T, E>
     where E: From<StateFailure> {
@@ -213,10 +188,9 @@ impl Claim {
             .update(|state| {
                 let mut draft = joined(state);
                 let output = change(&mut draft)?;
-                let parts = draft.split();
-                let held = state.clone();
-                held.records().filter(|(target, _)| !parts.contains_key(target)).try_for_each(|(target, _)| state.set(target.clone(), None))?;
-                parts.into_iter().try_for_each(|(target, outputs)| state.set(target, Some(records::Record { intent: Intent::new(()), request: None, receipt: None, outputs })))?;
+                let (parts, held) = (draft.split(), zirbana_state::Snapshot::clone(state));
+                held.iter().filter(|(target, _)| !parts.contains_key(target)).try_for_each(|(target, _)| state.set(target.clone(), None))?;
+                parts.into_iter().try_for_each(|(target, part)| state.set(target, Some(part)))?;
                 Ok(output)
             })
             .await
@@ -252,7 +226,11 @@ impl Claim {
 
     pub async fn release_after<T, E>(self, outcome: Result<T, E>, combine: impl FnOnce(E, StateFailure) -> E) -> Result<T, E>
     where E: From<StateFailure> {
-        self.held.release_after(outcome, combine).await
+        match (outcome, self.held.release().await) {
+            (Err(source), Err(release)) => Err(combine(source, release)),
+            (Ok(_), Err(release)) => Err(release.into()),
+            (outcome, Ok(())) => outcome,
+        }
     }
 }
 
@@ -262,4 +240,4 @@ pub(crate) async fn local_services(host: &Host, project: &Project, backend: &Nam
     Ok(ClaimStore::checkout(host, project, backend).read(&literal!(Name, LOCAL)).await?.contents.record)
 }
 
-fn joined(state: &zirbana_state::Snapshot<Deployments>) -> Snapshot { state.records().fold(Snapshot::default(), |held, (_, record)| held.with(record.outputs.clone())) }
+fn joined(state: &zirbana_state::Snapshot<OperationTarget, Snapshot>) -> Snapshot { state.iter().fold(Snapshot::default(), |held, (_, part)| held.with(part.clone())) }

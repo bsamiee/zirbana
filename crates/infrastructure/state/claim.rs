@@ -46,11 +46,6 @@ impl Scope {
     #[must_use]
     pub fn covers(&self, address: &impl Display) -> bool { [&self.write, &self.read].into_iter().any(|held| within(held, address)) }
 
-    pub(crate) fn meets(&self, address: &impl Display) -> bool {
-        let address = BTreeSet::from([address.to_string()]);
-        [&self.write, &self.read].into_iter().any(|held| overlap(held, &address).is_some())
-    }
-
     pub(crate) fn contested<'scope>(&'scope self, other: &'scope Self) -> Option<&'scope str> {
         [(&self.write, &other.write), (&self.write, &other.read), (&self.read, &other.write)].into_iter().find_map(|(ours, theirs)| overlap(ours, theirs))
     }
@@ -71,6 +66,7 @@ pub struct Claim<A, V> {
 #[derive(Debug)]
 struct Log<A, V> {
     next: u64,
+    is_released: bool,
     unanswered: Option<(Bytes, Snapshot<A, V>)>,
 }
 
@@ -79,7 +75,7 @@ struct Log<A, V> {
 impl<A: Address, V: Value> Claim<A, V> {
     pub(crate) fn new(environment: Environment, id: Uuid, scope: Scope, (state, seal): (&Snapshot<A, V>, Seal), presence: Box<dyn Any + Send + Sync>) -> Self {
         let state = watch::Sender::new(state.within(&scope));
-        Self { environment, id, scope, seal, state, log: Mutex::new(Log { next: 1, unanswered: None }), _presence: presence }
+        Self { environment, id, scope, seal, state, log: Mutex::new(Log { next: 1, is_released: false, unanswered: None }), _presence: presence }
     }
 
     #[must_use]
@@ -91,6 +87,7 @@ impl<A: Address, V: Value> Claim<A, V> {
     where E: From<StateFailure> {
         let output = {
             let mut log = self.log.lock().await;
+            (!log.is_released).ok_or_else(|| self.environment.ended())?;
             self.append(&mut log).await?;
             let mut draft = Draft { state: self.state(), changes: Vec::new(), scope: &self.scope };
             let output = change(&mut draft)?;
@@ -125,6 +122,7 @@ impl<A: Address, V: Value> Claim<A, V> {
     pub(crate) async fn fold(&self, readers: Option<&Readers>) -> Result<bool, StateFailure> {
         let mut log = self.log.lock().await;
         self.append(&mut log).await?;
+        log.is_released = true;
         self.environment.fold::<A, V>(self.id, readers).await
     }
 
@@ -132,7 +130,8 @@ impl<A: Address, V: Value> Claim<A, V> {
         let Some((entry, state)) = &log.unanswered else { return Ok(()) };
         put(&*self.environment.store, &self.environment.entry(self.id, log.next), None, entry).await?.ok_or_else(|| self.environment.ended())?;
         self.state.send_replace(state.clone());
-        *log = Log { next: log.next + 1, unanswered: None };
+        log.next += 1;
+        log.unanswered = None;
         Ok(())
     }
 }

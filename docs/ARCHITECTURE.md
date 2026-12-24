@@ -31,7 +31,7 @@ Direct `apply` plans from current inputs. A [saved deployment](../crates/infrast
 
 ## [03]-[INTERRUPTION_AND_OWNERSHIP]
 
-[State](../crates/infrastructure/state/) claims addresses, appends requests and keeps one record per address over any store with conditional writes. Holders of unrelated addresses write at the same time. Deployment claims the whole environment and stores its own operation journal in those records. A saved plan compares its basis to the snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
+[State](../crates/infrastructure/state/) claims addresses and keeps one value per address over any store with conditional writes. Holders of unrelated addresses write at the same time. It does not interpret values, so requests and their receipts belong to its callers. Deployment claims the whole environment and stores its own operation journal in those values. A saved plan compares its basis to the snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
 
 Deployment's [provisioning](../crates/infrastructure/deployment/provisioning.rs) records a request before dispatch. Its private `Resource` trait identifies an observed object. The caller supplies the read, completion predicate, submission and status operations. Each implementation determines which identifiers survive replacement, which requests can be retried and how a lost reply can be recovered.
 

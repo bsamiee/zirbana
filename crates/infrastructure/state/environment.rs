@@ -1,5 +1,7 @@
 use core::any::Any;
 use core::fmt::{self, Display};
+use core::future::ready;
+use core::iter;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -27,7 +29,7 @@ const CLOSED: Bytes = Bytes::from_static(b"closed");
 
 const HELD: &str = "held";
 
-const READS: usize = 32;
+const REQUESTS: usize = 32;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -55,6 +57,7 @@ pub struct Inspection<A, V> {
 pub(crate) struct Head {
     generation: u64,
     standing: Standing,
+    transfer: Option<Uuid>,
     claims: Vec<Claimed>,
     checkpoint: Uuid,
     vault: Option<Vault>,
@@ -68,8 +71,8 @@ impl Head {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 enum Standing {
     Active,
-    Arriving { from: String, transfer: Uuid },
-    Moved { to: String, transfer: Uuid },
+    Arriving { from: String },
+    Moved { to: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,19 +109,19 @@ impl Environment {
     }
 
     async fn load<A: Address, V: Value>(&self, included: impl Fn(&Claimed) -> bool) -> Result<Option<Loaded<A, V>>, StateFailure> {
-        let mut missed = None;
+        let (mut read, mut missed) = (BTreeMap::new(), None);
         while let Some((version, head)) = self.open().await? {
             self.active(&head)?;
             let seal = Seal::of(head.vault.as_ref(), self.key.as_deref())?;
-            let mut keys = vec![self.checkpoint(head.checkpoint)];
-            for held in head.claims.iter().filter(|held| included(held)) {
-                keys.extend((1..=self.entries(held.id).await?).map(|step| self.entry(held.id, step)));
-            }
-            let is_folded = keys.len() == 1;
-            let read = keys.into_iter().map(|key| self.changes(key, &seal));
-            let changes = stream::iter(read).buffered(READS).try_collect::<Vec<_>>().await?;
-            if let Some(changes) = changes.into_iter().collect::<Option<Vec<_>>>() {
-                return Ok(Some(Loaded { version, head, seal, state: Snapshot::replay(changes.into_iter().flatten()), is_folded }));
+            let logs = head.claims.iter().filter(|held| included(held)).map(async |held| Ok::<_, StateFailure>((1..=self.entries(held.id).await?).map(|step| self.entry(held.id, step))));
+            let logs = join_all(logs).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let entries = logs.into_iter().flatten().collect::<Vec<_>>();
+            let unread = entries.iter().filter(|key| !read.contains_key(*key)).cloned().collect::<Vec<_>>();
+            let found = stream::iter(unread).map(|key| self.changes(key, &seal)).buffer_unordered(REQUESTS).try_collect::<Vec<_>>().await?;
+            read.extend(found.into_iter().flatten());
+            let checkpoint = self.changes(self.checkpoint(head.checkpoint), &seal).await?.map(|(_, changes)| changes);
+            if let Some(changes) = iter::once(checkpoint).chain(entries.iter().map(|key| read.remove(key))).collect::<Option<Vec<_>>>() {
+                return Ok(Some(Loaded { version, head, seal, state: Snapshot::replay(changes.into_iter().flatten()), is_folded: entries.is_empty() }));
             }
             (missed.as_ref() != Some(&version)).ok_or_else(|| StateFailure::unread(&*self.store, &self.head(), "a record it names is missing"))?;
             missed = Some(version);
@@ -132,12 +135,10 @@ impl Environment {
         Ok(steps.into_iter().zip(1..).take_while(|(step, expected)| step == expected).map(|(step, _)| step).last().unwrap_or(0))
     }
 
-    async fn changes<A: Address, V: Value>(&self, key: Path, seal: &Seal) -> Result<Option<Vec<Change<A, V>>>, StateFailure> {
-        match self.store.read(&key).await? {
-            Some(found) if found.bytes == CLOSED => Ok(Some(Vec::new())),
-            Some(found) => decode(&*self.store, &key, &seal.open(&key, &found.bytes)?).map(Some),
-            None => Ok(None),
-        }
+    async fn changes<A: Address, V: Value>(&self, key: Path, seal: &Seal) -> Result<Option<(Path, Vec<Change<A, V>>)>, StateFailure> {
+        let Some(found) = self.store.read(&key).await? else { return Ok(None) };
+        let changes = if found.bytes == CLOSED { Vec::new() } else { decode(&*self.store, &key, &seal.open(&key, &found.bytes)?)? };
+        Ok(Some((key, changes)))
     }
 
     pub(crate) async fn open(&self) -> Result<Option<(UpdateVersion, Head)>, StateFailure> {
@@ -164,11 +165,11 @@ impl Environment {
         }
     }
 
-    pub async fn take_over(&self, addresses: impl IntoIterator<Item: Display>) -> Result<Vec<Holder>, StateFailure> {
-        let (scope, mut ended) = (Scope::write(addresses), BTreeMap::new());
+    pub async fn take_over(&self, scope: &Scope) -> Result<Vec<Holder>, StateFailure> {
+        let mut ended = BTreeMap::new();
         while let Some((version, mut head)) = self.open().await? {
-            let mut contested = head.claims.iter_mut().filter(|held| !held.ended && scope.contested(&held.scope).is_some()).peekable();
-            if contested.peek().is_none() {
+            let contested = head.claims.iter_mut().filter(|held| !held.ended && scope.contested(&held.scope).is_some()).collect::<Vec<_>>();
+            if contested.is_empty() {
                 break;
             }
             for held in contested {
@@ -213,19 +214,18 @@ impl Environment {
     }
 
     pub(crate) async fn fold<A: Address, V: Value>(&self, claim: Uuid, readers: Option<&Readers>) -> Result<bool, StateFailure> {
-        let fresh = readers.cloned().map(Vault::create).transpose()?;
         let is_done = |held: &Claimed| held.ended || held.id == claim;
         while let Some(Loaded { version, head, seal, state, is_folded }) = self.load::<A, V>(is_done).await? {
             if !head.is_held(claim) {
                 return Ok(false);
             }
-            let (vault, seal) = fresh.as_ref().map_or((head.vault.as_ref(), &seal), |(vault, seal)| (Some(vault), seal));
+            let (vault, seal) = if readers.is_some() { Vault::create(readers.cloned())? } else { (head.vault.clone(), seal) };
             let listed = self.listed().await?;
-            let checkpoint = if is_folded && fresh.is_none() { head.checkpoint } else { self.save(&state, seal).await? };
+            let checkpoint = if is_folded && readers.is_none() { head.checkpoint } else { self.save(&state, &seal).await? };
             let claims = head.claims.iter().filter(|held| !is_done(held)).cloned().collect();
-            let mut next = Head { claims, checkpoint, vault: vault.cloned(), ..head.clone() };
+            let mut next = Head { claims, checkpoint, vault, ..head };
             if self.replace(Some(&version), &mut next).await? {
-                self.sweep(listed, &[&head, &next], claim).await;
+                self.sweep(listed, &next, claim).await;
                 return Ok(true);
             }
         }
@@ -253,50 +253,50 @@ impl Environment {
                     drop(claim.release().await);
                     return Err(refused);
                 },
-            Err(StateFailure::Moved { to: held, .. }) if held == to.to_string() => (),
+            Err(StateFailure::Moved { .. }) => (),
             Err(refused) => return Err(refused),
         }
         self.arrive(to).await
     }
 
     async fn depart<A: Address, V: Value>(&self, claim: &Claim<A, V>, to: &Self) -> Result<(), StateFailure> {
-        let (from, transfer, state) = (self.to_string(), claim.id, claim.state());
+        let (from, transfer, state) = (self.to_string(), Some(claim.id), claim.state());
         let readers = self.open().await?.and_then(|(_, head)| head.vault).map(|vault| vault.readers).or_else(|| to.key.as_deref().map(StateKey::readers).cloned());
-        let (vault, seal) = readers.map(Vault::create).transpose()?.unzip();
+        let (vault, seal) = Vault::create(readers)?;
         to.initialize(None).await?;
         loop {
             let (version, head) = to.open().await?.ok_or_else(|| to.ended())?;
             let is_free = match &head.standing {
-                Standing::Arriving { from: origin, .. } => *origin == from,
+                Standing::Arriving { from: origin } => *origin == from,
                 Standing::Moved { .. } => true,
                 Standing::Active => to.load::<A, V>(|_| true).await?.is_some_and(|held| held.head.claims.iter().all(|held| held.ended) && held.state.is_empty()),
             };
             is_free.ok_or_else(|| StateFailure::conflict(to, "already holds state"))?;
-            let checkpoint = to.save(&state, seal.as_ref().unwrap_or(&Seal::default())).await?;
+            let checkpoint = to.save(&state, &seal).await?;
             claim.require_current().await?;
-            let mut next = Head { standing: Standing::Arriving { from: from.clone(), transfer }, claims: Vec::new(), checkpoint, vault: vault.clone(), ..head };
-            if to.replace(Some(&version), &mut next).await? {
+            if to.replace(Some(&version), &mut Head { standing: Standing::Arriving { from: from.clone() }, transfer, claims: Vec::new(), checkpoint, vault: vault.clone(), ..head }).await? {
                 break;
             }
         }
-        while let Some((version, head)) = self.open().await?.filter(|(_, head)| !matches!(head.standing, Standing::Moved { transfer: moved, .. } if moved == transfer)) {
-            head.is_held(transfer).ok_or_else(|| self.ended())?;
-            self.replace(Some(&version), &mut Head { standing: Standing::Moved { to: to.to_string(), transfer }, claims: Vec::new(), checkpoint: Uuid::nil(), ..head }).await?;
+        while let Some((version, head)) = self.open().await?.filter(|(_, head)| head.transfer != transfer) {
+            head.is_held(claim.id).ok_or_else(|| self.ended())?;
+            self.replace(Some(&version), &mut Head { standing: Standing::Moved { to: to.to_string() }, transfer, claims: Vec::new(), checkpoint: Uuid::nil(), ..head }).await?;
         }
         Ok(())
     }
 
     async fn arrive(&self, to: &Self) -> Result<(), StateFailure> {
-        let moved = async || Ok::<_, StateFailure>(self.open().await?.and_then(|(version, head)| if let Standing::Moved { transfer, .. } = head.standing { Some((version, head, transfer)) } else { None }));
-        let Some((_, _, transfer)) = moved().await? else { return Ok(()) };
-        while let Some((version, head)) = to.open().await?.filter(|(_, head)| matches!(head.standing, Standing::Arriving { transfer: arriving, .. } if arriving == transfer)) {
-            to.replace(Some(&version), &mut Head { standing: Standing::Active, ..head }).await?;
-        }
-        while let Some((version, mut head, _)) = moved().await?.filter(|(_, _, held)| *held == transfer) {
-            let listed = self.listed().await?;
-            if self.replace(Some(&version), &mut head).await? {
-                join_all(listed.iter().map(|key| self.store.remove(key))).await;
-                break;
+        while let Some((version, mut head)) = self.open().await?.filter(|(_, head)| matches!(head.standing, Standing::Moved { .. })) {
+            match to.open().await?.filter(|(_, arrived)| arrived.transfer == head.transfer) {
+                None => return self.active(&head),
+                Some((at, arriving @ Head { standing: Standing::Arriving { .. }, .. })) => _ = to.replace(Some(&at), &mut Head { standing: Standing::Active, ..arriving }).await?,
+                Some(_) => {
+                    let listed = self.listed().await?;
+                    if self.replace(Some(&version), &mut head).await? {
+                        self.discard(listed).await;
+                        break;
+                    }
+                }
             }
         }
         Ok(())
@@ -306,16 +306,16 @@ impl Environment {
 
     async fn initialize(&self, readers: Option<&Readers>) -> Result<(), StateFailure> {
         if self.store.read(&self.head()).await?.is_none() {
-            let (vault, seal) = readers.cloned().map(Vault::create).transpose()?.unzip();
+            let (vault, seal) = Vault::create(readers.cloned())?;
             let checkpoint = Uuid::new_v4();
             let key = self.checkpoint(checkpoint);
-            let empty = seal.unwrap_or_default().seal(&key, b"[]".to_vec())?;
+            let empty = seal.seal(&key, b"[]".to_vec())?;
             let first = put(&*self.store, &key, None, &CLOSED).await?;
             let repeated = put(&*self.store, &key, None, &empty).await?;
             let replaced = put(&*self.store, &key, first.as_ref(), &empty).await?;
             let stale = put(&*self.store, &key, first.as_ref(), &CLOSED).await?;
             matches!((repeated, replaced, stale), (None, Some(_), None)).ok_or_else(|| StateFailure::Unconditional { store: self.store.to_string() })?;
-            self.replace(None, &mut Head { generation: 0, standing: Standing::Active, claims: Vec::new(), checkpoint, vault }).await?;
+            self.replace(None, &mut Head { generation: 0, standing: Standing::Active, transfer: None, claims: Vec::new(), checkpoint, vault }).await?;
         }
         Ok(())
     }
@@ -338,20 +338,22 @@ impl Environment {
         Ok(listed)
     }
 
-    async fn sweep(&self, listed: Vec<Path>, heads: &[&Head], claim: Uuid) {
-        let is_named = |key: &Path| heads.iter().any(|head| *key == self.checkpoint(head.checkpoint) || head.claims.iter().any(|held| key.prefix_matches(&self.log(held.id))));
-        let (checkpoints, logs): (Vec<_>, Vec<_>) = listed.into_iter().filter(|key| !is_named(key)).partition(|key| key.prefix_matches(&self.checkpoints()));
-        let superseded = join_all(checkpoints.iter().map(|key| self.store.remove(key))).await;
-        if superseded.iter().all(Result::is_ok) {
-            join_all(logs.iter().map(async |key| {
-                let mark = key.filename().is_some_and(|name| name == HELD);
-                let owner = key.parts().nth_back(1).and_then(|id| id.as_ref().parse().ok());
-                match owner.filter(|_| mark) {
-                    Some(owner) if !self.is_abandoned(owner, claim).await.unwrap_or(false) => Ok(()),
-                    _ => self.store.remove(key).await,
-                }
-            }))
-            .await;
+    async fn sweep(&self, listed: Vec<Path>, next: &Head, claim: Uuid) {
+        let is_named = |key: &Path| *key == self.checkpoint(next.checkpoint) || next.claims.iter().any(|held| key.prefix_matches(&self.log(held.id)));
+        let owner = |key: &Path| key.parent().filter(|_| key.filename() == Some(HELD))?.filename()?.parse().ok().filter(|owner| *owner != claim);
+        let unused = stream::iter(listed.into_iter().filter(|key| !is_named(key))).filter_map(async |key| match owner(&key) {
+            Some(owner) => self.is_abandoned(owner, claim).await.is_ok_and(|abandoned| abandoned).then_some(key),
+            None => Some(key),
+        });
+        self.discard(unused.collect().await).await;
+    }
+
+    async fn discard(&self, keys: Vec<Path>) {
+        let (checkpoints, logs) = keys.into_iter().partition::<Vec<_>, _>(|key| key.prefix_matches(&self.checkpoints()));
+        let remove =
+            async |batch: Vec<Path>| stream::iter(batch).map(async |key| self.store.remove(&key).await.is_ok()).buffer_unordered(REQUESTS).fold(true, |done, removed| ready(done && removed)).await;
+        if remove(checkpoints).await {
+            remove(logs).await;
         }
     }
 
@@ -403,8 +405,8 @@ impl Environment {
     fn active(&self, head: &Head) -> Result<(), StateFailure> {
         match &head.standing {
             Standing::Active => Ok(()),
-            Standing::Arriving { from, .. } => Err(StateFailure::conflict(self, format_args!("is still arriving from {from}"))),
-            Standing::Moved { to, .. } => Err(StateFailure::Moved { environment: self.name(), to: to.clone() }),
+            Standing::Arriving { from } => Err(StateFailure::conflict(self, format_args!("is still arriving from {from}"))),
+            Standing::Moved { to } => Err(StateFailure::Moved { environment: self.name(), to: to.clone() }),
         }
     }
 
