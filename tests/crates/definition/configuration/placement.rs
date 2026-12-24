@@ -2,6 +2,7 @@ use core::assert_matches;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use futures::future::join_all;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -9,7 +10,7 @@ use zirbana::app::App;
 use zirbana::app::source::Source;
 use zirbana_configuration::{ProjectError, SourceTree, Toolchain};
 
-use super::{DOTNET_FRAMEWORK, Failure, PORTFOLIO, ROOT, dotnet, stated, write_csproj};
+use super::{DOTNET_FRAMEWORK, Failure, Language, PORTFOLIO, ROOT, reader, stated, write_csproj};
 
 const FOLDER: &str = "apps/portfolio";
 const PROJECT: &str = "apps/portfolio/tsconfig.json";
@@ -204,24 +205,28 @@ async fn python_project_refusals_name_the_file_and_wrong_value(#[case] pyproject
     Ok(())
 }
 
-#[rstest]
-#[case::hyphen("my-api.csproj", "", "my_api", "my_api.Resources")]
-#[case::leading_digit("3d.Api.csproj", "", "_3d.Api", "_3d.Api.Resources")]
-#[case::evaluated_reserved_segment("Api.csproj", "<PropertyGroup><RootNamespace>Studio.event</RootNamespace></PropertyGroup>", "Studio.@event", "Studio.event.Resources")]
 #[tokio::test]
-async fn csharp_namespaces_allow_an_app_to_reference_the_binding(#[case] filename: &str, #[case] configuration: &str, #[case] qualified: &str, #[case] runtime: &str) -> Result<(), Failure> {
-    let temp = TempDir::new()?;
-    let root = fs_err::canonicalize(temp.path())?;
-    let project = root.join(filename);
-    write_csproj(&project, "Exe", configuration)?;
-    let (path, source) = generated(&root, json!({"dotnet": {"project": filename}})).await?;
-    assert_eq!(path, Path::new("zirbana/Zirbana.g.cs"), "{filename}");
-    let path = root.join(path);
-    fs_err::create_dir_all(path.with_file_name(""))?;
-    fs_err::write(path, source)?;
-    fs_err::write(root.join("Program.cs"), format!("System.Console.Write(typeof({qualified}.Resources).FullName);"))?;
-    let output = Command::new("dotnet").arg(dotnet(&project)?).output()?;
-    assert_eq!((output.status.code(), output.stdout.as_slice()), (Some(0), runtime.as_bytes()), "{filename}: {}", String::from_utf8_lossy(&output.stderr));
+async fn csharp_namespaces_allow_an_app_to_reference_the_binding() -> Result<(), Failure> {
+    let cases = [
+        ("my-api.csproj", "", "my_api", "my_api.Resources"),
+        ("3d.Api.csproj", "", "_3d.Api", "_3d.Api.Resources"),
+        ("Api.csproj", "<PropertyGroup><RootNamespace>Studio.event</RootNamespace></PropertyGroup>", "Studio.@event", "Studio.event.Resources"),
+    ];
+    let (paths, bindings) = join_all(cases.map(async |(filename, configuration, ..)| {
+        let (_temp, root) = project_tree(&[])?;
+        write_csproj(&root.join(filename), "Exe", configuration)?;
+        generated(&root, json!({"dotnet": {"project": filename}})).await
+    }))
+    .await
+    .into_iter()
+    .collect::<Result<(Vec<_>, Vec<_>), _>>()?;
+    assert_eq!(paths, cases.map(|_| Path::new("zirbana/Zirbana.g.cs")));
+    let main = cases.map(|(_, _, qualified, _)| format!("System.Console.WriteLine(typeof({qualified}.Resources).FullName);")).join("\n");
+    let files = cases.map(|(filename, ..)| format!("{filename}.cs")).into_iter().zip(bindings).chain([("Program.cs".to_owned(), main)]).collect::<Vec<_>>();
+    let (_lock, mut program) = reader("Namespaces", Language::CSharp, &files)?;
+    let output = program.output()?;
+    let names = String::from_utf8(output.stdout)?;
+    assert_eq!((output.status.code(), names.lines().collect::<Vec<_>>()), (Some(0), cases.map(|(_, _, _, runtime)| runtime).to_vec()), "{cases:?}: {}", String::from_utf8_lossy(&output.stderr));
     Ok(())
 }
 

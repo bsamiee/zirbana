@@ -317,36 +317,43 @@ catch (System.InvalidOperationException error)
 }
 return 0;
 ";
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("readers.{language:?}"));
-    fs_err::create_dir_all(folder.join("resources"))?;
-    let held = fs_err::File::create(folder.join("lock"))?;
-    held.lock()?;
     let arms = reads(language).enumerate().filter(|(_, read)| !read.is_empty()).format_with("", |(index, read), out| out(&format_args!("\"{index}\" => {read},\n"))).to_string();
     let portfolio = stated(PORTFOLIO, "portfolio")?;
     let namespaced = |document: &str, app: &str, name: &str| Ok::<_, Failure>(Target::CSharp { namespace: name.to_owned(), library: Library::Embedded }.render(&stated(document, app)?));
-    let (compiler, files, program) = match language {
+    let files = match language {
         Rust => {
             let main = format!("{RUST}\nfn read() -> Result<String, resources::Unset> {{\n    Ok(match std::env::args().nth(1).unwrap_or_default().as_str() {{\n{arms}_ => String::new() }})\n}}\n");
-            ("rustc", vec![("main.rs", main), ("resources/mod.rs", Target::Rust { library: Library::Embedded }.render(&portfolio))], Command::new(folder.join("main")))
+            vec![("main.rs", main), ("resources/mod.rs", Target::Rust { library: Library::Embedded }.render(&portfolio))]
         }
+        _ => vec![
+            ("Program.cs", format!("try\n{{\n    System.Console.Write(args[0] switch {{\n{arms}_ => \"\" }});\n}}{CSHARP}")),
+            ("Resources.g.cs", Target::CSharp { namespace: String::new(), library: Library::Embedded }.render(&portfolio)),
+            ("Storefront.g.cs", namespaced(STOREFRONT, "storefront", "Storefront")?),
+            ("Api.g.cs", namespaced(IDENTITY, "api", "Api")?),
+            ("Web.g.cs", namespaced(IDENTITY, "web", "Web")?),
+            ("Check.cs", CSHARP_IDENTITY.to_owned()),
+        ],
+    };
+    reader(&format!("{language:?}"), language, &files)
+}
+
+fn reader(name: &str, language: Language, files: &[(impl AsRef<str> + serde::Serialize, String)]) -> Result<(fs_err::File, Command), Failure> {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("readers.{name}"));
+    fs_err::create_dir_all(folder.join("resources"))?;
+    let held = fs_err::File::create(folder.join("lock"))?;
+    held.lock()?;
+    let (compiler, program) = match language {
+        Rust => ("rustc", Command::new(folder.join("main"))),
         _ => {
-            let files = vec![
-                ("Program.cs", format!("try\n{{\n    System.Console.Write(args[0] switch {{\n{arms}_ => \"\" }});\n}}{CSHARP}")),
-                ("Resources.g.cs", Target::CSharp { namespace: String::new(), library: Library::Embedded }.render(&portfolio)),
-                ("Storefront.g.cs", namespaced(STOREFRONT, "storefront", "Storefront")?),
-                ("Api.g.cs", namespaced(IDENTITY, "api", "Api")?),
-                ("Web.g.cs", namespaced(IDENTITY, "web", "Web")?),
-                ("Check.cs", CSHARP_IDENTITY.to_owned()),
-            ];
             let mut program = Command::new("dotnet");
             program.arg(folder.join("bin/Debug").join(DOTNET_FRAMEWORK).join("Reader.dll"));
-            ("dotnet", files, program)
+            ("dotnet", program)
         }
     };
     let (stamp, inputs) = (folder.join("inputs.json"), json!([String::from_utf8(Command::new(compiler).arg("--version").output()?.stdout)?, files]).to_string());
     if !fs_err::read_to_string(&stamp).is_ok_and(|compiled| compiled == inputs) {
         fs_err::write(&stamp, "")?;
-        files.iter().try_for_each(|(path, text)| fs_err::write(folder.join(path), text))?;
+        files.iter().try_for_each(|(path, text)| fs_err::write(folder.join(path.as_ref()), text))?;
         match language {
             Rust => passed(Command::new(compiler).args(["--edition", "2024", "-o", "main", "main.rs"]).current_dir(&folder))?,
             _ => {
