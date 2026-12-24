@@ -401,6 +401,7 @@ impl fmt::Display for RetentionReport {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|(subject, age)| writeln!(out, "{subject} · {}", SpanPrinter::new().unsigned_duration_to_string(age))) }
 }
 
+#[async_trait(?Send)]
 impl Request for Retention {
     const NAME: &'static str = "telemetry retention";
     const ABOUT: &'static str = "Show or change how long the observation history keeps each signal and probe checks";
