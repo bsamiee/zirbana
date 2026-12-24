@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::errors::InvalidValue;
-use crate::names::{Domain, Key, Label, Name, Platform, domain_pattern, name_pattern};
-use crate::schema::Annotation;
+use crate::names::{Domain, Key, Label, NAME, Name, Platform, domain};
+use crate::schema::{Annotation, record};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -132,7 +132,7 @@ macro_rules! field {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "Typed resource identifier serialized as `<kind>:<name>`.")]
 #[schemars(with = "String", rename = "Id_{KIND}", transform = Annotation::Kind { word: &KIND.to_string(), part: field!(Self, name) })]
-#[schemars(extend("pattern" = format!("^{KIND}:{}{}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))), name_pattern())))]
+#[schemars(extend("pattern" = format!("^{KIND}:{}{}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))), NAME), "maxLength" = KIND.to_string().len() + 64))]
 #[display("{KIND}:{name}")]
 pub struct Id<const KIND: Kind> {
     name: Name,
@@ -198,7 +198,7 @@ identified!(App, Environment, Machine, Disk, Snapshot, Address, Image, Network, 
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "DNS zone identifier serialized as `zone:<domain>`.")]
-#[schemars(with = "String", extend("pattern" = format!("^zone:{}$", domain_pattern())), transform = Annotation::Kind { word: "zone", part: field!(Self, domain) })]
+#[schemars(with = "String", extend("pattern" = format!("^zone:{}$", domain())), transform = Annotation::Kind { word: "zone", part: field!(Self, domain) })]
 #[display("zone:{domain}")]
 pub struct ZoneId {
     pub domain: Domain,
@@ -258,8 +258,7 @@ impl From<&ProcessReference> for Address {
 
 // --- [RECORDED_OBJECTS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(default)]
+#[record(Default, PartialOrd, Ord)]
 pub struct ResourceOptions {
     #[schemars(description = "Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -269,7 +268,7 @@ pub struct ResourceOptions {
     pub protect: bool = false,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[record(Default, PartialOrd, Ord)]
 #[serde(try_from = "NativeIdentity", into = "NativeIdentity")]
 pub enum Origin {
     #[default]

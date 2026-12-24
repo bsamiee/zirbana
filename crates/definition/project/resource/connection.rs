@@ -98,30 +98,7 @@ impl Property {
             Self::Port => Encoding::Port,
             Self::Store => Encoding::Store,
             Self::Tls | Self::ForcePathStyle => Encoding::Flag,
-            Self::Host
-            | Self::User
-            | Self::Password
-            | Self::Database
-            | Self::Url
-            | Self::PoolUrl
-            | Self::Endpoint
-            | Self::Region
-            | Self::Bucket
-            | Self::AccessKeyId
-            | Self::SecretAccessKey
-            | Self::RequestChecksumCalculation
-            | Self::Prefix
-            | Self::Name
-            | Self::App
-            | Self::ReadUrl
-            | Self::Issuer
-            | Self::DiscoveryUrl
-            | Self::JwksUrl
-            | Self::Audience
-            | Self::ClientId
-            | Self::ClientSecret
-            | Self::Callback
-            | Self::Scopes => Encoding::Text,
+            _ => Encoding::Text,
         }
     }
 }

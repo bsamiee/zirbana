@@ -7,12 +7,10 @@ use std::path::{Component, PathBuf};
 
 use itertools::Itertools;
 use schemars::JsonSchema;
-use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
-use serde_with::{MapPreventDuplicates, serde_as};
 
-use crate::app::process::{HttpPath, IMPLIED, Process, Trigger};
+use crate::app::process::{IMPLIED, Process, Trigger};
 use crate::app::source::{Base, SOURCE, SOURCE_DATE_EPOCH, Source};
 use crate::environment::Environment;
 use crate::errors::{Refusal, Site, Subject, grouped, repeated};
@@ -21,10 +19,10 @@ use crate::project::{Declaration, cycles};
 use crate::reference::{Address, Id, Kind, ResourceOptions, Segment};
 use crate::resource::connection::Connection;
 use crate::resource::postgres::{self, Postgres, Structure};
-use crate::resource::queue::{Named, Private, Queue, Receive, Role};
+use crate::resource::queue::{Queue, Receive, Role};
 use crate::resource::stream::Stream;
 use crate::resource::{Request, Sharing};
-use crate::schema::Annotation;
+use crate::schema::{Annotation, builder, record};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -33,29 +31,19 @@ pub mod source;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Deployable application with a source, processes, resource requests, and settings.")]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = Annotation::Builder { name: "app", module: "zirbana", positional: vec!["id", "source"] })]
+#[record]
+#[schemars(description = "Deployable application with a source, processes, resource requests, and settings.", transform = builder(&["id", "source"]))]
 pub struct App {
     #[schemars(description = "Unique app name within the backend. The serialized ID starts with `app:`.")]
-    #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::App }>,
     #[schemars(description = "Application build input, static files, or prebuilt image.")]
     pub source: Source,
     #[schemars(description = "Resource and process requests keyed by the names the app uses to access them.")]
-    #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    #[serde(default)]
     pub resources: BTreeMap<Key, Request> = BTreeMap::new(),
     #[schemars(description = "Application settings keyed by name. Plain values can be overridden per environment.")]
-    #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    #[serde(default)]
     pub settings: BTreeMap<Key, Setting> = BTreeMap::new(),
     #[schemars(description = "Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process.")]
     #[schemars(transform = Annotation::Children { kind: "process", implied: IMPLIED.0.as_ref() })]
-    #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    #[serde(default)]
     pub processes: BTreeMap<Name, Process> = BTreeMap::new(),
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
@@ -79,13 +67,12 @@ impl App {
 
     pub fn publishing_database(&self, key: &Key) -> Result<Option<&Key>, Refusal> {
         let Some(request) = self.resources.get(key) else { return Ok(None) };
-        let (field, selected, required) = match request {
-            Request::Queue(Queue::Private(Private { database, .. })) | Request::Receive(Receive { database, .. }) => ("database", database.as_ref(), true),
-            Request::Queue(Queue::Named(Named { from, .. })) => ("from", from.as_ref(), true),
-            Request::Stream(Stream { from, .. }) => ("from", from.as_ref(), false),
+        let (selected, required) = match request {
+            Request::Queue(Queue { database, .. }) | Request::Receive(Receive { database, .. }) => (database.as_ref(), true),
+            Request::Stream(Stream { database, .. }) => (database.as_ref(), false),
             _ => return Ok(None),
         };
-        let at = || self.request_site(key).key(<&str>::from(request)).key(field);
+        let at = || self.request_site(key).keys(&[request.into(), "database"]);
         match selected {
             Some(selected) if matches!(self.resources.get(selected), Some(Request::Postgres(_))) => Ok(Some(selected)),
             Some(selected) => Err(at().refuse(format!("`{}` has no PostgreSQL request `{selected}`", self.id))),
@@ -141,8 +128,7 @@ impl App {
 #[schemars(description = "Application setting supplied as a plain value or retrieved from the secret store.")]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Setting {
-    #[schemars(description = "Value resolved from the environment's secret store.")]
-    #[schemars(transform = Annotation::Builder { name: "secret", module: "zirbana", positional: vec![] })]
+    #[schemars(description = "Value resolved from the environment's secret store.", transform = builder(&[]))]
     #[expect(clippy::empty_enum_variants_with_brackets, reason = "A unit variant serializes to the plain setting value \"secret\".")]
     Secret {},
     #[schemars(description = "Plain default value that an environment can override.")]
@@ -153,20 +139,17 @@ pub enum Setting {
 impl<'de> Deserialize<'de> for Setting {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Reference {
-            secret: Secret,
+        #[serde(rename_all = "lowercase", deny_unknown_fields)]
+        #[expect(clippy::empty_enum_variants_with_brackets, reason = "Serde reads a unit variant from its word alone")]
+        enum Reference {
+            Secret {},
         }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        #[expect(clippy::empty_structs_with_brackets, reason = "Serde reads a unit struct from null alone")]
-        struct Secret {}
         UntaggedEnumVisitor::new()
             .expecting("text, a whole number, a boolean, or a secret reference")
-            .string(|text| postgres::Setting::text(text).map(Self::Plain).map_err(Error::custom))
+            .string(|text| Ok(Self::Plain(postgres::Setting::Text(text.to_owned()))))
             .i64(|number| Ok(Self::Plain(postgres::Setting::Integer(number))))
             .bool(|flag| Ok(Self::Plain(postgres::Setting::Boolean(flag))))
-            .map(|reference| reference.deserialize().map(|Reference { secret: Secret {} }| Self::Secret {}))
+            .map(|reference| reference.deserialize().map(|Reference::Secret {}| Self::Secret {}))
             .deserialize(deserializer)
     }
 }
@@ -206,8 +189,10 @@ pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
         let requests = app.resources.iter().filter_map(|(key, request)| match request {
             Request::Postgres(Postgres { queries: Some(_), .. }) if !matches!(&app.source, Source::Base(Base::Node(_) | Base::Python(_))) =>
                 Some(app.request_site(key).keys(&["postgres", "queries"]).refuse("named SQL queries require a Node or Python application")),
-            Request::Identity(identity) if identity.callback.as_ref().is_some_and(HttpPath::has_query) =>
-                Some(app.request_site(key).keys(&["identity", "callback"]).refuse("a callback path holds no query string")),
+            Request::Receive(Receive { queue: Queue { name: None, .. }, .. }) =>
+                Some(app.request_site(key).keys(&["receive", "queue"]).refuse("a queue without a name belongs to the app that sends to it")),
+            Request::Receive(Receive { queue: Queue { database: Some(_), .. }, .. }) =>
+                Some(app.request_site(key).keys(&["receive", "queue", "database"]).refuse("state the receiving app's `database` beside `queue`")),
             _ => None,
         });
         let unpublished = app

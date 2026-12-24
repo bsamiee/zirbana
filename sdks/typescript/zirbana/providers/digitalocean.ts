@@ -3,7 +3,7 @@
 import {build} from "#/values";
 
 /** A Droplet size and region. Without `image`, the plan prices the offering and creates nothing. */
-export type DigitaloceanDroplet = {
+export type Droplet = {
     /** Credential variable prefix for DigitalOcean. */
     readonly credential?: string;
     /** An image slug or numeric ID in the region. */
@@ -20,7 +20,7 @@ export type DigitaloceanDroplet = {
 };
 
 /** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
-export type DigitaloceanPostgres = {
+export type Postgres = {
     readonly credential?: string;
     /** The DigitalOcean region slug. */
     readonly region: string;
@@ -28,7 +28,7 @@ export type DigitaloceanPostgres = {
     readonly size: string;
 };
 
-export type DigitaloceanZone = {
+export type Zone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -43,16 +43,16 @@ export type DigitaloceanZone = {
 };
 
 /** A Droplet size and region. Without `image`, the plan prices the offering and creates nothing. */
-function droplet(options: DigitaloceanDroplet): {
-    readonly "digitalocean.droplet": DigitaloceanDroplet;
+function droplet(options: Droplet): {
+    readonly "digitalocean.droplet": Droplet;
 };
 function droplet(...stated: unknown[]): unknown {
     return build({"builder":"digitalocean.droplet","kind":"Capacity","tag":"digitalocean.droplet"}, stated);
 }
 
 /** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
-function postgres(options: DigitaloceanPostgres): {
-    readonly "digitalocean.postgres": DigitaloceanPostgres;
+function postgres(options: Postgres): {
+    readonly "digitalocean.postgres": Postgres;
 };
 function postgres(...stated: unknown[]): unknown {
     return build({"builder":"digitalocean.postgres","kind":"HostedService","tag":"digitalocean.postgres"}, stated);
@@ -83,8 +83,8 @@ function vpc(...stated: unknown[]): unknown {
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function zone(domain: string, options?: Omit<DigitaloceanZone, "id">): {
-    readonly "digitalocean.zone": DigitaloceanZone;
+function zone(domain: string, options?: Omit<Zone, "id">): {
+    readonly "digitalocean.zone": Zone;
 };
 function zone(...stated: unknown[]): unknown {
     return build({"builder":"digitalocean.zone","kind":"Zone","tag":"digitalocean.zone","arguments":["id"],"identity":["id","zone"]}, stated);

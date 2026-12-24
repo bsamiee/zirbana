@@ -1,49 +1,34 @@
 use core::iter;
 use core::num::NonZero;
-use core::str::FromStr;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nutype::nutype;
 use schemars::JsonSchema;
 use serde::de::{Error, SeqAccess};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_untagged::UntaggedEnumVisitor;
-use serde_with::de::DeserializeAsWrap;
-use serde_with::{DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
+use serde_with::SetPreventDuplicates;
 
 use crate::app::process::Supervision;
 use crate::container::Logs;
-use crate::decoding::Text;
-use crate::errors::InvalidValue;
-use crate::names::{UserName, VariableName, text_schema};
+use crate::names::{UserName, VariableName, text};
 use crate::quantities::Size;
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
-use crate::schema::Annotation;
+use crate::schema::{builder, record, words};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const FILE_NAME_LENGTH: usize = 255;
-
-pub(crate) const PATH_LENGTH: usize = 1023;
 
 pub const OUTBOX_RELAY: &str = "outbox-relay";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Native service managed by launchd on macOS or systemd on Linux.")]
-#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de> + Default, O: Default"))]
-#[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default")]
-#[schemars(transform = Annotation::Builder { name: "daemon", module: "zirbana", positional: vec!["id"] })]
+#[record]
+#[schemars(description = "Native service managed by launchd on macOS or systemd on Linux.", rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default", transform = builder(&["id"]))]
+#[serde(bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de> + Default, O: Default"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[schemars(description = "Unique daemon name within its environment. The serialized ID starts with `daemon:`.")]
-    #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Daemon }>,
-    #[schemars(description = "Executable and command arguments.")]
-    #[schemars(with = "Vec<String>", length(min = 1))]
+    #[schemars(description = "Executable and command arguments.", with = "Vec<String>", length(min = 1))]
     pub command: CommandLine,
     #[schemars(description = "Executable source. Defaults to a program already installed on the host.")]
     #[serde(default)]
@@ -52,7 +37,6 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[serde(default)]
     pub scope: S,
     #[schemars(description = "Process environment. The default `PATH` is used unless overridden here.")]
-    #[serde_as(as = "MapPreventDuplicates<_, Text>")]
     #[serde(default)]
     pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
     #[schemars(description = "Working directory. Defaults to the engine directory for the service's scope.")]
@@ -67,7 +51,6 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[serde(default)]
     pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
     #[schemars(description = "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub logs: Option<Logs> = None,
     #[schemars(description = "Startup, restart, readiness, and shutdown settings.")]
     #[serde(default)]
@@ -82,10 +65,8 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     pub on: O,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[words]
 #[schemars(description = "User or system service manager scope.")]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
 pub enum Scope {
     #[schemars(description = "Run under the current user's service manager.")]
     User,
@@ -93,22 +74,18 @@ pub enum Scope {
     System,
 }
 
-#[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Default)]
 #[schemars(description = "Source of the daemon executable.")]
-#[serde(rename_all = "lowercase")]
 pub enum Binary {
     #[schemars(description = "Use an executable already installed on the host.")]
     #[default]
     Present,
-    #[schemars(description = "Upload an executable from the specified file path.")]
-    #[schemars(transform = Annotation::Builder { name: "file", module: "zirbana", positional: vec!["file"] })]
-    File(#[serde_as(as = "Text")] String),
+    #[schemars(description = "Upload an executable from the specified file path.", transform = builder(&["file"]))]
+    File(String),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Copy, Default)]
 #[schemars(description = "Resource limits for a native service.")]
-#[serde(deny_unknown_fields)]
 pub struct Limits {
     #[schemars(description = "Maximum memory usage.")]
     pub memory: Option<Size> = None,
@@ -130,8 +107,8 @@ impl<'de> Deserialize<'de> for CommandLine {
             .expecting("a program and its arguments, as a list of one item at least")
             .seq(|mut words| {
                 let program = words.next_element()?.ok_or_else(|| Error::invalid_length(0, &"a program and its arguments"))?;
-                let arguments = iter::from_fn(|| words.next_element::<DeserializeAsWrap<String, Text>>().transpose());
-                Ok(Self { program, arguments: arguments.map(|argument| argument.map(DeserializeAsWrap::into_inner)).collect::<Result<_, _>>()? })
+                let arguments = iter::from_fn(|| words.next_element().transpose()).collect::<Result<_, _>>()?;
+                Ok(Self { program, arguments })
             })
             .deserialize(deserializer)
     }
@@ -141,82 +118,24 @@ impl Serialize for CommandLine {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_seq(iter::once(self.program.as_ref()).chain(self.arguments.iter().map(String::as_str))) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr)]
-pub struct Program(Cow<'static, str>);
+text! {
+    Program(
+        "a program: a name with no `/`, starting with none of `-`, `@`, `:`, `|`, `+`, and `!`, or a path from `/` ending in the name of a file, holding no control character, quote, \
+         `\\`, `*`, `?`, or `[`, no name past 255 bytes, and 1023 bytes at most",
+        r#"[^\x00-\x1F\x7F"'\\*?\[]+"#
+    ) where |program: &str| match program.rsplit_once('/') {
+        Some((_, name)) => is_path(program) && !matches!(name, "" | "." | ".."),
+        None => program.len() <= 255 && !program.starts_with(['-', '@', ':', '|', '+', '!']) && !matches!(program, "." | ".." | ";"),
+    };
+    WorkingDirectory("a folder to run in: a path from `/` with no `..` name and no NUL character, ending in no whitespace, no name past 255 bytes, and 1023 bytes at most", r"[^\x00]+")
+        where |path: &str| is_path(path) && !path.ends_with([' ', '\t', '\n', '\r']) && !path.split('/').any(|name| name == "..");
+}
 
 impl Program {
     #[must_use]
-    pub const fn absolute(path: &'static str) -> Self {
-        assert!(is_rooted(path.as_bytes(), true) && has_final_name(path.as_bytes()), "a path from `/` a supervisor runs");
-        Self(Cow::Borrowed(path))
-    }
-
-    #[must_use]
-    pub fn bare(&self) -> Option<&str> { (!self.0.starts_with('/')).then_some(self.as_ref()) }
-}
-
-impl FromStr for Program {
-    type Err = InvalidValue;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let kept = match s.as_bytes() {
-            text @ [b'/', ..] => is_rooted(text, true) && has_final_name(text),
-            [] | [b'.' | b';'] | [b'.', b'.'] | [b'-' | b'@' | b':' | b'|' | b'+' | b'!', ..] => false,
-            text => text.len() <= FILE_NAME_LENGTH && text.iter().all(|&byte| byte != b'/' && is_plain(byte)),
-        };
-        let expected = || {
-            format!(
-                "a program: a non-empty name with no `/` that starts with none of `-`, `@`, `:`, `|`, `+`, and `!` and is none of `.`, `..`, and `;`, or a \
-                 path from `/` that ends in none of `/`, `/.`, and `/..`, holding no control character, quote, `\\`, `*`, `?`, or `[`, no name past \
-                 {FILE_NAME_LENGTH} bytes, and {PATH_LENGTH} bytes at most"
-            )
-        };
-        kept.then(|| Self(Cow::Owned(s.to_owned()))).ok_or_else(|| InvalidValue::new(expected(), s))
-    }
-}
-
-impl AsRef<str> for Program {
-    fn as_ref(&self) -> &str { &self.0 }
-}
-
-#[nutype(validate(with = validate_directory, error = InvalidValue), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr, serde::Serialize))]
-pub struct WorkingDirectory(String);
-
-text_schema! {
-    WorkingDirectory as "WorkingDirectory" { inline: false, "description": "A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end." },
+    pub fn bare(&self) -> Option<&str> { (!self.as_ref().starts_with('/')).then_some(self.as_ref()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn validate_directory(path: &str) -> Result<(), InvalidValue> {
-    let kept = is_rooted(path.as_bytes(), false) && !path.contains('\0') && !path.ends_with([' ', '\t', '\n', '\r']) && !path.split('/').any(|name| name == "..");
-    kept.ok_or_else(|| {
-        InvalidValue::new(
-            format!("a folder to run in: a path from `/` with no `..` name and no NUL character, ending in no whitespace, no name past {FILE_NAME_LENGTH} bytes, and {PATH_LENGTH} bytes at most"),
-            path,
-        )
-    })
-}
-
-const fn is_rooted(text: &[u8], program: bool) -> bool {
-    const fn length(bytes: &[u8], start: usize, program: bool) -> Option<usize> {
-        match bytes {
-            [] => Some(start),
-            [b'/'] => Some(0),
-            [byte] if start < FILE_NAME_LENGTH && (!program || is_plain(*byte)) => Some(start + 1),
-            [_] => None,
-            _ => {
-                let (left, right) = bytes.split_at(bytes.len() / 2);
-                match length(left, start, program) {
-                    Some(at) => length(right, at, program),
-                    None => None,
-                }
-            }
-        }
-    }
-    matches!(text, [b'/', ..]) && text.len() <= PATH_LENGTH && length(text, 0, program).is_some()
-}
-
-const fn has_final_name(text: &[u8]) -> bool { !matches!(text, [.., b'/'] | [.., b'/', b'.'] | [.., b'/', b'.', b'.']) }
-
-const fn is_plain(byte: u8) -> bool { !byte.is_ascii_control() && !matches!(byte, b'"' | b'\'' | b'\\' | b'*' | b'?' | b'[') }
+fn is_path(text: &str) -> bool { text.starts_with('/') && text.len() <= 1023 && text.split('/').all(|name| name.len() <= 255) }

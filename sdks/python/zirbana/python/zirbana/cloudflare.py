@@ -5,9 +5,9 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["CloudflareTunnel", "CloudflareZone", "object_storage", "r2", "tunnel", "zone"]
+__all__ = ["Tunnel", "Zone", "object_storage", "r2", "tunnel", "zone"]
 
-class CloudflareTunnel(TypedDict):
+class Tunnel(TypedDict):
     """Publish the route through a Cloudflare tunnel."""
 
     adopt: NotRequired[str]
@@ -23,7 +23,7 @@ class CloudflareTunnel(TypedDict):
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
 
-class CloudflareZone(TypedDict):
+class Zone(TypedDict):
     account: NotRequired[str]
     """The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain."""
     adopt: NotRequired[str]

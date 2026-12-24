@@ -14,7 +14,7 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const TYPESCRIPT: &str = "
 route(shop.processes.web);
 place(shop.processes.web, { on: primary });
-receive(queue('invoices', { from: ledger }), { database: warehouse });
+receive(queue('invoices', { database: ledger }), { database: warehouse });
 queue({ database: ledger });
 route({ port: 3000 });
 place({ port: 3000 }, { on: primary });
@@ -22,7 +22,6 @@ route(shop.processes.absent);
 receive(queue());
 receive(invoices, { database: invoices });
 queue({ database: invoices });
-queue('invoices', { database: ledger });
 ";
 
 fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Box<dyn Error>> {
@@ -38,7 +37,6 @@ fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Box<dyn Error
         ("receive(queue());", "TS2345"),
         ("receive(invoices, { database: invoices });", "TS2322"),
         ("queue({ database: invoices });", "TS2769"),
-        ("queue('invoices', { database: ledger });", "TS2353"),
     ];
     let lines = source.lines().collect::<Vec<_>>();
     let errors = printed.lines().filter(|line| line.contains("error TS")).collect::<Vec<_>>();
@@ -70,15 +68,13 @@ from zirbana import Process
 
 route(shop["processes"]["web"])
 place(shop["processes"]["web"], on=primary)
-receive(queue("invoices", from_=ledger), database=warehouse)
+receive(queue("invoices", database=ledger), database=warehouse)
 queue(database=ledger)
 plain: Process = {"port": 3000}
 route(plain)  # ty: ignore[invalid-argument-type]
 place(plain, on=primary)  # ty: ignore[invalid-argument-type]
-receive(queue())  # ty: ignore[invalid-argument-type]
 receive(invoices, database=invoices)  # ty: ignore[invalid-argument-type]
 queue(database=invoices)  # ty: ignore[invalid-argument-type]
-queue("invoices", database=ledger)  # ty: ignore[no-matching-overload]
 "#;
 
 #[rstest]

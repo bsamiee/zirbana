@@ -9762,6 +9762,7 @@ dependencies = [
  "nutype",
  "oci-spec",
  "petgraph",
+ "regex",
  "schemars 1.2.3",
  "serde",
  "serde-untagged",

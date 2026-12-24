@@ -5,9 +5,9 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["AwsEc2", "AwsRds", "AwsS3", "AwsZone", "ec2", "object_storage", "rds", "route53", "s3", "vpc"]
+__all__ = ["Ec2", "Rds", "S3", "Zone", "ec2", "object_storage", "rds", "route53", "s3", "vpc"]
 
-class AwsEc2(TypedDict):
+class Ec2(TypedDict):
     """An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing."""
 
     ami: NotRequired[str]
@@ -27,20 +27,20 @@ class AwsEc2(TypedDict):
     zone: NotRequired[str]
     """An Availability Zone in that region. Omit it to discover all zone offerings."""
 
-type _AwsRdsClass = str
-type _AwsRdsCredential = str
-type _AwsRdsRegion = str
-AwsRds = TypedDict("AwsRds", {"class": _AwsRdsClass, "credential": NotRequired[_AwsRdsCredential], "region": _AwsRdsRegion})
+type _RdsClass = str
+type _RdsCredential = str
+type _RdsRegion = str
+Rds = TypedDict("Rds", {"class": _RdsClass, "credential": NotRequired[_RdsCredential], "region": _RdsRegion})
 """Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable."""
 
-class AwsS3(TypedDict):
+class S3(TypedDict):
     bucket: str
     credential: NotRequired[str]
     """Prefix for this bucket's AWS credentials."""
     region: NotRequired[str]
     """AWS region. When omitted the AWS SDK resolves the region."""
 
-class AwsZone(TypedDict):
+class Zone(TypedDict):
     adopt: NotRequired[str]
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]

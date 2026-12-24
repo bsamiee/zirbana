@@ -1,14 +1,11 @@
 #![expect(clippy::empty_enums, reason = "Serde derives an enum of its fields for a record that takes no option")]
 
-use core::fmt;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
 
 use crate::app::App;
 use crate::decoding::{Distinct, OneOrDistinct};
@@ -17,7 +14,7 @@ use crate::errors::{Refusal, Site, Subject, repeated};
 use crate::names::VariableName;
 use crate::provider::{ObjectStorage, aws, azure, digitalocean, google};
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, ResourceOptions, Segment};
-use crate::schema::{Annotation, builder};
+use crate::schema::{Annotation, builder, record, words};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,10 +34,8 @@ pub enum ServiceKind {
     SecretStore,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[words]
 #[schemars(description = "Resource category used to declare or place service instances. PostgreSQL hosts queues, so queues have no separate category.")]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
 pub enum ResourceKind {
     #[schemars(description = "PostgreSQL.")]
     Postgres,
@@ -79,9 +74,8 @@ impl From<ResourceKind> for ServiceKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[words]
 #[schemars(description = "Self-hosted service implementation that replaces the default for its category.")]
-#[serde(rename_all = "lowercase")]
 pub enum SelfHostedService {
     #[schemars(description = "Use Redis for cache and durable key-value storage.")]
     Redis,
@@ -91,34 +85,41 @@ pub enum SelfHostedService {
 
 // --- [HOSTED]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[record(PartialOrd, Ord, derive_more::Display)]
 #[schemars(description = "Hosted service for a resource category. Regional offerings specify their own provider and region.")]
-#[serde(deny_unknown_fields)]
 #[expect(clippy::empty_enum_variants_with_brackets, reason = "A unit variant serializes to a bare word, which no option can join")]
 pub enum HostedService {
     #[serde(rename = "aws.rds")]
     #[schemars(transform = builder(&[]))]
+    #[display("aws.rds {} in {}", _0.class, _0.region)]
     AwsRds(aws::Rds),
     #[serde(rename = "azure.flexibleServer")]
     #[schemars(transform = builder(&[]))]
+    #[display("azure.flexibleServer {}/{} in {}/{}", _0.tier, _0.size, _0.subscription, _0.region)]
     AzurePostgres(azure::FlexibleServer),
     #[serde(rename = "google.cloudSql")]
     #[schemars(transform = builder(&[]))]
+    #[display("google.cloudSql {} in {}/{}", _0.tier, _0.project, _0.region)]
     GoogleCloudSql(google::CloudSql),
     #[serde(rename = "digitalocean.postgres")]
     #[schemars(transform = builder(&[]))]
+    #[display("digitalocean.postgres {} in {}", _0.size, _0.region)]
     DigitaloceanPostgres(digitalocean::Postgres),
     #[serde(rename = "aws.objectStorage")]
     #[schemars(description = "Amazon S3 for app object storage. Provisioning is unavailable.", transform = builder(&[]))]
+    #[display("aws.objectStorage in {}", _0.region)]
     AwsObjectStorage(ObjectStorage),
     #[serde(rename = "digitalocean.spaces")]
     #[schemars(description = "DigitalOcean Spaces for app object storage. Provisioning is unavailable.", transform = builder(&[]))]
+    #[display("digitalocean.spaces in {}", _0.region)]
     DigitaloceanSpaces(ObjectStorage),
     #[serde(rename = "cloudflare.objectStorage")]
     #[schemars(description = "Cloudflare R2 for app object storage. Provisioning is unavailable.", transform = builder(&[]))]
+    #[display("cloudflare.objectStorage")]
     CloudflareR2 {},
     #[serde(rename = "doppler.project")]
     #[schemars(description = "A Doppler project named for the backend with one config per environment.", transform = builder(&[]))]
+    #[display("doppler.project")]
     DopplerProject {},
 }
 
@@ -146,33 +147,14 @@ impl HostedService {
     }
 }
 
-impl fmt::Display for HostedService {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AwsRds(spec) => write!(f, "aws.rds {} in {}", spec.class, spec.region),
-            Self::AzurePostgres(spec) => write!(f, "azure.flexibleServer {}/{} in {}/{}", spec.tier, spec.size, spec.subscription, spec.region),
-            Self::GoogleCloudSql(spec) => write!(f, "google.cloudSql {} in {}/{}", spec.tier, spec.project, spec.region),
-            Self::DigitaloceanPostgres(spec) => write!(f, "digitalocean.postgres {} in {}", spec.size, spec.region),
-            Self::AwsObjectStorage(spec) => write!(f, "aws.objectStorage in {}", spec.region),
-            Self::DigitaloceanSpaces(spec) => write!(f, "digitalocean.spaces in {}", spec.region),
-            Self::CloudflareR2 {} => f.write_str("cloudflare.objectStorage"),
-            Self::DopplerProject {} => f.write_str("doppler.project"),
-        }
-    }
-}
-
 // --- [INSTANCES]
 
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Named service instance. Assign resources to it with `serves` and select its machine with a placement rule.")]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = Annotation::Builder { name: "instance", module: "zirbana", positional: vec!["service", "id"] })]
+#[record]
+#[schemars(description = "Named service instance. Assign resources to it with `serves` and select its machine with a placement rule.", transform = builder(&["service", "id"]))]
 pub struct Instance {
     #[schemars(description = "Resource category this instance serves, such as `postgres` or `bucket`.")]
     pub service: ResourceKind,
     #[schemars(description = "Unique instance name within its environment. The serialized ID starts with `instance:`.")]
-    #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Instance }>,
     #[schemars(description = "Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider.")]
     pub major: Option<NonZero<u16>> = None,
@@ -193,24 +175,19 @@ pub struct Instance {
 
 // --- [PLACEMENT]
 
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Placement rule for a workload or service instance, including its eligible machines and replica count.")]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = Annotation::Builder { name: "place", module: "zirbana", positional: vec!["workload"] })]
+#[record]
+#[schemars(description = "Placement rule for a workload or service instance, including its eligible machines and replica count.", transform = builder(&["workload"]))]
 pub struct Place {
     #[schemars(description = "Process, container, daemon, named instance, or resource category to place.")]
     pub workload: Workload,
     #[schemars(description = "Eligible machines. Omit to use every machine in the environment.")]
     #[serde_as(as = "Option<OneOrDistinct>")]
-    #[serde(default)]
     pub on: Option<NEVec<Id<{ Kind::Machine }>>> = None,
     #[schemars(description = "Copies of a continuous process. Defaults to 1. Other workloads support one copy. Hosted services manage their own replicas.")]
-    #[serde(default)]
     pub replicas: Replicas = Replicas::Count(NonZero::<u16>::MIN),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[record(PartialOrd, Ord, derive_more::Display)]
 #[serde(untagged, expecting = "expected a declared process, container, daemon or instance, or a service category")]
 #[schemars(inline)]
 pub enum Workload {
@@ -226,8 +203,8 @@ where Address: From<T>
     fn from(value: T) -> Self { Self::Declared(value.into()) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "lowercase", expecting = "expected a count above zero, or `each`")]
+#[record(Copy)]
+#[serde(expecting = "expected a count above zero, or `each`")]
 #[schemars(description = "Number of copies, or `each` for one on every eligible machine.")]
 pub enum Replicas {
     Each,
@@ -242,13 +219,13 @@ impl Default for Replicas {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn check_local(instances: &[Instance], apps: &[App]) -> Vec<Refusal> {
-    let at = Site::from(Subject::Local).key("instances");
-    let hosted = instances.iter().enumerate().filter(|(_, instance)| instance.hosted.is_some()).map(|(index, _)| at.index(index).key("hosted").refuse("an instance on this computer runs here"));
-    let serving = served(&at, instances, |serve| match serve.segments() {
+    let root = Site::from(Subject::Local);
+    let hosted = root.rows("instances", instances).filter(|(_, instance)| instance.hosted.is_some()).map(|(at, _)| at.key("hosted").refuse("an instance on this computer runs here"));
+    let serving = served(&root, instances, |serve| match serve.segments() {
         [Segment::App(_)] if apps.iter().all(|app| Address::from(&app.id) != *serve) => Some(format!("`{serve}` is not declared")),
         _ => unrequested(apps, serve),
     });
-    serving.into_iter().chain(hosted).collect()
+    serving.chain(hosted).collect()
 }
 
 fn unrequested<'app>(apps: impl IntoIterator<Item = &'app App>, serve: &Address) -> Option<String> {
@@ -260,31 +237,23 @@ fn unrequested<'app>(apps: impl IntoIterator<Item = &'app App>, serve: &Address)
     }
 }
 
-fn served(at: &Site, instances: &[Instance], refusal: impl Fn(&Address) -> Option<String>) -> Vec<Refusal> {
-    let refusal = &refusal;
-    let refused = instances.iter().enumerate().flat_map(|(index, instance)| {
-        let serves = at.index(index).key("serves");
-        instance.serves.iter().flatten().enumerate().filter_map(move |(slot, serve)| Some(serves.index(slot).refuse(refusal(serve)?)))
-    });
-    refused.collect()
+fn served(root: &Site, instances: &[Instance], refusal: impl Fn(&Address) -> Option<String>) -> impl Iterator<Item = Refusal> {
+    let rows = root.rows("instances", instances).flat_map(|(at, instance)| at.rows("serves", instance.serves.iter().flatten()));
+    rows.filter_map(move |(at, serve)| Some(at.refuse(refusal(serve)?)))
 }
 
 pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App], declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
-    let (instances, places) = (root.key("instances"), root.key("place"));
-    let serving = served(&instances, &environment.instances, |serve| match serve.segments() {
+    let serving = served(root, &environment.instances, |serve| match serve.segments() {
         [Segment::App(app)] => Id::try_from(app.clone()).map_err(|invalid| invalid.to_string()).and_then(|app| environment.app(declared, &app).map(drop)).err(),
         _ => unrequested(apps.iter().filter(|app| environment.runs(&app.id)), serve).map(|reason| format!("{reason} in `{}`", environment.id)),
     });
-    let unhosted = environment.instances.iter().enumerate().filter_map(|(index, instance)| {
-        let offering = instance.hosted.as_ref().filter(|offering| offering.serves() != ServiceKind::from(instance.service).server())?;
-        Some(instances.index(index).key("hosted").refuse(format!("{offering} does not serve `{}`", instance.service)))
+    let instances = root.rows("instances", &environment.instances).flat_map(|(at, Instance { service, hosted, volume, .. })| {
+        let unhosted = hosted.as_ref().filter(|offering| offering.serves() != ServiceKind::from(*service).server());
+        let absent = volume.as_ref().and_then(|volume| environment.absent(volume));
+        [unhosted.map(|offering| at.key("hosted").refuse(format!("{offering} does not serve `{service}`"))), absent.map(|reason| at.key("volume").refuse(reason))].into_iter().flatten()
     });
-    let volumes = environment.instances.iter().enumerate().filter_map(|(index, instance)| {
-        let volume = instance.volume.as_ref()?;
-        Some(instances.index(index).key("volume").refuse(environment.absent(volume)?))
-    });
-    let placing = environment.place.iter().enumerate().flat_map(|(index, Place { workload, on, .. })| {
-        let at = places.index(index);
+    let places = root.rows("place", &environment.place);
+    let placing = places.clone().flat_map(|(at, Place { workload, on, .. })| {
         let missing = match workload {
             Workload::Service(_) => None,
             Workload::Declared(address) => match address.segments() {
@@ -294,9 +263,9 @@ pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App], declar
                 _ => Some(format!("`{address}` is no process, container, daemon or instance")),
             },
         };
-        let misplaced = on.iter().flatten().filter_map(|id| environment.absent(id)).map(|reason| at.key("on").refuse(reason));
+        let misplaced = on.iter().flatten().filter_map(|id| Some(at.key("on").refuse(environment.absent(id)?)));
         missing.map(|reason| at.key("workload").refuse(reason)).into_iter().chain(misplaced).collect_vec()
     });
-    let twice = repeated(environment.place.iter().enumerate().map(|(index, row)| (&row.workload, places.index(index))), |workload| format!("{workload} is placed more than once"));
-    serving.into_iter().chain(unhosted).chain(volumes).chain(placing).chain(twice).collect()
+    let twice = repeated(places.map(|(at, place)| (&place.workload, at)), |workload| format!("{workload} is placed more than once"));
+    serving.chain(instances).chain(placing).chain(twice).collect()
 }

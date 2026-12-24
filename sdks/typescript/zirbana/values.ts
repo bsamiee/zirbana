@@ -36,7 +36,7 @@ type Conversion =
     | { readonly children: Child }
     | { readonly linked: { readonly tag: string; readonly shape: string; readonly child: Child } }
     | { readonly sole: Child }
-    | { readonly copied: { readonly tag: string; readonly dropped: string } };
+    | { readonly copied: { readonly tag: string; readonly dropped: ReadonlyArray<string> } };
 
 interface Call {
     readonly builder: string;
@@ -99,8 +99,8 @@ const mapped = (rows: unknown, change: (row: unknown, key: string) => unknown): 
 const converted = (value: unknown, conversion: Conversion, parent: string | undefined): unknown => {
     if ('sole' in conversion) return sole(value, conversion.sole);
     if ('copied' in conversion) {
-        const { [conversion.copied.dropped]: _, ...kept } = (value as Rows<Rows<unknown>>)[conversion.copied.tag] ?? {};
-        return kept;
+        const { tag, dropped } = conversion.copied;
+        return Object.fromEntries(Object.entries((value as Rows<object>)[tag] ?? {}).filter(([key]) => !dropped.includes(key)));
     }
     if ('children' in conversion) {
         const { kind, row: shape } = conversion.children;

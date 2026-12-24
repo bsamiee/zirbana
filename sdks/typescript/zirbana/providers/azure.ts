@@ -3,7 +3,7 @@
 import {build} from "#/values";
 
 /** Existing Azure Blob Storage container for remote state. */
-export type AzureBlob = {
+export type Blob = {
     /** Storage account name. */
     readonly account: string;
     readonly container: string;
@@ -12,7 +12,7 @@ export type AzureBlob = {
 };
 
 /** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
-export type AzureFlexibleServer = {
+export type FlexibleServer = {
     readonly credential?: string;
     /** The Azure location name. */
     readonly region: string;
@@ -24,11 +24,23 @@ export type AzureFlexibleServer = {
     readonly tier: string;
 };
 
+/** An Azure image resource ID or a version of a platform image. */
+export type Image = {
+    readonly id: string;
+} | {
+    readonly marketplace: {
+        readonly offer: string;
+        readonly publisher: string;
+        readonly sku: string;
+        readonly version: string;
+    };
+};
+
 /** An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing. */
-export type AzureVirtualMachine = {
+export type VirtualMachine = {
     /** Credential variable prefix for Azure. */
     readonly credential?: string;
-    readonly image?: AzureVmImage;
+    readonly image?: Image;
     /** The ARM resource ID of an existing network interface. Omit it to create one in the machine's network. */
     readonly networkInterface?: string;
     /** The Azure location name. */
@@ -43,19 +55,7 @@ export type AzureVirtualMachine = {
     readonly zone?: string;
 };
 
-/** An Azure image resource ID or a version of a platform image. */
-export type AzureVmImage = {
-    readonly id: string;
-} | {
-    readonly marketplace: {
-        readonly offer: string;
-        readonly publisher: string;
-        readonly sku: string;
-        readonly version: string;
-    };
-};
-
-export type AzureZone = {
+export type Zone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -72,16 +72,16 @@ export type AzureZone = {
 };
 
 /** An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing. */
-function virtualMachine(options: AzureVirtualMachine): {
-    readonly "azure.virtualMachine": AzureVirtualMachine;
+function virtualMachine(options: VirtualMachine): {
+    readonly "azure.virtualMachine": VirtualMachine;
 };
 function virtualMachine(...stated: unknown[]): unknown {
     return build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, stated);
 }
 
 /** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
-function flexibleServer(options: AzureFlexibleServer): {
-    readonly "azure.flexibleServer": AzureFlexibleServer;
+function flexibleServer(options: FlexibleServer): {
+    readonly "azure.flexibleServer": FlexibleServer;
 };
 function flexibleServer(...stated: unknown[]): unknown {
     return build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, stated);
@@ -106,8 +106,8 @@ function virtualNetwork(...stated: unknown[]): unknown {
  *
  * @param account Storage account name.
  */
-function blob(account: string, container: string, options?: Omit<AzureBlob, "account" | "container">): {
-    readonly "azure.blob": AzureBlob;
+function blob(account: string, container: string, options?: Omit<Blob, "account" | "container">): {
+    readonly "azure.blob": Blob;
 };
 function blob(...stated: unknown[]): unknown {
     return build({"builder":"azure.blob","kind":"Store","tag":"azure.blob","arguments":["account","container"]}, stated);
@@ -118,8 +118,8 @@ function blob(...stated: unknown[]): unknown {
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function dns(domain: string, options: Omit<AzureZone, "id">): {
-    readonly "azure.dns": AzureZone;
+function dns(domain: string, options: Omit<Zone, "id">): {
+    readonly "azure.dns": Zone;
 };
 function dns(...stated: unknown[]): unknown {
     return build({"builder":"azure.dns","kind":"Zone","tag":"azure.dns","arguments":["id"],"identity":["id","zone"]}, stated);

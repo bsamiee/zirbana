@@ -49,6 +49,12 @@ impl Site {
     #[must_use]
     pub fn index(&self, index: usize) -> Self { self.within([Segment::Index(index)]) }
 
+    pub(crate) fn rows<Rows>(&self, list: &str, rows: Rows) -> impl Iterator<Item = (Self, Rows::Item)> + Clone + use<Rows>
+    where Rows: IntoIterator<IntoIter: Clone> {
+        let at = self.key(list);
+        rows.into_iter().enumerate().map(move |(index, row)| (at.index(index), row))
+    }
+
     #[must_use]
     pub fn refuse(self, reason: impl Into<Box<str>>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Box::default() } }
 
@@ -141,6 +147,8 @@ pub fn repeated<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: imp
     });
     refused.collect()
 }
+
+pub(crate) fn led(lead: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{lead}{value}"))) }
 
 pub(crate) fn listed<K: Ord + fmt::Display>(list: &Site, keys: impl IntoIterator<Item = K>) -> Vec<Refusal> {
     repeated(keys.into_iter().enumerate().map(|(index, key)| (key, list.index(index))), |key| format!("`{key}` is stated more than once"))

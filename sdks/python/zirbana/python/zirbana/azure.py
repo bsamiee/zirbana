@@ -5,9 +5,9 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["AzureBlob", "AzureFlexibleServer", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceMarketplace", "AzureZone", "blob", "dns", "flexible_server", "virtual_machine", "virtual_network"]
+__all__ = ["Blob", "FlexibleServer", "Image", "ImageId", "ImageMarketplace", "ImageMarketplaceMarketplace", "VirtualMachine", "Zone", "blob", "dns", "flexible_server", "virtual_machine", "virtual_network"]
 
-class AzureBlob(TypedDict):
+class Blob(TypedDict):
     """Existing Azure Blob Storage container for remote state."""
 
     account: str
@@ -16,7 +16,7 @@ class AzureBlob(TypedDict):
     credential: NotRequired[str]
     """Credential variable prefix for Azure."""
 
-class AzureFlexibleServer(TypedDict):
+class FlexibleServer(TypedDict):
     """Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable."""
 
     credential: NotRequired[str]
@@ -29,12 +29,27 @@ class AzureFlexibleServer(TypedDict):
     tier: str
     """The Flexible Server SKU tier."""
 
-class AzureVirtualMachine(TypedDict):
+type Image = ImageId | ImageMarketplace
+"""An Azure image resource ID or a version of a platform image."""
+
+class ImageId(TypedDict):
+    id: str
+
+class ImageMarketplace(TypedDict):
+    marketplace: ImageMarketplaceMarketplace
+
+class ImageMarketplaceMarketplace(TypedDict):
+    offer: str
+    publisher: str
+    sku: str
+    version: str
+
+class VirtualMachine(TypedDict):
     """An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing."""
 
     credential: NotRequired[str]
     """Credential variable prefix for Azure."""
-    image: NotRequired[AzureVmImage]
+    image: NotRequired[Image]
     networkInterface: NotRequired[str]
     """The ARM resource ID of an existing network interface. Omit it to create one in the machine's network."""
     region: str
@@ -48,22 +63,7 @@ class AzureVirtualMachine(TypedDict):
     zone: NotRequired[str]
     """A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings."""
 
-type AzureVmImage = AzureVmImageId | AzureVmImageMarketplace
-"""An Azure image resource ID or a version of a platform image."""
-
-class AzureVmImageId(TypedDict):
-    id: str
-
-class AzureVmImageMarketplace(TypedDict):
-    marketplace: AzureVmImageMarketplaceMarketplace
-
-class AzureVmImageMarketplaceMarketplace(TypedDict):
-    offer: str
-    publisher: str
-    sku: str
-    version: str
-
-class AzureZone(TypedDict):
+class Zone(TypedDict):
     adopt: NotRequired[str]
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
@@ -78,7 +78,7 @@ class AzureZone(TypedDict):
     resourceGroup: str
     subscription: str
 
-def virtual_machine(*, credential: str | None = None, image: AzureVmImage | None = None, network_interface: str | None = None, region: str, resource_group: str | None = None, size: str, subscription: str, zone: str | None = None) -> zirbana.CapacityAzureVirtualMachine:
+def virtual_machine(*, credential: str | None = None, image: Image | None = None, network_interface: str | None = None, region: str, resource_group: str | None = None, size: str, subscription: str, zone: str | None = None) -> zirbana.CapacityAzureVirtualMachine:
     """An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing.
 
     Args:

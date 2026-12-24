@@ -13,7 +13,7 @@ use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::connection::Encoding;
 use zirbana::resource::identity::ClientType;
-use zirbana::resource::queue::{Private, Queue, Receive, Received};
+use zirbana::resource::queue::{Queue, Receive};
 use zirbana::resource::stream::Stream;
 use zirbana_project_tests::{assert_refused, checked, decode, project};
 
@@ -26,10 +26,10 @@ fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":
 // --- [DEFAULTS]
 
 #[rstest]
-#[case::queue_of_no_option(r#"{"queue":{}}"#, || Ok(Request::Queue(Queue::Private(Private { retention: seven_days(), database: None, .. }))))]
+#[case::queue_of_no_option(r#"{"queue":{}}"#, || Ok(Request::Queue(Queue { name: None, retention: seven_days(), database: None, .. })))]
 #[case::received_queue_of_no_retention(
     r#"{"receive":{"queue":{"name":"uploads"}}}"#,
-    || Ok(Request::Receive(Receive { queue: Received { name: Name::try_new("uploads")?, retention: seven_days(), .. }, database: None }))
+    || Ok(Request::Receive(Receive { queue: Queue { name: Some(Name::try_new("uploads")?), retention: seven_days(), .. }, database: None }))
 )]
 #[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: seven_days(), .. })))]
 #[case::bucket_of_no_option(r#"{"bucket":{}}"#, || Ok(Request::Bucket(Bucket { name: None, public: false, expire: None, lock: false, options: ResourceOptions { .. } })))]
@@ -79,7 +79,7 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
 // --- [REFUSED]
 
 #[rstest]
-#[case::source_of_two_forms(r#""source":{"node":{"path":"./web"},"python":{"path":"./web"}}"#, "apps[0].source", "invalid length 2, expected a source")]
+#[case::source_of_two_forms(r#""source":{"node":{"path":"./web"},"python":{"path":"./web"}}"#, "apps[0].source", "expected value")]
 #[case::image_digest_in_capitals(
     r#""source":{"image":{"reference":"legacy@sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"}}"#,
     "apps[0].source.image.reference",
@@ -96,16 +96,6 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
     r#""source":{"files":{"folder":"./web"}},"resources":{"login":{"identity":{"callback":"/auth?source=guide"}}}"#,
     "apps[0].resources.login.identity.callback",
     "`/auth?source=guide` is not a route path from `/` without a query string"
-)]
-#[case::named_queue_stating_a_database(
-    r#""source":{"node":{"path":"./web"}},"resources":{"uploads":{"queue":{"name":"uploads","database":"db"}}}"#,
-    "apps[0].resources.uploads.queue",
-    "`uploads` is not a queue its app alone holds"
-)]
-#[case::receive_of_a_private_queue(
-    r#""source":{"node":{"path":"./web"}},"resources":{"jobs":{"receive":{"queue":{"retention":"1d"}}}}"#,
-    "apps[0].resources.jobs.receive.queue",
-    "missing field `name`"
 )]
 #[case::setting_value_holding_a_nul(r#""source":{"node":{"path":"./web"}},"settings":{"logLevel":"in\u0000fo"}"#, "apps[0].settings.logLevel", "`in\0fo` is not text")]
 #[case::secret_holding_a_value(r#""source":{"node":{"path":"./web"}},"settings":{"logLevel":{"secret":{"value":"visible"}}}"#, "apps[0].settings.logLevel.secret.value", "unknown field `value`")]
@@ -171,12 +161,13 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), DocumentE
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}},
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/manual"}}},
         {"id":"app:portfolio","source":{"node":{"path":"./apps/portfolio","env":{"API_URL":"https://api.example.com"}}},
-         "resources":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{"from":"cache"}},"cache": { "cache": {} },"jobs": { "queue": {} },
-                  "imports":{"queue":{"database":"warehouse"}},"uploads":{"queue":{"name":"uploads","retention":"3d","from":"db"}}},
+         "resources":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{"database":"cache"}},"cache": { "cache": {} },"jobs": { "queue": {} },
+                  "imports":{"queue":{"database":"warehouse"}},"uploads":{"queue":{"name":"uploads","retention":"3d","database":"db"}}},
          "settings":{"db":"main","eventsApp":"3d","Cache":"on","stripeKey":{"secret":{}}},
          "processes":{"seed":{"run":{"seed":"cache"},"keep":{"ready":"notify"}}}},
         {"id":"app:resize","source":{"files":{"folder":"dist","from":{"node":{"path":"./apps/resize","env":{"SOURCE_DATE_EPOCH":"0"}}}}},
-         "resources":{"inbox":{"receive":{"queue":{"name":"uploads"}}},"thumbs":{"receive":{"queue":{"name":"thumbs"}}}}},
+         "resources":{"inbox":{"receive":{"queue":{"name":"uploads"}}},"thumbs":{"receive":{"queue":{"name":"thumbs"}}},
+                  "own":{"receive":{"queue":{"retention":"1d"}}},"borrowed":{"receive":{"queue":{"name":"sent","database":"db"}}}}},
         {"id":"app:tiler","source":{"rust":{"path":"./apps/tiler"}},
          "resources":{"thumbs":{"receive":{"queue":{"name":"thumbs"}}},"orders":{"queue":{"name":"orders"}}}}
     ]"#,
@@ -188,13 +179,15 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), DocumentE
         "`app:portfolio` settings.Cache <- `app:portfolio` resources.cache",
         "`app:resize` source",
         "`app:portfolio` resources.jobs.queue.database",
-        "`app:portfolio` resources.events.stream.from",
+        "`app:portfolio` resources.events.stream.database",
         "`app:portfolio` resources.imports.queue.database",
         "`app:portfolio` processes.seed.run.seed",
         "`app:portfolio` processes.seed.keep.ready",
         "`app:resize` resources.inbox <- `app:portfolio` resources.uploads",
         "`app:tiler` resources.thumbs <- `app:resize` resources.thumbs",
         "`app:tiler` resources.orders",
+        "`app:resize` resources.own.receive.queue",
+        "`app:resize` resources.borrowed.receive.queue.database",
     ];
     assert_refused(checked(&text)?, want, "each rule broken once, in any order");
     Ok(())
@@ -208,8 +201,8 @@ fn work_declarations_keep_each_publishing_and_receiving_database() -> Result<(),
          "resources":{"db":{"postgres":{}},"events":{"stream":{}},"inbox":{"receive":{"queue":{"name":"uploads","retention":"7d"}}},"thumbs":{"queue":{"name":"thumbs","retention":"7d"}}},
          "settings":{"dbPool":"8","uploadsUrl":"<url>","apiUrl":"<url>"}},
         {"id":"app:resize","source":{"dotnet":{"path":"./apps/resize/Resize.csproj","env":{"API_URL":"apiUrl"}}},
-         "resources":{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"queue":{"name":"uploads","from":"warehouse"}},
-                  "events":{"stream":{"from":"warehouse"}},"history":{"stream":{}},
+         "resources":{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"queue":{"name":"uploads","database":"warehouse"}},
+                  "events":{"stream":{"database":"warehouse"}},"history":{"stream":{}},
                   "thumbs":{"receive":{"queue":{"name":"thumbs","retention":"168h"},"database":"ledger"}},"imports":{"queue":{"database":"warehouse"}}},
          "settings":{"dbUrl":"<url>","db":"main","apiUrl":""}},
         {"id":"app:docs","source":{"files":{"folder":"dist","from":{"python":{"path":"./apps/docs","env":{"API_URL":"apiUrl"}}}}},

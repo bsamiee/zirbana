@@ -122,8 +122,8 @@ fn schema_preserves_app_local_references_for_declaration_hosts() {
     let roles = [
         ("/properties/schema/x-builder", json!("version")),
         ("/$defs/App/properties/processes/x-builder", json!({"children":{"kind":"process","implied":"web"}})),
-        ("/$defs/Stream/properties/from/x-builder", json!({"key":"postgres"})),
-        ("/$defs/NamedQueue/properties/name/x-builder", json!({"named":"queue"})),
+        ("/$defs/Stream/properties/database/x-builder", json!({"key":"postgres"})),
+        ("/$defs/Queue/properties/name/x-builder", json!({"named":"queue"})),
         ("/$defs/ProcessReference/x-builder", json!({"reference":["process"]})),
     ];
     assert_eq!(roles.iter().map(|(path, _)| (path, shape.pointer(path))).collect::<Vec<_>>(), roles.iter().map(|(path, role)| (path, Some(role))).collect::<Vec<_>>());

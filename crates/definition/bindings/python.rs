@@ -10,7 +10,7 @@ use heck::{AsSnakeCase, AsUpperCamelCase};
 use itertools::{Either, Itertools};
 use zirbana::names::PYTHON_KEYWORDS;
 
-use crate::builders::{Bindings, Builder, Form, Language, Module, Parameter, ParameterKind, Site, formatted, identifier, lines};
+use crate::builders::{Bindings, Builder, Language, Parameter, ParameterKind, Site, formatted, homed, identifier, lines};
 use crate::schema::{Field, SchemaNode, SchemaType};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -21,30 +21,29 @@ pub(crate) const LANGUAGE: Language = Language { header: "# --- [DECLARATIONS] -
 
 // --- [MODULES]
 
-fn file<'read, 'description>(site: Site<'read, 'description>, builders: &'read [Builder<'description>]) -> (PathBuf, String) {
-    let Site { read, module, .. } = site;
-    let shapes = read.shapes.iter().filter(|(_, (home, _))| home == module).flat_map(|(name, (_, node))| shape(site, name, node));
-    let handles = read.children().filter(|child| read.home(child.row) == Some(module)).map(|child| {
+fn file(site: Site<'_, '_>) -> (PathBuf, String) {
+    let shapes = site.shapes().flat_map(|(name, node)| shape(site, name, node));
+    let handles = site.children().map(|child| {
+        let name = handle(homed(child.row).1);
         let declared = quote! {
-            class $(handle(child.row))($(value("Written"))):
+            class $(&name)($(value("Written"))):
                 $(docstring([format!("{} {}() returned under a name, for builders that reference one.", child.row, child.builder)]))
         };
-        (handle(child.row), declared)
+        (name, declared)
     });
-    let functions = builders.iter().map(|built| (spelled(built.name), function(site, built)));
+    let functions = site.builders().map(|built| (spelled(&built.name), function(site, built)));
     let declared = shapes.chain(handles).chain(functions).collect::<Vec<_>>();
-    let submodules = read.modules.keys().filter(|provider| provider.package == module.package && provider.segments.split_last().is_some_and(|(_, within)| within == module.segments));
-    let providers = submodules.filter_map(dotted).map(|(path, last)| (last, quote!($(python::import(path, last)))));
+    let providers = site.read.modules().into_iter().flatten().filter(|_| site.module.is_none()).map(|provider| (provider, quote!($(python::import(site.package, provider)))));
     let exported = declared.iter().map(|(name, _)| (name.as_str(), quote!($name))).chain(providers).collect::<BTreeMap<_, _>>();
     let declarations: python::Tokens = quote! {
         __all__ = [$(for name in exported.values() join (, ) => $(quoted(name)))]
         $['\n']
         $(for (_, item) in &declared join ($['\n']) => $item)
     };
-    let folder = iter::chain(["python", module.package], module.segments.iter().copied()).collect::<PathBuf>();
-    let (path, summary) = match module.segments.as_slice() {
-        [] => (folder.join("__init__.py"), "\"\"\"Builders of a definition, and the shapes they return.\"\"\"\n\n"),
-        _ => (folder.with_extension("py"), ""),
+    let folder = PathBuf::from("python").join(site.package);
+    let (path, summary) = match site.module {
+        None => (folder.join("__init__.py"), "\"\"\"Builders of a definition, and the shapes they return.\"\"\"\n\n"),
+        Some(provider) => (folder.join(provider).with_extension("py"), ""),
     };
     (path, [summary, &formatted(&declarations)].concat())
 }
@@ -62,18 +61,11 @@ fn spelled(word: &str) -> String {
 
 fn handle(row: &str) -> String { format!("{row}Handle") }
 
-fn dotted<'description>(module: &Module<'description>) -> Option<(String, &'description str)> {
-    let (last, within) = module.segments.split_last()?;
-    Some((iter::chain([module.package], within.iter().copied()).join("."), *last))
-}
-
-fn named(site: Site<'_, '_>, home: &str, name: String) -> python::Tokens {
-    match site.read.home(home).filter(|&home| home != site.module) {
-        Some(home) => match dotted(home) {
-            Some((path, last)) => quote!($(python::import(path, last)).$name),
-            None => quote!($(python::import(home.package, name).qualified())),
-        },
-        None => quote!($name),
+fn named(site: Site<'_, '_>, name: &str) -> python::Tokens {
+    match homed(name) {
+        (module, local) if module == site.module => quote!($local),
+        (Some(module), local) => quote!($(python::import(site.package, module)).$local),
+        (None, local) => quote!($(python::import(site.package, local).qualified())),
     }
 }
 
@@ -86,7 +78,7 @@ fn literal<'word>(words: impl IntoIterator<Item = &'word str>) -> python::Tokens
 fn is_text(read: &Bindings<'_>, typed: &SchemaNode<'_>) -> bool {
     match &typed.shape {
         SchemaType::String => typed.role.is_none(),
-        SchemaType::Named(name) => read.shapes.get(name).is_some_and(|(_, node)| is_text(read, node)),
+        SchemaType::Named(name) => read.shape(name).is_some_and(|node| is_text(read, node)),
         SchemaType::Union(members) => members.iter().any(|member| is_text(read, member)),
         _ => false,
     }
@@ -100,9 +92,9 @@ fn annotated(site: Site<'_, '_>, typed: &SchemaNode<'_>) -> python::Tokens {
         SchemaType::Number => quote!(float),
         SchemaType::Boolean => quote!(bool),
         SchemaType::Word(word) => literal([*word]),
-        SchemaType::Named(name) => named(site, name, (*name).to_owned()),
-        SchemaType::Handle(row) => named(site, row, handle(row)),
-        SchemaType::Record(_) => quote!($(typed.name.as_ref().map(|(home, name)| named(site, home, name.clone())))),
+        SchemaType::Named(name) => named(site, name),
+        SchemaType::Handle(row) => named(site, &handle(row)),
+        SchemaType::Record(_) => quote!($(typed.name.as_ref().map(|(_, name)| named(site, name)))),
         SchemaType::List { item, .. } if is_text(site.read, item) => quote!($(generic("MutableSequence"))[$(annotated(site, item))] | tuple[$(annotated(site, item)), ...]),
         SchemaType::List { item, .. } => quote!($(generic("Sequence"))[$(annotated(site, item))]),
         SchemaType::Map(item) => quote!($(generic("Mapping"))[str, $(annotated(site, item))]),
@@ -130,7 +122,7 @@ where Line: AsRef<str> {
 }
 
 fn documented<'text>(built: &'text Builder<'_>, parameters: &[&'text Parameter<'_>]) -> Vec<Cow<'text, str>> {
-    let described = parameters.iter().filter_map(|parameter| Some(format!("    {}: {}", argument(parameter), parameter.node.doc?.lines().join("\n        ")))).collect::<Vec<_>>();
+    let described = parameters.iter().filter_map(|parameter| Some(format!("    {}: {}", spelled(parameter.argument()), parameter.node.doc?.lines().join("\n        ")))).collect::<Vec<_>>();
     let listed = described.iter().flat_map(|text| text.lines()).map(|line| Cow::Owned(line.to_owned()));
     let listed = (!described.is_empty()).then(|| iter::chain([Cow::Borrowed(""), Cow::Borrowed("Args:")], listed));
     built.doc.into_iter().flat_map(|summary| iter::chain(summary.lines().map(Cow::Borrowed), listed.clone().into_iter().flatten())).collect()
@@ -140,13 +132,15 @@ fn documented<'text>(built: &'text Builder<'_>, parameters: &[&'text Parameter<'
 
 fn shape<'description>(site: Site<'_, 'description>, name: &'description str, node: &SchemaNode<'description>) -> Vec<(String, python::Tokens)> {
     let typed = site.read.typed(node, name, name);
-    let records = typed.nested().filter_map(|inner| inner.name.as_ref().filter(|(home, _)| *home == name).map(|(_, held)| (held.clone(), class(site, held, inner)))).collect::<Vec<_>>();
-    let alias = records.iter().all(|(held, _)| held != name).then(|| {
+    let local = homed(name).1;
+    let records =
+        typed.nested().filter_map(|inner| inner.name.as_ref().filter(|(home, _)| *home == name).map(|(_, held)| (homed(held).1.to_owned(), class(site, homed(held).1, inner)))).collect::<Vec<_>>();
+    let alias = records.iter().all(|(held, _)| held != local).then(|| {
         let declared = quote! {
-            type $name = $(annotated(site, &typed))
+            type $local = $(annotated(site, &typed))
             $(docstring(lines(node.doc)))
         };
-        (name.to_owned(), declared)
+        (local.to_owned(), declared)
     });
     alias.into_iter().chain(records).collect()
 }
@@ -178,40 +172,26 @@ fn class(site: Site<'_, '_>, name: &str, node: &SchemaNode<'_>) -> python::Token
 
 // --- [BUILDERS]
 
-fn argument(parameter: &Parameter<'_>) -> String { spelled(if let ParameterKind::Name { part, .. } = parameter.kind { part } else { parameter.key }) }
-
 fn function<'description>(site: Site<'_, 'description>, built: &Builder<'description>) -> python::Tokens {
     let read = site.read;
-    let called = spelled(built.name);
-    let signature = |form: &Form<'description>, parameters: &[&Parameter<'description>], omits: bool| {
-        let stated = |parameter: &&Parameter<'description>| match parameter.kind {
-            ParameterKind::Name { .. } => quote!($(argument(parameter)): str),
-            _ if parameter.required && !omits => quote!($(argument(parameter)): $(annotated(site, &read.accepted(built, form, parameter)))),
-            _ => quote!($(argument(parameter)): $(annotated(site, &read.accepted(built, form, parameter))) | None = None),
-        };
-        let (positional, keywords): (Vec<_>, Vec<_>) = parameters.iter().partition(|parameter| !matches!(parameter.kind, ParameterKind::Option));
-        let members = form.declarations().map(|(_, _, shape, _)| named(site, shape, shape.to_owned())).collect::<Vec<_>>();
-        let rest = match members.as_slice() {
-            [] => keywords.first().map(|_| quote!(*)),
-            members => Some(quote!(*declarations: $(for member in members join ($[' ']|$[' ']) => $member))),
-        };
-        let slash = positional.first().map(|_| quote!(/));
-        positional.iter().map(stated).chain(slash).chain(rest).chain(keywords.iter().map(stated)).collect::<Vec<_>>()
+    let stated = |parameter: &&Parameter<'description>| match parameter.kind {
+        ParameterKind::Name { .. } => quote!($(spelled(parameter.argument())): str),
+        _ => quote!($(spelled(parameter.argument())): $(annotated(site, &read.accepted(built, parameter)))$(if !parameter.required { $[' ']| None = None })),
     };
-    let every = built.forms.iter().flat_map(|form| form.arguments().chain(form.options())).unique_by(|parameter| parameter.key).collect::<Vec<_>>();
-    let result = &annotated(site, &SchemaNode::union(built.forms.iter().map(|form| read.returned(built, form))));
-    let overloads = built.forms.iter().filter(|_| built.leading().is_some()).map(|form| {
-        let parameters = form.arguments().chain(form.options()).collect::<Vec<_>>();
-        quote! {
-            @$(python::import("typing", "overload"))
-            def $(&called)($(for parameter in signature(form, &parameters, false) join (, ) => $parameter)) -> $(annotated(site, &read.returned(built, form))): ...
-        }
-    });
-    let given = quote!({$(for parameter in &every join (, ) => $(quoted(parameter.key)): $(argument(parameter)))});
-    let declarations = built.forms.first().declarations().next().map(|_| quote!(, declarations));
+    let (positional, keywords) = (built.arguments().collect::<Vec<_>>(), built.options().collect::<Vec<_>>());
+    let every = positional.iter().chain(&keywords).copied().collect::<Vec<_>>();
+    let members = built.declarations().map(|(_, shape, _)| named(site, shape)).collect::<Vec<_>>();
+    let rest = match members.as_slice() {
+        [] => keywords.first().map(|_| quote!(*)),
+        members => Some(quote!(*declarations: $(for member in members join ($[' ']|$[' ']) => $member))),
+    };
+    let slash = positional.first().map(|_| quote!(/));
+    let parameters = positional.iter().map(stated).chain(slash).chain(rest).chain(keywords.iter().map(stated));
+    let result = &annotated(site, &read.returned(built));
+    let given = quote!({$(for parameter in &every join (, ) => $(quoted(parameter.key)): $(spelled(parameter.argument())))});
+    let declarations = members.first().map(|_| quote!(, declarations));
     quote! {
-        $(for overload in overloads => $overload$['\r'])
-        def $(&called)($(for parameter in signature(built.forms.first(), &every, built.leading().is_some()) join (, ) => $parameter)) -> $result:
+        def $(spelled(&built.name))($(for parameter in parameters join (, ) => $parameter)) -> $result:
             $(docstring(documented(built, &every)))
             return $(python::import("typing", "cast"))($result, $(value("build"))($(Bindings::call(site, built)), $given$declarations))
     }

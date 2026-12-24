@@ -1,4 +1,3 @@
-use core::cmp::Ordering;
 use core::fmt;
 use core::num::NonZero;
 use core::str::FromStr;
@@ -6,24 +5,24 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use croner::parser::{CronParser, Seconds, Year};
-use http::uri::{InvalidUri, PathAndQuery};
+use http::uri::PathAndQuery;
 use itertools::Itertools;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use nonempty_collections::NEVec;
+use regex::Regex;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::{Error, Unexpected};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
-use serde_with::de::DeserializeAsWrap;
-use serde_with::{DeserializeFromStr, SerializeDisplay, serde_as};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::decoding::{Text, read};
+use crate::decoding::read;
 use crate::errors::InvalidValue;
 use crate::literal;
-use crate::names::{Key, Name};
+use crate::names::{Key, Name, pattern};
 use crate::quantities::{Duration, Size};
-use crate::schema::Annotation;
+use crate::schema::{Annotation, record, words};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -53,13 +52,10 @@ impl Port for NonZero<u16> {
 
 // --- [PROCESSES]
 
-#[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Default)]
 #[schemars(description = "Application process or one-time task. Continuous processes restart after exit.")]
-#[serde(default, deny_unknown_fields)]
 pub struct Process {
-    #[schemars(description = "Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command.")]
-    #[serde_as(as = "Option<Text>")]
+    #[schemars(description = "Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command.", with = "Option<Vec<String>>", length(min = 1))]
     pub entry: Option<NEVec<String>> = None,
     #[schemars(description = "Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port.")]
     pub port: Option<NonZero<u16>> = None,
@@ -75,8 +71,7 @@ pub struct Process {
     pub keep: Lifecycle = Lifecycle { .. },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "lowercase")]
+#[record(Default, derive_more::Display)]
 #[schemars(inline)]
 pub enum Trigger {
     #[default]
@@ -93,9 +88,8 @@ impl Trigger {
     pub const fn is_task(&self) -> bool { matches!(self, Self::Release | Self::Seed(_)) }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Default)]
 #[schemars(description = "Readiness and shutdown settings for an application process.")]
-#[serde(default, deny_unknown_fields)]
 pub struct Lifecycle {
     #[schemars(description = "Readiness probe. A running process is ready by default unless its source supplies a probe.")]
     pub ready: Option<Ready> = None,
@@ -103,35 +97,24 @@ pub struct Lifecycle {
     pub stop: Stop = Stop { .. },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(with = "String", rename = "Cron", description = "A five-field GitHub Actions cron expression.")]
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
+#[schemars(with = "String", rename = "github.Cron", description = "A five-field GitHub Actions cron expression.")]
+#[as_ref(str)]
 pub struct CronExpression(String);
-
-impl AsRef<str> for CronExpression {
-    fn as_ref(&self) -> &str { &self.0 }
-}
 
 impl FromStr for CronExpression {
     type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const NUMBERS: &str = "[0-9*,/-]+";
+        const NAMES: &str = "[0-9*,/-]*(?:[A-Za-z]{3}[0-9*,/-]+)*(?:[A-Za-z]{3})?";
+        static FIELDS: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("{NUMBERS} {NUMBERS} {NUMBERS} {NAMES} {NAMES}")));
         let refusal = || InvalidValue::new("a five-field GitHub Actions cron expression", text);
-        let mut fields = text.split_ascii_whitespace();
-        let [minute, hour, day, month, weekday] = fields.next_chunk().map_err(|_| refusal())?;
-        let ordinary = |byte| matches!(byte, b'0'..=b'9' | b'*' | b',' | b'-' | b'/');
-        let named = |field: &str| {
-            field.bytes().all(|byte| ordinary(byte) || byte.is_ascii_alphabetic())
-                && field.split(|character: char| !character.is_ascii_alphabetic()).filter(|word| !word.is_empty()).all(|word| word.len() == 3)
-        };
-        let list_ok = |field: &str| !field.contains(',') || field.split(',').all(|entry| entry != "*");
-        let weekday_ok = !weekday.split(',').any(|entry| entry.split_once('/').map_or(entry, |(base, _)| base).split('-').any(|bound| bound.parse::<u16>().is_ok_and(|value| value > 6)));
-        let supported = fields.next().is_none()
-            && [minute, hour, day].into_iter().all(|field| field.bytes().all(ordinary))
-            && [month, weekday].into_iter().all(named)
-            && [minute, hour, day, month, weekday].into_iter().all(list_ok)
-            && weekday_ok;
-        supported.ok_or_else(refusal)?;
-        let written = [minute, hour, day, month, weekday].join(" ");
+        let written = text.split_ascii_whitespace().join(" ");
+        let listed = written.split(' ').any(|field| field.contains(',') && field.split(',').contains(&"*"));
+        let bounds = written.rsplit(' ').next().into_iter().flat_map(|weekday| weekday.split(',')).flat_map(|entry| entry.split('/').next().unwrap_or(entry).split('-'));
+        let past = bounds.filter_map(|bound| bound.parse::<u16>().ok()).any(|weekday| weekday > 6);
+        (FIELDS.is_match(&written) && !listed && !past).ok_or_else(refusal)?;
         let cron = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).build().parse(&written).map_err(|_| refusal())?;
         cron.find_next_occurrence(&ZonedDateTime::new(Timestamp::UNIX_EPOCH, TimeZone::UTC), false).map_err(|_| refusal())?;
         Ok(Self(written))
@@ -190,7 +173,7 @@ impl<'de, P: Port> Deserialize<'de> for Ready<P> {
 struct ProbeOptions<P> {
     http: Option<Http<P>>,
     tcp: Option<NonZero<u16>>,
-    exec: Option<DeserializeAsWrap<NEVec<String>, Text>>,
+    exec: Option<NEVec<String>>,
     #[serde(default = "Ready::within")]
     within: Duration,
 }
@@ -202,7 +185,7 @@ impl<P> TryFrom<ProbeOptions<P>> for Ready<P> {
         let probe = match (http, tcp, exec) {
             (Some(http), None, None) => Probe::Http(http),
             (None, Some(tcp), None) => Probe::Tcp(tcp),
-            (None, None, Some(exec)) => Probe::Exec(exec.into_inner()),
+            (None, None, Some(exec)) => Probe::Exec(exec),
             (None, None, None) => return Err(InvalidValue::new(READY, "no probe")),
             (http, tcp, exec) => {
                 let stated = [http.map(|_| "http"), tcp.map(|_| "tcp"), exec.map(|_| "exec")];
@@ -288,16 +271,15 @@ where P: Port
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display)]
-pub struct HttpPath(PathAndQuery);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, derive_more::AsRef, derive_more::Display)]
+#[as_ref(str)]
+pub struct HttpPath(Cow<'static, str>);
 
 impl HttpPath {
-    pub(crate) fn has_query(&self) -> bool { self.0.query().is_some() }
-
     #[must_use]
     pub const fn from_static(path: &'static str) -> Self {
         assert!(matches!(path.as_bytes(), [b'/', ..]), "a path from `/`");
-        Self(PathAndQuery::from_static(path))
+        Self(Cow::Borrowed(path))
     }
 }
 
@@ -305,33 +287,18 @@ impl FromStr for HttpPath {
     type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let spoken = s.starts_with('/') && !s.chars().any(|character| character.is_whitespace() || character.is_control());
-        match PathAndQuery::from_str(s) {
-            Ok(target) if spoken && target.as_str() == s => Ok(Self(target)),
-            Ok(_) | Err(InvalidUri { .. }) => Err(InvalidValue::new("a path: a valid URI path and optional query from `/`, with no whitespace and no control character", s)),
-        }
+        let spoken = s.starts_with('/') && !s.contains(|character: char| character.is_whitespace() || character.is_control());
+        let kept = spoken && PathAndQuery::from_str(s).is_ok_and(|target| target.as_str() == s);
+        kept.then(|| Self(s.to_owned().into())).ok_or_else(|| InvalidValue::new("a path: a valid URI path and optional query from `/`, with no whitespace and no control character", s))
     }
-}
-
-impl AsRef<str> for HttpPath {
-    fn as_ref(&self) -> &str { self.0.as_str() }
-}
-
-impl PartialOrd for HttpPath {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
-}
-
-impl Ord for HttpPath {
-    fn cmp(&self, other: &Self) -> Ordering { self.0.as_str().cmp(other.0.as_str()) }
 }
 
 // --- [SUPERVISION]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Startup, restart, readiness, and shutdown settings for a daemon or container.")]
-#[serde(default, deny_unknown_fields)]
+#[record(Default)]
+#[schemars(description = "Startup, restart, readiness, and shutdown settings for a daemon or container.", rename = "Supervision")]
+#[schemars(bound = "S: JsonSchema + Default, R: JsonSchema + Default, P: Default, Ready<P>: JsonSchema")]
 #[serde(bound(deserialize = "S: Deserialize<'de>, R: Deserialize<'de>, Supervision<S, R, P>: Default, Ready<P>: Deserialize<'de>", serialize = "S: Serialize, R: Serialize, Ready<P>: Serialize"))]
-#[schemars(rename = "Supervision", bound = "S: JsonSchema + Default, R: JsonSchema + Default, P: Default, Ready<P>: JsonSchema")]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZero<u16>>> {
     #[schemars(description = "Start automatically at login for user daemons and at boot for system daemons and persistent containers. Ephemeral containers start on request.")]
@@ -363,10 +330,8 @@ impl<P: Port> fmt::Display for Supervision<Start, Restart, P> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[words]
 #[schemars(description = "When a daemon or container starts.")]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
 pub enum Start {
     #[schemars(description = "Start at system boot.")]
     Boot,
@@ -376,10 +341,8 @@ pub enum Start {
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[words]
 #[schemars(description = "Restart policy after a daemon or container exits.")]
-#[serde(rename_all = "kebab-case")]
-#[display(rename_all = "kebab-case")]
 pub enum Restart {
     #[schemars(description = "Leave it stopped after exit.")]
     Never,
@@ -389,9 +352,9 @@ pub enum Restart {
     Always,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Copy)]
 #[schemars(description = "Maximum start attempts. Accepts a positive count or `unlimited`.")]
-#[serde(rename_all = "lowercase", expecting = "expected `unlimited`, or a count above zero")]
+#[serde(expecting = "expected `unlimited`, or a count above zero")]
 pub enum Attempts {
     #[schemars(description = "Retry without an attempt limit.")]
     Unlimited,
@@ -399,9 +362,8 @@ pub enum Attempts {
     Count(NonZero<u32>),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Default, Copy)]
 #[schemars(description = "Shutdown signal and time before forced termination.")]
-#[serde(default, deny_unknown_fields)]
 pub struct Stop {
     #[schemars(description = "Initial shutdown signal. Defaults to `TERM` or the container image's stop signal.")]
     pub signal: Option<Signal> = None,
@@ -432,9 +394,8 @@ pub enum Signal {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn optional_route_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<HttpPath>, D::Error> {
-    let path = Option::<HttpPath>::deserialize(deserializer)?;
-    match path {
-        Some(path) if path.has_query() => Err(D::Error::custom(InvalidValue::new("a route path from `/` without a query string", path.to_string()))),
+    match Option::<HttpPath>::deserialize(deserializer)? {
+        Some(path) if path.as_ref().contains('?') => Err(D::Error::custom(InvalidValue::new("a route path from `/` without a query string", path.to_string()))),
         path => Ok(path),
     }
 }

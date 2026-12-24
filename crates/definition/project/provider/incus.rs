@@ -1,36 +1,48 @@
 use core::num::NonZero;
 use std::path::PathBuf;
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, de};
 use url::Url;
 
+use crate::machine::{AssetOption, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
+use crate::reference::Kind;
+use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "IncusMachine", description = "Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing.")]
+#[record(PartialOrd, Ord)]
+#[schemars(rename = "incus.Machine", description = "Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing.")]
 pub struct Machine {
     pub endpoint: Endpoint,
     pub project: String,
-    pub cpus: Option<NonZero<u32>>,
+    pub cpus: Option<NonZero<u32>> = None,
     #[schemars(description = "VM memory limit in bytes.")]
-    pub memory_bytes: Option<NonZero<u64>>,
+    pub memory_bytes: Option<NonZero<u64>> = None,
     #[schemars(description = "The image fingerprint or alias.")]
-    pub image: Option<String>,
-    pub remote: Option<crate::network::Endpoint>,
-    pub pool: Option<String>,
-    pub network: Option<String>,
-    #[serde(default)]
-    pub profiles: Vec<String>,
-    pub credential: Option<VariableName>,
+    pub image: Option<String> = None,
+    pub remote: Option<crate::network::Endpoint> = None,
+    pub pool: Option<String> = None,
+    pub network: Option<String> = None,
+    pub profiles: Vec<String> = Vec::new(),
+    pub credential: Option<VariableName> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "IncusEndpoint")]
+impl Machine {
+    pub(crate) fn offering(&self) -> Offering<'_> {
+        Offering {
+            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Incus { endpoint: &self.endpoint, project: &self.project } },
+            launches: self.image.is_some(),
+            private: true,
+            assets: &[Kind::Disk, Kind::Snapshot, Kind::Image],
+            options: &[AssetOption::StoragePool, AssetOption::Device],
+            ..
+        }
+    }
+}
+
+#[record(PartialOrd, Ord)]
+#[schemars(rename = "incus.Endpoint")]
 pub enum Endpoint {
     Unix(#[serde(deserialize_with = "unix_socket")] PathBuf),
     Https(#[serde(deserialize_with = "https_endpoint")] Url),

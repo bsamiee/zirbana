@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEVec;
 use schemars::json_schema;
@@ -6,29 +6,28 @@ use serde::de::{DeserializeOwned, Error, IntoDeserializer};
 use serde::{Deserialize, Deserializer};
 use serde_path_to_error::Track;
 use serde_untagged::UntaggedEnumVisitor;
-use serde_with::DeserializeAs;
 use serde_with::de::DeserializeAsWrap;
+use serde_with::{DeserializeAs, MapPreventDuplicates, Same};
 
 use crate::errors::InvalidValue;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-pub struct Text;
+struct Lexical;
 
-impl<'de> DeserializeAs<'de, String> for Text {
-    fn deserialize_as<D>(deserializer: D) -> Result<String, D::Error>
-    where D: Deserializer<'de> {
-        let text = String::deserialize(deserializer)?;
-        if text.contains('\0') { Err(D::Error::custom(InvalidValue::new("text with no NUL character", text))) } else { Ok(text) }
-    }
-}
-
-impl<'de> DeserializeAs<'de, NEVec<String>> for Text {
-    fn deserialize_as<D>(deserializer: D) -> Result<NEVec<String>, D::Error>
-    where D: Deserializer<'de> {
-        let words = <Vec<Self> as DeserializeAs<'de, Vec<String>>>::deserialize_as(deserializer)?;
-        NEVec::try_from_vec(words).ok_or_else(|| D::Error::invalid_length(0, &"a command of one word at least"))
+impl<'de> Deserialize<'de> for Lexical {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        UntaggedEnumVisitor::new()
+            .expecting("JSON")
+            .unit(|| Ok(Self))
+            .bool(|_| Ok(Self))
+            .i64(|_| Ok(Self))
+            .u64(|_| Ok(Self))
+            .f64(|_| Ok(Self))
+            .string(|text| if text.contains('\0') { Err(Error::custom(InvalidValue::new("text with no NUL character", text))) } else { Ok(Self) })
+            .seq(|items| items.deserialize::<Vec<Self>>().map(|_| Self))
+            .map(|entries| entries.deserialize::<DeserializeAsWrap<BTreeMap<String, Self>, MapPreventDuplicates<Same, Same>>>().map(|_| Self))
+            .deserialize(deserializer)
     }
 }
 
@@ -79,8 +78,6 @@ macro_rules! schema_as {
 pub(crate) use schema_as;
 
 schema_as! {
-    Text as String => |generator| generator.subschema_for::<String>(),
-    Text as NEVec<String> => |generator| json_schema!({ "type": "array", "items": generator.subschema_for::<String>(), "minItems": 1 }),
     Distinct as NEVec<T> where T => |generator| json_schema!({ "type": "array", "items": generator.subschema_for::<T>(), "minItems": 1 }),
     OneOrDistinct as NEVec<T> where T => |generator| {
         let one = generator.subschema_for::<T>();
@@ -95,5 +92,5 @@ where T: Deserialize<'de> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let value = serde_path_to_error::deserialize(&mut json)?;
     json.end().map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source))?;
-    Ok(value)
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)).map(|Lexical| value)
 }

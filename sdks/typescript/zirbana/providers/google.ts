@@ -3,7 +3,7 @@
 import {build} from "#/values";
 
 /** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
-export type GoogleCloudSql = {
+export type CloudSql = {
     readonly credential?: string;
     /** The Google Cloud project ID. */
     readonly project: string;
@@ -14,7 +14,7 @@ export type GoogleCloudSql = {
 };
 
 /** A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing. */
-export type GoogleCompute = {
+export type Compute = {
     /** Credential variable prefix for Google Cloud. */
     readonly credential?: string;
     readonly externalIp?: boolean;
@@ -31,7 +31,7 @@ export type GoogleCompute = {
     readonly zone: string;
 };
 
-export type GoogleZone = {
+export type Zone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -47,16 +47,16 @@ export type GoogleZone = {
 };
 
 /** A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing. */
-function compute(options: GoogleCompute): {
-    readonly "google.compute": GoogleCompute;
+function compute(options: Compute): {
+    readonly "google.compute": Compute;
 };
 function compute(...stated: unknown[]): unknown {
     return build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, stated);
 }
 
 /** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
-function cloudSql(options: GoogleCloudSql): {
-    readonly "google.cloudSql": GoogleCloudSql;
+function cloudSql(options: CloudSql): {
+    readonly "google.cloudSql": CloudSql;
 };
 function cloudSql(...stated: unknown[]): unknown {
     return build({"builder":"google.cloudSql","kind":"HostedService","tag":"google.cloudSql"}, stated);
@@ -91,8 +91,8 @@ function storage(...stated: unknown[]): unknown {
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function dns(domain: string, options: Omit<GoogleZone, "id">): {
-    readonly "google.dns": GoogleZone;
+function dns(domain: string, options: Omit<Zone, "id">): {
+    readonly "google.dns": Zone;
 };
 function dns(...stated: unknown[]): unknown {
     return build({"builder":"google.dns","kind":"Zone","tag":"google.dns","arguments":["id"],"identity":["id","zone"]}, stated);

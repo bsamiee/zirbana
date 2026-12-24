@@ -5,9 +5,9 @@ from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["DigitaloceanDroplet", "DigitaloceanPostgres", "DigitaloceanZone", "droplet", "postgres", "spaces", "vpc", "zone"]
+__all__ = ["Droplet", "Postgres", "Zone", "droplet", "postgres", "spaces", "vpc", "zone"]
 
-class DigitaloceanDroplet(TypedDict):
+class Droplet(TypedDict):
     """A Droplet size and region. Without `image`, the plan prices the offering and creates nothing."""
 
     credential: NotRequired[str]
@@ -24,7 +24,7 @@ class DigitaloceanDroplet(TypedDict):
     vpc: NotRequired[str]
     """VPC UUID. Omit to use the regional default VPC."""
 
-class DigitaloceanPostgres(TypedDict):
+class Postgres(TypedDict):
     """DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams."""
 
     credential: NotRequired[str]
@@ -33,7 +33,7 @@ class DigitaloceanPostgres(TypedDict):
     size: str
     """The database plan size slug."""
 
-class DigitaloceanZone(TypedDict):
+class Zone(TypedDict):
     adopt: NotRequired[str]
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]

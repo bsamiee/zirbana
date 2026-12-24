@@ -64,7 +64,7 @@ Local `up` runs the relay for the session. Local `apply` alone leaves cross-data
 
 ## [01]-[OWNERSHIP]
 
-Unnamed queues belong to one app. Named queues have one receiver and any number of senders. The receiver inherits the name and retention. With a choice of databases, pass a resource key or declaration to `database` on `receive` or `from` on the sending queue (`from_` in Python). A receiver without a database gets dedicated storage. A stream owns its history and can specify a publishing database.
+Unnamed queues belong to one app. Named queues have one receiver and any number of senders. The receiver inherits the name and retention. With a choice of databases, pass a resource key or declaration as `database` to `queue`, `receive` or `stream`. A receiver without a database gets dedicated storage. A stream owns its history.
 
 For a queue in the same database, PostgreSQL reuses the waiting job's ID for the same key. Across databases, the relay retries with the same source and delivery identity. The receiver retains receipts through the source's recovery window. A retry with different content requires reconciliation.
 

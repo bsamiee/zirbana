@@ -7,38 +7,29 @@ use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
+use serde_with::DeserializeAs;
 
 use crate::app::process::Supervision;
-use crate::decoding::Text;
 use crate::names::ContainerVariable;
 use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
-use crate::schema::Annotation;
+use crate::schema::{builder, record, words};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Standalone Docker container with its own lifetime and restart policy.")]
-#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>", serialize = "K: Serialize, O: Serialize, I: fmt::Display"))]
-#[schemars(rename = "Container", bound = "K: JsonSchema + Default")]
-#[schemars(transform = Annotation::Builder { name: "container", module: "zirbana", positional: vec!["id"] })]
+#[record]
+#[schemars(description = "Standalone Docker container with its own lifetime and restart policy.", rename = "Container", bound = "K: JsonSchema + Default", transform = builder(&["id"]))]
+#[serde(bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>", serialize = "K: Serialize, O: Serialize, I: fmt::Display"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Container<K = Supervision, O = (), I = Reference> {
     #[schemars(description = "Unique container name within its environment. The serialized ID starts with `container:`.")]
-    #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Container }>,
-    #[schemars(description = "Container image reference.")]
-    #[schemars(with = "String")]
+    #[schemars(description = "Container image reference.", with = "String")]
     #[serde_as(deserialize_as = "Pulled", serialize_as = "serde_with::DisplayFromStr")]
     pub image: I,
-    #[schemars(description = "Command arguments replacing the image's default command. The image entry point still runs.")]
-    #[serde_as(as = "Option<Text>")]
-    #[serde(default)]
+    #[schemars(description = "Command arguments replacing the image's default command. The image entry point still runs.", with = "Option<Vec<String>>", length(min = 1))]
     pub command: Option<NEVec<String>> = None,
     #[schemars(description = "Environment variables passed to the container.")]
-    #[serde_as(as = "MapPreventDuplicates<_, Text>")]
     #[serde(default)]
     pub env: BTreeMap<ContainerVariable, String> = BTreeMap::new(),
     #[schemars(description = "Container removal policy. Defaults to `stable`.")]
@@ -62,12 +53,10 @@ pub struct Container<K = Supervision, O = (), I = Reference> {
     pub on: O,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(description = "Docker volume that outlives the containers using it. Declared volumes are unavailable.")]
-#[schemars(transform = Annotation::Builder { name: "volume", module: "zirbana", positional: vec!["id"] })]
+#[record]
+#[schemars(description = "Docker volume that outlives the containers using it. Declared volumes are unavailable.", transform = builder(&["id"]))]
 pub struct Volume {
-    #[schemars(description = "Unique volume name within its environment. The serialized ID starts with `volume:`.", transform = Annotation::Identity)]
+    #[schemars(description = "Unique volume name within its environment. The serialized ID starts with `volume:`.")]
     pub id: Id<{ Kind::Volume }>,
     #[schemars(description = "Machine holding the volume. Omit to use the machine of the workload that mounts it.")]
     pub on: Option<Id<{ Kind::Machine }>> = None,
@@ -77,15 +66,13 @@ pub struct Volume {
     pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, strum::EnumDiscriminants)]
+#[record(Copy, Default, strum::EnumDiscriminants)]
 #[schemars(description = "When the engine removes a container.")]
-#[serde(rename_all = "lowercase", deny_unknown_fields)]
 #[strum_discriminants(derive(Deserialize, derive_more::Display), serde(rename_all = "lowercase"), display(rename_all = "lowercase"))]
 pub enum Lifetime {
     #[schemars(description = "Remove when the container stops or the last session connection closes.")]
     Ephemeral,
-    #[schemars(description = "Remove when the lifetime expires. The renewal rule can extend it.")]
-    #[schemars(transform = Annotation::Builder { name: "expiring", module: "zirbana", positional: vec!["time"] })]
+    #[schemars(description = "Remove when the lifetime expires. The renewal rule can extend it.", transform = builder(&["time"]))]
     Expiring {
         #[schemars(description = "Lifetime before automatic removal.")]
         time: Duration,
@@ -97,18 +84,15 @@ pub enum Lifetime {
     Stable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[words]
 #[schemars(description = "Events that renew the lifetime of an expiring container.")]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
 pub enum Renew {
     #[schemars(description = "Renew on an engine operation or container traffic.")]
     Activity,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[record(Default, Copy)]
 #[schemars(description = "Log file limits for a Docker container or a launchd job.")]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 #[expect(clippy::struct_field_names, reason = "Each field is the key of the `json-file` option it sets, `max-size` and `max-file`")]
 pub struct Logs {
     #[schemars(description = "Log size before rotation. Defaults to 50 MB.")]

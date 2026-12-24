@@ -3,11 +3,11 @@
 """Builders of a definition, and the shapes they return."""
 
 from collections.abc import Mapping, MutableSequence, Sequence
-from typing import Literal, NotRequired, TypedDict, cast, overload
+from typing import Literal, NotRequired, TypedDict, cast
 from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
 import zirbana._values
 
-__all__ = ["AccountBucket", "Acme", "Address", "AddressFamily", "App", "Attempts", "BackupSchedule", "Backups", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanDroplet", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "Container", "Crate", "Daemon", "DatabaseUrl", "Days", "Delivery", "DeliveryGithubDelivery", "Disk", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "Docker", "DockerStart", "Document", "Duration", "Edge", "EdgeCloudflareTunnel", "Environment", "Exporter", "Extension", "ExtensionNameVersion", "Files", "HostIdentity", "HostIdentityHostAuthority", "HostIdentityHostKey", "HostedService", "HostedServiceAwsObjectStorage", "HostedServiceAwsRds", "HostedServiceAzureFlexibleServer", "HostedServiceCloudflareObjectStorage", "HostedServiceCloudflareObjectStorageFields", "HostedServiceDigitaloceanPostgres", "HostedServiceDigitaloceanSpaces", "HostedServiceDopplerProject", "HostedServiceDopplerProjectFields", "HostedServiceGoogleCloudSql", "HttpProbe", "Identity", "Image", "ImageRepository", "Ingress", "Instance", "IpNet", "Ipv4Net", "Ipv6Net", "KeySpace", "Lifecycle", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineConnection", "MachineImage", "Mesh", "MeshNetbirdNetwork", "MeshNetbirdNetworkFields", "MeshTailscaleTailnet", "MeshTailscaleTailnetFields", "NamedQueue", "Nat", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "ObjectStorage", "Origin", "OtlpProtocol", "Override", "Package", "Place", "Postgres", "PostgresLimits", "PostgresStore", "PrivateQueue", "Process", "ProcessHandle", "ProcessReference", "ProcessRunSeed", "Queue", "Ready", "ReadyExec", "ReadyHttp", "ReadyTcp", "Receive", "ReceivedQueue", "Redirect", "Renew", "Replicas", "Request", "RequestBucket", "RequestCache", "RequestIdentity", "RequestKv", "RequestNamedQueue", "RequestPostgres", "RequestPrivateQueue", "RequestProcess", "RequestReceive", "RequestStream", "ReservedAddress", "ResourceKind", "Restart", "RetireMachine", "Route", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "SelfHostedService", "Setting", "SettingSecret", "SettingSecretFields", "SettingValue", "Signal", "Size", "SnapshotSource", "Source", "SourceFiles", "SourceImage", "Ssh", "SshAlgorithms", "SshIdentity", "SshIdentitySshAgent", "SshIdentitySshAgentFields", "SshIdentitySshCertificate", "SshIdentitySshCertificateFields", "Start", "StaticRoute", "Stop", "StorageDisposition", "Store", "StoreAwsS3", "StoreAzureBlob", "StoreBackblazeB2", "StoreCloudflareR2", "StoreGoogleStorage", "StorePostgresStore", "StoreS3Compatible", "Stream", "Structure", "Subnet", "Supervision", "Telemetry", "UserName", "VirtualNetwork", "Visibility", "Volume", "WorkingDirectory", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "acme", "app", "aws", "azure", "backblaze", "backend", "backups", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "expiring", "external_zone", "file", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "local", "machine", "machine_image", "nat", "netbird", "node", "otlp", "override", "place", "postgres", "postgres_store", "python", "queue", "receive", "reserved_address", "retire_machine", "route", "rust", "s3_compatible", "scrape", "secret", "ssh", "ssh_agent", "ssh_certificate", "static_route", "stream", "subnet", "tailscale", "telemetry", "volume", "vpc"]
+__all__ = ["AccountBucket", "Acme", "Address", "AddressFamily", "App", "Attempts", "Backend", "BackupSchedule", "Backups", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanDroplet", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "Container", "Crate", "Daemon", "DatabaseUrl", "Days", "Delivery", "DeliveryGithubDelivery", "Disk", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "Docker", "DockerStart", "Duration", "Edge", "EdgeCloudflareTunnel", "Environment", "Extension", "ExtensionNameVersion", "Files", "HostIdentity", "HostIdentityHostAuthority", "HostIdentityHostKey", "HostedService", "HostedServiceAwsObjectStorage", "HostedServiceAwsRds", "HostedServiceAzureFlexibleServer", "HostedServiceCloudflareObjectStorage", "HostedServiceCloudflareObjectStorageFields", "HostedServiceDigitaloceanPostgres", "HostedServiceDigitaloceanSpaces", "HostedServiceDopplerProject", "HostedServiceDopplerProjectFields", "HostedServiceGoogleCloudSql", "HttpProbe", "Identity", "Image", "ImageRepository", "Ingress", "Instance", "IpNet", "Ipv4Net", "Ipv6Net", "KeySpace", "Lifecycle", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineConnection", "MachineImage", "Mesh", "MeshNetbirdNetwork", "MeshNetbirdNetworkFields", "MeshTailscaleTailnet", "MeshTailscaleTailnetFields", "Nat", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "ObjectStorage", "Origin", "Otlp", "OtlpProtocol", "Override", "Package", "Place", "Postgres", "PostgresLimits", "PostgresStore", "Process", "ProcessHandle", "ProcessReference", "ProcessRunSeed", "Queue", "Ready", "ReadyExec", "ReadyHttp", "ReadyTcp", "Receive", "Renew", "Replicas", "Request", "RequestBucket", "RequestCache", "RequestIdentity", "RequestKv", "RequestPostgres", "RequestProcess", "RequestQueue", "RequestReceive", "RequestStream", "ReservedAddress", "ResourceKind", "Restart", "RetireMachine", "Route", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "SelfHostedService", "Setting", "SettingSecret", "SettingSecretFields", "SettingValue", "Signal", "Size", "SnapshotSource", "Source", "SourceFiles", "SourceImage", "Ssh", "SshAlgorithms", "SshIdentity", "SshIdentitySshAgent", "SshIdentitySshAgentFields", "SshIdentitySshCertificate", "SshIdentitySshCertificateFields", "Start", "StaticRoute", "Stop", "StorageDisposition", "Store", "StoreAwsS3", "StoreAzureBlob", "StoreBackblazeB2", "StoreCloudflareR2", "StoreGoogleStorage", "StorePostgresStore", "StoreS3Compatible", "Stream", "Structure", "Subnet", "Supervision", "Telemetry", "Visibility", "Volume", "Vpc", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "acme", "app", "aws", "azure", "backblaze", "backend", "backups", "binary", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "expiring", "external_zone", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "local", "machine", "machine_image", "nat", "netbird", "node", "otlp", "override", "place", "postgres", "postgres_store", "python", "queue", "receive", "reserved_address", "retire_machine", "route", "rust", "s3_compatible", "scrape", "secret", "ssh", "ssh_agent", "ssh_certificate", "static_route", "stream", "subnet", "tailscale", "telemetry", "volume", "vpc"]
 
 class AccountBucket(TypedDict):
     """Existing bucket located by name in the provider account."""
@@ -48,6 +48,34 @@ class App(TypedDict):
 
 type Attempts = Literal["unlimited"] | int
 """Maximum start attempts. Accepts a positive count or `unlimited`."""
+
+class Backend(TypedDict):
+    """Backend definition containing apps, environments, and defaults shared across deployments."""
+
+    apps: NotRequired[Sequence[App]]
+    """Apps defined in this backend. Named environments run every app by default."""
+    backend: str
+    """Backend name used to identify its deployments and resources."""
+    delivery: NotRequired[Delivery]
+    """How a code host promotes revisions and manages previews for this backend."""
+    environments: NotRequired[Sequence[Environment]]
+    """Named deployment environments, such as staging and production."""
+    hosted: NotRequired[Sequence[HostedService]]
+    """Default hosted services by resource category. Named environments can override individual categories."""
+    local: NotRequired[Local]
+    """Configuration for running the backend on the development computer."""
+    network: NotRequired[Mesh]
+    """Private connectivity shared across machines and CI."""
+    registry: NotRequired[ImageRepository]
+    """Repository that receives images built from this definition, such as `ghcr.io/acme/shop`. An environment can name its own. Publishing to it is unavailable."""
+    schema: str
+    """Definition schema version emitted by the SDK."""
+    state: NotRequired[Store]
+    """Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket."""
+    telemetry: NotRequired[Telemetry]
+    """Default OpenTelemetry export destination for application processes."""
+    timeout: NotRequired[Duration]
+    """Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation."""
 
 class BackupSchedule(TypedDict):
     """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
@@ -120,22 +148,22 @@ class CapacitySsh(TypedDict):
 
     ssh: Ssh
 
-type _CapacityDigitaloceanDropletDigitaloceanDroplet = digitalocean.DigitaloceanDroplet
+type _CapacityDigitaloceanDropletDigitaloceanDroplet = digitalocean.Droplet
 CapacityDigitaloceanDroplet = TypedDict("CapacityDigitaloceanDroplet", {"digitalocean.droplet": _CapacityDigitaloceanDropletDigitaloceanDroplet})
 
-type _CapacityAwsEc2AwsEc2 = aws.AwsEc2
+type _CapacityAwsEc2AwsEc2 = aws.Ec2
 CapacityAwsEc2 = TypedDict("CapacityAwsEc2", {"aws.ec2": _CapacityAwsEc2AwsEc2})
 
-type _CapacityAzureVirtualMachineAzureVirtualMachine = azure.AzureVirtualMachine
+type _CapacityAzureVirtualMachineAzureVirtualMachine = azure.VirtualMachine
 CapacityAzureVirtualMachine = TypedDict("CapacityAzureVirtualMachine", {"azure.virtualMachine": _CapacityAzureVirtualMachineAzureVirtualMachine})
 
-type _CapacityGoogleComputeGoogleCompute = google.GoogleCompute
+type _CapacityGoogleComputeGoogleCompute = google.Compute
 CapacityGoogleCompute = TypedDict("CapacityGoogleCompute", {"google.compute": _CapacityGoogleComputeGoogleCompute})
 
-type _CapacityHostingerVpsHostingerVps = hostinger.HostingerVps
+type _CapacityHostingerVpsHostingerVps = hostinger.Vps
 CapacityHostingerVps = TypedDict("CapacityHostingerVps", {"hostinger.vps": _CapacityHostingerVpsHostingerVps})
 
-type _CapacityIncusMachineIncusMachine = incus.IncusMachine
+type _CapacityIncusMachineIncusMachine = incus.Machine
 CapacityIncusMachine = TypedDict("CapacityIncusMachine", {"incus.machine": _CapacityIncusMachineIncusMachine})
 
 class Container(TypedDict):
@@ -193,7 +221,7 @@ class Daemon(TypedDict):
     """Executable source. Defaults to a program already installed on the host."""
     command: MutableSequence[str] | tuple[str, ...]
     """Executable and command arguments."""
-    cwd: NotRequired[WorkingDirectory]
+    cwd: NotRequired[str]
     """Working directory. Defaults to the engine directory for the service's scope."""
     env: NotRequired[Mapping[str, str]]
     """Process environment. The default `PATH` is used unless overridden here."""
@@ -211,7 +239,7 @@ class Daemon(TypedDict):
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
     scope: NotRequired[Scope]
     """Service manager scope. Defaults to the user scope locally and system scope in named environments."""
-    user: NotRequired[UserName]
+    user: NotRequired[str]
     """Username for a system service. Defaults to `root`."""
 
 type DatabaseUrl = str
@@ -222,7 +250,7 @@ type Days = str
 
 type Delivery = DeliveryGithubDelivery
 
-type _DeliveryGithubDeliveryGithubDelivery = github.GitHubDelivery
+type _DeliveryGithubDeliveryGithubDelivery = github.Delivery
 DeliveryGithubDelivery = TypedDict("DeliveryGithubDelivery", {"github.delivery": _DeliveryGithubDeliveryGithubDelivery})
 
 class Disk(TypedDict):
@@ -299,40 +327,12 @@ class Docker(TypedDict):
 type DockerStart = Literal["login"]
 """Automatic Docker startup policy for the development computer."""
 
-class Document(TypedDict):
-    """Backend definition containing apps, environments, and defaults shared across deployments."""
-
-    apps: NotRequired[Sequence[App]]
-    """Apps defined in this backend. Named environments run every app by default."""
-    backend: str
-    """Backend name used to identify its deployments and resources."""
-    delivery: NotRequired[Delivery]
-    """How a code host promotes revisions and manages previews for this backend."""
-    environments: NotRequired[Sequence[Environment]]
-    """Named deployment environments, such as staging and production."""
-    hosted: NotRequired[Sequence[HostedService]]
-    """Default hosted services by resource category. Named environments can override individual categories."""
-    local: NotRequired[Local]
-    """Configuration for running the backend on the development computer."""
-    network: NotRequired[Mesh]
-    """Private connectivity shared across machines and CI."""
-    registry: NotRequired[ImageRepository]
-    """Repository that receives images built from this definition, such as `ghcr.io/acme/shop`. An environment can name its own. Publishing to it is unavailable."""
-    schema: str
-    """Definition schema version emitted by the SDK."""
-    state: NotRequired[Store]
-    """Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket."""
-    telemetry: NotRequired[Telemetry]
-    """Default OpenTelemetry export destination for application processes."""
-    timeout: NotRequired[Duration]
-    """Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation."""
-
 type Duration = str
 """Positive duration with microsecond precision. Accepts compact values such as `2d`, `30s`, and `1h 30m`, as well as ISO 8601 values such as `PT30S`. A day is 24 hours. Use fixed units such as days or hours."""
 
 type Edge = EdgeCloudflareTunnel
 
-type _EdgeCloudflareTunnelCloudflareTunnel = cloudflare.CloudflareTunnel
+type _EdgeCloudflareTunnelCloudflareTunnel = cloudflare.Tunnel
 EdgeCloudflareTunnel = TypedDict("EdgeCloudflareTunnel", {"cloudflare.tunnel": _EdgeCloudflareTunnelCloudflareTunnel})
 
 class Environment(TypedDict):
@@ -364,7 +364,7 @@ class Environment(TypedDict):
     """Label added to route subdomains so environments can share a DNS zone."""
     machines: NotRequired[Sequence[Machine]]
     """Machines available to this environment. Each machine belongs to one environment."""
-    networks: NotRequired[Sequence[VirtualNetwork]]
+    networks: NotRequired[Sequence[Vpc]]
     """Private address spaces, subnet membership and static routes. Each network has its own routing table."""
     overrides: NotRequired[Sequence[Override]]
     """Settings and native resources of one app that differ in this environment."""
@@ -395,12 +395,6 @@ class Environment(TypedDict):
     zone: NotRequired[Zone]
     """Default DNS zone for routes that omit their own zone."""
 
-class Exporter(TypedDict):
-    endpoint: str
-    """Exact endpoint for this signal, including its complete path for OTLP over HTTP."""
-    protocol: NotRequired[OtlpProtocol]
-    """Transport for this signal. Inherits the collector protocol when omitted."""
-
 type Extension = str | ExtensionNameVersion
 """An extension name from the server catalog, optionally pinned to a PostgreSQL extension version."""
 
@@ -429,16 +423,16 @@ class HostIdentityHostAuthority(TypedDict):
 type HostedService = HostedServiceAwsRds | HostedServiceAzureFlexibleServer | HostedServiceGoogleCloudSql | HostedServiceDigitaloceanPostgres | HostedServiceAwsObjectStorage | HostedServiceDigitaloceanSpaces | HostedServiceCloudflareObjectStorage | HostedServiceDopplerProject
 """Hosted service for a resource category. Regional offerings specify their own provider and region."""
 
-type _HostedServiceAwsRdsAwsRds = aws.AwsRds
+type _HostedServiceAwsRdsAwsRds = aws.Rds
 HostedServiceAwsRds = TypedDict("HostedServiceAwsRds", {"aws.rds": _HostedServiceAwsRdsAwsRds})
 
-type _HostedServiceAzureFlexibleServerAzureFlexibleServer = azure.AzureFlexibleServer
+type _HostedServiceAzureFlexibleServerAzureFlexibleServer = azure.FlexibleServer
 HostedServiceAzureFlexibleServer = TypedDict("HostedServiceAzureFlexibleServer", {"azure.flexibleServer": _HostedServiceAzureFlexibleServerAzureFlexibleServer})
 
-type _HostedServiceGoogleCloudSqlGoogleCloudSql = google.GoogleCloudSql
+type _HostedServiceGoogleCloudSqlGoogleCloudSql = google.CloudSql
 HostedServiceGoogleCloudSql = TypedDict("HostedServiceGoogleCloudSql", {"google.cloudSql": _HostedServiceGoogleCloudSqlGoogleCloudSql})
 
-type _HostedServiceDigitaloceanPostgresDigitaloceanPostgres = digitalocean.DigitaloceanPostgres
+type _HostedServiceDigitaloceanPostgresDigitaloceanPostgres = digitalocean.Postgres
 HostedServiceDigitaloceanPostgres = TypedDict("HostedServiceDigitaloceanPostgres", {"digitalocean.postgres": _HostedServiceDigitaloceanPostgresDigitaloceanPostgres})
 
 type _HostedServiceAwsObjectStorageAwsObjectStorage = ObjectStorage
@@ -471,7 +465,7 @@ class Identity(TypedDict):
 
     callback: NotRequired[str]
     """Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE."""
-    native: NotRequired[MutableSequence[Redirect] | tuple[Redirect, ...]]
+    native: NotRequired[MutableSequence[str] | tuple[str, ...]]
     """Redirect URIs for an optional separate native client."""
 
 class Image(TypedDict):
@@ -509,7 +503,7 @@ class Instance(TypedDict):
     """Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider."""
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
-    serves: NotRequired[Sequence[App | RequestNamedQueue]]
+    serves: NotRequired[Sequence[App | RequestQueue]]
     """Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. Named queues with their own database can be assigned to PostgreSQL."""
     service: ResourceKind
     """Resource category this instance serves, such as `postgres` or `bucket`."""
@@ -632,7 +626,7 @@ class MachineConnection(TypedDict):
     """Timeout for connecting and authenticating. Defaults to 30 seconds."""
     unanswered: NotRequired[int]
     """Consecutive unanswered keepalives before disconnecting. Defaults to 3."""
-    user: NotRequired[UserName]
+    user: NotRequired[str]
     """Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies."""
 
 class MachineImage(TypedDict):
@@ -668,14 +662,6 @@ class MeshNetbirdNetworkFields(TypedDict):
     credential: NotRequired[str]
     endpoint: str
     """Management API root, including its API path. Hosted and self-managed endpoints use the same contract."""
-
-type _NamedQueueAliases = MutableSequence[Address] | tuple[Address, ...]
-type _NamedQueueFrom = str | RequestPostgres
-type _NamedQueueName = str
-type _NamedQueueProtect = bool
-type _NamedQueueRetention = Duration
-NamedQueue = TypedDict("NamedQueue", {"aliases": NotRequired[_NamedQueueAliases], "from": NotRequired[_NamedQueueFrom], "name": _NamedQueueName, "protect": NotRequired[_NamedQueueProtect], "retention": NotRequired[_NamedQueueRetention]})
-"""Named queue for sending jobs to the app that receives it."""
 
 class Nat(TypedDict):
     address: NotRequired[str]
@@ -737,6 +723,12 @@ class Origin(TypedDict):
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
+
+class Otlp(TypedDict):
+    endpoint: str
+    """Exact endpoint for this signal, including its complete path for OTLP over HTTP."""
+    protocol: NotRequired[OtlpProtocol]
+    """Transport for this signal. Inherits the collector protocol when omitted."""
 
 type OtlpProtocol = Literal["grpc", "http/protobuf", "http/json"]
 
@@ -803,18 +795,6 @@ class PostgresStore(TypedDict):
     """Credential variable prefix for the login's password."""
     url: DatabaseUrl
 
-class PrivateQueue(TypedDict):
-    """Queue its app alone sends to and receives from."""
-
-    aliases: NotRequired[MutableSequence[Address] | tuple[Address, ...]]
-    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
-    database: NotRequired[str | RequestPostgres]
-    """PostgreSQL request that stores the queue."""
-    protect: NotRequired[bool]
-    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
-    retention: NotRequired[Duration]
-    """Retention of completed and dead-letter jobs. Defaults to 7 days."""
-
 class Process(TypedDict):
     """Application process or one-time task. Continuous processes restart after exit."""
 
@@ -839,7 +819,19 @@ class ProcessRunSeed(TypedDict):
 type ProcessReference = App | ProcessHandle
 """Address of an app's process, such as `app:shop/process:web`."""
 
-type Queue = NamedQueue | PrivateQueue
+class Queue(TypedDict):
+    """Job queue. A name lets another app receive its jobs. A queue without a name belongs to its app."""
+
+    aliases: NotRequired[MutableSequence[Address] | tuple[Address, ...]]
+    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
+    database: NotRequired[str | RequestPostgres]
+    """The app's PostgreSQL request it sends from. It also stores a queue without a name. State it when the app has more than one."""
+    name: NotRequired[str]
+    """Name shared by sending and receiving apps."""
+    protect: NotRequired[bool]
+    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
+    retention: NotRequired[Duration]
+    """Retention of completed and dead-letter jobs. Defaults to 7 days."""
 
 type Ready = Literal["notify"] | ReadyHttp | ReadyTcp | ReadyExec
 """When a started workload counts as ready: on the word of systemd's notify protocol, or once a probe answers."""
@@ -866,22 +858,9 @@ class Receive(TypedDict):
     """Receiver for a named queue. Jobs run in the app's chosen PostgreSQL database."""
 
     database: NotRequired[str | RequestPostgres]
-    """This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request."""
-    queue: ReceivedQueue
+    """The app's PostgreSQL request for processing jobs. State it when the app has more than one."""
+    queue: Queue
     """Named queue this app receives from."""
-
-class ReceivedQueue(TypedDict):
-    """Identity and options a named queue's sending and receiving apps agree on."""
-
-    aliases: NotRequired[MutableSequence[Address] | tuple[Address, ...]]
-    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
-    name: str
-    protect: NotRequired[bool]
-    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
-    retention: NotRequired[Duration]
-
-type Redirect = str
-"""A redirect of a native client: an absolute URI of its own scheme or of `https`, or of `http` to `localhost` or a loopback address."""
 
 type Renew = Literal["activity"]
 """Events that renew the lifetime of an expiring container."""
@@ -889,7 +868,7 @@ type Renew = Literal["activity"]
 type Replicas = Literal["each"] | int
 """Number of copies, or `each` for one on every eligible machine."""
 
-type Request = RequestPostgres | RequestBucket | RequestCache | RequestKv | RequestStream | RequestNamedQueue | RequestPrivateQueue | RequestReceive | RequestIdentity | RequestProcess
+type Request = RequestPostgres | RequestBucket | RequestCache | RequestKv | RequestStream | RequestQueue | RequestReceive | RequestIdentity | RequestProcess
 """Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend."""
 
 class RequestPostgres(TypedDict):
@@ -917,15 +896,10 @@ class RequestStream(TypedDict):
 
     stream: Stream
 
-class RequestNamedQueue(TypedDict):
+class RequestQueue(TypedDict):
     """Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs."""
 
-    queue: NamedQueue
-
-class RequestPrivateQueue(TypedDict):
-    """Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs."""
-
-    queue: PrivateQueue
+    queue: Queue
 
 class RequestReceive(TypedDict):
     """Receive and process jobs from a named queue. Exactly one app can receive from each named queue."""
@@ -1075,7 +1049,7 @@ class Ssh(TypedDict):
     """Hostname or IP address of the SSH server."""
     port: NotRequired[int]
     """SSH port. Defaults to 22."""
-    user: NotRequired[UserName]
+    user: NotRequired[str]
     """SSH username. Defaults to `root`."""
 
 class SshAlgorithms(TypedDict):
@@ -1131,7 +1105,7 @@ type StorageDisposition = Literal["retain", "delete"]
 type Store = StoreAwsS3 | StoreCloudflareR2 | StoreBackblazeB2 | StoreGoogleStorage | StoreAzureBlob | StoreS3Compatible | StorePostgresStore
 """Existing store for remote state or backups."""
 
-type _StoreAwsS3AwsS3 = aws.AwsS3
+type _StoreAwsS3AwsS3 = aws.S3
 StoreAwsS3 = TypedDict("StoreAwsS3", {"aws.s3": _StoreAwsS3AwsS3})
 """An existing Amazon S3 bucket."""
 
@@ -1147,7 +1121,7 @@ type _StoreGoogleStorageGoogleStorage = AccountBucket
 StoreGoogleStorage = TypedDict("StoreGoogleStorage", {"google.storage": _StoreGoogleStorageGoogleStorage})
 """Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable."""
 
-type _StoreAzureBlobAzureBlob = azure.AzureBlob
+type _StoreAzureBlobAzureBlob = azure.Blob
 StoreAzureBlob = TypedDict("StoreAzureBlob", {"azure.blob": _StoreAzureBlobAzureBlob})
 """Existing Azure Blob Storage container for remote state. State and backups on it are unavailable."""
 
@@ -1161,14 +1135,21 @@ class StorePostgresStore(TypedDict):
 
     postgresStore: PostgresStore
 
-type _StreamAliases = MutableSequence[Address] | tuple[Address, ...]
-type _StreamFrom = str | RequestPostgres
-type _StreamPartition = int
-type _StreamProtect = bool
-type _StreamRetention = Duration
-type _StreamSize = Size
-Stream = TypedDict("Stream", {"aliases": NotRequired[_StreamAliases], "from": NotRequired[_StreamFrom], "partition": NotRequired[_StreamPartition], "protect": NotRequired[_StreamProtect], "retention": NotRequired[_StreamRetention], "size": NotRequired[_StreamSize]})
-"""A stream with separate retained history and an optional transactional publishing database."""
+class Stream(TypedDict):
+    """A stream with separate retained history and an optional transactional publishing database."""
+
+    aliases: NotRequired[MutableSequence[Address] | tuple[Address, ...]]
+    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
+    database: NotRequired[str | RequestPostgres]
+    """The app's PostgreSQL request it publishes from. Omit to use the app's only PostgreSQL request."""
+    partition: NotRequired[int]
+    """Entries per partition. Retention removes whole partitions. Defaults to 200,000."""
+    protect: NotRequired[bool]
+    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
+    retention: NotRequired[Duration]
+    """Retention for unread entries. Defaults to 7 days."""
+    size: NotRequired[Size]
+    """Maximum retained bytes. The stream removes its oldest partitions to meet this limit. Omit for no size limit."""
 
 class Structure(TypedDict):
     """SQL schema directory and reconciliation options."""
@@ -1214,40 +1195,15 @@ class Supervision(TypedDict):
 class Telemetry(TypedDict):
     endpoint: str
     """Collector base URL. HTTP exporters append the path for each signal."""
-    logs: NotRequired[Exporter]
-    metrics: NotRequired[Exporter]
+    logs: NotRequired[Otlp]
+    metrics: NotRequired[Otlp]
     protocol: NotRequired[OtlpProtocol]
     """Export transport. Defaults to OTLP over HTTP with binary protobuf."""
     request: NotRequired[Size]
     """Maximum export request size. Defaults to 64 MiB."""
     response: NotRequired[Size]
     """Maximum collector response size. Defaults to 4 MiB."""
-    traces: NotRequired[Exporter]
-
-type UserName = str
-"""Name of a user of a host: one a daemon runs as, or one a machine is reached as."""
-
-class VirtualNetwork(TypedDict):
-    """Private address space with its subnets and routes."""
-
-    adopt: NotRequired[str]
-    """Native ID of an existing object to take over. The engine then manages it as one it created."""
-    aliases: NotRequired[MutableSequence[Address] | tuple[Address, ...]]
-    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
-    blocks: MutableSequence[IpNet] | tuple[IpNet, ...]
-    """Nonoverlapping IPv4 or IPv6 CIDR blocks for the network."""
-    existing: NotRequired[str]
-    """Native ID of an object to read. The engine uses it and never changes or removes it."""
-    id: str
-    """Unique network name within its environment. The serialized ID starts with `network:`."""
-    operators: NotRequired[MutableSequence[IpNet] | tuple[IpNet, ...]]
-    """Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH."""
-    peers: NotRequired[Sequence[VirtualNetwork]]
-    """Other networks in this environment to peer with. Declare each peering once."""
-    protect: NotRequired[bool]
-    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
-    provider: NotRequired[NetworkProvider]
-    subnets: NotRequired[Sequence[Subnet]]
+    traces: NotRequired[Otlp]
 
 type Visibility = Literal["public", "private"]
 
@@ -1267,29 +1223,48 @@ class Volume(TypedDict):
     protect: NotRequired[bool]
     """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
 
-type WorkingDirectory = str
-"""A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end."""
+class Vpc(TypedDict):
+    """Private address space with its subnets and routes."""
+
+    adopt: NotRequired[str]
+    """Native ID of an existing object to take over. The engine then manages it as one it created."""
+    aliases: NotRequired[MutableSequence[Address] | tuple[Address, ...]]
+    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
+    blocks: MutableSequence[IpNet] | tuple[IpNet, ...]
+    """Nonoverlapping IPv4 or IPv6 CIDR blocks for the network."""
+    existing: NotRequired[str]
+    """Native ID of an object to read. The engine uses it and never changes or removes it."""
+    id: str
+    """Unique network name within its environment. The serialized ID starts with `network:`."""
+    operators: NotRequired[MutableSequence[IpNet] | tuple[IpNet, ...]]
+    """Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH."""
+    peers: NotRequired[Sequence[Vpc]]
+    """Other networks in this environment to peer with. Declare each peering once."""
+    protect: NotRequired[bool]
+    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
+    provider: NotRequired[NetworkProvider]
+    subnets: NotRequired[Sequence[Subnet]]
 
 type Zone = ZoneCloudflareZone | ZoneDigitaloceanZone | ZoneAwsRoute53 | ZoneGoogleDns | ZoneAzureDns | ZoneExternalZone
 """DNS zone at its provider. Without `existing` or `adopt`, the engine reads the zone the account serves for this domain."""
 
-type _ZoneCloudflareZoneCloudflareZone = cloudflare.CloudflareZone
+type _ZoneCloudflareZoneCloudflareZone = cloudflare.Zone
 ZoneCloudflareZone = TypedDict("ZoneCloudflareZone", {"cloudflare.zone": _ZoneCloudflareZoneCloudflareZone})
 """Cloudflare zone located by exact domain and optional account."""
 
-type _ZoneDigitaloceanZoneDigitaloceanZone = digitalocean.DigitaloceanZone
+type _ZoneDigitaloceanZoneDigitaloceanZone = digitalocean.Zone
 ZoneDigitaloceanZone = TypedDict("ZoneDigitaloceanZone", {"digitalocean.zone": _ZoneDigitaloceanZoneDigitaloceanZone})
 """DigitalOcean DNS zone in the account selected by the credentials."""
 
-type _ZoneAwsRoute53AwsRoute53 = aws.AwsZone
+type _ZoneAwsRoute53AwsRoute53 = aws.Zone
 ZoneAwsRoute53 = TypedDict("ZoneAwsRoute53", {"aws.route53": _ZoneAwsRoute53AwsRoute53})
 """Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain."""
 
-type _ZoneGoogleDnsGoogleDns = google.GoogleZone
+type _ZoneGoogleDnsGoogleDns = google.Zone
 ZoneGoogleDns = TypedDict("ZoneGoogleDns", {"google.dns": _ZoneGoogleDnsGoogleDns})
 """Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`."""
 
-type _ZoneAzureDnsAzureDns = azure.AzureZone
+type _ZoneAzureDnsAzureDns = azure.Zone
 ZoneAzureDns = TypedDict("ZoneAzureDns", {"azure.dns": _ZoneAzureDnsAzureDns})
 """A public Azure DNS zone in its subscription and resource group."""
 
@@ -1321,6 +1296,20 @@ def app(name: str, source: Source, /, *, aliases: MutableSequence[Address] | tup
         settings: Application settings keyed by name. Plain values can be overridden per environment.
     """
     return cast(App, zirbana._values.build({"builder":"app","kind":"app","arguments":["id","source"],"identity":["id","app"],"converted":{"processes":{"children":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}},"resources":{"linked":{"tag":"process","shape":"Request","child":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}}}}}, {"id": name, "source": source, "aliases": aliases, "processes": processes, "protect": protect, "resources": resources, "settings": settings}))
+
+def backend(backend: str, /, *declarations: App | Environment | Local | Telemetry, delivery: Delivery | None = None, hosted: Sequence[HostedService] | None = None, network: Mesh | None = None, registry: ImageRepository | None = None, state: Store | None = None, timeout: Duration | None = None) -> Backend:
+    """Backend definition containing apps, environments, and defaults shared across deployments.
+
+    Args:
+        backend: Backend name used to identify its deployments and resources.
+        delivery: How a code host promotes revisions and manages previews for this backend.
+        hosted: Default hosted services by resource category. Named environments can override individual categories.
+        network: Private connectivity shared across machines and CI.
+        registry: Repository that receives images built from this definition, such as `ghcr.io/acme/shop`. An environment can name its own. Publishing to it is unavailable.
+        state: Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket.
+        timeout: Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation.
+    """
+    return cast(Backend, zirbana._values.build({"builder":"backend","kind":"backend","arguments":["backend"],"constants":{"schema":"0.0.0"},"declarations":{"app":["apps"],"environment":["environments"],"local":"local","telemetry":"telemetry"}}, {"backend": backend, "delivery": delivery, "hosted": hosted, "network": network, "registry": registry, "state": state, "timeout": timeout}, declarations))
 
 def backups(store: Store, /, *, schedule: BackupSchedule | None = None) -> Backups:
     """Bucket and schedule for database recovery copies.
@@ -1376,11 +1365,11 @@ def rust(path: str, /, *, bin: str | None = None, build: MutableSequence[str] | 
     """
     return cast(BaseRust, zirbana._values.build({"builder":"rust","kind":"Base","tag":"rust","arguments":["path"]}, {"path": path, "bin": bin, "build": build, "cache": cache, "env": env}))
 
-def file(file: str, /) -> BinaryFile:
+def binary(file: str, /) -> BinaryFile:
     """Upload an executable from the specified file path."""
-    return cast(BinaryFile, zirbana._values.build({"builder":"file","kind":"Binary","arguments":["file"]}, {"file": file}))
+    return cast(BinaryFile, zirbana._values.build({"builder":"binary","kind":"Binary","arguments":["file"]}, {"file": file}))
 
-def ssh(*, host: str, port: int | None = None, user: UserName | None = None) -> CapacitySsh:
+def ssh(*, host: str, port: int | None = None, user: str | None = None) -> CapacitySsh:
     """Existing machine reached over SSH.
 
     Args:
@@ -1409,7 +1398,7 @@ def container(name: str, /, *, adopt: str | None = None, aliases: MutableSequenc
     """
     return cast(Container, zirbana._values.build({"builder":"container","kind":"container","arguments":["id"],"identity":["id","container"]}, {"id": name, "adopt": adopt, "aliases": aliases, "command": command, "env": env, "existing": existing, "image": image, "keep": keep, "lifetime": lifetime, "logs": logs, "port": port, "protect": protect}))
 
-def daemon(name: str, /, *, adopt: str | None = None, after: Sequence[Daemon] | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, binary: Binary | None = None, command: MutableSequence[str] | tuple[str, ...], cwd: WorkingDirectory | None = None, env: Mapping[str, str] | None = None, existing: str | None = None, keep: Supervision | None = None, limits: Limits | None = None, logs: Logs | None = None, protect: bool | None = None, scope: Scope | None = None, user: UserName | None = None) -> Daemon:
+def daemon(name: str, /, *, adopt: str | None = None, after: Sequence[Daemon] | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, binary: Binary | None = None, command: MutableSequence[str] | tuple[str, ...], cwd: str | None = None, env: Mapping[str, str] | None = None, existing: str | None = None, keep: Supervision | None = None, limits: Limits | None = None, logs: Logs | None = None, protect: bool | None = None, scope: Scope | None = None, user: str | None = None) -> Daemon:
     """Native service managed by launchd on macOS or systemd on Linux.
 
     Args:
@@ -1461,22 +1450,7 @@ def disk_snapshot(name: str, source: SnapshotSource, /, *, adopt: str | None = N
     """
     return cast(DiskSnapshot, zirbana._values.build({"builder":"diskSnapshot","kind":"diskSnapshot","arguments":["id","source"],"identity":["id","snapshot"]}, {"id": name, "source": source, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "protect": protect}))
 
-def backend(backend: str, /, *declarations: App | Environment | Local, delivery: Delivery | None = None, hosted: Sequence[HostedService] | None = None, network: Mesh | None = None, registry: ImageRepository | None = None, state: Store | None = None, telemetry: Telemetry | None = None, timeout: Duration | None = None) -> Document:
-    """Backend definition containing apps, environments, and defaults shared across deployments.
-
-    Args:
-        backend: Backend name used to identify its deployments and resources.
-        delivery: How a code host promotes revisions and manages previews for this backend.
-        hosted: Default hosted services by resource category. Named environments can override individual categories.
-        network: Private connectivity shared across machines and CI.
-        registry: Repository that receives images built from this definition, such as `ghcr.io/acme/shop`. An environment can name its own. Publishing to it is unavailable.
-        state: Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket.
-        telemetry: Default OpenTelemetry export destination for application processes.
-        timeout: Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation.
-    """
-    return cast(Document, zirbana._values.build({"builder":"backend","kind":"backend","arguments":["backend"],"constants":{"schema":"0.0.0"},"declarations":{"app":["apps"],"environment":["environments"],"local":"local"}}, {"backend": backend, "delivery": delivery, "hosted": hosted, "network": network, "registry": registry, "state": state, "telemetry": telemetry, "timeout": timeout}, declarations))
-
-def environment(name: str, /, *declarations: ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | VirtualNetwork | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Volume, apps: Sequence[App] | None = None, hosted: Sequence[HostedService] | None = None, label: str | None = None, postgres: Mapping[str, SettingValue] | None = None, registry: ImageRepository | None = None, scheduling: Scheduling | None = None, secret_config: str | None = None, self_hosted: Sequence[SelfHostedService] | None = None, telemetry: Telemetry | None = None, zone: Zone | None = None) -> Environment:
+def environment(name: str, /, *declarations: ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry | Volume, apps: Sequence[App] | None = None, hosted: Sequence[HostedService] | None = None, label: str | None = None, postgres: Mapping[str, SettingValue] | None = None, registry: ImageRepository | None = None, scheduling: Scheduling | None = None, secret_config: str | None = None, self_hosted: Sequence[SelfHostedService] | None = None, zone: Zone | None = None) -> Environment:
     """Deployment environment with its own machines, services, application settings, and routes.
 
     Args:
@@ -1489,18 +1463,14 @@ def environment(name: str, /, *declarations: ReservedAddress | Backups | Contain
         scheduling: Scheduling mode. The current engine supports `machine`, which runs workloads on Docker Engine.
         secret_config: Secrets configuration name. Defaults to the environment name.
         self_hosted: Overrides for default self-hosted service implementations.
-        telemetry: Override the telemetry collector for this environment.
         zone: Default DNS zone for routes that omit their own zone.
     """
-    return cast(Environment, zirbana._values.build({"builder":"environment","kind":"environment","arguments":["id"],"identity":["id","environment"],"declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"volume":["volumes"],"vpc":["networks"]}}, {"id": name, "apps": apps, "hosted": hosted, "label": label, "postgres": postgres, "registry": registry, "scheduling": scheduling, "secretConfig": secret_config, "selfHosted": self_hosted, "telemetry": telemetry, "zone": zone}, declarations))
+    return cast(Environment, zirbana._values.build({"builder":"environment","kind":"environment","arguments":["id"],"identity":["id","environment"],"declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","volume":["volumes"],"vpc":["networks"]}}, {"id": name, "apps": apps, "hosted": hosted, "label": label, "postgres": postgres, "registry": registry, "scheduling": scheduling, "secretConfig": secret_config, "selfHosted": self_hosted, "zone": zone}, declarations))
 
-def otlp(endpoint: str, /, *, protocol: OtlpProtocol | None = None) -> Exporter:
-    return cast(Exporter, zirbana._values.build({"builder":"otlp","kind":"otlp","arguments":["endpoint"]}, {"endpoint": endpoint, "protocol": protocol}))
+def ingress(machine: Machine, /, *declarations: Acme, addresses: MutableSequence[str] | tuple[str, ...] | None = None, ttl: int | None = None) -> Ingress:
+    return cast(Ingress, zirbana._values.build({"builder":"ingress","kind":"ingress","arguments":["machine"],"declarations":{"acme":"certificates"}}, {"machine": machine, "addresses": addresses, "ttl": ttl}, declarations))
 
-def ingress(machine: Machine, /, *, addresses: MutableSequence[str] | tuple[str, ...] | None = None, certificates: Acme | None = None, ttl: int | None = None) -> Ingress:
-    return cast(Ingress, zirbana._values.build({"builder":"ingress","kind":"ingress","arguments":["machine"]}, {"machine": machine, "addresses": addresses, "certificates": certificates, "ttl": ttl}))
-
-def instance(service: ResourceKind, name: str, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, hosted: HostedService | None = None, major: int | None = None, protect: bool | None = None, serves: Sequence[App | RequestNamedQueue] | None = None, volume: Volume | None = None) -> Instance:
+def instance(service: ResourceKind, name: str, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, hosted: HostedService | None = None, major: int | None = None, protect: bool | None = None, serves: Sequence[App | RequestQueue] | None = None, volume: Volume | None = None) -> Instance:
     """Named service instance. Assign resources to it with `serves` and select its machine with a placement rule.
 
     Args:
@@ -1566,6 +1536,9 @@ def machine_image(name: str, machine: Machine, /, *, adopt: str | None = None, a
 def nat(*, address: str | None = None, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, protect: bool | None = None, size: int | None = None) -> Nat:
     return cast(Nat, zirbana._values.build({"builder":"nat","kind":"nat"}, {"address": address, "adopt": adopt, "aliases": aliases, "existing": existing, "protect": protect, "size": size}))
 
+def otlp(endpoint: str, /, *, protocol: OtlpProtocol | None = None) -> Otlp:
+    return cast(Otlp, zirbana._values.build({"builder":"otlp","kind":"otlp","arguments":["endpoint"]}, {"endpoint": endpoint, "protocol": protocol}))
+
 def override(app: App, /, *, resources: Mapping[str, Origin] | None = None, settings: Mapping[str, SettingValue] | None = None) -> Override:
     """Values of one app that differ in an environment.
 
@@ -1600,10 +1573,6 @@ def postgres(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None =
     """
     return cast(RequestPostgres, zirbana._values.build({"builder":"postgres","kind":"Request","tag":"postgres"}, {"aliases": aliases, "extensions": extensions, "limits": limits, "protect": protect, "queries": queries, "settings": settings, "structure": structure}))
 
-@overload
-def bucket(name: str, /, *, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, expire: Days | None = None, lock: bool | None = None, protect: bool | None = None, public: bool | None = None) -> RequestBucket: ...
-@overload
-def bucket(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, expire: Days | None = None, lock: bool | None = None, protect: bool | None = None, public: bool | None = None) -> RequestBucket: ...
 def bucket(name: str | None = None, /, *, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, expire: Days | None = None, lock: bool | None = None, protect: bool | None = None, public: bool | None = None) -> RequestBucket:
     """Object storage bucket. A name lets apps in the backend request the same bucket. An unnamed bucket belongs to its app.
 
@@ -1635,46 +1604,41 @@ def kv(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None,
     """
     return cast(RequestKv, zirbana._values.build({"builder":"kv","kind":"Request","tag":"kv"}, {"aliases": aliases, "protect": protect}))
 
-def stream(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, from_: str | RequestPostgres | None = None, partition: int | None = None, protect: bool | None = None, retention: Duration | None = None, size: Size | None = None) -> RequestStream:
+def stream(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, database: str | RequestPostgres | None = None, partition: int | None = None, protect: bool | None = None, retention: Duration | None = None, size: Size | None = None) -> RequestStream:
     """Append-only event stream with configurable retention.
 
     Args:
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-        from_: PostgreSQL request for transactional publishing through its outbox. Omit to use the app's sole PostgreSQL request when one exists.
+        database: The app's PostgreSQL request it publishes from. Omit to use the app's only PostgreSQL request.
         partition: Entries per partition. Retention removes whole partitions. Defaults to 200,000.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
         retention: Retention for unread entries. Defaults to 7 days.
         size: Maximum retained bytes. The stream removes its oldest partitions to meet this limit. Omit for no size limit.
     """
-    return cast(RequestStream, zirbana._values.build({"builder":"stream","kind":"Request","tag":"stream"}, {"aliases": aliases, "from": from_, "partition": partition, "protect": protect, "retention": retention, "size": size}))
+    return cast(RequestStream, zirbana._values.build({"builder":"stream","kind":"Request","tag":"stream"}, {"aliases": aliases, "database": database, "partition": partition, "protect": protect, "retention": retention, "size": size}))
 
-@overload
-def queue(name: str, /, *, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, from_: str | RequestPostgres | None = None, protect: bool | None = None, retention: Duration | None = None) -> RequestNamedQueue: ...
-@overload
-def queue(*, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, database: str | RequestPostgres | None = None, protect: bool | None = None, retention: Duration | None = None) -> RequestPrivateQueue: ...
-def queue(name: str | None = None, /, *, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, from_: str | RequestPostgres | None = None, protect: bool | None = None, retention: Duration | None = None, database: str | RequestPostgres | None = None) -> RequestNamedQueue | RequestPrivateQueue:
+def queue(name: str | None = None, /, *, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, database: str | RequestPostgres | None = None, protect: bool | None = None, retention: Duration | None = None) -> RequestQueue:
     """Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs.
 
     Args:
         name: Name shared by sending and receiving apps.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-        from_: PostgreSQL request for transactional sending. Specify it when the sending app has more than one PostgreSQL request.
+        database: The app's PostgreSQL request it sends from. It also stores a queue without a name. State it when the app has more than one.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
         retention: Retention of completed and dead-letter jobs. Defaults to 7 days.
-        database: PostgreSQL request that stores the queue.
     """
-    return cast(RequestNamedQueue | RequestPrivateQueue, zirbana._values.build({"builder":"queue","kind":"Request","tag":"queue","leading":"name","shared":["name","queue"]}, {"name": name, "aliases": aliases, "from": from_, "protect": protect, "retention": retention, "database": database}))
+    return cast(RequestQueue, zirbana._values.build({"builder":"queue","kind":"Request","tag":"queue","leading":"name","shared":["name","queue"]}, {"name": name, "aliases": aliases, "database": database, "protect": protect, "retention": retention}))
 
-def receive(queue: RequestNamedQueue, /, *, database: str | RequestPostgres | None = None) -> RequestReceive:
+def receive(queue: RequestQueue, /, *, database: str | RequestPostgres | None = None) -> RequestReceive:
     """Receive and process jobs from a named queue. Exactly one app can receive from each named queue.
 
     Args:
         queue: Named queue this app receives from.
-        database: This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request.
+        database: The app's PostgreSQL request for processing jobs. State it when the app has more than one.
     """
-    return cast(RequestReceive, zirbana._values.build({"builder":"receive","kind":"Request","tag":"receive","arguments":["queue"],"converted":{"queue":{"copied":{"tag":"queue","dropped":"from"}}}}, {"queue": queue, "database": database}))
+    return cast(RequestReceive, zirbana._values.build({"builder":"receive","kind":"Request","tag":"receive","arguments":["queue"],"converted":{"queue":{"copied":{"tag":"queue","dropped":["database"]}}}}, {"queue": queue, "database": database}))
 
-def identity(*, callback: str | None = None, native: MutableSequence[Redirect] | tuple[Redirect, ...] | None = None) -> RequestIdentity:
+def identity(*, callback: str | None = None, native: MutableSequence[str] | tuple[str, ...] | None = None) -> RequestIdentity:
     """Request sign-in for an app or native client. Identity provider deployment is unavailable.
 
     Args:
@@ -1786,26 +1750,11 @@ def postgres_store(url: DatabaseUrl, /, *, credential: str | None = None) -> Sto
     """
     return cast(StorePostgresStore, zirbana._values.build({"builder":"postgresStore","kind":"Store","tag":"postgresStore","arguments":["url"]}, {"url": url, "credential": credential}))
 
-def subnet(cidr: IpNet, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, location: str | None = None, machines: Sequence[Machine] | None = None, nat: Nat | None = None, protect: bool | None = None, routes: Sequence[StaticRoute] | None = None) -> Subnet:
-    return cast(Subnet, zirbana._values.build({"builder":"subnet","kind":"subnet","arguments":["cidr"]}, {"cidr": cidr, "adopt": adopt, "aliases": aliases, "existing": existing, "location": location, "machines": machines, "nat": nat, "protect": protect, "routes": routes}))
+def subnet(cidr: IpNet, /, *declarations: Nat | StaticRoute, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, location: str | None = None, machines: Sequence[Machine] | None = None, protect: bool | None = None) -> Subnet:
+    return cast(Subnet, zirbana._values.build({"builder":"subnet","kind":"subnet","arguments":["cidr"],"declarations":{"nat":"nat","staticRoute":["routes"]}}, {"cidr": cidr, "adopt": adopt, "aliases": aliases, "existing": existing, "location": location, "machines": machines, "protect": protect}, declarations))
 
-def telemetry(endpoint: str, /, *, logs: Exporter | None = None, metrics: Exporter | None = None, protocol: OtlpProtocol | None = None, request: Size | None = None, response: Size | None = None, traces: Exporter | None = None) -> Telemetry:
+def telemetry(endpoint: str, /, *, logs: Otlp | None = None, metrics: Otlp | None = None, protocol: OtlpProtocol | None = None, request: Size | None = None, response: Size | None = None, traces: Otlp | None = None) -> Telemetry:
     return cast(Telemetry, zirbana._values.build({"builder":"telemetry","kind":"telemetry","arguments":["endpoint"]}, {"endpoint": endpoint, "logs": logs, "metrics": metrics, "protocol": protocol, "request": request, "response": response, "traces": traces}))
-
-def vpc(name: str, blocks: MutableSequence[IpNet] | tuple[IpNet, ...], /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, operators: MutableSequence[IpNet] | tuple[IpNet, ...] | None = None, peers: Sequence[VirtualNetwork] | None = None, protect: bool | None = None, provider: NetworkProvider | None = None, subnets: Sequence[Subnet] | None = None) -> VirtualNetwork:
-    """Private address space with its subnets and routes.
-
-    Args:
-        name: Unique network name within its environment. The serialized ID starts with `network:`.
-        blocks: Nonoverlapping IPv4 or IPv6 CIDR blocks for the network.
-        adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
-        aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-        existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        operators: Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH.
-        peers: Other networks in this environment to peer with. Declare each peering once.
-        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-    """
-    return cast(VirtualNetwork, zirbana._values.build({"builder":"vpc","kind":"vpc","arguments":["id","blocks"],"identity":["id","network"]}, {"id": name, "blocks": blocks, "adopt": adopt, "aliases": aliases, "existing": existing, "operators": operators, "peers": peers, "protect": protect, "provider": provider, "subnets": subnets}))
 
 def volume(name: str, /, *, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, on: Machine | None = None, protect: bool | None = None) -> Volume:
     """Docker volume that outlives the containers using it. Declared volumes are unavailable.
@@ -1819,6 +1768,21 @@ def volume(name: str, /, *, adopt: str | None = None, aliases: MutableSequence[A
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
     """
     return cast(Volume, zirbana._values.build({"builder":"volume","kind":"volume","arguments":["id"],"identity":["id","volume"]}, {"id": name, "adopt": adopt, "aliases": aliases, "existing": existing, "on": on, "protect": protect}))
+
+def vpc(name: str, blocks: MutableSequence[IpNet] | tuple[IpNet, ...], /, *declarations: Subnet, adopt: str | None = None, aliases: MutableSequence[Address] | tuple[Address, ...] | None = None, existing: str | None = None, operators: MutableSequence[IpNet] | tuple[IpNet, ...] | None = None, peers: Sequence[Vpc] | None = None, protect: bool | None = None, provider: NetworkProvider | None = None) -> Vpc:
+    """Private address space with its subnets and routes.
+
+    Args:
+        name: Unique network name within its environment. The serialized ID starts with `network:`.
+        blocks: Nonoverlapping IPv4 or IPv6 CIDR blocks for the network.
+        adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
+        aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
+        existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        operators: Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH.
+        peers: Other networks in this environment to peer with. Declare each peering once.
+        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
+    """
+    return cast(Vpc, zirbana._values.build({"builder":"vpc","kind":"vpc","arguments":["id","blocks"],"identity":["id","network"],"declarations":{"subnet":["subnets"]}}, {"id": name, "blocks": blocks, "adopt": adopt, "aliases": aliases, "existing": existing, "operators": operators, "peers": peers, "protect": protect, "provider": provider}, declarations))
 
 def external_zone(domain: str, /) -> ZoneExternalZone:
     """Domain managed outside the engine. DNS records are observed through DNS queries.
