@@ -100,7 +100,7 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let transfer = Ready::within().into();
     let policy = Policy { grace: due, idle: Some(idle), cleanup_concurrency: bound, connection_timeout: Some(transfer), write_timeout: Some(transfer), .. };
     let reaping = async {
-        let started = OptionFuture::from(reaper.then(|| docker.reaper(removable(&identity, engine, None), due))).await?;
+        let started = OptionFuture::from(reaper.then(|| docker.reaper(removable(&identity, engine, None)))).await?;
         let running = started
             .inspect_err(|refused| tracing::warn!(error = %Report::new(refused), "Docker runs no session reaper, so the objects of a killed session process stay until the next session or `prune`"))
             .ok()?;

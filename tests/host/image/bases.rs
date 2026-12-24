@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, HostConfig};
-use bollard::query_parameters::{InspectImageOptions, ListContainersOptions};
+use bollard::query_parameters::{CreateContainerOptions, InspectImageOptions, ListContainersOptions};
 use futures::{StreamExt, TryStreamExt, stream};
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
@@ -22,7 +22,6 @@ use zirbana_docker::containers::exec::{Limits, Output};
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::{Docker, DockerError, Label, Namespace, Project};
 use zirbana_docker_tests::Object;
-use zirbana_registry::platforms::display;
 use zirbana_registry::{AuthConfig, Client, PinnedImage, RegistryError};
 
 use crate::image::commit;
@@ -338,16 +337,12 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Box<dyn 
     own_project(&engine, &project.to_string())?;
     let outcome = async {
         let platform = engine.daemon().await?.platform;
-        let requested = Some(display(&platform).to_string());
         let curl = engine.acquire(&probe_image()?, Some(&platform)).await?;
-        let server = Temporary::create(
-            &engine,
-            ContainerCreateBody { image: Some(tag.clone()), env: Some(vec!["SERVER_ROOT=/public".to_owned()]), labels: Some(project.labels()), ..ContainerCreateBody::default() },
-            requested.clone(),
-        )
-        .await?;
-        engine.api().start_container(server.id(), None).await?;
+        let body = ContainerCreateBody { image: Some(tag.clone()), env: Some(vec!["SERVER_ROOT=/public".to_owned()]), labels: Some(project.labels()), ..ContainerCreateBody::default() };
+        let server = engine.api().create_container(None::<CreateContainerOptions>, body).await?.id;
+        engine.api().start_container(&server, None).await?;
         let command = [
+            "curl",
             "--silent",
             "--retry",
             "5",
@@ -365,22 +360,12 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Box<dyn 
             "/dev/null",
             "http://127.0.0.1:80/notes.txt",
         ];
-        let probe = Temporary::create(
-            &engine,
-            ContainerCreateBody {
-                image: Some(curl.id.to_string()),
-                entrypoint: Some(vec!["curl".to_owned()]),
-                cmd: Some(command.map(str::to_owned).to_vec()),
-                labels: Some(project.labels()),
-                host_config: Some(HostConfig { network_mode: Some(format!("container:{}", server.id())), ..HostConfig::default() }),
-                ..ContainerCreateBody::default()
-            },
-            requested,
-        )
-        .await?;
-        let answered = probe.run(Limits { .. }).await;
+        let host = HostConfig { network_mode: Some(format!("container:{server}")), ..HostConfig::default() };
+        let probing = ContainerCreateBody { image: Some(curl.id.to_string()), host_config: Some(host), ..ContainerCreateBody::default() };
+        let probe = Temporary::start(&engine, &NAMESPACE, probing, Some(&platform)).await?;
+        let answered = probe.run(command.map(str::to_owned).into(), Limits { .. }).await;
         let released_probe = probe.close().await;
-        let released_server = server.close().await;
+        let released_server = engine.remove(&server).await;
         let answered = answered?;
         released_probe?;
         released_server?;

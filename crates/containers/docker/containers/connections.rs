@@ -20,7 +20,6 @@ use crate::client::{Docker, pauses, within};
 use crate::containers::temporary::Temporary;
 use crate::containers::{is_running, labels};
 use crate::errors::DockerError;
-use crate::expiry::helper_labels;
 use crate::projects::{Label, Namespace, Project};
 
 static_toml::static_toml! {
@@ -39,20 +38,13 @@ pub(super) fn dial(address: IpAddr, port: u16, limit: Duration) -> Vec<String> {
 pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
 
 impl Docker {
-    pub(crate) async fn network_helper(&self, namespace: &Namespace, network: String, left: Duration) -> Result<Temporary, DockerError> {
+    pub(crate) async fn network_helper(&self, namespace: &Namespace, network: String) -> Result<Temporary, DockerError> {
         let body = ContainerCreateBody {
             image: Some(self.acquire(&probe_image()?, None).await?.id.to_string()),
-            entrypoint: Some(vec!["sleep".to_owned()]),
-            cmd: Some(vec![seconds(left)]),
-            labels: Some(helper_labels(namespace, left)?),
             host_config: Some(HostConfig { network_mode: Some(network), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let helper = Temporary::create(self, body, None).await?;
-        match self.launch(helper.id()).await {
-            Ok(_) => Ok(helper),
-            Err(failure) => DockerError::cleaned(Err(failure), helper.close().await),
-        }
+        Temporary::start(self, namespace, body, None).await
     }
 }
 
@@ -63,7 +55,7 @@ impl Docker {
         if endpoints.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let helper = self.network_helper(&project.namespace, project.network().name, window.saturating_mul(2)).await?;
+        let helper = self.network_helper(&project.namespace, project.network().name).await?;
         let reached = self.reachable_from(helper.id(), endpoints, bound, window).await;
         helper.close().await.map(|()| reached)
     }
@@ -128,7 +120,7 @@ impl Docker {
     }
 
     async fn drained(&self, namespace: &Namespace, container: &str, within: Duration) -> Result<(), DockerError> {
-        let helper = self.network_helper(namespace, format!("container:{container}"), within.saturating_mul(2)).await?;
+        let helper = self.network_helper(namespace, format!("container:{container}")).await?;
         let idle = timeout(within, async {
             let mut pauses = pin!(pauses(Duration::from_millis(200), stream::pending::<()>()));
             loop {

@@ -8,6 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use secrecy::SecretString;
 use sqlx::{Connection, PgConnection};
+use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::files::Upload;
 use zirbana_postgres::configuration::SettingsFile;
 use zirbana_postgres::roles::RoleNames;
@@ -38,7 +39,7 @@ async fn a_server_configuration_tells_restarts_from_reloads_and_refuses_what_it_
         let held = docker.read_file(&server.container, &path, 1 << 20).await?.unwrap_or_default();
         let inherited = format!("{path}.inherited");
         for (file, content) in [(&inherited, held), (&path, FILE.render(&inherited, &applied))] {
-            docker.replace_file(&server.container, Upload { path: file.to_owned(), uid: 999, gid: 999, bytes: content.into(), .. }).await?;
+            docker.replace_file(&NAMESPACE, &server.container, Upload { path: file.to_owned(), uid: 999, gid: 999, bytes: content.into(), .. }).await?;
         }
         assert!(!FILE.is_loaded(&mut session).await?);
         FILE.reload(&mut session, Duration::from_secs(20)).await?;
