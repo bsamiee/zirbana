@@ -1,6 +1,6 @@
 # [ROADMAP]
 
-Extend [saved deployments](design/releases.md) beyond existing machines, PostgreSQL and published app images. Keep a serving process and its data available as the definition, capacity and runner change.
+Extend [saved deployments](design/releases.md) beyond existing machines, PostgreSQL and app images. Keep a serving process and its data available as the definition, capacity and runner change.
 
 Paths start at `crates/` unless they name a repository root. `deployment/` means `crates/infrastructure/deployment/`. A future package starts with its first independently useful operation. The [contracts](design/) describe behavior in detail.
 
@@ -8,9 +8,7 @@ Paths start at `crates/` unless they name a repository root. `deployment/` means
 
 Run every operation through one graph. Named apply, with the previews and promotions that use it, runs on [`infrastructure/provisioning`](../crates/infrastructure/deployment/README.md#01-named_apply). Move local apply, rollback, ingress moves between machines and removal onto it, and delete the order each of them keeps. Pass native identities and host keys as typed outputs of their producers. Each effect reports its reason, interruption, cost, data impact and result.
 
-Save every change in a plan. Extend `deployment/plan` from published images on existing hosts to new machines, networks, source builds, services beyond PostgreSQL, queues, streams and daemons. Include each host program's bytes, target platform, arguments and supervisor scope in the review.
-
-Carry a build between runners. `containers/build` publishes a captured source by digest and `containers/registry` copies it. In `deployment/release`, publish to the declared `registry` so a second runner deploys without the checkout or another build.
+Save every change in a plan. Extend `deployment/plan` from app images on existing hosts to new machines, networks, services beyond PostgreSQL, queues, streams and daemons. Include each host program's bytes, target platform, arguments and supervisor scope in the review.
 
 Allow a team to select one app in `deployment/requests`, `cli/` and `infrastructure/mcp`. Carry the [selection](../crates/infrastructure/placement/README.md#02-selections) of `infrastructure/placement` through plans, claims and execution, and observe every running workload that holds capacity. Show the affected consumers of a shared service, including senders in other apps.
 

@@ -85,7 +85,7 @@ Supplier errors retain their request identity. Unknown observations block conclu
 
 ## [05]-[STORES]
 
-`state` on the backend and `backups(store)` in an environment take the same store builders. `registry` names the repository that receives built images, such as `ghcr.io/acme/shop`, and an environment can state its own. Credentials come from the environment, under a prefix the store's `credential` can change.
+`state` on the backend and `backups(store)` in an environment take the same store builders. `registry` names the repository that receives [built images](builds.md#04-delivery), such as `ghcr.io/acme/shop`, and an environment can state its own. Sign in with `docker login`, or state its credential in `DOCKER_AUTH_CONFIG`. Credentials come from the environment, under a prefix the store's `credential` can change.
 
 | [INDEX] | [STORE]          | [STATE]                              | [BACKUPS]         |
 | :-----: | :--------------- | :----------------------------------- | :---------------- |

@@ -26,7 +26,7 @@ zirbana plan production --out release.json
 zirbana apply --plan release.json
 ```
 
-Save a complete plan for named environments with published app images (`image(...)`), existing SSH hosts with Docker and PostgreSQL on Docker or [DigitalOcean within its deployment limits](../docs/design/postgresql.md#01-server_and_connections). The plan records image digests. Source builds, non-PostgreSQL services, queues, streams, routes, ingress, any `backup` bucket, networks, machine assets, retirements, moves, standalone containers and daemons require ordinary `apply`. A partial report cannot be saved.
+Save a complete plan for named environments with existing SSH hosts with Docker and PostgreSQL on Docker or [DigitalOcean within its deployment limits](../docs/design/postgresql.md#01-server_and_connections). The plan records the digest of each image, or of each captured source not built yet. Non-PostgreSQL services, queues, streams, routes, ingress, any `backup` bucket, networks, machine assets, retirements, moves, standalone containers and daemons require ordinary `apply`. A partial report cannot be saved.
 
 `apply --plan` also runs the plans `rollback --out` and `destroy --out` save. Run the same command to resume a deployment. If an input or a required live resource changed independently, review a new plan. On existing SSH hosts, replaying a completed plan verifies that recorded database, PgBouncer and application containers keep their IDs and remain running, then returns its release.
 
