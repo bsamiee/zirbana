@@ -21,7 +21,7 @@ use tokio_rustls::rustls::client::Resumption;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{self, ClientConfig};
-use url::{Host, Position};
+use url::Position;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
 
@@ -72,8 +72,7 @@ pub struct Address {
 #[derive(Debug, Clone)]
 enum Connection {
     Http(Client, HttpRequest),
-    Tcp(Address),
-    Tls(Arc<ClientConfig>, ServerName<'static>, Address),
+    Socket(Address, Option<(Arc<ClientConfig>, ServerName<'static>)>),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,13 +123,8 @@ impl TryFrom<Url> for Target {
 
     fn try_from(url: Url) -> Result<Self, Self::Error> {
         let address = |standard| {
-            let host = match url.host() {
-                Some(Host::Domain(name)) if !name.is_empty() => name.to_owned(),
-                Some(Host::Ipv4(address)) => address.to_string(),
-                Some(Host::Ipv6(address)) => address.to_string(),
-                Some(Host::Domain(_)) | None => return Err(InvalidSetting::new("endpoint", "names no host")),
-            };
-            Ok(Address { host, port: url.port().or(standard).ok_or_else(|| InvalidSetting::new("endpoint", "names no port"))? })
+            let host = url.host_str().map(|host| host.trim_matches(['[', ']'])).filter(|host| !host.is_empty()).ok_or_else(|| InvalidSetting::new("endpoint", "names no host"))?;
+            Ok(Address { host: host.to_owned(), port: url.port().or(standard).ok_or_else(|| InvalidSetting::new("endpoint", "names no port"))? })
         };
         match url.scheme() {
             "http" | "https" => Ok(Self::Http(url.into())),
@@ -147,26 +141,20 @@ impl TryFrom<Url> for Target {
 
 impl<'name> Probe<'name> {
     pub fn new(identity: ProbeIdentity<'name>, target: Target, certificates: &[CertificateDer<'static>], interval: Duration) -> Result<Self, InvalidSetting> {
-        let endpoint = match &target {
+        let (endpoint, connection) = match target {
             Target::Http(request) => {
                 let mut shown = request.endpoint.clone();
-                (shown.set_username("").is_ok() && shown.set_password(None).is_ok()).ok_or_else(|| InvalidSetting::new("endpoint", "names no host"))?;
-                shown[..Position::AfterPath].to_owned()
-            }
-            Target::Tcp(Address { host, port }) => format!("tcp://{host}:{port}"),
-            Target::Tls(Address { host, port }) => format!("tls://{host}:{port}"),
-        };
-        let connection = match target {
-            Target::Http(request) => {
-                matches!(request.endpoint.scheme(), "http" | "https").ok_or_else(|| InvalidSetting::new("endpoint", "is no HTTP or HTTPS address"))?;
+                let is_http = matches!(shown.scheme(), "http" | "https") && shown.set_username("").is_ok() && shown.set_password(None).is_ok();
+                is_http.ok_or_else(|| InvalidSetting::new("endpoint", "is no HTTP or HTTPS address"))?;
                 (!request.expected.is_empty()).ok_or_else(|| InvalidSetting::new("status", "names no HTTP status"))?;
                 let client = Client::builder().redirect(Policy::none()).pool_max_idle_per_host(0).tls_info(true).tls_backend_preconfigured(tls(certificates)?);
-                Connection::Http(client.build().map_err(|source| InvalidSetting::new("endpoint", Report::new(source).to_string()))?, request)
+                let client = client.build().map_err(|source| InvalidSetting::new("endpoint", Report::new(source).to_string()))?;
+                (shown[..Position::AfterPath].to_owned(), Connection::Http(client, request))
             }
-            Target::Tcp(address) => Connection::Tcp(address),
+            Target::Tcp(address) => (format!("tcp://{}:{}", address.host, address.port), Connection::Socket(address, None)),
             Target::Tls(address) => {
                 let name = ServerName::try_from(address.host.clone()).map_err(|source| InvalidSetting::new("endpoint", source.to_string()))?;
-                Connection::Tls(Arc::new(tls(certificates)?), name, address)
+                (format!("tls://{}:{}", address.host, address.port), Connection::Socket(address, Some((Arc::new(tls(certificates)?), name))))
             }
         };
         Ok(Self { identity, endpoint, connection, interval: Interval::new(interval)?, timeout: interval })
@@ -186,10 +174,10 @@ impl<'name> Probe<'name> {
 
     async fn perform(&self, started: Timestamp) -> Check<'name> {
         let clock = Instant::now();
-        let answered = timeout(self.timeout, self.connection.attempt()).await;
-        let elapsed = clock.elapsed();
-        let answer = answered.unwrap_or_else(|_| Failure { kind: "timeout".to_owned(), message: format!("no complete answer within {}", shown(self.timeout)) }.into());
-        Check { probe: self.identity, endpoint: self.endpoint.clone(), started, elapsed, answer }
+        let mut answer = Answer::default();
+        let expired = |_| Err(Failure { kind: "timeout".to_owned(), message: format!("no complete answer within {}", shown(self.timeout)) });
+        let failure = timeout(self.timeout, self.connection.attempt(&mut answer)).await.unwrap_or_else(expired).err();
+        Check { probe: self.identity, endpoint: self.endpoint.clone(), started, elapsed: clock.elapsed(), answer: Answer { failure, ..answer } }
     }
 }
 
@@ -217,56 +205,29 @@ async fn next_interval(interval: Interval, last: Option<i128>) -> (i128, Timesta
 // --- [CONNECTIONS]
 
 impl Connection {
-    async fn attempt(&self) -> Answer {
+    async fn attempt(&self, answer: &mut Answer) -> Result<(), Failure> {
         match self {
-            Self::Http(client, request) => request.exchange(client).await,
-            Self::Tcp(address) => address.connect().await.map_or_else(Answer::from, |(_, peer)| Answer { peer: Some(peer), ..Answer::default() }),
-            Self::Tls(config, name, address) => match address.connect().await {
-                Err(failure) => failure.into(),
-                Ok((stream, peer)) => match TlsConnector::from(Arc::clone(config)).connect(name.clone(), stream).await {
-                    Err(source) => Answer { peer: Some(peer), ..Failure::new("tls", source).into() },
-                    Ok(secured) => {
-                        let certificate = secured.get_ref().1.peer_certificates().and_then(<[_]>::first);
-                        Answer { peer: Some(peer), certificate_expires: certificate.and_then(|held| expiry(held)), ..Answer::default() }
-                    }
-                },
-            },
-        }
-    }
-}
-
-impl Address {
-    async fn connect(&self) -> Result<(TcpStream, IpAddr), Failure> {
-        let addresses = lookup_host((self.host.as_str(), self.port)).await.map_err(|source| Failure::new("dns", source))?.collect::<Vec<_>>();
-        let connected = TcpStream::connect(addresses.as_slice()).await.and_then(|stream| stream.peer_addr().map(|peer| (stream, peer.ip())));
-        connected.map_err(|source| Failure::new("connect", source))
-    }
-}
-
-impl HttpRequest {
-    async fn exchange(&self, client: &Client) -> Answer {
-        let Self { endpoint, method, headers, body, expected } = self;
-        let sent = Answer { method: Some(method.to_string()), ..Answer::default() };
-        match client.request(method.clone(), endpoint.clone()).headers(headers.clone()).body(body.clone()).send().await {
-            Err(source) => Answer { failure: Some(source.into()), ..sent },
-            Ok(mut response) => {
+            Self::Http(client, HttpRequest { endpoint, method, headers, body, expected }) => {
+                answer.method = Some(method.to_string());
+                let mut response = client.request(method.clone(), endpoint.clone()).headers(headers.clone()).body(body.clone()).send().await?;
                 let status = response.status();
-                let certificate_expires = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(expiry);
-                let answer = Answer { status: Some(status.as_u16()), peer: response.remote_addr().map(|peer| peer.ip()), certificate_expires, ..sent };
-                let failure = if expected.contains(&status) {
-                    loop {
-                        match response.chunk().await {
-                            Ok(Some(_)) => (),
-                            Ok(None) => break None,
-                            Err(source) => break Some(source.into()),
-                        }
-                    }
-                } else {
-                    Some(Failure { kind: status.as_str().to_owned(), message: status.to_string() })
-                };
-                Answer { failure, ..answer }
+                answer.status = Some(status.as_u16());
+                answer.peer = response.remote_addr().map(|peer| peer.ip());
+                answer.certificate_expires = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(expiry);
+                expected.contains(&status).ok_or_else(|| Failure { kind: status.as_str().to_owned(), message: status.to_string() })?;
+                while response.chunk().await?.is_some() {}
+            }
+            Self::Socket(Address { host, port }, tls) => {
+                let addresses = lookup_host((host.as_str(), *port)).await.map_err(|source| Failure::new("dns", source))?.collect::<Vec<_>>();
+                let stream = TcpStream::connect(addresses.as_slice()).await.map_err(|source| Failure::new("connect", source))?;
+                answer.peer = stream.peer_addr().ok().map(|peer| peer.ip());
+                if let Some((config, name)) = tls {
+                    let secured = TlsConnector::from(Arc::clone(config)).connect(name.clone(), stream).await.map_err(|source| Failure::new("tls", source))?;
+                    answer.certificate_expires = secured.get_ref().1.peer_certificates().and_then(<[_]>::first).and_then(|held| expiry(held));
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -280,10 +241,6 @@ impl fmt::Display for ProbeIdentity<'_> {
 
 impl Failure {
     fn new(kind: &str, source: impl Error) -> Self { Self { kind: kind.to_owned(), message: Report::new(source).to_string() } }
-}
-
-impl From<Failure> for Answer {
-    fn from(failure: Failure) -> Self { Self { failure: Some(failure), ..Self::default() } }
 }
 
 impl From<reqwest::Error> for Failure {
