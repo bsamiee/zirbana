@@ -117,7 +117,7 @@ impl Rule {
         let matches = |rule: &&Self| {
             rule.reference.as_deref().zip(self.reference.as_deref()).is_some_and(|(found, expected)| found.eq_ignore_ascii_case(expected)) || rule.expression.eq_ignore_ascii_case(&self.expression)
         };
-        let refused = |reason| ProviderError::configuration(PROVIDER, format_args!("the cache rule for {}", self.reference.as_deref().unwrap_or_default()), reason);
+        let refused = |reason| PROVIDER.refuse(format_args!("the cache rule for {}", self.reference.as_deref().unwrap_or_default()), reason);
         match ruleset.rules.iter().filter(matches).collect::<Vec<_>>().as_slice() {
             [] => Ok(None),
             [rule] if rule.belongs_with(self) => rule.id.as_deref().map(|id| Some((id, *rule))).ok_or_else(|| refused("the held rule has no ID")),

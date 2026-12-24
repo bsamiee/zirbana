@@ -113,10 +113,10 @@ pub trait RouteProvider: Debug + Send + Sync {
     async fn ip_forwarding(&self, _: Machine<'_>) -> Result<Option<IpForwarding>, ProviderError> { Ok(None) }
 
     async fn set_ip_forwarding(&self, machine: Machine<'_>, _: &IpForwarding, _: bool) -> Result<(), ProviderError> {
-        Err(ProviderError::configuration(self.provider(), machine.id, "a machine forwards traffic from its creation alone"))
+        Err(self.provider().refuse(machine.id, "a machine forwards traffic from its creation alone"))
     }
 
-    fn refused(&self, reason: &'static str) -> ProviderError { ProviderError::configuration(self.provider(), self.subnet(), reason) }
+    fn refused(&self, reason: &'static str) -> ProviderError { self.provider().refuse(self.subnet(), reason) }
 }
 
 #[derive(Debug, Clone)]
@@ -226,7 +226,7 @@ impl Routes {
     pub async fn ip_forwarding(&self, machine: Machine<'_>) -> Result<Option<IpForwarding>, ProviderError> { self.provider.ip_forwarding(machine).await }
 
     pub async fn set_ip_forwarding(&self, machine: Machine<'_>, expected: &IpForwarding, enabled: bool) -> Result<IpForwarding, ProviderError> {
-        let refused = |reason| ProviderError::configuration(self.provider(), machine.id, reason);
+        let refused = |reason| self.provider().refuse(machine.id, reason);
         let before = self.ip_forwarding(machine).await?.filter(|before| before == expected).ok_or_else(|| refused("the interface or its forwarding changed"))?;
         if before.enabled == enabled {
             return Ok(before);
@@ -240,7 +240,7 @@ impl Routes {
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 pub(crate) fn gateway_prefix(routes: &dyn RouteProvider, machine: Machine<'_>, gateway: &Network, destination: IpNet) -> Result<IpNet, ProviderError> {
-    let refused = |reason| ProviderError::configuration(routes.provider(), machine.id, reason);
+    let refused = |reason| routes.provider().refuse(machine.id, reason);
     (gateway.ready && gateway.id != routes.subnet()).ok_or_else(|| refused("the gateway must sit in another ready subnet"))?;
     let of_family = gateway.prefixes.iter().copied().filter(|prefix| prefix.addr().is_ipv4() == destination.addr().is_ipv4());
     of_family.exactly_one().map_err(|_| refused("the gateway subnet needs one prefix of the destination's address family"))

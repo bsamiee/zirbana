@@ -220,4 +220,4 @@ fn is_ready(resource: &str, state: Option<&PollerStatus>) -> Result<bool, Provid
 
 fn missing(resource: &str) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
 
-fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+fn refused(resource: &str, reason: &'static str) -> ProviderError { PROVIDER.refuse(resource, reason) }
