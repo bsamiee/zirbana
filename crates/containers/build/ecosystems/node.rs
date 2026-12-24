@@ -120,6 +120,7 @@ pub(crate) fn steps(Workspace { folder, member, root }: Workspace<'_>, inputs: &
         format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nRUN {mount} npm install --global pnpm@{manager}")
     });
     Ok(Steps {
+        lockfile_only: true,
         prelude,
         install: Some(format!("pnpm fetch --prefer-offline --store-dir {STORE}")),
         prepare: Some(format!("pnpm install --prefer-offline --frozen-lockfile --store-dir {STORE}")),

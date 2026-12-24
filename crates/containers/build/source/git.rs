@@ -1,8 +1,9 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::config::tree::Core;
@@ -58,13 +59,15 @@ fn open_kept(folder: &Path, kept: &Path) -> Result<Repository, SourceError> {
     Ok(gix::open(kept)?)
 }
 
-pub(super) fn overlay(source: &mut Repository) -> Result<TempDir, SourceError> {
+pub(super) fn overlay<'held>(source: &mut Repository, others: impl IntoIterator<Item = &'held PathBuf>) -> Result<TempDir, SourceError> {
     let storage = tempfile::tempdir()?;
     let options = gix::create::Options { object_hash: Some(source.object_hash()), ..gix::create::Options::default() };
     let staged = gix::ThreadSafeRepository::init(storage.path(), gix::create::Kind::Bare, options)?;
-    let objects = fs_err::canonicalize(source.common_dir().join("objects"))?;
-    let alternate = gix::quote::ansi_c::quote(objects.as_os_str().as_bytes().as_bstr());
-    fs_err::write(staged.objects_dir().join("info/alternates"), [alternate.as_ref().as_bytes(), b"\n"].concat())?;
+    let alternates = iter::chain([source.common_dir().to_owned()], others.into_iter().cloned()).map(|held| {
+        let objects = fs_err::canonicalize(held.join("objects"))?;
+        Ok([gix::quote::ansi_c::quote(objects.as_os_str().as_bytes().as_bstr()).as_ref().as_bytes(), b"\n"].concat())
+    });
+    fs_err::write(staged.objects_dir().join("info/alternates"), alternates.collect::<io::Result<Vec<_>>>()?.concat())?;
     source.objects = gix::open(storage.path())?.objects;
     Ok(storage)
 }
@@ -80,7 +83,7 @@ pub(super) fn capture(repository: &Repository, folder: &Path) -> Result<Captured
         None => ObjectId::empty_tree(repository.object_hash()),
     };
     let (tree, refused) = write_tree(repository, patterns, head)?;
-    Ok(Captured { tree, prefix, refused, submodules: submodules::checkouts(repository)? })
+    Ok(Captured { tree, prefix, refused })
 }
 
 fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -> Result<(ObjectId, Vec<(BString, Refusal)>), SourceError> {

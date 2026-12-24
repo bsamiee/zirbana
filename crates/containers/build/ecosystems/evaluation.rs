@@ -13,7 +13,7 @@ use zirbana_docker::containers::files::File;
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::{Docker, Namespace, Project};
 use zirbana_filesystem::Cache;
-use zirbana_registry::{PinnedImage, platforms};
+use zirbana_registry::{AuthConfig, PinnedImage, platforms};
 
 use crate::ecosystems::{EcosystemError, REPOSITORY};
 use crate::errors::BuildError;
@@ -22,7 +22,7 @@ use crate::errors::BuildError;
 
 #[derive(Debug)]
 pub struct Evaluation<'held> {
-    pub image: &'static str,
+    pub image: &'held str,
     pub files: BTreeMap<&'held str, &'held [u8]>,
     pub folder: String,
     pub command: Vec<String>,
@@ -42,11 +42,15 @@ impl Evaluation<'_> {
 pub struct Evaluator {
     cache: Cache,
     namespace: Namespace,
+    credentials: AuthConfig,
 }
 
 impl Evaluator {
     #[must_use]
-    pub const fn new(folder: PathBuf, namespace: Namespace) -> Self { Self { cache: Cache::new(folder), namespace } }
+    pub fn new(folder: PathBuf, namespace: Namespace) -> Self { Self { cache: Cache::new(folder), namespace, credentials: AuthConfig::default() } }
+
+    #[must_use]
+    pub fn with_credentials(self, credentials: AuthConfig) -> Self { Self { credentials, ..self } }
 
     pub async fn prune(&self, oldest: Timestamp) -> Result<usize, BuildError> { Ok(self.cache.prune(oldest).await?) }
 
@@ -57,7 +61,7 @@ impl Evaluator {
 
     async fn evaluate(&self, docker: &Docker, platform: &Platform, Evaluation { image, files, folder, command }: Evaluation<'_>) -> Result<Vec<u8>, NEVec<BuildError>> {
         let invocation = shlex::try_join(command.iter().map(String::as_str)).map_err(EcosystemError::from)?;
-        let image = PinnedImage::parse(image).map_err(BuildError::from)?;
+        let image = PinnedImage::parse(image).map_err(BuildError::from)?.with_credentials(&self.credentials).await.map_err(BuildError::from)?;
         let id = docker.acquire(&image, Some(platform)).await.map_err(BuildError::from)?.id;
         let body = ContainerCreateBody {
             image: Some(id.to_string()),
@@ -87,7 +91,7 @@ impl From<std::io::Error> for Failures {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn paired<'held>(image: &'static str, files: BTreeMap<&'held str, &'held [u8]>, folder: String, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'held> {
+pub(super) fn paired<'held>(image: &'held str, files: BTreeMap<&'held str, &'held [u8]>, folder: String, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'held> {
     const PRELUDE: &str = r#"tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 emit() { printf '\0'; cat "$1"; }"#;

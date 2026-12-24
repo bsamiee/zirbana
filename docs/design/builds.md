@@ -2,7 +2,7 @@
 
 BuildKit turns application source into OCI images. File bundles and prebuilt images follow the same release contract. Definitions supply build and packaging choices.
 
-[Build package](../../crates/containers/build/README.md) operations capture working trees, select ecosystem inputs and build through Docker Engine's BuildKit frontend. Public operation `solve` accepts a native BuildKit request on an existing stream. Node builds need a pnpm lockfile and Python builds need a uv lockfile. Other package managers, app LLB generation, hosted builders and portable caches belong to the target contract below.
+[Build package](../../crates/containers/build/README.md) operations capture a working tree, build each platform on a BuildKit that runs it and publish one index by digest with its provenance. [Registry package](../../crates/containers/registry/README.md) operations copy, join and serve images. Deployment builds on a target machine and copies the image to its peers. Publishing to a declared registry, builds in saved plans, package managers other than pnpm and uv, app LLB generation and hosted builders belong to the target contract below.
 
 ## [01]-[SOURCES]
 
@@ -15,13 +15,15 @@ BuildKit turns application source into OCI images. File bundles and prebuilt ima
 |  [05]   | `files`  | Declared file tree             | Pinned file server                  |
 |  [06]   | `image`  | Registry index or OCI manifest | Image's selected platform manifest  |
 
-Installed releases pin toolchains, base images and the file server. Manifest constraints select from that catalog or require an explicit compatible pin. Pin images to the selected platform digest before release. Index, platform manifest and runtime configuration have distinct identities.
+Installed releases pin toolchains, base images and the file server. Manifest constraints select from that catalog. An application can state its own builder and runtime images by digest. Pin images to the selected platform digest before release. Index, platform manifest and runtime configuration have distinct identities.
 
-Sources can supply build arguments, package output, public build variables and cache directories. Dependency installation, building and runtime use distinct inputs. Private package access uses ephemeral BuildKit mounts. Public build variables become artifact inputs. Environment-specific build variables produce different artifact identities and constrain promotion. Generated runtime readers contribute their types and names to the build input. Runtime bindings resolve at release.
+Sources can supply build arguments, package output, public build variables and cache directories. Dependency installation, building and runtime use distinct inputs. Private package access uses ephemeral BuildKit mounts, and a definition records the names of the secrets alone. Public build variables become artifact inputs. The `arguments` of a definition list the values its image embeds, and environments with different values cannot share the image. Generated runtime readers are files of the captured tree. Runtime bindings resolve at release.
 
 ## [02]-[CAPTURE]
 
-Capture the working tree once and keep its identity through plan and build. Tracked files contribute their working bytes and mode. Untracked files follow ignore rules. Submodule checkouts and resolved LFS contents contribute their bytes. Unmerged paths stop a capture. Build input records preserve uncommitted paths and leave the source branch, index and checkout available to the user.
+Capture the working tree once and keep its identity through plan and build. Tracked files contribute their working bytes and mode. Untracked files follow ignore rules. Submodule checkouts and resolved LFS contents contribute their bytes. Unmerged paths stop a capture. A capture leaves the source branch, index and checkout available to the user.
+
+Captures hold one Git tree rooted at the project and an image definition. The definition states the tree, build steps, base images, embedded values, secret names, labels and target platforms. Its digest names the build in a registry. Equal inputs give one digest in every checkout, whichever commit or parent folder holds them. A capture packs into an OCI layout, which another runner fetches and builds without the checkout.
 
 - Scope the capture to the application's inputs, including workspace manifests, inherited configuration and local dependencies
 - Resolve npm, pnpm, Yarn, Bun and Python lockfiles, MSBuild imports and Cargo workspace paths under their ecosystem's own rules
@@ -32,7 +34,9 @@ Capture the working tree once and keep its identity through plan and build. Trac
 
 BuildKit receives the operation graph and platform, with files and ephemeral credentials in its session. Separate dependency inputs before source to reuse caches, and include each input actually read in the key. BuildKit status and output stream during the solve. The error reports the command that failed and the independent results already produced.
 
-Builders must offer each required platform. Local and SSH Docker Engine, self-hosted BuildKit, Depot, AWS CodeBuild and Google Cloud Build are candidates. Plans record the builder per platform and refuse unmet worker or architecture requirements. Builder and release target are independent choices.
+Builders must offer each required platform, unless the build compiles for it from another one or copies files alone. A platform with no builder is reported before the others stop. Local and SSH Docker Engine and self-hosted BuildKit are available. Depot, AWS CodeBuild and Google Cloud Build are candidates. Plans record the builder per platform. Builder and release target are independent choices.
+
+Each platform is pushed under the digest of its own definition, then joined into the index of the whole capture. A repeated or interrupted build continues from the platforms the registry holds. Separate runners can each build the platform they run, and any of them can join the results.
 
 | [INDEX] | [CACHE]               | [OWNERSHIP]                                 |
 | :-----: | :-------------------- | :------------------------------------------ |
@@ -41,14 +45,14 @@ Builders must offer each required platform. Local and SSH Docker Engine, self-ho
 |  [03]   | App output mounts     | Project, workspace, build configuration     |
 |  [04]   | Remote cache          | Explicit registry, object store or CI cache |
 
-Builds share mutable cache mounts according to the tool's concurrency model. Remote cache authorization and retention are independent of image publication. An export failure reports the missing cache and keeps the built image. Reproducible inputs, normalized timestamps and provenance describe how the artifact was built. The artifact digest identifies what actually ran even when equivalent inputs yield different bytes.
+Builds share mutable cache mounts according to the tool's concurrency model. A registry cache has one tag per platform. Remote cache authorization and retention are independent of image publication. An export failure reports the missing cache and keeps the built image. Reproducible inputs, normalized timestamps and provenance describe how the artifact was built. The artifact digest identifies what actually ran even when equivalent inputs yield different bytes.
 
 Use [BuildKit](https://docs.docker.com/build/buildkit/) for input graphs and caching, and [attestation storage](https://docs.docker.com/build/metadata/attestations/attestation-storage/) for OCI artifact conventions.
 
 ## [04]-[DELIVERY]
 
-Machines can receive an OCI image by digest through an SSH-forwarded registry or image transfer. Missing blobs alone transfer when the receiving protocol supports it. Hosted compute receives a registry location and pull identity it supports. Selecting hosted compute does not select a registry. Planning names an unsupported source, platform or credential path before releasing a workload.
+Machines without a registry receive an OCI image by digest over the engine's SSH connection. The engine serves the image as a registry through a forwarded port, and Docker pulls the layers the machine lacks. A machine that forwards no port receives the whole image. A host program is an image of its files with its platform and arguments. Hosted compute receives a registry location and pull identity it supports. Selecting hosted compute does not select a registry. Planning names an unsupported source, platform or credential path before releasing a workload.
 
-Self-hosted registries include Distribution and Zot. Hosted choices include ECR, Artifact Registry, Azure Container Registry, GitHub Container Registry and DigitalOcean Container Registry. The registry reports accepted media types, supported authentication, digest readback and referrer support. Transfer preserves image indexes, manifests, layers and attestations. Publish a tag after its referenced content is available. Resume an interrupted push from native upload or blob receipts.
+Self-hosted registries include Distribution and Zot. Hosted choices include ECR, Artifact Registry, Azure Container Registry, GitHub Container Registry and DigitalOcean Container Registry. The registry reports accepted media types, supported authentication, digest readback and referrer support. Transfer preserves image indexes, manifests, layers, attestations and referrers. Publish a tag after its referenced content is available. Resume an interrupted push from native upload or blob receipts.
 
-Builder changes leave accepted artifacts usable. Registry changes copy retained release content by digest. Retention preserves all artifacts required by active and retained releases, and garbage collection deletes content only after its final reference leaves. Artifacts in foreign repositories remain under their owner.
+Builder changes leave accepted artifacts usable. Registry changes copy retained release content by digest. Retention preserves all artifacts required by active and retained releases, and garbage collection deletes content only after its final reference leaves. On a machine, `prune_images` removes built images that no container uses and no retained release names. Artifacts in foreign repositories remain under their owner.

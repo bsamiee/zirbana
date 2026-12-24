@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use crate::ecosystems::node::{Declared, Engines, Manifest, OnFail, exact, image};
-use crate::ecosystems::{BuildInputs, EcosystemError, Images, Input, PackageManagerField, Tool, find_present, find_root, join, join_within, reachable_from};
+use crate::ecosystems::{BaseImages, BuildInputs, EcosystemError, Images, Input, PackageManagerField, Tool, find_present, find_root, join, join_within, reachable_from};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -121,7 +121,7 @@ enum Node<'lock> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(in crate::ecosystems) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u8>>) -> Result<BuildInputs, EcosystemError> {
+pub(in crate::ecosystems) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u8>>, images: Option<&BaseImages>) -> Result<BuildInputs, EcosystemError> {
     fn parts(key: &str) -> Option<(&str, &str)> {
         let (head, tail) = key.strip_prefix('@').unwrap_or(key).split_once('@')?;
         (!head.is_empty() && !head.contains(['(', ':'])).then_some(())?;
@@ -219,7 +219,7 @@ pub(in crate::ecosystems) fn build_inputs(folder: &Path, package_files: &BTreeMa
         }
         None => (path, None, None, entry, None),
     };
-    let image = image(stated)?;
+    let images = Images::new(images, || image(stated).map(|image| (image, image)))?;
     let unmanaged = |field: PackageManagerField| EcosystemError::Unmanaged { path: PathBuf::from(&path), field };
     let engine = declared.and_then(|declared| Declared::select(declared, "pnpm"));
     let manager = match (engine, written) {
@@ -232,7 +232,7 @@ pub(in crate::ecosystems) fn build_inputs(folder: &Path, package_files: &BTreeMa
         (None, Some(written)) => written.strip_prefix("pnpm@").and_then(exact).ok_or_else(|| unmanaged(PackageManagerField::PackageManager)),
         (None, None) => Err(unmanaged(PackageManagerField::PackageManager)),
     }?;
-    let images = Images { builder: image, runtime: image, package_manager: Some(manager) };
+    let images = Images { package_manager: Some(manager), ..images };
     let members = projects.keys().filter(|at| *at != &root && !folders.contains(*at)).map(|at| join(at, "package.json"));
     let manifests = members.chain(folders.iter().cloned()).collect();
     let workspace_file = join(&root, "pnpm-workspace.yaml");

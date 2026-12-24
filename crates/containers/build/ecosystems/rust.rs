@@ -9,7 +9,7 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 
 use crate::definition::{Steps, Workspace, copy, exec_form, packaged};
-use crate::ecosystems::{BuildInputs, DEBIAN, EcosystemError, IMAGES, Images, Input, find_present, find_root, in_repository, join_within, reachable_from};
+use crate::ecosystems::{BaseImages, BuildInputs, EcosystemError, IMAGES, Images, Input, find_present, find_root, in_repository, join_within, reachable_from};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -78,7 +78,9 @@ fn placeholders(at: &str, manifest: TomlManifest) -> impl Iterator<Item = Result
         (_, Some(path)) => Some(path.0),
         (None, None) => None,
     });
+    let links = metadata.is_some_and(|package| package.links.is_some());
     let scripts = match definition.and_then(|package| package.build) {
+        None if links => vec!["build.rs".to_owned()],
         Some(TomlPackageBuild::Auto(false)) | None => Vec::new(),
         Some(TomlPackageBuild::Auto(true)) => vec!["build.rs".to_owned()],
         Some(TomlPackageBuild::SingleScript(path)) => vec![path],
@@ -90,8 +92,8 @@ fn placeholders(at: &str, manifest: TomlManifest) -> impl Iterator<Item = Result
         .map(move |file| join_within(at, file.to_str().ok_or_else(|| EcosystemError::NonUtf8 { path: file.clone() })?))
 }
 
-pub(super) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u8>>) -> Result<BuildInputs, EcosystemError> {
-    const PIN: Images = Images { builder: IMAGES.rust, runtime: DEBIAN, package_manager: None };
+pub(super) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u8>>, images: Option<&BaseImages>) -> Result<BuildInputs, EcosystemError> {
+    let images = Images::new(images, || Ok::<_, EcosystemError>((IMAGES.rust, IMAGES.debian)))?;
     let (root, folder, lock) = find_root(folder, LOCK, package_files)?;
     let lock = toml::from_slice::<TomlLockfile>(lock).map_err(|source| EcosystemError::malformed(Input::File(Path::new(&root).join(LOCK)), source))?;
     let local = lock.root.iter().chain(lock.package.iter().flatten()).filter(|package| package.source.is_none());
@@ -166,17 +168,20 @@ pub(super) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u
     let tools = Path::new(&root).ancestors().flat_map(|above| find_present(&above.display().to_string(), &ABOVE, package_files));
     let files = iter::chain(find_present(&root, &FILES, package_files), tools).collect();
     let sources = sources.into_iter().map(|(at, _, _)| at.to_owned()).collect();
-    Ok(BuildInputs { root, files, manifests, sources, placeholders, installed: true, images: PIN })
+    Ok(BuildInputs { root, files, manifests, sources, placeholders, installed: true, images })
 }
 
-pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, binary: Option<&str>, custom: bool) -> Result<Steps, shlex::QuoteError> {
+pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, inputs: &BuildInputs, binary: Option<&str>, custom: bool) -> Result<Steps, shlex::QuoteError> {
     const OUT: &str = "/out";
     const TARGET: &str = "/target";
     const HOME: &str = "/cargo";
     let selected = binary.map(shlex::try_quote).transpose()?.map_or_default(|named| format!(" --bin {named}"));
     let package = shlex::try_quote(if member.is_empty() { "." } else { member })?;
+    let pinned = inputs.files.iter().any(|file| matches!(Path::new(file).file_stem().and_then(std::ffi::OsStr::to_str), Some("rust-toolchain")));
     Ok(Steps {
+        lockfile_only: true,
         prelude: Some(format!("ENV CARGO_BUILD_BUILD_DIR={TARGET} CARGO_HOME={HOME} CARGO_INSTALL_ROOT=/usr/local/cargo")),
+        install: pinned.then(|| "rustup toolchain install".to_owned()),
         stores: &[HOME],
         outputs: &[TARGET],
         build: Some(format!("cargo install --locked --no-track --path {package} --root {OUT} --target-dir {OUT}/target{selected}")),

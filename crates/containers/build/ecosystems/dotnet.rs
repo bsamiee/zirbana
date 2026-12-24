@@ -16,14 +16,11 @@ use serde_with::{BorrowCow, DisplayFromStr, Map, serde_as};
 
 use crate::definition::{Steps, Workspace, packaged};
 use crate::ecosystems::evaluation::{self, Evaluation};
-use crate::ecosystems::{BuildInputs, EcosystemError, IMAGES, Images, Input, REPOSITORY, decode, in_repository, join, join_within, normalize};
+use crate::ecosystems::{BaseImages, BuildInputs, EcosystemError, IMAGES, Images, Input, REPOSITORY, decode, in_repository, join, join_within, normalize};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const SDKS: [Images; 2] = [
-    Images { builder: IMAGES.dotnet_sdk_11, runtime: IMAGES.dotnet_runtime_11, package_manager: None },
-    Images { builder: IMAGES.dotnet_sdk_10, runtime: IMAGES.dotnet_runtime_10, package_manager: None },
-];
+const SDKS: [(&str, &str); 2] = [(IMAGES.dotnet_sdk_11, IMAGES.dotnet_runtime_11), (IMAGES.dotnet_sdk_10, IMAGES.dotnet_runtime_10)];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -105,11 +102,11 @@ fn stated_sdk<'held>(project: &str, package_files: &'held BTreeMap<String, Vec<u
     located.map(read).transpose()
 }
 
-fn select(path: &str, Sdk { version, roll_forward, allow_prerelease }: Sdk) -> Result<Images, EcosystemError> {
+fn select(path: &str, Sdk { version, roll_forward, allow_prerelease }: Sdk) -> Result<(&'static str, &'static str), EcosystemError> {
     #[expect(clippy::expect_used, reason = "Each pinned SDK image is a reference whose tag opens with its release's `major.minor.patch`")]
     static RELEASES: LazyLock<[Version; SDKS.len()]> = LazyLock::new(|| {
-        SDKS.map(|images| {
-            let image = images.builder.parse::<Reference>().expect("a pinned SDK image reference");
+        SDKS.map(|(builder, _)| {
+            let image = builder.parse::<Reference>().expect("a pinned SDK image reference");
             Version::parse(image.tag().expect("a pinned image's tag")).expect("a pinned image's release")
         })
     });
@@ -138,8 +135,15 @@ fn select(path: &str, Sdk { version, roll_forward, allow_prerelease }: Sdk) -> R
 
 // --- [INPUTS]
 
-pub(super) async fn build_inputs<E>(project: &Path, package_files: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
-where E: From<EcosystemError> {
+pub(super) async fn build_inputs<E>(
+    project: &Path,
+    package_files: &BTreeMap<String, Vec<u8>>,
+    images: Option<&BaseImages>,
+    run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
+) -> Result<BuildInputs, E>
+where
+    E: From<EcosystemError>,
+{
     const ENVIRONMENT: &str = "export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1 MSBUILDDISABLENODEREUSE=1";
     fn held(repo: &str, text: &str) -> Option<String> {
         let within = Path::new(text).strip_prefix(repo).ok().and_then(Path::to_str)?;
@@ -150,10 +154,10 @@ where E: From<EcosystemError> {
     let root = stated.as_ref().map_or("", |(path, _)| folder(path));
     package_files.contains_key(&project).ok_or_else(|| EcosystemError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(root) })?;
     let [newest, ..] = SDKS;
-    let images = match stated {
-        Some((path, Some(sdk))) => select(path, sdk)?,
-        Some((_, None)) | None => newest,
-    };
+    let images = Images::new(images, || match stated {
+        Some((path, Some(sdk))) => select(path, sdk),
+        Some((_, None)) | None => Ok(newest),
+    })?;
     let evaluated = package_files.iter().filter(|(path, _)| is_msbuild(path)).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
     let repo = in_repository("");
     let has_imports = evaluated.keys().any(|path| is_import(path));
@@ -164,7 +168,7 @@ dotnet msbuild "$1" -target:GenerateRestoreGraphFile -property:RestoreGraphOutpu
 cat "$tmp/graph.json"
 {archive}"#
     );
-    let printed = run(evaluation::paired(images.builder, evaluated, in_repository(root), &script, [in_repository(&project)])).await?;
+    let printed = run(evaluation::paired(&images.builder, evaluated, in_repository(root), &script, [in_repository(&project)])).await?;
     let (graph, imports) = evaluation::decode_pair(&printed);
     let Graph { restore } = decode(graph).map_err(|source| EcosystemError::malformed(Input::Graph(PathBuf::from(&project)), source))?;
     let projects = restore

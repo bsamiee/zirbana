@@ -7,7 +7,7 @@ use nonempty_collections::NEVec;
 use serde::Deserialize;
 
 use crate::ecosystems::evaluation::{self, Evaluation};
-use crate::ecosystems::{BuildInputs, DEBIAN, EcosystemError, IMAGES, Images, Input, find_present, find_root, in_repository, join, join_within};
+use crate::ecosystems::{BaseImages, BuildInputs, EcosystemError, IMAGES, Images, Input, find_present, find_root, in_repository, join, join_within};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -76,15 +76,22 @@ struct Located<'input> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(in crate::ecosystems) async fn build_inputs<E>(folder: &Path, package_files: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
-where E: From<EcosystemError> {
-    const PIN: Images = Images { builder: IMAGES.uv, runtime: DEBIAN, package_manager: None };
+pub(in crate::ecosystems) async fn build_inputs<E>(
+    folder: &Path,
+    package_files: &BTreeMap<String, Vec<u8>>,
+    stated: Option<&BaseImages>,
+    run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
+) -> Result<BuildInputs, E>
+where
+    E: From<EcosystemError>,
+{
     const SCRIPT: &str = r#"uv workspace list --paths > "$tmp/members"
 cat "$tmp/members"
 if grep -Fxq -- "$1" "$tmp/members"; then
     uv export --package "$2" --frozen --no-dev --no-hashes --only-emit-local --format pylock.toml > "$tmp/pylock.toml"
     emit "$tmp/pylock.toml"
 fi"#;
+    let images = Images::new(stated, || Ok::<_, EcosystemError>((IMAGES.uv, IMAGES.debian)))?;
     let (root, folder, _) = find_root(folder, LOCK, package_files)?;
     let unlisted = || EcosystemError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) };
     let pyproject = join(&folder, MANIFEST);
@@ -104,7 +111,7 @@ fi"#;
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
         .collect::<BTreeMap<_, _>>();
     let base = in_repository(&root);
-    let printed = run(evaluation::paired(PIN.builder, read, base.clone(), SCRIPT, [in_repository(&folder), name.clone()])).await?;
+    let printed = run(evaluation::paired(&images.builder, read, base.clone(), SCRIPT, [in_repository(&folder), name.clone()])).await?;
     let (listed, exported) = evaluation::decode_pair(&printed);
     let members = {
         let listing = str::from_utf8(listed).map_err(|source| EcosystemError::malformed(Input::Members(PathBuf::from(&root)), source))?;
@@ -123,5 +130,5 @@ fi"#;
     let mut sources = packages.into_iter().flat_map(Locked::paths).map(|path| join_within(&root, &path)).collect::<Result<BTreeSet<_>, _>>()?;
     let installed = !sources.insert(folder);
     let manifests = members.into_iter().filter(|member| member != &root).map(|member| join(&member, MANIFEST)).collect();
-    Ok(BuildInputs { root, files, manifests, sources, placeholders: BTreeSet::new(), installed, images: PIN })
+    Ok(BuildInputs { root, files, manifests, sources, placeholders: BTreeSet::new(), installed, images })
 }

@@ -3,9 +3,9 @@ pub mod evaluation;
 pub(crate) mod node;
 pub(crate) mod python;
 pub(crate) mod rust;
-pub(crate) mod static_site;
 
 use core::ops::Bound;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Component, NormalizeError, Path, PathBuf};
@@ -13,6 +13,7 @@ use std::path::{Component, NormalizeError, Path, PathBuf};
 use nodejs_semver::{Range, Version};
 use nonempty_collections::NEVec;
 use serde::Deserialize;
+use zirbana_registry::PinnedImage;
 
 use self::dotnet::RollForward;
 use self::evaluation::Evaluation;
@@ -23,8 +24,6 @@ static_toml::static_toml! {
 }
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const DEBIAN: &str = IMAGES.debian;
 
 const REPOSITORY: &str = "repo";
 
@@ -71,16 +70,25 @@ pub struct Application {
     pub command: Option<NEVec<String>> = None,
     pub cache: Vec<PathBuf> = Vec::new(),
     pub arguments: BTreeMap<String, String> = BTreeMap::new(),
+    pub secrets: BTreeSet<String> = BTreeSet::new(),
+    pub images: Option<BaseImages> = None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseImages {
+    pub builder: PinnedImage,
+    pub runtime: PinnedImage,
 }
 
 impl Application {
     pub async fn inputs<E>(&self, manifests: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
     where E: From<EcosystemError> {
+        let images = self.images.as_ref();
         match &self.ecosystem {
-            Ecosystem::Node { folder } => Ok(node::pnpm::build_inputs(folder, manifests)?),
-            Ecosystem::Rust { folder, .. } => Ok(rust::build_inputs(folder, manifests)?),
-            Ecosystem::Python { folder } => python::uv::build_inputs(folder, manifests, run).await,
-            Ecosystem::Dotnet { project } => dotnet::build_inputs(project, manifests, run).await,
+            Ecosystem::Node { folder } => Ok(node::pnpm::build_inputs(folder, manifests, images)?),
+            Ecosystem::Rust { folder, .. } => Ok(rust::build_inputs(folder, manifests, images)?),
+            Ecosystem::Python { folder } => python::uv::build_inputs(folder, manifests, images, run).await,
+            Ecosystem::Dotnet { project } => dotnet::build_inputs(project, manifests, images, run).await,
         }
     }
 }
@@ -98,9 +106,19 @@ pub struct BuildInputs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Images {
-    pub builder: &'static str,
-    pub runtime: &'static str,
+    pub builder: Cow<'static, str>,
+    pub runtime: Cow<'static, str>,
     pub package_manager: Option<Version>,
+}
+
+impl Images {
+    fn new<E>(stated: Option<&BaseImages>, pinned: impl FnOnce() -> Result<(&'static str, &'static str), E>) -> Result<Self, E> {
+        let (builder, runtime) = match stated {
+            Some(BaseImages { builder, runtime }) => (builder.reference.clone().into(), runtime.reference.clone().into()),
+            None => pinned().map(|(builder, runtime)| (builder.into(), runtime.into()))?,
+        };
+        Ok(Self { builder, runtime, package_manager: None })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
@@ -153,11 +171,11 @@ pub enum EcosystemError {
     Malformed { input: Input, source: Box<dyn core::error::Error + Send + Sync> },
     #[error("`{}` states `rollForward` {roll} with no SDK version", path.display())]
     Unversioned { path: PathBuf, roll: RollForward },
-    #[error("`{}` states {tool} {range}, which {}", path.display(), match tool { Tool::Node => "no pinned Node image satisfies", Tool::Pnpm => "no version its lockfile records satisfies" })]
+    #[error("`{}` states {tool} {range}, which {}", path.display(), match tool { Tool::Node => "no pinned Node image satisfies. State `images` to choose one", Tool::Pnpm => "no version its lockfile records satisfies" })]
     Unsatisfied { path: PathBuf, tool: Tool, range: Box<Range> },
     #[error("`{}` pins no pnpm release at `{field}`", path.display())]
     Unmanaged { path: PathBuf, field: PackageManagerField },
-    #[error("`{}` states SDK {version} under `rollForward` {roll}, which no pinned SDK satisfies", path.display())]
+    #[error("`{}` states SDK {version} under `rollForward` {roll}, which no pinned SDK satisfies. State `images` to choose one", path.display())]
     Unrolled { path: PathBuf, version: semver::Version, roll: RollForward },
 }
 

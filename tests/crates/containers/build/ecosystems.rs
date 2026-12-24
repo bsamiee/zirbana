@@ -593,10 +593,10 @@ fn node_and_pnpm_are_the_newest_pins_the_apps_manifests_admit_else_the_workspace
         let tag = reference.tag().ok_or("an image version tag")?;
         Ok(Version::parse(tag.strip_suffix("-trixie-slim").ok_or("the build image's variant")?)?)
     };
-    let newest_node = version(newest.builder)?;
+    let newest_node = version(&newest.builder)?;
     let below = format!("<{}", newest_node.major());
     let older = read(Some(&below), Some(">=0"))?;
-    let older_node = version(older.builder)?;
+    let older_node = version(&older.builder)?;
     assert_eq!(read(Some(">=0"), None)?, older, "a stable range excludes the current alpha");
     assert!(older_node < newest_node && Range::parse(&below)?.satisfies(&older_node), "the app's range over the workspace's: {older:?}");
     assert_eq!(read(None, Some(&below))?, older, "the workspace's range where the app states none");

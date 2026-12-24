@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use zirbana::app::App;
@@ -12,7 +12,7 @@ use zirbana::app::source::{Base, Crate, Dotnet, Files, Package, Source};
 use zirbana::names::{Key, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
-use zirbana_build::{Application, Ecosystem, ImageBuild, ImageContent, ImageDefinition, WorkingTree, build};
+use zirbana_build::{Application, Builder, Content, Ecosystem, WorkingTree};
 use zirbana_configuration::{ProjectError, SourceTree};
 use zirbana_docker::images::{Image, ImageReference};
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
@@ -21,7 +21,7 @@ use zirbana_registry::PinnedImage;
 use crate::DeploymentError;
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
+use crate::ownership::{NAMESPACE, WorkloadLabel};
 use crate::plan::resolve_images;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -41,10 +41,7 @@ impl BuildInput {
         SourceTree::new(&host.root).write_rendered(files).await
     }
 
-    pub(crate) fn identity(&self) -> (String, &Path, &BTreeMap<Id<{ Kind::App }>, (String, String)>) {
-        let (tree, prefix) = self.working.identity();
-        (tree.to_string(), prefix, &self.generated)
-    }
+    pub(crate) fn identity(&self) -> (String, &BTreeMap<Id<{ Kind::App }>, (String, String)>) { (self.working.tree().to_string(), &self.generated) }
 }
 
 #[derive(Clone)]
@@ -65,7 +62,7 @@ pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'
     let apps = apps.into_iter().collect::<Vec<_>>();
     let home = EngineHome::User(&host.home);
     let snapshots = home.path(Location::Directory(Directory::Snapshots));
-    let working = WorkingTree::capture(&snapshots, &host.root).await?;
+    let working = WorkingTree::read(&snapshots, &host.root).await?;
     let projects = apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect();
     let view = working.checkout(projects).await?;
     let view_root = fs_err::tokio::canonicalize(view.path()).await?;
@@ -96,7 +93,7 @@ pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'
         let path = file.into_os_string().into_string().map_err(|value| io::Error::new(ErrorKind::InvalidFilename, value.display().to_string()))?;
         Ok((app.id.clone(), (path, text)))
     });
-    Ok(BuildInput { working, generated: generated.collect::<io::Result<_>>()?, evaluator: evaluator(home) })
+    Ok(BuildInput { working, generated: generated.collect::<io::Result<_>>()?, evaluator: evaluator(home).with_credentials(host.registries(None)) })
 }
 
 fn rewrite_path(path: PathBuf, from: &Path, to: &Path) -> PathBuf {
@@ -138,12 +135,22 @@ fn ecosystem(base: &Base) -> Ecosystem {
     }
 }
 
-fn application(project: &Project, base: &Base, arguments: BTreeMap<String, String>) -> Application {
-    let ecosystem = ecosystem(base);
+fn application(project: &Project, app: &App, base: &Base, plain: &BTreeMap<&Key, &str>) -> Result<Application, DeploymentError> {
     let (command, cache) = match base {
         Base::Node(Package { build, cache, .. }) | Base::Python(Package { build, cache, .. }) | Base::Rust(Crate { build, cache, .. }) | Base::Dotnet(Dotnet { build, cache, .. }) => (build, cache),
     };
-    Application { command: command.clone(), cache: cache.iter().map(|folder| folder.to_path_buf()).collect(), arguments, project: project.name.clone(), ecosystem }
+    let arguments = base.environment().iter().map(|(variable, key)| {
+        let unstated = || DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("build variable {variable} requires the plain setting `{key}`") };
+        plain.get(key).map(|value| (variable.to_string(), (*value).to_owned())).ok_or_else(unstated)
+    });
+    Ok(Application {
+        project: project.name.clone(),
+        ecosystem: ecosystem(base),
+        command: command.clone(),
+        cache: cache.iter().map(|folder| folder.to_path_buf()).collect(),
+        arguments: arguments.collect::<Result<_, _>>()?,
+        ..
+    })
 }
 
 pub(crate) async fn image(
@@ -157,7 +164,7 @@ pub(crate) async fn image(
 ) -> Result<Runnable, DeploymentError> {
     let platform = &daemon.platform;
     let missing = |subject: String| DockerError::Missing { subject };
-    let (base, served) = match &app.source {
+    let content = match &app.source {
         Source::Image(source) => {
             let reference = source.reference();
             let image = match planned {
@@ -166,49 +173,21 @@ pub(crate) async fn image(
             };
             return Ok(docker.acquire(&image.ok_or_else(|| missing(reference.to_string()))?, Some(platform)).await?.into());
         }
-        Source::Base(base) => (Some(base), None),
-        Source::Files(Files { folder, from }) => (from.as_ref(), Some(folder.as_path())),
+        Source::Base(base) => Content::Application(application(project, app, base, plain)?),
+        Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(project, app, base, plain)).transpose()? },
     };
     let BuildInput { working, generated, evaluator } = input.ok_or_else(|| missing(app.id.to_string()))?;
-    let arguments = base
-        .into_iter()
-        .flat_map(Base::environment)
-        .map(|(variable, key)| {
-            plain
-                .get(key)
-                .map(|value| (variable.to_string(), (*value).to_owned()))
-                .ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("build variable {variable} requires the plain setting `{key}`") })
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let generated = generated.get(&app.id).map(|(path, text)| (path.as_str(), text.as_str()));
-    let application = base.map(|base| application(project, base, arguments));
-    let inputs = match &application {
-        Some(application) => Some(application.inputs(working.manifests().await?, async |evaluation| evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await?),
-        None => None,
+    let request = zirbana_build::Image {
+        content,
+        platforms: NEVec::new(platform.clone()),
+        generated: generated.get(&app.id).cloned().into_iter().collect(),
+        labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), app.id.name().to_string())]),
     };
-    let content = match (application.as_ref().zip(inputs.as_ref()), served) {
-        (Some((application, inputs)), served) => ImageContent::Application { application, inputs, generated, served },
-        (None, Some(folder)) => ImageContent::Files { folder, generated },
-        (None, None) => return Err(missing(app.id.to_string()).into()),
-    };
-    let source = working.scope(content.paths()).await?;
-    let definition = ImageDefinition::try_from(&content)?;
-    let identity = definition.identity(&source, platform, platform);
-    let name = format!("{NAMESPACE}/{backend}/{}:{}", app.id.name(), identity.digest());
-    let labels = BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), identity.digest().to_owned()), (NAMESPACE.key(WorkloadLabel::Tree), source.tree().to_string())]);
-    let observe = async |reference: &str| {
-        let held = docker.image(reference, Some(platform)).await?;
-        Ok::<_, DockerError>(held.filter(|held| labelled(held.config.as_ref().and_then(|config| config.labels.as_ref()), WorkloadLabel::Build) == Some(identity.digest())))
-    };
-    if let Some(held) = observe(&name).await? {
+    let capture = working.capture(&request, async |evaluation| evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await?;
+    let name = format!("{NAMESPACE}/{backend}/{}:{}", app.id.name(), capture.definition().digest().digest());
+    if let Some(held) = docker.image(&name, Some(platform)).await? {
         return Ok(held.into());
     }
-    let built = build(docker, &ImageBuild { name: &name, definition: &definition, source: &source, builder: platform, platform, labels: &labels }).await;
-    match (built, observe(&name).await) {
-        (Ok(digest), Ok(Some(held))) if held.manifest.is_some() && !held.has_digest(&digest) => Err(DockerError::ImageChanged { image: name, digest }.into()),
-        (_, Ok(Some(held))) => Ok(held.into()),
-        (Ok(digest), Ok(None)) => Ok(observe(digest.as_ref()).await?.ok_or_else(|| missing(name))?.into()),
-        (Ok(_), Err(error)) => Err(error.into()),
-        (Err(error), Ok(None) | Err(_)) => Err(error.into()),
-    }
+    let digest = capture.load(&Builder::docker(docker, daemon).await?, &name).await?;
+    Ok(docker.image(digest.as_ref(), Some(platform)).await?.ok_or_else(|| missing(name))?.into())
 }
