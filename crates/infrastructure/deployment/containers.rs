@@ -146,7 +146,7 @@ pub(crate) async fn planned(
     let deadlines = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect::<BTreeMap<_, _>>();
     let has_expired = |container: &Container<_>| expired.get(&project.container_name(container.id.name())).is_some_and(|file| read.contains_key(file));
     let pending = containers.iter().filter(|container| !has_expired(container)).collect::<Vec<_>>();
-    let unresolved = pending.iter().map(|container| &container.image).filter(|image| resolved.is_none_or(|images| !images.contains_key(image)));
+    let unresolved = pending.iter().map(|container| &container.image).filter(|_| resolved.is_none());
     let found = resolve_images((docker, &daemon.platform), unresolved, host.auth_config.as_ref(), bound).await?;
     let now = Timestamp::now();
     let wanted = pending.into_iter().map(|container| {
