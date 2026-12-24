@@ -196,7 +196,7 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
             Some(offering) => offering.to_string(),
             None => format!("`{}`", instance.name()),
         };
-        instance.shares.iter().map(move |share| ((namespace.clone(), &share.native_name), Site::from(share.owner.clone())))
+        instance.shares.iter().filter(|share| !share.is_read()).map(move |share| ((namespace.clone(), &share.native_name), Site::from(share.owner.clone())))
     });
     let reserved = instances.iter().filter(|instance| matches!(instance.placed.provider(), Some(HostedService::AwsObjectStorage(_)))).flat_map(|instance| {
         instance
@@ -284,7 +284,7 @@ fn grouped_shares<'definition>(
 
 pub(crate) fn local_instances(document: &Document, native: &NativeNames) -> (Vec<Instance>, Vec<Refusal>) {
     let root = Site::from(Subject::Local);
-    let (requests, unshared) = requested(&document.apps, (&root.subject, native), |app| connection_copies(app.processes().map(|(_, process)| (&process.run, 1))));
+    let (requests, unshared) = requested(&document.apps, (&root.subject, native), (&BTreeMap::new(), |app: &App| connection_copies(app.processes().map(|(_, process)| (&process.run, 1)))));
     let (groups, unassigned) = grouped_shares(requests, &document.local.self_hosted, &document.local.instances, &root);
     let (instances, unplaced): (Vec<_>, Vec<_>) = groups.into_iter().map(|group| group.into_instance(&root, native, Group::self_hosted)).partition_result();
     (instances, unshared.into_iter().chain(unassigned).chain(unplaced.into_iter().flatten()).collect())
@@ -298,7 +298,10 @@ pub(crate) fn instances<'scope>(
     weight: impl Fn(&App) -> usize,
 ) -> (Vec<Instance<InstancePlacement<Candidates>>>, Vec<Refusal>) {
     let root = Site::from(&environment.id);
-    let (requests, unshared) = requested(apps, (&root.subject, native), weight);
+    let apps = apps.into_iter().collect_vec();
+    let overridden = environment.overrides.iter().filter_map(|row| Some((row, apps.iter().find(|app| app.id == row.app)?)));
+    let origins = overridden.flat_map(|(row, app)| row.resources.iter().filter_map(|(key, origin)| Some((owned(app, key, app.resources.get(key)?), origin.clone())))).collect();
+    let (requests, unshared) = requested(apps, (&root.subject, native), (&origins, weight));
     let (groups, unassigned) = grouped_shares(requests, &environment.self_hosted, &environment.instances, &root);
     let rows = environment.place.iter().enumerate().map(|(index, row)| (root.key("place").index(index), row)).collect_vec();
     let placing = |group: &Group<'_>| {

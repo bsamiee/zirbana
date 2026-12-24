@@ -246,7 +246,7 @@ impl<'run> Starting<'run> {
         let state = self.claim.state();
         let stored = state.contents.record.stored(instance)?.instance;
         let database = match share.kind {
-            ShareKind::Database { .. } => Some(seeds::database_identity(&self.engine()?.docker, &self.environment.project, instance, &share.native_name).await?),
+            ShareKind::Database { .. } => Some(seeds::database_identity(&self.engine()?.docker, &self.environment.project, instance, share.object()).await?),
             _ => None,
         };
         Ok(serde_json::to_value((stored.shares.get(&share.native_name), stored.volume_created_at, database))?)

@@ -17,13 +17,14 @@ use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
-use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, LOCAL, Origin, Segment};
+use zirbana_accounts::{Observation, Recorded};
+use zirbana_dns::zones::Zone;
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::Change;
-use zirbana_placement::services::{Hosting, NativeNames};
+use zirbana_placement::services::{Hosting, Instance, NativeNames};
 use zirbana_provisioning::graph::Action;
 use zirbana_registry::platforms::linux_architectures;
 use zirbana_registry::{Client, PinnedImage};
@@ -185,45 +186,34 @@ pub(crate) fn placement(document: &Document, named: &Environment, native: &Nativ
 pub(crate) fn local_resources(document: &Document, native: &NativeNames) -> Result<Resources, DeploymentError> {
     let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
     let own = document.declarations(None).into_iter().filter(|declaration| declaration.at.subject == Subject::Local);
-    NEVec::try_from_vec(own.flat_map(|declaration| unavailable(&declaration)).collect()).map_or(Ok(()), |refusals| Err(refused(refusals)))?;
+    NEVec::try_from_vec(own.filter_map(|declaration| unavailable(&declaration, &BTreeSet::new())).collect()).map_or(Ok(()), |refusals| Err(refused(refusals)))?;
     resolved(document, SYSTEM, native).map_err(refused)
 }
 
-fn unavailable(declaration: &Declaration<'_>) -> Vec<Refusal> {
+fn unavailable(declaration: &Declaration<'_>, hosted: &BTreeSet<Address>) -> Option<Refusal> {
     let Declaration { address, at, origin, .. } = declaration;
-    let origin = match (address.kind(), origin) {
-        (Kind::Volume, _) => Some("this engine creates a volume for each service. A declared volume is unavailable"),
-        (_, Origin::Create) | (Kind::Machine | Kind::Zone, _) | (Kind::Disk | Kind::Snapshot | Kind::Address | Kind::Network | Kind::Subnet | Kind::Gateway, Origin::Adopt(_)) => None,
-        (Kind::Disk | Kind::Snapshot | Kind::Address | Kind::Network | Kind::Subnet | Kind::Gateway, Origin::Existing(_)) =>
-            Some("reading this object through `existing` is unavailable. `adopt` takes it over"),
-        (_, Origin::Existing(_) | Origin::Adopt(_)) => Some("using an existing object here is unavailable"),
+    let reason = match (address.kind(), origin) {
+        (Kind::Volume, _) => "this engine creates a volume for each service. A declared volume is unavailable",
+        (Kind::Tunnel, Origin::Existing(_)) => "a tunnel serves the routes the engine writes to it, which changes it. `adopt` takes it over",
+        (Kind::Container, Origin::Existing(_) | Origin::Adopt(_)) => "Docker fixes the labels and settings of a container when it creates it, so nothing can take over one made elsewhere",
+        (Kind::Daemon, Origin::Existing(_) | Origin::Adopt(_)) => "a service manager records no owner of a unit, so nothing can tell one made elsewhere from another tool's",
+        (Kind::Instance, Origin::Existing(_) | Origin::Adopt(_)) if !hosted.contains(address) =>
+            "a self-hosted server runs in a container, and Docker cannot hand over one made elsewhere. Name a hosted server",
+        _ => return None,
     };
-    origin.into_iter().map(|reason| at.clone().refuse(reason)).collect()
+    Some(at.clone().refuse(reason))
 }
 
-fn unavailable_options(document: &Document, named: &Environment) -> Vec<Refusal> {
+fn unavailable_options(document: &Document, named: &Environment, hosted: &BTreeSet<Address>) -> Vec<Refusal> {
     let root = &Site::from(&named.id);
-    let zones = iter::chain(
-        named.zone.iter().map(|zone| (root.key("zone"), zone)),
-        named.routes.iter().enumerate().filter_map(|(index, route)| Some((root.key("routes").index(index).key("zone"), route.zone.as_ref()?))),
-    );
-    let zones = zones.filter_map(|(at, zone)| match (zone, zone.managed()?.0) {
-        (_, Origin::Create) | (DnsZone::Aws(_) | DnsZone::Google(_), Origin::Existing(_)) => None,
-        (DnsZone::Aws(_) | DnsZone::Google(_), Origin::Adopt(_)) => Some(at.refuse("managing a DNS zone through `adopt` is unavailable. `existing` reads it and manages the records of its routes")),
-        (_, Origin::Existing(_) | Origin::Adopt(_)) => Some(at.refuse("selecting a DNS zone by its native ID is unavailable at this provider. The engine finds the zone by its domain")),
-    });
     let instances = named
         .instances
         .iter()
         .enumerate()
         .filter(|(_, instance)| instance.volume.is_some())
         .map(|(index, _)| root.key("instances").index(index).key("volume").refuse("selecting a volume is unavailable"));
-    let overrides = named.overrides.iter().enumerate().flat_map(|(index, stated)| {
-        let at = root.key("overrides").index(index).key("resources");
-        stated.resources.keys().map(move |key| at.key(key).refuse("using an existing database or bucket is unavailable"))
-    });
-    let declared = document.declarations(Some(named)).into_iter().flat_map(|declaration| unavailable(&declaration));
-    declared.chain(zones).chain(instances).chain(overrides).collect()
+    let declared = document.declarations(Some(named)).into_iter().filter_map(|declaration| unavailable(&declaration, hosted));
+    declared.chain(instances).collect()
 }
 
 pub(crate) fn unselectable() -> DeploymentError {
@@ -268,10 +258,11 @@ async fn observe<'project>(
         inventory.settle::<()>(owner, Err(error));
     }
     let unstated = named.machines.iter().filter(|machine| !machine.uses_ssh());
+    let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(Instance::address).collect();
     let refusals = unstated
         .map(|machine| Site::from(&machine.id).refuse("states neither the image a new server launches from nor the ID of an existing one"))
         .chain(placement.resources.instances.iter().filter_map(crate::hosted::unsupported))
-        .chain(unavailable_options(document, named))
+        .chain(unavailable_options(document, named, &hosted))
         .chain((named.scheduling == zirbana::environment::Scheduling::Cluster).then(|| Site::from(&named.id).key("scheduling").refuse("K3s deployment is unavailable")));
     inventory.failures.extend(refusals.map(DeploymentError::from));
     let mut images = HashMap::with_capacity(discovered.len());
@@ -293,6 +284,9 @@ async fn observe<'project>(
     let reached = reached.unwrap_or_default();
     if let Some(state) = &state {
         for instance in &mut placement.resources.instances {
+            let origin = crate::hosted::origin(named, instance.declared.as_ref());
+            let stated = crate::hosted::stated_major(instance, origin, accounts).await;
+            instance.placed.major = inventory.settle(instance.address(), stated).flatten();
             let selected = crate::hosted::select_version(instance, &inventory.databases, state);
             inventory.settle(instance.address(), selected);
         }
@@ -319,6 +313,14 @@ async fn observe<'project>(
     let held = |machine: &&zirbana::machine::Machine| inventory.machines.get(machine.id.name()).is_some_and(|held| held.stands(machine));
     inventory.standing.extend(named.machines.iter().filter(held).map(|machine| Address::from(&machine.id)));
     inventory.standing.extend(crate::ingress::edge::tunnels(named).into_keys());
+    if let Some(state) = &state {
+        let is_held = |found: &Observation<Zone>, zone: &Recorded| found.identity == zone.identity && found.owning_request().is_none_or(|owner| Some(owner) == zone.owner);
+        for (address, _, origin) in crate::ingress::dns::adopted(named) {
+            let recorded = inventory.settle(address.clone(), state.acquired(&address, origin)).flatten();
+            let stands = recorded.is_some_and(|zone| inventory.zones.iter().any(|found| is_held(found, &zone)));
+            inventory.standing.extend(stands.then_some(address));
+        }
+    }
     let apps = apps.into_iter().map(|(id, image)| (id, image.whole())).collect();
     let assigned = inventory.assign(&placement, (document, named, selecting.clone()), &apps, (state.as_ref(), &machines), run.deadline()).await;
     if let Some(accepted) = assigned.as_ref().filter(|_| selecting.chosen.is_some()) {
@@ -338,7 +340,8 @@ async fn observe<'project>(
             });
             let observed = stream::iter(managed)
                 .map(async |(instance, provider)| {
-                    let change = crate::hosted::Change::observe(&document.backend, named.id.name(), instance, provider, accounts, state).await;
+                    let change =
+                        crate::hosted::Change::observe(&document.backend, named.id.name(), (instance, crate::hosted::origin(named, instance.declared.as_ref())), provider, accounts, state).await;
                     (instance, change)
                 })
                 .buffered(bound.get())
@@ -356,8 +359,12 @@ async fn observe<'project>(
         inventory.undeclared = crate::retirement::resources::undeclared(state, named, |address| placement.dependencies.declares(address))
             .into_iter()
             .map(|address| {
-                let reason =
-                    state.protection(&address).map_or_else(|| state.contents.record.home(&address).map_or(Stays::Undeclared, |_| Stays::Data), |protected| Stays::Protected(protected.clone()));
+                let reason = match (state.protection(&address), state.contents.record.home(&address)) {
+                    _ if state.is_borrowed(&address) => Stays::Read,
+                    (Some(protected), _) => Stays::Protected(protected.clone()),
+                    (None, Some(_)) => Stays::Data,
+                    (None, None) => Stays::Undeclared,
+                };
                 (address, reason)
             })
             .collect();

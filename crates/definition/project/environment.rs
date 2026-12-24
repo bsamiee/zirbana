@@ -269,7 +269,7 @@ pub struct Override {
     pub app: Id<{ Kind::App }>,
     #[schemars(description = "Replacement values keyed by the app's plain setting names.")]
     pub settings: BTreeMap<Key, postgres::Setting> = BTreeMap::new(),
-    #[schemars(description = "Existing databases and buckets by the app's resource key. Using them is unavailable.")]
+    #[schemars(description = "Databases and buckets made elsewhere on the server that serves the app, by the app's resource key. `existing` gives the app a login and changes nothing else. `adopt` takes over the object and the login with its name.")]
     pub resources: BTreeMap<Key, Origin> = BTreeMap::new(),
 }
 

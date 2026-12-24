@@ -281,7 +281,6 @@ impl<'deployment> Topology<'deployment> {
     }
 
     async fn ensure(&self, native: &topology::Topology, address: &Address, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-        let recorded = state.held(address)?;
         let (origin, goal) = match address.segments() {
             [Segment::Network(network)] => (self.declared(network).map(|declared| &declared.origin), Goal::Stated),
             [Segment::Network(network), Segment::Subnet(cidr)] => (self.subnet(network, *cidr).map(|declared| &declared.origin), Goal::Stated),
@@ -291,8 +290,15 @@ impl<'deployment> Topology<'deployment> {
         if self.keys(native, address).is_empty() {
             return Ok(Outputs::default());
         }
+        let stated = origin.unwrap_or(&Origin::Create);
+        let recorded = state.acquired(address, stated)?;
         let group = self.group(native, address, recorded.as_ref(), goal, step.request.id)?;
         let supplier: &dyn Supplier<Members> = &group;
+        if matches!(stated, Origin::Existing(_)) {
+            let found = supplier.read(Lookup::Id("")).await?.filter(|found| found.observed.is_reached);
+            let found = found.ok_or_else(|| refused(address, "is not ready as declared, and `existing` never changes it. `adopt` takes it over"))?;
+            return Ok(object(&Recorded { identity: found.identity, owner: None }, stated)?.with(PROVIDER, &group.provider)?);
+        }
         let is_created = recorded.is_none()
             && origin == Some(&Origin::Create)
             && supplier.read(Lookup::Owner(step.request.id)).await?.is_none_or(|found| step.request.receipt.is_some() && !found.observed.is_default());
@@ -300,13 +306,13 @@ impl<'deployment> Topology<'deployment> {
         let found = if is_created { step.create(supplier, ()).await? } else { step.change(supplier, &held(group.identity.clone()), (), None).await? };
         let found = match goal {
             Goal::Usable => {
-                let stated = Group { identity: found.identity.clone(), goal: Goal::Stated, ..self.group(native, address, recorded.as_ref(), goal, step.request.id)? };
-                step.change(&stated as &dyn Supplier<Members>, &held(found.identity), (), None).await?
+                let usable = Group { identity: found.identity.clone(), goal: Goal::Stated, ..self.group(native, address, recorded.as_ref(), goal, step.request.id)? };
+                step.change(&usable as &dyn Supplier<Members>, &held(found.identity), (), None).await?
             }
             _ => found,
         };
         let is_adopted = state.output(address, ADOPTED)?.unwrap_or_else(|| origin.is_some() && !is_created);
-        Ok(object(&held(found.identity))?.with(PROVIDER, &group.provider)?.with(ADOPTED, &is_adopted)?)
+        Ok(object(&held(found.identity), stated)?.with(PROVIDER, &group.provider)?.with(ADOPTED, &is_adopted)?)
     }
 
     // --- [REMOVAL]

@@ -141,15 +141,20 @@ struct Studio {
 }
 
 impl Studio {
-    fn project(home: &Path, size: &str) -> Result<Project, DocumentError> {
+    fn project(home: &Path, size: &str) -> Result<Project, DocumentError> { Self::declaring(home, Some(&json!({"size": size}))) }
+
+    fn declaring(home: &Path, disk: Option<&Value>) -> Result<Project, DocumentError> {
         let web = json!({
             "id": "machine:web",
             "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
             "connection": {"identity": {"sshAgent": {}}},
         });
-        let data = json!({"id": "disk:data", "on": "machine:web", "detached": true, "size": size});
-        let first = json!({"id": "snapshot:first", "source": "disk:data"});
-        let production = json!({"id": "environment:production", "machines": [web], "disks": [data], "snapshots": [first]});
+        let stated = disk.iter().flat_map(|stated| stated.as_object().into_iter().flatten()).map(|(field, value)| (field.clone(), value.clone()));
+        let placed = json!({"id": "disk:data", "on": "machine:web", "detached": true});
+        let data = placed.as_object().into_iter().flatten().map(|(field, value)| (field.clone(), value.clone())).chain(stated).collect::<Value>();
+        let (disks, first) = (disk.iter().map(|_| data.clone()).collect::<Vec<_>>(), json!({"id": "snapshot:first", "source": "disk:data"}));
+        let snapshots = disk.iter().filter(|disk| disk.get("size").is_some()).map(|_| first.clone()).collect::<Vec<_>>();
+        let production = json!({"id": "environment:production", "machines": [web], "disks": disks, "snapshots": snapshots});
         Project::from_json(json!({"schema": Version::VERSION, "backend": "tools", "environments": [production]}).to_string().as_bytes())
     }
 
@@ -396,5 +401,41 @@ async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decisio
     let settled = studio.recorded().await?;
     assert_eq!((named.pending, settled.id, matches!(settled.outcome, Some(Ok(_)))), (None, second.id, true));
     assert_eq!(studio.peer().writes.len(), 1, "a decision orders nothing");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let declaring = |disk: Option<Value>| Studio::declaring(&studio.host.home, disk.as_ref());
+    let held = |owner: Option<Uuid>| {
+        let config = owner.map_or_else(|| json!({"size": "20GiB"}), |owner| json!({"size": "20GiB", "user.owning-request": owner}));
+        Reply::Found(json!({"name": "ledger", "content_type": "block", "config": config, "created_at": CREATED, "description": ""}))
+    };
+    let owner = async || -> Result<Option<Uuid>, Box<dyn Error>> { Ok(studio.state().await?.held(&studio.disk)?.ok_or("the disk is not recorded")?.owner) };
+    let elsewhere = Uuid::from_u128(7);
+    studio.peer().volume = held(Some(elsewhere));
+
+    let refused = studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await;
+    assert_matches!(refusal(refused, &studio.disk)?, DeploymentError::Account(AccountError::Provider(_)), "a disk another project owns is not taken over");
+    let read = declaring(Some(json!({"existing": "fast/ledger"})))?;
+    drop(studio.apply(&read).await?);
+    assert_eq!((owner().await?, studio.peer().writes.len()), (None, 0), "reading records the disk of another owner and changes nothing");
+
+    studio.peer().volume = held(None);
+    unconfirmed(studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await, &studio.disk)?;
+    let request = studio.recorded().await?;
+    assert_matches!(studio.peer().writes.as_slice(), [(Method::PUT, at, _)] if at == format!("{VOLUMES}/ledger?project=studio").as_str());
+    studio.peer().volume = held(Some(request.id));
+    drop(studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await?);
+    assert_eq!((owner().await?, studio.peer().writes.len()), (Some(request.id), 1), "adoption marks the disk once");
+
+    let moved = studio.apply(&declaring(Some(json!({"existing": "fast/other"})))?).await?;
+    assert!(moved.plan.partial(), "another ID is refused while the environment manages the first disk: {}", moved.plan);
+    drop(studio.apply(&read).await?);
+    assert_eq!(owner().await?, None, "`existing` on the same disk lets go of it");
+    let absent = studio.apply(&declaring(None)?).await?;
+    assert!(absent.plan.to_string().contains("undeclared: disk:data stays at its provider"), "{}", absent.plan);
+    assert_eq!(studio.peer().writes.len(), 1, "nothing removes a disk the environment only read");
     Ok(())
 }

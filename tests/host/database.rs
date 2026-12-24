@@ -14,7 +14,7 @@ mod queue_controls;
 mod queue_upgrade;
 mod schedules;
 mod schema_locks;
-mod server;
+pub(crate) mod server;
 mod settings;
 mod worker;
 mod worker_process;

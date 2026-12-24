@@ -23,7 +23,7 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqlx::{ConnectOptions, PgConnection};
+use sqlx::{ConnectOptions, Connection, PgConnection};
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, copy_bidirectional};
@@ -38,6 +38,7 @@ use zirbana::names::Name;
 use zirbana_build::{Artifact, Capture};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel, labelled, project, unit};
+use zirbana_deployment::record::Instance;
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
@@ -47,9 +48,10 @@ use zirbana_registry::{AuthConfig, Client};
 use zirbana_state::Files;
 use zirbana_state::records::Fingerprint;
 
+use crate::database::server::{login, sqlstate};
 use crate::support::endpoint::{docker_host, local_docker};
 use crate::support::registry::started;
-use crate::support::services::{recorded_port, secret};
+use crate::support::services::{credential, recorded_port, secret};
 use crate::support::{home, own, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -271,11 +273,18 @@ impl Trial {
         Ok(options.password(secret(&instance, Generated::Password)?.expose_secret()).database("web_db").ssl_mode(PgSslMode::Disable).connect().await?)
     }
 
-    async fn shared_databases(&self) -> Result<Vec<String>, Box<dyn Error>> {
+    async fn shared(&self) -> Result<Instance, Box<dyn Error>> {
         let record = self.state().await?.contents.record;
-        let instance = record.instances.into_iter().find(|(name, _)| name.as_ref() == "rows").map(|(_, held)| held).ok_or("no shared server is recorded")?;
-        let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(recorded_port(&instance, PORT)?.get()).username("postgres");
-        let mut server = options.password(secret(&instance, Generated::Password)?.expose_secret()).database("postgres").ssl_mode(PgSslMode::Disable).connect().await?;
+        Ok(record.instances.into_iter().find(|(name, _)| name.as_ref() == "rows").map(|(_, held)| held).ok_or("no shared server is recorded")?)
+    }
+
+    async fn administered(&self, database: &str) -> Result<PgConnection, Box<dyn Error>> {
+        let server = self.shared().await?;
+        Ok(login(recorded_port(&server, PORT)?, "postgres", secret(&server, Generated::Password)?, database).await?)
+    }
+
+    async fn shared_databases(&self) -> Result<Vec<String>, Box<dyn Error>> {
+        let mut server = self.administered("postgres").await?;
         Ok(sqlx::query_scalar("SELECT datname::text FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'").fetch_all(&mut server).await?)
     }
 
@@ -904,6 +913,61 @@ async fn data_outlasts_its_app_until_a_removal_names_it_and_protection_is_gone(#
             assert_eq!(rows, ["blog_db"], "the neighbor keeps its database");
         }
         apply(&gone).await
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn an_app_reads_then_adopts_a_database_made_elsewhere() -> Result<(), Box<dyn Error>> {
+    let app = |name: &str| json!({ "id": format!("app:{name}"), "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } });
+    let instances = json!([{ "service": "postgres", "id": "instance:rows", "serves": ["app:web", "app:blog"] }]);
+    Box::pin(prepared("adopt-database", (json!([app("web"), app("blog")]), instances, None), async |trial| {
+        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
+        let declared = fs_err::read_to_string(&definition)?;
+        let overridden = |origin: &str| declared.replace(r#""place":["#, &format!(r#""overrides":[{{"app":"app:web","resources":{{"db":{{"{origin}":"ledger"}}}}}}],"place":["#));
+        let apply = async |text: &str, apps: &[&str]| -> Result<(), Box<dyn Error>> {
+            fs_err::write(&definition, text)?;
+            succeeded(timeout(WITHIN, trial.command(&trial.author, &[&["apply", "--json", &environment][..], apps].concat()).output()).await??).map(drop)
+        };
+        let owners = async || -> Result<(String, bool, Vec<String>), Box<dyn Error>> {
+            let mut ledger = trial.administered("ledger").await?;
+            let database = "SELECT pg_get_userbyid(datdba)::text, shobj_description(oid, 'pg_database') IS NOT NULL FROM pg_database WHERE datname = 'ledger'";
+            let (owner, is_marked) = sqlx::query_as(database).fetch_one(&mut ledger).await?;
+            Ok((owner, is_marked, sqlx::query_scalar("SELECT tableowner::text FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename").fetch_all(&mut ledger).await?))
+        };
+        let reached = async |role: &str| -> Result<PgConnection, Box<dyn Error>> {
+            let server = trial.shared().await?;
+            Ok(login(recorded_port(&server, PORT)?, role, credential(&server, role, Generated::Password)?, "ledger").await?)
+        };
+
+        apply(&declared, &["app:blog"]).await?;
+        sqlx::raw_sql("CREATE ROLE ledger LOGIN PASSWORD 'before'").execute(&mut trial.administered("postgres").await?).await?;
+        sqlx::raw_sql("CREATE DATABASE ledger OWNER ledger").execute(&mut trial.administered("postgres").await?).await?;
+        let made = "CREATE TABLE entry (n int); INSERT INTO entry VALUES (1); CREATE TYPE unit AS ENUM ('one'); CREATE TABLE kept (n int); ALTER TABLE kept OWNER TO ledger";
+        sqlx::raw_sql(made).execute(&mut trial.administered("ledger").await?).await?;
+
+        apply(&overridden("existing"), &[]).await?;
+        let mut reader = reached("web_db").await?;
+        sqlx::query("INSERT INTO entry VALUES (2)").execute(&mut reader).await?;
+        assert_eq!(sqlstate(sqlx::query("CREATE TABLE mine (n int)").execute(&mut reader).await)?.as_deref(), Some("42501"), "`existing` gives the app the rows and nothing to define");
+        reader.close().await?;
+        assert_eq!(owners().await?, ("ledger".to_owned(), false, vec!["postgres".to_owned(), "ledger".to_owned()]), "`existing` leaves the database to its owner");
+
+        apply(&overridden("adopt"), &[]).await?;
+        let mut writer = reached("ledger").await?;
+        let rows = sqlx::query_scalar::<_, i32>("SELECT n FROM entry ORDER BY n").fetch_all(&mut writer).await?;
+        sqlx::query("ALTER TABLE entry ADD COLUMN at timestamptz").execute(&mut writer).await?;
+        writer.close().await?;
+        assert_eq!((rows, owners().await?), (vec![1, 2], ("ledger".to_owned(), true, vec!["ledger".to_owned(); 2])), "`adopt` takes over the database with its rows");
+        assert!(login(recorded_port(&trial.shared().await?, PORT)?, "ledger", &"before".to_owned().into(), "ledger").await.is_err(), "the login has the password the environment records");
+        let logins = "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'web_db'";
+        assert_eq!(sqlx::query_scalar::<_, bool>(logins).fetch_optional(&mut trial.administered("postgres").await?).await?, Some(false), "the earlier login of the app is closed");
+
+        apply(&declared, &[]).await?;
+        let mut databases = trial.shared_databases().await?;
+        databases.sort_unstable();
+        assert_eq!(databases, ["blog_db", "ledger"], "the app keeps the adopted database once `adopt` is gone");
+        Ok(())
     }))
     .await
 }

@@ -29,7 +29,7 @@ use crate::services::{DeliveryMode, Instance, ServicePlacement, Share, owned, re
 
 #[derive(Debug, Clone, Copy)]
 pub enum Connection<'share> {
-    Database { native_name: &'share str, password: &'share SecretString, reader: &'share SecretString },
+    Database { native_name: &'share str, login: &'share str, password: &'share SecretString, reader: &'share SecretString },
     Prefix { native_name: &'share str, password: &'share SecretString },
     Bucket { native_name: &'share str, id: &'share SecretString, secret: &'share SecretString },
     Queue { name: &'share str, role: &'share str, database: &'share str, password: &'share SecretString },
@@ -129,11 +129,11 @@ impl<P> ServiceBinding<'_, P> {
             _ => Err(absent(role)),
         };
         match (request, &self.queue, credentials.get(login)) {
-            (Request::Postgres(_), ..) => Ok(Connection::Database { native_name, password: password(login)?, reader: password(&engine_role(native_name, EngineRole::Reader))? }),
+            (Request::Postgres(_), ..) => Ok(Connection::Database { native_name: self.share.object(), login, password: password(login)?, reader: password(&engine_role(login, EngineRole::Reader))? }),
             (Request::Cache(_) | Request::Kv(_), ..) => Ok(Connection::Prefix { native_name, password: password(login)? }),
             (Request::Stream(_), ..) => Ok(Connection::Stream { native_name, app: app.id.name(), password: password(login)? }),
             (_, Some(QueueBinding { name, role }), _) => Ok(Connection::Queue { name, role: role.as_deref().unwrap_or(native_name), database: native_name, password: password(login)? }),
-            (Request::Bucket(_), _, Some(Credential::Key { id, secret })) => Ok(Connection::Bucket { native_name, id, secret }),
+            (Request::Bucket(_), _, Some(Credential::Key { id, secret })) => Ok(Connection::Bucket { native_name: self.share.object(), id, secret }),
             _ => Err(absent(login)),
         }
     }
@@ -277,15 +277,15 @@ fn addressed<K>(
             (Connection::Database { password, .. } | Connection::Prefix { password, .. }, Property::Password) => return Ok(password.clone()),
             (Connection::Bucket { secret, .. }, Property::SecretAccessKey) => return Ok(secret.clone()),
             (Connection::Bucket { id, .. }, Property::AccessKeyId) => return Ok(id.clone()),
-            (Connection::Database { native_name, password, .. } | Connection::Stream { native_name, password, .. }, Property::Url | Property::PoolUrl) =>
-                return postgres(native_name, password, native_name),
-            (Connection::Database { native_name, reader, .. }, Property::ReadUrl) => return postgres(&engine_role(native_name, EngineRole::Reader), reader, native_name),
-            (Connection::Queue { role, database, password, .. }, Property::Url | Property::PoolUrl) =>
-                return postgres(role, password, database),
+            (Connection::Database { native_name, login, password, .. }, Property::Url | Property::PoolUrl) => return postgres(login, password, native_name),
+            (Connection::Stream { native_name, password, .. }, Property::Url | Property::PoolUrl) => return postgres(native_name, password, native_name),
+            (Connection::Database { native_name, login, reader, .. }, Property::ReadUrl) => return postgres(&engine_role(login, EngineRole::Reader), reader, native_name),
+            (Connection::Queue { role, database, password, .. }, Property::Url | Property::PoolUrl) => return postgres(role, password, database),
             (Connection::Prefix { native_name, password }, Property::Url) => return located(if tls { "rediss" } else { "redis" }, host, port, (native_name, password), "", None).map_err(malformed),
             (Connection::Database { .. } | Connection::Prefix { .. }, Property::Host) => host_name(host),
             (Connection::Database { .. } | Connection::Prefix { .. }, Property::Port) => port.to_string(),
-            (Connection::Database { native_name, .. }, Property::User | Property::Database)
+            (Connection::Database { login, .. }, Property::User) => (*login).to_owned(),
+            (Connection::Database { native_name, .. }, Property::Database)
             | (Connection::Prefix { native_name, .. }, Property::User)
             | (Connection::Bucket { native_name, .. }, Property::Bucket)
             | (Connection::Stream { native_name, .. }, Property::Name) => native_name.to_owned(),

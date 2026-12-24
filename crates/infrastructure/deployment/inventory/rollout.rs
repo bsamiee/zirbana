@@ -108,7 +108,7 @@ impl Machine<'_> {
         let running = self.running(&unit);
         let running_image = running.and_then(|held| held.image.clone());
         let databases = instance.shares.iter().filter_map(|share| match &share.kind {
-            ShareKind::Database { extensions, settings, limits, .. } => Some((extensions, DatabaseRequest::new((&share.owner, &share.native_name), (extensions, settings), *limits, share.replicas))),
+            ShareKind::Database { extensions, settings, limits, .. } => Some((extensions, DatabaseRequest::new(share, (extensions, settings), *limits))),
             _ => None,
         });
         let (requested, databases): (Vec<_>, Vec<_>) = databases.unzip();

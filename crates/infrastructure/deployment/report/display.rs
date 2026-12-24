@@ -142,7 +142,7 @@ impl fmt::Display for Service {
         writeln!(f)?;
         ready.iter().try_for_each(|(port, ready)| writeln!(f, "  readiness on {port}: {ready}"))?;
         shares.iter().try_for_each(|share| {
-            write!(f, "  {} owns {}", share.owner, share.native_name)?;
+            write!(f, "  {} {} {}", share.owner, if share.is_read() { "reads" } else { "owns" }, share.object())?;
             roles
                 .get(&share.native_name)
                 .iter()

@@ -75,15 +75,16 @@ impl Changes<'_> {
 
     fn converge(&mut self, address: Address, (acquisition, settled): (Action, Action), needs: impl IntoIterator<Item = Address>, work: Value) -> &mut Change<Address, Value> {
         let protected = self.is_protected(&address);
+        let revision = if acquisition == Action::Read { Action::Read } else { Action::Update };
         let standing = self.state.record(&address).and_then(|record| record.standing.as_ref()).map(|request| {
             let changed = (request.protected != protected).then(|| PROTECT.to_owned());
             fields(&request.work, &work).into_iter().chain(changed).collect::<BTreeSet<_>>()
         });
         let (action, reason) = match standing {
-            None => (acquisition, Reason::Missing),
-            Some(changed) if !changed.is_empty() => (Action::Update, Reason::Declared(changed)),
+            None => (acquisition, if matches!(acquisition, Action::Read | Action::Adopt) { Reason::Unrecorded } else { Reason::Missing }),
+            Some(changed) if !changed.is_empty() => (revision, Reason::Declared(changed)),
             Some(_) if self.standing.contains(&address) => (settled, Reason::Standing),
-            Some(_) => (Action::Update, Reason::Drifted(BTreeSet::from([address.to_string()]))),
+            Some(_) => (revision, Reason::Drifted(BTreeSet::from([address.to_string()]))),
         };
         let planned = change(self.state, address.clone(), action, work);
         let reason = if planned.reason == Reason::Unfinished { planned.reason } else { reason };
@@ -189,10 +190,10 @@ impl Changes<'_> {
         for share in instance.shares.iter().filter(|share| includes(&share.owner)) {
             let work = match &share.kind {
                 ShareKind::Database { structure, extensions, settings, limits, queues, streams } => json!({
-                    "name": share.native_name, "extensions": extensions, "settings": settings, "limits": limits, "structure": structure, "replicas": share.replicas,
+                    "name": share.native_name, "origin": share.origin, "extensions": extensions, "settings": settings, "limits": limits, "structure": structure, "replicas": share.replicas,
                     "queues": queues, "streams": streams,
                 }),
-                kind => json!({ "name": share.native_name, "settings": kind }),
+                kind => json!({ "name": share.native_name, "origin": share.origin, "settings": kind }),
             };
             self.part(share.owner.clone(), &address, work);
             for message in share.kind.messages().filter(|message| message.name != share.owner) {
@@ -280,7 +281,7 @@ fn joined(parts: impl IntoIterator<Item = Option<Value>>) -> Value {
     if fields.is_empty() { Value::Null } else { Value::Object(fields) }
 }
 
-fn stated(declared: &impl Serialize, omitted: &[&str]) -> Result<Value, serde_json::Error> {
+pub(crate) fn stated(declared: &impl Serialize, omitted: &[&str]) -> Result<Value, serde_json::Error> {
     let mut stated = serde_json::to_value(declared)?;
     if let Value::Object(fields) = &mut stated {
         fields.retain(|name, value| !(omitted.contains(&name.as_str()) || value.is_null()));
@@ -293,7 +294,7 @@ fn stated(declared: &impl Serialize, omitted: &[&str]) -> Result<Value, serde_js
 fn effects(change: &Change<Address, Value>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
     let free = Some(Vec::new());
     match (change.address.segments(), change.action, prices) {
-        (_, Action::Keep | Action::Check, _) => (Interruption::None, DataEffect::None, free),
+        (_, Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, free),
         _ if matches!(&change.reason, Reason::Declared(fields) if fields.iter().eq([PROTECT])) => (Interruption::None, DataEffect::None, free),
         (_, Action::Create | Action::Adopt, Some(prices)) => (Interruption::None, DataEffect::None, charges(prices)),
         ([Segment::Machine(_)], _, Some(prices)) => (Interruption::Service, DataEffect::Retained, charges(prices)),

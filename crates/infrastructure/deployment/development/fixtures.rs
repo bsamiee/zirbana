@@ -62,7 +62,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
 pub(crate) fn connection(fixture: &Fixture) -> Result<Vec<(Property, SecretString)>, DeploymentError> {
     let category = ServiceKind::RelationalDatabase;
     let ports = [(PORT, fixture.ports.server), (POOLER_PORT, fixture.ports.pooler)].into();
-    let connection = Connection::Database { native_name: &fixture.database, password: &fixture.password, reader: &fixture.reader_password };
+    let connection = Connection::Database { native_name: &fixture.database, login: &fixture.database, password: &fixture.password, reader: &fixture.reader_password };
     Ok(outputs(connection, category, &instance(category), ServiceEngine::Postgres, &ports)?)
 }
 

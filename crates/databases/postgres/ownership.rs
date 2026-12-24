@@ -21,6 +21,8 @@ impl Mark {
 
     pub(crate) fn decode(comment: Option<&str>, owner: &str) -> Option<Self> { PostgresError::decode::<Self>("comment", comment?.as_bytes()).ok().filter(|mark| mark.owner == owner) }
 
+    pub(crate) fn is_other(comment: Option<&str>) -> bool { comment.is_some_and(|comment| PostgresError::decode::<Self>("comment", comment.as_bytes()).is_ok()) }
+
     pub(crate) async fn read(connection: &mut PgConnection, database: &str, owner: &str) -> Result<Option<Self>, sqlx::Error> {
         let comment = sqlx::query_scalar::<_, Option<String>>("SELECT shobj_description(oid, 'pg_database') FROM pg_catalog.pg_database WHERE datname = $1")
             .bind(database)

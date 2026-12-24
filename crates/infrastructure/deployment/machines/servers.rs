@@ -93,7 +93,7 @@ fn allocated(machine: &Machine, state: &Snapshot) -> Result<Option<Recorded>, De
     let scope = state.output::<Value>(&address, SCOPE)?;
     let is_here = scope.is_none_or(|scope| provider_scope(&machine.capacity).is_ok_and(|declared| declared == scope));
     is_here.ok_or_else(|| AccountError::Unavailable { target: machine.capacity.to_string(), missing: "the account or location of the recorded server" })?;
-    state.held(&address)
+    state.acquired(&address, &machine.origin)
 }
 
 async fn compute(accounts: &Accounts, machine: &Machine) -> Result<ComputeAccount, AccountError> { accounts.compute(&machine.capacity, machine.origin.id()).await }
@@ -168,7 +168,7 @@ pub(crate) async fn converge(
             Recorded { identity: step.create(machines, request).await?.identity, owner: Some(step.request.id) }
         }
     };
-    Ok(object(&held)?.with(SCOPE, &provider_scope(&machine.capacity)?)?)
+    Ok(object(&held, &machine.origin)?.with(SCOPE, &provider_scope(&machine.capacity)?)?)
 }
 
 pub(crate) async fn retire(accounts: &Accounts, request: &Retirement, held: &Recorded, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {

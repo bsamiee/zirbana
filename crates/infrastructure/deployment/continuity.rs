@@ -242,7 +242,7 @@ fn databases(instances: &[Instance<impl ServicePlacement>]) -> BTreeSet<Database
 
 fn database(instance: &Instance<impl ServicePlacement>, share: &Share) -> Option<Database> {
     (instance.placed.engine() == Some(ServiceEngine::Postgres) && matches!(share.kind, ShareKind::Database { .. }))
-        .then(|| Database { instance: instance.name().clone(), name: share.native_name.clone() })
+        .then(|| Database { instance: instance.name().clone(), name: share.object().to_owned() })
 }
 
 fn exclusion(instance: &Instance<impl ServicePlacement>, share: &Share) -> Option<Exclusion> {
@@ -313,7 +313,7 @@ fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>],
     let app = document.apps.iter().find(|declared| declared.id.name() == app).ok_or_else(missing)?;
     match Bindings::new(instances).get(app, key)?.ok_or_else(missing)? {
         Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) =>
-            database(binding.instance, binding.share).ok_or_else(|| unmanaged(&Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() })),
+            database(binding.instance, binding.share).ok_or_else(|| unmanaged(&Database { instance: binding.instance.name().clone(), name: binding.share.object().to_owned() })),
         _ => Err(missing()),
     }
 }

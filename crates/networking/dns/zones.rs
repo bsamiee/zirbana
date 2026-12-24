@@ -158,7 +158,7 @@ impl ZoneClient {
         Ok(self.managed()?.records(&self.zone, keys).await?.into_iter().filter(is_relevant).collect())
     }
 
-    pub(crate) fn managed(&self) -> Result<&dyn ZoneProvider, DnsError> {
+    pub fn managed(&self) -> Result<&dyn ZoneProvider, DnsError> {
         self.provider.as_deref().ok_or_else(|| DnsError::refused(&self.zone.observed.domain, "its records are managed outside the selected providers"))
     }
 }

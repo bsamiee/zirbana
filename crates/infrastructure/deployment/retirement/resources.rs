@@ -16,9 +16,9 @@ use crate::accounts::Accounts;
 use crate::accounts::compute::AssetDetails;
 use crate::accounts::requirements::{Scope, required};
 use crate::host::Host;
-use crate::ingress::edge;
+use crate::ingress::{dns, edge};
 use crate::network::{ADOPTED, Topology};
-use crate::state::Snapshot;
+use crate::state::{ORIGIN, Snapshot};
 use crate::storage::AssetWork;
 
 // --- [DISCOVERY] -----------------------------------------------------------------------
@@ -34,6 +34,7 @@ pub(crate) fn undeclared(state: &Snapshot, named: &Environment, declares: impl F
         [Segment::Network(name), Segment::Subnet(cidr), Segment::Gateway] => subnet(name, *cidr).is_some_and(|held| held.nat.is_some()),
         [Segment::Network(left), Segment::Peering(right)] => network(left).zip(network(right)).is_some_and(|(first, second)| first.peers.contains(&second.id) || second.peers.contains(&first.id)),
         [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)] => named.assets().any(|asset| asset.address() == *address),
+        [Segment::Zone(_)] => dns::adopted(named).any(|(zone, ..)| zone == *address),
         [Segment::Zone(_), Segment::Tunnel] => edge::tunnels(named).contains_key(address),
         [Segment::Machine(_), ..] | [Segment::App(_), Segment::Process(_)] => true,
         [owner, Segment::Runtime | Segment::Release | Segment::Ingress] => !stays(address) || declares(&owner.clone().into()),
@@ -62,7 +63,11 @@ impl Resources<'_> {
         data: &BTreeSet<String>,
     ) -> Result<(Vec<(Target, Effect)>, Vec<Outcome>), DeploymentError> {
         let (mut effects, mut outcomes, mut defaults) = (Vec::new(), Vec::new(), Vec::new());
-        let mut waiting = undeclared(state, self.named, |address| declared.contains(address)).into_iter().sorted_by_key(|address| address.segments().len()).collect::<Vec<_>>();
+        let mut waiting = undeclared(state, self.named, |address| declared.contains(address))
+            .into_iter()
+            .filter(|address| !state.is_borrowed(address))
+            .sorted_by_key(|address| address.segments().len())
+            .collect::<Vec<_>>();
         while let Some(target) = waiting.pop() {
             if self.is_default_subnet(state, &target)? {
                 defaults.push(target);
@@ -111,8 +116,8 @@ impl Resources<'_> {
         if state.record(target).is_none_or(|record| record.standing.is_none()) {
             return Ok(Err("the provider has not confirmed its creation or adoption".to_owned()));
         }
-        if target.kind() != Kind::Disk && self.is_adopted(state, target)? {
-            return Ok(Err("this environment did not create it".to_owned()));
+        if target.kind() != Kind::Disk && !data.contains(&target.to_string()) && Self::is_adopted(state, target)? {
+            return Ok(Err(format!("this environment adopted it. Name `{target}` to delete it")));
         }
         let stored = Stored::find(state, target, declared, data);
         let is_data = stored.is_some() || matches!(target.segments(), [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] | [Segment::Instance(_), Segment::Runtime]);
@@ -132,6 +137,7 @@ impl Resources<'_> {
                 (described, attached)
             }
             [Segment::Instance(_), Segment::Runtime] => (crate::hosted::find(self.accounts, state, target).await?.map(|server| server.identity.id), None),
+            [Segment::Zone(_)] => (dns::held(self.accounts, state, target).await?.map(|(bound, _)| bound.zone().observed.to_string()), None),
             [Segment::Zone(_), Segment::Tunnel] => (edge::find(self.recorded, self.accounts, state, target).await?, None),
             _ => (self.topology().find(state, target).await?, None),
         };
@@ -164,12 +170,11 @@ impl Resources<'_> {
     fn is_default_subnet(&self, state: &Snapshot, target: &Address) -> Result<bool, DeploymentError> {
         let [Segment::Network(network), Segment::Subnet(subnet)] = target.segments() else { return Ok(false) };
         let stated = self.recorded.networks.iter().filter(|held| held.id.name() == network).flat_map(|held| &held.subnets).any(|held| held.cidr == *subnet && held.origin.id().is_some());
-        Ok(!stated && self.is_adopted(state, target)?)
+        Ok(!stated && Self::is_adopted(state, target)?)
     }
 
-    fn is_adopted(&self, state: &Snapshot, target: &Address) -> Result<bool, DeploymentError> {
-        let is_borrowed = self.recorded.assets().any(|asset| asset.address() == *target && *asset.origin() != Origin::Create);
-        Ok(is_borrowed || state.output(target, ADOPTED)?.unwrap_or_default())
+    fn is_adopted(state: &Snapshot, target: &Address) -> Result<bool, DeploymentError> {
+        Ok(matches!(state.output(target, ORIGIN)?, Some(Origin::Adopt(_))) || state.output(target, ADOPTED)?.unwrap_or_default())
     }
 }
 

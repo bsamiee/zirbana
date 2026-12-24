@@ -93,6 +93,7 @@ impl Deployed {
         let machines = prior.machines.iter().filter(|machine| needed(&machine.id) && current.machines.iter().all(|stated| stated.id != machine.id));
         let networks = prior.networks.iter().filter(|network| live(&(&network.id).into()) && current.networks.iter().all(|stated| stated.id != network.id));
         let zoned = current.routes.iter().map(|route| Route { zone: route.zone.clone().or_else(|| current.zone.clone()), ..route.clone() }).collect::<Vec<_>>();
+        let zone = current.zone.clone().or_else(|| prior.zone.clone().filter(|zone| live(&zone.id().into())));
         let published = records.iter().any(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Route(_)] | [Segment::Zone(_), Segment::Tunnel]));
         let routes = prior.routes.iter().filter(|route| published && zoned.iter().all(|stated| (&stated.zone, &stated.edge) != (&route.zone, &route.edge))).cloned().collect::<Vec<_>>();
         Environment {
@@ -103,6 +104,7 @@ impl Deployed {
             addresses: current.addresses.iter().chain(prior.addresses.iter().filter(|address| held(Asset::Address(address)))).cloned().collect(),
             images: current.images.iter().chain(prior.images.iter().filter(|image| held(Asset::Image(image)))).cloned().collect(),
             routes: zoned.into_iter().chain(routes).collect(),
+            zone,
             ..Environment::new(current.id.clone())
         }
     }
@@ -150,7 +152,7 @@ impl Record {
     pub(crate) fn place<'part, P: 'part>(mut self, placed: impl IntoIterator<Item = (&'part zirbana_placement::services::Instance<P>, ServiceEngine)>) -> (Self, Vec<(Address, RecordError)>) {
         let placed = placed.into_iter().collect::<Vec<_>>();
         let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|held| is_durable(held.category, held.engine))?))).collect::<BTreeMap<_, _>>();
-        let holders = stored.iter().flat_map(|(&name, held)| held.shares.values().map(move |owner| (owner, name))).collect::<BTreeMap<_, _>>();
+        let holders = stored.iter().flat_map(|(&name, held)| held.shares.iter().map(move |(native, owner)| (owner, (name, native.as_str())))).collect::<BTreeMap<_, _>>();
         let refused = placed.iter().filter_map(|&(instance, requested)| {
             let (name, held) = (instance.name(), stored.get(instance.name()).copied());
             let changed = held
@@ -159,8 +161,10 @@ impl Record {
             let claimed = instance.shares.iter().flat_map(|share| {
                 let (native_name, owner) = (&share.native_name, &share.owner);
                 let taken = held.and_then(|held| held.shares.get(native_name)).filter(|&held| held != owner).map(|held| format!("{name}/{native_name} belongs to {held}, requested by {owner}"));
-                let moved = holders.get(owner).filter(|&&holder| holder != name).map(|holder| format!("{owner} is stored on {holder}, requested on {name}"));
-                [taken, moved].into_iter().flatten()
+                let moved = holders.get(owner).filter(|&&(holder, _)| holder != name).map(|(holder, _)| format!("{owner} is stored on {holder}, requested on {name}"));
+                let other = holders.get(owner).filter(|&&(holder, native)| holder == name && native != share.object());
+                let other = other.map(|(_, native)| format!("{owner} holds {native}, which this environment manages, and the declaration states {}. Delete the data at {owner} first", share.object()));
+                [taken.filter(|_| !share.is_read()), moved, other].into_iter().flatten()
             });
             Some((instance.address(), RecordError::retained(changed.into_iter().chain(claimed)).err()?))
         });
@@ -170,7 +174,8 @@ impl Record {
             let held = &mut self.instances.entry(instance.name().clone()).or_default().ownership;
             let earlier = held.take_if(|held| is_durable(held.category, held.engine));
             let ownership = held.insert(earlier.unwrap_or_else(|| Box::new(Ownership { category: instance.category, engine, declared: instance.declared.clone(), shares: BTreeMap::new() })));
-            ownership.shares.extend(instance.shares.iter().map(|share| (share.native_name.clone(), share.owner.clone())));
+            ownership.shares.retain(|_, owner| !instance.shares.iter().any(|share| share.is_read() && share.owner == *owner));
+            ownership.shares.extend(instance.shares.iter().filter(|share| !share.is_read()).map(|share| (share.native_name.clone(), share.owner.clone())));
         });
         (self, refused)
     }

@@ -113,9 +113,8 @@ struct ShareRequest<'definition> {
 
 impl ShareRequest<'_> {
     fn database(&self) -> Option<DatabaseRequest<'_>> {
-        let Share { kind, owner, native_name, replicas } = self.share;
-        let ShareKind::Database { extensions, settings, limits, .. } = kind else { return None };
-        Some(DatabaseRequest { schema: self.schema.as_deref(), queues: &self.queues, ..DatabaseRequest::new((owner, native_name), (extensions, settings), *limits, *replicas) })
+        let ShareKind::Database { extensions, settings, limits, .. } = &self.share.kind else { return None };
+        Some(DatabaseRequest { schema: self.schema.as_deref(), queues: &self.queues, ..DatabaseRequest::new(self.share, (extensions, settings), *limits) })
     }
 
     fn logins(&self) -> impl Iterator<Item = (String, CredentialKind)> {
@@ -181,7 +180,7 @@ impl<'definition> Services<'definition> {
             })
             .collect::<Vec<_>>();
         let overwritable = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied).flat_map(|instance| {
-            instance.shares.iter().filter(|share| matches!(share.kind, ShareKind::Bucket(policy) if !policy.lock)).map(|share| (instance.name().clone(), share.native_name.clone()))
+            instance.shares.iter().filter(|share| matches!(share.kind, ShareKind::Bucket(policy) if !policy.lock)).map(|share| (instance.name().clone(), share.object().to_owned()))
         });
         (Self { project, bound, instances, entries, unselected: BTreeSet::new(), overwritable: overwritable.collect(), postgres }, failures)
     }
@@ -193,7 +192,7 @@ impl<'definition> Services<'definition> {
             _ => plan.source.name() == instance,
         };
         let entries = self.entries.into_iter().filter(is_kept).collect::<Vec<_>>();
-        let unselected = entries.iter().flat_map(|plan| &plan.source.shares).filter(|share| !is_included(&share.owner)).map(|share| share.native_name.clone()).collect();
+        let unselected = entries.iter().flat_map(|plan| &plan.source.shares).filter(|share| !is_included(&share.owner)).map(|share| share.object().to_owned()).collect();
         Self { entries, unselected, ..self }
     }
 
@@ -363,7 +362,7 @@ impl<'definition> Services<'definition> {
                     None => {
                         let databases = plan.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>();
                         let undeclared = Mutex::new(Vec::new());
-                        let finished = async |database: &str, result: Result<(), DeploymentError>| match plan.requests.iter().find(|request| request.share.native_name == database) {
+                        let finished = async |database: &str, result: Result<(), DeploymentError>| match plan.requests.iter().find(|request| request.share.object() == database) {
                             Some(request) => settled((name, database), &request.share.owner, result).await,
                             None => undeclared.lock().unwrap_or_else(PoisonError::into_inner).extend(result.err()),
                         };

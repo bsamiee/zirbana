@@ -40,6 +40,25 @@ pub struct Tenant {
     pub user: Option<Identity>,
 }
 
+// --- [REQUESTS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Tenancy<'name> {
+    pub user: &'name str,
+    pub bucket: &'name str,
+}
+
+impl<'name> From<&'name str> for Tenancy<'name> {
+    fn from(name: &'name str) -> Self { Self { user: name, bucket: name } }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Grant<'request> {
+    pub key: &'request str,
+    pub spec: BucketSpec,
+    pub is_read: bool = false,
+}
+
 // --- [CHANGES]
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,14 +69,14 @@ pub enum TenantChange {
     CreateAccessKey { user: String },
     UpdateAccessKey { user: String, key: String, status: StatusType },
     PutUserPolicy { user: String, policy: Value },
-    ConfirmAccess { user: String },
+    ConfirmAccess { user: String, bucket: String },
 }
 
 impl TenantChange {
     fn subject(&self) -> &str {
         match self {
             Self::CreateBucket { bucket } | Self::ChangeBucket { bucket, .. } => bucket,
-            Self::CreateUser { user } | Self::CreateAccessKey { user } | Self::UpdateAccessKey { user, .. } | Self::PutUserPolicy { user, .. } | Self::ConfirmAccess { user } => user,
+            Self::CreateUser { user } | Self::CreateAccessKey { user } | Self::UpdateAccessKey { user, .. } | Self::PutUserPolicy { user, .. } | Self::ConfirmAccess { user, .. } => user,
         }
     }
 }
@@ -93,42 +112,43 @@ impl Server {
 // --- [PLANNING]
 
 impl Tenant {
-    pub fn plan(&self, name: &str, desired: Option<(&str, BucketSpec)>) -> Result<Vec<TenantChange>, NEVec<ProviderError>> {
+    pub fn plan(&self, Tenancy { user, bucket }: Tenancy<'_>, desired: Option<Grant<'_>>) -> Result<Vec<TenantChange>, NEVec<ProviderError>> {
         let retire = |kept| {
             let active = self.user.iter().flat_map(|identity| &identity.keys).filter(move |&(key, status)| *status == StatusType::Active && Some(key.as_str()) != kept);
-            active.map(move |(key, _)| TenantChange::UpdateAccessKey { user: name.to_owned(), key: key.clone(), status: StatusType::Inactive })
+            active.map(move |(key, _)| TenantChange::UpdateAccessKey { user: user.to_owned(), key: key.clone(), status: StatusType::Inactive })
         };
-        let configuration = self.bucket.as_ref().unwrap_or(&Bucket { .. }).changes(name, desired.map(|(_, spec)| spec), PROVIDER)?;
-        let configuration = configuration.into_iter().map(|change| TenantChange::ChangeBucket { bucket: name.to_owned(), change });
-        let Some((key, spec)) = desired else { return Ok(retire(None).chain(configuration).collect()) };
+        let is_read = desired.is_some_and(|access| access.is_read);
+        let configuration = if is_read { Vec::new() } else { self.bucket.as_ref().unwrap_or(&Bucket { .. }).changes(bucket, desired.map(|access| access.spec), PROVIDER)? };
+        let configuration = configuration.into_iter().map(|change| TenantChange::ChangeBucket { bucket: bucket.to_owned(), change });
+        let Some(Grant { key, spec, .. }) = desired else { return Ok(retire(None).chain(configuration).collect()) };
         let identity = self.user.as_ref();
-        let stated = bucket_policy(name, spec.append_only);
-        let bucket = self.bucket.is_none().then(|| TenantChange::CreateBucket { bucket: name.to_owned() });
-        let created = identity.is_none().then(|| TenantChange::CreateUser { user: name.to_owned() });
+        let stated = bucket_policy(bucket, spec.append_only);
+        let made = (self.bucket.is_none() && !is_read).then(|| TenantChange::CreateBucket { bucket: bucket.to_owned() });
+        let created = identity.is_none().then(|| TenantChange::CreateUser { user: user.to_owned() });
         let keyed = match identity.and_then(|held| held.keys.get(key)) {
-            None => Some(TenantChange::CreateAccessKey { user: name.to_owned() }),
+            None => Some(TenantChange::CreateAccessKey { user: user.to_owned() }),
             Some(StatusType::Active) => None,
-            Some(_) => Some(TenantChange::UpdateAccessKey { user: name.to_owned(), key: key.to_owned(), status: StatusType::Active }),
+            Some(_) => Some(TenantChange::UpdateAccessKey { user: user.to_owned(), key: key.to_owned(), status: StatusType::Active }),
         };
-        let policed = identity.is_none_or(|held| held.policy.as_ref() != Some(&stated)).then(|| TenantChange::PutUserPolicy { user: name.to_owned(), policy: stated });
+        let policed = identity.is_none_or(|held| held.policy.as_ref() != Some(&stated)).then(|| TenantChange::PutUserPolicy { user: user.to_owned(), policy: stated });
         let (restrict, authorize) = match (spec.append_only, identity) {
             (true, Some(_)) => (policed, None),
             _ => (None, policed),
         };
         let mut others = retire(Some(key)).peekable();
-        let confirm = others.peek().map(|_| TenantChange::ConfirmAccess { user: name.to_owned() });
-        Ok(iter::chain(bucket, restrict).chain(configuration).chain(created).chain(keyed).chain(authorize).chain(confirm).chain(others).collect())
+        let confirm = others.peek().map(|_| TenantChange::ConfirmAccess { user: user.to_owned(), bucket: bucket.to_owned() });
+        Ok(iter::chain(made, restrict).chain(configuration).chain(created).chain(keyed).chain(authorize).chain(confirm).chain(others).collect())
     }
 }
 
 // --- [OBSERVATION]
 
 impl Server {
-    pub async fn observe<'name>(&self, names: impl IntoIterator<Item = &'name str>, concurrency: NonZero<usize>) -> BTreeMap<&'name str, Result<Tenant, NEVec<ProviderError>>> {
-        stream::iter(names)
-            .map(async |name| {
-                let (bucket, user) = future::join(self.storage.bucket(name), self.identity(name)).await;
-                (name, Validated::from(bucket).map2(user, |bucket, user| Tenant { bucket: bucket.map(|found| found.observed), user }).ok())
+    pub async fn observe<'name>(&self, tenancies: impl IntoIterator<Item = Tenancy<'name>>, concurrency: NonZero<usize>) -> BTreeMap<Tenancy<'name>, Result<Tenant, NEVec<ProviderError>>> {
+        stream::iter(tenancies)
+            .map(async |tenancy| {
+                let (bucket, user) = future::join(self.storage.bucket(tenancy.bucket), self.identity(tenancy.user)).await;
+                (tenancy, Validated::from(bucket).map2(user, |bucket, user| Tenant { bucket: bucket.map(|found| found.observed), user }).ok())
             })
             .buffer_unordered(concurrency.get())
             .collect()
@@ -211,11 +231,11 @@ impl Server {
                 let request = iam.put_user_policy().user_name(user).policy_name(user).policy_document(policy.to_string());
                 request.send().await.map(drop).map_err(self.storage.write_error("write the user's policy"))
             }
-            TenantChange::ConfirmAccess { user } => {
+            TenantChange::ConfirmAccess { user, bucket } => {
                 let (id, secret) = key(user)?;
                 let access = AccessKey { id: id.expose_secret(), secret: secret.expose_secret(), session_token: None };
                 let config = s3.config().to_builder().credentials_provider(access.credentials()).identity_cache(IdentityCache::no_cache()).build();
-                let confirmed = aws_sdk_s3::Client::from_conf(config).list_objects_v2().bucket(user).max_keys(1).send().await;
+                let confirmed = aws_sdk_s3::Client::from_conf(config).list_objects_v2().bucket(bucket).max_keys(1).send().await;
                 confirmed.map(drop).map_err(self.storage.read_error("list the bucket with the new access key"))
             }
         }

@@ -12,7 +12,7 @@ Compare what a plan can only assume today. A review states a schema by its diges
 
 State and concurrency. Previews, backups, daemon restarts and `state repair` without a machine still claim a whole environment. Claim what they write and read, as `apply` does.
 
-Ownership. The definition accepts `existing` and `adopt` on every declaration that owns a native object. Extend both beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/suppliers`. Call `survey` of `cloud/compute` and `databases/managed-databases` from `deployment/inventory`, so the plan shows what an account holds, with owners, managed fields and conflicts, before adoption.
+Ownership. Call `survey` of `cloud/compute` and `databases/managed-databases` from `deployment/inventory`, so the plan shows what an account holds, with owners, managed fields and conflicts, before adoption.
 
 ## [02]-[OPERABLE_RELEASES]
 

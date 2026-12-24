@@ -37,7 +37,7 @@ use self::releases::{AppRelease, ReleaseRecord};
 use crate::DeploymentError;
 use crate::host::{Host, Run};
 use crate::ingress::Ingress;
-use crate::inventory::ssh;
+use crate::inventory::{Stays, ssh};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
@@ -377,6 +377,8 @@ impl Deploying<'_> {
             }
             if self.planning.is_complete() {
                 state.forget(|address| self.planning.includes_placed(address));
+                let read = self.planning.inventory.undeclared.iter().filter(|(_, stays)| **stays == Stays::Read).map(|(address, _)| address).collect::<Vec<_>>();
+                state.records.retain(|address, _| !read.iter().any(|left| left.contains(address)));
             }
             state.commit_release(covered).map(drop)
         });

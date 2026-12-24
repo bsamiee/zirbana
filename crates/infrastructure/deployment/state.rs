@@ -21,7 +21,7 @@ use zirbana::errors::grouped;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{Document, Renames};
-use zirbana::reference::{Address, Kind, LOCAL, Segment};
+use zirbana::reference::{Address, Kind, LOCAL, Origin, Segment};
 use zirbana_accounts::Recorded;
 use zirbana_docker::Project;
 use zirbana_placement::postgres::POOLER;
@@ -38,10 +38,13 @@ use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::ownership::unit;
 use crate::record::{Deployed, Identified};
+use crate::storage::refused;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const OBJECT: &str = "object";
+
+pub(crate) const ORIGIN: &str = "origin";
 
 const ALIASES: &str = "aliases";
 
@@ -161,6 +164,22 @@ impl Snapshot {
     }
 
     pub fn held(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> { self.output(address, OBJECT) }
+
+    pub(crate) fn is_borrowed(&self, address: &Address) -> bool { self.held(address).is_ok_and(|held| held.is_some_and(|held| held.owner.is_none())) }
+
+    pub(crate) fn acquired(&self, address: &Address, origin: &Origin) -> Result<Option<Recorded>, DeploymentError> {
+        let Some(held) = self.held(address)? else { return Ok(None) };
+        let stated = self.output::<Origin>(address, ORIGIN)?.unwrap_or_default();
+        match (origin, held.owner) {
+            _ if *origin == stated => Ok(Some(held)),
+            (Origin::Create, owner) => Ok(owner.map(|_| held)),
+            (_, None) => Ok(None),
+            (Origin::Existing(id) | Origin::Adopt(id), Some(_)) if [&held.identity.id, &held.identity.immutable].into_iter().any(|native| native.eq_ignore_ascii_case(id)) =>
+                Ok(matches!(origin, Origin::Adopt(_)).then_some(held)),
+            (Origin::Existing(id) | Origin::Adopt(id), Some(_)) =>
+                Err(refused(address, format!("holds {}, which this environment manages, where the declaration states {id}. Remove the recorded object first", held.identity.id))),
+        }
+    }
 
     pub(crate) fn native(&self) -> NativeNames {
         let NativeNames { instances, resources } = self.contents.record.native();
@@ -481,7 +500,7 @@ impl Claim {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn object(held: &Recorded) -> Result<Outputs, serde_json::Error> { Outputs::default().with(OBJECT, held) }
+pub(crate) fn object(held: &Recorded, origin: &Origin) -> Result<Outputs, serde_json::Error> { Outputs::default().with(OBJECT, held)?.with(ORIGIN, origin) }
 
 async fn declared(document: &Document, host: &Host, held: &Secrets) -> Result<Arc<dyn Store>, DeploymentError> {
     let Some(store) = &document.state else { return Ok(Arc::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))))) };

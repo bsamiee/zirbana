@@ -88,6 +88,8 @@ pub enum Stays {
     Data,
     #[display(", as {_0} is protected")]
     Protected(Address),
+    #[display(" at its provider, and the next complete `apply` forgets it")]
+    Read,
 }
 
 #[derive(Debug, Serialize)]

@@ -58,8 +58,8 @@ Local development uses app requests by default. To group local databases, pass `
 |  [04]   | `identity()`                         | Unavailable                                                                    |
 |  [05]   | `rustfs` as `selfHosted`             | Unavailable, machines use SeaweedFS                                            |
 |  [06]   | `scheduling` set to `cluster`        | Unavailable                                                                    |
-|  [07]   | `adopt`                              | Machines, disks, snapshots, addresses, networks, subnets and NAT gateways      |
-|  [08]   | `existing`                           | Machines, Route 53 zones and Google Cloud zones                                |
+|  [07]   | `existing` and `adopt`               | Unavailable for containers, daemons and servers in containers                  |
+|  [08]   | `existing` on a tunnel               | Unavailable, as the engine writes its routes. `adopt` takes it over            |
 |  [09]   | `volume`                             | Unavailable                                                                    |
 
 ## [02]-[APP_ACCESS]

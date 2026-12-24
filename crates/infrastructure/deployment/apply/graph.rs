@@ -246,6 +246,9 @@ impl<'plan> Planning<'plan> {
 
     fn networks(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
         let network = |name: &Name| Address::from(Segment::Network(name.clone()));
+        for (address, zone, origin) in crate::ingress::dns::adopted(self.named) {
+            _ = changes.supply(address, acquisition(origin), [], crate::changes::stated(zone, &["aliases", "protect"])?);
+        }
         let mut supply = |address: Address, acquisition, needs: Vec<Address>| {
             let work = self.topology.work(&address)?;
             _ = changes.supply(address, acquisition, needs, work);
@@ -379,7 +382,7 @@ impl<'plan> Planning<'plan> {
             let (address, runtime) = (instance.address(), instance.address().child(Segment::Runtime));
             let is_absent = self.state.record(&runtime).is_none_or(|record| record.standing.is_none());
             match self.inventory.managed.get(instance.name()).filter(|_| is_absent || self.includes(&address)) {
-                Some(managed) => changes.supply(runtime, Action::Create, [], serde_json::to_value(&managed.configuration)?),
+                Some(managed) => changes.supply(runtime, acquisition(&managed.configuration.origin), [], serde_json::to_value(&managed.configuration)?),
                 None => changes.add(runtime, Action::Check, []),
             };
             changes.contents(instance, &[], &|owner| self.includes(owner));
@@ -473,9 +476,9 @@ impl<'plan> Planning<'plan> {
         let opened = changes.all(|segments| matches!(segments, [Segment::Network(network), Segment::Ingress] if self.joins(network, gateway)));
         changes.workload(proxy.clone(), iter::once(machine(gateway, Some(Segment::Runtime))).chain(opened), serde_json::to_value(&self.named.ingress)?);
         changes.follow(&proxy, self.leaving()?.iter().map(|left| machine(left, Some(Segment::Runtime))));
-        for (tunnel, (zone, _)) in crate::ingress::edge::tunnels(self.named) {
+        for (tunnel, (zone, declared)) in crate::ingress::edge::tunnels(self.named) {
             if owners.values().flatten().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some() && route.address.zone == *zone.id()) {
-                changes.supply(tunnel.clone(), Action::Create, [], Value::Null);
+                changes.supply(tunnel.clone(), acquisition(&declared.origin), [], serde_json::to_value(&declared.origin)?);
                 changes.add(tunnel.child(Segment::Runtime), Action::Check, [tunnel, proxy.clone()]);
             }
         }

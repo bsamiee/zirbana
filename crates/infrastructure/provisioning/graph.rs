@@ -25,6 +25,7 @@ pub enum Action {
     Keep,
     Check,
     Create,
+    Read,
     Adopt,
     Update,
     Replace,
@@ -42,6 +43,8 @@ impl Action {
 pub enum Reason {
     #[display("it does not exist")]
     Missing,
+    #[display("nothing records it here")]
+    Unrecorded,
     #[display("the declaration changed {}", _0.iter().join(", "))]
     Declared(BTreeSet<String>),
     #[display("{} changed outside the recorded requests", _0.iter().join(", "))]

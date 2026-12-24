@@ -13,6 +13,7 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::Bindings;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, resource_name};
+use zirbana_postgres::databases::Claim;
 use zirbana_postgres::roles::privileges::{SchemaGrant, grant_schema};
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
 use zirbana_postgres::schema::installation::{is_current, reconcile_owned};
@@ -139,7 +140,7 @@ pub(super) async fn review<'request>(
         let held = live.databases.get(database);
         let wanted = desired.iter().find(|request| request.native_name == database).map_or(&[][..], |request| &request.queues.definitions);
         let has_relay = roles.additional.first().is_some_and(|relay| stored.share_secret(relay, Generated::Password).is_some());
-        (!wanted.is_empty() || has_relay && held.is_some_and(|state| state.is_marked)).then_some((database.as_str(), roles, wanted, held.is_some()))
+        (!wanted.is_empty() || has_relay && held.is_some_and(|state| state.claim == Claim::Own)).then_some((database.as_str(), roles, wanted, held.is_some()))
     });
     let reviewed = {
         let reviewing = stream::iter(homes).map(async |(database, roles, wanted, exists)| {

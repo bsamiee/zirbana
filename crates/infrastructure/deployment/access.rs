@@ -189,10 +189,10 @@ fn services<P: ServicePlacement>(address: &Address, subject: &[Segment], documen
     };
     let owned = |instance: &Instance<P>| match subject {
         [Segment::Instance(_)] => (instance.address().segments() == subject).then_some(None),
-        _ => instance.shares.iter().find(|share| share.owner.segments() == subject).map(|share| Some((share.native_name.clone(), share.native_name.clone()))),
+        _ => instance.shares.iter().find(|share| share.owner.segments() == subject).map(|share| Some((share.native_name.clone(), share.object().to_owned()))),
     };
     let matches = match requested {
-        Some(Binding::Service(binding)) => vec![(binding.instance, Some((binding.credential_name().to_owned(), binding.share.native_name.clone())))],
+        Some(Binding::Service(binding)) => vec![(binding.instance, Some((binding.credential_name().to_owned(), binding.share.object().to_owned())))],
         Some(Binding::Process(_)) => Vec::new(),
         None => instances.iter().filter_map(|instance| Some((instance, owned(instance)?))).collect(),
     };
