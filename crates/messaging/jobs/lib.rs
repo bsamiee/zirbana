@@ -4,6 +4,8 @@
 pub mod bindings;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(feature = "resources")]
+pub mod resources;
 pub mod statistics;
 
 mod duration;
@@ -22,6 +24,6 @@ pub use memory::{MemoryQueue, MemoryStream};
 #[cfg(feature = "postgres")]
 pub use postgres::Postgres;
 pub use retry::RetryPolicy;
-pub use schedule::{Cron, DstRule, MissedTimes, ScheduleError};
+pub use schedule::{Cron, DstRule, MissedTimes, Schedule, ScheduleError};
 pub use worker::{Poll, Shutdown, Worker, WorkerConfig, WorkerEvent};
 pub use workflow::{Delivery, HandlerRequest, HandlerResponse, Operation, OperationKind, SignalResult};

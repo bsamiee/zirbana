@@ -12,6 +12,7 @@ use crate::errors::InvalidValue;
 use crate::names::{Key, Name};
 use crate::quantities::Duration;
 use crate::resource::{RETENTION, RequestTag, database_reference, is_default_retention};
+use crate::schema::Annotation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,6 +69,7 @@ pub enum Role {
 #[serde(deny_unknown_fields)]
 pub struct Receive {
     #[schemars(description = "Named queue this app receives from.")]
+    #[schemars(transform = Annotation::Shared { tag: RequestTag::Queue.into_str(), omit: "from" })]
     pub queue: Named,
     #[schemars(description = "This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request.")]
     #[schemars(transform = database_reference())]

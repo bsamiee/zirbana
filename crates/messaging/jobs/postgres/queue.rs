@@ -99,9 +99,17 @@ impl QueueConsumer {
                 let statuses = self.run(async |connection| Ok(settling.fetch_all(connection).await?)).await?;
                 Ok(Response::Settled(iter::zip(settlements, statuses).collect()))
             }
-            Request::EnqueueScheduled { slot, first } => {
-                let enqueuing = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(self.postgres.schema().sql("SELECT jobs.enqueue_scheduled($1, $2, $3)"));
+            Request::EnqueueScheduled { name, slot, first } => {
+                let invocation = match &name {
+                    None => "SELECT jobs.enqueue_scheduled($1, $2, $3)",
+                    Some(_) => "SELECT jobs.enqueue_scheduled($1, $2, $3, $4)",
+                };
+                let enqueuing = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(self.postgres.schema().sql(invocation));
                 let enqueuing = enqueuing.bind(&self.target.name).bind(jiff_sqlx::Timestamp::from(slot)).bind(first);
+                let enqueuing = match name {
+                    None => enqueuing,
+                    Some(name) => enqueuing.bind(name),
+                };
                 Ok(Response::Scheduled { last: self.run(async |connection| Ok(enqueuing.fetch_one(connection).await?)).await?.to_jiff() })
             }
         }

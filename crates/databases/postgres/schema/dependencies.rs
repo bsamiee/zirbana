@@ -31,6 +31,7 @@ pub(super) struct Dependency {
     pub(super) column: Option<String>,
     pub(super) view: Option<String>,
     through: Option<String>,
+    retained: bool,
 }
 
 impl Dependency {
@@ -51,12 +52,20 @@ impl Dependency {
 #[derive(Debug, Deserialize)]
 pub(super) struct SchemaCatalog {
     pub(super) names: BTreeSet<String>,
+    tables: BTreeMap<String, BTreeSet<String>>,
+    extension_tables: BTreeMap<String, BTreeSet<String>>,
+    pub(super) retained_tables: BTreeMap<String, BTreeSet<String>>,
     edges: BTreeSet<Dependency>,
     pub(super) reserved: Vec<String>,
     pub(super) unsupported: Vec<String>,
 }
 
 impl SchemaCatalog {
+    pub(super) fn ignored_tables(&self, desired: &Self, schema: &str) -> Vec<String> {
+        let declared = desired.tables.get(schema);
+        self.extension_tables.get(schema).into_iter().flatten().filter(|name| declared.is_none_or(|tables| !tables.contains(*name))).cloned().collect()
+    }
+
     pub(super) fn order<'schema>(
         &'schema self,
         desired: &'schema Self,
@@ -64,6 +73,9 @@ impl SchemaCatalog {
         mut plans: BTreeMap<&'schema str, SchemaPlan>,
         allowed: &BTreeSet<HazardKind>,
     ) -> Result<Vec<SchemaPlan>, PostgresError> {
+        let refused = |reason: String| PostgresError::refused(format_args!("database `{database}`"), reason);
+        let retained = plans.iter().filter_map(|(&schema, plan)| plan.removes_retained(self.retained_tables.get(schema)?)).unique().join(", ");
+        retained.is_empty().ok_or_else(|| refused(format!("cannot remove {retained} while extensions manage its tables or partitions")))?;
         let denied = plans.values().flat_map(SchemaPlan::hazards).filter(|hazard| !allowed.contains(&hazard.kind)).cloned().collect();
         NEVec::try_from_vec(denied).map_or(Ok(()), |hazards| Err(PostgresError::Hazards { database: database.to_owned(), hazards }))?;
         plans.retain(|_, plan| plan.is_executable());
@@ -72,7 +84,8 @@ impl SchemaCatalog {
             graph.add_node(schema);
         });
         let changes = desired.edges.iter().filter(|edge| {
-            edge.through.is_none()
+            !edge.retained
+                && edge.through.is_none()
                 && plans.contains_key(edge.dependent.as_str())
                 && plans.get(edge.prerequisite.as_str()).is_some_and(|plan| !self.edges.contains(edge) || plan.affected(edge).is_some())
         });
@@ -84,13 +97,12 @@ impl SchemaCatalog {
         });
         let mut blocked = BTreeSet::new();
         for (edge, path) in releases {
-            if !plans.contains_key(edge.dependent.as_str()) || desired.edges.iter().any(|wanted| edge.is_retained_by(path, wanted)) {
+            if edge.retained || !plans.contains_key(edge.dependent.as_str()) || desired.edges.iter().any(|wanted| edge.is_retained_by(path, wanted)) {
                 blocked.insert((path, edge.dependent.as_str()));
             } else {
                 graph.add_edge(edge.dependent.as_str(), edge.prerequisite.as_str(), ());
             }
         }
-        let refused = |reason: String| PostgresError::refused(format_args!("database `{database}`"), reason);
         let dependents = blocked.iter().map(|(object, schema)| format!("{object} while schema {schema} depends on it")).join(", ");
         dependents.is_empty().ok_or_else(|| refused(format!("cannot change {dependents}")))?;
         let order = toposort(&graph, None).map_err(|_| {

@@ -12,11 +12,14 @@ readme = "README.md"
 requires-python = ">=3.15"
 dynamic = ["version"]
 
+[project.optional-dependencies]
+postgres = ["psycopg>=3.3.11,<4"]
+
 [project.urls]
 Repository = "https://github.com/bsamiee/zirbana"
 
 [dependency-groups]
-dev = ["pytest>=9.2.0"]
+dev = ["psycopg[binary]==3.3.11", "pytest>=9.2.0"]
 
 [tool.uv]
 cache-keys = [

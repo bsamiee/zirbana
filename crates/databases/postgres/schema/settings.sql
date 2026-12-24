@@ -3,7 +3,7 @@ WITH settings AS (
                 WHEN s.setdatabase = 0 THEN format('ALTER ROLE %I', pg_get_userbyid(d.datdba))
                 ELSE format('ALTER ROLE %I IN DATABASE %I', pg_get_userbyid(d.datdba), d.datname)
            END AS target,
-           s.setrole, s.setdatabase, split_part(value, '=', 1) AS name, substring(value FROM strpos(value, '=') + 1) AS value
+           s.setrole, s.setdatabase, lower(split_part(value, '=', 1) collate "C") AS name, substring(value FROM strpos(value, '=') + 1) AS value
     FROM pg_database d
     JOIN pg_db_role_setting s ON s.setdatabase IN (0, d.oid) AND s.setrole IN (0, d.datdba)
     CROSS JOIN LATERAL unnest(s.setconfig) AS config(value)

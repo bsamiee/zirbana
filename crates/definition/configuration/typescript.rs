@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use genco::lang::js;
 use genco::quote;
 use genco::tokens::quoted;
-use heck::AsLowerCamelCase;
+use heck::{AsLowerCamelCase, AsUpperCamelCase};
 use itertools::Itertools;
 use serde_json::Value;
 use zirbana::app::App;
@@ -19,13 +19,13 @@ struct Field {
     typed: String,
     reader: Option<&'static str>,
     read: js::Tokens,
-    fixture: js::Tokens,
     hidden: bool,
 }
 
 struct Resource<'app> {
     name: &'app str,
     interface: String,
+    prefix: String,
     fields: Vec<Field>,
     request: Option<Value>,
 }
@@ -48,8 +48,7 @@ fn resource_fields(need: &Connection<'_>) -> Vec<Field> {
             name: AsLowerCamelCase(&property).to_string(),
             typed: typed.to_owned(),
             reader: Some(read),
-            read: quote!($read($(quoted(binding.variable.as_ref())))),
-            fixture: quote!($read($(quoted(&property)))),
+            read: quote!($read(prefix + $(quoted(&property)))),
             hidden: binding.confidential,
         }
     });
@@ -57,14 +56,14 @@ fn resource_fields(need: &Connection<'_>) -> Vec<Field> {
     fields
         .chain(role.map(|role| {
             let value = quote!($(quoted(&role)));
-            Field { name: "role".to_owned(), typed: format!("{role:?}"), reader: None, read: value.clone(), fixture: value, hidden: false }
+            Field { name: "role".to_owned(), typed: format!("{role:?}"), reader: None, read: value, hidden: false }
         }))
         .collect()
 }
 
 fn object<'name>(fields: impl IntoIterator<Item = (&'name str, js::Tokens, bool)>) -> js::Tokens {
     let fields = fields.into_iter().collect::<Vec<_>>();
-    let properties = quote!({ $(for (name, value, _) in &fields join (, ) => $(*name): $value) });
+    let properties = quote!({ $(for (name, value, _) in &fields join (, ) => [$(quoted(*name))]: $value) });
     let secrets = fields.iter().filter_map(|(name, _, hidden)| hidden.then_some(*name)).collect::<Vec<_>>();
     match &secrets {
         [] => properties,
@@ -86,24 +85,42 @@ fn json_type(value: &Value) -> js::Tokens {
 pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool) -> String {
     let browser = matches!(app.source, Source::Files(_));
     let environment = quote!(Readonly<Record<string, string | undefined>>);
-    let needs = variables.needs.iter().map(|(key, need)| Resource { name: key.as_ref(), interface: record(need), fields: resource_fields(need), request: fixture(app, need) }).collect::<Vec<_>>();
-    let settings = variables.settings.iter().map(|setting| (setting.key.as_ref(), quote!(text($(quoted(setting.variable.as_ref())))), setting.hidden));
-    let results = needs.iter().map(|resource| (resource.name, object(resource.fields.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden))), false));
-    let results = object(results.chain(settings));
-    let hidden = needs.iter().flat_map(|resource| &resource.fields).any(|field| field.hidden) || variables.settings.iter().any(|setting| setting.hidden);
-    let records = needs.iter().map(|resource| (resource.interface.as_str(), &resource.fields)).collect::<BTreeMap<_, _>>();
-    let public_fields = needs.iter().map(|resource| (resource.name, resource.interface.as_str())).chain(variables.settings.iter().map(|setting| (setting.key.as_ref(), "string"))).collect::<Vec<_>>();
-    let methods = variables.readers.iter().map(|read| reader(*read).0).collect::<Vec<_>>();
+    let resources = variables
+        .resources
+        .iter()
+        .map(|(key, connection)| Resource {
+            name: key.as_ref(),
+            interface: record(connection),
+            prefix: format!("{}_", connection.variable),
+            fields: resource_fields(connection),
+            request: fixture(app, connection),
+        })
+        .collect::<Vec<_>>();
+    let bindings = resources
+        .iter()
+        .map(|resource| (resource.name, resource.interface.as_str(), quote!($(format!("decode{}", resource.interface))(source, $(quoted(&resource.prefix)))), false))
+        .chain(variables.settings.iter().map(|setting| (setting.key.as_ref(), "string", quote!(source.text($(quoted(setting.variable.as_ref())))), setting.hidden)))
+        .collect::<Vec<_>>();
+    let results = object(bindings.iter().map(|(key, _, decode, hidden)| (*key, decode.clone(), *hidden)));
+    let hidden = resources.iter().flat_map(|resource| &resource.fields).any(|field| field.hidden) || variables.settings.iter().any(|setting| setting.hidden);
+    let records = resources
+        .iter()
+        .map(|resource| {
+            let readers = resource.fields.iter().filter_map(|field| field.reader).sorted_unstable().dedup().collect::<Vec<_>>();
+            (resource.interface.as_str(), (&resource.fields, readers))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let methods = variables.readers.iter().map(|read| reader(*read)).collect::<Vec<_>>();
     let maximum = u16::MAX.to_string();
     let decoder = |read| {
         let (name, ty) = reader(read);
         let formed = form(read).unwrap_or_default();
         let signature = quote!(const $name = (name$(if typed { : string }))$(if typed { : $ty }) =>);
         match read {
-            Encoding::Text | Encoding::Store => quote!($signature read(name) ?? "";),
+            Encoding::Text | Encoding::Store => quote!($signature lookup(name) ?? "";),
             Encoding::Port => quote! {
                 $signature {
-                    const value = read(name);
+                    const value = lookup(name);
                     const port = Number(value);
                     if (value !== undefined && (!Number.isInteger(port) || port < 1 || port > $(maximum.as_str()) || String(port) !== value)) malformed(name, value, $(quoted(formed)));
                     return port;
@@ -111,7 +128,7 @@ pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool) -> Strin
             },
             Encoding::Flag => quote! {
                 $signature {
-                    const value = read(name);
+                    const value = lookup(name);
                     if (value !== undefined && value !== "true" && value !== "false") malformed(name, value, $(quoted(formed)));
                     return value === "true";
                 };
@@ -120,11 +137,10 @@ pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool) -> Strin
     };
     let fault = unread(app.id.name(), "{}");
     let (prefix, suffix) = fault.split_once("{}").unwrap_or((fault.as_str(), ""));
-    let fixture_records = needs.iter().filter(|resource| resource.request.is_some()).map(|resource| (resource.interface.as_str(), &resource.fields)).collect::<BTreeMap<_, _>>();
-    let fixtures = needs.iter().filter_map(|resource| Some((resource.name, resource.interface.as_str(), resource.request.as_ref()?))).collect::<Vec<_>>();
-    let has_values = !public_fields.is_empty();
-    let has_fixture = !fixture_records.is_empty();
+    let fixtures = resources.iter().filter_map(|resource| Some((resource.name, resource.interface.as_str(), resource.request.as_ref()?))).collect::<Vec<_>>();
+    let has_values = !bindings.is_empty();
     let lookup = !methods.is_empty();
+    let values = quote!(values$(if typed { : $(&environment) })$(if !browser { $[' ']= process.env }));
     let tokens: js::Tokens = quote! {
         $(format!("// {RESOURCES_HEADING}"))
         $(if typed && !browser && has_values => $['\n']declare const process: { readonly env: $(&environment) };)
@@ -142,12 +158,21 @@ pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool) -> Strin
                 }));
             };
         )
-        $(if has_values || has_fixture =>
+        $(if has_values =>
+            $(if typed =>
+                $['\n']
+                type Readers = {
+                    $(for (name, returned) in &methods => readonly $(*name): (name: string) => $(*returned);$['\r'])
+                };
+            )
             $['\n']
-            const reading = ($(if lookup { values } else { _values })$(if typed { : $(&environment) })) => {
+            const reading = $(if typed { <Value> })(
+                $(if lookup { values } else { _values })$(if typed { : $(&environment) }),
+                decode$(if typed { : (source: Readers) => Value })
+            )$(if typed { : Value }) => {
                 const refused$(if typed { : string[] }) = [];
                 $(if lookup =>
-                    const read = (name$(if typed { : string })) => {
+                    const lookup = (name$(if typed { : string })) => {
                         const value = Object.hasOwn(values, name) ? values[name] : undefined;
                         if (value === undefined) refused.push(name + " is not set");
                         return value;
@@ -159,34 +184,40 @@ pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool) -> Strin
                     };
                 )
                 $(for read in &variables.readers => $(decoder(*read))$['\r'])
-                const done = $(if typed { <Value> })(found$(if typed { : Value })) => {
-                    if (refused.length > 0) throw new Error($(quoted(prefix)) + refused.join(", ") + $(quoted(suffix)));
-                    return found;
-                };
-                return { done$(for &method in &methods => , $method) };
+                const found = decode({ $(for (method, _) in &methods join (, ) => $(*method)) });
+                if (refused.length > 0) throw new Error($(quoted(prefix)) + refused.join(", ") + $(quoted(suffix)));
+                return found;
             };
         )
-        $(if typed =>
-            $(for (name, fields) in records =>
+        $(for (name, (fields, readers)) in records =>
+            $(if typed =>
                 $['\n']
                 export type $name = $(if fields.is_empty() { Record<never, never> } else {
                     { $(for field in fields => readonly $(&field.name): $(&field.typed);) }
                 });
             )
             $['\n']
-            export type Resources = $(if public_fields.is_empty() { Record<never, never> } else {
-                { $(for (name, ty) in &public_fields => readonly $(*name): $(*ty);) }
+            const $(format!("decode{name}")) = (
+                $(if readers.is_empty() { _source } else { { $(for read in &readers join (, ) => $(*read)) } })$(if typed { : Readers }),
+                $(if readers.is_empty() { _prefix } else { prefix })$(if typed { : string })
+            )$(if typed { : $name }) => (
+                $(object(fields.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden))))
+            );
+        )
+        $(if typed =>
+            $['\n']
+            export type Resources = $(if !has_values { Record<never, never> } else {
+                { $(for (name, ty, _, _) in &bindings => readonly $(quoted(*name)): $(*ty);) }
             });
+        )
+        $(for (name, ty, decode, _) in &bindings =>
+            $['\n']
+            export const $(format!("get{}", AsUpperCamelCase(*name))) = ($(&values))$(if typed { : $(*ty) }) => reading(values, source => $decode);
         )
         $['\n']
         export const resources = (
-            $(if has_values { values } else { _values })$(if typed { : $(&environment) })$(if !browser { $[' ']= $(if has_values { process.env } else { {} }) })
-        )$(if typed { : Resources }) => $(if has_values {
-            {
-                const { done$(for &method in &methods => , $method) } = reading(values);
-                return done$(if typed { <Resources> })($results);
-            }
-        } else { ({}) });
+            $(if has_values { $(&values) } else { _values$(if typed { : $(&environment) })$(if !browser { $[' ']= {} }) })
+        )$(if typed { : Resources }) => $(if has_values { reading(values, source => ($results)) } else { ({}) });
         $(if browser =>
             $['\n']
             export const loadResources = async (url = "/zirbana.json", init$(if typed { ?: RequestInit }))$(if typed { : Promise<Resources> }) => {
@@ -199,26 +230,21 @@ pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool) -> Strin
                 return resources(values$(if typed { $[' ']as $(&environment) }));
             };
         )
-        $(for (interface, fields) in fixture_records =>
+        $(if !fixtures.is_empty() =>
             $['\n']
-            const $(format!("read{interface}")) = (values$(if typed { : $(&environment) }))$(if typed { : $interface }) => {
-                const { done$(for method in fields.iter().filter_map(|field| field.reader).sorted_unstable().dedup() => , $method) } = reading(values);
-                return done$(if typed { <$interface> })($(object(fields.iter().map(|field| (field.name.as_str(), field.fixture.clone(), field.hidden)))));
+            export const fixtures$(if typed {
+                : { $(for (name, interface, request) in &fixtures =>
+                    readonly $(quoted(*name)): { readonly request: $(json_type(request)); readonly read: (values: $(&environment)) => $(*interface); };
+                ) }
+            }) = {
+                $(for (name, interface, request) in &fixtures join (, ) =>
+                    [$(quoted(*name))]: {
+                        request: $(request.to_string()),
+                        read: (values$(if typed { : $(&environment) })) => reading(values, source => $(format!("decode{interface}"))(source, ""))
+                    }
+                )
             };
         )
-        $['\n']
-        export const fixtures$(if typed {
-            : { $(for (name, interface, request) in &fixtures =>
-                readonly $(*name): { readonly request: $(json_type(request)); readonly read: (values: $(&environment)) => $(*interface); };
-            ) }
-        }) = {
-            $(for (name, interface, request) in &fixtures join (, ) =>
-                $(*name): {
-                    request: $(request.to_string()),
-                    read: $(format!("read{interface}"))
-                }
-            )
-        };
     };
     formatted(&tokens)
 }

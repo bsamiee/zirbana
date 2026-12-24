@@ -73,7 +73,7 @@ fn workload(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try
         "hosted": [{"digitalocean.spaces":{"region":"sfo3","credential":"MEDIA"}}],
         "apps": [
             { "id": "app:portfolio", "source": { "node": { "folder": "./apps/portfolio" } }, "settings": { "stripeKey": "secret" }, "processes": { "web": {} } },
-            { "id": "app:worker", "source": { "node": { "folder": "./apps/worker" } }, "processes": { "work": {} }, "needs": {"assets":{"bucket":{}}} }
+            { "id": "app:worker", "source": { "node": { "folder": "./apps/worker" } }, "processes": { "work": {} }, "resources": {"assets":{"bucket":{}}} }
         ],
         "environments": [
             {

@@ -1,4 +1,6 @@
+use core::iter;
 use core::num::NonZero;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -53,6 +55,7 @@ enum ExtensionRequirement {
     Spatial,
     Preload,
     Worker(&'static str),
+    MissingLibrary,
 }
 
 impl From<&str> for ExtensionRequirement {
@@ -61,7 +64,8 @@ impl From<&str> for ExtensionRequirement {
             "pg_cron" => Self::Worker("cron.database_name"),
             "pg_net" => Self::Worker("pg_net.database_name"),
             "postgis" | "postgis_raster" | "postgis_sfcgal" | "postgis_topology" | "pointcloud" | "pointcloud_postgis" | "pgrouting" | "h3" | "h3_postgis" => Self::Spatial,
-            "timescaledb" | "pg_stat_statements" | "pg_textsearch" | "pg_tle" | "pg_ivm" | "pg_squeeze" | "pgactive" | "pgaudit" | "vchord" => Self::Preload,
+            "pg_hint_plan" | "pg_stat_statements" | "pg_textsearch" | "pg_tle" | "pg_ivm" | "pg_squeeze" | "pgactive" | "pgaudit" | "vchord" => Self::Preload,
+            "timescaledb" => Self::MissingLibrary,
             _ => Self::Installed,
         }
     }
@@ -85,14 +89,14 @@ impl Installation {
         let spatial = requirements.clone().any(|(_, requirement, _)| matches!(requirement, ExtensionRequirement::Spatial));
         let libraries =
             requirements.clone().filter(|(_, requirement, _)| matches!(requirement, ExtensionRequirement::Preload | ExtensionRequirement::Worker(_))).map(|(name, _, _)| name.to_owned()).collect();
-        let workers = requirements.filter_map(|(_, requirement, databases)| match requirement {
-            ExtensionRequirement::Worker(setting) => Some((setting, databases)),
-            ExtensionRequirement::Installed | ExtensionRequirement::Spatial | ExtensionRequirement::Preload => None,
-        });
-        let (databases, conflicts): (BTreeMap<_, _>, Vec<_>) = workers
-            .map(|(setting, databases)| match databases.iter().exactly_one() {
-                Ok(database) => Ok((setting.to_owned(), (*database).to_owned())),
-                Err(several) => Err(InvalidSetting { name: setting.to_owned(), reason: format!("names one database of a server, requested by {}", several.format(", ")).into() }),
+        let (databases, conflicts): (BTreeMap<_, _>, Vec<_>) = requirements
+            .filter_map(|(name, requirement, databases)| match requirement {
+                ExtensionRequirement::Worker(setting) => Some(match databases.iter().exactly_one() {
+                    Ok(database) => Ok((setting.to_owned(), (*database).to_owned())),
+                    Err(several) => Err(InvalidSetting { name: setting.to_owned(), reason: format!("names one database of a server, requested by {}", several.format(", ")).into() }),
+                }),
+                ExtensionRequirement::MissingLibrary => Some(Err(missing_library(name))),
+                ExtensionRequirement::Installed | ExtensionRequirement::Spatial | ExtensionRequirement::Preload => None,
             })
             .partition_result();
         NEVec::try_from_vec(conflicts).map_or(Ok(Self { spatial, libraries, databases }), |conflicts| Err(InvalidSettings(conflicts)))
@@ -108,7 +112,8 @@ impl Installation {
             let requested = self.databases.entry(key.clone()).or_insert_with(|| owner.clone());
             (requested != owner).then(|| InvalidSetting { name: key.clone(), reason: format!("already belongs to retained database {owner}, but is requested for {requested}").into() })
         });
-        NEVec::try_from_vec(conflicts.collect()).map_or(Ok(self), |conflicts| Err(InvalidSettings(conflicts)))
+        let missing = self.libraries.iter().filter(|name| matches!(ExtensionRequirement::from(name.as_str()), ExtensionRequirement::MissingLibrary)).map(|name| missing_library(name));
+        NEVec::try_from_vec(conflicts.chain(missing).collect()).map_or(Ok(self), |conflicts| Err(InvalidSettings(conflicts)))
     }
 
     #[must_use]
@@ -140,17 +145,21 @@ impl Installation {
         });
         (active || squeeze).then(|| {
             let output = values.entry("output_plugin_libraries".to_owned()).or_insert_with(|| "pgoutput, test_decoding".to_owned());
-            extend_libraries(output, [(active, "pgactive"), (squeeze, "pg_squeeze")].into_iter().filter_map(|(required, library)| required.then_some(library)));
+            extend_libraries(output, [(active, "pgactive"), (squeeze, "pg_squeeze")].into_iter().filter_map(|(required, library)| required.then_some(library)), |name| name);
         });
         if !self.libraries.is_empty() {
             let preload = values.entry("shared_preload_libraries".to_owned()).or_default();
-            extend_libraries(preload, self.libraries.iter().map(String::as_str));
+            extend_libraries(preload, self.libraries.iter().map(String::as_str), preload_name);
         }
         Ok(values)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn missing_library(name: &str) -> InvalidSetting {
+    InvalidSetting { name: "shared_preload_libraries".to_owned(), reason: format!("requires the `{name}` library, which the bundled PostgreSQL images do not contain").into() }
+}
 
 #[must_use]
 pub fn engine_role(native_name: &str, role: EngineRole) -> String { format!("{native_name}{}", suffix(role)) }
@@ -165,28 +174,56 @@ const fn suffix(role: EngineRole) -> &'static str {
 
 fn pg_bool_true(value: &str) -> bool { ["true", "tru", "tr", "t", "yes", "ye", "y", "on", "1"].iter().any(|word| value.eq_ignore_ascii_case(word)) }
 
-fn extend_libraries<'name>(value: &mut String, required: impl Iterator<Item = &'name str>) {
-    let mut quoted = false;
-    let additional = {
-        let explicit = value
-            .split(|character| {
-                quoted ^= character == '"';
-                character == ',' && !quoted
-            })
-            .map(|raw| {
-                let name = raw.trim_ascii();
-                let name = name.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(name);
-                name.strip_prefix("$libdir/").unwrap_or(name)
-            })
-            .collect::<BTreeSet<_>>();
-        required.filter(|&name| !explicit.contains(name)).join(",")
-    };
-    if !additional.is_empty() {
-        let len = if quoted { value.len() } else { value.trim_end_matches(|character: char| character.is_ascii_whitespace() || character == ',').len() };
-        value.truncate(len);
-        if !value.is_empty() {
-            value.push(',');
+fn preload_name(path: &str) -> &str {
+    let path = path.strip_prefix("$libdir/").unwrap_or(path);
+    path.strip_suffix(".so").unwrap_or(path)
+}
+
+fn library(input: &str) -> Option<(Cow<'_, str>, Option<&str>)> {
+    let input = input.trim_ascii_start();
+    match input.strip_prefix('"') {
+        Some(contents) => {
+            let mut quotes = contents.match_indices('"').peekable();
+            let closing = loop {
+                let (index, _) = quotes.next()?;
+                if quotes.next_if(|&(next, _)| next == index + 1).is_none() {
+                    break index;
+                }
+            };
+            let (name, tail) = contents.split_at(closing);
+            let tail = tail.strip_prefix('"')?.trim_ascii_start();
+            let rest = match tail {
+                "" => None,
+                separated => Some(separated.strip_prefix(',')?),
+            };
+            let name = if name.contains('"') { Cow::Owned(name.replace("\"\"", "\"")) } else { Cow::Borrowed(name) };
+            Some((name, rest))
         }
-        value.push_str(&additional);
+        None => {
+            let (name, rest) = input.split_once(',').map_or((input, None), |(name, rest)| (name, Some(rest)));
+            let name = name.trim_ascii_end();
+            (!name.is_empty()).then_some((Cow::Borrowed(name), rest))
+        }
+    }
+}
+
+fn extend_libraries<'name>(value: &mut String, required: impl Iterator<Item = &'name str>, normalize: impl Fn(&str) -> &str) {
+    let mut rest = (!value.trim_ascii().is_empty()).then_some(value.as_str());
+    let defined = iter::from_fn(|| {
+        Some(library(rest.take()?).map(|(name, next)| {
+            rest = next;
+            name
+        }))
+    })
+    .collect::<Option<Vec<_>>>();
+    let Some(defined) = defined else { return };
+    let additional = required.filter(|&needed| !defined.iter().any(|held| normalize(held) == needed)).join(",");
+    match (defined.is_empty(), additional.is_empty()) {
+        (_, true) => (),
+        (true, false) => *value = additional,
+        (false, false) => {
+            value.push(',');
+            value.push_str(&additional);
+        }
     }
 }

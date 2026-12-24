@@ -38,16 +38,14 @@ async fn up_serves_a_built_app_exec_reuses_its_database_and_interrupt_releases_t
     let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
     let definition = format!(
         r#"import {{ app, backend, node, postgres, setting }} from "{sdk}";
-export default backend("{backend}", {{
-    apps: [app("portfolio", node("./portfolio"), {{
-        needs: {{ db: postgres() }},
-        settings: {{ logLevel: setting("notice") }},
-        processes: {{
-            web: {{ entry: ["node", "server.js"], port: {port}, memory: "64MiB", cpus: 1, keep: {{ ready: {{ http: "/ready" }} }} }},
-            work: {{ entry: ["node", "--input-type=module", "-e", "import {{ resources }} from './zirbana/resources.ts'; process.exitCode = resources().logLevel === 'notice' ? 0 : 23"], once: true }}
-        }}
-    }})]
-}});
+export default backend("{backend}", app("portfolio", node("./portfolio"), {{
+    resources: {{ db: postgres() }},
+    settings: {{ logLevel: setting("notice") }},
+    processes: {{
+        web: {{ entry: ["node", "server.js"], port: {port}, memory: "64MiB", cpus: 1, keep: {{ ready: {{ http: "/ready" }} }} }},
+        work: {{ entry: ["node", "--input-type=module", "-e", "import {{ resources }} from './zirbana/resources.ts'; process.exitCode = resources().logLevel === 'notice' ? 0 : 23"], once: true }}
+    }}
+}}));
 "#
     );
     fs_err::tokio::create_dir_all(&app).await?;

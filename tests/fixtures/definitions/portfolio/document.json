@@ -5,7 +5,7 @@
         {
             "id": "app:portfolio",
             "source": { "node": { "folder": "./apps/portfolio", "build": ["pnpm", "run", "bundle"], "cache": [".cache"], "env": { "API_URL": "apiUrl" } } },
-            "needs": {
+            "resources": {
                 "db": { "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["drop-column"] } } },
                 "files": { "bucket": {} },
                 "media": { "bucket": { "public": true, "expire": "30d", "lock": true } },

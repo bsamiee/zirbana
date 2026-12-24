@@ -284,8 +284,8 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
     let [owner, peer] = ["portfolio-files", "shop-files"];
     let apply = async |portfolio: Option<Value>| {
         let shop = json!({"files": {"bucket": {"lock": true}}});
-        let needs = [("shop", Some(shop)), ("portfolio", portfolio.map(|bucket| json!({"files": {"bucket": bucket}})))];
-        case.apply(needs.into_iter().filter_map(|(app, needs)| Some((app.to_owned(), needs?))).collect(), shared(ResourceKind::Bucket, &[])).await
+        let resources = [("shop", Some(shop)), ("portfolio", portfolio.map(|bucket| json!({"files": {"bucket": bucket}})))];
+        case.apply(resources.into_iter().filter_map(|(app, resources)| Some((app.to_owned(), resources?))).collect(), shared(ResourceKind::Bucket, &[])).await
     };
     apply(Some(json!({"lock": true}))).await?;
     let held = case.stored(ServiceKind::ObjectStorage).await?;

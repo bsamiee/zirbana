@@ -94,13 +94,13 @@ pub struct Schema {
 pub struct Application {
     pub source: String,
     pub access: Option<&'static str>,
-    pub needs: BTreeMap<String, Need>,
+    pub resources: BTreeMap<String, Resource>,
     pub settings: BTreeMap<VariableName, SettingReference>,
     pub processes: BTreeMap<Name, Process>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct Need {
+pub struct Resource {
     pub category: ServiceKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessReference>,
@@ -285,7 +285,7 @@ impl Plan {
         (match &self.scope {
             Scope::Local { apply, .. } => apply.daemons.iter().chain(&apply.engine).any(|effect| effect.change == local::Action::Blocked),
             Scope::Named { inventory, .. } => inventory.partial(),
-        }) || self.applications.values().any(|app| app.needs.values().any(|need| need.unresolved.is_some()) || app.processes.values().any(|process| process.unavailable.is_some()))
+        }) || self.applications.values().any(|app| app.resources.values().any(|need| need.unresolved.is_some()) || app.processes.values().any(|process| process.unavailable.is_some()))
     }
 
     pub(crate) fn record_inputs(&mut self, state: Option<StateBasis>, input: Option<&BuildInput>, definitions: &SchemaInputs) {
@@ -491,7 +491,7 @@ fn application<'app, P>(app: &'app App, processes: BTreeMap<Name, Process>, bind
         Source::Base(base) => format!("build at {}", base.folder().display()),
         Source::Image(image) => image.reference().whole(),
     };
-    let needs = bindings
+    let resources = bindings
         .resolve(app)
         .map(|(key, need, binding)| {
             let (instance, owner, process, unresolved) = match binding {
@@ -500,7 +500,7 @@ fn application<'app, P>(app: &'app App, processes: BTreeMap<Name, Process>, bind
                 Err(error) => (None, None, None, Some(error.to_string())),
             };
             let role = need.client_type.map(|client| client.to_string()).or_else(|| need.request.queue_role().map(|role| role.to_string()));
-            (key.to_string(), Need { category: need.kind, process, role, variables: need.fields.into_iter().map(|field| field.variable).collect(), instance, owner, unresolved })
+            (key.to_string(), Resource { category: need.kind, process, role, variables: need.fields.into_iter().map(|field| field.variable).collect(), instance, owner, unresolved })
         })
         .collect();
     let overrides = environment.and_then(|environment| environment.settings.iter().find(|set| set.app == app.id));
@@ -516,7 +516,7 @@ fn application<'app, P>(app: &'app App, processes: BTreeMap<Name, Process>, bind
             (VariableName::from(key), reference)
         })
         .collect();
-    Application { source, access, needs, settings, processes }
+    Application { source, access, resources, settings, processes }
 }
 
 fn units<M, P>(resources: &Resources<M, P>, machine: impl Fn(&M) -> Option<Name>) -> (Vec<Unit>, Vec<Unit>) {
@@ -590,7 +590,7 @@ fn owned(share: &Share, postgres: bool) -> Owned {
             if postgres {
                 let read = engine_role(native_name, EngineRole::Reader);
                 let migration = structure.as_ref().map(|_| vec![engine_role(native_name, EngineRole::Migrator)]);
-                let (queues, _) = queue_definitions(queues, streams);
+                let (queues, _) = queue_definitions(native_name, queues, streams);
                 roles_by_use.extend([Some(("writer", vec![native_name.clone()])), Some(("reader", vec![read])), migration.map(|roles| ("migration", roles))].into_iter().flatten());
                 let mut roles = roles(native_name, &queues);
                 roles_by_use.extend(roles.next().map(|mover| ("mover", vec![mover])));

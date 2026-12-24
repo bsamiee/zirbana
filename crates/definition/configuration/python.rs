@@ -52,19 +52,40 @@ pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
         Encoding::Port => quote!(read.port($(quoted(variable)))),
         Encoding::Flag => quote!(read.flag($(quoted(variable)))),
     };
-    let needs = variables.needs.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), record(need), need)).collect::<Vec<_>>();
-    let fixtures = needs.iter().filter_map(|(name, class, need)| Some((name, class, need, fixture(app, need)?))).collect::<Vec<_>>();
+    let resources = variables.resources.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), record(need), need)).collect::<Vec<_>>();
+    let fixtures = resources.iter().filter_map(|(name, class, need)| Some((name, class, need, fixture(app, need)?))).collect::<Vec<_>>();
     let settings = variables.settings.into_iter().map(|SettingBinding { key, variable, hidden }| (AsSnakeCase(key.as_ref()).to_string(), variable, hidden)).collect::<Vec<_>>();
     let reads = variables.readers;
-    let typed = needs.iter().map(|(name, class, _)| quote!($name: $class));
+    let typed = resources.iter().map(|(name, class, _)| quote!($name: $class));
     let typed = typed.chain(settings.iter().map(|(name, _, hidden)| text(name, *hidden))).collect::<Vec<_>>();
-    let found = needs.iter().map(|(name, class, need)| {
+    let resources = resources.iter().map(|(name, class, need)| {
         let values = need.fields.iter().map(|read| (spelled(read.property), reader(read.variable.as_ref(), read.encoding)));
-        quote!($name=$class($(for (property, value) in values join (, ) => $property=$value)),)
+        let value = quote!($class($(for (property, value) in values join (, ) => $property=$value)));
+        (name.as_str(), class.as_str(), !need.fields.is_empty(), value)
     });
-    let found = found.chain(settings.iter().map(|(name, variable, _)| quote!($name=read.text($(quoted(variable.as_ref()))),)));
+    let setting_readers = settings.iter().map(|(name, variable, _)| (name.as_str(), "str", true, reader(variable.as_ref(), Encoding::Text)));
+    let readers = resources.chain(setting_readers).map(|(name, class, uses_values, value)| (name, class, uses_values, value, format!("_decode_{name}"))).collect::<Vec<_>>();
+    let found = readers.iter().map(|(name, _, uses_values, _, decode)| {
+        let argument = uses_values.then(|| quote!(read));
+        quote!($(*name)=$decode($argument),)
+    });
     let browser = matches!(app.source, zirbana::app::source::Source::Files(_));
-    let supplied = if browser { quote!(values) } else { quote!($(python::import_module("os")).environ if values is None else values) };
+    let environment = &quote!($(python::import_module("os")).environ);
+    let supplied = if browser { quote!(values) } else { quote!($environment if values is None else values) };
+    let input = &quote!($mapping[str, str]$(if !browser { $[' ']| None = None }));
+    let getters = readers.iter().map(|(name, class, uses_values, _, decode)| {
+        let getter = format!("get_{name}");
+        let source = if browser { quote!(values) } else { environment.clone() };
+        quote! {
+            def $getter($(if browser { $(if *uses_values { values } else { _values }): $mapping[str, str], / })) -> $(*class):
+                $(if *uses_values {
+                    read = _Reader($source)
+                    return read.done($decode(read))
+                } else {
+                    return $decode()
+                })
+        }
+    });
     let refused = format!(r#"raise LookupError(f"{}")"#, unread(app.id.name(), "{', '.join(self.refused)}"));
     let formed = |read: Encoding| form(read).map(|form| quote!($(quoted(form))));
     let (port, flag) = (formed(Encoding::Port), formed(Encoding::Flag));
@@ -96,7 +117,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
                         match self._read(name):
                             case None:
                                 return 0
-                            case value if $(python::import("re", "fullmatch"))("[1-9][0-9]{0,4}", value) and (port := int(value)) <= $(u16::MAX.to_string()):
+                            case value if 1 <= len(value) <= 5 and value.isascii() and value.isdecimal() and not value.startswith("0") and (port := int(value)) <= $(u16::MAX.to_string()):
                                 return port
                             case value:
                                 self._malformed(name, value, $port)
@@ -129,7 +150,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
             )
         },
         (false, false) => quote! {
-            read = _Reader($supplied)
+            read = _Reader($(&supplied))
             return read.done(Resources(
                 $(for line in found => $line$['\r'])
             ))
@@ -152,30 +173,33 @@ pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
     });
     let tokens: python::Tokens = quote! {
         $(if let Some(parser) = parser => $parser$['\n'])
-        $(for (class, need) in records(&variables.needs) => $(declared(&class, need))$['\n'])
+        $(for (class, need) in records(&variables.resources) => $(declared(&class, need))$['\n'])
+        $(for (_, class, uses_values, value, decode) in &readers =>
+            def $decode($(if *uses_values { read: _Reader, / })) -> $(*class):
+                return $value
+            $['\n']
+        )
+        $(for getter in getters => $getter$['\n'])
         $dataclass
         class Resources:
             $(for line in &typed => $line$['\r'])
             $(if typed.is_empty() { pass })
         $['\n']
-        def resources($(if reads.is_empty() { _values } else { values }): $mapping[str, str]$(if !browser { $[' ']| None = None }), /) -> Resources:
+        def resources($(if reads.is_empty() { _values } else { values }): $input, /) -> Resources:
             $body
-        $['\n']
-        $dataclass
-        class Fixture[R]:
-            request: str
-            record: type[R]
-            read: $callable[[$mapping[str, str]], R] = $field(repr=False)
-        $['\n']
-        $(for load in fixture_read => $load$['\n'])
-        $dataclass
-        class Fixtures:
-            $(for (name, class, _, _) in &fixtures => $(name.as_str()): Fixture[$(class.as_str())]$['\r'])
-            $(if fixtures.is_empty() { pass })
-        $['\n']
-        $(if fixtures.is_empty() {
-            fixtures: $fixed = Fixtures()
-        } else {
+        $(if !fixtures.is_empty() {
+            $['\n']
+            $dataclass
+            class Fixture[R]:
+                request: str
+                record: type[R]
+                read: $callable[[$mapping[str, str]], R] = $field(repr=False)
+            $['\n']
+            $(for load in fixture_read => $load$['\n'])
+            $dataclass
+            class Fixtures:
+                $(for (name, class, _, _) in &fixtures => $(name.as_str()): Fixture[$(class.as_str())]$['\r'])
+            $['\n']
             fixtures: $fixed = Fixtures(
                 $(for (name, class, _, request) in &fixtures =>
                     $(name.as_str())=Fixture(request=$(quoted(request.to_string())), record=$(class.as_str()), read=$(format!("_read_{}", AsSnakeCase(class)))),$['\r']

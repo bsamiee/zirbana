@@ -5,7 +5,7 @@ WITH queue_counts AS (
            count(j.id) FILTER (WHERE j.state = 'waiting' AND job.leased) AS leased,
            count(j.id) FILTER (WHERE j.state = 'waiting' AND job.suspended AND NOT job.ready) AS suspended,
            count(j.id) FILTER (WHERE j.state = 'dead') AS dead,
-           'PT' || extract(epoch FROM statement_timestamp() - min(j.visible_at) FILTER (WHERE j.state = 'waiting' AND job.ready)) || 'S' AS oldest_ready
+           trunc(1000000 * extract(epoch FROM statement_timestamp() - min(j.visible_at) FILTER (WHERE j.state = 'waiting' AND job.ready))) AS age_micros
     FROM jobs.queue q LEFT JOIN jobs.job j ON j.queue = q.name AND j.state IN ('waiting', 'dead')
     CROSS JOIN LATERAL (
         SELECT coalesce(j.lease_until > statement_timestamp(), false) AS leased,
@@ -28,14 +28,12 @@ WITH queue_counts AS (
     SELECT q.name AS queue,
            count(o.id) FILTER (WHERE o.conflicted_at IS NULL) AS pending,
            count(o.conflicted_at) AS conflicts,
-           'PT' || extract(epoch FROM greatest(statement_timestamp() - min(o.sent_at) FILTER (WHERE o.conflicted_at IS NULL), '0')) || 'S' AS oldest_pending
+           trunc(1000000 * extract(epoch FROM greatest(statement_timestamp() - min(o.sent_at) FILTER (WHERE o.conflicted_at IS NULL), interval '0'))) AS age_micros
     FROM jobs.queue q LEFT JOIN jobs.outbox o ON o.queue = q.name AND o.acknowledged_at IS NULL
     WHERE q.remote_app IS NOT NULL
     GROUP BY q.name
 )
-SELECT json_build_object(
-    'at', statement_timestamp(),
-    'queues', coalesce((SELECT json_agg(queue_counts ORDER BY name) FROM queue_counts), '[]'),
-    'consumer_groups', coalesce((SELECT json_agg(group_counts ORDER BY stream, name) FROM group_counts), '[]'),
-    'outboxes', coalesce((SELECT json_agg(outbox_counts ORDER BY queue) FROM outbox_counts), '[]')
-)
+SELECT statement_timestamp(),
+       coalesce((SELECT json_agg(queue_counts ORDER BY name) FROM queue_counts), '[]'),
+       coalesce((SELECT json_agg(group_counts ORDER BY stream, name) FROM group_counts), '[]'),
+       coalesce((SELECT json_agg(outbox_counts ORDER BY queue) FROM outbox_counts), '[]')

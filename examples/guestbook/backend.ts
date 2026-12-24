@@ -9,7 +9,7 @@ const db = postgres({
 });
 
 const api = app('api', node('./api'), {
-    needs: { db },
+    resources: { db },
     processes: { web: { entry: ['node', 'server.ts'], port: 8080, keep: { ready: { http: '/' } } } },
 });
 
@@ -21,7 +21,4 @@ const web = machine('web', ssh({
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-export default backend('guestbook', {
-    apps: [api],
-    environments: [environment('production', { machines: [web] })],
-});
+export default backend('guestbook', api, environment('production', web));

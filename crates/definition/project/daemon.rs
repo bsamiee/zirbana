@@ -26,6 +26,8 @@ pub(crate) const FILE_NAME_LENGTH: usize = 255;
 
 pub(crate) const PATH_LENGTH: usize = 1023;
 
+pub const OUTBOX_RELAY: &str = "outbox-relay";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]

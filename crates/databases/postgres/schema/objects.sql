@@ -1,7 +1,10 @@
-with managed as (
+with extension_members as (
+    select classid, objid from pg_depend where refclassid = 'pg_extension'::regclass and deptype = 'e'
+), managed as (
     select c.oid, c.relname as name, c.relpersistence, quote_ident(c.relname) as quoted
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = $1 and c.relname = any($2) and c.relkind in ('r', 'p')
+      and not exists (select from extension_members m where m.classid = 'pg_class'::regclass and m.objid = c.oid)
 ), columns as (
     select t.name, t.quoted, a.attname, quote_ident(a.attname) as attquoted, a.attnotnull,
            not exists (select from pg_constraint n where n.conrelid = t.oid and n.contype = 'n'
@@ -20,7 +23,8 @@ with managed as (
                array(select pg_get_constraintdef(c.oid) from pg_constraint c where c.contypid = y.oid order by c.conname))::text as definition,
            null::text as added, null::text as removed
     from pg_type y join pg_namespace n on n.oid = y.typnamespace
-    where n.nspname = $1 and y.typname = any($2) and y.typtype in ('d', 'e')
+    where n.nspname = $1 and y.typname = any($3) and y.typtype in ('d', 'e')
+      and not exists (select from extension_members m where m.classid = 'pg_type'::regclass and m.objid = y.oid)
     union all
     select 'table', t.name, '', jsonb_build_array(t.relpersistence, pg_get_partkeydef(t.oid))::text, null, null from managed t
     union all
@@ -42,27 +46,31 @@ with managed as (
            format('alter table %I.%s alter column %s %s not null', $1, c.quoted, c.attquoted, case when c.attnotnull then 'set' else 'drop' end), null
     from columns c
     union all
-    select case when c.contype = 'f' then 'foreign key' else 'constraint' end, t.name, c.conname,
+    select case c.contype when 'f' then 'foreign key' when 'c' then 'check' else 'constraint' end, t.name, c.conname,
            jsonb_build_array(pg_get_constraintdef(c.oid), c.convalidated, c.conenforced)::text,
            format('alter table %I.%s add constraint %I %s', $1, t.quoted, c.conname, pg_get_constraintdef(c.oid)),
            format('alter table %I.%s drop constraint %I', $1, t.quoted, c.conname)
     from managed t join pg_constraint c on c.conrelid = t.oid
     where c.contype in ('c', 'p', 'u', 'f', 'x') and c.conparentid = 0
+      and not exists (select from extension_members m where m.classid = 'pg_constraint'::regclass and m.objid = c.oid)
     union all
     select 'index', t.name, i.relname, jsonb_build_array(pg_get_indexdef(i.oid), x.indisvalid, x.indisready)::text,
            pg_get_indexdef(i.oid), format('drop index %I.%I', $1, i.relname)
     from managed t join pg_index x on x.indrelid = t.oid join pg_class i on i.oid = x.indexrelid
     where not exists (select from pg_constraint c where c.conindid = i.oid and c.conrelid = t.oid)
+      and not exists (select from extension_members m where m.classid = 'pg_class'::regclass and m.objid = i.oid)
     union all
     select 'routine', p.proname, oidvectortypes(p.proargtypes),
-           concat(pg_get_functiondef(p.oid), (select bool_or(a.grantee = 0 and a.privilege_type = 'EXECUTE')
-                from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a)),
-           concat(p.prorettype::regtype, ':', pg_get_function_result(p.oid)),
+           jsonb_build_array(pg_get_functiondef(p.oid), (select bool_or(a.grantee = 0 and a.privilege_type = 'EXECUTE')
+                from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a))::text,
+           jsonb_build_array(p.prorettype::regtype, pg_get_function_result(p.oid))::text,
            format('drop function %I.%I(%s)', $1, p.proname, pg_get_function_identity_arguments(p.oid))
     from pg_proc p join pg_namespace n on n.oid = p.pronamespace
     where n.nspname = $1 and p.prokind = 'f'
+      and not exists (select from extension_members m where m.classid = 'pg_proc'::regclass and m.objid = p.oid)
     union all
-    select 'trigger', t.name, g.tgname, concat(pg_get_triggerdef(g.oid), g.tgenabled), null, null
+    select 'trigger', t.name, g.tgname, jsonb_build_array(pg_get_triggerdef(g.oid), g.tgenabled)::text, null, null
     from managed t join pg_trigger g on g.tgrelid = t.oid where not g.tgisinternal
+      and not exists (select from extension_members m where m.classid = 'pg_trigger'::regclass and m.objid = g.oid)
 )
 select kind, parent, name, definition, added, removed from parts

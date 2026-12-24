@@ -279,7 +279,7 @@ async fn dropping_an_evaluation_releases_its_running_container_without_a_cache_r
     PYTHON,
     Ecosystem::Python { folder: "./services/apps/ingest".into() },
     &["services/apps/ingest", "services/packages/lib"],
-    ("services/apps/ingest/ingest/zirbana/__init__.py", "proof = 37\n"),
+    ("services/apps/ingest/ingest/app_resources/__init__.py", "proof = 37\n"),
     &["ingest"],
     "lib 37\n"
 )]

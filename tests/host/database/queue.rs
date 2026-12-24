@@ -17,7 +17,7 @@ use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_postgres::Endpoints;
 
 use super::server::{login, options, sqlstate};
-use super::worker::relay;
+use super::worker::{leased, relay};
 use crate::support::services::{LocalServices, credential, endpoints, shared};
 
 #[tokio::test]
@@ -28,10 +28,10 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
         "apps": [
             {
                 "id":"app:api", "source":{"node":{"folder":"./apps/api"}},
-                "needs":{"db":{"postgres":{}}, "uploads":{"queue":{"name":"uploads", "retention":"3d"}}, "events":{"stream":{"retention":"5d"}}}
+                "resources":{"db":{"postgres":{}}, "uploads":{"queue":{"name":"uploads", "retention":"3d"}}, "events":{"stream":{"retention":"5d"}}}
             },
-            {"id":"app:media", "source":{"node":{"folder":"./apps/media"}}, "needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"3d"}}}}}},
-            {"id":"app:notify", "source":{"node":{"folder":"./apps/notify"}}, "needs":{"uploads":{"queue":{"name":"uploads", "retention":"3d"}}}}
+            {"id":"app:media", "source":{"node":{"folder":"./apps/media"}}, "resources":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"3d"}}}}}},
+            {"id":"app:notify", "source":{"node":{"folder":"./apps/notify"}}, "resources":{"uploads":{"queue":{"name":"uploads", "retention":"3d"}}}}
         ]
     });
     case.apply_document(&document).await?;
@@ -78,7 +78,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     sqlx::query("LOCK TABLE jobs.job IN ACCESS EXCLUSIVE MODE").execute(&mut *blocked).await?;
     let holder = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut *blocked).await?;
     let shutdown = CancellationToken::new();
-    let homes = [destination_relay, stream_relay.clone()];
+    let homes = [destination_relay.destination(["uploads"]), stream_relay.clone().destination(["api_events"])];
     let serve = async || Ok::<(), Box<dyn Error>>(source_relay.run(&homes, shutdown.clone()).await?);
     let append = async || Ok::<(), Box<dyn Error>>(stream_relay.run(&[], shutdown.clone()).await?);
     let finish = async {
@@ -127,11 +127,72 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     assert!(matches!(timeout(Duration::from_secs(5), reader.poll(Poll { slots: 0 })).await??, WorkerEvent::Shutdown));
     let groups = Schema::default().statistics(log.pool()).await?.consumer_groups;
     assert!(matches!(groups.as_slice(), [group] if group.name == "api/notifications" && (group.position, group.leased) == (1, 0)));
-    let rows = sqlx::query_as::<_, (String, bool, Option<String>)>("SELECT name, stream, remote_app FROM jobs.queue ORDER BY name").fetch_all(&mut api).await?;
+    let rows = sqlx::query_as::<_, (String, bool, Option<String>)>("SELECT name, stream, remote_app FROM jobs.queue ORDER BY name").fetch_all(source.pool()).await?;
     assert_eq!(rows, [("api_events".to_owned(), true, Some("api".to_owned())), ("uploads".to_owned(), false, Some("media".to_owned()))]);
 
     api.close().await?;
     media.close().await?;
     tokio::join!(source.pool().close(), home.pool().close(), log.pool().close(), events.close());
+    Ok(case.closed().await?)
+}
+
+#[tokio::test]
+async fn a_queue_moves_only_once_its_former_home_holds_no_work_and_a_refusal_leaves_that_home_serving() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-queue-move").await?;
+    let uploads = || json!({"queue":{"name":"uploads", "retention":"3d"}});
+    let received = |by: &str| [(by.to_owned(), json!({"inbox":{"receive":{"queue":uploads()}}})), ("api".to_owned(), json!({"db":{"postgres":{}}, "uploads":uploads()}))];
+    let apply = async |apps: &[(String, serde_json::Value)]| {
+        let declared = ["api", "media", "archive"].map(|name| {
+            let resources = apps.iter().find(|(app, _)| app == name).map_or_else(|| json!({"db":{"postgres":{}}}), |(_, resources)| resources.clone());
+            (name.to_owned(), resources)
+        });
+        case.apply(serde_json::Value::Object(declared.into_iter().collect()), shared(ResourceKind::Postgres, &[])).await
+    };
+    apply(&received("media")).await?;
+    let open = async |database: &str| -> Result<sqlx::PgPool, Box<dyn Error>> {
+        let (held, role) = (case.stored(ServiceKind::RelationalDatabase).await?, engine_role(database, EngineRole::Mover));
+        Ok(PgPoolOptions::new().max_connections(2).connect_with(options(endpoints(&held)?.server, &role, credential(&held, &role, Generated::Password)?, database)).await?)
+    };
+    let (source, former) = (open("api_db").await?, open("media_inbox").await?);
+    let refused = async |holders: &[&str]| -> Result<(), Box<dyn Error>> {
+        let outcome = apply(&received("archive")).await.map_err(|error| error.to_string());
+        let serving = sqlx::query_scalar::<_, bool>("SELECT NOT retired FROM jobs.queue WHERE name = 'uploads' AND remote_app IS NULL").fetch_one(&former).await?;
+        let destination = sqlx::query_scalar::<_, String>("SELECT remote_app FROM jobs.queue WHERE name = 'uploads' AND NOT retired").fetch_one(&source).await?;
+        assert_eq!((serving, destination.as_str()), (true, "media"), "a refused move leaves the former home serving its sender: {outcome:?}");
+        let named =
+            ["api_db", "media_inbox", "archive_inbox"].into_iter().filter(|name| outcome.as_ref().is_err_and(|refusal| refusal.contains(&format!("uploads in main/{name}")))).collect::<Vec<_>>();
+        assert_eq!(named, holders, "the refusal names every database still holding the queue: {outcome:?}");
+        Ok(())
+    };
+    let forget = async || -> Result<(), Box<dyn Error>> {
+        sqlx::raw_sql("UPDATE jobs.outbox SET acknowledged_at = acknowledged_at - interval '4 days'; SELECT jobs.delete_expired()").execute(&source).await?;
+        let (origin, relayed) = sqlx::query_as::<_, (Uuid, String)>("SELECT origin, jobs.relayed_positions()::text FROM jobs.installation").fetch_one(&source).await?;
+        sqlx::query("SELECT jobs.delete_receipts($1, $2::json)").bind(origin).bind(&relayed).execute(&former).await?;
+        sqlx::query("SELECT jobs.receipts_pruned($1::json)").bind(&relayed).execute(&source).await?;
+        Ok(())
+    };
+
+    sqlx::query("SELECT jobs.send('uploads', '{\"n\":1}')").execute(&source).await?;
+    refused(&["api_db", "media_inbox"]).await?;
+    assert_eq!(relay(&source, &former).await?, ["job"], "the refused move still delivers to the former home");
+    refused(&["api_db", "media_inbox"]).await?;
+    forget().await?;
+    refused(&["media_inbox"]).await?;
+    let (id, delivery) = leased(&former, "uploads", "1 min").await?;
+    assert!(Schema::default().complete(&former, &id, &delivery).await?);
+    sqlx::query("SELECT jobs.enqueue_scheduled('uploads', '2026-01-01T03:00:00Z', false)").execute(&former).await?;
+    let (id, delivery) = leased(&former, "uploads", "1 min").await?;
+    assert!(Schema::default().complete(&former, &id, &delivery).await?);
+    refused(&["media_inbox"]).await?;
+
+    apply(&[]).await?;
+    apply(&received("archive")).await?;
+    let home = open("archive_inbox").await?;
+    sqlx::query("SELECT jobs.send('uploads', '{\"n\":2}')").execute(&source).await?;
+    assert_eq!(relay(&source, &home).await?, ["job"], "a withdrawn and drained queue starts over in its new home");
+    sqlx::query("INSERT INTO jobs.signal (queue, name, payload) VALUES ('uploads', 'late', '{}')").execute(&former).await?;
+    apply(&received("archive")).await?;
+
+    tokio::join!(source.close(), former.close(), home.close());
     Ok(case.closed().await?)
 }

@@ -22,6 +22,10 @@ use crate::arguments::{Internal, Project};
 use crate::errors::CliError;
 use crate::output::Output;
 
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod jobs;
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, CliError> {
@@ -48,6 +52,7 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
                 Ok(sessions::attach(&home, &engine, holder, streams).await.map_err(DeploymentError::from)?)
             })
         }
+        Internal::Work => blocked(jobs::run()),
         Internal::Ready { name, ready } => blocked(async { Ok(wait_ready(&name, &ready).await?) }),
         Internal::OutboxRelay { encoded } => blocked(async {
             let mut run = Run::new("outbox-relay", Timestamp::now()).with_signals()?;

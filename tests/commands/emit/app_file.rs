@@ -27,7 +27,7 @@ const IMPORT: (&str, &str) = ("apps/tiler/src/bin/import.rs", "fn main() {}\n");
 const OWN_MODULE: (&str, &str) = ("apps/tiler/src/main.rs", "mod resources;\nfn main() {}\n");
 const RUST_CONSUMER: &str = r#"mod resources;
 fn main() -> Result<(), resources::Unset> {
-    print!("{}", resources::resources()?.log_level);
+    print!("{}", resources::LOG_LEVEL.read()?);
     Ok(())
 }
 "#;
@@ -108,12 +108,10 @@ fn built_files_app_reads_the_published_configuration_without_credentials() -> Re
     const DEFINITION: &str = r#"
 import { app, backend, files, identity, node, postgres, setting } from "zirbana";
 
-export default backend("studio", {
-    apps: [app("docs", files("dist", node("./docs")), {
-        needs: { auth: identity({ callback: "/login" }), db: postgres() },
-        settings: { title: setting("public website") },
-    })],
-});
+export default backend("studio", app("docs", files("dist", node("./docs")), {
+    resources: { auth: identity({ callback: "/login" }), db: postgres() },
+    settings: { title: setting("public website") },
+}));
 "#;
     const READ: &str = r#"
 import { readFileSync } from "node:fs";
@@ -178,7 +176,7 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
             "backend.ts",
             r#"export default { schema: "<version>", backend: "tools", apps: [{
                 id: "app:shop", source: { node: { folder: "./apps/shop" } },
-                needs: { db: { postgres: { extensions: ["vector"], structure: "./sql" } } },
+                resources: { db: { postgres: { extensions: ["vector"], structure: "./sql" } } },
             }] };"#,
         ),
         ("apps/shop/read.ts", "import { fixtures } from './zirbana/resources.ts'; console.log(JSON.stringify(fixtures.db.request));"),

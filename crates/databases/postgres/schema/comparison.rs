@@ -2,6 +2,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use backon::{ExponentialBuilder, Retryable};
+use itertools::Itertools;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection};
 
@@ -15,11 +16,11 @@ use crate::server::Server;
 #[derive(Debug, Clone, Copy)]
 pub struct SchemaObjects<'sql> {
     pub name: &'sql str,
-    pub types: &'sql str,
-    pub tables: &'sql str,
+    pub objects: &'sql str,
     pub indexes: &'sql str,
     pub routines: &'sql str,
     pub rows: &'sql str,
+    pub reconcile_checks_on: &'sql [&'sql str] = &[],
     pub lock_timeout: Duration = LOCK_TIMEOUT,
 }
 
@@ -32,6 +33,7 @@ enum ObjectKind {
     Column,
     Default,
     Nullability,
+    Check,
     Constraint,
     Index,
     #[sqlx(rename = "foreign key")]
@@ -63,44 +65,28 @@ struct Definition {
     removed: Option<String>,
 }
 
-struct Statement<'sql> {
+#[derive(FromRow)]
+struct Statement {
     kind: ObjectKind,
-    name: &'sql str,
-    sql: &'sql str,
+    name: String,
+    sql: String,
 }
 
-impl<'sql> SchemaObjects<'sql> {
-    fn statements(&self) -> Result<Vec<Statement<'sql>>, PostgresError> {
-        let Self { name: schema, types, tables, .. } = *self;
-        [types, tables]
-            .into_iter()
-            .flat_map(|text| text.split(';'))
-            .map(str::trim)
-            .filter(|sql| !sql.is_empty())
-            .map(|sql| {
-                let mut words = sql.split_whitespace();
-                let kind = match (words.next(), words.next()) {
-                    (Some("create"), Some("type" | "domain")) => Some(ObjectKind::Type),
-                    (Some("create"), Some("table")) => Some(ObjectKind::Table),
-                    _ => None,
-                };
-                let name = words.next().and_then(|path| path.split_once('.')).filter(|(namespace, _)| namespace.trim_matches('"') == schema).map(|(_, name)| name.trim_end_matches('('));
-                kind.zip(name)
-                    .map(|(kind, name)| Statement { kind, name, sql })
-                    .ok_or_else(|| PostgresError::refused("schema declaration", format_args!("holds `{sql}` in place of `create type`, `create domain` or `create table`")))
-            })
-            .collect()
+impl SchemaObjects<'_> {
+    async fn statements(&self, connection: &mut PgConnection) -> Result<Vec<Statement>, sqlx::Error> {
+        sqlx::query_as(AssertSqlSafe(self.objects)).fetch_all(connection).await
     }
 
     fn signature(&self, live: &BTreeMap<Object, Definition>) -> String {
-        let declared = [self.types, self.tables, self.indexes, self.routines].map(str::to_owned);
+        let declared = [self.objects, self.indexes, self.routines].map(str::to_owned);
         let observed = live.iter().flat_map(|(Object { kind, parent, name }, held)| [kind.to_string(), parent.clone(), name.clone(), held.text.clone()]);
         digest(declared.into_iter().chain(observed))
     }
 
-    async fn create(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    async fn create(&self, connection: &mut PgConnection, statements: &[Statement]) -> Result<(), sqlx::Error> {
         execute_formatted(connection, sqlx::query_scalar("SELECT format('CREATE SCHEMA %I', $1::text)").bind(self.name)).await?;
-        for text in [self.types, self.tables, self.indexes, self.routines] {
+        let objects = statements.iter().map(|statement| statement.sql.as_str()).join("\n;\n");
+        for text in [objects.as_str(), self.indexes, self.routines] {
             execute(connection, text).await?;
         }
         Ok(())
@@ -114,10 +100,12 @@ impl<'sql> SchemaObjects<'sql> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn is_current(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<Option<bool>, PostgresError> {
-    let statements = declared.statements()?;
     let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await?;
     let current = match recorded_signature(&mut transaction, declared.name).await? {
-        Some(Some(recorded)) => Some(declared.signature(&live_objects(&mut transaction, declared.name, &statements).await?) == recorded),
+        Some(Some(recorded)) => {
+            let statements = declared.statements(&mut transaction).await?;
+            Some(declared.signature(&live_objects(&mut transaction, declared.name, &statements).await?) == recorded)
+        }
         Some(None) => Some(false),
         None => None,
     };
@@ -125,42 +113,74 @@ pub async fn is_current(connection: &mut PgConnection, declared: &SchemaObjects<
     Ok(current)
 }
 
-pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<(), PostgresError> {
-    let statements = declared.statements()?;
+pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<bool, PostgresError> {
     let mut transaction = connection.begin().await?;
-    execute(&mut transaction, "SET LOCAL search_path = pg_catalog, pg_temp").await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(declared.name).execute(&mut *transaction).await?;
-    match recorded_signature(&mut transaction, declared.name).await? {
+    let created = reconcile_objects(&mut transaction, declared).await?;
+    transaction.commit().await?;
+    Ok(created)
+}
+
+pub async fn reconcile_owned(connection: &mut PgConnection, owner: &str, declared: &SchemaObjects<'_>) -> Result<bool, PostgresError> {
+    let mut transaction = connection.begin().await?;
+    let (assume, restore): (String, String) = sqlx::query_as(
+        "SELECT format('GRANT CONNECT, CREATE ON DATABASE %I TO %I; SET LOCAL ROLE %I', current_database(), $1::text, $1::text),
+                format('SET LOCAL ROLE %I', current_user)",
+    )
+    .bind(owner)
+    .fetch_one(&mut *transaction)
+    .await?;
+    execute(&mut transaction, &assume).await?;
+    let created = reconcile_objects(&mut transaction, declared).await?;
+    execute(&mut transaction, &restore).await?;
+    transaction.commit().await?;
+    Ok(created)
+}
+
+async fn reconcile_objects(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<bool, PostgresError> {
+    execute(connection, &format!("SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL lock_timeout = {}", super::milliseconds(declared.lock_timeout))).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(declared.name).execute(&mut *connection).await?;
+    let statements = declared.statements(connection).await?;
+    let recorded = recorded_signature(connection, declared.name).await?;
+    match &recorded {
         None => {
-            declared.create(&mut transaction).await?;
-            let created = live_objects(&mut transaction, declared.name, &statements).await?;
-            declared.record(&mut transaction, &declared.signature(&created)).await?;
+            declared.create(connection, &statements).await?;
+            let created = live_objects(connection, declared.name, &statements).await?;
+            declared.record(connection, &declared.signature(&created)).await?;
         }
         Some(recorded) => {
-            let live = live_objects(&mut transaction, declared.name, &statements).await?;
+            let live = live_objects(connection, declared.name, &statements).await?;
             if recorded.as_deref() != Some(declared.signature(&live).as_str()) {
-                repair(&mut transaction, declared, &statements, live).await?;
+                repair(connection, declared, &statements, live).await?;
             }
         }
     }
-    execute(&mut transaction, declared.rows).await?;
-    Ok(transaction.commit().await?)
+    execute(connection, declared.rows).await?;
+    Ok(recorded.is_none())
 }
 
-async fn repair(connection: &mut PgConnection, declared: &SchemaObjects<'_>, statements: &[Statement<'_>], previous: BTreeMap<Object, Definition>) -> Result<(), PostgresError> {
+async fn repair(connection: &mut PgConnection, declared: &SchemaObjects<'_>, statements: &[Statement], previous: BTreeMap<Object, Definition>) -> Result<(), PostgresError> {
     let wanted = declared_objects(connection, declared, statements).await?;
     let missing = {
         let existing = previous.keys().map(|object| (object.kind, object.parent.as_str())).collect::<BTreeSet<_>>();
-        statements.iter().filter(|statement| !existing.contains(&(statement.kind, statement.name))).collect::<Vec<_>>()
+        statements.iter().filter(|statement| !existing.contains(&(statement.kind, statement.name.as_str()))).map(|statement| statement.sql.as_str()).join("\n;\n")
     };
-    for statement in &missing {
-        execute(connection, statement.sql).await?;
-    }
-    let found = if missing.is_empty() { previous } else { live_objects(connection, declared.name, statements).await? };
+    let found = if missing.is_empty() {
+        previous
+    } else {
+        execute(connection, &missing).await?;
+        live_objects(connection, declared.name, statements).await?
+    };
     let drift = |object: &Object| PostgresError::refused(object, "cannot change to its declaration without being replaced");
     let mut removed = found
         .iter()
-        .filter(|(object, _)| object.kind == ObjectKind::ForeignKey && !wanted.contains_key(*object))
+        .filter(|(object, _)| {
+            let obsolete = match object.kind {
+                ObjectKind::ForeignKey => true,
+                ObjectKind::Check => declared.reconcile_checks_on.contains(&object.parent.as_str()),
+                _ => false,
+            };
+            obsolete && !wanted.contains_key(*object)
+        })
         .filter_map(|(object, held)| held.removed.as_deref().map(|statement| (object, statement)))
         .collect::<BTreeMap<_, _>>();
     let mut added = Vec::new();
@@ -189,17 +209,17 @@ async fn repair(connection: &mut PgConnection, declared: &SchemaObjects<'_>, sta
     }
 }
 
-async fn declared_objects(connection: &mut PgConnection, declared: &SchemaObjects<'_>, statements: &[Statement<'_>]) -> Result<BTreeMap<Object, Definition>, sqlx::Error> {
+async fn declared_objects(connection: &mut PgConnection, declared: &SchemaObjects<'_>, statements: &[Statement]) -> Result<BTreeMap<Object, Definition>, sqlx::Error> {
     let mut scratch = connection.begin().await?;
     let set_aside = sqlx::query_scalar("SELECT format('ALTER SCHEMA %I RENAME TO %I', $1::text, left($1::text, 52) || '_' || pg_backend_pid())").bind(declared.name);
     execute_formatted(&mut scratch, set_aside).await?;
-    declared.create(&mut scratch).await?;
+    declared.create(&mut scratch, statements).await?;
     let objects = live_objects(&mut scratch, declared.name, statements).await?;
     scratch.rollback().await?;
     Ok(objects)
 }
 
-async fn live_objects(connection: &mut PgConnection, schema: &str, statements: &[Statement<'_>]) -> Result<BTreeMap<Object, Definition>, sqlx::Error> {
+async fn live_objects(connection: &mut PgConnection, schema: &str, statements: &[Statement]) -> Result<BTreeMap<Object, Definition>, sqlx::Error> {
     #[derive(FromRow)]
     struct Row {
         #[sqlx(flatten)]
@@ -207,8 +227,8 @@ async fn live_objects(connection: &mut PgConnection, schema: &str, statements: &
         #[sqlx(flatten)]
         definition: Definition,
     }
-    let names = statements.iter().map(|statement| statement.name).collect::<Vec<_>>();
-    let rows = sqlx::query_as::<_, Row>(include_str!("objects.sql")).bind(schema).bind(names).fetch_all(connection).await?;
+    let names = |kind| statements.iter().filter(|statement| statement.kind == kind).map(|statement| statement.name.as_str()).collect::<Vec<_>>();
+    let rows = sqlx::query_as::<_, Row>(include_str!("objects.sql")).bind(schema).bind(names(ObjectKind::Table)).bind(names(ObjectKind::Type)).fetch_all(connection).await?;
     Ok(rows.into_iter().map(|Row { object, definition }| (object, definition)).collect())
 }
 
@@ -228,11 +248,7 @@ impl Server<'_> {
         self.endpoints.with_session(database, async |connection| Ok(execute_formatted(connection, grant).await?)).await?;
         let endpoints = Endpoints { administrator: owner, superuser: false, password, ..self.endpoints };
         let attempt = async || {
-            let session = endpoints.with_session(database, async |connection| {
-                execute(connection, &format!("SET lock_timeout = {}", super::milliseconds(declared.lock_timeout))).await?;
-                reconcile(connection, declared).await
-            });
-            session.await
+            endpoints.with_session(database, async |connection| reconcile(connection, declared).await.map(drop)).await
         };
         let is_blocked = |failure: &PostgresError| failure.query().and_then(sqlx::Error::as_database_error).and_then(sqlx::error::DatabaseError::code).as_deref() == Some("55P03");
         attempt.retry(ExponentialBuilder::default().with_jitter()).when(is_blocked).await

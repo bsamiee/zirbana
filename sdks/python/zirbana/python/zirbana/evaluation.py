@@ -18,24 +18,20 @@ if __name__ == "__main__":
     root = Path.cwd()
     module = sys.modules[definition.stem] = types.ModuleType(definition.stem)
     module.__file__ = str(definition.resolve())
+    export = "project"
     try:
         exec(compile(definition.read_bytes(), module.__file__, "exec"), vars(module))
-        declared = {id(value): (name, value) for name in tuple(vars(module)) if isinstance(value := getattr(module, name), _values.Declared)}
+        project = getattr(module, export) if export in vars(module) else None
     except Exception as error:
         sys.stdout.flush()
         writers = error.__traceback__ and error.__traceback__.tb_next
         sys.excepthook(type(error), error.with_traceback(writers), writers)
         sys.exit(1)
     sys.stdout.flush()
-    match tuple(declared.values()):
-        case [(_, backend)]:
-            pass
-        case []:
-            sys.exit(f"`{definition}` declares no backend: no module-level value is one `backend(...)` returned")
-        case held:
-            sys.exit(f"`{definition}` declares {len(held)} backends, {', '.join(f'`{name}`' for name, _ in held)}, where a definition declares one")
+    if not isinstance(project, _values.Declared):
+        sys.exit(f"`{definition}` must export `{export}` as a value returned by `backend(...)`")
     try:
-        document, sites = _values.serialize(backend, root)
+        document, sites = _values.serialize(project, root)
         texts = {"document.json": json.dumps(document, allow_nan=False), "positions.json": json.dumps(sites)}
     except (RecursionError, TypeError, ValueError) as error:
         sys.exit(f"`{definition}` declares a backend JSON cannot hold: {error}")

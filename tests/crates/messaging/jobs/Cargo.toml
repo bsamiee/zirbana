@@ -2,7 +2,6 @@
 name = "zirbana-jobs-tests"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.100"
 description = "Delivery contract shared by the memory and PostgreSQL stores"
 publish = false
 

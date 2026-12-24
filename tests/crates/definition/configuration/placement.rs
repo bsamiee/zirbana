@@ -67,7 +67,7 @@ async fn generated(root: &Path, source: Value) -> Result<(PathBuf, String), Fail
 #[case::explicit_file_imports_generated_module(
     &[
         ("apps/portfolio/tsconfig.worker.json", r#"{ "compilerOptions": { "rootDir": "worker", "allowImportingTsExtensions": true }, "files": ["worker/main.ts"], "exclude": ["worker/zirbana"] }"#),
-        ("apps/portfolio/worker/main.ts", "import { fixtures } from './zirbana/resources.ts'; export const job: 'queue' = fixtures.jobs.request;"),
+        ("apps/portfolio/worker/main.ts", "import { fixtures } from './zirbana/resources.ts'; export const db = fixtures.db.request.postgres;"),
     ],
     "worker", Some("tsconfig.worker.json")
 )]
@@ -170,17 +170,17 @@ async fn python_places_resources_inside_the_backend_package(#[case] pyproject: &
     })?;
     let (path, source) = generated(&root, json!({"python": {"folder": API}})).await?;
     let imports = Path::new(API).join(import_root);
-    let expected = imports.join(package.replace('.', "/")).join("zirbana/__init__.py");
+    let expected = imports.join(package.replace('.', "/")).join("app_resources/__init__.py");
     assert_eq!(path, expected, "{pyproject}");
     let path = root.join(path);
     fs_err::create_dir_all(path.with_file_name(""))?;
     fs_err::write(path, source)?;
     let read = Command::new("python3")
         .args(["-I", "-B", "-c"])
-        .arg(format!("import sys; sys.path.insert(0, sys.argv[1]); from {package}.zirbana import fixtures; print(fixtures.jobs.request)"))
+        .arg(format!("import json, sys; sys.path.insert(0, sys.argv[1]); from {package}.app_resources import fixtures; print(json.loads(fixtures.db.request)['postgres']['extensions'][0])"))
         .arg(root.join(imports))
         .output()?;
-    assert_eq!((read.status.code(), read.stdout.as_slice()), (Some(0), b"\"queue\"\n".as_slice()), "{pyproject}: {}", String::from_utf8_lossy(&read.stderr));
+    assert_eq!((read.status.code(), read.stdout.as_slice()), (Some(0), b"vector\n".as_slice()), "{pyproject}: {}", String::from_utf8_lossy(&read.stderr));
     Ok(())
 }
 

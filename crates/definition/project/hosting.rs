@@ -372,7 +372,7 @@ pub(crate) fn check_local(instances: &[Instance], apps: &[App]) -> Vec<Refusal> 
 }
 
 fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, name: &Name) -> bool {
-    apps.into_iter().flat_map(|app| app.needs.values()).any(|request| request.queue_role().is_some() && shared(request) == Some(name))
+    apps.into_iter().flat_map(|app| app.resources.values()).any(|request| request.queue_role().is_some() && shared(request) == Some(name))
 }
 
 fn served(at: &Site, instances: &[Instance], refusal: impl Fn(&Consumer) -> Option<String>) -> Vec<Refusal> {

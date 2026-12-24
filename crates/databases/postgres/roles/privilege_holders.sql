@@ -1,5 +1,5 @@
 select r.rolname::text from pg_catalog.pg_roles r cross join pg_catalog.pg_namespace n
-where n.nspname = $1 and not r.rolsuper and r.rolname not like 'pg\_%' escape '\'
+where n.nspname = $1 and not r.rolsuper and not pg_catalog.starts_with(r.rolname, 'pg_')
   and has_database_privilege(r.oid, current_database(), 'CONNECT') and has_schema_privilege(r.oid, n.oid, 'USAGE')
   and not exists (
       select from pg_catalog.pg_class c cross join unnest($2::text[]) privilege

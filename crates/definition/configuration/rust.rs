@@ -2,254 +2,87 @@ use genco::lang::rust;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase};
+use itertools::Itertools;
 use zirbana::app::App;
-use zirbana::resource::connection::{self, Connection, Encoding};
+use zirbana::resource::connection::{Connection, Encoding};
 
-use crate::variables::{RESOURCES_HEADING, SettingBinding, Variables, fixture, form, formatted, malformed, record, records, unread, unset};
+use crate::location::Library;
+use crate::variables::{RESOURCES_HEADING, Typed, Variables, formatted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Field {
-    doc: String,
     name: String,
-    typed: rust::Tokens,
-    built: rust::Tokens,
-    hidden: bool,
-}
-
-struct Reading {
-    name: String,
+    typed: String,
     read: rust::Tokens,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn found(readings: &[Reading], fields: &[Field]) -> rust::Tokens {
-    let names = readings.iter().map(|reading| reading.name.as_str()).collect::<Vec<_>>();
-    let single = readings.len() == 1;
+fn record(name: &str, prefix: &str, fields: &[Field]) -> rust::Tokens {
     quote! {
-        $(if !readings.is_empty() =>
-            let ($(for name in &names join (, ) => $(*name))$(if single => ,)) = (
-                $(for reading in readings => $(&reading.read),$['\r'])
-            );$['\r'])
-        Some(Self $(if fields.is_empty() { {} } else {
-            {
-                $(for field in fields => $(&field.name): $(&field.built),$['\r'])
-            }
-        }))
-    }
-}
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $name {
+            $(for field in fields join ($['\r']) => pub $(&field.name): $(&field.typed),)
+        }
 
-fn structure(doc: &str, name: &str, fields: &[Field]) -> rust::Tokens {
-    let hidden = fields.iter().any(|field| field.hidden);
-    let shown = fields.iter().filter(|field| !field.hidden);
-    quote! {
-        $doc
-        #[derive($(if !hidden => Debug,$[' '])Clone, PartialEq, Eq)]
-        pub struct $name $(if fields.is_empty() { {} } else {
-            {
-                $(for field in fields => $(&field.doc)$['\r']pub $(&field.name): $(&field.typed),$['\r'])
-            }
-        })
-        $(if hidden =>
-            $['\n']
-            impl fmt::Debug for $name {
-                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.debug_struct($(quoted(name)))$(for field in shown => .field($(quoted(&field.name)), &self.$(&field.name))).finish_non_exhaustive()
-                }
-            }
-        )
-    }
-}
-
-#[expect(clippy::literal_string_with_formatting_args, reason = "Each such literal is a `format!` call of the module this writes, which genco prints as its tokens")]
-pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
-    fn declared(name: &str, need: &Connection<'_>) -> rust::Tokens {
-        let read = need.fields.iter().map(|&connection::Field { property, encoding, confidential, .. }| {
-            let field = AsSnakeCase(property.to_string()).to_string();
-            let (typed, reading) = match encoding {
-                Encoding::Text | Encoding::Store => (quote!(String), quote!(read.text($(&field)))),
-                Encoding::Port => (quote!(NonZero<u16>), quote!(read.port($(&field)))),
-                Encoding::Flag => (quote!(bool), quote!(read.flag($(&field)))),
-            };
-            let held = Field { doc: format!("/// Property `{property}`."), name: field.clone(), typed, built: quote!($(&field)?), hidden: confidential };
-            (held, Reading { name: field, read: reading })
-        });
-        let (fields, readings): (Vec<_>, Vec<_>) = read.unzip();
-        let names = need.fields.iter().map(|field| quoted(field.property.to_string()));
-        let count = readings.len().to_string();
-        let role = need.request.queue_role().map(|role| quoted(role.to_string()));
-        quote! {
-            $(structure(&format!("/// What a key of `needs` requesting a share of `{}` gives.", need.kind), name, &fields))
-
-            impl $name {
-                $(if let Some(role) = role =>
-                    $("/// The part this application plays in this queue.")
-                    #[must_use]
-                    pub const fn role(&self) -> &'static str {
-                        $role
-                    }
-                    $['\n']
-                )
-                $("/// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.")
-                $("///")
-                $("/// # Errors")
-                $("///")
-                $("/// [`Unset`] names every property `lookup` lacks or holds malformed.")
-                pub fn read(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-                    let mut read = Read { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
-                    let found = Self::of(&mut read, [$(for property in names join (, ) => $property)]);
-                    read.done(found)
-                }
-
-                fn of($(if readings.is_empty() { _read } else { read }): &mut Read<'_>, [$(for reading in &readings join (, ) => $(&reading.name))]: [&str; $count]) -> Option<Self> {
-                    $(found(&readings, &fields))
-                }
+        impl Value for $name {
+            fn read($(if fields.is_empty() { _ } else { variables }): &mut Variables<'_>, $prefix: &str) -> Option<Self> {
+                $(if !fields.is_empty() => let ($(for field in fields => $(&field.name),$[' '])) = ($(for field in fields => $(&field.read),$[' ']));$['\r'])
+                Some(Self { $(for field in fields join (, ) => $(&field.name): $(&field.name)?) })
             }
         }
     }
-    let name = app.id.name();
-    let ((mut entries, mut readings), fixtures): ((Vec<_>, Vec<_>), Vec<_>) = variables
-        .needs
-        .iter()
-        .map(|(key, need)| {
-            let typed = record(need);
-            let field = AsSnakeCase(key.as_ref()).to_string();
-            let read = quote!($(&typed)::of(read, [$(for read in &need.fields join (, ) => $(quoted(read.variable.to_string())))]));
-            let doc = format!("/// Key `{key}` of `needs`.");
-            let fixture = fixture(app, need).map(|request| {
-                let constant = AsShoutySnakeCase(key.as_ref()).to_string();
-                quote! {
-                    $(&doc)
-                    pub const $constant: super::Fixture<super::$(&typed)> = super::Fixture { request: $(quoted(request.to_string())), read: super::$(&typed)::read };
-                }
-            });
-            let held = Field { doc, name: field.clone(), typed: quote!($typed), built: quote!($(&field)?), hidden: false };
-            ((held, Reading { name: field, read }), fixture)
-        })
-        .unzip();
-    let fixtures = fixtures.into_iter().flatten().collect::<Vec<_>>();
-    let settings = variables.settings;
-    let used = variables.readers;
-    let set = settings.into_iter().map(|SettingBinding { key, variable, hidden }| {
-        let field = AsSnakeCase(key.as_ref()).to_string();
-        let held = Field { doc: format!("/// Setting `{key}`, read from `{variable}`."), name: field.clone(), typed: quote!(String), built: quote!($(&field)?), hidden };
-        (held, Reading { name: field, read: quote!(read.text($(quoted(variable.to_string())))) })
+}
+
+fn public(need: &Connection<'_>) -> Vec<Field> {
+    let fields = need.fields.iter().map(|field| {
+        let name = AsSnakeCase(field.property.to_string()).to_string();
+        let typed = match field.encoding {
+            Encoding::Text | Encoding::Store => "String",
+            Encoding::Port => "core::num::NonZero<u16>",
+            Encoding::Flag => "bool",
+        };
+        let read = quote!(variables.property(name, $(quoted(&name))));
+        Field { name, typed: typed.to_owned(), read }
     });
-    let (fields, values): (Vec<_>, Vec<_>) = set.unzip();
-    entries.extend(fields);
-    readings.extend(values);
-    let browser = matches!(app.source, zirbana::app::source::Source::Files(_));
-    let shown = |read: Encoding| malformed("{name}", "{text:?}", form(read).unwrap_or_default());
+    fields.collect()
+}
+
+pub(crate) fn render(app: &App, variables: &Variables<'_>, library: Library) -> String {
+    let name = app.id.name().as_ref();
+    let entries = variables
+        .entries()
+        .into_iter()
+        .map(|entry| {
+            let typed = match &entry.typed {
+                Typed::Text => "String".to_owned(),
+                Typed::Secret => "Secret".to_owned(),
+                Typed::Connection(record) => record.clone(),
+                Typed::Public(record) => format!("Public{record}"),
+            };
+            (AsShoutySnakeCase(entry.key.as_ref()).to_string(), typed, entry)
+        })
+        .collect::<Vec<_>>();
+    let shared = entries.iter().filter_map(|(_, typed, entry)| matches!(entry.typed, Typed::Connection(_)).then_some(typed.as_str()));
+    let imports = shared.chain(["Fault", "Resource", "Secret", "Unset", "Value", "Variables"]).sorted_unstable().dedup().format(", ").to_string();
+    let fields = entries.iter().map(|(constant, typed, entry)| Field { name: AsSnakeCase(entry.key.as_ref()).to_string(), typed: typed.clone(), read: quote!($constant.find(variables)) });
     let tokens: rust::Tokens = quote! {
         $(format!("// {RESOURCES_HEADING}"))
-        $(format!("//! What app `{name}` requested in its declaration, read from the variables the engine sets."))
-        #![allow(dead_code, reason = "an app reads the part of its requests it uses")]
-
-        use core::{error, fmt};
-        use std::env;
-        $(if used.contains(&Encoding::Port) => use core::num::NonZero;)
-        $(for (typed, need) in records(&variables.needs) => $['\n']$(declared(&typed, need)))
-
-        $(structure(&format!("/// What app `{name}` requested, one field per key of its `needs` and per setting."), "Resources", &entries))
-
-        impl Resources {
-            $("/// Reads the same named values from a caller-supplied source.")
-            pub fn read(lookup: impl Fn(&str) -> Result<String, env::VarError>) -> Result<Self, Unset> {
-                let mut read = Read { lookup: &lookup, faults: Vec::new() };
-                let found = Self::of(&mut read);
-                read.done(found)
-            }
-
-            fn of($(if readings.is_empty() { _read } else { read }): &mut Read<'_>) -> Option<Self> {
-                $(found(&readings, &entries))
-            }
-        }
-
-        $(if !browser =>
-            $(format!("/// Reads every variable of app `{name}` as it stands at this call."))
-            $("///")
-            $("/// # Errors")
-            $("///")
-            $("/// [`Unset`] names every variable missing or malformed.")
-            pub fn resources() -> Result<Resources, Unset> {
-                Resources::read(|name: &str| env::var(name))
-            }
-        )
-
-        $(format!("/// Each variable of app `{name}` missing or malformed, or each property a lookup lacks or holds malformed, printed as one sentence."))
-        pub struct Unset(Vec<String>);
-
-        impl fmt::Display for Unset {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, $(quoted(unread(name, "{}"))), self.0.join(", "))
-            }
-        }
-
-        $("/// Its sentence, which `main` returning it prints.")
-        impl fmt::Debug for Unset {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(self, f)
-            }
-        }
-
-        impl error::Error for Unset {}
-
-        $("/// A key's request in its document form, which a fixture of crate `zirbana` starts, and its record's `read`.")
-        pub struct Fixture<R> {
-            pub request: &'static str,
-            pub read: fn(&dyn Fn(&str) -> Option<String>) -> Result<R, Unset>,
-        }
-
-        $("/// A lookup of each value by its name, and each value it lacks or holds malformed, each read yielding its value or, with its fault kept, none.")
-        struct Read<'lookup> {
-            lookup: &'lookup dyn Fn(&str) -> Result<String, env::VarError>,
-            faults: Vec<String>,
-        }
-
-        impl Read<'_> {
-            $(if !used.is_empty() => fn text(&mut self, name: &str) -> Option<String> {
-                let fault = match (self.lookup)(name) {
-                    Ok(text) => return Some(text),
-                    Err(env::VarError::NotPresent) => format!($(quoted(unset("{name}")))),
-                    Err(env::VarError::NotUnicode(held)) => format!($(quoted(malformed("{name}", "{held:?}", "UTF-8 text")))),
-                };
-                self.faults.push(fault);
-                None
-            })
-
-            $(if used.contains(&Encoding::Port) => fn port(&mut self, name: &str) -> Option<NonZero<u16>> {
-                let text = self.text(name)?;
-                let port = Some(&text).filter(|text| !text.starts_with(['0', '+'])).and_then(|text| text.parse().ok());
-                port.or_else(|| {
-                    self.faults.push(format!($(quoted(shown(Encoding::Port)))));
-                    None
-                })
-            })
-
-            $(if used.contains(&Encoding::Flag) => fn flag(&mut self, name: &str) -> Option<bool> {
-                let text = self.text(name)?;
-                match text.as_str() {
-                    "true" => Some(true),
-                    "false" => Some(false),
-                    _ => {
-                        self.faults.push(format!($(quoted(shown(Encoding::Flag)))));
-                        None
-                    }
-                }
-            })
-
-            fn done<T>(self, found: Option<T>) -> Result<T, Unset> {
-                found.ok_or(Unset(self.faults))
-            }
-        }
-
-        $("/// One `Fixture` per key of `needs`.")
-        pub mod fixtures $(if fixtures.is_empty() { {} } else {
-            {
-                $(for fixture in fixtures => $fixture$['\r'])
-            }
+        #![allow(dead_code, unused_imports, reason = "an app reads the part of its resources it uses")]
+        $['\n']
+        $(match library {
+            Library::Referenced => pub use zirbana_resources::{$imports};,
+            Library::Embedded => $(zirbana_resources::SOURCE.trim_end()),
         })
+        $['\n']
+        $(for (constant, typed, entry) in &entries =>
+            pub const $constant: Resource<$typed> = Resource::new($(quoted(name)), $(quoted(entry.variable.as_ref())));$['\r']
+        )
+        pub const RESOURCES: Resource<Resources> = Resource::new($(quoted(name)), "ZIRBANA");
+        $['\n']
+        $(for (connection, need) in variables.public_records() => $(record(&format!("Public{connection}"), "name", &public(need)))$['\n'])
+        $(record("Resources", "_", &fields.collect::<Vec<_>>()))
     };
     formatted(&tokens)
 }

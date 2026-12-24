@@ -8,13 +8,14 @@ use itertools::Itertools;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use super::{GeneratedFile, Target, Toolchain, decode, run};
+use super::{GeneratedFile, Library, Target, Toolchain, decode, run};
 use crate::csharp;
 use crate::errors::{ProjectError, refused, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const FILE: &str = "zirbana/Zirbana.g.cs";
+const LIBRARY: &str = "Zirbana";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,6 +41,25 @@ struct Items {
     compile: Vec<CompileItem>,
     #[serde(default, rename = "MSBuildItemGlob")]
     globs: Vec<CompileGlob>,
+    #[serde(default, rename = "PackageReference")]
+    packages: Vec<Reference>,
+    #[serde(default, rename = "ProjectReference")]
+    projects: Vec<Reference>,
+}
+
+impl Items {
+    fn library(&self) -> Library {
+        let packaged = self.packages.iter().any(|package| package.identity.eq_ignore_ascii_case(LIBRARY));
+        let built = self.projects.iter().any(|project| project.filename.eq_ignore_ascii_case(LIBRARY));
+        if packaged || built { Library::Referenced } else { Library::Embedded }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Reference {
+    identity: String,
+    filename: String,
 }
 
 #[derive(Deserialize)]
@@ -80,7 +100,7 @@ pub(super) async fn locate(project: &Path, toolchain: Toolchain<'_>, slots: &Sem
     let evaluated = evaluate(None).await?;
     let frameworks = evaluated.properties.target_frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.target_framework.trim().is_empty());
     let evaluations = join_all(frameworks.unique().map(|name| evaluate(Some(name)))).await;
-    let mut namespaces = Vec::new();
+    let mut targets = Vec::new();
     for evaluation in evaluations.is_empty().then_some(Ok(evaluated)).into_iter().chain(evaluations) {
         let evaluation = evaluation?;
         compiles(&evaluation, folder, &path, actual.as_deref())
@@ -88,11 +108,12 @@ pub(super) async fn locate(project: &Path, toolchain: Toolchain<'_>, slots: &Sem
             .then_some(())
             .ok_or_else(|| refused(project, format_args!("excludes `{}` from C# compilation for {}", path.display(), evaluation.properties.target_framework)))?;
         let root = evaluation.properties.root_namespace.trim();
-        namespaces.push(csharp::namespace(if root.is_empty() { stem } else { root }));
+        targets.push((csharp::namespace(if root.is_empty() { stem } else { root }), evaluation.items.library()));
     }
-    match namespaces.iter().all_equal_value() {
-        Ok(namespace) => Ok(Some(GeneratedFile { path, target: Target::CSharp { namespace: namespace.clone() } })),
-        Err(_) => Err(refused(project, format_args!("produces different root namespaces: {}", namespaces.iter().format(", ")))),
+    let library = if targets.iter().all(|(_, library)| *library == Library::Referenced) { Library::Referenced } else { Library::Embedded };
+    match targets.iter().map(|(namespace, _)| namespace).all_equal_value() {
+        Ok(namespace) => Ok(Some(GeneratedFile { path, target: Target::CSharp { namespace: namespace.clone(), library } })),
+        Err(_) => Err(refused(project, format_args!("produces different root namespaces: {}", targets.iter().map(|(namespace, _)| namespace).format(", ")))),
     }
 }
 
@@ -109,7 +130,7 @@ async fn evaluate(folder: &Path, project: &Path, framework: Option<&str>, toolch
             "-verbosity:quiet",
             "-getProperty:RootNamespace,TargetFramework,TargetFrameworks",
             "-p:MSBuildProvideItemGlobs=Compile",
-            "-getItem:Compile,MSBuildItemGlob",
+            "-getItem:Compile,MSBuildItemGlob,PackageReference,ProjectReference",
         ])
         .args(framework.map(|framework| format!("-p:TargetFramework={framework}")));
     decode(&run(command, project, "MSBuild", toolchain, &[]).await?, project, "MSBuild")

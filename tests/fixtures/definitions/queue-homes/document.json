@@ -7,7 +7,7 @@
         {
             "id": "app:billing",
             "source": { "node": { "folder": "./apps/billing" } },
-            "needs": {
+            "resources": {
                 "ledger": { "postgres": {
                     "structure": "./sql/ledger",
                     "extensions": ["btree_gin", { "name": "vector", "version": "0.8.7" }],
@@ -22,7 +22,7 @@
         {
             "id": "app:shop",
             "source": { "node": { "folder": "./apps/shop", "env": { "MODE": "chosen", "DEFAULT_MODE": "other" } } },
-            "needs": { "db": { "postgres": {} }, "invoices": { "queue": { "name": "invoices" } } },
+            "resources": { "db": { "postgres": {} }, "invoices": { "queue": { "name": "invoices", "from": "db" } } },
             "settings": { "chosen": { "setting": "standard" }, "other": { "setting": "standard" } },
             "processes": { "web": { "port": 3000 } }
         }

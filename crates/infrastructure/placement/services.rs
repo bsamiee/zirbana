@@ -272,7 +272,7 @@ fn derived(category: ServiceKind, owner: Option<&Owner>) -> Result<Name, Invalid
     let service = crate::catalog::instance(category);
     let Some(owner) = owner else { return Ok(service) };
     let claim = match owner {
-        Owner::App { app, key } => format!("app-{}-{}", app.name(), key.as_ref().to_ascii_lowercase()),
+        Owner::App { app, key } => format!("app-{}-{}", app.name(), key.as_ref().replace('_', "-").to_ascii_lowercase()),
         Owner::Backend { name } => format!("shared-{name}"),
     };
     Name::derived(&service, &claim, (category == ServiceKind::RelationalDatabase).then_some(POOLER))
@@ -483,7 +483,11 @@ pub(crate) fn instances<'app>(
 #[must_use]
 pub fn resource_name(owner: &Owner, category: ServiceKind) -> String {
     let native_name = match owner {
-        Owner::App { app, key } => format!("{}{}{}", app.name(), interface(category).dot, key.as_ref().to_ascii_lowercase()),
+        Owner::App { app, key } => {
+            let separator = interface(category).dot;
+            let suffix = key.as_ref().replace('_', &separator.to_string()).to_ascii_lowercase();
+            format!("{}{separator}{suffix}", app.name())
+        }
         Owner::Backend { name } => name.to_string(),
     };
     match (category, native_name.strip_prefix("pg_")) {
@@ -505,7 +509,7 @@ fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject, 
     let conflicts = check_sharing(apps.iter().copied(), within);
     let needs = apps.iter().flat_map(|&app| {
         let replicas = if matches!(app.source, Source::Files(_)) { 0 } else { weight(app) };
-        app.needs.iter().map(move |(key, request)| (app, key, request, replicas))
+        app.resources.iter().map(move |(key, request)| (app, key, request, replicas))
     });
     let requesting = |app: &App, key: &Key| Owner::App { app: app.id.clone(), key: key.clone() };
     let postings = needs.clone().filter_map(|(app, key, request, replicas)| {

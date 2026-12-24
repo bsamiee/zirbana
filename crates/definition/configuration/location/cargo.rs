@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package};
 use itertools::Itertools;
 
-use super::{Toolchain, decode, run};
+use super::{Library, Toolchain, decode, run};
 use crate::errors::{ProjectError, refused, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MODULE: &str = "resources";
+const LIBRARY: &str = "zirbana-resources";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -18,7 +19,7 @@ const MODULE: &str = "resources";
 pub(super) struct Projects(BTreeMap<PathBuf, Package>);
 
 impl Projects {
-    pub(super) async fn locate(&mut self, folder: &Path, bin: Option<&str>, toolchain: Toolchain<'_>) -> Result<Option<PathBuf>, ProjectError> {
+    pub(super) async fn locate(&mut self, folder: &Path, bin: Option<&str>, toolchain: Toolchain<'_>) -> Result<Option<(PathBuf, Library)>, ProjectError> {
         let requested = folder.join("Cargo.toml");
         let manifest = match fs_err::tokio::canonicalize(&requested).await {
             Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
@@ -56,7 +57,14 @@ impl Projects {
         let module = fs_err::tokio::try_exists(&existing).await.map_err(unread(&existing))?.then(|| format!("its own module `{}`", existing.display()));
         match holder.or(module) {
             Some(holder) => Err(ProjectError::Taken { target: written, holder }),
-            None => Ok(Some(written)),
+            None => Ok(Some((written, library_of(package)))),
         }
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn library_of(package: &Package) -> Library {
+    let mut dependencies = package.dependencies.iter().filter(|dependency| dependency.name == LIBRARY && dependency.kind == DependencyKind::Normal);
+    dependencies.find(|dependency| dependency.rename.is_none() && dependency.target.is_none() && !dependency.optional).map_or(Library::Embedded, |_| Library::Referenced)
 }

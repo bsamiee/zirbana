@@ -128,7 +128,7 @@ fn validate_user(name: &str) -> Result<(), InvalidValue> {
 pub struct Key(String);
 
 fn validate_key(key: &str) -> Result<(), InvalidValue> {
-    const KEY: &str = "a key: an ASCII letter, then ASCII letters and digits, and no name an app file of any language reserves: `toJSON`, a keyword of Python or \
+    const KEY: &str = "a key: an ASCII letter, then ASCII letters, digits and single interior underscores, and no name an app file of any language reserves: `toJSON`, a keyword of Python or \
         Rust, `str`, `field`, or a member or record of C#'s `Resources`";
     const SNAKE: &[&str] = &[
         "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate", "do", "dyn", "else", "enum", "extern", "false", "field", "final", "fn", "for", "gen", "if", "impl",
@@ -148,19 +148,18 @@ fn validate_key(key: &str) -> Result<(), InvalidValue> {
         "MemberwiseClone",
         "PrintMembers",
         "ReferenceEquals",
+        "ResourceValues",
         "Resources",
         "ToString",
     ];
     let is_available = || {
         let (snake, camel) = (AsSnakeCase(key).to_string(), AsUpperCamelCase(key).to_string());
         let is_keyword = [PYTHON_KEYWORDS, SNAKE].iter().any(|words| words.binary_search(&snake.as_str()).is_ok());
-        let is_record = camel.strip_suffix("Values").is_some_and(|stem| ServiceKind::VARIANTS.iter().any(|category| stem.starts_with(&AsUpperCamelCase(category.to_string()).to_string())));
+        let is_record = camel.strip_suffix("Connection").is_some_and(|stem| ServiceKind::VARIANTS.iter().any(|category| stem.starts_with(&AsUpperCamelCase(category.to_string()).to_string())));
         key != "toJSON" && !is_keyword && !is_record && MEMBERS.binary_search(&camel.as_str()).is_err()
     };
-    match key.as_bytes() {
-        [first, rest @ ..] if first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric) && is_available() => Ok(()),
-        [] | [_, ..] => Err(InvalidValue::new(KEY, key)),
-    }
+    let words = key.split('_').all(|word| !word.is_empty() && word.bytes().all(|part| part.is_ascii_alphanumeric()));
+    (key.starts_with(|letter: char| letter.is_ascii_alphabetic()) && words && is_available()).then_some(()).ok_or_else(|| InvalidValue::new(KEY, key))
 }
 
 #[nutype(
@@ -257,7 +256,7 @@ pub(crate) use text_schema;
 text_schema! {
     Name as "Name" { inline: true, "pattern": format!("^{}$", name_pattern()) },
     Domain as "Domain" { inline: true, "pattern": format!("^{}$", domain_pattern()) },
-    Key as "Key" { inline: true, "pattern": "^[A-Za-z][A-Za-z0-9]*$" },
+    Key as "Key" { inline: true, "pattern": "^[A-Za-z][A-Za-z0-9]*(_[A-Za-z0-9]+)*$" },
     VariableName as "VariableName" { inline: true, "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
     ContainerVariable as "ContainerVariable" { inline: true, "pattern": "^[^=\\u0000]+$" },
     Host as "Host" { inline: true },

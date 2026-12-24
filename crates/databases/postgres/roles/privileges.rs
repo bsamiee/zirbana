@@ -1,4 +1,6 @@
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use sqlx::postgres::PgArguments;
+use sqlx::query::QueryScalar;
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres};
 
 use super::RoleNames;
 use crate::connection::execute_formatted;
@@ -18,14 +20,16 @@ pub struct SchemaGrant<'schema> {
 }
 
 impl SchemaGrant<'_> {
-    pub async fn grant(&self, connection: &mut PgConnection, database: &str, role: &str) -> Result<(), sqlx::Error> { self.change(connection, database, role, "GRANT", "TO").await }
+    pub async fn grant(&self, connection: &mut PgConnection, database: &str, role: &str) -> Result<(), sqlx::Error> { self.change(connection, Some(database), role, "GRANT", "TO").await }
 
-    pub async fn revoke(&self, connection: &mut PgConnection, database: &str, role: &str) -> Result<(), sqlx::Error> { self.change(connection, database, role, "REVOKE", "FROM").await }
+    pub async fn revoke(&self, connection: &mut PgConnection, database: &str, role: &str) -> Result<(), sqlx::Error> { self.change(connection, Some(database), role, "REVOKE", "FROM").await }
 
-    async fn change(&self, connection: &mut PgConnection, database: &str, role: &str, verb: &str, relation: &str) -> Result<(), sqlx::Error> {
+    pub async fn revoke_in_schema(&self, connection: &mut PgConnection, role: &str) -> Result<(), sqlx::Error> { self.change(connection, None, role, "REVOKE", "FROM").await }
+
+    async fn change(&self, connection: &mut PgConnection, database: Option<&str>, role: &str, verb: &str, relation: &str) -> Result<(), sqlx::Error> {
         let statement = sqlx::query_scalar(
             "WITH objects(phrase) AS (
-                 SELECT format('CONNECT ON DATABASE %I', $1::text)
+                 SELECT format('CONNECT ON DATABASE %I', $1::text) WHERE $1::text IS NOT NULL
                  UNION ALL SELECT format('USAGE ON SCHEMA %I', $3::text)
                  UNION ALL SELECT format('%s ON ALL TABLES IN SCHEMA %I', string_agg(format('%I', lower(privilege)), ', '), $3::text)
                      FROM unnest($4::text[]) privilege HAVING count(*) > 0
@@ -52,6 +56,41 @@ impl SchemaGrant<'_> {
 
     pub async fn holders(&self, connection: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar(include_str!("privilege_holders.sql")).bind(self.schema).bind(self.tables).bind(self.sequences).bind(self.routines).fetch_all(connection).await
+    }
+
+    pub async fn has_excess_object_privileges(&self, connection: &mut PgConnection, role: &str) -> Result<bool, sqlx::Error> {
+        self.excess_object_privileges(role).fetch_optional(connection).await.map(|statements| statements.is_some())
+    }
+
+    pub async fn revoke_excess_object_privileges(&self, connection: &mut PgConnection, role: &str) -> Result<(), sqlx::Error> {
+        execute_formatted(connection, self.excess_object_privileges(role)).await
+    }
+
+    fn excess_object_privileges(&self, role: &str) -> QueryScalar<'_, Postgres, String, PgArguments> {
+        sqlx::query_scalar(
+            "WITH objects AS (
+                 SELECT 'pg_class'::regclass AS catalog, c.oid, c.relowner AS owner, c.relacl AS acl,
+                        CASE WHEN c.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS kind,
+                        CASE WHEN c.relkind = 'S' THEN $4::text[] ELSE $3::text[] END AS wanted
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+                 UNION ALL
+                 SELECT 'pg_proc'::regclass, p.oid, p.proowner, p.proacl, 'ROUTINE',
+                        CASE WHEN $5::text[] IS NULL OR p.proname = ANY($5::text[]) THEN ARRAY['EXECUTE'] ELSE ARRAY[]::text[] END
+                 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1
+             )
+             SELECT string_agg(format('REVOKE %s ON %s %s FROM %I GRANTED BY %I',
+                                      a.privilege_type, o.kind, (pg_identify_object(o.catalog, o.oid, 0)).identity,
+                                      r.rolname, pg_get_userbyid(a.grantor)), '; ')
+             FROM objects o CROSS JOIN LATERAL aclexplode(o.acl) a JOIN pg_roles r ON r.oid = a.grantee
+             WHERE r.rolname = $2 AND a.grantee <> o.owner AND a.privilege_type <> ALL(o.wanted)
+             HAVING count(*) > 0",
+        )
+        .bind(self.schema)
+        .bind(role.to_owned())
+        .bind(self.tables)
+        .bind(self.sequences)
+        .bind(self.routines)
     }
 
     pub async fn grantees(&self, connection: &mut PgConnection, owner: &str) -> Result<Vec<String>, sqlx::Error> {

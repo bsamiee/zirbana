@@ -20,9 +20,9 @@ use crate::Failure;
 fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
     decode(&format!(
         r#"{{"schema":"<version>","backend":"tools","apps":[
-        {{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"db":{{"postgres":{{}}}},"cache":"cache"}},
+        {{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"resources":{{"db":{{"postgres":{{}}}},"cache":"cache"}},
             "processes":{{"web":{{"port":3000}},"work":{{}}{more}}}}},
-        {{"id":"app:api","source":{{"node":{{"folder":"./apps/api"}}}},"needs":{{"cache":"cache"}},"processes":{{"web":{{"port":{api}}}}}}},
+        {{"id":"app:api","source":{{"node":{{"folder":"./apps/api"}}}},"resources":{{"cache":"cache"}},"processes":{{"web":{{"port":{api}}}}}}},
         {{"id":"app:docs","source":{{"node":{{"folder":"./apps/docs"}}}}}}]}}"#
     ))
 }

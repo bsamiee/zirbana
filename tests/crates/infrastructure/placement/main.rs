@@ -87,8 +87,8 @@ fn realized(text: &str) -> Result<Placement, Failure> {
     &[(None, &["portfolio.db"][..]), (None, &["resize.db"][..]), (Some("sessions"), &[][..])]
 )]
 fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated: &str, #[case] want: &[(Option<&str>, &[&str])]) -> Result<(), Failure> {
-    let needs = r#","needs":{"db":{"postgres":{}}}"#;
-    let text = document(&[app("portfolio", needs), app("resize", needs)], &format!("{ONE}{stated}"));
+    let resources = r#","resources":{"db":{"postgres":{}}}"#;
+    let text = document(&[app("portfolio", resources), app("resize", resources)], &format!("{ONE}{stated}"));
     let definition = decode(&text)?;
     let environment = definition.environments.first().ok_or(Failure::Environment)?;
     let placement = solved(&definition, environment, observed(environment))?;
@@ -139,8 +139,8 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
     &["`portfolio.db` <- `environment:production` instances[0].serves <- `environment:production` instances[1].serves"]
 )]
 fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    let needs = r#","needs":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#;
-    assert_refused(planned(&document(&[app("portfolio", needs)], &format!(r#"{ONE},"instances":[{stated}]"#)))?, want, stated);
+    let resources = r#","resources":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#;
+    assert_refused(planned(&document(&[app("portfolio", resources)], &format!(r#"{ONE},"instances":[{stated}]"#)))?, want, stated);
     Ok(())
 }
 
@@ -153,7 +153,7 @@ fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, 
 )]
 fn instance_major_and_move_reach_the_form_that_serves_it(#[case] major: u16, #[case] place: &str, #[case] want: fn() -> Result<Hosting, InvalidValue>) -> Result<(), Failure> {
     let text =
-        document(&[app("portfolio", r#","needs":{"db":{"postgres":{}}}"#)], &format!(r#"{ONE},"instances":[{{"service":"postgres","id":"instance:ledger","major":{major},"move":"logical"}}]{place}"#));
+        document(&[app("portfolio", r#","resources":{"db":{"postgres":{}}}"#)], &format!(r#"{ONE},"instances":[{{"service":"postgres","id":"instance:ledger","major":{major},"move":"logical"}}]{place}"#));
     let placement = realized(&text)?;
     let actual = placement
         .resources
@@ -178,11 +178,11 @@ fn instance_major_the_catalog_lacks_for_its_member_is_refused(#[case] part: &str
 }
 
 #[rstest]
-#[case::its_category_requested(r#","needs":{"files":{"bucket":{}}}"#, "", &["`environment:production` selfHosted[0]"])]
+#[case::its_category_requested(r#","resources":{"files":{"bucket":{}}}"#, "", &["`environment:production` selfHosted[0]"])]
 #[case::its_category_unrequested("", "", &["`environment:production` selfHosted[0]"])]
-#[case::a_place_row_holding_its_instance_on_a_machine_of_no_form(r#","needs":{"files":{"bucket":{}}}"#, r#","place":[{"workload":"bucket","on":"machine:web"}]"#, &["`portfolio.files`"])]
-fn member_a_provider_form_serves_in_place_of_is_refused_by_its_environment(#[case] needs: &str, #[case] place: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    let text = document(&[app("portfolio", needs)], &format!(r#"{ONE},"selfHosted":["rustfs"]{place}"#));
-    assert_refused(planned(&text)?, want, &format!("{needs}{place}"));
+#[case::a_place_row_holding_its_instance_on_a_machine_of_no_form(r#","resources":{"files":{"bucket":{}}}"#, r#","place":[{"workload":"bucket","on":"machine:web"}]"#, &["`portfolio.files`"])]
+fn member_a_provider_form_serves_in_place_of_is_refused_by_its_environment(#[case] resources: &str, #[case] place: &str, #[case] want: &[&str]) -> Result<(), Failure> {
+    let text = document(&[app("portfolio", resources)], &format!(r#"{ONE},"selfHosted":["rustfs"]{place}"#));
+    assert_refused(planned(&text)?, want, &format!("{resources}{place}"));
     Ok(())
 }

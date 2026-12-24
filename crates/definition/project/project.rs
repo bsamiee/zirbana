@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::app::{App, need};
+use crate::app::{App, resource};
 use crate::decoding::decode;
 use crate::environment::{Environment, Local};
 use crate::errors::{InvalidValue, Refusal, Site, Subject};
@@ -64,9 +64,11 @@ pub struct Document {
     pub local: Local = Local { .. },
     #[schemars(description = "Apps defined in this backend. Named environments run every app by default.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub apps: Vec<App> = Vec::new(),
     #[schemars(description = "Named deployment environments, such as staging and production.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub environments: Vec<Environment> = Vec::new(),
     #[schemars(description = "How a code host promotes revisions and manages previews for this backend.")]
     pub delivery: Option<Delivery> = None,
@@ -105,8 +107,8 @@ impl Document {
                 .chain(shared.map(move |(at, _)| Refusal { related: Box::new([stated.clone()]), ..at.key("backup").refuse("backups need a bucket apart from the backend's state") }))
         });
         let databases = app::declarations(&self.apps).flat_map(|(at, app)| {
-            app.needs.iter().filter_map(move |(key, request)| match request {
-                Request::Postgres(database) => Some((need(&at, app, key).keys(&["postgres", "settings"]), &database.settings)),
+            app.resources.iter().filter_map(move |(key, request)| match request {
+                Request::Postgres(database) => Some((resource(&at, app, key).keys(&["postgres", "settings"]), &database.settings)),
                 _ => None,
             })
         });

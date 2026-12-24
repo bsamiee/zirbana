@@ -9,8 +9,8 @@ use super::worker::{Failed, leased, on, stored};
 async fn a_declared_schema_repairs_drift_without_reissuing_jobs_or_deliveries() -> Result<(), Failed> {
     on("comparison", async |server| {
         stored(server, "schema", async |pool| {
-            let Definition { name, types, tables, indexes, routines, rows } = Schema::default().definition();
-            let declared = SchemaObjects { name: &name, types: &types, tables: &tables, indexes: &indexes, routines: &routines, rows: &rows, .. };
+            let Definition { name, objects, indexes, routines, rows } = Schema::default().definition();
+            let declared = SchemaObjects { name: &name, objects: &objects, indexes: &indexes, routines: &routines, rows: &rows, .. };
             let mut connection = pool.acquire().await?;
             reconcile(&mut connection, &declared).await?;
             sqlx::query(r#"SELECT jobs.send('uploads', '{"n":3}')"#).execute(pool).await?;

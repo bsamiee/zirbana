@@ -5,9 +5,9 @@
         {
             "id": "app:web",
             "source": { "node": { "folder": "./apps/web" } },
-            "needs": { "auth": { "identity": { "callback": "/auth/callback", "native": ["com.example.tally:/callback"] } } }
+            "resources": { "auth": { "identity": { "callback": "/auth/callback", "native": ["com.example.tally:/callback"] } } }
         },
-        { "id": "app:api", "source": { "python": { "folder": "./apps/api" } }, "needs": { "auth": { "identity": {} } } },
-        { "id": "app:docs", "source": { "files": { "folder": "./apps/docs/public" } }, "needs": { "auth": { "identity": { "callback": "/callback" } } } }
+        { "id": "app:api", "source": { "python": { "folder": "./apps/api" } }, "resources": { "auth": { "identity": {} } } },
+        { "id": "app:docs", "source": { "files": { "folder": "./apps/docs/public" } }, "resources": { "auth": { "identity": { "callback": "/callback" } } } }
     ]
 }

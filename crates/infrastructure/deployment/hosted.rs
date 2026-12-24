@@ -176,7 +176,26 @@ impl Change {
             (None, Some(server), _) if spec.matches_capacity(server) => OperationAction::Retain,
             (None, Some(_), _) => OperationAction::Resize,
         };
-        Ok(Self { intent: Request { configuration, owner, observed }, action, attempt: recorded })
+        let change = Self { intent: Request { configuration, owner, observed }, action, attempt: recorded };
+        change.require_offer(instance)?;
+        Ok(change)
+    }
+
+    fn require_offer(&self, instance: &Instance<InstancePlacement>) -> Result<(), DeploymentError> {
+        if self.action != OperationAction::Create || self.attempt.as_ref().is_some_and(|attempt| attempt.pending && attempt.dispatched) {
+            return Ok(());
+        }
+        let requested = instance.shares.iter().find_map(|share| match &share.kind {
+            ShareKind::Database { extensions, .. } => extensions.first().map(|extension| (&share.owner, extension)),
+            _ => None,
+        });
+        match requested {
+            Some((owner, extension)) => Err(refuse(instance.name(), format!(
+                "the DigitalOcean offer does not establish whether PostgreSQL {} supplies `{extension}` for {owner}. Use a server with a known extension catalog before ordering",
+                self.intent.configuration.major,
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn accepts(&self, current: &Self, resuming: bool) -> bool {
@@ -369,6 +388,7 @@ pub(crate) async fn reconcile(
         let apply = async {
             unsupported(instance).map_or(Ok(()), |reason| Err(refuse(name, reason)))?;
             let change = changes.get(name).ok_or_else(|| refuse(name, "the managed database has no reviewed operation"))?;
+            change.require_offer(instance)?;
             let configuration = &change.intent.configuration;
             let servers = configuration.client(accounts).await?;
             let managed = Cluster { name, configuration, servers: &servers };

@@ -140,8 +140,8 @@ impl fmt::Display for Application {
         if let Some(access) = self.access {
             writeln!(f, "  Up connects through {access}")?;
         }
-        for (key, need) in &self.needs {
-            write!(f, "  need {key} ({})", need.category)?;
+        for (key, need) in &self.resources {
+            write!(f, "  resource {key} ({})", need.category)?;
             if let Some(role) = &need.role {
                 write!(f, " as {role}")?;
             }

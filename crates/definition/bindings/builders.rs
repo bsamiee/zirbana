@@ -59,6 +59,7 @@ impl<'description> From<&'description str> for Module<'description> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ParameterKind<'description> {
     Name { word: &'description str, part: &'description str },
+    Declarations { word: &'description str, shape: &'description str },
     Argument,
     Option,
     Version,
@@ -117,6 +118,13 @@ impl<'description> Builder<'description> {
 
     pub(crate) fn options(&self) -> impl Iterator<Item = &Parameter<'description>> { self.parameters().iter().filter(|entry| matches!(entry.kind, ParameterKind::Option)) }
 
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = (&'description str, &'description str, &'description str)> {
+        self.parameters().iter().filter_map(|entry| match entry.kind {
+            ParameterKind::Declarations { word, shape } => Some((entry.key, word, shape)),
+            _ => None,
+        })
+    }
+
     pub(crate) fn naming(&self) -> Option<Naming<'_, 'description>> {
         self.parameters().iter().find_map(|entry| match entry.kind {
             ParameterKind::Name { word, part } => Some(Naming { entry, word, part }),
@@ -145,9 +153,11 @@ pub(crate) struct Uncalled<'read, 'description> {
     pub(crate) builder: &'read Builder<'description>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Attach<'description> {
     pub(crate) field: &'description str,
+    pub(crate) parent: &'description str,
+    pub(crate) implied: &'description str,
     pub(crate) shape: &'description str,
     pub(crate) row: &'description str,
     pub(crate) identity: &'description str,
@@ -205,7 +215,7 @@ pub struct Bindings<'description> {
     pub(crate) shapes: BTreeMap<&'description str, (Module<'description>, SchemaNode<'description>)>,
     pub(crate) modules: BTreeMap<Module<'description>, Vec<Builder<'description>>>,
     pub(crate) identities: BTreeMap<&'description str, Kind<'description>>,
-    pub(crate) attached: BTreeMap<&'description str, &'description str>,
+    pub(crate) attached: BTreeMap<&'description str, Attach<'description>>,
     pub(crate) narrowed: BTreeMap<&'description str, BTreeSet<BTreeSet<&'description str>>>,
     pub(crate) keys: BTreeMap<usize, (SchemaNode<'description>, Option<&'description str>)>,
 }
@@ -242,7 +252,7 @@ impl<'description> Bindings<'description> {
         let homes = grouped::<_, _, BTreeSet<_>>(built.iter().map(|(module, builder, _)| (builder.shape, [module.clone()])));
         let first = built.iter().map(|(module, ..)| module).min_by_key(|module| module.segments.len()).cloned();
         let keys = built.iter().rev().flat_map(|(_, _, served)| served.iter().map(|&Served { key, values, tag }| (key, (values.clone(), tag)))).collect();
-        let attached = built.iter().rev().flat_map(|(_, builder, _)| &builder.attached).map(|attach| (attach.shape, attach.row)).collect();
+        let attached = built.iter().rev().flat_map(|(_, builder, _)| &builder.attached).map(|&attach| (attach.shape, attach)).collect();
         let makers = built.iter().rev().filter_map(|(_, builder, _)| Some((builder.naming()?.word, builder.shape))).collect::<BTreeMap<_, _>>();
         let identities = scope.kinds.iter().filter_map(|(&name, &(word, _))| Some((name, Kind { word, shape: makers.get(word)? }))).collect::<BTreeMap<_, _>>();
         let modules = grouped::<_, _, Vec<_>>(built.into_iter().map(|(module, builder, _)| (module, [builder])));
@@ -334,8 +344,6 @@ impl<'description> Bindings<'description> {
     }
 }
 
-// --- [COMPILATION]
-
 struct Served<'shape, 'description> {
     key: usize,
     values: &'shape SchemaNode<'description>,
@@ -374,23 +382,34 @@ impl<'shape, 'description> Scope<'shape, 'description> {
         let arguments =
             positional.iter().map(|&wanted| record.get_key_value(wanted).map(|entry| (true, entry)).ok_or_else(|| refused(format!("takes `{wanted}` by position, and its shape holds no such field"))));
         let options = record.iter().filter(|(field, _)| !positional.contains(field)).map(|entry| Ok((false, entry)));
-        let fields = iter::chain(arguments, options).collect::<Result<Vec<_>, _>>()?;
-        let fields = fields.into_iter().map(|(argument, (&key, field))| {
+        let fields = iter::chain(arguments, options).map(|entry| {
+            let (argument, (&key, field)) = entry?;
             let kind = match (field.node.role.as_ref(), field.node.shape.named().and_then(|identity| self.kinds.get(identity))) {
                 (Some(Annotation::Identity), Some(&(word, part))) => ParameterKind::Name { word, part },
+                (Some(Annotation::Declarations), _) => self.declarations(&field.node).ok_or_else(|| refused(format!("`{key}` must be a list of named declarations")))?,
                 (Some(Annotation::Version), _) => ParameterKind::Version,
                 _ if argument => ParameterKind::Argument,
                 _ => ParameterKind::Option,
             };
-            Parameter { key, field: field.clone(), kind }
+            Ok(Parameter { key, field: field.clone(), kind })
         });
-        let made = Made::Record { tag, fields: fields.collect() };
+        let made = Made::Record { tag, fields: fields.collect::<Result<_, DeclarationError>>()? };
         let marks = record.iter().flat_map(|(&key, field)| self.marks((Some(Vec::new()), Vec::new(), vec![owner.unwrap_or(shape)]), Some(key), &field.node, false)).collect::<Vec<_>>();
         let (served, runs): (Vec<_>, Vec<_>) = marks.iter().filter_map(|mark| mark.serve(record)).map(|(served, run, steps)| (served, (run, [steps]))).unzip();
         let form = variant.then(|| node.clone());
         let mut built = builder(owner.or_else(|| (!variant).then_some(shape)), form, made, grouped(runs), Vec::new());
-        built.attached = built.naming().and_then(|naming| naming.entry.field.node.shape.named()).map_or_default(|identity| marks.iter().filter_map(|mark| self.attachment(identity, mark)).collect());
+        built.attached =
+            built.naming().and_then(|naming| naming.entry.field.node.shape.named()).map_or_default(|identity| marks.iter().filter_map(|mark| self.attachment(shape, identity, mark)).collect());
         Ok((built, served))
+    }
+
+    fn declarations(self, node: &SchemaNode<'description>) -> Option<ParameterKind<'description>> {
+        let SchemaType::List { item, .. } = &node.shape else { return None };
+        let shape = item.shape.named()?;
+        let fields = self.shapes.get(shape)?.shape.record()?;
+        let identity = fields.values().find(|field| matches!(field.node.role, Some(Annotation::Identity)))?;
+        let &(word, _) = self.kinds.get(identity.node.shape.named()?)?;
+        Some(ParameterKind::Declarations { word, shape })
     }
 
     fn placed(self, node: &'shape SchemaNode<'description>, variant: bool) -> Option<(Option<&'description str>, Option<&'description str>, &'shape BTreeMap<&'description str, Field<'description>>)> {
@@ -410,8 +429,11 @@ impl<'shape, 'description> Scope<'shape, 'description> {
         node: &'shape SchemaNode<'description>,
         variant: bool,
     ) -> Vec<Mark<'shape, 'description>> {
+        if matches!(node.role, Some(Annotation::Shared { .. })) {
+            return Vec::new();
+        }
         path.iter_mut().for_each(|steps| steps.extend(key.map(Some)));
-        let marked = key.filter(|_| matches!(node.role, Some(Annotation::Key { .. } | Annotation::Attach(_)))).map(|field| {
+        let marked = key.filter(|_| matches!(node.role, Some(Annotation::Key { .. } | Annotation::Attach { .. }))).map(|field| {
             let each = matches!((&node.role, &node.shape), (Some(Annotation::Key { .. }), SchemaType::Map(_))).then_some(None);
             Mark { field, path: path.as_ref().map(|path| iter::chain(path.iter().copied(), each).collect()), node, crossed: crossed.clone() }
         });
@@ -433,13 +455,13 @@ impl<'shape, 'description> Scope<'shape, 'description> {
         iter::chain(marked, inner).collect()
     }
 
-    fn attachment(self, identity: &str, mark: &Mark<'_, 'description>) -> Option<Attach<'description>> {
-        let Some(Annotation::Attach(reference)) = mark.node.role else { return None };
+    fn attachment(self, parent: &'description str, identity: &str, mark: &Mark<'_, 'description>) -> Option<Attach<'description>> {
+        let Some(Annotation::Attach { reference, implied }) = mark.node.role else { return None };
         let held = self.shapes.get(reference)?.shape.record()?;
         let own = held.iter().find_map(|(&key, field)| (field.node.shape.named() == Some(identity)).then_some(key))?;
         let name = held.keys().copied().find(|&key| key != own)?;
         let alone = mark.crossed.is_empty() && mark.path.as_deref() == Some(&[Some(mark.field)]);
-        alone.then_some(Attach { field: mark.field, shape: reference, row: mark.node.shape.map_value()?.shape.named()?, identity: own, name })
+        alone.then_some(Attach { field: mark.field, parent, implied, shape: reference, row: mark.node.shape.map_value()?.shape.named()?, identity: own, name })
     }
 }
 

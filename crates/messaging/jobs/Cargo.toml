@@ -2,7 +2,6 @@
 name = "zirbana-jobs"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.100"
 description = "Queues, durable workflows, schedules and streams over PostgreSQL or memory"
 keywords = ["jobs", "queues", "workflows", "postgres"]
 categories = ["asynchronous", "database"]
@@ -17,7 +16,8 @@ bench = false
 
 [features]
 bindings = ["dep:schemars"]
-postgres = ["dep:backon", "dep:jiff-sqlx", "dep:sqlx"]
+postgres = ["dep:backon", "dep:jiff-sqlx", "dep:sqlx", "dep:zirbana-postgres"]
+resources = ["postgres", "dep:zirbana-resources"]
 time-zones = ["jiff/tzdb-bundle-always"]
 
 [dependencies]
@@ -41,6 +41,8 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 uuid = { workspace = true, features = ["std", "v7"] }
+zirbana-postgres = { workspace = true, optional = true }
+zirbana-resources = { workspace = true, optional = true }
 
 [lints]
 workspace = true

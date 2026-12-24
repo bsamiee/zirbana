@@ -22,10 +22,9 @@ with recursive prerequisites(object, requirement) as (
                      format('CREATE EXTENSION %I WITH SCHEMA %I VERSION %L;', e.extname, n.nspname, e.extversion)) as sql
     from installed e join pg_namespace n on n.oid = e.extnamespace
     union all
-    select -1, 0, setting,
-           format('SET %I TO %L;', setting, current_setting(setting))
-    from unnest(ARRAY['extension_control_path', 'dynamic_library_path']) as names(setting)
-    where exists (select from installed)
+    select -1, 0, name, format('SET %I TO %L;', name, setting)
+    from pg_catalog.pg_settings
+    where name in ('extension_control_path', 'dynamic_library_path') and exists (select from installed)
     union all
     select 1, 0, n.nspname,
            case when n.nspowner = a.oid then format('ALTER SCHEMA %I OWNER TO %I;', n.nspname, a.name)

@@ -1,6 +1,6 @@
 """Values the generated builders return, and the document they serialize into."""
 
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import dataclass
@@ -8,7 +8,7 @@ from functools import reduce
 import os
 from pathlib import Path, PurePath
 import traceback
-from typing import Any, cast, Protocol, TypeIs
+from typing import Any, cast, Protocol
 
 # --- [VALUES] ---------------------------------------------------------------------------
 
@@ -26,11 +26,13 @@ class _Builder(Protocol):
 
 
 class _Written(dict[str, object]):
-    __slots__ = ("site",)
+    __slots__ = ("site", "target")
     site: tuple[str, int] | None
+    target: tuple[str, object] | None
 
     def __init__(self, record: Mapping[Any, object], /) -> None:
         super().__init__(record)
+        self.target = None
         frames = ((frame.f_code.co_filename, line) for frame, line in traceback.walk_stack(None))
         self.site = next(((file, line) for file, line in frames if Path(file).is_absolute() and not PurePath(file).is_relative_to(_OWN)), None)
 
@@ -105,11 +107,13 @@ def _listed(items: Sequence[str], /) -> str:
             return "".join(items)
 
 
-def written[V](value: V, kind: type[_Written] = _Written, /) -> V:
+def written[V](value: V, kind: type[_Written] = _Written, /, *, target: tuple[str, object] | None = None) -> V:
     """Hold the line that wrote a record or a word."""
     match value:
         case dict():
-            return cast("V", kind(value))
+            record = kind(value)
+            record.target = target
+            return cast("V", record)
         case str():
             return cast("V", _Word(value))
         case _:
@@ -123,6 +127,18 @@ def named(word: str, name: object, builder: str, part: str, /) -> str:
     return f"{word}:{name}"
 
 
+def compose(declarations: Sequence[object], fields: Mapping[str, str], builder: str, /) -> dict[str, list[_Written]]:
+    """Group declarations by the kind of their persistent identifier."""
+    groups = defaultdict[str, list[_Written]](list)
+    for declaration in declarations:
+        match declaration:
+            case {"id": str(identity)} if isinstance(declaration, _Written) and (field := fields.get(identity.partition(":")[0])) is not None:
+                groups[field].append(declaration)
+            case _:
+                raise _refused(builder, "declarations", _listed(tuple(fields)), declaration)
+    return groups
+
+
 def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], builder: str, field: str, /) -> frozendict[str, Row[R]]:
     """Attach to each row the reference its key gives it."""
     match rows:
@@ -132,13 +148,27 @@ def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], 
             raise _refused(builder, field, "a map of rows", rows)
 
 
+def _reference(value: _Written, /) -> object:
+    match value:
+        case Row():
+            return value.reference
+        case _Written(target=(field, implied)):
+            match value.get(field):
+                case Mapping() as rows if rows:
+                    match tuple(rows.values()):
+                        case [Row(reference=reference)]:
+                            return reference
+                        case _:
+                            raise TypeError(f"{value['id']} has multiple {field}. Choose {_listed(tuple(rows))}")
+                case _:
+                    return implied
+        case _:
+            return value
+
+
 def project[Wire](values: Mapping[str, Wire | Row[Wire]], /) -> Mapping[str, Wire]:
-    """Replace each attached row by its reference."""
-
-    def attached(value: Wire | Row[Wire]) -> TypeIs[Row[Wire]]:
-        return isinstance(value, Row)
-
-    return frozendict((key, value.reference if attached(value) else value) for key, value in values.items())
+    """Resolve a selected process or a single-process app to its reference."""
+    return frozendict((key, cast("Wire", _reference(value)) if isinstance(value, _Written) else value) for key, value in values.items())
 
 
 def refer(value: object, accepted: Accepted, builder: str, field: str, /) -> object:
@@ -146,8 +176,8 @@ def refer(value: object, accepted: Accepted, builder: str, field: str, /) -> obj
     match value:
         case [*items] if accepted.each is not None:
             return tuple(refer(item, accepted.each, builder, field) for item in items)
-        case Row() if accepted.rows:
-            return value.reference
+        case _Written() if accepted.rows and (isinstance(value, Row) or value.target is not None):
+            return _reference(value)
         case {"id": str(identity)} if isinstance(value, _Written) and any(identity.startswith(f"{kind}:") for kind in accepted.kinds):
             return identity
         case _ if (word := next((word for taken, word in accepted.builders if taken is value), None)) is not None:
@@ -160,16 +190,31 @@ def refer(value: object, accepted: Accepted, builder: str, field: str, /) -> obj
             raise _refused(builder, field, accepted.wanted, value)
 
 
+def shared[V](value: V, tag: str, omit: str, /) -> V:
+    """Keep the declaration site and shared fields when a reference crosses apps."""
+    if isinstance(value, _Written) and isinstance(fields := value.get(tag), Mapping) and omit in fields:
+        copied = copy.copy(value)
+        copied[tag] = {key: item for key, item in fields.items() if key != omit}
+        return copied
+    return value
+
+
 def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequence[str | None]], /) -> V:
     """Replace a value held under one key by that key at each path."""
-    owned = tuple((id(kept), key) for key, kept in (keys or {}).items() if isinstance(kept, _Written | _Word))
-    counted = Counter(holder for holder, _ in owned)
-    key_of = {holder: key for holder, key in owned if counted[holder] == 1}
+    names = defaultdict[int, list[str]](list)
+    for name, kept in (keys or {}).items():
+        names[id(kept)].append(name)
 
     def at(held: object, path: Sequence[str | None]) -> object:
         match path:
-            case []:
-                return key_of.get(id(held), held)
+            case [] if isinstance(held, _Written | _Word):
+                match names[id(held)]:
+                    case [name]:
+                        return name
+                    case []:
+                        raise TypeError("The referenced value must be declared on this app")
+                    case choices:
+                        raise TypeError(f"The referenced value has multiple names on this app. Specify {_listed(choices)}")
             case _ if not isinstance(held, Mapping):
                 return held
             case [None, *rest]:
@@ -213,4 +258,4 @@ def serialize(value: object, root: Path, /) -> tuple[object, list[_Position]]:
 
 # --- [EXPORTS] --------------------------------------------------------------------------
 
-__all__ = ["Accepted", "Declared", "Row", "attach", "keyed", "named", "project", "refer", "serialize", "written"]
+__all__ = ["Accepted", "Declared", "Row", "attach", "compose", "keyed", "named", "project", "refer", "serialize", "written"]

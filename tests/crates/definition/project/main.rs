@@ -121,12 +121,12 @@ fn refused_document_names_the_path_and_cause(#[case] document: &str, #[case] pat
 fn schema_preserves_app_local_references_for_declaration_hosts() {
     let schema = Document::schema();
     let shape = schema.as_value();
-    let need = json!({"key":{"field":"needs","tag":"postgres"}});
+    let binding = json!({"key":{"field":"resources","tag":"postgres"}});
     let roles = [
         ("/properties/schema/x-builder", json!("version")),
-        ("/$defs/App/properties/processes/x-builder", json!({"attach":"ProcessReference"})),
-        ("/$defs/Once/oneOf/1/oneOf/0/properties/seed/properties/database/x-builder", need.clone()),
-        ("/$defs/Stream/properties/from/x-builder", need),
+        ("/$defs/App/properties/processes/x-builder", json!({"attach":{"reference":"ProcessReference","implied":"web"}})),
+        ("/$defs/Once/oneOf/1/oneOf/0/properties/seed/properties/database/x-builder", binding.clone()),
+        ("/$defs/Stream/properties/from/x-builder", binding),
     ];
     assert_eq!(roles.iter().map(|(path, _)| (path, shape.pointer(path))).collect::<Vec<_>>(), roles.iter().map(|(path, role)| (path, Some(role))).collect::<Vec<_>>());
     let required = shape.pointer("/$defs/ProcessReference/required").and_then(Value::as_array).map(|fields| {
@@ -149,7 +149,7 @@ fn semantic_refusal_keeps_the_declaration_and_locates_independent_causes() -> Re
                 {"id":"daemon:sync","command":["sync"],"after":["daemon:vpn"]},
                 {"id":"daemon:loop","command":["loop"],"after":["daemon:loop"]}]},
         "apps":[{"id":"app:portal","source":{"files":{"folder":"public"}}},{"id":"app:portal","source":{"files":{"folder":"manual"}}},
-                {"id":"app:reader","source":{"node":{"folder":"reader"}},"needs":{"portal":{"app":"app:portal","process":"worker"}}}],
+                {"id":"app:reader","source":{"node":{"folder":"reader"}},"resources":{"portal":{"app":"app:portal","process":"worker"}}}],
         "environments":[{"id":"environment:production","apps":["app:portal","app:reader"],"machines":[{"id":"machine:edge","capacity":{"ssh":{"host":"10.0.0.7"}}}]}]}"#;
     let outcome = Document::decode(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes())?.compile();
     let Err(DocumentError::Rules { document, refusals }) = outcome else { return Err("the refused declaration compiled".into()) };

@@ -281,7 +281,7 @@ proptest! {
 fn a_file_server_publishes_no_password_and_refuses_a_secret_setting() -> Result<(), Box<dyn core::error::Error>> {
     let declared = |settings: &str| {
         let text = format!(
-            r#"{{"schema":"{}","backend":"tools","apps":[{{"id":"app:docs","source":{{"files":{{"folder":"public"}}}},"needs":{{"db":{{"postgres":{{}}}}}},"settings":{{{settings}}}}}]}}"#,
+            r#"{{"schema":"{}","backend":"tools","apps":[{{"id":"app:docs","source":{{"files":{{"folder":"public"}}}},"resources":{{"db":{{"postgres":{{}}}}}},"settings":{{{settings}}}}}]}}"#,
             env!("CARGO_PKG_VERSION")
         );
         read::<Document>(text.as_bytes())

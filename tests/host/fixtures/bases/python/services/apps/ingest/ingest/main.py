@@ -1,4 +1,4 @@
-from ingest.zirbana import proof
+from ingest.app_resources import proof
 from lib.word import word
 
 

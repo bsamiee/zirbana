@@ -37,11 +37,11 @@ fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":
 #[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: seven_days(), .. })))]
 #[case::bucket_of_no_option(r#"{"bucket":{}}"#, || Ok(Request::Bucket(Bucket { name: None, public: false, expire: None, lock: false })))]
 fn request_stating_none_of_its_options_takes_each_default(#[case] request: &str, #[case] want: fn() -> Result<Request, InvalidValue>) -> Result<(), Box<dyn core::error::Error>> {
-    let text = document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./web"}}}},"needs":{{"jobs":{request}}}}}]"#));
+    let text = document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./web"}}}},"resources":{{"jobs":{request}}}}}]"#));
     let document = decode(&text)?;
-    let needs = document.apps.iter().flat_map(|app| app.needs.iter().map(move |(key, need)| (app.id.name().as_ref(), key.as_ref(), need))).collect::<Vec<_>>();
+    let resources = document.apps.iter().flat_map(|app| app.resources.iter().map(move |(key, binding)| (app.id.name().as_ref(), key.as_ref(), binding))).collect::<Vec<_>>();
     let want = want()?;
-    assert_eq!(needs, vec![("portfolio", "jobs", &want)], "{request}");
+    assert_eq!(resources, vec![("portfolio", "jobs", &want)], "{request}");
     Ok(())
 }
 
@@ -50,7 +50,7 @@ const fn seven_days() -> Duration { Duration::from_secs(const { NonZero::new(604
 #[test]
 fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Result<(), Box<dyn core::error::Error>> {
     let text = document(
-        r#"[{"id":"app:portfolio","source":{"node":{"folder":"./web"}},"needs":{"ledger":{"postgres":{}}},
+        r#"[{"id":"app:portfolio","source":{"node":{"folder":"./web"}},"resources":{"ledger":{"postgres":{}}},
         "processes":{"work":{},"web":{"once":false,"port":8317},"publish":{"once":true},"initial":{"once":{"seed":{"database":"ledger"}}}}}]"#,
     );
     let project = project(&text)?;
@@ -93,26 +93,26 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
     "apps[0].source.image.reference",
     "`legacy@sha512:"
 )]
-#[case::word_of_a_request_of_fields(r#""source":{"node":{"folder":"./web"}},"needs":{"db":"postgres"}"#, "apps[0].needs.db", "invalid type: string \"postgres\"")]
-#[case::request_of_no_field_holding_fields(r#""source":{"node":{"folder":"./web"}},"needs":{"db":{"cache":{}}}"#, "apps[0].needs.db", "invalid type: map")]
-#[case::queue_stating_nothing(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue", "`{}` is not a queue")]
-#[case::queue_name_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"name":null}}}"#, "apps[0].needs.jobs.queue.name", "invalid type: null")]
-#[case::queue_retention_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"retention":null}}}"#, "apps[0].needs.jobs.queue.retention", "invalid type: null")]
-#[case::queue_database_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"retention":"1d","database":null}}}"#, "apps[0].needs.jobs.queue.database", "invalid type: null")]
-#[case::stream_explicit_null_publisher(r#""source":{"node":{"folder":"./web"}},"needs":{"events":{"stream":{"from":null}}}"#, "apps[0].needs.events.stream.from", "invalid type: null")]
+#[case::word_of_a_request_of_fields(r#""source":{"node":{"folder":"./web"}},"resources":{"db":"postgres"}"#, "apps[0].resources.db", "invalid type: string \"postgres\"")]
+#[case::request_of_no_field_holding_fields(r#""source":{"node":{"folder":"./web"}},"resources":{"db":{"cache":{}}}"#, "apps[0].resources.db", "invalid type: map")]
+#[case::queue_stating_nothing(r#""source":{"node":{"folder":"./web"}},"resources":{"jobs":{"queue":{}}}"#, "apps[0].resources.jobs.queue", "`{}` is not a queue")]
+#[case::queue_name_of_null(r#""source":{"node":{"folder":"./web"}},"resources":{"jobs":{"queue":{"name":null}}}"#, "apps[0].resources.jobs.queue.name", "invalid type: null")]
+#[case::queue_retention_of_null(r#""source":{"node":{"folder":"./web"}},"resources":{"jobs":{"queue":{"retention":null}}}"#, "apps[0].resources.jobs.queue.retention", "invalid type: null")]
+#[case::queue_database_of_null(r#""source":{"node":{"folder":"./web"}},"resources":{"jobs":{"queue":{"retention":"1d","database":null}}}"#, "apps[0].resources.jobs.queue.database", "invalid type: null")]
+#[case::stream_explicit_null_publisher(r#""source":{"node":{"folder":"./web"}},"resources":{"events":{"stream":{"from":null}}}"#, "apps[0].resources.events.stream.from", "invalid type: null")]
 #[case::identity_callback_query(
-    r#""source":{"files":{"folder":"./web"}},"needs":{"login":{"identity":{"callback":"/auth?source=guide"}}}"#,
-    "apps[0].needs.login.identity.callback",
+    r#""source":{"files":{"folder":"./web"}},"resources":{"login":{"identity":{"callback":"/auth?source=guide"}}}"#,
+    "apps[0].resources.login.identity.callback",
     "`/auth?source=guide` is not a route path from `/` without a query string"
 )]
 #[case::named_queue_stating_a_database(
-    r#""source":{"node":{"folder":"./web"}},"needs":{"uploads":{"queue":{"name":"uploads","database":"db"}}}"#,
-    "apps[0].needs.uploads.queue",
+    r#""source":{"node":{"folder":"./web"}},"resources":{"uploads":{"queue":{"name":"uploads","database":"db"}}}"#,
+    "apps[0].resources.uploads.queue",
     "the queue `uploads` takes its `database` from the app receiving it"
 )]
 #[case::receive_of_a_private_queue(
-    r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"receive":{"queue":{"queue":{"retention":"1d"}}}}}"#,
-    "apps[0].needs.jobs.receive.queue",
+    r#""source":{"node":{"folder":"./web"}},"resources":{"jobs":{"receive":{"queue":{"queue":{"retention":"1d"}}}}}"#,
+    "apps[0].resources.jobs.receive.queue",
     "missing field `name`"
 )]
 #[case::setting_of_no_default(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":"setting"}"#, "apps[0].settings.logLevel.setting", "invalid type: unit variant")]
@@ -164,9 +164,9 @@ fn name_a_bucket_and_a_queue_share_or_two_buckets_state_apart_is_refused_by_each
     let text = document(
         r#"[
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},
-         "needs":{"images":{"bucket":{"name":"images","public":true}},"invoices":{"bucket":{"name":"invoices","lock":true}},"uploads":{"bucket":{"name":"uploads"}}}},
+         "resources":{"images":{"bucket":{"name":"images","public":true}},"invoices":{"bucket":{"name":"invoices","lock":true}},"uploads":{"bucket":{"name":"uploads"}}}},
         {"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},
-         "needs":{"images":{"bucket":{"name":"images"}},"invoices":{"bucket":{"name":"invoices","lock":true}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}}
+         "resources":{"images":{"bucket":{"name":"images"}},"invoices":{"bucket":{"name":"invoices","lock":true}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}}
     ]"#,
     );
     let want = &["`resize.images` <- `portfolio.images`", "`resize.uploads` <- `portfolio.uploads`"];
@@ -181,15 +181,15 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), DocumentE
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}},
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/manual"}}},
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","STRIPE_KEY":"stripeKey","SOURCE":"eventsApp"}}},
-         "needs":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{"from":"cache"}},"cache":"cache","jobs":"queue",
+         "resources":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{"from":"cache"}},"cache":"cache","jobs":"queue",
                   "imports":{"queue":{"database":"warehouse"}},"uploads":{"queue":{"name":"uploads","retention":"3d","from":"db"}}},
          "settings":{"db":{"setting":"main"},"eventsApp":{"setting":"3d"},"Cache":{"setting":"on"},"stripeKey":"secret"},
          "processes":{"seed":{"once":{"seed":{"database":"cache"}},"keep":{"ready":"notify"}}}},
         {"id":"app:resize","source":{"files":{"folder":"dist","from":{"node":{"folder":"./apps/resize","env":{"SOURCE_DATE_EPOCH":"epoch"}}}}},
-         "needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}},"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}}},
+         "resources":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}},"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}}},
          "settings":{"epoch":{"setting":"0"}}},
         {"id":"app:tiler","source":{"rust":{"folder":"./apps/tiler"}},
-         "needs":{"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}},"orders":{"queue":{"name":"orders"}}}}
+         "resources":{"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}},"orders":{"queue":{"name":"orders"}}}}
     ]"#,
     );
     let want = &[
@@ -219,24 +219,24 @@ fn work_declarations_keep_each_publishing_and_receiving_database() -> Result<(),
     let apps = r#"[
         {"id":"app:pg-admin","source":{"files":{"folder":"./apps/pg-admin"}}},
         {"id":"app:pooled","source":{"node":{"folder":"./apps/pooled","env":{"API_URL":"apiUrl","source":"apiUrl","SOURCE_DATE":"apiUrl"}}},
-         "needs":{"db":{"postgres":{}},"events":{"stream":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"7d"}}}},"thumbs":{"queue":{"name":"thumbs","retention":"7d"}}},
+         "resources":{"db":{"postgres":{}},"events":{"stream":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"7d"}}}},"thumbs":{"queue":{"name":"thumbs","retention":"7d"}}},
          "settings":{"dbPool":{"setting":"8"},"uploadsUrl":{"setting":"<url>"},"apiUrl":{"setting":"<url>"}}},
         {"id":"app:resize","source":{"dotnet":{"project":"./apps/resize/Resize.csproj","env":{"API_URL":"apiUrl"}}},
-         "needs":{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"queue":{"name":"uploads","from":"warehouse"}},
+         "resources":{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"queue":{"name":"uploads","from":"warehouse"}},
                   "events":{"stream":{"from":"warehouse"}},"history":{"stream":{}},
                   "thumbs":{"receive":{"queue":{"queue":{"name":"thumbs","retention":"168h"}},"database":"ledger"}},"imports":{"queue":{"database":"warehouse"}}},
          "settings":{"dbUrl":{"setting":"<url>"},"db":{"setting":"main"},"apiUrl":{"setting":""}}},
         {"id":"app:docs","source":{"files":{"folder":"dist","from":{"python":{"folder":"./apps/docs","env":{"API_URL":"apiUrl"}}}}},
-         "needs":{"events":{"stream":{}},"outbox":{"queue":{"name":"uploads"}},"thumbs":{"queue":{"name":"thumbs","retention":"P7D"}}},"settings":{"apiUrl":{"setting":"<url>"}}}
+         "resources":{"events":{"stream":{}},"outbox":{"queue":{"name":"uploads"}},"thumbs":{"queue":{"name":"thumbs","retention":"P7D"}}},"settings":{"apiUrl":{"setting":"<url>"}}}
     ]"#;
     let document = decode(&document(apps))?;
     let assigned = document
         .apps
         .iter()
         .flat_map(|app| {
-            app.needs
+            app.resources
                 .iter()
-                .filter(|(_, need)| matches!(need, Request::Queue(_) | Request::Receive(_) | Request::Stream(_)))
+                .filter(|(_, binding)| matches!(binding, Request::Queue(_) | Request::Receive(_) | Request::Stream(_)))
                 .map(move |(key, _)| app.publishing_database(key).map(|home| (app.id.name().as_ref(), key.as_ref(), home.map(Key::as_ref))))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -266,10 +266,10 @@ fn process_requests_distinguish_nonserving_static_and_excluded_targets() -> Resu
         "apps":[
             {"id":"app:index","source":{"node":{"folder":"apps/index"}},"processes":{"api":{"port":8631},"task":{"once":true,"port":9631}}},
             {"id":"app:front","source":{"node":{"folder":"apps/front"}},"processes":{"api":{"port":8097}},
-             "needs":{"indexer":{"process":"api","app":"app:index"},"importer":{"app":"app:index","process":"task"},
+             "resources":{"indexer":{"process":"api","app":"app:index"},"importer":{"app":"app:index","process":"task"},
                       "unknownProcess":{"app":"app:index","process":"worker"},"unknownApp":{"app":"app:scanner","process":"api"}}},
         {"id":"app:guide","source":{"files":{"folder":"apps/guide"}},
-             "needs":{"backend":{"app":"app:index","process":"api"}}}
+             "resources":{"backend":{"app":"app:index","process":"api"}}}
         ],
         "environments":[{"id":"environment:preview","apps":["app:front"]},{"id":"environment:live","apps":["app:index","app:front"]}]
     }"#;

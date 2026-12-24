@@ -9763,6 +9763,7 @@ dependencies = [
  "zirbana",
  "zirbana-filesystem",
  "zirbana-placement",
+ "zirbana-resources",
 ]
 
 [[package]]
@@ -10009,6 +10010,8 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "uuid",
+ "zirbana-postgres",
+ "zirbana-resources",
 ]
 
 [[package]]

@@ -24,7 +24,7 @@ use crate::duration::PositiveDuration;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome};
 use crate::retry::RetryPolicy;
-use crate::schedule::{Cron, MissedTimes};
+use crate::schedule::{MissedTimes, Schedule};
 use crate::workflow::{Delivery, HandlerRequest, HandlerResponse, cancellation_reason};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -46,7 +46,7 @@ pub struct WorkerConfig {
     pub timeout: Option<PositiveDuration>,
     pub retry: RetryPolicy,
     pub version: Option<String>,
-    pub schedule: Option<Cron>,
+    pub schedule: Option<Schedule>,
     pub missed: MissedTimes,
     pub lease: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(30)).unwrap() },
     pub poll_interval: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },

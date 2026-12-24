@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::dependencies::{Dependency, ObjectKind};
@@ -74,12 +76,13 @@ pub struct SchemaPlan {
     pub schema: String,
     observed: NativePlan,
     pub(super) native: Vec<u8>,
+    pub(super) ignored_tables: Vec<String>,
 }
 
 impl SchemaPlan {
-    pub(super) fn decode(schema: String, native: Vec<u8>) -> Result<Option<Self>, serde_path_to_error::Error<serde_json::Error>> {
+    pub(super) fn decode(schema: String, native: Vec<u8>, ignored_tables: Vec<String>) -> Result<Option<Self>, serde_path_to_error::Error<serde_json::Error>> {
         let observed = crate::tools::decode(&native)?;
-        let plan = Self { schema, observed, native };
+        let plan = Self { schema, observed, native, ignored_tables };
         Ok((!plan.observed.hazards.is_empty() || plan.is_executable()).then_some(plan))
     }
 
@@ -103,6 +106,14 @@ impl SchemaPlan {
             Some((kind, hazard.path.as_str(), None))
         });
         steps.chain(hazards)
+    }
+
+    pub(super) fn removes_retained(&self, retained: &BTreeSet<String>) -> Option<&str> {
+        self.removed().find_map(|(kind, path, _)| match kind {
+            ObjectKind::Schema if !retained.is_empty() => Some(path),
+            ObjectKind::Relation if path.strip_prefix(self.schema.as_str()).and_then(|name| name.strip_prefix('.')).is_some_and(|name| retained.contains(name)) => Some(path),
+            _ => None,
+        })
     }
 
     pub(super) fn affected<'plan>(&'plan self, edge: &Dependency) -> Option<&'plan str> {

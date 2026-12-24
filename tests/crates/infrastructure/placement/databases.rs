@@ -47,22 +47,22 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
     let text = document([
         app(
             "api",
-            r#","needs":{"db":{"postgres":{}},"archive":{"postgres":{}},"uploads":{"queue":{"name":"uploads","retention":"3d","from":"db"}},
+            r#","resources":{"db":{"postgres":{}},"archive":{"postgres":{}},"uploads":{"queue":{"name":"uploads","retention":"3d","from":"db"}},
                 "transcoded":{"receive":{"queue":{"queue":{"name":"transcoded","retention":"1d"}},"database":"db"}},"events":{"stream":{"retention":"5d","from":"archive"}}}"#,
         ),
         app(
             "media",
-            r#","needs":{"uploads":{"receive":{"queue":{"queue":{"name":"uploads","retention":"3d"}}}},"transcoded":{"queue":{"name":"transcoded","retention":"1d"}},
+            r#","resources":{"uploads":{"receive":{"queue":{"queue":{"name":"uploads","retention":"3d"}}}},"transcoded":{"queue":{"name":"transcoded","retention":"1d"}},
                 "jobs":{"queue":{"retention":"2d"}}}"#,
         ),
         app(
             "billing",
-            r#","needs":{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"invoices":{"receive":{"queue":{"queue":{"name":"invoices"}},"database":"ledger"}},
+            r#","resources":{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"invoices":{"receive":{"queue":{"queue":{"name":"invoices"}},"database":"ledger"}},
                 "imports":{"queue":{"database":"warehouse","retention":"9d"}},"events":{"stream":{"retention":"8d"}}}"#,
         ),
-        app("shop", r#","needs":{"db":{"postgres":{}},"invoices":{"queue":{"name":"invoices"}},"events":{"stream":{"retention":"6d"}}}"#),
-        app("notify", r#","processes":{"web":{},"worker":{},"prepare":{"once":true},"publish":{"once":true}},"needs":{"invoices":{"queue":{"name":"invoices"}}}"#),
-        app("reports", r#","processes":{"web":{},"worker":{}},"needs":{"invoices":{"queue":{"name":"invoices"}}}"#),
+        app("shop", r#","resources":{"db":{"postgres":{}},"invoices":{"queue":{"name":"invoices"}},"events":{"stream":{"retention":"6d"}}}"#),
+        app("notify", r#","processes":{"web":{},"worker":{},"prepare":{"once":true},"publish":{"once":true}},"resources":{"invoices":{"queue":{"name":"invoices"}}}"#),
+        app("reports", r#","processes":{"web":{},"worker":{}},"resources":{"invoices":{"queue":{"name":"invoices"}}}"#),
     ]);
     let want = [
         database(of("api", "db")?, "api_db", [here(named("transcoded")?, "1d", [(of("media", "transcoded")?, 1)]), there(named("uploads")?, "media")], [])?,
@@ -180,7 +180,7 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
 )]
 fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<(String, String)>, #[case] refused: Vec<(String, String)>) -> Result<(), Failure> {
     let want = refused.iter().map(|(app, key)| format!("`{app}.{key}`")).collect::<Vec<_>>();
-    let text = document(apps.iter().map(|(name, needs)| app(name, &format!(r#","needs":{needs}"#))));
+    let text = document(apps.iter().map(|(name, resources)| app(name, &format!(r#","resources":{resources}"#))));
     let outcome = checked(&text)?.and_then(|document| resolved(&document, Os::Linux));
     assert_refused(outcome, &want.iter().map(String::as_str).collect::<Vec<_>>(), "PostgreSQL database and sender role limits");
     Ok(())
@@ -215,7 +215,7 @@ fn database_structure_resolves_from_its_app_or_definition_and_keeps_settings(
     #[case] extensions: Vec<Extension>,
     #[case] structure: Option<(&str, Vec<SchemaRisk>, &str)>,
 ) -> Result<(), Failure> {
-    let text = document([format!(r#"{{"id":"app:portfolio","source":{source},"needs":{{"db":{{"postgres":{{"settings":{{"statement_timeout":"3s","jit":false}}{postgres}}}}}}}}}"#)]);
+    let text = document([format!(r#"{{"id":"app:portfolio","source":{source},"resources":{{"db":{{"postgres":{{"settings":{{"statement_timeout":"3s","jit":false}}{postgres}}}}}}}}}"#)]);
     let structure = structure
         .map(|(folder, allow, lock_timeout)| Ok::<_, Failure>(Structure { folder: Folder::try_from(PathBuf::from(folder))?, allow: allow.into_iter().collect(), lock_timeout: lock_timeout.parse()? }));
     let structure = structure.transpose()?;

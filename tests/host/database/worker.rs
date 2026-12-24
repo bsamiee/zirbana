@@ -111,7 +111,7 @@ impl Served {
             let location = QueueLocation::Local { retention, senders: senders.iter().map(|&sender| sender.to_owned()).collect() };
             QueueDefinition { name: name.to_owned(), stream, location }
         });
-        let remote = remote.iter().map(|&(name, app, stream)| QueueDefinition { name: name.to_owned(), stream, location: QueueLocation::Remote { app: app.to_owned() } });
+        let remote = remote.iter().map(|&(name, app, stream)| QueueDefinition { name: name.to_owned(), stream, location: QueueLocation::Remote { app: app.to_owned(), senders: Vec::new() } });
         for queue in local.chain(remote) {
             schema.define(&pool, &queue).await?;
         }
@@ -437,8 +437,9 @@ async fn a_send_wakes_the_relay_and_the_workers_of_its_queue_alone() -> Result<(
         other.listen(&channel).await?;
         let shutdown = CancellationToken::new();
         let relay = OutboxRelay::new(source, Schema::default());
-        let targets = [OutboxRelay::new(target, Schema::default())];
+        let targets = [OutboxRelay::new(target, Schema::default()).destination([UPLOADS.name])];
         let sending = async {
+            let _stopped = shutdown.clone().drop_guard();
             for number in 1..=3 {
                 time::sleep(Duration::from_secs(2)).await;
                 sqlx::query("SELECT jobs.send('uploads', json_build_object('n', $1))").bind(number).execute(&api).await?;
@@ -446,7 +447,6 @@ async fn a_send_wakes_the_relay_and_the_workers_of_its_queue_alone() -> Result<(
                 assert_eq!(received.decode::<Numbered>()?.number, i64::from(number), "an idle relay and an idle worker take the send without a poll");
                 completed(&worker, &received, Outcome::Completed).await?;
             }
-            shutdown.cancel();
             Ok::<_, Failed>(())
         };
         let (relayed, sent) = tokio::join!(relay.run(&targets, shutdown.clone()), sending);
@@ -985,8 +985,9 @@ async fn a_queue_defined_after_its_messages_receives_them_at_once() -> Result<()
         sqlx::query("SELECT jobs.send('uploads', '{\"n\":1}')").execute(&api).await?;
         let [source, target] = [&api, &media].map(|pool| OutboxRelay::new(PgConnectOptions::clone(&pool.connect_options()), Schema::default()));
         let shutdown = CancellationToken::new();
-        let targets = [target];
+        let targets = [target.destination([UPLOADS.name])];
         let defining = async {
+            let _stopped = shutdown.clone().drop_guard();
             time::sleep(Duration::from_secs(3)).await;
             let location = QueueLocation::Local { retention: UPLOADS.retention, senders: Vec::new() };
             Schema::default().define(&media, &QueueDefinition { name: UPLOADS.name.to_owned(), stream: None, location }).await?;
@@ -997,7 +998,6 @@ async fn a_queue_defined_after_its_messages_receives_them_at_once() -> Result<()
                 Ok::<_, Failed>(())
             })
             .await;
-            shutdown.cancel();
             received?
         };
         let (relayed, received) = tokio::join!(source.run(&targets, shutdown.clone()), defining);

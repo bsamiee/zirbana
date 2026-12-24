@@ -59,7 +59,6 @@ pub struct PlanRequest<'request> {
 
 pub async fn plan<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_, T>, request: PlanRequest<'_>) -> Result<Vec<SchemaPlan>, T::Failure> {
     let PlanRequest { owner, files, allowed_hazards, reserved_schemas, fence } = request;
-    let live = catalog(target, reserved_schemas).await?;
     prepare(target, scratch, owner).await?;
     let settings = MAINTENANCE_SETTINGS.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect::<Vec<_>>();
     let sql = transaction(files, fence)?;
@@ -68,7 +67,14 @@ pub async fn plan<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_,
     let refusals = [("reserved", &desired.reserved), ("unsupported", &desired.unsupported)].into_iter().filter(|(_, objects)| !objects.is_empty());
     let refusal = refusals.format_with(", ", |(kind, objects), out| out(&format_args!("declares {kind} {}", objects.iter().format(", ")))).to_string();
     refusal.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{}`", target.database), refusal))?;
-    write_settings(target.tools, reserved_schemas).await?;
+    let live = catalog(target, reserved_schemas).await?;
+    let retained = live.retained_tables.keys().filter(|schema| !desired.names.contains(*schema)).map(String::as_str).collect::<Vec<_>>();
+    if !retained.is_empty() {
+        let schemas = format!("schemas={}", serde_json::Value::from(retained));
+        scratch
+            .psql(br"SELECT format('CREATE SCHEMA IF NOT EXISTS %I', value) FROM jsonb_array_elements_text(:'schemas'::jsonb) \gexec", &["-v", &schemas])
+            .await?;
+    }
     let port = scratch.port.to_string();
     let options = [
         "--plan-db-state",
@@ -88,8 +94,10 @@ pub async fn plan<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_,
     ];
     let mut plans = BTreeMap::new();
     for name in live.names.union(&desired.names) {
+        let ignored_tables = live.ignored_tables(&desired, name);
+        write_settings(target.tools, reserved_schemas, &ignored_tables).await?;
         let native = target.pgschema("plan", name, &options, Some(scratch.password)).await?;
-        let plan = SchemaPlan::decode(name.clone(), native).map_err(|source| PostgresError::Decode { tool: "pgschema", source })?;
+        let plan = SchemaPlan::decode(name.clone(), native, ignored_tables).map_err(|source| PostgresError::Decode { tool: "pgschema", source })?;
         plans.extend(plan.map(|plan| (name.as_str(), plan)));
     }
     Ok(live.order(&desired, target.database, plans, allowed_hazards)?)
@@ -124,9 +132,12 @@ fn transaction(files: &[(PathBuf, Vec<u8>)], fence: &SecretString) -> Result<Vec
     Ok(format!("\\restrict {fence}\nBEGIN;\n{}\nCOMMIT;\n\\unrestrict {fence}\n", texts.join("\n")).into_bytes())
 }
 
-async fn write_settings<T: Tools>(tools: &T, reserved_schemas: &[&str]) -> Result<(), T::Failure> {
-    let schemas = serde_json::Value::from(reserved_schemas);
-    tools.write(PLANNER_SETTINGS, format!("[ignore]\nschemas = {schemas}\nprivileges = [\"*\"]\ndefault_privileges = [\"*\"]\n").as_bytes()).await
+async fn write_settings<T: Tools>(tools: &T, reserved_schemas: &[&str], ignored_tables: &[String]) -> Result<(), T::Failure> {
+    let literal = |name: &str| name.chars().flat_map(|ch| matches!(ch, '!' | '*' | '?' | '[' | ']' | '\\').then_some('\\').into_iter().chain([ch])).collect::<String>();
+    let schemas = serde_json::Value::from(reserved_schemas.iter().map(|name| literal(name)).collect::<Vec<_>>());
+    let tables = serde_json::Value::from(ignored_tables.iter().map(|name| literal(name)).collect::<Vec<_>>());
+    let text = format!("[ignore]\nschemas = {schemas}\ntables = {tables}\nprivileges = [\"*\"]\ndefault_privileges = [\"*\"]\n").replace('\u{7f}', "\\u007f");
+    tools.write(PLANNER_SETTINGS, text.as_bytes()).await
 }
 
 // --- [EXECUTION]
@@ -137,7 +148,7 @@ where T::Failure: core::error::Error + 'static {
     let wait = format!("{}ms", milliseconds(lock_timeout));
     for (index, plan) in executable().enumerate() {
         let applied = async {
-            write_settings(target.tools, reserved_schemas).await?;
+            write_settings(target.tools, reserved_schemas, &plan.ignored_tables).await?;
             target.tools.write(PLAN, &plan.native).await?;
             target.pgschema("apply", &plan.schema, &["--plan", PLAN, "--auto-approve", "--lock-timeout", &wait], None).await
         };

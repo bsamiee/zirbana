@@ -29,9 +29,15 @@ pub struct OutboxRelay {
     schema: Schema,
 }
 
+#[derive(Debug, Clone)]
+pub struct RelayDestination {
+    relay: OutboxRelay,
+    queues: BTreeSet<String>,
+}
+
 struct Destination<'target> {
-    target: &'target OutboxRelay,
-    queues: watch::Sender<BTreeSet<String>>,
+    target: &'target RelayDestination,
+    changed: watch::Sender<()>,
 }
 
 #[derive(Debug, FromRow)]
@@ -59,7 +65,18 @@ impl OutboxRelay {
     #[must_use]
     pub const fn new(options: PgConnectOptions, schema: Schema) -> Self { Self { options, schema } }
 
-    pub async fn run(&self, targets: &[Self], shutdown: CancellationToken) -> Result<(), JobsError> {
+    #[must_use]
+    pub fn destination(self, queues: impl IntoIterator<Item = impl Into<String>>) -> RelayDestination {
+        RelayDestination { relay: self, queues: queues.into_iter().map(Into::into).collect() }
+    }
+
+    pub async fn run(&self, targets: &[RelayDestination], shutdown: CancellationToken) -> Result<(), JobsError> {
+        {
+            let mut assigned = BTreeSet::new();
+            if let Some(queue) = targets.iter().flat_map(|target| &target.queues).find(|&queue| !assigned.insert(queue)) {
+                return Err(JobsError::DuplicateDestination { queue: queue.clone() });
+            }
+        }
         let mut delays = backoff();
         let serving = async {
             loop {
@@ -83,7 +100,7 @@ impl OutboxRelay {
         PgPoolOptions::new().max_connections(connections).acquire_timeout(REQUEST_LIMIT).connect_lazy_with(self.options.clone())
     }
 
-    async fn serve(&self, targets: &[Self]) -> Result<(), JobsError> {
+    async fn serve(&self, targets: &[RelayDestination]) -> Result<(), JobsError> {
         let mut listener = bounded(PgListener::connect_with(&self.pool(1))).await?;
         listener.eager_reconnect(false);
         let elect = sqlx::query_as::<_, (bool, String)>(self.schema.sql("SELECT pg_try_advisory_lock(hashtextextended('jobs.relay', 0)), jobs.channel(NULL)"));
@@ -92,8 +109,8 @@ impl OutboxRelay {
             return Ok(());
         }
         bounded(listener.listen(&channel)).await?;
-        let source = self.pool(targets.len().max(1));
-        let destinations = targets.iter().map(|target| Destination { target, queues: watch::Sender::default() }).collect::<Vec<_>>();
+        let destinations = targets.iter().filter(|target| !target.queues.is_empty()).map(|target| Destination { target, changed: watch::Sender::default() }).collect::<Vec<_>>();
+        let source = self.pool(destinations.len().max(1));
         let mut tasks = FuturesUnordered::<BoxFuture<'_, Result<!, JobsError>>>::new();
         tasks.push(self.advance(&mut listener, &destinations).boxed());
         tasks.push(self.drop_partitions().boxed());
@@ -132,7 +149,7 @@ impl OutboxRelay {
                 if sent.payload().is_empty() {
                     break;
                 }
-                destinations.iter().filter(|destination| destination.queues.borrow().contains(sent.payload())).for_each(|destination| destination.queues.send_modify(|_| {}));
+                destinations.iter().filter(|destination| destination.target.queues.contains(sent.payload())).for_each(|destination| destination.changed.send_modify(|()| {}));
             }
         }
     }
@@ -154,7 +171,7 @@ impl OutboxRelay {
     // --- [DESTINATIONS]
 
     async fn deliver(&self, source: &PgPool, destination: &Destination<'_>) -> ! {
-        let (database, target) = (self.options.get_database(), destination.target.options.get_database());
+        let (database, target) = (self.options.get_database(), destination.target.relay.options.get_database());
         let mut delays = backoff();
         loop {
             let started = Instant::now();
@@ -169,21 +186,25 @@ impl OutboxRelay {
         }
     }
 
-    async fn follow(&self, source: &PgPool, Destination { target, queues }: &Destination<'_>) -> Result<!, JobsError> {
-        let schema = &target.schema;
-        let mut target = bounded(PgListener::connect_with(&target.pool(1))).await?;
+    async fn follow(&self, source: &PgPool, Destination { target, changed }: &Destination<'_>) -> Result<!, JobsError> {
+        let schema = &target.relay.schema;
+        let selected = target.queues.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut target = bounded(PgListener::connect_with(&target.relay.pool(1))).await?;
         target.eager_reconnect(false);
         let defined = bounded(sqlx::query_scalar::<_, String>(schema.sql("SELECT jobs.channel('')")).fetch_one(&mut target)).await?;
         bounded(target.listen(&defined)).await?;
-        let mut sends = queues.subscribe();
+        let mut sends = changed.subscribe();
         let mut upkeep = Instant::now();
         loop {
-            let local = sqlx::query_as::<_, (Box<RawValue>, Vec<String>)>(schema.sql("SELECT jobs.local_queues(), ARRAY(SELECT name FROM jobs.queue WHERE remote_app IS NULL)"));
-            let (local, names) = bounded(local.fetch_one(&mut target)).await?;
-            queues.send_if_modified(|known| {
-                *known = names.into_iter().collect();
-                false
-            });
+            let local = sqlx::query_scalar::<_, Box<RawValue>>(schema.sql(
+                "WITH observed AS MATERIALIZED (SELECT jobs.local_queues() AS state)
+                 SELECT json_build_object(
+                         'queues', ARRAY(SELECT name FROM json_array_elements_text(observed.state->'queues') AS candidate(name)
+                                         WHERE name = ANY($1::text[])),
+                         'positions', observed.state->'positions')
+                 FROM observed",
+            ));
+            let local = bounded(local.bind(selected.as_slice()).fetch_one(&mut target)).await?;
             if Instant::now() >= upkeep {
                 let relayed = sqlx::query_as::<_, (Uuid, Box<RawValue>)>(self.schema.sql("SELECT origin, jobs.relayed_positions($1::json) FROM jobs.installation"));
                 let (origin, relayed) = bounded(relayed.bind(local.get()).fetch_one(source)).await?;

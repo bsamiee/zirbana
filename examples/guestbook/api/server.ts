@@ -1,18 +1,18 @@
 import { createServer, type IncomingMessage } from 'node:http';
 import { text } from 'node:stream/consumers';
 import postgres from 'postgres';
-import { resources } from './zirbana/resources.ts';
+import { getDb } from './zirbana/resources.ts';
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const sql = postgres(resources().db.poolUrl);
+const sql = postgres(getDb().poolUrl);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 const entries = (search: string) => sql`
     SELECT id, message FROM entries
     WHERE message ILIKE ${`%${search}%`}
-    ORDER BY id DESC LIMIT 50
+    ORDER BY ${search ? sql`similarity(message, ${search}) DESC,` : sql``} id DESC LIMIT 50
 `;
 
 const sign = async (request: IncomingMessage) =>

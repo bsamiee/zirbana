@@ -177,8 +177,8 @@ pub const fn shared(request: &Request) -> Option<&Name> {
 }
 
 pub(crate) const fn database_reference() -> Annotation<'static> {
-    _ = core::mem::offset_of!(crate::app::App, needs);
-    Annotation::Key { field: stringify!(needs), tag: Some(RequestTag::Postgres.into_str()) }
+    _ = core::mem::offset_of!(crate::app::App, resources);
+    Annotation::Key { field: stringify!(resources), tag: Some(RequestTag::Postgres.into_str()) }
 }
 
 fn queue_without_options(schema: &mut Schema) {

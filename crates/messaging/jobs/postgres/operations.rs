@@ -1,7 +1,8 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use jiff::SignedDuration;
+use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use sqlx::postgres::PgBindIterExt;
 use sqlx::types::Json;
@@ -14,7 +15,7 @@ use super::schema::Schema;
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
 use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, InitialPosition, JobStatus, NewJob, Replay, StreamOrigin, sender_context};
-use crate::statistics::Snapshot;
+use crate::statistics::{ConsumerGroup, Outbox, Queue, Snapshot};
 use crate::workflow::{HandlerRequest, HandlerResponse, SignalResult, idempotency_key};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -160,8 +161,24 @@ impl Schema {
     }
 
     pub async fn statistics(&self, executor: impl PgExecutor<'_>) -> Result<Snapshot, JobsError> {
-        let Json(snapshot) = sqlx::query_scalar(self.sql(include_str!("statistics.sql"))).fetch_one(executor).await?;
-        Ok(snapshot)
+        #[derive(Deserialize)]
+        struct Sample<Row> {
+            #[serde(flatten)]
+            row: Row,
+            age_micros: Option<i128>,
+        }
+
+        let sample = sqlx::query_as::<_, (jiff_sqlx::Timestamp, Json<Vec<Sample<Queue>>>, Json<Vec<ConsumerGroup>>, Json<Vec<Sample<Outbox>>>)>(
+            self.sql(include_str!("statistics.sql")),
+        );
+        let (at, Json(queues), Json(consumer_groups), Json(outboxes)) = sample.fetch_one(executor).await?;
+        let duration = |micros: Option<i128>| micros.map(SignedDuration::from_micros_i128);
+        Ok(Snapshot {
+            at: at.to_jiff(),
+            queues: queues.into_iter().map(|Sample { row, age_micros }| Queue { oldest_ready: duration(age_micros), ..row }).collect(),
+            consumer_groups,
+            outboxes: outboxes.into_iter().map(|Sample { row, age_micros }| Outbox { oldest_pending: duration(age_micros), ..row }).collect(),
+        })
     }
 
     // --- [CONFLICTS]

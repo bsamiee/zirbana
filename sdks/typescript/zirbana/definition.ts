@@ -1,6 +1,6 @@
-// --- [DECLARATIONS] -------------------------------------------------------------------
+// --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {attach, distinct, keyed, named, project, refer, reference, version, written} from "#/values";
+import {attach, compose, distinct, keyed, named, project, refer, reference, shared, version, written} from "#/values";
 
 /** Existing bucket located by name in the provider account. */
 export type AccountBucket = {
@@ -39,10 +39,10 @@ export type AddressSource = {
 export type App = {
     /** Unique app name within the backend. The serialized ID starts with `app:`. */
     readonly id: `app:${string}`;
-    /** Resource and process requests keyed by the names the app uses to access them. */
-    readonly needs?: { readonly [key: string]: Request };
-    /** Processes keyed by name. Use a process reference in placement and route definitions. */
+    /** Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process. */
     readonly processes?: { readonly [key: string]: Process };
+    /** Resource and process requests keyed by the names the app uses to access them. */
+    readonly resources?: { readonly [key: string]: Request };
     /** Application settings keyed by name. Plain values can be overridden per environment. */
     readonly settings?: { readonly [key: string]: Setting };
     /** Application build input, static files, or prebuilt image. */
@@ -1294,7 +1294,7 @@ export type VirtualNetwork = {
     /** Nonoverlapping IPv4 or IPv6 CIDR blocks for the network. */
     readonly blocks: readonly [IpNet, ...ReadonlyArray<IpNet>];
     readonly name: string;
-    /** CIDR ranges allowed to reach SSH on a new AWS, Azure, or Google Cloud network. Defaults to the computer running apply. */
+    /** Source CIDRs for public SSH on a virtual network this environment creates. Defaults to the caller's address when a machine exposes SSH. */
     readonly operators?: ReadonlyArray<IpNet>;
     /** Other networks in this environment to peer with. Declare each peering once. */
     readonly peers?: ReadonlyArray<string>;
@@ -1359,24 +1359,26 @@ export function adoptAddress(id: string): {
     return written({ adoptAddress: { id: id } });
 }
 
+export type AppDeclaration<_Processes extends Readonly<Record<string, Process>> | undefined = undefined> = Omit<App, "processes"> & (_Processes extends Readonly<Record<string, object>> ? { readonly processes: import("#/values").Attached<_Processes, ProcessReference> } : Pick<App, "processes">) & { readonly [reference]: ProcessReference };
+
 /**
  * Deployable application with a source, processes, resource requests, and settings.
  *
  * @param name Unique app name within the backend. The serialized ID starts with `app:`.
  * @param source Application build input, static files, or prebuilt image.
  */
-export function app<_Processes extends Readonly<Record<string, Process>> | undefined = undefined>(name: string, source: Source, options?: Omit<App, "id" | "source" | "needs" | "processes"> & {
-    /** Resource and process requests keyed by the names the app uses to access them. */
-    readonly needs?: { readonly [key: string]: Request | (Process & { readonly [reference]: ProcessReference }) };
-    /** Processes keyed by name. Use a process reference in placement and route definitions. */
+export function app<_Processes extends Readonly<Record<string, Process>> | undefined = undefined>(name: string, source: Source, options?: Omit<App, "id" | "source" | "processes" | "resources"> & {
+    /** Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process. */
     readonly processes?: _Processes;
-}): Omit<App, "processes"> & (_Processes extends Readonly<Record<string, object>> ? { readonly processes: import("#/values").Attached<_Processes, ProcessReference> } : Pick<App, "processes">);
-export function app(name: string, source: Source, options: Omit<App, "id" | "source" | "needs"> & {
     /** Resource and process requests keyed by the names the app uses to access them. */
-    readonly needs?: { readonly [key: string]: Request | (Process & { readonly [reference]: ProcessReference }) };
+    readonly resources?: { readonly [key: string]: Request | ((Process | App) & { readonly [reference]: ProcessReference }) };
+}): AppDeclaration<_Processes>;
+export function app(name: string, source: Source, options: Omit<App, "id" | "source" | "resources"> & {
+    /** Resource and process requests keyed by the names the app uses to access them. */
+    readonly resources?: { readonly [key: string]: Request | ((Process | App) & { readonly [reference]: ProcessReference }) };
 } = {}): App {
-    const { needs: _0, processes: _1, ..._options } = options;
-    return written({ ..._options, id: named("app", name, "app", "name"), source: keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { needs: keyed(project(_0), options.needs, [[null, "stream", "from"], [null, "queue", "database"], [null, "queue", "from"], [null, "receive", "database"], [null, "receive", "queue", "queue", "database"], [null, "receive", "queue", "queue", "from"]]) }), ...(_1 !== undefined && { processes: attach(keyed(_1, options.needs, [[null, "once", "seed", "database"]]), (key): ProcessReference => ({ app: named("app", name, "app", "name"), process: key }), "app", "processes") }) });
+    const { processes: _0, resources: _1, ..._options } = options;
+    return written({ ..._options, id: named("app", name, "app", "name"), source: keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { processes: attach(keyed(_0, options.resources, [[null, "once", "seed", "database"]]), (key): ProcessReference => ({ app: named("app", name, "app", "name"), process: key }), "app", "processes") }), ...(_1 !== undefined && { resources: keyed(project(_1), options.resources, [[null, "stream", "from"], [null, "queue", "database"], [null, "queue", "from"], [null, "receive", "database"]]) }) }, "processes", { app: named("app", name, "app", "name"), process: "web" });
 }
 
 /** @param scope Machine declaration identifying the disk's provider and location. Disk lifetime is independent of the machine. */
@@ -1533,24 +1535,30 @@ export function restoreDisk(snapshot: string, size: Size): {
     return written({ restoreDisk: { snapshot: snapshot, size: size } });
 }
 
+type BackendOptions = Omit<Document, "backend" | "apps" | "environments" | "schema">;
+
 /**
  * Backend definition containing apps, environments, and defaults shared across deployments.
  *
  * @param backend Backend name used to identify its deployments and resources.
  */
-export function backend(backend: string, options: Omit<Document, "backend" | "schema"> = {}): Document {
+export function backend(backend: string, ...declarations: (App | Environment)[] | [...(App | Environment)[], options: BackendOptions]): Document {
+    const options = compose<BackendOptions>(declarations, { app: "apps", environment: "environments" }, "backend");
     return written({ ...options, backend: backend, schema: version });
 }
+
+type EnvironmentOptions = Omit<Environment, "id" | "apps" | "containers" | "daemons" | "instances" | "machines"> & {
+    /** Nonempty list of apps to run in this environment. Omit to run every app in the backend. */
+    readonly apps?: readonly [App, ...ReadonlyArray<App>] | null;
+};
 
 /**
  * Deployment environment with its own machines, services, application settings, and routes.
  *
  * @param name Environment name. The serialized ID starts with `environment:`. `local` is reserved for development.
  */
-export function environment(name: string, options: Omit<Environment, "id" | "apps"> & {
-    /** Nonempty list of apps to run in this environment. Omit to run every app in the backend. */
-    readonly apps?: readonly [App, ...ReadonlyArray<App>] | null;
-} = {}): Environment {
+export function environment(name: string, ...declarations: (Container | Daemon | Instance | Machine)[] | [...(Container | Daemon | Instance | Machine)[], options: EnvironmentOptions]): Environment {
+    const options = compose<EnvironmentOptions>(declarations, { container: "containers", daemon: "daemons", instance: "instances", machine: "machines" }, "environment");
     const { apps: _0, ..._options } = options;
     return written({ ..._options, id: named("environment", name, "environment", "name"), ...(_0 !== undefined && { apps: _0 === null ? null : refer<readonly [`app:${string}`, ...ReadonlyArray<`app:${string}`>]>(_0, { each: { kinds: ["app"] } }, "environment", "apps") }) });
 }
@@ -1616,6 +1624,14 @@ export function stable(): "stable" {
     return "stable";
 }
 
+type LocalOptions = Omit<Local, "containers" | "daemons" | "instances">;
+
+/** Development configuration for the computer running the engine. */
+export function local(...declarations: (Container | Daemon | Instance)[] | [...(Container | Daemon | Instance)[], options: LocalOptions]): Local {
+    const options = compose<LocalOptions>(declarations, { container: "containers", daemon: "daemons", instance: "instances" }, "local");
+    return written({ ...options });
+}
+
 /**
  * Machine available for deployment in an environment.
  *
@@ -1645,7 +1661,7 @@ export function override(app: App, values: { readonly [key: string]: string }): 
  *
  * @param workload Process, container, daemon, named instance, or resource category to place.
  */
-export function place(workload: Process & { readonly [reference]: ProcessReference } | Container | Daemon | Instance | typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, options: Omit<Place, "workload" | "on"> & {
+export function place(workload: (Process | App) & { readonly [reference]: ProcessReference } | Container | Daemon | Instance | typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, options: Omit<Place, "workload" | "on"> & {
     /** Eligible machines or a hosted service in the same category. Omit to use the configured hosted service or all machines in the environment. */
     readonly on?: Machine | readonly [Machine, ...ReadonlyArray<Machine>] | HostedService | null;
 } = {}): Place {
@@ -1693,7 +1709,7 @@ export function kv(): "kv" {
 /** Append-only event stream with configurable retention. */
 export function stream(options: Omit<Stream, "from"> & {
     /** PostgreSQL request for transactional publishing through its outbox. Omit to use the app's sole PostgreSQL request when one exists. */
-    readonly from?: {
+    readonly from?: string | {
         readonly postgres: Postgres;
     };
 } = {}): {
@@ -1704,11 +1720,11 @@ export function stream(options: Omit<Stream, "from"> & {
 
 type QueueOptions = Omit<Queue, "name" | "database" | "from"> & {
     /** PostgreSQL request used by a private queue. For a named queue, configure the receiving database on `receive`. */
-    readonly database?: {
+    readonly database?: string | {
         readonly postgres: Postgres;
     };
     /** PostgreSQL request for transactional sending. Specify it when the sending app has more than one PostgreSQL request. The receiver chooses its database separately. */
-    readonly from?: {
+    readonly from?: string | {
         readonly postgres: Postgres;
     };
 };
@@ -1743,13 +1759,13 @@ export function receive(queue: {
     readonly queue: Queue & Required<Pick<Queue, "name">>;
 }, options: {
     /** This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request. */
-    readonly database?: {
+    readonly database?: string | {
         readonly postgres: Postgres;
     } | null;
 } = {}): {
     readonly receive: Receive;
 } {
-    return written({ receive: { ...options, queue: queue } });
+    return written({ receive: { ...options, queue: shared(queue, "queue", "from") } });
 }
 
 /** Access to the environment's identity provider. An app can validate tokens and register a client for sign-in. */
@@ -1772,7 +1788,7 @@ export function retireMachine(machine: Machine, capacity: Capacity, providerId: 
  *
  * @param target Process, container, or identity endpoint that receives matching requests.
  */
-export function route(target: Process & { readonly [reference]: ProcessReference } | Container | typeof identity, options: Omit<Route, "target"> = {}): Route {
+export function route(target: (Process | App) & { readonly [reference]: ProcessReference } | Container | typeof identity, options: Omit<Route, "target"> = {}): Route {
     return written({ ...options, target: refer<ProcessReference | `container:${string}` | "identity">(target, { kinds: ["container"], rows: true, builders: [[identity, "identity"]] }, "route", "target") });
 }
 

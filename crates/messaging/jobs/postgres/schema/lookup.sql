@@ -13,7 +13,7 @@ create or replace function jobs.authorize_send(name text) returns jobs.queue lan
 declare
     named jobs.queue;
 begin
-    select * into named from jobs.queue q where q.name = authorize_send.name for share;
+    select * into named from jobs.queue q where q.name = authorize_send.name for key share;
     if not found then
         raise exception 'queue or stream % is not known in this database', authorize_send.name using errcode = 'JB002';
     end if;
@@ -74,20 +74,28 @@ begin
         values (define_queue.name, define_queue.stream, coalesce(define_queue.retention, '7 days'), define_queue.senders, define_queue.remote_app)
         on conflict (name) do nothing;
     if not found then
-        select * into held from jobs.queue q where q.name = define_queue.name for no key update;
-        if (held.stream, held.remote_app) is distinct from (define_queue.stream, define_queue.remote_app)
-           and (held.pruned_through > held.receipts_pruned_through
-                or exists (select from jobs.job j where j.queue = held.name)
-                or exists (select from jobs.outbox o where o.queue = held.name)
-                or exists (select from jobs.inbox r where r.queue = held.name)
-                or exists (select from jobs.signal s where s.queue = held.name)
-                or exists (select from jobs.stream_buffer b where b.stream = held.name)
-                or exists (select from jobs.stream_record r where r.stream = held.name)
-                or exists (select from jobs.consumer_group g where g.stream = held.name)) then
-            raise exception 'queue or stream % cannot change kind or destination while it holds records', held.name using errcode = 'JB005';
+        select * into held from jobs.queue q where q.name = define_queue.name for update;
+        if (held.stream, held.remote_app) is distinct from (define_queue.stream, define_queue.remote_app) then
+            if held.pruned_through > held.receipts_pruned_through
+               or exists (select from jobs.job j where j.queue = held.name and (not held.retired or j.state <> 'done'))
+               or exists (select from jobs.outbox o where o.queue = held.name)
+               or exists (select from jobs.inbox r where r.queue = held.name)
+               or exists (select from jobs.signal s where s.queue = held.name)
+               or exists (select from jobs.stream_buffer b where b.stream = held.name)
+               or exists (select from jobs.stream_record r where r.stream = held.name)
+               or (not held.retired and (held.last_scheduled_at is not null
+                                        or exists (select from jobs.schedule s where s.queue = held.name)
+                                        or exists (select from jobs.stream s where s.name = held.name and s.next_position > 0)
+                                        or exists (select from jobs.consumer_group g where g.stream = held.name))) then
+                raise exception 'queue or stream % cannot change kind or destination while it holds records', held.name using errcode = 'JB005';
+            end if;
+            if held.retired then
+                delete from jobs.schedule s where s.queue = held.name;
+                held.last_scheduled_at := null;
+            end if;
         end if;
         update jobs.queue q set stream = define_queue.stream, retention = coalesce(define_queue.retention, q.retention), senders = define_queue.senders,
-                                remote_app = define_queue.remote_app, retired = false where q.name = held.name;
+                                remote_app = define_queue.remote_app, retired = false, last_scheduled_at = held.last_scheduled_at where q.name = held.name;
     end if;
     insert into jobs.stream (name, partition_size, max_bytes)
         select define_queue.name, define_queue.partition_size, define_queue.max_bytes where define_queue.stream and define_queue.remote_app is null

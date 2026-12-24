@@ -186,6 +186,8 @@ pub(crate) enum Internal {
     },
     #[command(about = "Hold a session for the caller's test runner until standard input closes and answer its fixture requests")]
     Hold,
+    #[command(about = "Deliver leased work and accept handler outcomes over standard streams")]
+    Work,
     #[command(about = "Wait until a started service answers its readiness check")]
     Ready {
         #[arg(help = "The service's name in its manager")]

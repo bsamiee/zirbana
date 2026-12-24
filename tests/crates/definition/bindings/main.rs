@@ -36,7 +36,7 @@ fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Box<dyn Error
         ("place({ port: 3000 }, { on: primary });", "TS2345"),
         ("route(shop.processes.absent);", "TS2339"),
         ("receive(queue());", "TS2345"),
-        ("receive(invoices, { database: invoices });", "TS2741"),
+        ("receive(invoices, { database: invoices });", "TS2322"),
         ("queue({ database: invoices });", "TS2769"),
         ("queue('invoices', { database: ledger });", "TS2322"),
     ];

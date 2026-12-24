@@ -18,6 +18,13 @@ pub struct Cron {
     dst: DstRule,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Schedule {
+    Unnamed(Cron),
+    Named { name: String, cron: Cron },
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
@@ -79,6 +86,31 @@ pub enum ScheduleError {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [OCCURRENCES]
+
+impl Schedule {
+    pub(crate) const fn cron(&self) -> &Cron {
+        match self {
+            Self::Unnamed(cron) | Self::Named { cron, .. } => cron,
+        }
+    }
+
+    pub(crate) fn name(&self) -> Option<&str> {
+        match self {
+            Self::Unnamed(_) => None,
+            Self::Named { name, .. } => Some(name),
+        }
+    }
+}
+
+impl From<Cron> for Schedule {
+    fn from(cron: Cron) -> Self { Self::Unnamed(cron) }
+}
+
+impl FromStr for Schedule {
+    type Err = ScheduleError;
+
+    fn from_str(expression: &str) -> Result<Self, Self::Err> { expression.parse::<Cron>().map(Self::Unnamed) }
+}
 
 impl Cron {
     pub fn new(expression: &str, zone: TimeZone, dst: DstRule) -> Result<Self, ScheduleError> {

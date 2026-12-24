@@ -35,7 +35,7 @@ enum Failure {
 
 fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}]}}"#, apps.join(",")) }
 
-fn app(name: &str, needs: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}},"needs":{needs}}}"#) }
+fn app(name: &str, resources: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}},"resources":{resources}}}"#) }
 
 fn derived(text: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
     let planned = checked(text).map(|checked| checked.and_then(|document| resolved(&document, system)));
@@ -105,7 +105,7 @@ fn portfolio_db() -> Result<Share, InvalidValue> {
 #[rstest]
 fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let want = alone(vec![postgres("main-app-portfolio-db", database("portfolio", "db", &[])?)?]);
-    assert_eq!(derived(include_str!("../../../fixtures/definitions/needs-bare/document.json"), system)?, Ok(want), "the bare fixture on {system:?}");
+    assert_eq!(derived(include_str!("../../../fixtures/definitions/resources-bare/document.json"), system)?, Ok(want), "the bare fixture on {system:?}");
     Ok(())
 }
 
@@ -124,7 +124,7 @@ fn full_document_resolves_separate_instances_and_preserves_work_homes(#[values(O
         instance("cache-app-resize-cache", ServiceKind::Cache, ServiceEngine::Valkey, vec![share("resize", "cache", ShareKind::Prefix)?])?,
         instance("reverse-proxy", ServiceKind::ReverseProxy, ServiceEngine::Traefik, vec![])?,
     ]);
-    let planned = derived(include_str!("../../../fixtures/definitions/needs-full/document.json"), system)?;
+    let planned = derived(include_str!("../../../fixtures/definitions/resources-full/document.json"), system)?;
     let held = planned.as_ref().map(|resources| {
         (
             resources.containers.iter().map(|container| (container.id.name().as_ref(), container.image.registry(), container.image.repository(), container.image.tag())).collect::<Vec<_>>(),
@@ -180,7 +180,7 @@ fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_inst
 #[rstest]
 #[case::process_and_settings(
     r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},
-        "needs":{},"settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000}}}]}"#,
+        "resources":{},"settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000}}}]}"#,
     &[]
 )]
 #[case::local_container_alone(r#"{"schema":"<version>","backend":"studio","local":{"containers":[{"id":"container:search","image":"busybox:1.37.0"}]}}"#, &["container:search"])]
@@ -194,13 +194,13 @@ fn nonservice_work_does_not_create_a_catalog_instance(#[case] text: &str, #[case
 #[case::private(r#"{"jobs":"queue"}"#, "jobs", "main-app-portfolio-jobs", || private("portfolio", "jobs"))]
 #[case::named(INBOX, "inbox", "main-app-portfolio-inbox", || backend("uploads"))]
 fn queue_alone_derives_the_postgres_instance_holding_its_database(
-    #[case] needs: &str,
+    #[case] resources: &str,
     #[case] key: &str,
     #[case] instance_name: &str,
     #[case] name: fn() -> Result<Owner, InvalidValue>,
 ) -> Result<(), Failure> {
     let want = alone(vec![postgres(instance_name, holding(database("portfolio", key, &[]), [homed(name(), false)])?)?]);
-    assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(want), "needs: {needs}");
+    assert_eq!(derived(&document(&[app("portfolio", resources)]), Os::Linux)?, Ok(want), "resources: {resources}");
     Ok(())
 }
 
@@ -242,10 +242,10 @@ fn queue_alone_derives_the_postgres_instance_holding_its_database(
     ServiceEngine::Postgres,
     || holding(database("portfolio", &"s".repeat(47), &[]), [homed(private("portfolio", &"s".repeat(47)), true)])
 )]
-fn shares_keep_names_within_their_native_limits(#[case] name: &str, #[case] needs: &str, #[case] engine: ServiceEngine, #[case] expected: fn() -> Result<Share, InvalidValue>) -> Result<(), Failure> {
-    let planned = derived(&document(&[app(name, needs)]), Os::Linux)?;
-    let shares = planned.map(|resources| {
-        resources
+fn shares_keep_names_within_their_native_limits(#[case] name: &str, #[case] resources: &str, #[case] engine: ServiceEngine, #[case] expected: fn() -> Result<Share, InvalidValue>) -> Result<(), Failure> {
+    let planned = derived(&document(&[app(name, resources)]), Os::Linux)?;
+    let shares = planned.map(|allocated| {
+        allocated
             .instances
             .into_iter()
             .flat_map(|instance| {
@@ -254,13 +254,13 @@ fn shares_keep_names_within_their_native_limits(#[case] name: &str, #[case] need
             })
             .collect::<Vec<_>>()
     });
-    assert_eq!(shares, Ok(vec![(engine, expected()?)]), "app `{name}`, needs: {needs}");
+    assert_eq!(shares, Ok(vec![(engine, expected()?)]), "app `{name}`, resources: {resources}");
     Ok(())
 }
 
 #[test]
 fn declaration_keeps_extension_pins_and_native_values_on_the_database_share() -> Result<(), Failure> {
-    let needs = r#"{"db":{"postgres":{
+    let resources = r#"{"db":{"postgres":{
         "extensions":["timescaledb",{"name":"vector","version":"0.8.7"}],
         "settings":{"jit":false,"statement_timeout":"3s","work_mem":2048},"structure":"./sql"
     }},"audit":{"postgres":{"settings":{"statement_timeout":"11s"}}}}"#;
@@ -271,7 +271,7 @@ fn declaration_keeps_extension_pins_and_native_values_on_the_database_share() ->
     let audit_settings = BTreeMap::from([("statement_timeout".to_owned(), Setting::Text("11s".to_owned()))]);
     let audit = share("portfolio", "audit", ShareKind::Database { settings: audit_settings, extensions: BTreeSet::new(), structure: None, .. })?;
     let want = alone(vec![postgres("main-app-portfolio-audit", audit)?, postgres("main-app-portfolio-db", db)?]);
-    assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(want));
+    assert_eq!(derived(&document(&[app("portfolio", resources)]), Os::Linux)?, Ok(want));
     Ok(())
 }
 
@@ -282,7 +282,7 @@ fn declaration_keeps_extension_pins_and_native_values_on_the_database_share() ->
 #[case::bucket("portfolio", &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(54)), &"f".repeat(54))]
 #[case::received_queue_database(&"p".repeat(52), INBOX, "inbox")]
 #[case::stream_database("portfolio", &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(48)), &"s".repeat(48))]
-fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(#[case] name: &str, #[case] needs: &str, #[case] key: &str) -> Result<(), Failure> {
-    assert_refused(derived(&document(&[app(name, needs)]), Os::Linux)?, &[&format!("`{name}.{key}`")], needs);
+fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(#[case] name: &str, #[case] resources: &str, #[case] key: &str) -> Result<(), Failure> {
+    assert_refused(derived(&document(&[app(name, resources)]), Os::Linux)?, &[&format!("`{name}.{key}`")], resources);
     Ok(())
 }

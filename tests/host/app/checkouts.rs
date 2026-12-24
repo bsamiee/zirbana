@@ -44,7 +44,7 @@ async fn folders_of_one_backend_run_side_by_side_and_a_deleted_one_leaves_its_vo
     let definition = format!(
         r#"export default {{
             schema: "{}", backend: "{backend}",
-            apps: [{{ id: "app:portfolio", source: {{ image: {{ reference: "{BASE}" }} }}, needs: {{ sessions: "kv" }}, processes: {{ web: {{ entry: ["sleep", "600"] }} }} }}],
+            apps: [{{ id: "app:portfolio", source: {{ image: {{ reference: "{BASE}" }} }}, resources: {{ sessions: "kv" }}, processes: {{ web: {{ entry: ["sleep", "600"] }} }} }}],
             local: {{ containers: [{{ id: "container:search", image: "{BASE}", command: ["sleep", "600"] }}] }}
         }};"#,
         env!("CARGO_PKG_VERSION")

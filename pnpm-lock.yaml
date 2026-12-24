@@ -208,6 +208,7 @@ snapshots:
 			"name": "zirbana",
 			"devDependencies": {
 				"@types/node": "26.6.12",
+				"postgres": "4.3.0",
 				"typescript": "7.2.0-dev.20261217.1",
 			},
 		},
@@ -536,6 +537,11 @@ snapshots:
 				"@oxlint/binding-win32-ia32-msvc": "1.99.0",
 				"@oxlint/binding-win32-x64-msvc": "1.99.0",
 			},
+		},
+
+		"postgres@4.3.0": {
+			"integrity": "sha512-szNqTXEd4J7oYteLv420B2uDz1dVciUuS15aLjiJUdLma3vRpgxXJgX6cbYiAK8BfLmSwhhdnqe8xgC5Dsuy2w==",
+			"engines": {"node": ">=18"},
 		},
 
 		"typescript@7.2.0-dev.20261217.1": {

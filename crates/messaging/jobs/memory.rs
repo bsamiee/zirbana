@@ -89,7 +89,7 @@ struct QueueState {
     dropped: u64,
     signals: BTreeMap<String, (Instant, Box<RawValue>)>,
     versions: BTreeMap<String, u64>,
-    last_scheduled_at: Option<Timestamp>,
+    last_scheduled_at: BTreeMap<Option<String>, Timestamp>,
     paused: bool,
 }
 
@@ -146,7 +146,7 @@ impl Store for MemoryConsumer {
             }
             Request::Renew { at, leases, duration } => Response::Renewed { at, statuses: memory.renew(leases, now, duration) },
             Request::Settle { settlements } => Response::Settled(memory.settle(settlements, now, wall)),
-            Request::EnqueueScheduled { slot, first } => Response::Scheduled { last: memory.enqueue_scheduled(slot, first, now, wall) },
+            Request::EnqueueScheduled { name, slot, first } => Response::Scheduled { last: memory.enqueue_scheduled(name, slot, first, now, wall) },
         });
         matches!(answer, Response::Settled(_) | Response::Scheduled { .. }).then(|| self.queue.changed.send_replace(()));
         Box::pin(future::ready(Ok(answer)))
@@ -370,7 +370,7 @@ impl QueueState {
             dropped: 0,
             signals: BTreeMap::new(),
             versions: BTreeMap::new(),
-            last_scheduled_at: None,
+            last_scheduled_at: BTreeMap::new(),
             paused: false,
         }
     }
@@ -401,11 +401,11 @@ impl QueueState {
         self.jobs.insert(id, stored);
     }
 
-    fn enqueue_scheduled(&mut self, slot: Timestamp, first: bool, now: Instant, wall: Timestamp) -> Timestamp {
-        match self.last_scheduled_at {
-            Some(last) if first || slot <= last => last,
-            Some(_) | None => {
-                self.last_scheduled_at = Some(slot);
+    fn enqueue_scheduled(&mut self, name: Option<String>, slot: Timestamp, first: bool, now: Instant, wall: Timestamp) -> Timestamp {
+        match self.last_scheduled_at.entry(name) {
+            Entry::Occupied(last) if first || slot <= *last.get() => *last.get(),
+            entry => {
+                entry.insert_entry(slot);
                 #[expect(clippy::expect_used, reason = "A timestamp serializes as JSON text for every value")]
                 let payload = to_raw_value(&slot).expect("a timestamp written as JSON text");
                 self.send(NewJob { payload, key: None, delay: None, headers: BTreeMap::new() }, now, wall);

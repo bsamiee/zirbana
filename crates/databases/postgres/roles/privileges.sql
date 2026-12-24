@@ -49,10 +49,23 @@ with recursive target as (
     select 0, format('REVOKE %I FROM %s GRANTED BY %I CASCADE', pg_get_userbyid(m.roleid), r.name, pg_get_userbyid(m.grantor))
     from target t cross join roles r join pg_auth_members m on m.member = r.oid where r.part in ('writer', 'reader') and r.oid <> t.owner
     union all
-    select 1, format('ALTER %s %s OWNER TO %s', case when d.classid = 'pg_proc'::regclass then 'ROUTINE' else upper(replace(o.type, 'composite ', '')) end, o.identity, t.owner_name)
+    select 1, format('ALTER %s %s OWNER TO %s', k.keyword, o.identity, t.owner_name)
     from target t cross join roles r join pg_shdepend d on d.refclassid = 'pg_authid'::regclass and d.refobjid = r.oid and d.deptype = 'o' and d.dbid = t.database
+    left join pg_class c on d.classid = 'pg_class'::regclass and c.oid = d.objid
+    left join pg_type y on d.classid = 'pg_type'::regclass and y.oid = d.objid
+    cross join lateral (
+        select case d.classid
+            when 'pg_namespace'::regclass then 'SCHEMA'
+            when 'pg_proc'::regclass then 'ROUTINE'
+            when 'pg_type'::regclass then case y.typtype when 'd' then 'DOMAIN' else 'TYPE' end
+            when 'pg_class'::regclass then case c.relkind
+                when 'r' then 'TABLE' when 'p' then 'TABLE' when 'c' then 'TYPE'
+                when 'v' then 'VIEW' when 'm' then 'MATERIALIZED VIEW' when 'S' then 'SEQUENCE' when 'f' then 'FOREIGN TABLE'
+            end
+        end
+    ) k(keyword)
     cross join lateral pg_identify_object(d.classid, d.objid, 0) o
-    where r.part in ('reader', 'previous') and d.classid in ('pg_namespace'::regclass, 'pg_class'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass)
+    where r.part in ('reader', 'previous') and k.keyword is not null
       and (d.classid, d.objid) not in (select classid, objid from extension_members)
       and not exists (select from pg_depend c where c.classid = d.classid and c.objid = d.objid and c.refclassid = 'pg_class'::regclass and c.refobjsubid > 0 and c.deptype in ('a', 'i'))
     union all

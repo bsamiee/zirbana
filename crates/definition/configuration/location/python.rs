@@ -13,6 +13,7 @@ use crate::errors::{ProjectError, refused, unread};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MARKER: &str = "__init__.py";
+const RESOURCES: &str = "app_resources";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -232,15 +233,16 @@ fn outermost(names: impl IntoIterator<Item = String>) -> Vec<String> {
     names.iter().filter(|name| !name.match_indices('.').any(|(index, _)| name.get(..index).is_some_and(|parent| names.contains(parent)))).cloned().collect()
 }
 
-fn shadowed(package: &Path, module: &Path) -> ProjectError { ProjectError::Taken { target: package.join("zirbana"), holder: format!("the Python module `{}`", module.display()) } }
+fn shadowed(package: &Path, module: &Path) -> ProjectError { ProjectError::Taken { target: package.join(RESOURCES), holder: format!("the Python module `{}`", module.display()) } }
 
 async fn generated(package: &Path, nested: bool) -> Result<PathBuf, ProjectError> {
-    let (module, sibling) = (package.with_added_extension("py"), package.join("zirbana.py"));
+    let resources = package.join(RESOURCES);
+    let (module, sibling) = (package.with_added_extension("py"), resources.with_extension("py"));
     let hidden = nested && is_file(&module).await? && !is_file(&package.join(MARKER)).await?;
     match (hidden, is_file(&sibling).await?) {
         (true, _) => Err(shadowed(package, &module)),
         (false, true) => Err(shadowed(package, &sibling)),
-        (false, false) => Ok(package.join("zirbana").join(MARKER)),
+        (false, false) => Ok(resources.join(MARKER)),
     }
 }
 

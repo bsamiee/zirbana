@@ -1,4 +1,49 @@
-with recursive extension_members(classid, objid) as (
+select coalesce((
+           select format($partman$
+               select parent.oid, template.oid from %I.part_config p
+               left join pg_namespace pn on pn.nspname = split_part(p.parent_table, '.', 1)::name
+               left join pg_class parent on parent.relnamespace = pn.oid and parent.relname = split_part(p.parent_table, '.', 2)::name
+               left join pg_namespace tn on tn.nspname = split_part(p.template_table, '.', 1)::name
+               left join pg_class template on template.relnamespace = tn.oid and template.relname = split_part(p.template_table, '.', 2)::name
+           $partman$, n.nspname)
+           from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname = 'pg_partman'
+       ), 'select null::oid, null::oid where false') as partman,
+       coalesce((
+           select format(
+               'select to_regclass(format(''%%I.%%I'', %L, %I.format_table_name(m.queue_name, prefix)))::oid
+                from %I.meta m cross join (values (''q''), (''a'')) names(prefix)', n.nspname, n.nspname, n.nspname
+           )
+           from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname = 'pgmq'
+       ), 'select null::oid where false') as pgmq
+\gset
+
+with recursive partman(parent, template) as (
+    :partman
+), queues(oid) as (
+    :pgmq
+), partition_roots(oid) as (
+    select parent from partman
+    union
+    select oid from queues
+), partitions(oid) as (
+    select oid from partition_roots
+    union
+    select i.inhrelid from pg_inherits i join partitions p on p.oid = i.inhparent
+    join pg_class c on c.oid = i.inhrelid and c.relispartition
+), extension_tables(oid) as (
+    select p.oid from partitions p join pg_class c on c.oid = p.oid and c.relispartition
+    union
+    select template from partman
+    union
+    select oid from queues
+), retained_tables(oid) as (
+    select oid from extension_tables
+    union
+    select parent from partman
+    union
+    select i.inhparent from pg_inherits i join retained_tables r on r.oid = i.inhrelid
+    join pg_class c on c.oid = i.inhrelid and c.relispartition
+), extension_members(classid, objid) as (
     select d.classid, d.objid from pg_depend d
     where d.refclassid = 'pg_extension'::regclass and d.deptype = 'e'
     union
@@ -9,10 +54,24 @@ with recursive extension_members(classid, objid) as (
     select extnamespace as oid from pg_extension
     union
     select objid from extension_members where classid = 'pg_namespace'::regclass
+), runtime_members(classid, objid) as (
+    select 'pg_class'::regclass::oid, oid from extension_tables
+    union
+    select d.classid, d.objid from runtime_members m
+    join pg_depend d on d.refclassid = m.classid and d.refobjid = m.objid
+    where d.deptype in ('a', 'i', 'P', 'S')
 ), namespaces as (
     select oid, nspname from pg_namespace
-    where nspname <> 'information_schema' and nspname not like 'pg\_%' escape '\'
+    where nspname <> 'information_schema' and not pg_catalog.starts_with(nspname, 'pg_')
       and nspname not in (select value from jsonb_array_elements_text(:'reserved'::jsonb))
+), tables as (
+    select n.nspname, jsonb_agg(c.relname order by c.relname) as names,
+           jsonb_agg(c.relname order by c.relname) filter (where e.oid is not null) as extension,
+           jsonb_agg(c.relname order by c.relname) filter (where r.oid is not null) as retained
+    from pg_class c join namespaces n on n.oid = c.relnamespace
+    left join extension_tables e on e.oid = c.oid left join retained_tables r on r.oid = c.oid
+    where c.relkind in ('r', 'p')
+    group by n.nspname
 ), dependencies as (
     select distinct coalesce(n.nspname, giving.object_names[1]) as dependent, required.nspname as prerequisite,
            case when p.oid is not null then 'routine' when t.oid is not null and (t.typrelid = 0 or composite.relkind = 'c') then 'type' else 'relation' end as kind,
@@ -22,7 +81,8 @@ with recursive extension_members(classid, objid) as (
                when p.prokind = 'p' then pg_get_function_identity_arguments(p.oid)
                else oidvectortypes(p.proargtypes) end) end as signature,
            case when attr.attname is not null then concat_ws('.', required.nspname, rel.relname, attr.attname) end as column_path,
-           case when r.rulename = '_RETURN' then concat_ws('.', n.nspname, c.relname) end as view_path
+           case when r.rulename = '_RETURN' then concat_ws('.', n.nspname, c.relname) end as view_path,
+           exists (select from runtime_members m where m.classid = d.classid and m.objid = d.objid) as retained
     from pg_depend d
     left join pg_class rel on d.refclassid = 'pg_class'::regclass and rel.oid = d.refobjid
     left join pg_attribute attr on attr.attrelid = rel.oid and attr.attnum = d.refobjsubid
@@ -45,7 +105,7 @@ with recursive extension_members(classid, objid) as (
 ), edges as (
     select d.*, null::text collate "C" as through_path from dependencies d
     union
-    select v.dependent, e.prerequisite, e.kind, e.object_path, e.signature, e.column_path, v.view_path, e.view_path
+    select v.dependent, e.prerequisite, e.kind, e.object_path, e.signature, e.column_path, v.view_path, v.retained, e.view_path
     from edges e join dependencies v on v.prerequisite = e.dependent and v.kind = 'relation' and v.object_path = e.view_path
     where e.dependent = e.prerequisite and v.view_path is not null and v.view_path <> e.view_path
 ), unsupported as (
@@ -77,12 +137,16 @@ select jsonb_build_object(
                      where d.refclassid = 'pg_namespace'::regclass and d.refobjid = n.oid and d.deptype = 'n'
                        and d.classid <> 'pg_extension'::regclass
                        and not exists (select from extension_members m where m.classid = d.classid and m.objid = d.objid)
+                       and not exists (select from runtime_members m where m.classid = d.classid and m.objid = d.objid)
                  )),
+    'tables', (select coalesce(jsonb_object_agg(nspname, names), '{}') from tables),
+    'extension_tables', (select coalesce(jsonb_object_agg(nspname, extension) filter (where extension is not null), '{}') from tables),
+    'retained_tables', (select coalesce(jsonb_object_agg(nspname, retained) filter (where retained is not null), '{}') from tables),
     'edges', (select coalesce(jsonb_agg(jsonb_build_object('dependent', dependent, 'prerequisite', prerequisite, 'kind', kind, 'object', object_path, 'signature', signature, 'column', column_path,
-                                                          'view', view_path, 'through', through_path)
+                                                          'view', view_path, 'through', through_path, 'retained', retained)
                                          order by dependent, prerequisite, kind, object_path, signature, column_path, view_path, through_path), '[]')
               from edges r join namespaces a on a.nspname = r.dependent
-              where dependent <> prerequisite),
+              where dependent <> prerequisite or retained),
     'reserved', (select coalesce(jsonb_agg(nspname order by nspname), '[]') from pg_namespace
                  where nspname in (select value from jsonb_array_elements_text(:'reserved'::jsonb))),
     'unsupported', (select coalesce(jsonb_agg(concat_ws(' ', o.type, o.identity) order by o.type, o.identity), '[]')

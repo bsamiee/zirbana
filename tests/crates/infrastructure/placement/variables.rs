@@ -76,7 +76,13 @@ fn named(instance: &Name) -> Subject { Subject::Named { kind: Kind::Instance, na
     ServiceEngine::Postgres,
     ServiceKind::Queue,
     &[(5432, 50001), (6432, 50002)],
-    &[(Property::Store, "postgres"), (Property::Url, "postgresql://shop_mailer:q8Lr2VxT@127.0.0.1:50002/billing_db?sslmode=disable"), (Property::Name, "mail"), (Property::Tls, "false")]
+    &[
+        (Property::Store, "postgres"),
+        (Property::Url, "postgresql://shop_mailer:q8Lr2VxT@127.0.0.1:50001/billing_db?sslmode=disable"),
+        (Property::PoolUrl, "postgresql://shop_mailer:q8Lr2VxT@127.0.0.1:50002/billing_db?sslmode=disable"),
+        (Property::Name, "mail"),
+        (Property::Tls, "false")
+    ]
 )]
 #[case::stream(
     for<'held> |held: &'held Held| -> Connection<'held> { Connection::Stream { native_name: "shop_events", app: &held.app, password: &held.password } },
@@ -85,7 +91,8 @@ fn named(instance: &Name) -> Subject { Subject::Named { kind: Kind::Instance, na
     &[(5432, 50001), (6432, 50002)],
     &[
         (Property::Store, "postgres"),
-        (Property::Url, "postgresql://shop_events:q8Lr2VxT@127.0.0.1:50002/shop_events?sslmode=disable"),
+        (Property::Url, "postgresql://shop_events:q8Lr2VxT@127.0.0.1:50001/shop_events?sslmode=disable"),
+        (Property::PoolUrl, "postgresql://shop_events:q8Lr2VxT@127.0.0.1:50002/shop_events?sslmode=disable"),
         (Property::Name, "shop_events"),
         (Property::App, "shop"),
         (Property::Tls, "false"),
@@ -117,8 +124,8 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
 fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate() -> Result<(), Failure> {
     let document = decode(
         r#"{"schema":"<version>","backend":"studio","apps":[
-        {"id":"app:shop","source":{"node":{"folder":"./shop"}},"needs":{"db":{"postgres":{}},"assets":{"bucket":{}}}},
-        {"id":"app:billing","source":{"node":{"folder":"./billing"}},"needs":{"db":{"postgres":{}}}}
+        {"id":"app:shop","source":{"node":{"folder":"./shop"}},"resources":{"db":{"postgres":{}},"assets":{"bucket":{}}}},
+        {"id":"app:billing","source":{"node":{"folder":"./billing"}},"resources":{"db":{"postgres":{}}}}
     ],"environments":[{
         "id":"environment:production",
         "machines":[{"id":"machine:app","capacity":{"ssh":{"host":"192.0.2.10"}}}],
@@ -232,7 +239,7 @@ fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate
 fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() -> Result<(), Failure> {
     let document = decode(
         r#"{"schema":"<version>","backend":"studio","apps":[
-        {"id":"app:studio","source":{"node":{"folder":"./studio"}},"needs":{"catalog":{"app":"app:catalog","process":"api"}}},
+        {"id":"app:studio","source":{"node":{"folder":"./studio"}},"resources":{"catalog":{"app":"app:catalog","process":"api"}}},
         {"id":"app:catalog","source":{"node":{"folder":"./catalog"}},"processes":{"api":{"port":8080}}}
     ]}"#,
     )?;
@@ -273,8 +280,8 @@ fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_e
 fn only_an_app_that_reaches_the_bucket_needs_its_proxy() -> Result<(), Failure> {
     let document = decode(
         r#"{"schema":"<version>","backend":"studio","apps":[
-        {"id":"app:shop","source":{"node":{"folder":"./shop"}},"needs":{"files":{"bucket":{}}}},
-        {"id":"app:blog","source":{"node":{"folder":"./blog"}},"needs":{"cache":"cache"}}
+        {"id":"app:shop","source":{"node":{"folder":"./shop"}},"resources":{"files":{"bucket":{}}}},
+        {"id":"app:blog","source":{"node":{"folder":"./blog"}},"resources":{"cache":"cache"}}
     ]}"#,
     )?;
     let resources = resolved(&document, Os::Linux).map_err(PlanError::Refused)?;

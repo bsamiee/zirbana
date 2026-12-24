@@ -17,7 +17,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
 use self::queue::{QueueConsumer, Target};
-pub use self::relay::{ConflictResolution, ConflictingMessage, OutboxRelay};
+pub use self::relay::{ConflictResolution, ConflictingMessage, OutboxRelay, RelayDestination};
 use self::schema::Schema;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::InitialPosition;

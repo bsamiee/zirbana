@@ -1,5 +1,6 @@
 """Run the native engine from a Python program."""
 
+from asyncio.subprocess import Process, create_subprocess_exec
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import files, PackageNotFoundError
@@ -38,6 +39,9 @@ class Engine:
     def start(self, *arguments: str, stdin: int | IO[bytes] | None = None, stdout: int | IO[bytes] | None = None, stderr: int | IO[bytes] | None = None) -> Popen[bytes]:
         """Start a command on this program's own streams, or on the ones given."""
         return Popen((self.executable, *arguments), cwd=self.directory, env=self._inherited, stdin=stdin, stdout=stdout, stderr=stderr)
+
+    async def _start_async(self, *arguments: str, stdin: int, stdout: int) -> Process:
+        return await create_subprocess_exec(self.executable, *arguments, cwd=self.directory, env=self._inherited, stdin=stdin, stdout=stdout)
 
     def run(self, *arguments: str, timeout: float | None = None) -> CompletedProcess[bytes]:
         """Run a command and return its exit status and both output streams as bytes."""

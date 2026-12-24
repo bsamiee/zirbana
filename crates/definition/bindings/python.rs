@@ -88,7 +88,10 @@ fn value(scope: &Scope<'_, '_>, positional: &[Argument<'_, '_>], options: &[Argu
     fn printed(scope: &Scope<'_, '_>, positional: &[Argument<'_, '_>], options: &[Argument<'_, '_>], entry: &Parameter<'_>, parameter: &str) -> python::Tokens {
         let (field, placed) = (entry.key, &entry.field);
         let original = quote!($parameter);
-        let projected = (!scope.read.projected_map(&placed.node).is_empty()).then(|| quote!($(value_import(scope.module, "project"))($parameter)));
+        let projected = match placed.node.role {
+            Some(Annotation::Shared { tag, omit }) => Some(quote!($(value_import(scope.module, "shared"))($parameter, $(quoted(tag)), $(quoted(omit))))),
+            _ => (!scope.read.projected_map(&placed.node).is_empty()).then(|| quote!($(value_import(scope.module, "project"))($parameter))),
+        };
         let selected = projected.as_ref().unwrap_or(&original);
         let cast_shadows = iter::chain(positional, options).any(|param| param.spelled == "cast");
         let cast = || {
@@ -129,19 +132,27 @@ fn value(scope: &Scope<'_, '_>, positional: &[Argument<'_, '_>], options: &[Argu
     match &scope.built.made {
         Made::Word(word) => quote!($(value_import(scope.module, "written"))($(quoted(*word)))),
         Made::Record { tag, fields } => {
-            let entries = fields.iter().map(|entry| match entry.kind {
-                ParameterKind::Name { word, part } => quote!($(quoted(entry.key)): $(named_call(scope, Naming { entry, word, part }))),
-                ParameterKind::Argument | ParameterKind::Option => {
-                    let parameter = spelled(entry.key);
-                    let field = quote!($(quoted(entry.key)): $(printed(scope, positional, options, entry, &parameter)));
-                    match &entry.field {
-                        Field { required: true, .. } => field,
-                        Field { required: false, nullable, .. } => quote!(**({$field} if not ($(omitted(&parameter, *nullable))) else {})),
-                    }
-                }
-                ParameterKind::Version => quote!($(quoted(entry.key)): $(quoted(scope.version))),
+            let declarations = scope.built.declarations().collect::<Vec<_>>();
+            let grouped = (!declarations.is_empty()).then(|| {
+                let groups = quote!({$(for (key, word, _) in declarations join (, ) => $(quoted(word)): $(quoted(key)))});
+                quote!(**$(value_import(scope.module, "compose"))(declarations, $groups, $(quoted(&scope.qualified))))
             });
-            let record = quote!({$(for entry in entries join (, ) => $entry)});
+            let entries = fields.iter().filter_map(|entry| {
+                Some(match entry.kind {
+                    ParameterKind::Declarations { .. } => return None,
+                    ParameterKind::Name { word, part } => quote!($(quoted(entry.key)): $(named_call(scope, Naming { entry, word, part }))),
+                    ParameterKind::Argument | ParameterKind::Option => {
+                        let parameter = spelled(entry.key);
+                        let field = quote!($(quoted(entry.key)): $(printed(scope, positional, options, entry, &parameter)));
+                        match &entry.field {
+                            Field { required: true, .. } => field,
+                            Field { required: false, nullable, .. } => quote!(**({$field} if not ($(omitted(&parameter, *nullable))) else {})),
+                        }
+                    }
+                    ParameterKind::Version => quote!($(quoted(entry.key)): $(quoted(scope.version))),
+                })
+            });
+            let record = quote!({$(for entry in iter::chain(grouped, entries) join (, ) => $entry)});
             let tagged = match (tag, positional.first()) {
                 (Some(Tag { key: tag, said: Some(_) }), Some(first)) => {
                     let needs_argument = fields.iter().any(|field| field.key == first.field && field.field.required);
@@ -151,7 +162,11 @@ fn value(scope: &Scope<'_, '_>, positional: &[Argument<'_, '_>], options: &[Argu
                 (Some(Tag { key: tag, .. }), _) => quote!({$(quoted(*tag)): $record}),
                 (None, _) => record,
             };
-            quote!($(value_import(scope.module, "written"))($tagged$(if scope.built.root { , $(value_import(scope.module, "Declared")) })))
+            let reference = scope.built.attached.first().map(|attach| {
+                let id = scope.built.naming().map(|naming| named_call(scope, naming));
+                quote!(, target=($(quoted(attach.field)), {$(quoted(attach.identity)): $id, $(quoted(attach.name)): $(quoted(attach.implied))}))
+            });
+            quote!($(value_import(scope.module, "written"))($tagged$(if scope.built.root { , $(value_import(scope.module, "Declared")) })$reference))
         }
     }
 }
@@ -170,11 +185,16 @@ fn stated(parameter: &Argument<'_, '_>, present: bool) -> python::Tokens {
     }
 }
 
-fn signature(positional: &[Argument<'_, '_>], options: &[Argument<'_, '_>], present: &[String]) -> Vec<python::Tokens> {
+fn signature(scope: &Scope<'_, '_>, positional: &[Argument<'_, '_>], options: &[Argument<'_, '_>], present: &[String]) -> Vec<python::Tokens> {
     let last = positional.iter().rposition(|parameter| present.contains(&parameter.spelled));
     let fixed = positional.iter().enumerate().map(|(index, parameter)| stated(parameter, last.is_some_and(|last| index <= last)));
     let keywords = options.iter().map(|parameter| stated(parameter, present.contains(&parameter.spelled)));
-    fixed.chain(positional.first().map(|_| quote!(/))).chain(options.first().map(|_| quote!(*))).chain(keywords).collect()
+    let members = scope.built.declarations().map(|(_, _, shape)| named(scope.module, scope.read.home(shape), shape.to_owned())).collect::<Vec<_>>();
+    let rest = match members.as_slice() {
+        [] => options.first().map(|_| quote!(*)),
+        _ => Some(quote!(*declarations: $(for ty in members join ($[' ']|$[' ']) => $ty))),
+    };
+    fixed.chain(positional.first().map(|_| quote!(/))).chain(rest).chain(keywords).collect()
 }
 
 fn docs<'text>(scope: &'text Scope<'_, '_>, every: &'text [&Argument<'_, '_>]) -> Vec<Cow<'text, str>> {
@@ -210,7 +230,7 @@ fn function(read: &Bindings<'_>, module: &Module<'_>, built: &Builder<'_>, versi
                     $(for entry in given join ($['\r']) => $(entry.key): $(python::import("typing", "ReadOnly"))[$(nullable(&entry.field, stored(entry)))])
                 $['\n']
                 @$(&overload)
-                def $called($(for parameter in signature(positional, options, &present) join (, ) => $parameter)) -> $(&class):
+                def $called($(for parameter in signature(scope, positional, options, &present) join (, ) => $parameter)) -> $(&class):
                     ...
             };
             (class, declared)
@@ -219,7 +239,7 @@ fn function(read: &Bindings<'_>, module: &Module<'_>, built: &Builder<'_>, versi
         let fallback = overloads.first().map(|_| {
             quote! {
                 @$(&overload)
-                def $called($(for parameter in signature(positional, options, &[]) join (, ) => $parameter)) -> $(&returns):
+                def $called($(for parameter in signature(scope, positional, options, &[]) join (, ) => $parameter)) -> $(&returns):
                     ...
             }
         });
@@ -227,7 +247,7 @@ fn function(read: &Bindings<'_>, module: &Module<'_>, built: &Builder<'_>, versi
         let declared = quote! {
             $(for declared in overloads => $declared$['\r'])
             $fallback
-            def $called($(for parameter in signature(positional, options, &[]) join (, ) => $parameter)) -> $returns:
+            def $called($(for parameter in signature(scope, positional, options, &[]) join (, ) => $parameter)) -> $returns:
                 $(docstring(docs(scope, &every)))
                 return $(value(scope, positional, options))
         };
@@ -285,7 +305,7 @@ fn function(read: &Bindings<'_>, module: &Module<'_>, built: &Builder<'_>, versi
                 ...
             $(for declared in alone => $declared$['\r'])
             $widened
-            def $called($(for parameter in signature(positional, options, &[]) join (, ) => $parameter)) -> $literal | $(&returns):
+            def $called($(for parameter in signature(scope, positional, options, &[]) join (, ) => $parameter)) -> $literal | $(&returns):
                 $(docstring(docs(scope, &every)))
                 return $(value(scope, positional, options))
         };
@@ -426,17 +446,20 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
                 && let Some(builder) = read.keyed_builder(node) =>
         {
             let narrowed = returned(read, module, builder);
-            if referred { narrowed } else { quote!($(annotation(read, module, owner, node, false, name, false)) | $narrowed) }
+            quote!($(annotation(read, module, owner, node, false, name, false)) | $narrowed)
         }
         (SchemaType::Map(_), _)
             if role
                 && !referred
-                && let Some(Annotation::Attach(reference)) = node.role =>
+                && let Some(Annotation::Attach { reference, .. }) = node.role =>
             quote!($(python::import("collections.abc", "Mapping"))[str, $(row(reference))]),
         (SchemaType::Map(item), passed) => {
             let extra = role.then(|| read.keyed_builder(node)).flatten().map(|builder| returned(read, module, builder)).or_else(|| passed.map(|value| inner(value, false, "Value")));
             let values = iter::chain((extra.is_none() || !referred).then(|| inner(item, false, "Value")), extra);
-            let projected = referred.then(|| read.projected_map(node)).into_iter().flatten().map(row);
+            let projected = referred.then(|| read.projected_map(node)).into_iter().flatten().filter_map(|reference| {
+                let parent = read.attached.get(reference)?.parent;
+                Some(quote!($(row(reference)) | $(named(module, read.home(parent), parent.to_owned()))))
+            });
             quote!($(python::import("collections.abc", "Mapping"))[str, $(for value in values join ($[' ']|$[' ']) => $value)$(for arm in projected => $[' ']| $arm)])
         }
         (_, Some(passed)) => {
@@ -468,7 +491,7 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
             quote!($(for member in printed join ($[' ']|$[' ']) => $member))
         }
         (SchemaType::Named { name: shape, required }, None) => match (read.attached.get(*shape), read.identities.get(*shape)) {
-            (Some(_), _) if referred => row(shape),
+            (Some(attach), _) if referred => quote!($(row(shape)) | $(named(module, read.home(attach.parent), attach.parent.to_owned()))),
             (_, Some(kind)) if referred => named(module, read.home(kind.shape), kind.shape.to_owned()),
             (_, Some(kind)) => named(module, read.home(kind.shape), identity(kind.word)),
             (_, None) => named(module, read.home(shape), narrowed(shape, required.iter().copied())),
@@ -510,7 +533,7 @@ fn shapes<'read>(read: &'read Bindings<'_>, module: &'read Module<'_>) -> impl I
                 let frozen = |key: &str, field: &Field<'_>| {
                     let listed = narrowed.into_iter().flatten().any(|set| set.contains(key));
                     let narrows = matches!(&field.node.shape, SchemaType::Named { name: target, .. } if read.narrowed.contains_key(target));
-                    listed || narrows || matches!(field.node.role, Some(Annotation::Attach(_)))
+                    listed || narrows || matches!(field.node.role, Some(Annotation::Attach { .. }))
                 };
                 let stated = |key: &str, field: &Field<'_>, annotation| {
                     let ty = nullable(field, annotation);

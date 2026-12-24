@@ -6,7 +6,7 @@ use heck::AsUpperCamelCase;
 use zirbana::app::{App, Setting};
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::resource::Request;
-use zirbana::resource::connection::{Connection, Encoding};
+use zirbana::resource::connection::{Connection, Encoding, properties};
 use zirbana::resource::queue::Role;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -22,31 +22,57 @@ pub(crate) struct SettingBinding<'app> {
 }
 
 pub(crate) struct Variables<'app> {
-    pub(crate) needs: Vec<(&'app Key, Connection<'app>)>,
+    pub(crate) resources: Vec<(&'app Key, Connection<'app>)>,
     pub(crate) settings: Vec<SettingBinding<'app>>,
     pub(crate) readers: BTreeSet<Encoding>,
 }
 
 impl<'app> From<&'app App> for Variables<'app> {
     fn from(app: &'app App) -> Self {
-        let needs = app.connections().collect::<Vec<_>>();
+        let resources = app.connections().collect::<Vec<_>>();
         let settings = app.exposed_settings().map(|(key, setting)| SettingBinding { key, variable: VariableName::from(key), hidden: matches!(setting, Setting::Secret) }).collect::<Vec<_>>();
-        let encodings = needs.iter().flat_map(|(_, need)| &need.fields).map(|field| if field.encoding == Encoding::Store { Encoding::Text } else { field.encoding });
+        let encodings = resources.iter().flat_map(|(_, need)| &need.fields).map(|field| if field.encoding == Encoding::Store { Encoding::Text } else { field.encoding });
         let readers = encodings.chain(settings.first().map(|_| Encoding::Text)).collect();
-        Self { needs, settings, readers }
+        Self { resources, settings, readers }
     }
+}
+
+pub(crate) enum Typed {
+    Text,
+    Secret,
+    Connection(String),
+    Public(String),
+}
+
+pub(crate) struct Entry<'app> {
+    pub(crate) key: &'app Key,
+    pub(crate) variable: VariableName,
+    pub(crate) typed: Typed,
+}
+
+impl<'app> Variables<'app> {
+    pub(crate) fn entries(&self) -> Vec<Entry<'app>> {
+        let connections =
+            self.resources.iter().map(|(key, need)| Entry { key, variable: need.variable.clone(), typed: if is_public(need) { Typed::Public(record(need)) } else { Typed::Connection(record(need)) } });
+        let settings = self.settings.iter().map(|setting| Entry { key: setting.key, variable: setting.variable.clone(), typed: if setting.hidden { Typed::Secret } else { Typed::Text } });
+        connections.chain(settings).collect()
+    }
+
+    pub(crate) fn public_records(&self) -> impl Iterator<Item = (String, &Connection<'app>)> { records(&self.resources).into_iter().filter(|(_, need)| is_public(need)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn is_public(need: &Connection<'_>) -> bool { properties(need.kind).iter().any(|property| need.fields.iter().all(|field| field.property != *property)) }
+
 pub(crate) fn fixture(app: &App, need: &Connection<'_>) -> Option<serde_json::Value> {
     match (&app.source, need.request) {
-        (zirbana::app::source::Source::Files(_), _) | (_, Request::Process(_)) => None,
-        (_, Request::Postgres(postgres)) if postgres.structure.is_some() => {
+        (zirbana::app::source::Source::Files(_), _) => None,
+        (_, Request::Postgres(postgres)) => {
             let request = Request::Postgres(zirbana::resource::postgres::Postgres { structure: app.structure(postgres), ..postgres.clone() });
             Some(serde_json::json!(request))
         }
-        (_, request) => Some(serde_json::json!(request)),
+        _ => None,
     }
 }
 
@@ -56,7 +82,9 @@ pub(crate) fn record(need: &Connection<'_>) -> String {
     role.map_or_else(|| category.to_string(), |role| format!("{category}{}", AsUpperCamelCase(role)))
 }
 
-pub(crate) fn records<'needs, 'app>(needs: &'needs [(&Key, Connection<'app>)]) -> BTreeMap<String, &'needs Connection<'app>> { needs.iter().map(|(_, need)| (record(need), need)).collect() }
+pub(crate) fn records<'resources, 'app>(resources: &'resources [(&Key, Connection<'app>)]) -> BTreeMap<String, &'resources Connection<'app>> {
+    resources.iter().map(|(_, need)| (record(need), need)).collect()
+}
 
 pub(crate) fn unread(app: &Name, faults: &str) -> String { format!("app {app} cannot read its resources: {faults}: start it with `zirbana exec {app} -- <command>`") }
 

@@ -27,19 +27,25 @@
     ".": "./definition.ts",
     "./engine": "./engine.ts",
     "./evaluation": "./evaluation.ts",
+    "./jobs": "./jobs.ts",
     "./testing": "./testing.ts",
     "./*": "./providers/*.ts"
   },
   "peerDependencies": {
-    "@types/node": ">=26"
+    "@types/node": ">=26",
+    "postgres": "^4.3.0"
   },
   "peerDependenciesMeta": {
     "@types/node": {
+      "optional": true
+    },
+    "postgres": {
       "optional": true
     }
   },
   "devDependencies": {
     "@types/node": "26.6.12",
+    "postgres": "4.3.0",
     "typescript": "7.2.0-dev.20261217.1"
   }
 }

@@ -225,15 +225,15 @@ fn process_runs_as_its_writer_states_each_copy(#[case] source: &str, #[case] pro
 #[rstest]
 #[case::only_public_routes("", "", &[])]
 #[case::self_hosted_storage_on_a_different_machine(
-    r#","needs":{"files":{"bucket":{}}}"#,
+    r#","resources":{"files":{"bucket":{}}}"#,
     r#",{"workload":"bucket","on":"machine:box"}"#,
     &["box"]
 )]
-fn storage_proxy_follows_the_bucket_home(#[case] needs: &str, #[case] placement: &str, #[case] want: &[&str]) -> Result<(), Failure> {
+fn storage_proxy_follows_the_bucket_home(#[case] resources: &str, #[case] placement: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     let rows = format!(r#","place":[{{"workload":{{"app":"app:portfolio","process":"web"}},"on":"machine:web"}},{{"workload":"container:search","on":"machine:box"}}{placement}]"#);
     let network = r#","networks":[{"name":"office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web","machine:box"]}]}]"#;
     let production = environment("production", &format!("{ZONE}{}{SEARCH}{network}{rows}", machines(&["web", "box"])));
-    let document = backend(&[app("portfolio", &format!(r#","processes":{{"web":{{"port":3000}}}}{needs}"#))], &[production])?;
+    let document = backend(&[app("portfolio", &format!(r#","processes":{{"web":{{"port":3000}}}}{resources}"#))], &[production])?;
     let environment = document.environments.first().ok_or(Failure::Environment)?;
     let mut evidence = observed(environment);
     let (web, box_host) = (machine("web")?, machine("box")?);

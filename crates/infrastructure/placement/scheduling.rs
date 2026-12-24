@@ -276,7 +276,7 @@ impl<Machines, Processes> Placement<Machines, Processes> {
         let runs = grouped::<_, _, Vec<_>>(self.processes.iter().map(|run| (&run.process.app, [run])));
         let bindings = Bindings::new(&self.resources.instances);
         let links = document.apps.iter().filter_map(|app| Some((app, runs.get(&app.id)?))).flat_map(|(app, processes)| {
-            app.needs
+            app.resources
                 .iter()
                 .map(|(key, request)| {
                     bindings.bind(app, key, request).map(|binding| {

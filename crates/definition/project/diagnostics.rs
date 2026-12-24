@@ -102,12 +102,12 @@ impl Document {
             },
             Subject::Process(ProcessReference { app, process }) => application(app).map(|path| path.join([key("processes"), key(process)])),
             Subject::Owner(Owner::App { app, key: held }) => application(app).map(|path| {
-                let group = if self.apps.iter().any(|stated| stated.id == *app && stated.needs.contains_key(held)) { "needs" } else { "settings" };
+                let group = if self.apps.iter().any(|stated| stated.id == *app && stated.resources.contains_key(held)) { "resources" } else { "settings" };
                 path.join([key(group), key(held)])
             }),
             Subject::Owner(Owner::Backend { name }) => {
-                let shares = |app: &App| app.needs.iter().find_map(|(need, request)| request.sharing().filter(|(shared, _)| *shared == name).map(|_| need.clone()));
-                self.apps.iter().enumerate().find_map(|(index, app)| Some(Pointer(vec![key("apps"), Segment::Index(index), key("needs"), key(&shares(app)?)])))
+                let shares = |app: &App| app.resources.iter().find_map(|(need, request)| request.sharing().filter(|(shared, _)| *shared == name).map(|_| need.clone()));
+                self.apps.iter().enumerate().find_map(|(index, app)| Some(Pointer(vec![key("apps"), Segment::Index(index), key("resources"), key(&shares(app)?)])))
             }
             Subject::Network(name) => placed("networks", &|held| position(&held.networks, |network| network.name == *name)),
             Subject::MachineAsset(asset) => placed("machineAssets", &|held| position(&held.machine_assets.0, |stated| stated.key() == *asset)),

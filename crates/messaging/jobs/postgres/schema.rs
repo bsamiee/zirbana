@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
+use sqlx::{Acquire, AssertSqlSafe, PgConnection, PgExecutor, Postgres, SqlSafeStr, SqlStr};
+use zirbana_postgres::schema::comparison::{SchemaObjects, reconcile};
 
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
@@ -30,11 +31,18 @@ pub struct Schema(Arc<str>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
     pub name: Arc<str>,
-    pub types: String,
-    pub tables: String,
+    pub objects: String,
     pub indexes: String,
     pub routines: String,
     pub rows: String,
+}
+
+impl Definition {
+    #[must_use]
+    pub fn schema_objects(&self) -> SchemaObjects<'_> {
+        let Self { name, objects, indexes, routines, rows } = self;
+        SchemaObjects { name, objects, indexes, routines, rows, reconcile_checks_on: &["queue"], .. }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +73,7 @@ pub struct StreamStorage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueLocation {
     Local { retention: PositiveDuration, senders: Vec<String> },
-    Remote { app: String },
+    Remote { app: String, senders: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +81,8 @@ pub struct RelayWork {
     pub local: bool,
     pub outbound: BTreeMap<String, String>,
     pub receivers: BTreeSet<String>,
+    pub active: BTreeSet<String>,
+    pub retained: BTreeSet<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -94,25 +104,13 @@ impl Schema {
 
     #[must_use]
     pub fn definition(&self) -> Definition {
-        let [types, tables, indexes, routines, rows] =
-            [include_str!("schema/types.sql"), include_str!("schema/tables.sql"), include_str!("schema/indexes.sql"), ROUTINES, include_str!("schema/rows.sql")].map(|text| self.qualify(text));
+        let [objects, indexes, routines, rows] = [include_str!("schema/objects.sql"), include_str!("schema/indexes.sql"), ROUTINES, include_str!("schema/rows.sql")].map(|text| self.qualify(text));
         let routines = format!("{routines}\nrevoke execute on all functions in schema \"{self}\" from public;\n");
-        Definition { name: Arc::clone(&self.0), types, tables, indexes, routines, rows }
+        Definition { name: Arc::clone(&self.0), objects, indexes, routines, rows }
     }
 
     pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, JobsError> {
-        let mut transaction = connection.begin().await?;
-        sqlx::raw_sql("SET LOCAL search_path = pg_catalog, pg_temp").execute(&mut *transaction).await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(self.qualify("jobs.schema")).execute(&mut *transaction).await?;
-        let absent = !self.is_installed(&mut *transaction).await?;
-        if absent {
-            let Definition { name, types, tables, indexes, routines, rows } = self.definition();
-            for statements in [format!("CREATE SCHEMA \"{name}\""), types, tables, indexes, routines, rows] {
-                sqlx::raw_sql(AssertSqlSafe(statements)).execute(&mut *transaction).await?;
-            }
-        }
-        transaction.commit().await?;
-        Ok(absent)
+        reconcile(connection, &self.definition().schema_objects()).await.map_err(|source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) })
     }
 
     pub async fn is_installed(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> {
@@ -131,7 +129,7 @@ impl Schema {
             });
             let retention = u64::try_from(retention).ok().map(Duration::from_micros).and_then(PositiveDuration::new);
             let location = match (remote_app, retention) {
-                (Some(app), _) => QueueLocation::Remote { app },
+                (Some(app), _) => QueueLocation::Remote { app, senders },
                 (None, Some(retention)) => QueueLocation::Local { retention, senders },
                 (None, None) => return Err(sqlx::Error::Decode(format!("queue {name} has no positive retention").into()).into()),
             };
@@ -144,7 +142,7 @@ impl Schema {
         let QueueDefinition { name, stream, location } = queue;
         let (retention, senders, app) = match location {
             QueueLocation::Local { retention, senders } => (Some(retention.get()), senders.as_slice(), None),
-            QueueLocation::Remote { app } => (None, [].as_slice(), Some(app)),
+            QueueLocation::Remote { app, senders } => (None, senders.as_slice(), Some(app)),
         };
         let storage = stream.unwrap_or_default();
         let define = sqlx::query(self.sql("SELECT jobs.define_queue($1, $2, $3, $4, $5, $6, $7)")).bind(name).bind(stream.is_some()).bind(retention).bind(senders).bind(app);
@@ -157,17 +155,52 @@ impl Schema {
         Ok(sqlx::query_scalar(self.sql("SELECT jobs.retire_queue($1)")).bind(name).fetch_one(executor).await?)
     }
 
-    pub async fn relay_work(&self, executor: impl PgExecutor<'_>) -> Result<RelayWork, JobsError> {
-        let work = sqlx::query_as::<_, (bool, Json<BTreeMap<String, String>>, Vec<String>)>(self.sql(
+    pub async fn has_worker_work(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> {
+        Ok(sqlx::query_scalar(self.sql(
+            "SELECT EXISTS (
+                SELECT FROM jobs.queue q WHERE q.remote_app IS NULL AND EXISTS (
+                    SELECT FROM jobs.job j WHERE j.queue = q.name AND j.state = 'waiting'
+                    UNION ALL SELECT FROM jobs.job j WHERE j.queue = q.name AND j.state = 'dead' AND j.finished_at > statement_timestamp() - q.retention
+                    UNION ALL SELECT FROM jobs.stream_buffer b WHERE b.stream = q.name
+                    UNION ALL SELECT FROM jobs.stream_record r WHERE r.stream = q.name
+                )
+            )",
+        )).fetch_one(executor).await?)
+    }
+
+    pub async fn relay_work<'connection>(&self, source: impl Acquire<'connection, Database = Postgres>) -> Result<RelayWork, JobsError> {
+        let mut connection = source.acquire().await?;
+        let work = sqlx::query_as::<_, (bool, Json<BTreeMap<String, String>>, Vec<String>, Vec<String>, Vec<String>, bool)>(self.sql(
             "SELECT EXISTS (SELECT 1 FROM jobs.job UNION ALL SELECT 1 FROM jobs.signal UNION ALL SELECT 1 FROM jobs.attempt_result
                             UNION ALL SELECT 1 FROM jobs.stream_buffer UNION ALL SELECT 1 FROM jobs.stream_record
                             UNION ALL SELECT 1 FROM jobs.stream_partition p JOIN jobs.stream s ON s.name = p.stream WHERE p.end_position <= s.next_position),
                     coalesce((SELECT jsonb_object_agg(q.name, q.remote_app) FROM jobs.queue q WHERE q.remote_app IS NOT NULL
                               AND (q.pruned_through > q.receipts_pruned_through OR EXISTS (SELECT FROM jobs.outbox o WHERE o.queue = q.name))), '{}'),
-                    ARRAY(SELECT q.name FROM jobs.queue q WHERE q.remote_app IS NULL)",
+                    ARRAY(SELECT q.name FROM jobs.queue q WHERE q.remote_app IS NULL),
+                    ARRAY(SELECT q.name FROM jobs.queue q WHERE q.remote_app IS NULL AND NOT q.retired),
+                    ARRAY(SELECT q.name FROM jobs.queue q WHERE q.remote_app IS NULL AND
+                          (NOT q.retired AND (q.last_scheduled_at IS NOT NULL OR EXISTS (
+                              SELECT FROM jobs.job j WHERE j.queue = q.name
+                              UNION ALL SELECT FROM jobs.stream s WHERE s.name = q.name AND s.next_position > 0
+                              UNION ALL SELECT FROM jobs.consumer_group g WHERE g.stream = q.name
+                          )) OR EXISTS (
+                              SELECT FROM jobs.job j WHERE j.queue = q.name AND j.state <> 'done'
+                              UNION ALL SELECT FROM jobs.inbox r WHERE r.queue = q.name
+                              UNION ALL SELECT FROM jobs.signal s WHERE s.queue = q.name
+                              UNION ALL SELECT FROM jobs.stream_buffer b WHERE b.stream = q.name
+                              UNION ALL SELECT FROM jobs.stream_record r WHERE r.stream = q.name
+                          ))),
+                    to_regclass('jobs.schedule') IS NOT NULL",
         ));
-        let (local, Json(outbound), receivers) = work.fetch_one(executor).await?;
-        Ok(RelayWork { local, outbound, receivers: receivers.into_iter().collect() })
+        let (local, Json(outbound), receivers, active, retained, schedules) = work.fetch_one(&mut *connection).await?;
+        let named = if schedules {
+            sqlx::query_scalar::<_, String>(self.sql("SELECT DISTINCT s.queue FROM jobs.schedule s JOIN jobs.queue q ON q.name = s.queue WHERE q.remote_app IS NULL AND NOT q.retired"))
+                .fetch_all(&mut *connection)
+                .await?
+        } else {
+            Vec::new()
+        };
+        Ok(RelayWork { local, outbound, receivers: receivers.into_iter().collect(), active: active.into_iter().collect(), retained: retained.into_iter().chain(named).collect() })
     }
 
     pub(crate) fn sql(&self, text: &'static str) -> SqlStr {

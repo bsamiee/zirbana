@@ -45,9 +45,9 @@ fn document(apps: &str, fields: &str) -> String {
 #[test]
 fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
     let apps = [
-        app("portfolio", r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}},"sessions":"cache"},"processes":{"web":{"port":3000},"work":{}}"#),
-        r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"needs":{"db":{"postgres":{}}},"processes":{"work":{}}}"#.to_owned(),
-        r#"{"id":"app:docs","source":{"node":{"folder":"./apps/docs"}},"needs":{"sessions":"kv"},"processes":{"web":{}}}"#.to_owned(),
+        app("portfolio", r#","resources":{"db":{"postgres":{}},"files":{"bucket":{}},"sessions":"cache"},"processes":{"web":{"port":3000},"work":{}}"#),
+        r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"resources":{"db":{"postgres":{}}},"processes":{"work":{}}}"#.to_owned(),
+        r#"{"id":"app:docs","source":{"node":{"folder":"./apps/docs"}},"resources":{"sessions":"kv"},"processes":{"web":{}}}"#.to_owned(),
     ];
     let rows = [
         r#"{"workload":{"app":"app:portfolio","process":"web"}}"#,
@@ -106,7 +106,7 @@ fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
 #[rstest]
 #[case::implied_process_of_no_machine(&app("portfolio", ""), "", &["`environment:production` machines"])]
 #[case::derived_database_of_no_machine_beside_a_bucket_at_its_provider(
-    &app("portfolio", r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}}}"#),
+    &app("portfolio", r#","resources":{"db":{"postgres":{}},"files":{"bucket":{}}}"#),
     "",
     &["`environment:production` machines", "`environment:production` machines"]
 )]
@@ -156,7 +156,7 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
 
 #[test]
 fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Result<(), Failure> {
-    let source = app("portfolio", r#","needs":{"db":{"postgres":{}}},"processes":{"web":{"port":3000,"cpus":2},"work":{"once":true,"gpus":1}}"#);
+    let source = app("portfolio", r#","resources":{"db":{"postgres":{}}},"processes":{"web":{"port":3000,"cpus":2},"work":{"once":true,"gpus":1}}"#);
     let network = r#","networks":[{"name":"office","blocks":["10.20.0.0/16"],"subnets":[{"cidr":"10.20.1.0/24","machines":["machine:web"]},{"cidr":"10.20.2.0/24","machines":["machine:box"]}]}]"#;
     let rows = r#","place":[{"workload":{"app":"app:portfolio","process":"web"},"on":["machine:web","machine:box"],"replicas":3},
         {"workload":{"app":"app:portfolio","process":"work"},"on":"machine:box"},{"workload":"postgres","on":"machine:box"}]"#;
@@ -210,21 +210,21 @@ fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Re
 )]
 #[case::redis_database(r#""sessions":"kv""#, r#","selfHosted":["redis"]"#, ServiceKind::KeyValue, || Ok(Hosting::Machine { engine: ServiceEngine::Redis, on: "machine:web".parse()? }))]
 fn environment_selects_the_host_or_service_engine(
-    #[case] needs: &str,
+    #[case] resources: &str,
     #[case] fields: &str,
     #[case] category: ServiceKind,
     #[case] want: fn() -> Result<Hosting, InvalidValue>,
 ) -> Result<(), Failure> {
-    let text = document(&app("portfolio", &format!(r#","needs":{{{needs}}}"#)), &format!("{ONE}{fields}"));
+    let text = document(&app("portfolio", &format!(r#","resources":{{{resources}}}"#)), &format!("{ONE}{fields}"));
     let placement = realized(&text)?;
     let got = placement.resources.instances.iter().filter(|instance| !instance.shares.is_empty()).map(|instance| (instance.category, &instance.placed.hosting)).collect::<Vec<_>>();
-    assert_eq!(got, [(category, &want()?)], "needs {needs} with {fields}");
+    assert_eq!(got, [(category, &want()?)], "resources {resources} with {fields}");
     Ok(())
 }
 
 #[test]
 fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(), Failure> {
-    let source = app("portfolio", r#","needs":{"db":{"postgres":{}},"events":{"stream":{"from":"db"}}}"#);
+    let source = app("portfolio", r#","resources":{"db":{"postgres":{}},"events":{"stream":{"from":"db"}}}"#);
     let text = document(
         &source,
         &format!(r#"{ONE},"place":[{{"workload":"postgres","on":"machine:web"}},{{"workload":"stream","on":{{"digitalocean.postgres":{{"region":"fra1","size":"db-s-2vcpu-4gb"}}}}}}]"#),
@@ -262,7 +262,7 @@ fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(),
     &["the backend hosted[1] <- the backend hosted[0]"]
 )]
 #[case::members_of_one_category(
-    &document(&app("portfolio", r#","needs":{"files":{"bucket":{}}}"#), &format!(r#"{ONE},"selfHosted":["rustfs","rustfs"],"place":[{{"workload":"bucket","on":"machine:web"}}]"#)),
+    &document(&app("portfolio", r#","resources":{"files":{"bucket":{}}}"#), &format!(r#"{ONE},"selfHosted":["rustfs","rustfs"],"place":[{{"workload":"bucket","on":"machine:web"}}]"#)),
     &["`environment:production` selfHosted[1] <- `environment:production` selfHosted[0]", "`portfolio.files`"]
 )]
 fn conflicting_hosting_choices_for_one_category_are_refused(#[case] text: &str, #[case] want: &[&str]) -> Result<(), Failure> {
@@ -276,7 +276,7 @@ fn conflicting_hosting_choices_for_one_category_are_refused(#[case] text: &str, 
 fn cluster_environment_reports_its_scheduling_beside_each_other_fault() -> Result<(), Failure> {
     let long = "d".repeat(48);
     let text = document(
-        &app("portfolio", &format!(r#","needs":{{"{long}":{{"postgres":{{}}}}}}"#)),
+        &app("portfolio", &format!(r#","resources":{{"{long}":{{"postgres":{{}}}}}}"#)),
         &format!(r#"{ONE},"scheduling":"cluster","daemons":[{{"id":"daemon:sync","command":["sync"],"keep":{{"start":"login"}}}}]"#),
     );
     assert_refused(planned(&text)?, &["`environment:production` scheduling", &format!("`portfolio.{long}`"), "`daemon:sync` keep.start"], "an environment under `cluster`");

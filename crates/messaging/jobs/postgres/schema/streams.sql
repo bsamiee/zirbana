@@ -60,7 +60,7 @@ begin
     if taken = lease_records.wanted then
         return;
     end if;
-    perform from jobs.queue q where q.name = lease_records.stream for share;
+    perform from jobs.queue q where q.name = lease_records.stream for key share;
     perform jobs.require_local_queue(lease_records.stream, true);
     insert into jobs.consumer_group (stream, name, position)
         values (lease_records.stream, lease_records.group_name, jobs.resolve_position(lease_records.stream, lease_records.from_start, lease_records.at_position)) on conflict do nothing;

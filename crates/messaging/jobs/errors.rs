@@ -37,8 +37,14 @@ pub enum JobsError {
     #[error("PostgreSQL did not confirm the commit")]
     CommitUnknown { source: Arc<sqlx::Error> },
     #[cfg(feature = "postgres")]
+    #[error("more than one outbox destination is assigned to queue {queue}")]
+    DuplicateDestination { queue: String },
+    #[cfg(feature = "postgres")]
     #[error("the store answered {code}")]
     Store { code: ErrorCode, source: Arc<sqlx::Error> },
+    #[cfg(feature = "postgres")]
+    #[error("could not reconcile job schema {schema}")]
+    Schema { schema: String, source: Arc<zirbana_postgres::PostgresError> },
 }
 
 impl JobsError {
@@ -48,6 +54,8 @@ impl JobsError {
             Self::NonDeterministic { .. } => Some(ErrorCode::NonDeterministic),
             Self::LeaseLost { .. } => Some(ErrorCode::LeaseExpired),
             Self::UnsupportedOperation { .. } => Some(ErrorCode::InvalidArgument),
+            #[cfg(feature = "postgres")]
+            Self::DuplicateDestination { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
             Self::Store { code, .. } => Some(*code),
             _ => None,

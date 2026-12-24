@@ -295,7 +295,7 @@ async fn apply(target: ServiceTarget<'_>, ServerPlan { changes, pooler_limits }:
     let is_ready = |changed: ChangeTarget<'_>| applied.get(&changed).is_none_or(|outcome| outcome.failure.is_none());
     let ready_work = work.iter().filter(|(database, _)| is_ready(ChangeTarget::Database(database)));
     let queued = stream::iter(ready_work)
-        .map(async |(database, group)| queues::apply(&server, database, group, |role| stored.credential(role, Generated::Password), |role| is_ready(ChangeTarget::Role(role))).await)
+        .map(async |(database, group)| queues::apply(&server, database, group, |role| is_ready(ChangeTarget::Role(role))).await)
         .buffered(bound.get())
         .collect::<Vec<_>>()
         .await;

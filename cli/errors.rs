@@ -5,6 +5,7 @@ use tracing_subscriber::filter::ParseError;
 use zirbana::names::Name;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::requests::FailureClass;
+use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_mcp::TransportError;
 use zirbana_terminal::{TerminalError, program};
 
@@ -24,6 +25,8 @@ pub(crate) enum Action {
     Listen,
     #[display("serve the telemetry receiver")]
     Serve,
+    #[display("exchange work with a job handler")]
+    Worker,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +39,8 @@ pub(crate) enum CliError {
     Log(#[from] ParseError),
     #[error(transparent)]
     Transport(#[from] TransportError),
+    #[error(transparent)]
+    Worker(#[from] JobsError),
     #[error(transparent)]
     Deployment(#[from] DeploymentError),
 }
@@ -51,6 +56,12 @@ impl program::Failure for CliError {
             Self::Io { source, .. } => source.into(),
             Self::Transport(TransportError::Serve(source)) if source.is_panic() => FailureClass::Defect,
             Self::Transport(_) => FailureClass::Unavailable,
+            Self::Worker(failure) => match failure.code() {
+                Some(ErrorCode::Unavailable | ErrorCode::LeaseExpired) => FailureClass::Retry,
+                None if matches!(failure, JobsError::WorkerStopped { .. } | JobsError::UnexpectedReply) => FailureClass::Defect,
+                None if matches!(failure, JobsError::CommitUnknown { .. }) => FailureClass::Unavailable,
+                _ => FailureClass::Refused,
+            },
             Self::Deployment(error) => error.class(),
         };
         match class {

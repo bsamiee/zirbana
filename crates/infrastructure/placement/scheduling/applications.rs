@@ -21,7 +21,7 @@ impl Applications {
     pub fn new<'document>(document: &'document Document, apps: impl IntoIterator<Item = &'document Id<{ Kind::App }>>) -> Self {
         let present = apps.into_iter().collect::<BTreeSet<_>>();
         let links = document.apps.iter().filter(|app| present.contains(&app.id)).flat_map(|app| {
-            app.needs.values().filter_map(move |request| match request {
+            app.resources.values().filter_map(move |request| match request {
                 Request::Process(target) if target.app != app.id => Some((&app.id, target)),
                 _ => None,
             })

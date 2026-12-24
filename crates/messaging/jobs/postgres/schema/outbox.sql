@@ -82,7 +82,7 @@ begin
         end if;
         holder := null;
         reached := reached + 1;
-        perform from jobs.queue q where q.name = entry->>'queue' for share;
+        perform from jobs.queue q where q.name = entry->>'queue' for key share;
         destination := jobs.require_local_queue(entry->>'queue', (entry->>'stream')::boolean);
         if met.id is not null then
             holder := met.job;

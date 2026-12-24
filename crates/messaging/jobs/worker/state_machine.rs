@@ -13,7 +13,7 @@ use crate::duration::PositiveDuration;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, CancellationReason, Completion, DeadLetterCause, Envelope, Lease, Outcome};
 use crate::retry::RetryPolicy;
-use crate::schedule::{Cron, MissedTimes};
+use crate::schedule::{MissedTimes, Schedule};
 use crate::workflow::{HandlerRequest, HandlerResponse, idempotency_key};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -68,7 +68,7 @@ pub(crate) enum Request {
     Lease { count: NonZero<u16>, duration: Duration, attempts: NonZero<u32> },
     Renew { at: Instant, leases: Vec<Lease>, duration: Duration },
     Settle { settlements: Vec<Settlement> },
-    EnqueueScheduled { slot: Timestamp, first: bool },
+    EnqueueScheduled { name: Option<String>, slot: Timestamp, first: bool },
 }
 
 impl Request {
@@ -183,8 +183,8 @@ struct RequestsInFlight {
 }
 
 #[derive(Debug)]
-struct Schedule {
-    cron: Cron,
+struct ScheduleState {
+    schedule: Schedule,
     missed: MissedTimes,
     opened: Timestamp,
     last: Option<Timestamp>,
@@ -196,7 +196,7 @@ pub(crate) struct WorkerState {
     timeout: Option<Duration>,
     lease: Duration,
     poll_interval: Duration,
-    schedule: Option<Schedule>,
+    schedule: Option<ScheduleState>,
     now: Instant,
     wall: Timestamp,
     poll: Option<u16>,
@@ -221,7 +221,7 @@ impl WorkerState {
             timeout: config.timeout.map(PositiveDuration::get),
             lease: config.lease.get(),
             poll_interval: config.poll_interval.get(),
-            schedule: config.schedule.map(|cron| Schedule { cron, missed: config.missed, opened: wall, last: (config.missed == MissedTimes::Skip).then_some(wall) }),
+            schedule: config.schedule.map(|schedule| ScheduleState { schedule, missed: config.missed, opened: wall, last: (config.missed == MissedTimes::Skip).then_some(wall) }),
             now,
             wall,
             poll: None,
@@ -345,7 +345,7 @@ impl WorkerState {
     }
 
     fn next_wake(&self, cutoff: Option<Instant>) -> Option<Instant> {
-        let occurrence = self.schedule.as_ref().and_then(|schedule| schedule.cron.following(self.wall)).and_then(|slot| {
+        let occurrence = self.schedule.as_ref().and_then(|state| state.schedule.cron().following(self.wall)).and_then(|slot| {
             let wait = slot.duration_since(self.wall).clamp(SignedDuration::ZERO, SignedDuration::from_mins(1));
             self.now.checked_add(wait.unsigned_abs())
         });
@@ -424,7 +424,8 @@ impl WorkerState {
     }
 
     fn occurrence(&mut self) -> Option<Request> {
-        let Schedule { cron, missed, opened, last } = self.schedule.as_ref()?;
+        let ScheduleState { schedule, missed, opened, last } = self.schedule.as_ref()?;
+        let cron = schedule.cron();
         let slot = match (missed, *last) {
             (MissedTimes::All, Some(last)) => cron.following(last),
             (MissedTimes::All, None) => cron.newest(*opened).or_else(|| cron.newest(self.wall)),
@@ -432,7 +433,7 @@ impl WorkerState {
         }
         .filter(|&slot| slot <= self.wall)?;
         self.in_flight.scheduling = true;
-        Some(Request::EnqueueScheduled { slot, first: *missed == MissedTimes::All && last.is_none() })
+        Some(Request::EnqueueScheduled { name: schedule.name().map(str::to_owned), slot, first: *missed == MissedTimes::All && last.is_none() })
     }
 
     fn lease_again(&mut self) {

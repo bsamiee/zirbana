@@ -12,7 +12,7 @@ use validated::Validated;
 use crate::connection::execute_formatted;
 use crate::database_settings;
 use crate::errors::PostgresError;
-use crate::roles::RoleNames;
+use crate::roles::{RoleNames, assume};
 use crate::schema::definition::digest;
 use crate::server::Server;
 
@@ -91,14 +91,36 @@ impl Server<'_> {
     }
 
     pub async fn clone_database(&self, spec: CloneSpec<'_>) -> Result<(), NEVec<PostgresError>> {
-        let CloneSpec { database, roles, writer_password, reader_password, template, .. } = spec;
-        let logins = sqlx::query_scalar("SELECT format('CREATE ROLE %I LOGIN PASSWORD %L; CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text, $3::text, $4::text)");
-        let created = self.administer(logins.bind(&roles.writer).bind(writer_password.expose_secret()).bind(&roles.reader).bind(reader_password.expose_secret())).await;
+        let CloneSpec { database, roles, writer_password, reader_password, template, template_roles, .. } = spec;
+        let template_owner = self
+            .endpoints
+            .with_session(self.endpoints.database, async |connection| {
+                Ok(sqlx::query_scalar::<_, String>("SELECT pg_get_userbyid(datdba)::text FROM pg_catalog.pg_database WHERE datname = $1").bind(template).fetch_optional(connection).await?)
+            })
+            .await?;
+        let owner = match template_owner.as_deref() {
+            Some(owner) if owner == template_roles.owner => roles.owner.as_str(),
+            Some(owner) if owner == template_roles.writer => roles.writer.as_str(),
+            Some(owner) => return Err(PostgresError::refused(format_args!("template `{template}`"), format_args!("has an unrecognized owner `{owner}`")).into()),
+            None => return Err(PostgresError::refused(format_args!("template `{template}`"), "does not exist").into()),
+        };
+        let logins = sqlx::query_scalar(
+            "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L; CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text, $3::text, $4::text) ||
+                    CASE WHEN $5::text = $1 THEN '' ELSE format('; CREATE ROLE %1$I NOLOGIN; COMMENT ON ROLE %1$I IS %2$L', $5::text, $6::text) END",
+        );
+        let created = self
+            .administer(logins.bind(&roles.writer).bind(writer_password.expose_secret()).bind(&roles.reader).bind(reader_password.expose_secret()).bind(owner).bind(clone_mark(self.owner, database)))
+            .await;
         let refused = created.as_ref().err().and_then(PostgresError::query).is_some_and(|source| matches!(source, sqlx::Error::Database(_)));
         let cloned = async {
             created?;
-            let copy = sqlx::query_scalar("SELECT format('CREATE DATABASE %I OWNER %I TEMPLATE %I STRATEGY WAL_LOG', $1::text, $2::text, $3::text)");
-            self.administer(copy.bind(database).bind(&roles.writer).bind(template)).await?;
+            self.endpoints
+                .with_session(self.endpoints.database, async |connection| {
+                    assume(connection, &[owner]).await?;
+                    let copy = sqlx::query_scalar("SELECT format('CREATE DATABASE %I OWNER %I TEMPLATE %I STRATEGY WAL_LOG', $1::text, $2::text, $3::text)");
+                    Ok(execute_formatted(connection, copy.bind(database).bind(owner).bind(template)).await?)
+                })
+                .await?;
             self.initialize_clone(spec).await
         };
         match cloned.await {
@@ -122,14 +144,27 @@ impl Server<'_> {
     pub async fn drop_clone(&self, database: &str, roles: &RoleNames) -> Result<(), PostgresError> {
         self.endpoints
             .with_session(self.endpoints.database, async |connection| {
-                let owned = sqlx::query_scalar(
+                let owner = sqlx::query_scalar::<_, String>(
+                    "SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname = $1 AND shobj_description(oid, 'pg_authid') = $2",
+                )
+                .bind(&roles.owner)
+                .bind(clone_mark(self.owner, database))
+                .fetch_optional(&mut *connection)
+                .await?;
+                let owners = iter::once(roles.writer.as_str()).chain(owner.as_deref()).collect::<Vec<_>>();
+                let drop_database = sqlx::query_scalar(
                     "SELECT format('DROP DATABASE %I WITH (FORCE)', d.datname) FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.oid = d.datdba
-                     WHERE d.datname = $1 AND r.rolname = $2",
+                     WHERE d.datname = $1 AND r.rolname::text = ANY($2)",
                 );
-                execute_formatted(connection, owned.bind(database).bind(&roles.writer)).await?;
-                let logins = sqlx::query_scalar("SELECT format('DROP ROLE IF EXISTS %I, %I', $1::text, $2::text)");
-                Ok(execute_formatted(connection, logins.bind(&roles.writer).bind(&roles.reader)).await?)
+                execute_formatted(connection, drop_database.bind(database).bind(&owners)).await?;
+                let logins = sqlx::query_scalar(
+                    "SELECT format('DROP ROLE IF EXISTS %s', string_agg(format('%I', role), ', ')) FROM (SELECT DISTINCT unnest($1::text[]) AS role) AS roles",
+                );
+                let roles = owners.into_iter().chain([roles.reader.as_str()]).collect::<Vec<_>>();
+                Ok(execute_formatted(connection, logins.bind(roles)).await?)
             })
             .await
     }
 }
+
+fn clone_mark(owner: &str, database: &str) -> String { serde_json::json!({ "owner": owner, "clone": database }).to_string() }

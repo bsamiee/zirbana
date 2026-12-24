@@ -57,22 +57,22 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                     from types import MappingProxyType
                     from zirbana import app, backend, container, daemon, ephemeral, files, node, secret
                     primary, fallback = secret(), secret()
-                    build = node("./catalog", env={"PRIMARY": primary, "FALLBACK": fallback, "INLINE": secret()})
+                    build = node("./catalog", env={"PRIMARY": primary, "FALLBACK": fallback})
                     shop = app(
                         "shop",
                         files("dist", build),
                         processes={"web": {"entry": ("node", "serve.js"), "port": 8080}},
                         settings={"catalogToken": primary, "spareToken": fallback},
                     )
-                    preview = app("preview", build, needs={"catalog": shop["processes"]["web"]}, settings={"previewToken": primary, "previewFallback": fallback})
+                    preview = app("preview", build, resources={"catalog": shop["processes"]["web"]}, settings={"previewToken": primary, "previewFallback": fallback})
                     ingest = daemon("ingest", command=("import-feed", "daily"), env={})
                     finish = daemon("finish", command=("publish-feed",), after=UserList([ingest]))
                     env = MappingProxyType({"MODE": ""})
                     keep = MappingProxyType({"attempts": 0, "restart": None})
                     scratch = eval('container("scratch", image="busybox:1.37.0", command=(), env=env, keep=keep, lifetime=ephemeral())')
                     retained = container("retained", image="busybox:1.37.0", command=None, env=env)
-                    studio = backend("studio", apps=UserList([shop, preview]), local=MappingProxyType({"containers": [scratch, retained], "daemons": [ingest, finish]}))
-                    selected = studio
+                    project = backend("studio", shop, preview, local=MappingProxyType({"containers": [scratch, retained], "daemons": [ingest, finish]}))
+                    prototype = backend("prototype")
                     """
             },
             {
@@ -80,14 +80,14 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                 "apps": [
                     {
                         "id": "app:shop",
-                        "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./catalog", "env": {"PRIMARY": "catalogToken", "FALLBACK": "spareToken", "INLINE": "secret"}}}}},
+                        "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./catalog", "env": {"PRIMARY": "catalogToken", "FALLBACK": "spareToken"}}}}},
                         "processes": {"web": {"entry": ["node", "serve.js"], "port": 8080}},
                         "settings": {"catalogToken": "secret", "spareToken": "secret"},
                     },
                     {
                         "id": "app:preview",
-                        "source": {"node": {"folder": "./catalog", "env": {"PRIMARY": "previewToken", "FALLBACK": "previewFallback", "INLINE": "secret"}}},
-                        "needs": {"catalog": {"app": "app:shop", "process": "web"}},
+                        "source": {"node": {"folder": "./catalog", "env": {"PRIMARY": "previewToken", "FALLBACK": "previewFallback"}}},
+                        "resources": {"catalog": {"app": "app:shop", "process": "web"}},
                         "settings": {"previewToken": "secret", "previewFallback": "secret"},
                     },
                 ],
@@ -121,7 +121,8 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                     from enum import Enum
                     import os
                     import pickle
-                    lazy from parts.studio import portfolio
+                    lazy from parts.studio import project
+                    lazy import uninstalled_optional_integration
 
                     class Stage(Enum):
                         DRAFT = "draft"
@@ -133,15 +134,15 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                 "parts/studio.py": """\
                     from zirbana import app, backend, node, postgres
 
-                    web = app("web", node("./web"), needs={"db": postgres()})
-                    portfolio = backend("studio", apps=[web])
+                    web = app("web", node("./web"), resources={"db": postgres()})
+                    project = backend("studio", web)
                     """,
             },
-            {"backend": "studio", "apps": [{"id": "app:web", "source": {"node": {"folder": "./web"}}, "needs": {"db": {"postgres": {}}}}]},
+            {"backend": "studio", "apps": [{"id": "app:web", "source": {"node": {"folder": "./web"}}, "resources": {"db": {"postgres": {}}}}]},
             [
                 ((), str(Path("parts") / "studio.py"), 4),
                 (("apps", 0), str(Path("parts") / "studio.py"), 3),
-                (("apps", 0, "needs", "db"), str(Path("parts") / "studio.py"), 3),
+                (("apps", 0, "resources", "db"), str(Path("parts") / "studio.py"), 3),
                 (("apps", 0, "source"), str(Path("parts") / "studio.py"), 3),
             ],
             "draft\n",
@@ -173,7 +174,7 @@ def test_definition_writes_document_and_customer_source_locations(project: Path,
         pytest.param(
             {"backend.py": 'from zirbana import daemon\nprint("loading jobs")\njob = daemon("job", command=("collect",))\n'},
             ("backend.py",),
-            "loading jobs\n`backend.py` declares no backend: no module-level value is one `backend(...)` returned",
+            "loading jobs\n`backend.py` must export `project` as a value returned by `backend(...)`",
             id="only-an-application-component",
         ),
         pytest.param(
@@ -181,20 +182,20 @@ def test_definition_writes_document_and_customer_source_locations(project: Path,
                 "backend.py": """\
                     from zirbana import backend
                     studio = backend("studio")
-                    preview = backend("preview")
+                    project = {"backend": "preview"}
                     """
             },
             ("backend.py",),
-            "`backend.py` declares 2 backends, `studio`, `preview`, where a definition declares one",
-            id="two-distinct-declarations",
+            "`backend.py` must export `project` as a value returned by `backend(...)`",
+            id="project-is-not-a-backend",
         ),
         pytest.param(
             {
                 "backend.py": """\
                     from zirbana import app, backend, node
                     shop = app("shop", node("./shop"))
-                    studio = backend("studio", apps=[shop])
-                    shop["settings"] = {"loop": studio}
+                    project = backend("studio", shop)
+                    shop["settings"] = {"loop": project}
                     """
             },
             ("backend.py",),
@@ -221,7 +222,7 @@ def test_runner_refuses_the_specific_definition_without_publishing_either_file(p
             id="imported-handler-throws-after-buffered-output",
         ),
         pytest.param({"backend.py": "from zirbana import machines\n"}, "ImportError: cannot import name 'machines'", 1, id="unavailable-sdk-import"),
-        pytest.param({"backend.py": 'from zirbana import backend\nstudio = backend("studio"\n'}, "SyntaxError: '(' was never closed", 1, id="cannot-compile-backend-source"),
+        pytest.param({"backend.py": 'from zirbana import backend\nproject = backend("studio"\n'}, "SyntaxError: '(' was never closed", 1, id="cannot-compile-backend-source"),
         pytest.param(
             {
                 "backend.py": """\
@@ -241,7 +242,7 @@ def test_runner_refuses_the_specific_definition_without_publishing_either_file(p
             id="unattached-process-row",
         ),
         pytest.param(
-            {"backend.py": 'from zirbana import backend\nstudio = backend("studio")\nprint("catalog export cancelled")\nraise SystemExit(23)\n'},
+            {"backend.py": 'from zirbana import backend\nproject = backend("studio")\nprint("catalog export cancelled")\nraise SystemExit(23)\n'},
             "catalog export cancelled",
             23,
             id="explicit-exit-before-publication",

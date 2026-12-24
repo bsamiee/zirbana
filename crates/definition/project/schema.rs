@@ -19,6 +19,8 @@ pub enum Annotation<'text> {
     },
     Version,
     Identity,
+    Declarations,
+    Shared { tag: &'text str, omit: &'text str },
     Kind {
         word: &'text str,
         part: &'text str,
@@ -28,7 +30,10 @@ pub enum Annotation<'text> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<&'text str>,
     },
-    Attach(&'text str),
+    Attach {
+        reference: &'text str,
+        implied: &'text str,
+    },
     Uncalled(&'text str),
 }
 

@@ -1,6 +1,7 @@
 use core::fmt;
 use core::num::NonZero;
 use core::str::FromStr;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Report;
 use std::ffi::OsString;
@@ -20,7 +21,6 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, LOCAL, Owner, ProcessReference};
 use zirbana::resource::Request;
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement};
@@ -89,8 +89,14 @@ struct Container {
 #[derive(Clone, Debug)]
 enum Client {
     Shell,
-    Postgres(Option<(Name, String)>),
-    Redis { engine: ServiceEngine, account: Option<(Name, String)> },
+    Postgres(Option<(Login, String)>),
+    Redis { engine: ServiceEngine, account: Option<Login> },
+}
+
+#[derive(Clone, Debug)]
+struct Login {
+    instance: Name,
+    user: String,
 }
 
 impl FromStr for Address {
@@ -146,7 +152,7 @@ impl fmt::Display for Address {
 impl Subject {
     fn refers_to<'document>(&self, document: &'document Document) -> Option<&'document ProcessReference> {
         let Self::Request { app, key, .. } = self else { return None };
-        document.apps.iter().find(|declared| declared.id.name() == app).and_then(|declared| match declared.needs.get(key) {
+        document.apps.iter().find(|declared| declared.id.name() == app).and_then(|declared| match declared.resources.get(key) {
             Some(Request::Process(reference)) => Some(reference),
             _ => None,
         })
@@ -164,10 +170,14 @@ impl Subject {
     fn services<P: ServicePlacement>(&self, document: &Document, instances: &[Instance<P>]) -> Result<BTreeMap<Name, (String, Client)>, DeploymentError> {
         let mut matches = Vec::new();
         match self {
-            Self::Request { app, key, .. } => {
+            Self::Request { app, key, process } => {
                 let requested = document.apps.iter().find(|declared| declared.id.name() == app).map(|app| Bindings::new(instances).get(app, key)).transpose()?.flatten();
+                let target = format!("request:{app}.{key}");
+                if requested.is_none() && process.is_none() {
+                    return Err(unavailable(&target, "the app declares no resource with this key"));
+                }
                 matches.extend(requested.and_then(|binding| match binding {
-                    Binding::Service(binding) => Some((binding.instance, Some(binding.share), format!("request:{app}.{key}"))),
+                    Binding::Service(binding) => Some((binding.instance, Some((binding.credential_name(), binding.share.native_name.as_str())), target)),
                     Binding::Process(_) => None,
                 }));
             }
@@ -176,18 +186,19 @@ impl Subject {
                 matches.extend(instances.iter().filter_map(|instance| {
                     let share = instance.shares.iter().find(|share| matches!(&share.owner, Owner::Backend { name: owner } if owner == name));
                     let selected = instance.name() == name || !explicit && share.is_some();
-                    selected.then(|| (instance, share, format!("{}:{}", Kind::Instance, instance.name())))
+                    let account = share.map(|share| (Cow::Borrowed(share.native_name.as_str()), share.native_name.as_str()));
+                    selected.then(|| (instance, account, format!("{}:{}", Kind::Instance, instance.name())))
                 }));
             }
             Self::Machine(_) | Self::Container(_) | Self::Process { .. } => {}
         }
         matches
             .into_iter()
-            .map(|(instance, share, target)| {
-                let account = share.map(|share| (instance.name().clone(), share.native_name.clone()));
+            .map(|(instance, names, target)| {
+                let account = |user: Cow<'_, str>| Login { instance: instance.name().clone(), user: user.into_owned() };
                 let client = match instance.placed.engine() {
-                    Some(ServiceEngine::Postgres) => Client::Postgres(account),
-                    Some(engine @ (ServiceEngine::Valkey | ServiceEngine::Redis)) => Client::Redis { engine, account },
+                    Some(ServiceEngine::Postgres) => Client::Postgres(names.map(|(user, database)| (account(user), database.to_owned()))),
+                    Some(engine @ (ServiceEngine::Valkey | ServiceEngine::Redis)) => Client::Redis { engine, account: names.map(|(user, _)| account(user)) },
                     Some(ServiceEngine::Seaweedfs | ServiceEngine::Rustfs | ServiceEngine::Traefik | ServiceEngine::Zitadel | ServiceEngine::Cloudflared) => Client::Shell,
                     None => return Err(DeploymentError::Unsupported { target: instance.name().clone(), reason: "the service runs at its provider".to_owned() }),
                 };
@@ -199,31 +210,26 @@ impl Subject {
 
 impl Container {
     async fn execution(&self, document: &Document, target: &Target, host: &Host, snapshot: Record) -> Result<ExecConfig, DeploymentError> {
-        let account = match &self.client {
-            Client::Shell => None,
-            Client::Postgres(account) | Client::Redis { account, .. } => account.as_ref(),
-        };
-        let record = match (account, target) {
-            (Some(_), Target::Local) => zirbana_state::file::read(&host.records(&checkout(&document.backend, &host.root)), &document.backend).await?,
+        let record = match (&self.client, target) {
+            (Client::Postgres(Some(_)) | Client::Redis { account: Some(_), .. }, Target::Local) =>
+                zirbana_state::file::read(&host.records(&checkout(&document.backend, &host.root)), &document.backend).await?,
             _ => snapshot,
         };
-        let account = account
-            .map(|(instance, user)| {
-                let stored = record.instances.get(instance).ok_or_else(|| PlanError::unrecorded(instance))?;
-                let password =
-                    stored.share_secret(user, Generated::Password).ok_or_else(|| RecordError::Missing { instance: instance.clone(), field: format!("{} of `{user}`", Generated::Password) })?;
-                Ok::<_, DeploymentError>((user.as_str(), password.expose_secret()))
-            })
-            .transpose()?;
-        let (command, environment) = match (&self.client, account) {
-            (Client::Shell, _) => (vec!["sh".to_owned()], None),
-            (Client::Postgres(_), None) => (["psql", "-X", "-U", "postgres", "-d", "postgres"].map(str::to_owned).into(), None),
-            (Client::Postgres(_), Some((database, password))) =>
-                (["psql", "-X", "--host=127.0.0.1", "-U", database, "-d", database].map(str::to_owned).into(), Some(vec![format!("PGPASSWORD={password}")])),
-            (Client::Redis { engine, .. }, None) => (vec![format!("{engine}-cli")], None),
-            (Client::Redis { engine, .. }, Some((user, password))) => {
+        let environment = |variable: &str, Login { instance, user }: &Login| {
+            let password = record.stored(instance)?.credential(user, Generated::Password)?;
+            Ok::<_, DeploymentError>(Some(vec![format!("{variable}={}", password.expose_secret())]))
+        };
+        let (command, environment) = match &self.client {
+            Client::Shell => (vec!["sh".to_owned()], None),
+            Client::Postgres(None) => (["psql", "-X", "-U", "postgres", "-d", "postgres"].map(str::to_owned).into(), None),
+            Client::Postgres(Some((login, database))) => (
+                ["psql", "-X", "--host=127.0.0.1", "-U", login.user.as_str(), "-d", database].map(str::to_owned).into(),
+                environment("PGPASSWORD", login)?,
+            ),
+            Client::Redis { engine, account: None } => (vec![format!("{engine}-cli")], None),
+            Client::Redis { engine, account: Some(login) } => {
                 let variable = crate::services::valkey::client_auth(*engine).ok_or(RecordError::UnsupportedClient { engine: *engine })?;
-                (vec![format!("{engine}-cli"), "--user".to_owned(), user.to_owned()], Some(vec![format!("{variable}={password}")]))
+                (vec![format!("{engine}-cli"), "--user".to_owned(), login.user.clone()], environment(variable, login)?)
             }
         };
         Ok(ExecConfig { cmd: Some(command), env: environment, ..ExecConfig::default() })
@@ -306,6 +312,7 @@ impl Address {
             },
             _ => Ok(BTreeMap::new()),
         };
+        let explicit_resource = matches!(&self.subject, Subject::Request { process: None, .. });
         let empty = BTreeMap::new();
         let service_matches = services.as_ref().unwrap_or(&empty);
         let listed = stream::iter(engines)
@@ -340,6 +347,7 @@ impl Address {
                 let choices = choices.map(|choice| choice.choice()).sorted().join(", ");
                 match (choices.is_empty(), NEVec::try_from_vec(unread), services) {
                     (false, _, _) => Err(unavailable(&self.written, format!("choose one of {choices}"))),
+                    (true, _, Err(error)) if explicit_resource => Err(error),
                     (true, Some(unread), _) => Err(DeploymentError::Machines(unread)),
                     (true, None, Err(part)) => Err(part),
                     (true, None, Ok(_)) => Err(unavailable(&self.written, format!("no matching deployed resource in {project}"))),

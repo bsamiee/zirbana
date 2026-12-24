@@ -145,6 +145,13 @@ pub struct ServiceBinding<'instance, P> {
     queue: Option<QueueBinding>,
 }
 
+impl<'instance, P> ServiceBinding<'instance, P> {
+    #[must_use]
+    pub fn credential_name(&self) -> Cow<'instance, str> {
+        self.queue.as_ref().map_or(Cow::Borrowed(self.share.native_name.as_str()), |queue| Cow::Owned(resource_name(&queue.role, ServiceKind::RelationalDatabase)))
+    }
+}
+
 #[derive(Debug)]
 struct QueueBinding {
     name: Owner,
@@ -207,7 +214,7 @@ impl<'definition, P> Bindings<'definition, P> {
         })
     }
 
-    pub fn get(&self, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> { app.needs.get(key).map(|request| self.bind(app, key, request)).transpose() }
+    pub fn get(&self, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> { app.resources.get(key).map(|request| self.bind(app, key, request)).transpose() }
 
     pub(crate) fn bind(&self, app: &App, key: &Key, request: &'definition Request) -> Result<Binding<'definition, P>, PlanError> {
         let Self { holders, .. } = self;
@@ -251,7 +258,7 @@ impl<'definition, P> Bindings<'definition, P> {
 impl<'definition, P: ServicePlacement> Bindings<'definition, P> {
     #[must_use]
     pub fn needed(&self, app: &App) -> Vec<&'definition Instance<P>> {
-        let origins = app.needs.iter().filter_map(|(key, request)| match self.bind(app, key, request) {
+        let origins = app.resources.iter().filter_map(|(key, request)| match self.bind(app, key, request) {
             Ok(Binding::Service(binding)) => Some(binding.instance.name()),
             Ok(Binding::Process(_)) | Err(_) => None,
         });
@@ -277,7 +284,7 @@ impl<'definition, P: ServicePlacement> Bindings<'definition, P> {
         let outcomes = self.resolve(app).map(|(_, need, binding)| {
             let category = need.kind;
             let variables = need.fields.into_iter().map(|field| (field.property, field.variable));
-            let ServiceBinding { instance: selected, share, queue } = match binding? {
+            let binding = match binding? {
                 Binding::Service(service) => service,
                 Binding::Process(reference) => {
                     let absent = |reason: &str| PlanError::unconnected(Subject::Process(reference.clone()), reason);
@@ -311,7 +318,9 @@ impl<'definition, P: ServicePlacement> Bindings<'definition, P> {
                     return Ok(values.collect());
                 }
             };
-            let native_name = share.native_name.as_str();
+            let selected = binding.instance;
+            let native_name = binding.share.native_name.as_str();
+            let credential = binding.credential_name();
             let instance = selected.name();
             let served = kept.get(instance).ok_or_else(|| PlanError::unrecorded(instance))?;
             let unlogged = |login: &str| PlanError::unconnected(service(instance), format!("holds no credential for `{login}`"));
@@ -320,18 +329,18 @@ impl<'definition, P: ServicePlacement> Bindings<'definition, P> {
                 Some(Credential::Key { .. } | Credential::Identity(_)) | None => Err(unlogged(login)),
             };
             let connection = match need.request {
-                Request::Postgres(_) => Ok(Connection::Database { native_name, password: password(native_name)?, reader: password(&engine_role(native_name, EngineRole::Reader))? }),
-                Request::Cache | Request::Kv => Ok(Connection::Prefix { native_name, password: password(native_name)? }),
-                Request::Bucket(_) => match served.credentials.get(native_name) {
+                Request::Postgres(_) => Ok(Connection::Database { native_name, password: password(&credential)?, reader: password(&engine_role(native_name, EngineRole::Reader))? }),
+                Request::Cache | Request::Kv => Ok(Connection::Prefix { native_name, password: password(&credential)? }),
+                Request::Bucket(_) => match served.credentials.get(credential.as_ref()) {
                     Some(Credential::Key { id, secret }) => Ok(Connection::Bucket { native_name, id, secret }),
                     Some(Credential::Password(_) | Credential::Identity(_)) | None => Err(unlogged(native_name)),
                 },
-                Request::Stream(_) => Ok(Connection::Stream { native_name, app: app.id.name(), password: password(native_name)? }),
-                Request::Queue(_) | Request::Receive(_) => queue.as_ref().map_or_else(
+                Request::Stream(_) => Ok(Connection::Stream { native_name, app: app.id.name(), password: password(&credential)? }),
+                Request::Queue(_) | Request::Receive(_) => binding.queue.as_ref().map_or_else(
                     || Err(PlanError::unconnected(service(instance), format!("gives no connection value for {category}"))),
-                    |QueueBinding { name, role, database }| Ok(Connection::Queue { name, role, database, password: password(&resource_name(role, ServiceKind::RelationalDatabase))? }),
+                    |QueueBinding { name, role, database }| Ok(Connection::Queue { name, role, database, password: password(&credential)? }),
                 ),
-                Request::Identity(_) => match served.credentials.get(native_name) {
+                Request::Identity(_) => match served.credentials.get(credential.as_ref()) {
                     Some(Credential::Identity(endpoint)) => Ok(Connection::Identity(*endpoint)),
                     Some(Credential::Key { .. } | Credential::Password(_)) | None => Err(unlogged(native_name)),
                 },
@@ -380,10 +389,9 @@ fn addressed<K>(
             let endpoint = endpoint()?;
             let direct = (&endpoint.host, endpoint.port, database);
             let pooled = || endpoint.pool.as_ref().and_then(|pool| pool.endpoint(database, user));
-            let (host, port, database) = match (connection, property) {
-                (_, Property::PoolUrl) => pooled().ok_or_else(|| absent(property))?,
-                (Connection::Queue { .. } | Connection::Stream { .. }, Property::Url) => pooled().unwrap_or(direct),
-                (_, Property::ReadUrl) => endpoint.reader.as_ref().map_or(direct, |(host, port)| (host, *port, database)),
+            let (host, port, database) = match property {
+                Property::PoolUrl => pooled().ok_or_else(|| absent(property))?,
+                Property::ReadUrl => endpoint.reader.as_ref().map_or(direct, |(host, port)| (host, *port, database)),
                 _ => direct,
             };
             located("postgresql", host, port, (user, password), database, [("sslmode", endpoint.tls.postgres())]).map_err(malformed)
@@ -412,7 +420,7 @@ fn addressed<K>(
             | (Connection::Bucket { native_name, .. }, Property::Bucket)
             | (Connection::Stream { native_name, .. }, Property::Name) => Ok(SecretString::from(native_name)),
             (Connection::Database { password, .. } | Connection::Prefix { password, .. }, Property::Password) => Ok(password.clone()),
-            (Connection::Database { native_name, password, .. }, Property::Url | Property::PoolUrl) | (Connection::Stream { native_name, password, .. }, Property::Url) =>
+            (Connection::Database { native_name, password, .. } | Connection::Stream { native_name, password, .. }, Property::Url | Property::PoolUrl) =>
                 pg(native_name, password, native_name),
             (Connection::Database { native_name, reader, .. }, Property::ReadUrl) => pg(&engine_role(native_name, EngineRole::Reader), reader, native_name),
             (Connection::Prefix { native_name, .. }, Property::Prefix) => Ok(SecretString::from(format!("{native_name}:"))),
@@ -436,7 +444,7 @@ fn addressed<K>(
             })),
             (Connection::Queue { .. } | Connection::Stream { .. }, Property::Store) =>
                 engine.or_else(|| interface(category).instance.map(|(_, default)| default)).map(|selected| SecretString::from(selected.to_string())).ok_or_else(|| absent(property)),
-            (Connection::Queue { role, database, password, .. }, Property::Url) =>
+            (Connection::Queue { role, database, password, .. }, Property::Url | Property::PoolUrl) =>
                 pg(&resource_name(role, ServiceKind::RelationalDatabase), password, &resource_name(database, ServiceKind::RelationalDatabase)),
             (Connection::Queue { name, .. }, Property::Name) => Ok(SecretString::from(resource_name(name, ServiceKind::Queue))),
             (Connection::Stream { app, .. }, Property::App) => Ok(SecretString::from(app.to_string())),

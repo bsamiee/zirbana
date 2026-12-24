@@ -13,7 +13,6 @@ export const reference: unique symbol = Symbol('reference');
 
 export const position: unique symbol = Symbol.for(`${manifest.name}.position`);
 
-
 const alternatives = new Intl.ListFormat('en', { type: 'disjunction' });
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -58,7 +57,7 @@ const identity = (value: unknown, word: string): string | undefined => {
     return typeof id === 'string' && id.startsWith(`${word}:`) ? id : undefined;
 };
 
-export function written<Value>(value: Value): Value {
+export function written<Value>(value: Value, field?: string, implied?: object): Value {
     if (!held(value)) return value;
     const site = getCallSites({ sourceMap: true }).values().map(({ scriptName, lineNumber }) => [
         scriptName.startsWith('file:') ? fileURLToPath(scriptName) : scriptName,
@@ -67,7 +66,17 @@ export function written<Value>(value: Value): Value {
         const path = relative(import.meta.dirname, file);
         return line > 0 && isAbsolute(file) && (isAbsolute(path) || path.startsWith(`..${sep}`));
     });
-    return Object.defineProperty(value, position, { value: site });
+    Object.defineProperty(value, position, { value: site });
+    if (field === undefined) return value;
+    return Object.defineProperty(value, reference, {
+        get() {
+            const rows = value[field];
+            const entries = held(rows) ? Object.entries(rows) : [];
+            if (entries.length > 1) throw new TypeError(`${value['id']} has multiple ${field}. Choose ${alternatives.format(entries.map(([name]) => name))}`);
+            const selected = entries.at(0)?.[1];
+            return held(selected) && reference in selected ? selected[reference] : implied;
+        },
+    });
 }
 
 export function distinct<Word extends string>(word: Word): Distinct<Word> {
@@ -77,6 +86,19 @@ export function distinct<Word extends string>(word: Word): Distinct<Word> {
 export function named<Word extends string>(word: Word, name: string, builder: string, part: string): `${Word}:${string}` {
     if (typeof name !== 'string') throw refused(builder, part, 'text', name);
     return `${word}:${name}`;
+}
+
+export function compose<Options extends object>(declarations: readonly unknown[], fields: Readonly<Record<string, string>>, builder: string): Options {
+    const last = declarations.at(-1);
+    const options = held(last) && !Array.isArray(last) && !(position in last) && !('id' in last) ? last : undefined;
+    const misplaced = Object.values(fields).find((field) => options && Object.hasOwn(options, field));
+    if (misplaced) throw new TypeError(`${builder}() takes ${misplaced} as positional declarations`);
+    const groups = Object.groupBy(options ? declarations.slice(0, -1) : declarations, (item) => {
+        const match = Object.entries(fields).find(([word]) => identity(item, word));
+        if (!match) throw refused(builder, 'declarations', alternatives.format(Object.keys(fields)), item);
+        return match[1];
+    });
+    return { ...options, ...groups } as Options;
 }
 
 export function attach<Rows extends { readonly [key: string]: object }, Reference>(
@@ -102,11 +124,21 @@ export function project<Wire>(
     ]));
 }
 
+export function shared<Value extends object>(value: Value, tag: keyof Value, omit: string): Value {
+    const fields = value[tag];
+    if (!held(fields) || !Object.hasOwn(fields, omit)) return value;
+    const copied = { ...value, [tag]: Object.fromEntries(Object.entries(fields).filter(([key]) => key !== omit)) };
+    return position in value ? Object.defineProperty(copied, position, { value: value[position] }) : copied;
+}
+
 export function keyed<Value>(value: Value, keys: { readonly [key: string]: unknown } | undefined, paths: ReadonlyArray<ReadonlyArray<string | null>>): Value {
     const holders = Map.groupBy(Object.entries(keys ?? {}), ([, kept]) => kept);
     const resolved = (leaf: unknown): unknown => {
-        const [only, ...more] = held(leaf) ? (holders.get(leaf) ?? []) : [];
-        return only !== undefined && more.length === 0 ? only[0] : leaf;
+        if (!held(leaf)) return leaf;
+        const [only, ...others] = holders.get(leaf) ?? [];
+        if (!only) throw new TypeError('The referenced value must be declared on this app');
+        if (others.length) throw new TypeError(`The referenced value has multiple names on this app. Specify ${alternatives.format([only, ...others].map(([key]) => key))}`);
+        return only[0];
     };
     const at = (node: unknown, [step, ...rest]: ReadonlyArray<string | null>): unknown => {
         if (step === undefined) return resolved(node);

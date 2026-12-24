@@ -75,10 +75,10 @@ fn postgres_sources_distinguish_queue_home_stream_owner_and_start_position() -> 
     let tail = stream(r#","from":"end""#)?;
     assert_matches!(
         queue.source,
-        Source::Queue(Queue::Postgres { url, name }) if (url.as_str(), name.as_str()) == ("postgres://media@db:5432/media", "uploads")
+        Source::Queue(Queue::Postgres { url, name, .. }) if (url.as_str(), name.as_str()) == ("postgres://media@db:5432/media", "uploads")
     );
     let read = |source| match source {
-        Source::Stream(Stream::Postgres { url, name, app, worker, from }) => Some((url, name, app, worker, from)),
+        Source::Stream(Stream::Postgres { url, name, app, worker, from, .. }) => Some((url, name, app, worker, from)),
         _ => None,
     };
     let expected = |from| Some(("postgres://db/activity".to_owned(), "changes".to_owned(), "api".to_owned(), "feed".to_owned(), from));

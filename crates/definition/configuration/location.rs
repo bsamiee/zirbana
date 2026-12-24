@@ -129,7 +129,7 @@ impl<'root> SourceTree<'root> {
                     projects.locate(&folder, bin, self.toolchain).await
                 }
                 .await;
-                found.push((query, located.map(|path| path.map(|path| GeneratedFile { path, target: Target::Rust }))));
+                found.push((query, located.map(|placed| placed.map(|(path, library)| GeneratedFile { path, target: Target::Rust { library } }))));
             }
             found
         };
@@ -179,8 +179,14 @@ pub enum Target {
     TypeScript,
     JavaScript,
     Python,
-    Rust,
-    CSharp { namespace: String },
+    Rust { library: Library },
+    CSharp { namespace: String, library: Library },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Library {
+    Embedded,
+    Referenced,
 }
 
 impl Target {
@@ -191,8 +197,8 @@ impl Target {
             Self::TypeScript => crate::typescript::render(app, &variables, true),
             Self::JavaScript => crate::typescript::render(app, &variables, false),
             Self::Python => crate::python::render(app, variables),
-            Self::Rust => crate::rust::render(app, variables),
-            Self::CSharp { namespace } => crate::csharp::render(app, variables, namespace),
+            Self::Rust { library } => crate::rust::render(app, &variables, *library),
+            Self::CSharp { namespace, library } => crate::csharp::render(app, &variables, namespace, *library),
         }
     }
 }

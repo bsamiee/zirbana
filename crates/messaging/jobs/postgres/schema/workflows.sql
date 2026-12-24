@@ -115,6 +115,9 @@ create or replace function jobs.signal(queue text, name text, payload json) retu
 declare
     named jobs.queue := jobs.authorize_send(signal.queue);
 begin
+    if named.retired then
+        raise exception 'queue or stream % has retired', signal.queue using errcode = 'JB006';
+    end if;
     if named.stream then
         raise exception 'stream % takes no signal', signal.queue using errcode = 'JB003';
     end if;

@@ -24,6 +24,7 @@ const SDK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/python/zirbana/p
 const FAILED: &str = "definition `backend.ts` failed: ";
 const FAILED_PYTHON: &str = "definition `backend.py` failed: ";
 const UNDECLARED: &str = "`backend.ts` declares no backend: it has no default export, or one JSON cannot hold";
+
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
@@ -131,7 +132,7 @@ fn hosts_preserve_explicit_nested_null_and_omit_unsupplied_builder_fields(#[case
 import { app, backend, node } from "zirbana";
 const shop = app("shop", node("./shop", { env: { MODE: "missingShop" } }));
 const worker = app("worker", node("./worker", { env: { INBOX: "missingWorker" } }));
-export default backend("studio", { apps: [shop, worker] });
+export default backend("studio", shop, worker);
 "#
 )]
 #[case::python(
@@ -143,7 +144,7 @@ from zirbana import app, backend, node
 
 shop = app("shop", node("./shop", env={"MODE": "missingShop"}))
 worker = app("worker", node("./worker", env={"INBOX": "missingWorker"}))
-studio = backend("studio", apps=[shop, worker])
+project = backend("studio", shop, worker)
 "#
 )]
 fn hosts_report_both_independently_unresolved_build_settings(#[case] shop: u32, #[case] worker: u32, #[case] file: &str, #[case] source: &str) -> io::Result<()> {
@@ -195,7 +196,7 @@ fn definition_prints_its_document_alone_on_stdout_and_its_own_writes_and_warning
     ("NODE_OPTIONS", "--no-experimental-strip-types"),
 )]
 #[case::python_with_its_folder_off_the_module_path(
-    &[("part.py", "name = \"tools\"\n"), ("backend.py", "from part import name\nfrom zirbana import backend\n\ntools = backend(name)\n")],
+    &[("part.py", "name = \"tools\"\n"), ("backend.py", "from part import name\nfrom zirbana import backend\n\nproject = backend(name)\n")],
     ("PYTHONSAFEPATH", "1"),
 )]
 fn caller_setting_that_would_keep_the_runner_from_the_definition_leaves_the_run_as_written(#[case] files: &[(&str, &str)], #[case] setting: (&str, &str)) -> Result<(), Failure> {
@@ -207,7 +208,7 @@ fn caller_setting_that_would_keep_the_runner_from_the_definition_leaves_the_run_
 
 #[rstest]
 #[case::typescript_as_no_main_module(("backend.ts", r#"export default { schema: "<version>", backend: import.meta.main ? "main" : "tools" };"#), "tools")]
-#[case::python_aliases_one_backend_in_the_module_of_its_stem(("backend.py", "from zirbana import backend\n\ntools = backend(__name__)\nalias = tools\n"), "backend")]
+#[case::python_exports_one_backend_from_the_module_of_its_stem(("backend.py", "from zirbana import backend\n\nproject = backend(__name__)\nother = backend(\"other\")\n"), "backend")]
 #[case::reading_stdin(("backend.ts", r#"import { readFileSync } from "node:fs"; export default { schema: "<version>", backend: readFileSync(0, "utf8") || "tools" };"#), "tools")]
 #[case::throwing_from_a_timer_after_its_module_evaluated(
     ("backend.ts", r#"setTimeout(() => { throw new Error("broke after its module evaluated"); }, 60_000); export default { schema: "<version>", backend: "tools" };"#),
@@ -268,7 +269,7 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
 #[case::python_backend_json_cannot_hold(
     &[("backend.py", concat!(
         "from zirbana import backend, container\n\n",
-        "tools = backend(\"tools\", local={\"containers\": [container(\"a\", image=\"busybox:1.37.0\", keep={\"attempts\": float(\"nan\")})]})\n",
+        "project = backend(\"tools\", local={\"containers\": [container(\"a\", image=\"busybox:1.37.0\", keep={\"attempts\": float(\"nan\")})]})\n",
     ))],
     ExitCode::DataErr,
     &["`backend.py` declares a backend JSON cannot hold: ", "Out of range float values", FAILED_PYTHON],
@@ -321,7 +322,7 @@ fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
         ("backend.ts", concat!(
             "import { backend, container, environment } from 'zirbana';\nimport { first, second } from './production.ts';\n",
             "const here = container('web', { image: 'busybox:1.37.0' });\n",
-            "export default backend('tools', { local: { containers: [here] }, environments: [environment('production', { containers: [first, second] })] });\n",
+            "export default backend('tools', environment('production', first, second), { local: { containers: [here] } });\n",
         )),
         ("production.ts", concat!(
             "import { container } from 'zirbana';\nexport const first = container('web', { image: 'busybox:1.37.0' });\n",
@@ -334,7 +335,7 @@ fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
 #[case::python_field_of_a_record_a_builder_returned(
     &[("backend.py", concat!(
         "from zirbana import backend, daemon\nfirst = daemon(\"first\", command=[\"first\"])\nsecond = daemon(\"Second\", command=[\"second\"])\n",
-        "tools = backend(\"tools\", local={\"daemons\": [first, second]})\n",
+        "project = backend(\"tools\", local={\"daemons\": [first, second]})\n",
     ))],
     &["refuses, written at backend.py:3: local.daemons[1].id:", "`Second`"],
 )]

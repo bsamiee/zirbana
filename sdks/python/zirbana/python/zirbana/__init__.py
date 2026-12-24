@@ -1,4 +1,4 @@
-# --- [DECLARATIONS] --------------------------------------------------------------------
+# --- [DECLARATIONS] ---------------------------------------------------------------------
 
 """Builders of a definition, and the shapes they return."""
 
@@ -8,7 +8,7 @@ from typing import Literal, NewType, NotRequired, ReadOnly, TypedDict, cast, ove
 from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
 import zirbana._values
 
-__all__ = ["AccountBucket", "Acme", "AddressAttachment", "AddressFamily", "AddressSource", "AddressSourceAdoptAddress", "AddressSourceAdoptAddressFields", "AddressSourceAllocateAddress", "AddressSourceAllocateAddressFields", "App", "AppId", "AppProcesses", "Asset", "AssetDisk", "AssetDiskSnapshot", "AssetMachineImage", "AssetReservedAddress", "Attempts", "AwsEc2", "AwsLaunch", "AwsRds", "AwsS3", "AzureDnsZone", "AzureFlexibleServer", "AzureLaunch", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceFields", "BackupPolicy", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketAwsS3", "BucketBackblazeB2", "BucketCloudflareR2", "BucketS3Compatible", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanServer", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "CloudflareZone", "Container", "ContainerId", "Crate", "Cron5", "Daemon", "DaemonId", "Days", "DigitaloceanPostgres", "DigitaloceanServer", "DigitaloceanZone", "Disk", "DiskAttachment", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "DiskSource", "DiskSourceAdoptDisk", "DiskSourceAdoptDiskFields", "DiskSourceNewDisk", "DiskSourceNewDiskFields", "DiskSourceRestoreDisk", "DiskSourceRestoreDiskFields", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Endpoint", "Environment", "EnvironmentId", "ExistingPolicy", "Exporter", "Extension", "ExtensionNameVersion", "Files", "GitHubDelivery", "GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleLaunch", "HostIdentity", "HostIdentityHostAuthority", "HostIdentityHostKey", "HostedService", "HostedServiceAwsObjectStorage", "HostedServiceAwsRds", "HostedServiceAzureFlexibleServer", "HostedServiceDigitaloceanPostgres", "HostedServiceDigitaloceanSpaces", "HostedServiceGoogleCloudSql", "HostingerLaunch", "HostingerVps", "Http", "Identity", "Image", "IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusLaunch", "IncusMachine", "Ingress", "Instance", "InstanceId", "InstanceServesItemQueue", "IpNet", "Ipv4Net", "Ipv6Net", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineConnection", "MachineId", "MachineImage", "Move", "Nat", "Network", "NetworkNetbirdNetwork", "NetworkNetbirdNetworkFields", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "NetworkTailscaleTailnet", "NetworkTailscaleTailnetFields", "ObjectStorage", "Objects", "Once", "OnceSeed", "OnceSeedFields", "OtlpProtocol", "Override", "Package", "Place", "Postgres", "PostgresLimits", "PostgresSetting", "PreviewPolicy", "Process", "ProcessReference", "Queue", "QueueName", "Ready", "ReadyExecWithin", "ReadyHttpWithin", "ReadyTcpWithin", "Receive", "ReceiveQueue", "Redirect", "Renew", "Repository", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestQueueName", "RequestReceive", "RequestStream", "ReservedAddress", "ResourceKind", "Restart", "RetireMachine", "Route", "Route53Zone", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "SelfHostedService", "Server", "ServerAwsInstance", "ServerAzureVm", "ServerDigitaloceanDroplet", "ServerDigitaloceanDropletFields", "ServerExisting", "ServerExistingFields", "ServerGoogleInstance", "ServerHostingerOrder", "ServerIncusInstance", "Setting", "SettingSetting", "Signal", "Size", "SnapshotSource", "SnapshotSourceAdoptSnapshot", "SnapshotSourceAdoptSnapshotFields", "SnapshotSourceCopyDisk", "SnapshotSourceCopyDiskFields", "Source", "SourceFiles", "SourceImage", "Ssh", "SshAlgorithms", "SshIdentity", "SshIdentitySshAgent", "SshIdentitySshAgentFields", "SshIdentitySshCertificate", "SshIdentitySshCertificateFields", "Start", "StaticRoute", "Steady", "Stop", "StorageDisposition", "Stream", "Structure", "Subnet", "Telemetry", "Tunnel", "UserName", "VirtualNetwork", "Visibility", "Weekday", "Window", "WorkingDirectory", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "ZoneId", "acme", "adopt_address", "adopt_disk", "adopt_snapshot", "allocate_address", "app", "aws", "azure", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "copy_disk", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "ephemeral", "existing", "expiring", "external_zone", "file", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "machine", "machine_image", "nat", "netbird", "new_disk", "node", "otlp", "override", "place", "postgres", "python", "queue", "receive", "redis", "reserved_address", "restore_disk", "retire_machine", "route", "rust", "rustfs", "s3_compatible", "scrape", "secret", "setting", "ssh", "ssh_agent", "ssh_certificate", "stable", "static_route", "stream", "subnet", "tailscale", "telemetry", "vpc"]
+__all__ = ["AccountBucket", "Acme", "AddressAttachment", "AddressFamily", "AddressSource", "AddressSourceAdoptAddress", "AddressSourceAdoptAddressFields", "AddressSourceAllocateAddress", "AddressSourceAllocateAddressFields", "App", "AppId", "AppProcesses", "Asset", "AssetDisk", "AssetDiskSnapshot", "AssetMachineImage", "AssetReservedAddress", "Attempts", "AwsEc2", "AwsLaunch", "AwsRds", "AwsS3", "AzureDnsZone", "AzureFlexibleServer", "AzureLaunch", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceFields", "BackupPolicy", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketAwsS3", "BucketBackblazeB2", "BucketCloudflareR2", "BucketS3Compatible", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanServer", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "CloudflareZone", "Container", "ContainerId", "Crate", "Cron5", "Daemon", "DaemonId", "Days", "DigitaloceanPostgres", "DigitaloceanServer", "DigitaloceanZone", "Disk", "DiskAttachment", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "DiskSource", "DiskSourceAdoptDisk", "DiskSourceAdoptDiskFields", "DiskSourceNewDisk", "DiskSourceNewDiskFields", "DiskSourceRestoreDisk", "DiskSourceRestoreDiskFields", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Endpoint", "Environment", "EnvironmentId", "ExistingPolicy", "Exporter", "Extension", "ExtensionNameVersion", "Files", "GitHubDelivery", "GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleLaunch", "HostIdentity", "HostIdentityHostAuthority", "HostIdentityHostKey", "HostedService", "HostedServiceAwsObjectStorage", "HostedServiceAwsRds", "HostedServiceAzureFlexibleServer", "HostedServiceDigitaloceanPostgres", "HostedServiceDigitaloceanSpaces", "HostedServiceGoogleCloudSql", "HostingerLaunch", "HostingerVps", "Http", "Identity", "Image", "IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusLaunch", "IncusMachine", "Ingress", "Instance", "InstanceId", "InstanceServesItemQueue", "IpNet", "Ipv4Net", "Ipv6Net", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineConnection", "MachineId", "MachineImage", "Move", "Nat", "Network", "NetworkNetbirdNetwork", "NetworkNetbirdNetworkFields", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "NetworkTailscaleTailnet", "NetworkTailscaleTailnetFields", "ObjectStorage", "Objects", "Once", "OnceSeed", "OnceSeedFields", "OtlpProtocol", "Override", "Package", "Place", "Postgres", "PostgresLimits", "PostgresSetting", "PreviewPolicy", "Process", "ProcessReference", "Queue", "QueueName", "Ready", "ReadyExecWithin", "ReadyHttpWithin", "ReadyTcpWithin", "Receive", "ReceiveQueue", "Redirect", "Renew", "Repository", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestQueueName", "RequestReceive", "RequestStream", "ReservedAddress", "ResourceKind", "Restart", "RetireMachine", "Route", "Route53Zone", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "SelfHostedService", "Server", "ServerAwsInstance", "ServerAzureVm", "ServerDigitaloceanDroplet", "ServerDigitaloceanDropletFields", "ServerExisting", "ServerExistingFields", "ServerGoogleInstance", "ServerHostingerOrder", "ServerIncusInstance", "Setting", "SettingSetting", "Signal", "Size", "SnapshotSource", "SnapshotSourceAdoptSnapshot", "SnapshotSourceAdoptSnapshotFields", "SnapshotSourceCopyDisk", "SnapshotSourceCopyDiskFields", "Source", "SourceFiles", "SourceImage", "Ssh", "SshAlgorithms", "SshIdentity", "SshIdentitySshAgent", "SshIdentitySshAgentFields", "SshIdentitySshCertificate", "SshIdentitySshCertificateFields", "Start", "StaticRoute", "Steady", "Stop", "StorageDisposition", "Stream", "Structure", "Subnet", "Telemetry", "Tunnel", "UserName", "VirtualNetwork", "Visibility", "Weekday", "Window", "WorkingDirectory", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "ZoneId", "acme", "adopt_address", "adopt_disk", "adopt_snapshot", "allocate_address", "app", "aws", "azure", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "copy_disk", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "ephemeral", "existing", "expiring", "external_zone", "file", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "local", "machine", "machine_image", "nat", "netbird", "new_disk", "node", "otlp", "override", "place", "postgres", "python", "queue", "receive", "redis", "reserved_address", "restore_disk", "retire_machine", "route", "rust", "rustfs", "s3_compatible", "scrape", "secret", "setting", "ssh", "ssh_agent", "ssh_certificate", "stable", "static_route", "stream", "subnet", "tailscale", "telemetry", "vpc"]
 
 AppId = NewType("AppId", str)
 
@@ -64,10 +64,10 @@ class App(TypedDict):
 
     id: AppId
     """Unique app name within the backend. The serialized ID starts with `app:`."""
-    needs: NotRequired[Mapping[str, Request]]
-    """Resource and process requests keyed by the names the app uses to access them."""
     processes: NotRequired[ReadOnly[Mapping[str, zirbana._values.Row[ProcessReference]]]]
-    """Processes keyed by name. Use a process reference in placement and route definitions."""
+    """Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process."""
+    resources: NotRequired[Mapping[str, Request]]
+    """Resource and process requests keyed by the names the app uses to access them."""
     settings: NotRequired[Mapping[str, Setting]]
     """Application settings keyed by name. Plain values can be overridden per environment."""
     source: Source
@@ -1414,7 +1414,7 @@ class VirtualNetwork(TypedDict):
     """Nonoverlapping IPv4 or IPv6 CIDR blocks for the network."""
     name: str
     operators: NotRequired[Sequence[IpNet]]
-    """CIDR ranges allowed to reach SSH on a new AWS, Azure, or Google Cloud network. Defaults to the computer running apply."""
+    """Source CIDRs for public SSH on a virtual network this environment creates. Defaults to the caller's address when a machine exposes SSH."""
     peers: NotRequired[Sequence[str]]
     """Other networks in this environment to peer with. Declare each peering once."""
     provider: NotRequired[NetworkProvider | None]
@@ -1483,22 +1483,22 @@ class AppProcesses(App):
     processes: ReadOnly[Mapping[str, zirbana._values.Row[ProcessReference]]]
 
 @overload
-def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana._values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process], settings: Mapping[str, Setting] | None = None) -> AppProcesses:
+def app(name: str, source: Source, /, *, processes: Mapping[str, Process], resources: Mapping[str, Request | zirbana._values.Row[ProcessReference] | App] | None = None, settings: Mapping[str, Setting] | None = None) -> AppProcesses:
     ...
 @overload
-def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana._values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
+def app(name: str, source: Source, /, *, processes: Mapping[str, Process] | None = None, resources: Mapping[str, Request | zirbana._values.Row[ProcessReference] | App] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
     ...
-def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana._values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
+def app(name: str, source: Source, /, *, processes: Mapping[str, Process] | None = None, resources: Mapping[str, Request | zirbana._values.Row[ProcessReference] | App] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
     """Deployable application with a source, processes, resource requests, and settings.
 
     Args:
         name: Unique app name within the backend. The serialized ID starts with `app:`.
         source: Application build input, static files, or prebuilt image.
-        needs: Resource and process requests keyed by the names the app uses to access them.
-        processes: Processes keyed by name. Use a process reference in placement and route definitions.
+        processes: Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process.
+        resources: Resource and process requests keyed by the names the app uses to access them.
         settings: Application settings keyed by name. Plain values can be overridden per environment.
     """
-    return zirbana._values.written({"id": AppId(zirbana._values.named("app", name, "app", "name")), "source": zirbana._values.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), **({"needs": zirbana._values.keyed(zirbana._values.project(needs), needs, [[None, "stream", "from"], [None, "queue", "database"], [None, "queue", "from"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"], [None, "receive", "queue", "queue", "from"]])} if not (needs is None) else {}), **({"processes": cast(Mapping[str, zirbana._values.Row[ProcessReference]], zirbana._values.attach(zirbana._values.keyed(processes, needs, [[None, "once", "seed", "database"]]), lambda key: {"app": AppId(zirbana._values.named("app", name, "app", "name")), "process": key}, "app", "processes"))} if not (processes is None) else {}), **({"settings": settings} if not (settings is None) else {})})
+    return zirbana._values.written({"id": AppId(zirbana._values.named("app", name, "app", "name")), "source": zirbana._values.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), **({"processes": cast(Mapping[str, zirbana._values.Row[ProcessReference]], zirbana._values.attach(zirbana._values.keyed(processes, resources, [[None, "once", "seed", "database"]]), lambda key: {"app": AppId(zirbana._values.named("app", name, "app", "name")), "process": key}, "app", "processes"))} if not (processes is None) else {}), **({"resources": zirbana._values.keyed(zirbana._values.project(resources), resources, [[None, "stream", "from"], [None, "queue", "database"], [None, "queue", "from"], [None, "receive", "database"]])} if not (resources is None) else {}), **({"settings": settings} if not (settings is None) else {})}, target=("processes", {"app": AppId(zirbana._values.named("app", name, "app", "name")), "process": "web"}))
 
 def disk(name: str, scope: Machine, source: DiskSource, /, *, attachment: DiskAttachment | None | EllipsisType = ..., credential: str | None | EllipsisType = ..., placement: DiskPlacement | None | EllipsisType = ...) -> AssetDisk:
     return zirbana._values.written({"disk": {"name": name, "scope": cast(MachineId, zirbana._values.refer(scope, zirbana._values.Accepted(kinds=("machine",)), "disk", "scope")), "source": source, **({"attachment": attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), **({"placement": placement} if not (isinstance(placement, EllipsisType)) else {})}})
@@ -1621,14 +1621,12 @@ def adopt_disk(id: str, /, *, size: Size | None | EllipsisType = ...) -> DiskSou
 def restore_disk(snapshot: str, size: Size, /) -> DiskSourceRestoreDisk:
     return zirbana._values.written({"restoreDisk": {"snapshot": snapshot, "size": size}})
 
-def backend(backend: str, /, *, apps: Sequence[App] | None = None, delivery: github.Delivery | None | EllipsisType = ..., environments: Sequence[Environment] | None = None, hosted: Sequence[HostedService] | None = None, local: Local | None = None, network: Network | None | EllipsisType = ..., state: Bucket | None | EllipsisType = ..., telemetry: Telemetry | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ...) -> Document:
+def backend(backend: str, /, *declarations: App | Environment, delivery: github.Delivery | None | EllipsisType = ..., hosted: Sequence[HostedService] | None = None, local: Local | None = None, network: Network | None | EllipsisType = ..., state: Bucket | None | EllipsisType = ..., telemetry: Telemetry | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ...) -> Document:
     """Backend definition containing apps, environments, and defaults shared across deployments.
 
     Args:
         backend: Backend name used to identify its deployments and resources.
-        apps: Apps defined in this backend. Named environments run every app by default.
         delivery: How a code host promotes revisions and manages previews for this backend.
-        environments: Named deployment environments, such as staging and production.
         hosted: Default hosted services by resource category. Named environments can override individual categories.
         local: Configuration for running the backend on the development computer.
         network: Private connectivity shared across machines and CI.
@@ -1636,9 +1634,9 @@ def backend(backend: str, /, *, apps: Sequence[App] | None = None, delivery: git
         telemetry: Default OpenTelemetry export destination for application processes.
         timeout: Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation.
     """
-    return zirbana._values.written({"backend": backend, **({"apps": apps} if not (apps is None) else {}), **({"delivery": delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"environments": environments} if not (environments is None) else {}), **({"hosted": hosted} if not (hosted is None) else {}), **({"local": local} if not (local is None) else {}), **({"network": network} if not (isinstance(network, EllipsisType)) else {}), "schema": "0.0.0", **({"state": state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})}, zirbana._values.Declared)
+    return zirbana._values.written({**zirbana._values.compose(declarations, {"app": "apps", "environment": "environments"}, "backend"), "backend": backend, **({"delivery": delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"hosted": hosted} if not (hosted is None) else {}), **({"local": local} if not (local is None) else {}), **({"network": network} if not (isinstance(network, EllipsisType)) else {}), "schema": "0.0.0", **({"state": state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})}, zirbana._values.Declared)
 
-def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ..., backup: Bucket | None | EllipsisType = ..., backup_policy: BackupPolicy | None | EllipsisType = ..., containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, hosted: Sequence[HostedService] | None = None, ingress: Ingress | None | EllipsisType = ..., instances: Sequence[Instance] | None = None, label: str | None | EllipsisType = ..., machine_assets: Sequence[Asset] | None = None, machines: Sequence[Machine] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, prometheus: Sequence[Scrape] | None = None, retire_machines: Sequence[RetireMachine] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, secret_config: str | None | EllipsisType = ..., self_hosted: Sequence[SelfHostedService] | None = None, settings: Sequence[Override] | None = None, telemetry: Telemetry | None | EllipsisType = ..., window: Window | None | EllipsisType = ..., zone: Zone | None | EllipsisType = ...) -> Environment:
+def environment(name: str, /, *declarations: Container | Daemon | Instance | Machine, apps: Sequence[App] | None | EllipsisType = ..., backup: Bucket | None | EllipsisType = ..., backup_policy: BackupPolicy | None | EllipsisType = ..., hosted: Sequence[HostedService] | None = None, ingress: Ingress | None | EllipsisType = ..., label: str | None | EllipsisType = ..., machine_assets: Sequence[Asset] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, prometheus: Sequence[Scrape] | None = None, retire_machines: Sequence[RetireMachine] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, secret_config: str | None | EllipsisType = ..., self_hosted: Sequence[SelfHostedService] | None = None, settings: Sequence[Override] | None = None, telemetry: Telemetry | None | EllipsisType = ..., window: Window | None | EllipsisType = ..., zone: Zone | None | EllipsisType = ...) -> Environment:
     """Deployment environment with its own machines, services, application settings, and routes.
 
     Args:
@@ -1646,14 +1644,10 @@ def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ...
         apps: Nonempty list of apps to run in this environment. Omit to run every app in the backend.
         backup: Existing bucket for database recovery copies. Required when `backupPolicy` is set.
         backup_policy: Scheduled backup frequency and retained copies.
-        containers: Containers deployed in this environment.
-        daemons: Programs to run under the host service manager.
         hosted: Hosted service overrides by resource category. Categories omitted here inherit the backend defaults.
         ingress: Stable entry point for routes in this environment.
-        instances: Named service instances that can serve requests from more than one app.
         label: Label added to route subdomains so environments can share a DNS zone.
         machine_assets: Disks, snapshots, addresses, and images owned independently of any machine.
-        machines: Machines available to this environment. Each machine belongs to one environment.
         networks: Private address spaces, subnet membership and static routes. Each network has its own routing table.
         place: Explicit workload and service placement rules. Omit a rule to let the engine choose placement.
         postgres: Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default.
@@ -1668,7 +1662,7 @@ def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ...
         window: UTC maintenance window for operations that pause writes.
         zone: Default DNS zone for routes that omit their own zone.
     """
-    return zirbana._values.written({"id": EnvironmentId(zirbana._values.named("environment", name, "environment", "name")), **({"apps": None if apps is None else cast(Sequence[AppId], zirbana._values.refer(apps, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("app",))), "environment", "apps"))} if not (isinstance(apps, EllipsisType)) else {}), **({"backup": backup} if not (isinstance(backup, EllipsisType)) else {}), **({"backupPolicy": backup_policy} if not (isinstance(backup_policy, EllipsisType)) else {}), **({"containers": containers} if not (containers is None) else {}), **({"daemons": daemons} if not (daemons is None) else {}), **({"hosted": hosted} if not (hosted is None) else {}), **({"ingress": ingress} if not (isinstance(ingress, EllipsisType)) else {}), **({"instances": instances} if not (instances is None) else {}), **({"label": label} if not (isinstance(label, EllipsisType)) else {}), **({"machineAssets": machine_assets} if not (machine_assets is None) else {}), **({"machines": machines} if not (machines is None) else {}), **({"networks": networks} if not (networks is None) else {}), **({"place": place} if not (place is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"prometheus": prometheus} if not (prometheus is None) else {}), **({"retireMachines": retire_machines} if not (retire_machines is None) else {}), **({"routes": routes} if not (routes is None) else {}), **({"scheduling": scheduling} if not (scheduling is None) else {}), **({"secretConfig": secret_config} if not (isinstance(secret_config, EllipsisType)) else {}), **({"selfHosted": self_hosted} if not (self_hosted is None) else {}), **({"settings": settings} if not (settings is None) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"window": window} if not (isinstance(window, EllipsisType)) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
+    return zirbana._values.written({**zirbana._values.compose(declarations, {"container": "containers", "daemon": "daemons", "instance": "instances", "machine": "machines"}, "environment"), "id": EnvironmentId(zirbana._values.named("environment", name, "environment", "name")), **({"apps": None if apps is None else cast(Sequence[AppId], zirbana._values.refer(apps, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("app",))), "environment", "apps"))} if not (isinstance(apps, EllipsisType)) else {}), **({"backup": backup} if not (isinstance(backup, EllipsisType)) else {}), **({"backupPolicy": backup_policy} if not (isinstance(backup_policy, EllipsisType)) else {}), **({"hosted": hosted} if not (hosted is None) else {}), **({"ingress": ingress} if not (isinstance(ingress, EllipsisType)) else {}), **({"label": label} if not (isinstance(label, EllipsisType)) else {}), **({"machineAssets": machine_assets} if not (machine_assets is None) else {}), **({"networks": networks} if not (networks is None) else {}), **({"place": place} if not (place is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"prometheus": prometheus} if not (prometheus is None) else {}), **({"retireMachines": retire_machines} if not (retire_machines is None) else {}), **({"routes": routes} if not (routes is None) else {}), **({"scheduling": scheduling} if not (scheduling is None) else {}), **({"secretConfig": secret_config} if not (isinstance(secret_config, EllipsisType)) else {}), **({"selfHosted": self_hosted} if not (self_hosted is None) else {}), **({"settings": settings} if not (settings is None) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"window": window} if not (isinstance(window, EllipsisType)) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
 
 def otlp(endpoint: Endpoint, /, *, protocol: OtlpProtocol | None | EllipsisType = ...) -> Exporter:
     return zirbana._values.written({"endpoint": endpoint, **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {})})
@@ -1705,6 +1699,16 @@ def stable() -> Literal["stable"]:
     """Keep until explicitly removed."""
     return zirbana._values.written("stable")
 
+def local(*declarations: Container | Daemon | Instance, docker: Docker | None = None, postgres: Mapping[str, PostgresSetting] | None = None, self_hosted: Sequence[SelfHostedService] | None = None) -> Local:
+    """Development configuration for the computer running the engine.
+
+    Args:
+        docker: Docker startup and macOS Linux guest settings.
+        postgres: Startup settings for local PostgreSQL servers. Idle transactions time out after one minute by default.
+        self_hosted: Overrides for default self-hosted service implementations on the development computer.
+    """
+    return zirbana._values.written({**zirbana._values.compose(declarations, {"container": "containers", "daemon": "daemons", "instance": "instances"}, "local"), **({"docker": docker} if not (docker is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"selfHosted": self_hosted} if not (self_hosted is None) else {})})
+
 def machine(name: str, capacity: Capacity, /, *, connection: MachineConnection | None = None, server: Server | None | EllipsisType = ...) -> Machine:
     """Machine available for deployment in an environment.
 
@@ -1728,7 +1732,7 @@ def override(app: App, values: Mapping[str, str], /) -> Override:
     """
     return zirbana._values.written({"app": cast(AppId, zirbana._values.refer(app, zirbana._values.Accepted(kinds=("app",)), "override", "app")), "values": values})
 
-def place(workload: zirbana._values.Row[ProcessReference] | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | HostedService | None | EllipsisType = ..., replicas: int | None | EllipsisType = ...) -> Place:
+def place(workload: zirbana._values.Row[ProcessReference] | App | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | HostedService | None | EllipsisType = ..., replicas: int | None | EllipsisType = ...) -> Place:
     """Placement rule for a workload or service instance, including its eligible destinations and replica count.
 
     Args:
@@ -1768,7 +1772,7 @@ def kv() -> Literal["kv"]:
     """Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired."""
     return zirbana._values.written("kv")
 
-def stream(*, from_: RequestPostgres | None = None, partition: int | None = None, retention: Duration | None = None, size: Size | None = None) -> RequestStream:
+def stream(*, from_: str | RequestPostgres | None = None, partition: int | None = None, retention: Duration | None = None, size: Size | None = None) -> RequestStream:
     """Append-only event stream with configurable retention.
 
     Args:
@@ -1786,18 +1790,18 @@ class RequestQueueName(RequestQueue):
 def queue() -> Literal["queue"]:
     """A queue its app alone holds, kept at its default retention."""
 @overload
-def queue(name: str, /, *, from_: RequestPostgres | None = None, retention: Duration | None = None) -> RequestQueueName:
+def queue(name: str, /, *, from_: str | RequestPostgres | None = None, retention: Duration | None = None) -> RequestQueueName:
     ...
 @overload
-def queue(*, database: RequestPostgres, retention: Duration | None = None) -> RequestQueue:
+def queue(*, database: str | RequestPostgres, retention: Duration | None = None) -> RequestQueue:
     ...
 @overload
-def queue(*, database: RequestPostgres | None = None, retention: Duration) -> RequestQueue:
+def queue(*, database: str | RequestPostgres | None = None, retention: Duration) -> RequestQueue:
     ...
 @overload
-def queue(*, database: RequestPostgres | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
+def queue(*, database: str | RequestPostgres | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
     ...
-def queue(name: str | None = None, /, *, database: RequestPostgres | None = None, from_: RequestPostgres | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
+def queue(name: str | None = None, /, *, database: str | RequestPostgres | None = None, from_: str | RequestPostgres | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
     """Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs.
 
     Args:
@@ -1808,14 +1812,14 @@ def queue(name: str | None = None, /, *, database: RequestPostgres | None = None
     """
     return zirbana._values.written("queue" if name is None and database is None and from_ is None and retention is None else {"queue": {**({"name": name} if not (name is None) else {}), **({"database": database} if not (database is None) else {}), **({"from": from_} if not (from_ is None) else {}), **({"retention": retention} if not (retention is None) else {})}})
 
-def receive(queue: ReceiveQueue, /, *, database: RequestPostgres | None | EllipsisType = ...) -> RequestReceive:
+def receive(queue: ReceiveQueue, /, *, database: str | RequestPostgres | None | EllipsisType = ...) -> RequestReceive:
     """Receive and process jobs from a named queue. Exactly one app can receive from each named queue.
 
     Args:
         queue: Named queue this app receives from.
         database: This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request.
     """
-    return zirbana._values.written({"receive": {"queue": queue, **({"database": database} if not (isinstance(database, EllipsisType)) else {})}})
+    return zirbana._values.written({"receive": {"queue": zirbana._values.shared(queue, "queue", "from"), **({"database": database} if not (isinstance(database, EllipsisType)) else {})}})
 
 def identity(*, callback: str | None | EllipsisType = ..., native: Sequence[Redirect] | None = None) -> RequestIdentity:
     """Access to the environment's identity provider. An app can validate tokens and register a client for sign-in.
@@ -1829,7 +1833,7 @@ def identity(*, callback: str | None | EllipsisType = ..., native: Sequence[Redi
 def retire_machine(machine: Machine, capacity: Capacity, provider_id: str, /, *, storage: StorageDisposition | None = None) -> RetireMachine:
     return zirbana._values.written({"machine": cast(MachineId, zirbana._values.refer(machine, zirbana._values.Accepted(kinds=("machine",)), "retire_machine", "machine")), "capacity": capacity, "providerId": provider_id, **({"storage": storage} if not (storage is None) else {})})
 
-def route(target: zirbana._values.Row[ProcessReference] | Container | Callable[..., RequestIdentity], /, *, edge: cloudflare.Edge | None | EllipsisType = ..., path: str | None | EllipsisType = ..., subdomain: str | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ..., visibility: Visibility | None = None, zone: Zone | None | EllipsisType = ...) -> Route:
+def route(target: zirbana._values.Row[ProcessReference] | App | Container | Callable[..., RequestIdentity], /, *, edge: cloudflare.Edge | None | EllipsisType = ..., path: str | None | EllipsisType = ..., subdomain: str | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ..., visibility: Visibility | None = None, zone: Zone | None | EllipsisType = ...) -> Route:
     """Map a hostname and path to an app process, container, or identity endpoint.
 
     Args:

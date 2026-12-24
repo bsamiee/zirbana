@@ -249,7 +249,8 @@ fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i
     r#"{"containers":[{"id":"container:scratch","image":"busybox:1.37.0"},{"id":"container:scratch","image":"busybox:1.37.0","lifetime":"ephemeral","keep":{"restart":"always"}}],
         "daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn"]},{"id":"daemon:sync","command":["sync"]},
                    {"id":"daemon:exporter","command":["exporter"],"binary":{"file":"./bin/export"}},
-                   {"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:a"]}]}"#,
+                   {"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:a"]},
+                   {"id":"daemon:rooted","command":["/opt/sync/sync"],"binary":{"file":"./bin/exporter"}}]}"#,
     &[
         "`local` containers[1] <- `local` containers[0]",
         "`local` containers[1].keep.restart",
@@ -258,6 +259,7 @@ fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i
         "`local` daemons[2].command[0]",
         "`local` daemons[3].after",
         "`local` daemons[4].after",
+        "`local` daemons[5].command[0]",
     ]
 )]
 #[case::each_rule_met_at_its_nearest(
@@ -269,7 +271,7 @@ fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i
                    {"id":"daemon:c","command":["c"],"after":["daemon:d"]},{"id":"daemon:d","command":["d"]},
                    {"id":"daemon:exporter","command":["exporter","--port","9100"],"binary":{"file":"./bin/exporter"}},
                    {"id":"daemon:uploaded","command":["uploaded"],"binary":{"file":"uploaded"}},
-                   {"id":"daemon:rooted","command":["/opt/sync/sync"],"binary":{"file":"./bin/exporter"}}]}"#,
+                   {"id":"daemon:rooted","command":["/opt/sync/sync"]}]}"#,
     &[]
 )]
 fn local_is_checked_by_each_rule_together(#[case] fields: &str, #[case] want: &[&str]) -> Result<(), DocumentError> {

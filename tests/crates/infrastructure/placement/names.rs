@@ -67,7 +67,7 @@ fn only_a_machine_database_claims_its_pooler_name(#[case] offering: &str, #[case
 #[case::shorter_than_the_suffix("shop", "S3Alia", Some("shop-s3alia"))]
 #[case::outside_the_prefix("sthreefold", "Assets", Some("sthreefold-assets"))]
 fn amazon_s3_reserves_bucket_names_after_case_folding(#[case] application: &str, #[case] key: &str, #[case] native_name: Option<&str>) -> Result<(), Failure> {
-    let source = app(application, &format!(r#","needs":{{"{key}":{{"bucket":{{}}}}}}"#));
+    let source = app(application, &format!(r#","resources":{{"{key}":{{"bucket":{{}}}}}}"#));
     let text = document(&[source], &format!(r#"{ONE},"hosted":[{{"aws.objectStorage":{{"region":"eu-west-1"}}}}]"#));
     let owner = Owner::App { app: format!("app:{application}").parse()?, key: key.parse()? };
     match native_name {

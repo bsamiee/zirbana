@@ -138,14 +138,19 @@ async fn identity(url: &str) -> Result<(String, String, String), sqlx::Error> {
     Ok(value)
 }
 
-async fn presence(connection: &mut PgConnection, names: &Values) -> Result<(bool, bool, bool), sqlx::Error> {
+async fn presence(connection: &mut PgConnection, names: &Values) -> Result<(bool, bool, bool, bool), sqlx::Error> {
     let reader = engine_role(&names.database, EngineRole::Reader);
-    sqlx::query_as("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1), EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2), EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $3)")
-        .bind(&names.database)
-        .bind(&names.user)
-        .bind(reader)
-        .fetch_one(connection)
-        .await
+    let owner = engine_role(&names.database, EngineRole::Migrator);
+    sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1), EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2),
+                EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $3), EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $4)",
+    )
+    .bind(&names.database)
+    .bind(&names.user)
+    .bind(reader)
+    .bind(owner)
+    .fetch_one(connection)
+    .await
 }
 
 #[tokio::test]
@@ -194,12 +199,12 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
         sqlx::query_scalar::<_, String>("SELECT DISTINCT pg_get_userbyid(a.grantee)::text FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE c.oid = 'notes'::regclass ORDER BY 1")
             .fetch_all(&mut mine)
             .await?;
-    assert_eq!(grantees, [one_names.user.clone(), engine_role(&one_names.user, EngineRole::Reader)]);
-    sqlx::query("ALTER TABLE notes ADD COLUMN archived boolean DEFAULT true").execute(&mut mine).await?;
-    let column = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'notes'::regclass AND attname = 'archived')";
-    assert!(!sqlx::query_scalar::<_, bool>(column).fetch_one(&mut other).await?);
+    assert_eq!(grantees, [one_names.user.clone(), engine_role(&one_names.database, EngineRole::Migrator), engine_role(&one_names.database, EngineRole::Reader)]);
+    let denied = sqlstate(sqlx::query("ALTER TABLE notes ADD COLUMN archived boolean DEFAULT true").execute(&mut mine).await)?;
+    assert_eq!(denied.as_deref(), Some("42501"));
+    assert_eq!(sqlx::query_scalar::<_, String>("SELECT body FROM notes").fetch_one(&mut other).await?, "sibling");
     let mut reader = PgConnection::connect(&one_names.read_url).await?;
-    assert_eq!(sqlx::query_as::<_, (String, bool)>("SELECT body, archived FROM notes").fetch_one(&mut reader).await?, ("private".to_owned(), true));
+    assert_eq!(sqlx::query_scalar::<_, String>("SELECT body FROM notes").fetch_one(&mut reader).await?, "private");
     let denied = sqlstate(sqlx::query("UPDATE notes SET body = 'rewritten'").execute(&mut reader).await)?;
     assert_eq!(denied.as_deref(), Some("25006"));
     reader.close().await?;
@@ -217,9 +222,9 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
     let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut mine).await?;
     let active = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)";
     assert!(sqlx::query_scalar::<_, bool>(active).bind(pid).fetch_one(&mut other).await?);
-    assert_eq!(presence(&mut other, one_names).await?, (true, true, true));
+    assert_eq!(presence(&mut other, one_names).await?, (true, true, true, true));
     first.release(one.handle).await?;
-    assert_eq!(presence(&mut other, one_names).await?, (false, false, false));
+    assert_eq!(presence(&mut other, one_names).await?, (false, false, false, false));
     assert!(!sqlx::query_scalar::<_, bool>(active).bind(pid).fetch_one(&mut other).await?);
     first.close().await?;
 

@@ -111,8 +111,8 @@ impl Executable {
             .map(|(app, report)| {
                 let Source::Image(source) = &app.source else { return None };
                 let image = images.get(source.reference())?.reference.clone();
-                let connections = report.needs.iter().filter_map(|(key, need)| Some((key.clone(), need.instance.clone()?))).collect();
-                let dependencies = report.needs.iter().filter_map(|(key, need)| Some((key.clone(), need.process.clone()?))).collect();
+                let connections = report.resources.iter().filter_map(|(key, need)| Some((key.clone(), need.instance.clone()?))).collect();
+                let dependencies = report.resources.iter().filter_map(|(key, need)| Some((key.clone(), need.process.clone()?))).collect();
                 let processes = report.processes.iter().map(|(id, process)| (id.clone(), process.on.clone())).collect();
                 Some((app.id.name().clone(), Application { image, connections, dependencies, processes }))
             })

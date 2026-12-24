@@ -212,7 +212,10 @@ impl DatabaseSpec<'_> {
             extended.then(|| DatabaseChange::UpdateExtensions {
                 database: database(),
                 extensions: extensions.clone(),
-                library_paths: observed.library_paths.iter().map(|(path, inherited)| (path.clone(), self.setting(path).unwrap_or(inherited).clone())).collect(),
+                library_paths: extensions::PATHS
+                    .into_iter()
+                    .filter_map(|path| self.setting(path).or_else(|| observed.library_paths.get(path)).map(|value| (path.to_owned(), value.clone())))
+                    .collect(),
             }),
             configured.then(|| DatabaseChange::Configure { database: database(), settings: settings.clone() }),
             granted.then(|| DatabaseChange::GrantPrivileges { database: database(), roles: roles.clone(), declared_schema: schema.is_some() }),
@@ -246,7 +249,8 @@ impl Server<'_> {
             )
             .fetch_one(&mut *admin)
             .await?;
-            let library_paths = sqlx::query_as("SELECT name, current_setting(name) FROM unnest($1::text[]) name").bind(extensions::PATHS).fetch_all(&mut *admin).await?.into_iter().collect();
+            let library_paths =
+                sqlx::query_as("SELECT name, setting FROM pg_catalog.pg_settings WHERE name = ANY($1::text[])").bind(extensions::PATHS).fetch_all(&mut *admin).await?.into_iter().collect();
             let live = LiveState {
                 administrator: Some(self.endpoints.administrator.to_owned()),
                 max_connections: maximum.cast_unsigned(),

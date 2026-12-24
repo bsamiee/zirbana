@@ -14,7 +14,7 @@ use strum::VariantArray;
 use crate::app::process::{Process, Restart};
 use crate::app::{App, Setting};
 use crate::container::{Container, Lifetime};
-use crate::daemon::{Binary, Daemon};
+use crate::daemon::{Binary, Daemon, OUTBOX_RELAY};
 use crate::decoding::Text;
 use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, listed, repeated};
 use crate::hosting::{HostedService, Instance, Place, SelfHostedService};
@@ -54,6 +54,7 @@ pub struct Environment {
     pub label: Option<Name> = None,
     #[schemars(description = "Machines available to this environment. Each machine belongs to one environment.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub machines: Vec<Machine> = Vec::new(),
     #[schemars(description = "Disks, snapshots, addresses, and images owned independently of any machine.")]
     #[serde(default, rename = "machineAssets")]
@@ -84,6 +85,7 @@ pub struct Environment {
     pub backup_policy: Option<BackupPolicy> = None,
     #[schemars(description = "Named service instances that can serve requests from more than one app.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub instances: Vec<Instance> = Vec::new(),
     #[schemars(description = "Nonempty list of apps to run in this environment. Omit to run every app in the backend.")]
     #[schemars(with = "Option<Vec<Id<{ Kind::App }>>>", length(min = 1))]
@@ -107,9 +109,11 @@ pub struct Environment {
     pub settings: Vec<Override> = Vec::new(),
     #[schemars(description = "Containers deployed in this environment.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub containers: Vec<Container> = Vec::new(),
     #[schemars(description = "Programs to run under the host service manager.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub daemons: Vec<Daemon> = Vec::new(),
     #[schemars(description = "UTC maintenance window for operations that pause writes.")]
     pub window: Option<Window> = None,
@@ -203,11 +207,13 @@ pub struct Override {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "Development configuration for the computer running the engine.")]
 #[serde(default, deny_unknown_fields)]
+#[schemars(transform = Annotation::Builder { name: "local", module: "zirbana", positional: Vec::new() })]
 pub struct Local {
     #[schemars(description = "Overrides for default self-hosted service implementations on the development computer.")]
     #[serde(rename = "selfHosted")]
     pub self_hosted: Vec<SelfHostedService> = Vec::new(),
     #[schemars(description = "Named local service instances. Individual requests without an assignment get their own instance.")]
+    #[schemars(transform = Annotation::Declarations)]
     pub instances: Vec<Instance> = Vec::new(),
     #[schemars(description = "Docker startup and macOS Linux guest settings.")]
     pub docker: Docker = Docker { .. },
@@ -215,8 +221,10 @@ pub struct Local {
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     pub postgres: BTreeMap<String, crate::resource::postgres::Setting> = BTreeMap::new(),
     #[schemars(description = "Containers to run on the development computer.")]
+    #[schemars(transform = Annotation::Declarations)]
     pub containers: Vec<Container> = Vec::new(),
     #[schemars(description = "Programs to run under the development computer's service manager.")]
+    #[schemars(transform = Annotation::Declarations)]
     pub daemons: Vec<Daemon> = Vec::new(),
 }
 
@@ -367,8 +375,15 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
     let overrides = root.key("settings");
     let machines = root.key("machines");
     let machine_faults = environment.machines.iter().enumerate().flat_map(|(index, machine)| machine.check(&machines.index(index).declaration(&machine.id), environment));
+    let reserved = environment
+        .daemons
+        .iter()
+        .enumerate()
+        .filter(|(_, daemon)| daemon.id.name().as_ref() == OUTBOX_RELAY)
+        .map(|(index, _)| root.key("daemons").index(index).key("id").refuse(format!("named environments reserve `{OUTBOX_RELAY}` for PostgreSQL message delivery")));
     check_workloads(root, &environment.containers, &environment.daemons)
         .into_iter()
+        .chain(reserved)
         .chain(apps)
         .chain(backup)
         .chain(endpoints("service", |scrape| scrape.service.to_string()))
@@ -409,6 +424,8 @@ pub(crate) fn check_workloads(within: &Site, containers: &[Container], daemons: 
     let restarts = containers.iter().enumerate().filter(|(_, container)| container.lifetime == Lifetime::Ephemeral && container.keep.restart.is_some_and(|restart| restart != Restart::Never));
     let restarts = restarts.map(|(index, container)| held.index(index).keys(&["keep", "restart"]).refuse(format!("`{}` is ephemeral and restarts `never`", container.id)));
     let renamed = daemons.iter().enumerate().filter_map(|(index, daemon)| match (&daemon.binary, daemon.command.program.bare()) {
+        (Binary::File(_), None) =>
+            Some(supervised.index(index).key("command").index(0).refuse(format!("`{}` uploads a binary. Use its filename as the command or omit `binary` to run an installed program", daemon.id))),
         (Binary::File(file), Some(program)) if Path::new(file).file_name().is_none_or(|name| name != program) =>
             Some(supervised.index(index).key("command").index(0).refuse(format!("`{}` runs `{program}`, where `binary` uploads a file of another name", daemon.id))),
         (_, _) => None,

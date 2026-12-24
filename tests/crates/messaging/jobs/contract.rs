@@ -344,13 +344,13 @@ async fn missed_times(store: &impl Store, missed: MissedTimes, sent: &[i64]) -> 
         let hours = hours.iter().map(|&hours| Offset::UTC.to_datetime(ago(hours)).hour().to_string()).collect::<Vec<_>>();
         format!("0 {} * * *", hours.join(",")).parse::<Cron>()
     };
-    let former = store.worker(WorkerConfig { schedule: Some(schedule(&[3])?), ..WorkerConfig::default() });
+    let former = store.worker(WorkerConfig { schedule: Some(schedule(&[3])?.into()), ..WorkerConfig::default() });
     let first = work(&former).await?;
     assert_eq!(first.decode::<Timestamp>()?, ago(3), "opening a schedule sends its newest time");
     completed(&former, &first, Outcome::Completed).await?;
     former.close(Shutdown::default()).await?;
 
-    let worker = store.worker(WorkerConfig { schedule: Some(schedule(&[2, 1])?), missed, ..WorkerConfig::default() });
+    let worker = store.worker(WorkerConfig { schedule: Some(schedule(&[2, 1])?.into()), missed, ..WorkerConfig::default() });
     let mut times = Vec::new();
     while let Ok(event) = timeout(Duration::from_secs(1), worker.poll(ONE)).await {
         let WorkerEvent::Work(due) = event? else { break };

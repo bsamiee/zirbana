@@ -307,6 +307,7 @@ impl<'definition> Services<'definition> {
         record: &Record,
         before: impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
     ) -> Result<(BTreeSet<(Name, String)>, Option<NEVec<DriverError>>), DeploymentError> {
+        crate::worker::check_moves(self.entries.iter().map(|plan| plan.source), record, self.bound).await?;
         let before = &before;
         let mut failures = Vec::new();
         let mut proxies = Vec::new();

@@ -89,21 +89,35 @@ begin
     return jobs.enqueue(made, send.name, send.message, send.headers, send.key, send.delay, clock_timestamp());
 end $$;
 
-create or replace function jobs.enqueue_scheduled(name text, due timestamptz, first boolean) returns timestamptz language plpgsql as $$
+create or replace function jobs.enqueue_scheduled(name text, due timestamptz, first boolean, schedule_name text default null) returns timestamptz language plpgsql as $$
+#variable_conflict use_column
 declare
-    active boolean;
+    queue jobs.queue;
+    written timestamptz;
+    last timestamptz;
 begin
-    perform jobs.require_local_queue(enqueue_scheduled.name, false);
-    update jobs.queue q set last_scheduled_at = enqueue_scheduled.due
-        where q.name = enqueue_scheduled.name and (q.last_scheduled_at is null or not enqueue_scheduled.first and q.last_scheduled_at < enqueue_scheduled.due)
-        returning not q.retired into active;
-    if not found then
-        return (select q.last_scheduled_at from jobs.queue q where q.name = enqueue_scheduled.name);
+    if schedule_name is null then
+        perform from jobs.queue q where q.name = enqueue_scheduled.name for no key update;
+        queue := jobs.require_local_queue(enqueue_scheduled.name, false);
+        update jobs.queue q set last_scheduled_at = due
+            where q.name = enqueue_scheduled.name and (q.last_scheduled_at is null or not first and q.last_scheduled_at < due)
+            returning q.last_scheduled_at into written;
+        last := queue.last_scheduled_at;
+    else
+        perform from jobs.queue q where q.name = enqueue_scheduled.name for key share;
+        queue := jobs.require_local_queue(enqueue_scheduled.name, false);
+        insert into jobs.schedule as s (queue, name, last_scheduled_at) values (enqueue_scheduled.name, schedule_name, due)
+            on conflict (queue, name) do update set last_scheduled_at = excluded.last_scheduled_at
+            where not first and s.last_scheduled_at < excluded.last_scheduled_at
+            returning s.last_scheduled_at into written;
+        if not found then
+            select s.last_scheduled_at into last from jobs.schedule s where s.queue = enqueue_scheduled.name and s.name = schedule_name;
+        end if;
     end if;
-    if active then
+    if written is not null and not queue.retired then
         perform jobs.enqueue(uuidv7(), enqueue_scheduled.name, to_json(to_char(enqueue_scheduled.due at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), '{}', null, null, clock_timestamp());
     end if;
-    return enqueue_scheduled.due;
+    return coalesce(written, last);
 end $$;
 
 create or replace function jobs.lock_leased_job(job uuid, delivery uuid) returns jobs.job language plpgsql as $$
@@ -324,7 +338,8 @@ end $$;
 
 create or replace function jobs.retire_queue(name text) returns boolean language plpgsql as $$
 begin
-    update jobs.queue q set retired = true, paused = false where q.name = retire_queue.name and not q.retired;
+    with active as materialized (select q.name from jobs.queue q where q.name = retire_queue.name and not q.retired for update)
+    update jobs.queue q set retired = true, paused = false from active where q.name = active.name;
     if found then
         perform jobs.notify_workers(retire_queue.name);
     end if;

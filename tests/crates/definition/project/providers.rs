@@ -89,7 +89,7 @@ fn backups_require_their_own_destination_even_when_apps_use_object_storage() -> 
     let text = backend(
         r#"
         "hosted":["cloudflare.r2"],
-        "apps":[{"id":"app:photos","source":{"node":{"folder":"apps/photos"}},"needs":{"uploads":{"bucket":{"name":"receipts"}}}}],
+        "apps":[{"id":"app:photos","source":{"node":{"folder":"apps/photos"}},"resources":{"uploads":{"bucket":{"name":"receipts"}}}}],
         "state":{"s3.compatible":{"bucket":"receipts","endpoint":"https://objects.example.com","region":"region-a","credential":"STATE"}},
         "environments":[
             {"id":"environment:same",

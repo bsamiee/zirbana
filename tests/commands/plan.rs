@@ -24,7 +24,7 @@ const PRODUCTION: &str = r#"export default {
   hosted: ["doppler.project"],
   apps: [{
     id: "app:api", source: { node: { folder: "./apps/api" } },
-    needs: { db: { postgres: {} } },
+    resources: { db: { postgres: {} } },
     processes: { web: { entry: ["node", "server.ts"], cpus: 2, memory: "512MiB" } }
   }],
   environments: [{
@@ -178,12 +178,12 @@ struct Demand {
 
 #[derive(Debug, Deserialize)]
 struct Application {
-    needs: BTreeMap<String, Need>,
+    resources: BTreeMap<String, Resource>,
     processes: BTreeMap<String, ProcessPlan>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
-struct Need {
+struct Resource {
     instance: String,
     owner: String,
     unresolved: Value,
@@ -245,8 +245,8 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
     assert_eq!(plan.unscheduled.lines().collect::<Vec<_>>(), reasons, "{verb} placement refusal");
     let app = plan.applications.get("api").ok_or_else(|| io::Error::other("the report omitted app api"))?;
     assert_eq!(
-        app.needs,
-        BTreeMap::from([("db".to_owned(), Need { instance: "main".to_owned(), owner: "api.db".to_owned(), unresolved: Value::Null })]),
+        app.resources,
+        BTreeMap::from([("db".to_owned(), Resource { instance: "main".to_owned(), owner: "api.db".to_owned(), unresolved: Value::Null })]),
         "{verb} preserves the explicit service binding despite unavailable placement",
     );
     assert_eq!(
