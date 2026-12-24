@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::future::pending;
+use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
@@ -12,6 +13,7 @@ use bollard::models::ContainerSummaryStateEnum::{EXITED, RUNNING};
 use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, EndpointSettings, NetworkingConfig};
 use bollard::query_parameters::CreateContainerOptions;
 use itertools::Itertools;
+use oci_spec::distribution::Reference;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rstest::rstest;
@@ -33,6 +35,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use zirbana::decoding::read;
 use zirbana::names::Name;
+use zirbana_build::{Artifact, Capture};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel, labelled, project, unit};
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
@@ -40,10 +43,12 @@ use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{POOLER, POOLER_PORT, PORT};
+use zirbana_registry::{AuthConfig, Client};
 use zirbana_state::Files;
 use zirbana_state::records::Fingerprint;
 
 use crate::support::endpoint::{docker_host, local_docker};
+use crate::support::registry::started;
 use crate::support::services::{recorded_port, secret};
 use crate::support::{home, own, unique};
 
@@ -99,7 +104,7 @@ impl Machine {
         Ok(())
     }
 
-    fn written(&mut self) -> Vec<String> { core::iter::from_fn(|| self.writes.try_recv().ok()).collect() }
+    fn written(&mut self) -> Vec<String> { iter::from_fn(|| self.writes.try_recv().ok()).collect() }
 }
 
 fn creates_application(request: &str) -> bool { request.starts_with("POST ") && request.contains("/containers/create?") && request.contains(".app.") }
@@ -117,13 +122,14 @@ async fn relay(client: UnixStream, engine: PathBuf, holding: watch::Receiver<boo
     let request = String::from_utf8_lossy(head.split(|&byte| byte == b'\r').next().unwrap_or_default()).into_owned();
     let observes = request.starts_with("GET ") || request.starts_with("HEAD ") || request.contains("/exec");
     let withheld = *holding.borrow() && creates_application(&request);
+    let is_stream = text.contains("\r\nupgrade:") || request == "PRI * HTTP/2.0";
     if !observes {
         seen.send(request).map_err(io::Error::other)?;
     }
     if withheld {
         return pending().await;
     }
-    let ending: &[u8] = if text.contains("\r\nupgrade:") { b"\r\n" } else { b"Connection: close\r\n\r\n" };
+    let ending: &[u8] = if is_stream { b"\r\n" } else { b"Connection: close\r\n\r\n" };
     let mut engine = UnixStream::connect(engine).await?;
     engine.write_all(&[head.as_slice(), ending].concat()).await?;
     copy_bidirectional(&mut client, &mut engine).await.map(drop)
@@ -331,6 +337,17 @@ fn succeeded(output: Output) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    let source = json!({ "image": { "reference": ServiceEngine::Traefik.image().to_string() } });
+    let app = json!({ "id": "app:web", "source": source, "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } });
+    staged_app(case, (&app, None), async |_| Ok(()), run).await
+}
+
+async fn staged_app(
+    case: &str,
+    (app, registry): (&Value, Option<&Reference>),
+    fill: impl AsyncFnOnce([&Path; 2]) -> Result<(), Box<dyn Error>>,
+    run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     let (docker, folder) = (local_docker().await?, home()?);
     let (author, runner) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
     let (backend, environment) = (Name::try_new(unique(case))?, Name::try_new("production")?);
@@ -343,12 +360,8 @@ async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<
     let definition = json!({
         "schema": env!("CARGO_PKG_VERSION"),
         "backend": backend,
-        "apps": [{
-            "id": "app:web",
-            "source": { "image": { "reference": ServiceEngine::Traefik.image().to_string() } },
-            "resources": { "db": { "postgres": {} } },
-            "processes": { "serve": { "entry": ENTRY } }
-        }],
+        "registry": registry.map(|repository| format!("{}/{}", repository.registry(), repository.repository())),
+        "apps": [app],
         "environments": [{
             "id": format!("environment:{environment}"),
             "machines": [{
@@ -360,6 +373,7 @@ async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<
         }]
     });
     [&author, &runner].into_iter().try_for_each(|checkout| fs_err::write(checkout.path().join("backend.ts"), format!("export default {definition};\n")))?;
+    fill([author.path(), runner.path()]).await?;
     let store = ClaimStore::new(Files::new(EngineHome::User(&folder.path().join("home")).path(Location::Directory(Directory::Store))), &backend, None);
     let key = login.to_openssh(LineEnding::LF)?.to_string();
     let mut trial = Trial { docker, machine, project, environment, store, folder, author, runner, key };
@@ -434,6 +448,64 @@ async fn a_changed_workload_requires_a_new_review_before_recovery(#[case] role: 
         let running = trial.workloads().await?.into_iter().filter_map(|(unit, held)| (held.state == RUNNING).then_some(unit)).collect::<BTreeSet<_>>();
         assert_eq!(running, serving, "release {} after {change:?} {name}", restored.release.revision);
         assert_eq!(trial.pooled_rows().await?, [(cluster, trial.project.name.clone())], "cluster and row through PgBouncer after {change:?} {name}");
+        Ok(())
+    })
+    .await
+}
+
+// --- [BUILDS]
+
+#[rstest]
+#[case::published_to_a_registry(true)]
+#[case::captured_again_from_a_second_checkout(false)]
+#[tokio::test]
+async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -> Result<(), Box<dyn Error>> {
+    let page = unique("page");
+    let repository = if is_published { Some(started().await?) } else { None };
+    let app = json!({ "id": "app:web", "source": { "files": { "folder": "public" } }, "processes": { "serve": {} } });
+    let fill = async |[author, runner]: [&Path; 2]| {
+        for checkout in iter::once(author).chain((!is_published).then_some(runner)) {
+            Command::new("git").args(["init", "--quiet"]).arg(checkout).status().await?.exit_ok()?;
+            fs_err::create_dir(checkout.join("public"))?;
+            fs_err::write(checkout.join("public/index.html"), &page)?;
+        }
+        Ok(())
+    };
+    staged_app("release-build", (&app, repository.as_ref()), fill, async |trial| {
+        let saved: Value = read(&fs_err::read(trial.path("release.json"))?)?;
+        let digest = saved.pointer("/deployment/applications/web/capture").and_then(Value::as_str).ok_or_else(|| format!("the saved plan names no capture: {saved}"))?.parse()?;
+        let backend = saved.pointer("/deployment/backend").and_then(Value::as_str).unwrap_or_default();
+        own(&trial.docker, &[Object::Image(&format!("{NAMESPACE}/{backend}/web"))])?;
+        let (applied, _) = trial.applied(&trial.runner).await?;
+        let workloads = trial.workloads().await?;
+        let served = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        assert_eq!((workloads.len(), served.as_deref()), (2, Some(page.as_bytes())), "replicas of the release and what one serves");
+        let running = async |place: &Reference| -> Result<(), Box<dyn Error>> {
+            own(&trial.docker, &[Object::Image(&format!("{}/{}", place.registry(), place.repository()))])?;
+            let found = Capture::find(&Client::new(AuthConfig::default()), place, &digest).await?;
+            let Some(Artifact::Image(image)) = found else { return Err(format!("{place} holds {found:?} for {digest}").into()) };
+            let held = trial.docker.container(&trial.project.container_name("app.web.serve.2")).await?.and_then(|held| held.image);
+            assert_eq!(held, Some(image.digest.to_string()), "the machine runs what {place} names");
+            Ok(())
+        };
+        if let Some(repository) = &repository {
+            running(repository).await?;
+        }
+
+        let apply = async || -> Result<Report, Box<dyn Error>> {
+            let applying = trial.command(&trial.author, &["apply", trial.environment.as_ref(), "--json"]).output();
+            Ok(read(&succeeded(timeout(WITHIN, applying).await??)?)?)
+        };
+        let again = apply().await?;
+        assert_eq!((again.failures.as_slice(), &again.release, trial.workloads().await?), ([].as_slice(), &applied.release, workloads), "an ordinary apply of the same source keeps the release");
+        if let Some(repository) = &repository {
+            let place = Reference::with_tag(repository.registry().to_owned(), format!("{}-moved", repository.repository()), String::new());
+            let definition = trial.author.path().join("backend.ts");
+            fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(repository.repository(), place.repository()))?;
+            let moved = apply().await?;
+            assert_eq!((moved.failures.as_slice(), moved.release == applied.release), ([].as_slice(), false), "another repository takes a release of its own");
+            running(&place).await?;
+        }
         Ok(())
     })
     .await

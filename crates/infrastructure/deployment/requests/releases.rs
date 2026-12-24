@@ -70,15 +70,15 @@ impl Request for Plan {
 
     async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let plan = crate::plan::inspect(run, definition.document(), &self.environment, host).await?;
+            let plan = crate::plan::inspect(run, definition.document(), &self.environment, host, self.out.is_some()).await?;
             reply.send_partial(plan, |plan| match (self.out, plan) {
                 (_, plan) if plan.partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),
                 (None, _) => None,
                 (Some(path), report::Plan { executable: Some(executable), .. }) => Saved::Deployment(executable).write(host, &path).err(),
                 (Some(_), report::Plan { environment, .. }) => Some(DeploymentError::Unsupported {
                     target: environment,
-                    reason: "saving a plan requires existing SSH machines, digest-pinned apps and PostgreSQL. \
-                             Builds, queues, streams, extra containers, daemons, backups, infrastructure and traffic changes require a fresh plan"
+                    reason: "saving a plan requires existing SSH machines with Docker and PostgreSQL. \
+                             Queues, streams, extra containers, daemons, backups, infrastructure and traffic changes require a fresh plan"
                         .into(),
                 }),
             })

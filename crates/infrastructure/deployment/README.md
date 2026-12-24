@@ -10,7 +10,7 @@ use zirbana_deployment::{Definition, DeploymentError};
 async fn preview(host: &Host, environment: &Target) -> Result<String, DeploymentError> {
     let run = Run::new("plan", host.started).with_signals()?;
     let definition = Definition::load(&run, host).await?;
-    let plan = inspect(&run.within(definition.document().timeout), definition.document(), environment, host).await?;
+    let plan = inspect(&run.within(definition.document().timeout), definition.document(), environment, host, false).await?;
     Ok(plan.to_string())
 }
 ```
@@ -21,8 +21,11 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 - `rollout::apply` plans and applies a change from the document
 - `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
 - Save [supported deployments](../../../cli/README.md) from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
+- Pass `true` to `inspect` when saving, which publishes the captured source a second runner needs
 - `rollback` and `retirement` support saved plans. `continuity` archives and restores data separately
 - `requests::Connect` opens a shell or service client. `metrics` samples machines, containers and services
+
+`Plan::applications` holds the digest of each app's captured source, and its image once the declared `registry` holds one. A build goes to that registry, or to the engine of each machine that runs the app.
 
 After an interruption, inspect `DeploymentError::recovery()`. A provider can accept a request before the engine receives its reply. When ownership remains uncertain, recover the recorded request before ordering another resource. Only release a claim once the previous writer has stopped.
 
