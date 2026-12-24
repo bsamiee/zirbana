@@ -16,7 +16,7 @@ use crate::containers::comparison::{Difference, live_update};
 use crate::containers::{ContainerSpec, auto_removes, id_of, is_active, is_completed, is_running, labels, name_of};
 use crate::errors::{Conflict, ConflictOwner, DockerError, unclaimed};
 use crate::networks;
-use crate::projects::replacement::{Handover, Member, Occupancy, Settlement, Transaction, Transactions};
+use crate::projects::replacement::{Handover, Member, Occupancy, Record, Transaction};
 use crate::projects::{Label, Observation, Project};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -168,7 +168,7 @@ struct Index<'plan> {
     requests: BTreeMap<String, NetworkCreateRequest>,
     networks: BTreeMap<&'plan str, &'plan Network>,
     ours: BTreeMap<&'plan str, &'plan ContainerInspectResponse>,
-    transactions: Transactions<'plan>,
+    transactions: Vec<Transaction>,
     specs: Vec<&'plan ContainerSpec>,
 }
 
@@ -182,12 +182,12 @@ impl<'plan> Index<'plan> {
             requests: networks::requested(project, specs.iter().copied()),
             networks: BTreeMap::new(),
             ours: BTreeMap::new(),
-            transactions: Transactions::default(),
+            transactions: Vec::new(),
             specs,
         };
         index.networks = observed.networks.iter().filter(|held| !index.is_foreign_network(held.labels.as_ref())).filter_map(|held| Some((held.name.as_deref()?, held))).collect();
         index.ours = observed.containers.iter().filter(|held| !index.is_foreign(labels(held))).filter_map(|held| Some((name_of(held)?, held))).collect();
-        index.transactions = Transactions::read(project, index.ours.iter().map(|(&address, held)| (address, held.id.as_deref(), labels(held))));
+        index.transactions = Transaction::read(project, index.ours.iter().map(|(&address, held)| (address, held.id.as_deref(), labels(held))));
         index
     }
 
@@ -241,6 +241,8 @@ impl<'plan> Index<'plan> {
 
     // --- [CONTAINERS]
 
+    fn transaction(&self, name: &str) -> Option<&Transaction> { self.transactions.iter().find(|transaction| transaction.concerns(name)) }
+
     fn standing(&self, spec: &ContainerSpec) -> Result<Standing<'plan>, DockerError> {
         let named = self.ours.get(spec.name.as_str()).copied();
         let former = || spec.replaces.as_ref().and_then(|former| self.ours.iter().find(|(name, held)| *name == former || held.id.as_ref() == Some(former))).map(|(_, held)| *held);
@@ -248,15 +250,15 @@ impl<'plan> Index<'plan> {
             let previous = held.is_none().then(former).flatten();
             Standing { held: held.or(previous), restores, renamed: previous.is_some(), settles }
         };
-        let Some(transaction) = self.transactions.of(&spec.name)? else { return Ok(settled(named, false, None)) };
-        let handover = match transaction.settlement {
-            Settlement::Kept if !self.compare(spec, &settled(named, false, None))?.installs() => return Ok(settled(named, false, None)),
-            Settlement::Kept => transaction.superseded(&self.observed.serving, spec.retention, named.is_some_and(|held| is_running(held) || is_completed(held)))?,
-            Settlement::Commit | Settlement::Finish | Settlement::Restore => Handover::Resume,
+        let Some(transaction) = self.transaction(&spec.name) else { return Ok(settled(named, false, None)) };
+        let handover = match transaction.is_kept() {
+            true if !self.compare(spec, &settled(named, false, None))?.installs() => return Ok(settled(named, false, None)),
+            true => transaction.superseded(&self.observed.serving, spec.retention, named.is_some_and(|held| is_running(held) || is_completed(held)))?,
+            false => Handover::Resume,
         };
         let holder = transaction.holder(&spec.name, handover);
-        let settles = transaction.name().map(|name| (name.to_owned(), handover));
-        Ok(settled(holder.and_then(|(address, _)| self.ours.get(address).copied()), holder.is_some_and(|(_, running)| running), settles))
+        let settles = Some((transaction.name().to_owned(), handover));
+        Ok(settled(holder.and_then(|record| self.ours.get(record.address.as_str()).copied()), holder.is_some_and(Record::was_running), settles))
     }
 
     fn compare(&self, spec: &ContainerSpec, Standing { held, restores, renamed, .. }: &Standing<'_>) -> Result<Change, DockerError> {
@@ -324,7 +326,7 @@ impl<'plan> Index<'plan> {
     }
 
     fn orphans(&self, standing: &BTreeMap<&str, Standing<'_>>) -> Result<Vec<Step>, DockerError> {
-        let kept = self.names.iter().filter_map(|name| self.transactions.of(name).ok().flatten()).flat_map(Transaction::addresses).collect::<BTreeSet<_>>();
+        let kept = self.names.iter().filter_map(|name| self.transaction(name)).flat_map(|transaction| &transaction.records).map(|record| record.address.as_str()).collect::<BTreeSet<_>>();
         let taken = |held: &ContainerInspectResponse| standing.values().any(|standing| standing.held.is_some_and(|taken| taken.id == held.id));
         let orphans = self.ours.iter().filter(|&(name, held)| !(self.names.contains(name) || kept.contains(name) || taken(held) || self.is_separate(held)));
         orphans.map(|(&name, held)| Ok(Step { change: Change::Remove { name: name.to_owned(), id: id_of(held)?.to_owned() }, needs: BTreeSet::new() })).collect()
@@ -339,7 +341,7 @@ impl<'plan> Index<'plan> {
             }
             _ => Vec::new(),
         });
-        let settled = settles.iter().filter_map(|(name, handover)| Some((name, *handover, self.transactions.of(name).ok().flatten()?)));
+        let settled = settles.iter().filter_map(|(name, handover)| Some((name, *handover, self.transaction(name)?)));
         settled.flat_map(|(name, handover, transaction)| transaction.released(handover).map(|id| (id.to_owned(), Resource::Replacement(name.clone())))).chain(departing).collect()
     }
 
