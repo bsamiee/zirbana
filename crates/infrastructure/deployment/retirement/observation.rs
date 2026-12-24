@@ -8,14 +8,13 @@ use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Label, Project};
 use zirbana_placement::postgres::POOLER;
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use super::Selection;
 use super::discovery::Runtime;
 use super::report::{Asset, Kept, Reason, Removal, Stage};
+use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::ownership::{WorkloadLabel, labelled, unit};
-use crate::record::Deployed;
+use crate::state::Snapshot;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -28,9 +27,9 @@ pub(super) struct Desired {
     pub(super) public_domains: BTreeSet<Domain>,
 }
 
-pub(super) fn protected(state: &Snapshot<Deployed>) -> BTreeMap<&Id<{ Kind::Machine }>, BTreeSet<&str>> {
+pub(super) fn protected(state: &Snapshot) -> BTreeMap<&Id<{ Kind::Machine }>, BTreeSet<&str>> {
     let mut retained = BTreeMap::<_, BTreeSet<_>>::new();
-    for (_, operations) in state.journal().releases().filter(|(_, operations)| {
+    for (_, operations) in state.journal().revisions().into_iter().filter(|(_, operations)| {
         operations.iter().any(|(id, operation)| {
             id.target == OperationTarget::Release && matches!(id.action, OperationAction::Apply | OperationAction::Rollback) && operation.outcome() == Some(&OperationOutcome::Applied)
         })
@@ -75,7 +74,7 @@ pub(super) fn observed(
     machine: &Id<{ Kind::Machine }>,
     runtime: &Runtime,
     desired: &Desired,
-    snapshot: &Snapshot<Deployed>,
+    snapshot: &Snapshot,
     (upstreams, protected, retained): (&BTreeSet<SocketAddr>, Option<&BTreeSet<&str>>, Option<&BTreeSet<String>>),
     selection: &Selection,
 ) -> Impact {

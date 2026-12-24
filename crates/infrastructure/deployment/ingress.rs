@@ -23,16 +23,16 @@ use zirbana_docker::{Daemon, Docker, Label, Project};
 use zirbana_placement::placement::{AddressedRoute, Placement};
 use zirbana_reverse_proxy::traefik::Routes;
 use zirbana_reverse_proxy::{Listener, Route};
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use self::gateway::{Entry, Gateway, RESOLVER, retained_proxy};
 use self::publication::{BackendLocation, Release, backend_locations};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::network::connectivity::Paths;
 use crate::ownership::{WorkloadLabel, labelled};
-use crate::record::Deployed;
+use crate::state::Claim;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -146,7 +146,7 @@ pub(crate) async fn reconcile(
     (paths, origins): (&Paths<'_>, &BTreeMap<Name, IpAddr>),
     engines: &Engines,
     assigned: &BTreeMap<Name, Vec<Backend>>,
-    (claim, revision): (&mut Claim<'_, Deployed>, Revision),
+    (claim, revision): (&Claim, Revision),
     accounts: &Accounts,
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
@@ -180,7 +180,7 @@ pub(crate) async fn reconcile(
     gateway.resume_drain(claim, revision).await?;
     claim.intend(&id, Timestamp::now(), Some(owner.clone())).await?;
     let deadline = observation_deadline(within)?;
-    let publish_direct = async |writer: &mut Claim<'_, Deployed>| {
+    let publish_direct = async |writer: &Claim| {
         for &(host, zone) in &direct {
             let target = dns::Destination::Direct { origins: &public, ttl: environment.ingress.as_ref().and_then(|entry| entry.ttl) };
             dns::published((project, &owner), (host, zone), target, writer, revision, accounts, deadline.saturating_duration_since(Instant::now())).await?;
@@ -192,7 +192,7 @@ pub(crate) async fn reconcile(
             Box::pin(publish_direct(claim)).await?;
         }
         let proxy = gateway.container(daemon, (&public, &private), certificates).await?;
-        let publish = async |writer: &mut Claim<'_, Deployed>, expires: Instant| {
+        let publish = async |writer: &Claim, expires: Instant| {
             if certificates.is_none() {
                 Box::pin(publish_direct(writer)).await?;
             }
@@ -211,8 +211,9 @@ pub(crate) async fn reconcile(
     }
 }
 
-fn owner(environment: &Environment, placement: &Placement, claim: &Claim<'_, Deployed>) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
-    let held = claim.state().journal().iter().filter_map(|(id, operation)| match &id.target {
+fn owner(environment: &Environment, placement: &Placement, claim: &Claim) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
+    let state = claim.state();
+    let held = state.journal().iter().filter_map(|(id, operation)| match &id.target {
         OperationTarget::Ingress(machine) => Some((operation.sequence(), machine)),
         _ => None,
     });

@@ -11,12 +11,12 @@ use tokio::io::sink;
 use tokio::process::Command;
 use url::Url;
 use zirbana::app::process::Stop;
-use zirbana_state::journal::ReleaseSource;
 use zirbana_terminal::process::{ExitStatus, Group};
 
 use super::github::GitHubError;
+use crate::journal::ReleaseSource;
 
-// --- [CHECKOUT] -------------------------------------------------------------------------
+// --- [CHECKOUT] ------------------------------------------------------------------------
 
 pub(super) async fn clone(url: &Url, source: ReleaseSource, credential: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
     let checkout = tempdir_in(scratch)?;

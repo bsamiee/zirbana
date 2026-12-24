@@ -153,6 +153,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "archery"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
+dependencies = [
+ "triomphe",
+]
+
+[[package]]
 name = "arcstr"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5442,6 +5451,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "object_store"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "051c2a7c924939feca727590c50b06d1dbe6cd3842f017c5229980cfabbf9c89"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "crc-fast",
+ "form_urlencoded",
+ "futures-channel",
+ "futures-core",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "itertools 0.15.0",
+ "md-5",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "quick-xml",
+ "rand 0.10.5",
+ "reqwest",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "wasm-bindgen-futures",
+ "web-time",
+]
+
+[[package]]
 name = "oci-client"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6174,6 +6221,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]
@@ -6593,6 +6641,16 @@ dependencies = [
  "quote",
  "serde_json",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "rpds"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e025feb26210bc196b908e72deb063b1b4000754304341cbc168a1e72c857ebc"
+dependencies = [
+ "archery",
+ "smallvec",
 ]
 
 [[package]]
@@ -8399,6 +8457,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "triomphe"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
+
+[[package]]
 name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9550,7 +9614,6 @@ dependencies = [
 name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
- "age",
  "aws-sdk-iam",
  "aws-sdk-s3",
  "aws-smithy-http-client",
@@ -9571,6 +9634,7 @@ dependencies = [
  "jsonrpsee-types",
  "microlp",
  "nonempty-collections",
+ "object_store",
  "oci-client",
  "oci-spec",
  "plist",
@@ -9720,6 +9784,7 @@ name = "zirbana-deployment"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "aws-credential-types",
  "aws-types",
  "axum",
  "backon",
@@ -9733,6 +9798,7 @@ dependencies = [
  "fs-err",
  "futures",
  "gix",
+ "gix-hash",
  "heck",
  "hex",
  "hmac-sha256",
@@ -9742,6 +9808,7 @@ dependencies = [
  "jiff 1.1.1",
  "microlp",
  "nonempty-collections",
+ "object_store",
  "oci-spec",
  "opentelemetry",
  "opentelemetry-proto",
@@ -10393,35 +10460,30 @@ name = "zirbana-state"
 version = "0.0.0"
 dependencies = [
  "age",
- "aws-sdk-s3",
- "aws-smithy-http-client",
- "base64 0.23.1",
+ "async-trait",
+ "bytes",
+ "chacha20poly1305",
  "derive_more",
  "fs-err",
- "gix-hash",
+ "futures",
  "hex",
  "hmac-sha256",
  "http",
- "ipnet",
- "itertools 0.16.0",
  "jiff 1.1.1",
- "nonempty-collections",
- "oci-spec",
- "rand 0.10.5",
- "rstest",
- "rustix",
+ "jiff-sqlx",
+ "object_store",
+ "rpds",
  "secrecy",
- "semver",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "sqlx",
  "tempfile",
  "thiserror 2.0.21",
- "tiny_http",
  "tokio",
  "uuid",
- "zirbana",
+ "walkdir 3.1.1",
  "zirbana-filesystem",
 ]
 

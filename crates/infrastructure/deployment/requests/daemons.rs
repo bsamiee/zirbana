@@ -13,17 +13,16 @@ use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_machine::Machine;
 use zirbana_service_manager::{Control, Manager, ProcessState, Scope, ServiceId, ServiceManager, ServiceStatus, Start};
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{OperationAction, OperationOutcome, OperationTarget};
 
 use super::{Reply, Request, defined};
 use crate::accounts::{Accounts, Secrets};
 use crate::host::{Host, Run, processors, released};
+use crate::journal::{OperationAction, OperationOutcome, OperationTarget};
 use crate::machines::connections::Connections;
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::{checkout, project};
 use crate::plan::Target;
-use crate::record::Deployed;
+use crate::state::Snapshot;
 use crate::{DeploymentError, inventory, remote};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -137,9 +136,9 @@ impl Daemon {
         match self.action {
             DaemonAction::Status => run.bounded(async || self.remote(context, &storage.read(target).await?, inputs, report).await).await,
             DaemonAction::Restart => {
-                let holder = host.claimant(format_args!("daemon restart {}", self.name))?;
+                let holder = host.claimant(format_args!("daemon restart {}", self.name));
                 let claim = storage.open(target, &holder).await?;
-                let result = run.bounded(async || self.remote(context, claim.state(), inputs, report).await).await;
+                let result = run.bounded(async || self.remote(context, &claim.state(), inputs, report).await).await;
                 match released(claim, result).await {
                     Err(error) if !report.instances.is_empty() => Ok(Some(error)),
                     outcome => outcome,
@@ -151,7 +150,7 @@ impl Daemon {
     async fn remote(
         &self,
         (document, named, host): (&Document, &Environment, &Host),
-        state: &Snapshot<Deployed>,
+        state: &Snapshot,
         inputs: (Secrets, bool),
         report: &mut DaemonReport<'_>,
     ) -> Result<Option<DeploymentError>, DeploymentError> {
@@ -212,7 +211,7 @@ impl Daemon {
     }
 }
 
-fn machines(named: &Environment, state: &Snapshot<Deployed>) -> Vec<zirbana::machine::Machine> {
+fn machines(named: &Environment, state: &Snapshot) -> Vec<zirbana::machine::Machine> {
     let recorded = state.contents.declared.iter().flat_map(|prior| &prior.machines).filter(|machine| {
         state
             .journal()
