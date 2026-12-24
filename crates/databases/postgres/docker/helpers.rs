@@ -74,7 +74,7 @@ impl<'run> Helper<'run> {
 }
 
 impl Session<'_> {
-    async fn execute(self, program: &str, arguments: impl Iterator<Item = String>, input: Option<&[u8]>) -> Result<Vec<u8>, PostgresError> {
+    pub(super) async fn run(self, program: &str, arguments: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, PostgresError> {
         let Self { helper: Helper { docker, id }, host, database, user, password, settings } = self;
         let environment = [
             format!("PGHOST={host}"),
@@ -84,17 +84,13 @@ impl Session<'_> {
             format!("PGPASSWORD={}", password.expose_secret()),
             format!("PGOPTIONS=-c client_encoding=UTF8 {}", options(settings)),
         ];
-        let command = iter::once(program.to_owned()).chain(arguments).collect();
+        let command = iter::once(&program).chain(arguments).map(|&word| word.to_owned()).collect();
         let config = ExecConfig { cmd: Some(command), env: Some(environment.into()), ..ExecConfig::default() };
         Ok(docker.capture(id, config, input, Limits { within: Duration::MAX, .. }).await?.success(id, program.to_owned())?)
     }
 
-    pub(super) async fn run(self, program: &str, arguments: &[&str]) -> Result<Vec<u8>, PostgresError> { self.execute(program, arguments.iter().map(|&word| word.to_owned()), None).await }
-
-    pub(super) async fn feed(self, program: &str, arguments: &[&str], input: &[u8]) -> Result<Vec<u8>, PostgresError> { self.execute(program, arguments.iter().map(|&word| word.to_owned()), Some(input)).await }
-
     pub(super) async fn psql(self, sql: &[u8], arguments: &[&str]) -> Result<Vec<u8>, PostgresError> {
-        self.execute("psql", ["-XqAt", "-v", "ON_ERROR_STOP=1"].iter().chain(arguments).map(|&word| word.to_owned()), Some(sql)).await
+        self.run("psql", &[&["-XqAt", "-v", "ON_ERROR_STOP=1"], arguments].concat(), Some(sql)).await
     }
 }
 

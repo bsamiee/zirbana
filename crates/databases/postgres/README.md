@@ -65,11 +65,13 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 - `recover` refuses a name that exists, a server without room for the copy and a role that another owner manages
 - `recover` creates missing roles without a password. Existing roles keep their attributes and memberships
 - `VerifiedRestore::changed` lists differing extensions, materialized views whose refresh failed and subscriptions, which `recover` leaves out
-- `switch` ends the sessions of both databases and exchanges their names in one transaction. A session opening at that moment can be refused once, and the pooler tries again within a second
+- `switch` ends the sessions of both databases and exchanges their names in one transaction
+- Direct sessions opening during a `switch` can be refused once. Pooled sessions can be refused for about a second
 - Repeating a finished `switch` is refused, and the refusal lists the databases the server holds
 - `switch` refuses while the serving database has a replication slot or a subscription, as either would follow the retired database
 - After a `switch`, the former database stays under the third name. It holds each write the archive lacks
-- `pg_cron` accepts one name beside its own, so a database holding it recovers through `contrib_regression`
+- Databases holding `pg_cron` recover through `contrib_regression`, the one other name `pg_cron` accepts
+- When an interruption leaves `contrib_regression`, `recover` refuses until you drop it
 
 ## [03]-[DISPOSABLE_DATABASES]
 

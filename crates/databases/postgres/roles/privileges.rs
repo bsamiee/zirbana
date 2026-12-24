@@ -67,7 +67,7 @@ impl Server<'_> {
         transaction.commit().await
     }
 
-    pub async fn record_schema_digest(&self, database: &str, roles: &RoleNames, digest: &str) -> Result<(), PostgresError> {
+    pub(crate) async fn record_schema_digest(&self, database: &str, roles: &RoleNames, digest: &str) -> Result<(), PostgresError> {
         self.endpoints
             .with_session(database, async |connection| {
                 let mut transaction = connection.begin().await?;

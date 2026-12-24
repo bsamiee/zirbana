@@ -96,7 +96,7 @@ impl SettingsFile<'_> {
 }
 
 #[must_use]
-pub fn memory_settings(bytes: u64) -> [(&'static str, String); 3] {
+pub(crate) fn memory_settings(bytes: u64) -> [(&'static str, String); 3] {
     let kibibytes = bytes >> 10;
     let shared = (kibibytes / 4).max(128 << 10);
     [("shared_buffers", shared), ("effective_cache_size", shared * 3), ("maintenance_work_mem", (kibibytes / 16).clamp(64 << 10, 2 << 20))].map(|(name, size)| (name, format!("{size}kB")))

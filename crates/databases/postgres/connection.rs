@@ -16,7 +16,7 @@ use crate::errors::PostgresError;
 
 pub const ADMINISTRATOR: &str = "postgres";
 
-pub const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
+pub(crate) const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
     ("statement_timeout", "0"),
     ("lock_timeout", "0"),
     ("transaction_timeout", "0"),

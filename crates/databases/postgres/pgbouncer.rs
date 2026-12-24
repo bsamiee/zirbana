@@ -133,7 +133,7 @@ impl Endpoints<'_> {
         self.opened((port, options), (ADMINISTRATOR, DATABASE), async |connection| Ok(run(connection).await?)).await.map(Some)
     }
 
-    pub async fn reload_pooler(self, expected: &PoolerLimits) -> Result<(), PostgresError> {
+    pub(crate) async fn reload_pooler(self, expected: &PoolerLimits) -> Result<(), PostgresError> {
         let active = self.with_pooler(async |connection| {
             sqlx::raw_sql("RELOAD").execute(&mut *connection).await?;
             PoolerLimits::observe(connection).await

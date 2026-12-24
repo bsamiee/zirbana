@@ -63,12 +63,12 @@ impl Server<'_> {
             let replica = Replica::read(&mut transaction).await?;
             self.with_client(async |helper| {
                 let session = helper.administrator("127.0.0.1", database, self.endpoints.password);
-                session.run("mkdir", &["-m", "700", DIRECTORY]).await?;
+                session.run("mkdir", &["-m", "700", DIRECTORY], None).await?;
                 let manifest = Manifest { bytes, replica, inventory: session.inventory(&format!("SET TRANSACTION SNAPSHOT '{identity}';")).await? };
                 let content = serde_json::to_vec(&manifest).map_err(std::io::Error::from)?;
                 docker.put_files(helper.id, "/", [File { path: MANIFEST, uid: USER, gid: USER, content: &content, .. }]).await?;
                 let jobs = format!("--jobs={}", self.concurrency);
-                session.run("pg_dump", &["--format=directory", &jobs, "--compress=zstd", "--statistics", "--snapshot", &identity, "--file", DATA]).await?;
+                session.run("pg_dump", &["--format=directory", &jobs, "--compress=zstd", "--statistics", "--snapshot", &identity, "--file", DATA], None).await?;
                 Ok(docker.download_archive(helper.id, &format!("{WORKING_DIRECTORY}/{DIRECTORY}"), archive).await?)
             })
             .await?;
@@ -148,7 +148,7 @@ pub async fn rehearse(docker: &Docker, namespace: &Namespace, image: &str, snaps
         let manifest = helper.receive(archive).await?;
         let administrator = helper.administrator("127.0.0.1", ADMINISTRATOR, &password);
         let restored = manifest.restore(administrator, &snapshot.database, (&BTreeSet::new(), 4)).await?;
-        Session { database: &snapshot.database, ..administrator }.run("pg_amcheck", &["--install-missing", "--heapallindexed", "--checkunique"]).await?;
+        Session { database: &snapshot.database, ..administrator }.run("pg_amcheck", &["--install-missing", "--heapallindexed", "--checkunique"], None).await?;
         Ok(restored)
     })
     .await
@@ -199,12 +199,12 @@ impl Manifest {
         let restored = self.replica.create(administrator, target, held).await?;
         let loading = async {
             restored.psql(self.replica.prepare.iter().join(";\n").as_bytes(), &[]).await?;
-            let listed = String::from_utf8_lossy_owned(restored.run("pg_restore", &["--list", DATA]).await?);
+            let listed = String::from_utf8_lossy_owned(restored.run("pg_restore", &["--list", DATA], None).await?);
             let is_created = |entry: &&str| self.replica.schemas.iter().any(|oid| entry.contains(&format!("; 2615 {oid} ")));
             let (views, objects): (Vec<_>, Vec<_>) = listed.lines().filter(|entry| !is_created(entry)).partition(|entry| entry.contains(" MATERIALIZED VIEW DATA "));
             let load = async |entries: Vec<&str>, options: &[&str]| {
                 let arguments = ["--dbname", target, "--use-list", "/dev/stdin", "--no-subscriptions", "--no-tablespaces", "--statistics", DATA].iter().chain(options).copied().collect::<Vec<_>>();
-                restored.feed("pg_restore", &arguments, entries.join("\n").as_bytes()).await
+                restored.run("pg_restore", &arguments, Some(entries.join("\n").as_bytes())).await
             };
             load(objects, &["--exit-on-error", &format!("--jobs={jobs}")]).await?;
             match load(views, &[]).await {
