@@ -246,18 +246,19 @@ with recursive managers(query) as (
 ), unsupported(classid, objid) as (
     select classid, objid from pg_depend where refclassid = 'pg_namespace'::regclass and refobjid in (select oid from namespaces) and classid in ('pg_collation'::regclass, 'pg_conversion'::regclass, 'pg_operator'::regclass, 'pg_opclass'::regclass,
         'pg_opfamily'::regclass, 'pg_ts_config'::regclass, 'pg_ts_dict'::regclass, 'pg_ts_parser'::regclass, 'pg_ts_template'::regclass)
-    union select classid, objid from pg_depend where classid in ('pg_cast'::regclass, 'pg_transform'::regclass) and deptype = 'n'
-    union all select 'pg_publication'::regclass, oid from pg_publication
-    union all select 'pg_event_trigger'::regclass, oid from pg_event_trigger
-    union all select 'pg_foreign_data_wrapper'::regclass, oid from pg_foreign_data_wrapper
-    union all select 'pg_foreign_server'::regclass, oid from pg_foreign_server
-    union all select 'pg_user_mapping'::regclass, umid from pg_user_mappings
-    union all select 'pg_class'::regclass, ftrelid from pg_foreign_table
-    union all select 'pg_class'::regclass, oid from pg_class where reloftype <> 0
+    union all select 'pg_class'::regclass, c.oid from pg_class c join namespaces n on n.oid = c.relnamespace where c.relkind = 'f' or c.reloftype <> 0
     union all select 'pg_type'::regclass, t.oid from pg_type t join namespaces n on n.oid = t.typnamespace where t.typtype = 'b' and t.typcategory <> 'A'
-    union all select 'pg_language'::regclass, oid from pg_language where lanispl
-    union all select 'pg_subscription'::regclass, oid from pg_subscription where subdbid = (select oid from pg_database where datname = current_database())
-    union all select 'pg_extension'::regclass, e.oid from pg_extension e join pg_database d on d.datdba = e.extowner and d.datname = current_database() where e.extowner <> (select oid from pg_roles where rolname = current_user)
+    union all select w.classid, w.objid from (
+        select distinct classid, objid from pg_depend where classid in ('pg_cast'::regclass, 'pg_transform'::regclass) and deptype = 'n'
+        union all select 'pg_publication'::regclass, oid from pg_publication
+        union all select 'pg_event_trigger'::regclass, oid from pg_event_trigger
+        union all select 'pg_foreign_data_wrapper'::regclass, oid from pg_foreign_data_wrapper
+        union all select 'pg_foreign_server'::regclass, oid from pg_foreign_server
+        union all select 'pg_user_mapping'::regclass, umid from pg_user_mappings
+        union all select 'pg_language'::regclass, oid from pg_language where lanispl
+        union all select 'pg_subscription'::regclass, oid from pg_subscription where subdbid = (select oid from pg_database where datname = current_database())
+        union all select 'pg_extension'::regclass, e.oid from pg_extension e join pg_database d on d.datdba = e.extowner and d.datname = current_database() where e.extowner <> (select oid from pg_roles where rolname = current_user)
+    ) w where $2::text is null
 )
 select jsonb_build_object(
     'objects', (select coalesce(jsonb_object_agg(id, jsonb_strip_nulls(body) || jsonb_build_object('path', path, 'needs', coalesce(needs, '[]'))), '{}')
