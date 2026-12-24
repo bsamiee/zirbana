@@ -1,22 +1,22 @@
+use core::future::ready;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use futures::future::join_all;
-use futures::{StreamExt, TryStreamExt};
-use hickory_resolver::proto::rr::RecordType;
+use futures::{StreamExt, TryStreamExt, stream};
+use hickory_resolver::proto::rr::{Name, RecordType};
 use itertools::{EitherOrBoth, Itertools};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Progress, Provider, ProviderError, Replay, Scope, Submission, Supplier};
+use zirbana_accounts::{Discovery, Observation, Operation, Provider, ProviderError, Submission};
 
-use super::{Zone, ZoneProvider, named};
-use crate::changes::{Capabilities, Record, RecordChange, Row, observations, row_changes, sequence};
+use super::{Zone, ZoneProvider};
+use crate::changes::{Capabilities, Record, RecordChange, at_names, row_changes, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
-use crate::records::{RecordKey, RecordSet, Ttl, absolute, is_supported, relative};
+use crate::records::{RecordKey, RecordSet, Ttl, relative};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -26,81 +26,77 @@ const UNSUPPORTED: [RecordType; 3] = [RecordType::HTTPS, RecordType::PTR, Record
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, derive_more::From)]
-pub struct Zones(pub Team);
-
-#[async_trait]
-impl Scope for Zones {
-    fn provider(&self) -> Provider { PROVIDER }
-
-    fn location(&self) -> &Location { self.0.location() }
-
-    async fn account(&self) -> Result<Option<String>, ProviderError> { self.0.account().await }
-
-    async fn status(&self, _: &Operation) -> Result<Progress, ProviderError> { Ok(Progress::Finished) }
+#[derive(Deserialize)]
+struct Answer {
+    domain: Domain,
 }
 
-#[async_trait]
-impl Supplier<Zone> for Zones {
-    fn list(&self) -> Discovery<'_, Zone> { self.0.client.rows::<Domain>(["domains"], []).and_then(async |found| self.zone(&found.name).await).boxed() }
+#[derive(Deserialize)]
+struct Domain {
+    name: String,
+}
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> {
-        let Lookup::Id(domain) = lookup else { return Ok(None) };
-        match self.0.client.find::<Answer>(["domains", domain]).await? {
-            Some(found) => self.zone(&found.domain.name).await.map(Some),
+#[derive(Deserialize)]
+struct NativeRecord {
+    id: u64,
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(flatten)]
+    fields: Fields,
+    ttl: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct Post {
+    name: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    fields: Fields,
+    ttl: u32,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[async_trait]
+impl ZoneProvider for Team {
+    fn capabilities(&self) -> Capabilities { Capabilities { unsupported: &UNSUPPORTED, ..Capabilities::default() } }
+
+    fn zones<'zones>(&'zones self, domain: Option<&'zones str>) -> Discovery<'zones, Zone> {
+        match domain {
+            Some(domain) => stream::once(self.read(domain)).try_filter_map(|found| ready(Ok(found))).boxed(),
+            None => self.client.rows::<Domain>(["domains"], []).and_then(async |found| observed(self, &found.name).await).boxed(),
+        }
+    }
+
+    async fn read(&self, id: &str) -> Result<Option<Observation<Zone>>, ProviderError> {
+        match self.client.find::<Answer>(["domains", id]).await? {
+            Some(found) => observed(self, &found.domain.name).await.map(Some),
             None => Ok(None),
         }
     }
 
-    fn replay(&self) -> Replay { Replay::Name }
-
     async fn create(&self, domain: &str, _: Uuid) -> Result<Submission, ProviderError> {
-        let made = self.0.client.write::<Answer>(Method::POST, ["domains"], &json!({ "name": domain })).await?;
-        named(domain, PROVIDER, Observation::new(domain, domain, None, true, Zone::new(&made.domain.name, Some(PROVIDER), [""])))
+        self.client.submit(Method::POST, ["domains"], Some(&json!({ "name": domain }))).await.map(|()| Submission::new(domain, None))
     }
 
-    fn marks(&self) -> bool { false }
-
-    async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.0.client.delete(["domains", &found.identity.id]).await.map(|()| None) }
-}
-
-#[async_trait]
-impl ZoneProvider for Zones {
-    fn capabilities(&self) -> Capabilities { Capabilities { unsupported: &UNSUPPORTED, ..Capabilities::default() } }
-
-    async fn serving(&self, domain: &str) -> Result<Option<Observation<Zone>>, ProviderError> { self.find(Lookup::Id(domain)).await }
+    async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["domains", &found.identity.id]).await.map(|()| None) }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let (domain, apex) = (&zone.observed.domain, zone.observed.apex()?);
-        let names = keys.map(|keys| keys.iter().map(|key| key.name.to_ascii()).collect::<BTreeSet<_>>());
-        let rows = match names {
-            Some(names) => join_all(names.iter().map(|name| self.rows(domain, Some(name.trim_end_matches('.')), None))).await.into_iter().collect::<Result<Vec<_>, _>>()?,
-            None => vec![self.rows(domain, None, None).await?],
+        let rows = at_names(keys, async |name| rows(self, domain, name.map(Name::to_ascii).as_deref().map(|name| name.trim_end_matches('.')), None).await);
+        let observe = |row: NativeRecord| {
+            let key = RecordKey::within(&apex, &row.name, &row.kind)?;
+            let value = row.ttl.ok_or_else(|| ProviderError::incomplete(PROVIDER, &key).into());
+            let value = value.and_then(|ttl| RecordSet::new(key.name.clone(), Ttl::Seconds(ttl), [row.fields.decode(PROVIDER, &key)?]));
+            Ok(Record::observe(key, Some(row.id.to_string()), Some(value), Value::Null))
         };
-        observations(
-            rows.into_iter().flatten(),
-            keys,
-            |row| {
-                let name = match row.name.as_str() {
-                    "@" => Ok(apex.clone()),
-                    name if name.ends_with('.') => absolute(name),
-                    name => absolute(&format!("{name}.{apex}")),
-                }?;
-                Ok(RecordKey { name, kind: row.kind.parse().unwrap_or(RecordType::Unknown(0)) })
-            },
-            |row, key| {
-                let decode = || {
-                    let ttl = row.ttl.ok_or_else(|| ProviderError::incomplete(PROVIDER, key))?;
-                    RecordSet::new(key.name.clone(), Ttl::Seconds(ttl), [row.fields.decode(PROVIDER, key)?])
-                };
-                let value = (is_supported(key.kind) && !UNSUPPORTED.contains(&key.kind)).then(decode).transpose()?;
-                Ok(Row { id: Some(row.id.to_string()), revision: None, owner: None, value, native: Value::Null })
-            },
-        )
+        rows.await?.into_iter().map(observe).collect()
     }
 
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
-        let (client, apex) = (&self.0.client, zone.observed.apex()?);
+        let (client, apex) = (&self.client, zone.observed.apex()?);
         let (removed, added) = row_changes(changes, held);
         let retired = removed.into_iter().map(|row| (&row.observed.key, &row.identity.id)).into_group_map();
         let wanted = added
@@ -141,45 +137,12 @@ impl ZoneProvider for Zones {
     }
 }
 
-impl Zones {
-    async fn zone(&self, domain: &str) -> Result<Observation<Zone>, ProviderError> {
-        let served = self.rows(domain, Some(domain), Some("NS")).await?.into_iter().filter(|row| row.name == "@" || row.name.trim_end_matches('.').eq_ignore_ascii_case(domain));
-        Ok(Observation::new(domain, domain, None, true, Zone::new(domain, Some(PROVIDER), served.filter_map(|row| row.fields.data))))
-    }
-
-    async fn rows(&self, domain: &str, name: Option<&str>, kind: Option<&str>) -> Result<Vec<NativeRecord>, ProviderError> {
-        let query = [("name", name), ("type", kind)].into_iter().filter_map(|(field, value)| Some((field, value?)));
-        self.0.client.list(["domains", domain, "records"], query).await
-    }
+async fn observed(team: &Team, domain: &str) -> Result<Observation<Zone>, ProviderError> {
+    let served = rows(team, domain, Some(domain), Some("NS")).await?.into_iter().filter(|row| row.name == "@" || row.name.trim_end_matches('.').eq_ignore_ascii_case(domain));
+    Ok(Observation::new(domain, domain, None, true, Zone::new(domain, Some(PROVIDER), served.filter_map(|row| row.fields.data))))
 }
 
-#[derive(Deserialize)]
-struct Answer {
-    domain: Domain,
-}
-
-#[derive(Deserialize)]
-struct Domain {
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct NativeRecord {
-    id: u64,
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(flatten)]
-    fields: Fields,
-    ttl: Option<u32>,
-}
-
-#[derive(Serialize)]
-struct Post {
-    name: String,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(flatten)]
-    fields: Fields,
-    ttl: u32,
+async fn rows(team: &Team, domain: &str, name: Option<&str>, kind: Option<&str>) -> Result<Vec<NativeRecord>, ProviderError> {
+    let query = [("name", name), ("type", kind)].into_iter().filter_map(|(field, value)| Some((field, value?)));
+    team.client.list(["domains", domain, "records"], query).await
 }

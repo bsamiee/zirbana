@@ -1,8 +1,8 @@
 use serde::Deserialize;
-use zirbana_accounts::Observation;
+use zirbana_accounts::{Observation, Provider, ProviderError};
 
 use super::presentation::{parse_value, presentation};
-use super::{RecordKey, RecordSet, Ttl, is_supported};
+use super::{RecordKey, RecordSet, Ttl};
 use crate::changes::{Record, RecordChange};
 use crate::errors::DnsError;
 
@@ -16,9 +16,9 @@ pub(crate) struct NativeSet {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn parse_native<'text>(key: &RecordKey, ttl: u32, values: impl IntoIterator<Item = &'text str>) -> Result<Option<RecordSet>, DnsError> {
-    let read = || RecordSet::new(key.name.clone(), Ttl::Seconds(ttl), values.into_iter().map(|value| parse_value(key, value, false)).collect::<Result<Vec<_>, _>>()?);
-    is_supported(key.kind).then(read).transpose()
+pub(crate) fn parse_native<'text>(provider: Provider, key: &RecordKey, ttl: Option<impl TryInto<u32>>, values: impl IntoIterator<Item = &'text str>) -> Result<RecordSet, DnsError> {
+    let ttl = ttl.and_then(|ttl| ttl.try_into().ok()).ok_or_else(|| ProviderError::incomplete(provider, key))?;
+    RecordSet::new(key.name.clone(), Ttl::Seconds(ttl), values.into_iter().map(|value| parse_value(key, value, false)).collect::<Result<Vec<_>, _>>()?)
 }
 
 pub(crate) fn native_sets(changes: &[RecordChange], held: &[Observation<Record>]) -> Result<(Vec<NativeSet>, Vec<NativeSet>), DnsError> {

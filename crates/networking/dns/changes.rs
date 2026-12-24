@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use hickory_resolver::proto::rr::{RData, RecordType};
+use futures::future::join_all;
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
-use zirbana_accounts::{Observation, Operation, Owner};
+use zirbana_accounts::{Observation, Operation, ProviderError};
 
 use crate::errors::DnsError;
 use crate::records::{RecordKey, RecordSet, Ttl, is_supported};
@@ -72,6 +73,15 @@ pub struct Record {
     pub native: Value,
 }
 
+impl Record {
+    #[must_use]
+    pub fn observe(key: RecordKey, id: Option<String>, value: Option<Result<RecordSet, DnsError>>, native: Value) -> Observation<Self> {
+        let id = id.unwrap_or_else(|| key.to_string());
+        let (value, failure) = value.transpose().map_or_else(|error| (None, Some(error.to_string())), |value| (value, None));
+        Observation { failure, ..Observation::new(id.clone(), id, None, true, Self { key, value, native }) }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordPlan {
     zone: Observation<Zone>,
@@ -95,8 +105,7 @@ impl RecordPlan {
 
 impl ZoneClient {
     pub async fn plan(&self, owner: Uuid, previous: &[RecordSet], desired: &[RecordSet], resumed: bool) -> Result<RecordPlan, DnsError> {
-        let provider = self.managed()?;
-        let capabilities = provider.capabilities();
+        let capabilities = self.managed()?.capabilities();
         let apex = self.zone.observed.apex()?;
         let previous = indexed(previous)?;
         let desired = indexed(desired)?;
@@ -107,7 +116,7 @@ impl ZoneClient {
             let is_shadowed = is_alias && (key.name == apex && !capabilities.proxies || desired.keys().any(|other| other.name == key.name && other.kind != key.kind));
             (!is_shadowed && capabilities.accepts(set) && (capabilities.proxies || !set.is_proxied())).ok_or_else(|| DnsError::unsupported(key))
         })?;
-        let expected = provider.records(&self.zone, Some(&keys)).await?;
+        let expected = self.records(Some(&keys)).await?;
         let by_name = expected.iter().into_group_map_by(|row| &row.observed.key.name);
         let changes = keys
             .iter()
@@ -141,7 +150,7 @@ impl ZoneClient {
     pub async fn apply(&self, plan: &RecordPlan) -> Result<Vec<Operation>, DnsError> {
         let provider = self.managed()?;
         self.is(&plan.zone).ok_or_else(|| DnsError::Stale(format!("the zone serving {}", plan.zone.observed.domain)))?;
-        let held = provider.records(&self.zone, Some(&plan.keys)).await?;
+        let held = self.records(Some(&plan.keys)).await?;
         let absent_from = |rows: &[Observation<Record>], others: &[Observation<Record>]| rows.iter().find(|row| !others.contains(row)).map(|row| DnsError::Stale(row.observed.key.to_string()));
         match absent_from(&plan.expected, &held).or_else(|| absent_from(&held, &plan.expected)) {
             Some(stale) => Err(stale),
@@ -159,13 +168,12 @@ impl ZoneClient {
     }
 
     async fn challenge(&self, owner: Uuid, proof: &RecordSet, resumed: bool, next: impl Fn(Option<&BTreeSet<RData>>) -> Option<BTreeSet<RData>>) -> Result<RecordPlan, DnsError> {
-        let provider = self.managed()?;
-        let capabilities = provider.capabilities();
+        let capabilities = self.managed()?.capabilities();
         let key = proof.key();
         self.zone.observed.holding(key)?;
         (key.kind == RecordType::TXT && capabilities.accepts(proof)).ok_or_else(|| DnsError::unsupported(key))?;
         let keys = BTreeSet::from([key.clone()]);
-        let expected = provider.records(&self.zone, Some(&keys)).await?;
+        let expected = self.records(Some(&keys)).await?;
         let rows = expected.iter().filter(|row| row.observed.key == *key);
         let before = combined(key, rows.clone())?;
         let is_foreign = rows.filter(|row| !row.is_owned_by(owner)).filter_map(|row| row.observed.value.as_ref()).any(|set| !set.values().is_disjoint(proof.values()));
@@ -188,7 +196,8 @@ fn indexed(sets: &[RecordSet]) -> Result<BTreeMap<&RecordKey, &RecordSet>, DnsEr
 }
 
 fn combined<'record>(key: &RecordKey, rows: impl Iterator<Item = &'record Observation<Record>>) -> Result<Option<RecordSet>, DnsError> {
-    rows.map(|row| row.observed.value.clone().ok_or_else(|| foreign(key))).try_fold(None, |held: Option<RecordSet>, set| match (held, set?) {
+    let value = |row: &Observation<Record>| row.observed.value.clone().ok_or_else(|| row.failure.clone().map_or_else(|| foreign(key), DnsError::protocol("decode the DNS record")));
+    rows.map(value).try_fold(None, |held: Option<RecordSet>, set| match (held, set?) {
         (None, set) => Ok(Some(set)),
         (Some(first), set) => {
             let is_alike = key.kind != RecordType::CNAME && (set.ttl(), set.is_proxied()) == (first.ttl(), first.is_proxied()) && first.values().is_disjoint(set.values());
@@ -197,33 +206,11 @@ fn combined<'record>(key: &RecordKey, rows: impl Iterator<Item = &'record Observ
     })
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
-pub(crate) struct Row {
-    pub id: Option<String>,
-    pub revision: Option<String>,
-    pub owner: Option<Owner>,
-    pub value: Option<RecordSet>,
-    pub native: Value,
-}
-
-#[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
-pub(crate) fn observations<T>(
-    rows: impl IntoIterator<Item = T>,
-    keys: Option<&BTreeSet<RecordKey>>,
-    identity: impl Fn(&T) -> Result<RecordKey, DnsError>,
-    describe: impl Fn(&T, &RecordKey) -> Result<Row, DnsError>,
-) -> Result<Vec<Observation<Record>>, DnsError> {
-    let shares_name = |key: &RecordKey, wanted: &RecordKey| key.name == wanted.name && (key == wanted || [key.kind, wanted.kind].contains(&RecordType::CNAME));
-    let is_relevant = |key: &RecordKey| keys.is_none_or(|keys| keys.iter().any(|wanted| shares_name(key, wanted)));
-    let observed = rows.into_iter().map(|row| identity(&row).map(|key| (row, key))).filter_ok(|(_, key)| is_relevant(key));
-    observed
-        .map(|found| {
-            let (row, key) = found?;
-            let Row { id, revision, owner, value, native } = describe(&row, &key)?;
-            let id = id.unwrap_or_else(|| key.to_string());
-            Ok(Observation { revision, ..Observation::new(&id, &id, owner, true, Record { key, value, native }) })
-        })
-        .collect()
+#[cfg(any(feature = "aws", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
+pub(crate) async fn at_names<'key, T, Rows>(keys: Option<&'key BTreeSet<RecordKey>>, read: impl Fn(Option<&'key Name>) -> Rows) -> Result<Vec<T>, ProviderError>
+where Rows: Future<Output = Result<Vec<T>, ProviderError>> {
+    let names = keys.map_or_else(|| BTreeSet::from([None]), |keys| keys.iter().map(|key| Some(&key.name)).collect());
+    join_all(names.into_iter().map(read)).await.into_iter().flatten_ok().collect()
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
@@ -240,7 +227,7 @@ pub(crate) async fn sequence(requests: Vec<impl Future<Output = Result<Option<Op
 }
 
 #[cfg(any(feature = "aws", feature = "cloudflare"))]
-pub(crate) fn batched<T>(changes: impl IntoIterator<Item = (hickory_resolver::proto::rr::Name, T)>, fits: impl Fn(&[T], &[T]) -> bool) -> Result<impl Iterator<Item = Vec<T>>, DnsError> {
+pub(crate) fn batched<T>(changes: impl IntoIterator<Item = (Name, T)>, fits: impl Fn(&[T], &[T]) -> bool) -> Result<impl Iterator<Item = Vec<T>>, DnsError> {
     let groups = changes.into_iter().into_group_map().into_iter().sorted_unstable_by(|(left, _), (right, _)| left.cmp(right));
     let groups = groups.map(|(name, group)| fits(&[], &group).then_some(group).ok_or_else(|| DnsError::refused(name, "its changes exceed one provider batch")));
     Ok(groups.collect::<Result<Vec<_>, _>>()?.into_iter().coalesce(move |mut batch, group| {

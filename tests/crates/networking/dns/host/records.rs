@@ -6,10 +6,10 @@ use std::{io, thread};
 
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
-use zirbana_accounts::{Location, Progress};
+use zirbana_accounts::{Location, Progress, Scope, Supplier};
 use zirbana_dns::DnsError;
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::zones::{Zones, route53};
+use zirbana_dns::zones::Zones;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -40,7 +40,7 @@ impl Cloud {
         let address = docker(&["port", &cloud.0, "5000/tcp"])?;
         let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
         let account = Account::new(&config.into_builder().endpoint_url(format!("http://{address}")).build(), Location { region: Some("us-east-1".to_owned()), zone: None });
-        Ok((cloud, route53::Zones::new(account).into()))
+        Ok((cloud, account.into()))
     }
 }
 
@@ -84,7 +84,7 @@ async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() 
     ])?;
     let changes = zone.apply(&zone.plan(OWNER, &[], &first, false).await?).await?;
     for change in &changes {
-        assert_ne!(zone.status(change).await?, Progress::Expired);
+        assert_ne!(zones.status(change).await?, Progress::Expired);
     }
     assert!(zone.plan(OWNER, &first, &first, false).await?.changes().is_empty(), "what was written reads back as itself");
     assert!(zone.plan(Uuid::new_v4(), &[], &first, false).await.is_err_and(|error| error.rejected()), "records nobody recorded belong to someone else");

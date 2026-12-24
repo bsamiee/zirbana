@@ -43,6 +43,18 @@ pub struct RecordKey {
     pub kind: RecordType,
 }
 
+impl RecordKey {
+    #[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn within(apex: &Name, name: &str, kind: &str) -> Result<Self, DnsError> {
+        let name = match name {
+            "@" => Ok(apex.clone()),
+            name if name.ends_with('.') => absolute(name),
+            name => absolute(&format!("{name}.{apex}")),
+        };
+        Ok(Self { name: name?, kind: kind.parse().unwrap_or(RecordType::Unknown(0)) })
+    }
+}
+
 impl fmt::Display for RecordKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{} {}", self.name.to_ascii(), self.kind) }
 }

@@ -1,3 +1,4 @@
+use core::time::Duration;
 use core::{error, fmt};
 
 use reqwest::StatusCode;
@@ -17,8 +18,8 @@ pub enum DnsError {
     Refused { subject: String, reason: &'static str },
     #[error("{0} changed after planning")]
     Stale(String),
-    #[error("name servers did not answer with the records of {0} before the deadline")]
-    Unconfirmed(String),
+    #[error("name servers did not answer with the records of {zone} before the deadline")]
+    Unconfirmed { zone: String, after: Option<Duration> },
     #[error("the provider made {completed} requests of the plan before an error: {source}")]
     Partial { completed: usize, operations: Vec<Operation>, source: Box<Self> },
 }
@@ -37,7 +38,7 @@ impl DnsError {
     pub const fn rejected(&self) -> bool {
         match self {
             Self::Provider(source) => source.rejected(),
-            Self::Partial { .. } | Self::Unconfirmed(_) => false,
+            Self::Partial { .. } | Self::Unconfirmed { .. } => false,
             Self::Protocol { .. } | Self::Refused { .. } | Self::Stale(_) => true,
         }
     }
@@ -47,7 +48,7 @@ impl DnsError {
         match self {
             Self::Provider(source) => source.status(),
             Self::Partial { source, .. } => source.status(),
-            Self::Protocol { .. } | Self::Refused { .. } | Self::Stale(_) | Self::Unconfirmed(_) => None,
+            Self::Protocol { .. } | Self::Refused { .. } | Self::Stale(_) | Self::Unconfirmed { .. } => None,
         }
     }
 }

@@ -1,10 +1,10 @@
 use core::time::Duration;
 
-use backon::{BackoffBuilder, ExponentialBuilder};
+use backon::{ExponentialBuilder, Retryable};
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 use uuid::Uuid;
-use zirbana_accounts::{Observation, Operation, Progress, ProviderError};
+use zirbana_accounts::{Observation, Operation, Progress};
 
 use crate::errors::DnsError;
 use crate::propagation::{Propagation, deadline, propagation};
@@ -42,7 +42,7 @@ impl ZoneClient {
 
     pub async fn progress(&self, operations: &[Operation]) -> Result<Progress, DnsError> {
         for operation in operations {
-            match self.status(operation).await? {
+            match self.managed()?.progress(operation).await? {
                 Progress::Finished | Progress::Expired => {}
                 unsettled => return Ok(unsettled),
             }
@@ -66,17 +66,18 @@ impl ZoneClient {
     pub async fn settle(&self, publication: &Publication, resumed: bool, within: Duration) -> Result<(), DnsError> {
         let deadline = deadline(within)?;
         let operations = self.publish(publication, resumed).await?;
-        let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(15)).build();
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let domain = &self.zone.observed.domain;
-            match self.confirm(publication, &operations, remaining).await? {
-                Progress::Finished | Progress::Expired => return Ok(()),
-                Progress::Failed { reason } => return Err(DnsError::protocol("complete the DNS change")(reason)),
-                _ if remaining.is_zero() => return Err(DnsError::Unconfirmed(domain.clone())),
-                Progress::Pending { after } => sleep(after.or_else(|| delays.next()).unwrap_or_default().min(remaining)).await,
-                Progress::Awaiting(step) => return Err(ProviderError::unread(domain)(ProviderError::sdk(self.managed()?.provider(), "complete the DNS change")(step)).into()),
-            }
-        }
+        let observe = async || match self.confirm(publication, &operations, deadline.saturating_duration_since(Instant::now())).await? {
+            Progress::Finished | Progress::Expired => Ok(()),
+            Progress::Pending { after } => Err(DnsError::Unconfirmed { zone: self.zone.observed.domain.clone(), after }),
+            Progress::Failed { reason } | Progress::Awaiting(reason) => Err(DnsError::protocol("complete the DNS change")(reason)),
+        };
+        observe
+            .retry(ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(15)))
+            .when(|error| matches!(error, DnsError::Unconfirmed { .. }))
+            .adjust(|error, delay| {
+                let after = if let DnsError::Unconfirmed { after, .. } = error { *after } else { None };
+                after.or(delay).filter(|wait| Instant::now() + *wait < deadline)
+            })
+            .await
     }
 }

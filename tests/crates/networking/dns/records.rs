@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Progress, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
+use zirbana_accounts::{Discovery, Location, Observation, Operation, Progress, Provider, ProviderError, Refusal, Scope, Submission};
 use zirbana_dns::DnsError;
 use zirbana_dns::changes::{Capabilities, Record, RecordChange, RecordPlan};
 use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
@@ -65,30 +65,23 @@ impl Scope for Authority {
 }
 
 #[async_trait]
-impl Supplier<Zone> for Authority {
-    fn list(&self) -> Discovery<'_, Zone> { stream::empty().boxed() }
+impl ZoneProvider for Authority {
+    fn capabilities(&self) -> Capabilities { Capabilities::default() }
 
-    async fn find(&self, _: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> { Ok(None) }
+    fn zones<'zones>(&'zones self, domain: Option<&'zones str>) -> Discovery<'zones, Zone> {
+        let zone = |name: &str| Zone { domain: name.to_owned(), provider: None, account: None, status: None, visibility: None, name_servers: BTreeSet::new() };
+        stream::iter(domain.map(|name| Ok(Observation::new(name, name, None, true, zone(name))))).boxed()
+    }
 
-    fn replay(&self) -> Replay { Replay::Never }
+    async fn read(&self, _: &str) -> Result<Option<Observation<Zone>>, ProviderError> { Ok(None) }
 
     async fn create(&self, domain: &str, _: Uuid) -> Result<Submission, ProviderError> { Err(self.provider().refuse(domain, READ_ONLY)) }
 
     async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().refuse(&found.identity.id, READ_ONLY)) }
-}
-
-#[async_trait]
-impl ZoneProvider for Authority {
-    fn capabilities(&self) -> Capabilities { Capabilities::default() }
-
-    async fn serving(&self, domain: &str) -> Result<Option<Observation<Zone>>, ProviderError> {
-        let zone = Zone { domain: domain.to_owned(), provider: None, account: None, status: None, visibility: None, name_servers: BTreeSet::new() };
-        Ok(Some(Observation::new(domain, domain, None, true, zone)))
-    }
 
     async fn records(&self, _: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let held = keys.map_or_else(|| Some(self.0.key()), |keys| keys.get(self.0.key()));
-        Ok(held.into_iter().map(|key| Observation::new(key.to_string(), key.to_string(), None, true, Record { key: key.clone(), value: Some(self.0.clone()), native: Value::Null })).collect())
+        Ok(held.into_iter().map(|key| Record::observe(key.clone(), None, Some(Ok(self.0.clone())), Value::Null)).collect())
     }
 
     async fn change(&self, zone: &Observation<Zone>, _: &[RecordChange], _: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
