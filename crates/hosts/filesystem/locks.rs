@@ -1,3 +1,5 @@
+#[cfg(feature = "async-locks")]
+use core::time::Duration;
 use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -34,7 +36,7 @@ impl Lock {
     pub async fn acquire_async(path: impl Into<std::path::PathBuf>, access: Access) -> io::Result<Self> {
         let path = path.into();
         let file = tokio::task::spawn_blocking(move || open(&path)).await.map_err(io::Error::from)??;
-        let mut delays = ExponentialBuilder::default().without_max_times().build();
+        let mut delays = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_millis(250)).without_max_times().build();
         while !granted(&file, access)? {
             tokio::time::sleep(delays.next().unwrap_or_default()).await;
         }

@@ -7,12 +7,11 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use backon::{BackoffBuilder, ExponentialBuilder};
 use rustix::process::{Resource, getrlimit};
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio_stream::wrappers::UnixListenerStream;
 use zirbana_filesystem::locks::{Access, Lock};
 
@@ -172,15 +171,7 @@ pub struct Locks {
 
 fn try_lock(path: &Path, access: Access) -> Result<Option<Lock>, LeaseError> { Lock::try_acquire(path, access).map_err(at(path)) }
 
-async fn lock(path: &Path, access: Access) -> Result<Lock, LeaseError> {
-    let mut delay = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_millis(250)).without_max_times().build();
-    loop {
-        match try_lock(path, access)? {
-            Some(held) => return Ok(held),
-            None => sleep(delay.next().unwrap_or_default()).await,
-        }
-    }
-}
+async fn lock(path: &Path, access: Access) -> Result<Lock, LeaseError> { Lock::acquire_async(path, access).await.map_err(at(path)) }
 
 fn unlink(path: &Path, identity: Option<(u64, u64)>) -> Result<(), LeaseError> {
     match fs_err::symlink_metadata(path) {
