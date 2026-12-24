@@ -18,15 +18,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana::literal;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, LOCAL, Owner, ProcessReference};
+use zirbana::reference::{Id, Kind, LOCAL, ProcessReference, Segment};
 use zirbana::resource::Request;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement};
 use zirbana_ssh::SshError;
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
 use zirbana_terminal::Operation;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{ExitStatus, Output};
@@ -34,10 +32,12 @@ use zirbana_terminal::process::{ExitStatus, Output};
 use crate::application::container::process_name;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
+use crate::journal::{NativeReceipt, OperationAction, OperationTarget};
 use crate::ownership::{WorkloadLabel, checkout, labelled, project};
 use crate::plan::{Target, local_resources};
-use crate::record::{Deployed, Record};
+use crate::record::Record;
 use crate::requests::{Connect, Logs, Moment, defined};
+use crate::state::{Snapshot, local_services};
 use crate::{Cancel, DeploymentError, DriverError, RecordError, inventory, remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -184,7 +184,7 @@ impl Subject {
             Self::Name(name) | Self::Instance(name) => {
                 let explicit = matches!(self, Self::Instance(_));
                 matches.extend(instances.iter().filter_map(|instance| {
-                    let share = instance.shares.iter().find(|share| matches!(&share.owner, Owner::Backend { name: owner } if owner == name));
+                    let share = instance.shares.iter().find(|share| matches!(share.owner.segments(), [Segment::Bucket(owner)] if owner.as_ref() == name.as_ref()));
                     let selected = instance.name() == name || !explicit && share.is_some();
                     let account = share.map(|share| (Cow::Borrowed(share.native_name.as_str()), share.native_name.as_str()));
                     selected.then(|| (instance, account, format!("{}:{}", Kind::Instance, instance.name())))
@@ -211,8 +211,7 @@ impl Subject {
 impl Container {
     async fn execution(&self, document: &Document, target: &Target, host: &Host, snapshot: Record) -> Result<ExecConfig, DeploymentError> {
         let record = match (&self.client, target) {
-            (Client::Postgres(Some(_)) | Client::Redis { account: Some(_), .. }, Target::Local) =>
-                zirbana_state::file::read(&host.records(&checkout(&document.backend, &host.root)), &document.backend).await?,
+            (Client::Postgres(Some(_)) | Client::Redis { account: Some(_), .. }, Target::Local) => local_services(host, &checkout(&document.backend, &host.root), &document.backend).await?,
             _ => snapshot,
         };
         let environment = |variable: &str, Login { instance, user }: &Login| {
@@ -353,7 +352,7 @@ impl Address {
         }
     }
 
-    fn task_log<'state>(&self, state: &'state Snapshot<Deployed>, machine: &Name, referenced: Option<&ProcessReference>) -> Option<(&'state str, Option<NonZero<usize>>)> {
+    fn task_log<'state>(&self, state: &'state Snapshot, machine: &Name, referenced: Option<&ProcessReference>) -> Option<(&'state str, Option<NonZero<usize>>)> {
         state
             .journal()
             .iter()

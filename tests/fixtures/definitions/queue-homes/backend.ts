@@ -13,26 +13,28 @@ const ledger = postgres({
 const warehouse = postgres({ structure: './sql/warehouse' });
 const billing = app('billing', node('./apps/billing'), {
     resources: { ledger, warehouse, invoices: receive(invoices, { database: ledger }), imports: queue({ database: warehouse }) },
-    processes: { work: { entry: ['work.js'] } },
+    processes: { work: { entry: ['work.js'], port: 4000 } },
 });
-const shop = app('shop', node('./apps/shop', { env: { MODE: 'chosen', DEFAULT_MODE: 'other' } }), {
-    resources: { db: orders, invoices },
-    settings: { chosen: 'standard', other: 'standard' },
-    processes: { web: { port: 3000 } },
+const shop = app('shop', node('./apps/shop', { env: { MODE: 'standard' } }), {
+    resources: { db: orders, invoices, billing },
+    settings: { region: 'eu', retries: 3, beta: false },
+    processes: { web: { port: 3000 }, fill: { run: { seed: orders } } },
 });
 const primary = machine('primary', aws.ec2({ instanceType: 'c8g.large', region: 'us-east-1', zone: 'us-east-1a' }));
 
-const production = environment('production', primary, {
-    zone: cloudflare.zone('example.com'),
-    apps: [billing, shop],
-    place: [
-        place(billing, { on: primary }),
-        place(postgres, { on: azure.flexibleServer({ subscription: 'data-team', region: 'westus2', tier: 'GeneralPurpose', size: 'Standard_D2s_v3' }) }),
-    ],
-    routes: [route(shop)],
-});
+const production = environment(
+    'production',
+    primary,
+    instance('postgres', 'accounts', {
+        serves: [billing, invoices],
+        hosted: azure.flexibleServer({ subscription: 'data-team', region: 'westus2', tier: 'GeneralPurpose', size: 'Standard_D2s_v3' }),
+    }),
+    place(billing, { on: primary }),
+    route(shop.processes.web),
+    { zone: cloudflare.zone('example.com'), apps: [billing, shop] },
+);
 
-const development = local(instance(postgres, 'development', { serves: [billing, shop] }));
+const development = local(instance('postgres', 'development', { serves: [billing, shop] }));
 export default backend('studio', billing, shop, production, development, {
     state: cloudflare.r2('studio-state'),
     hosted: [aws.objectStorage({ region: 'eu-west-1' })],

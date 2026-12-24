@@ -17,7 +17,7 @@ zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01
 
 Use `daemon status` to read process state and `daemon restart` to request a restart from the supervisor. Local requests address the current checkout. Named requests inspect declared machines and machines retained in deployment state. Use `--machine` to select a host. Restart requires one installed unit across user and system scopes.
 
-To deploy a reviewed release from a second checkout, use the same engine release, evaluated definition, schema files and state store. Development builds (`0.0.0`) require identical engine bytes. Share state across machines through a dedicated S3-compatible bucket. Supply credentials on each runner.
+To deploy a reviewed release from a second checkout, use the same engine release, evaluated definition, schema files and state store. Development builds (`0.0.0`) require identical engine bytes. Share state across machines through a dedicated S3-compatible bucket, and set `ZIRBANA_ROOT_KEY` to an identity from `age-keygen -pq`. Supply credentials on each runner. Claims left by a stopped runner expire a minute after their last renewal. `state unlock` ends them at once.
 
 ```sh
 zirbana plan production --out release.json

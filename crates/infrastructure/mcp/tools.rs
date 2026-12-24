@@ -79,7 +79,7 @@ struct Fixtures {
 pub(crate) struct Values(Vec<Value>);
 
 impl Reply for Values {
-    fn send(&mut self, value: &(impl Serialize + core::fmt::Display)) -> Result<(), DeploymentError> {
+    fn send(&mut self, value: &dyn zirbana_deployment::requests::Answer) -> Result<(), DeploymentError> {
         self.0.push(serde_json::to_value(value)?);
         Ok(())
     }

@@ -10,9 +10,9 @@ use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::{Builder, Version};
-use zirbana::environment::{BackupPolicy, Environment};
+use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::names::Name;
-use zirbana::provider::ExistingBucket;
+use zirbana::provider::Store;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_docker::{DockerError, Host, Project};
 use zirbana_machine::Machine;
@@ -45,8 +45,8 @@ pub const VARIABLE: &str = "ZIRBANA_BACKUP";
 struct Scheduled {
     backend: Name,
     environment: Name,
-    bucket: ExistingBucket,
-    policy: BackupPolicy,
+    store: Store,
+    schedule: BackupSchedule,
     databases: BTreeSet<Database>,
     record: Record,
     credentials: BTreeMap<String, String>,
@@ -54,22 +54,23 @@ struct Scheduled {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[Instance]) -> Option<(&'declared ExistingBucket, BackupPolicy, BTreeSet<Database>)> {
-    let (bucket, policy) = (named.backup.as_ref()?, named.backup_policy?);
+pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[Instance]) -> Option<(&'declared Store, BackupSchedule, BTreeSet<Database>)> {
+    let backups = named.backup.as_ref()?;
+    let schedule = backups.schedule?;
     let databases = databases(instances);
-    (!databases.is_empty()).then_some((bucket, policy, databases))
+    (!databases.is_empty()).then_some((&backups.store, schedule, databases))
 }
 
 pub(crate) async fn schedule(
     machine: (&zirbana_ssh::Client, &Path),
     (backend, environment): (&Name, &Name),
-    wanted: Option<(&ExistingBucket, BackupPolicy, BTreeSet<Database>)>,
+    wanted: Option<(&Store, BackupSchedule, BTreeSet<Database>)>,
     record: &Record,
     held: &BTreeMap<String, SecretString>,
 ) -> Result<(), DeploymentError> {
     let scheduled = wanted
-        .map(|(bucket, policy, databases)| {
-            let secret = Secret::from(bucket);
+        .map(|(store, schedule, databases)| {
+            let secret = Secret::from(store);
             let variables = secret.variables().chain(secret.ancillary_variables());
             let names = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>();
             let instances = names
@@ -89,8 +90,8 @@ pub(crate) async fn schedule(
             Ok::<_, DeploymentError>(Scheduled {
                 backend: backend.clone(),
                 environment: environment.clone(),
-                bucket: bucket.clone(),
-                policy,
+                store: store.clone(),
+                schedule,
                 databases,
                 record: Record { instances },
                 credentials: variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect(),
@@ -113,7 +114,7 @@ async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Pr
             program: engine_path(EngineHome::System).display().to_string(),
             arguments: ["internal", "backup"].map(str::to_owned).into(),
             environment: [(VARIABLE.to_owned(), serde_json::to_string(scheduled)?)].into(),
-            schedule: Some(Schedule::Interval(scheduled.policy.every.into())),
+            schedule: Some(Schedule::Interval(scheduled.schedule.every.into())),
             stop: Stop { signal: None, within: Duration::from_secs(90) },
             ..
         })
@@ -122,24 +123,24 @@ async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Pr
 }
 
 pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, DeploymentError> {
-    let Scheduled { backend, environment, bucket, policy, databases, record, credentials } = zirbana::decoding::read(encoded.as_bytes())?;
+    let Scheduled { backend, environment, store, schedule, databases, record, credentials } = zirbana::decoding::read(encoded.as_bytes())?;
     if databases.is_empty() {
         return Err(BackupError::NoDatabases(environment).into());
     }
-    lifetime.bound(Some(policy.every));
+    lifetime.bound(Some(schedule.every));
     let deadline = lifetime.deadline();
     let started = Timestamp::now();
     let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
-    let cutoff = started.saturating_sub(*policy.every.as_ref()).map_err(std::io::Error::other)?.as_millisecond().max(0).cast_unsigned();
+    let cutoff = started.saturating_sub(*schedule.every.as_ref()).map_err(std::io::Error::other)?.as_millisecond().max(0).cast_unsigned();
     let expired = Builder::from_unix_timestamp_millis(cutoff, &[0; 10]).into_uuid();
     lifetime
         .bounded(async || {
             let socket = Path::new(SYSTEM_SOCKET);
             let docker = Host::socket(socket).answer().await?.ok_or_else(|| DockerError::Stopped { socket: socket.to_owned() })?;
             let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
-            let storage = repository((&backend, &environment), &bucket, &accounts).await?;
+            let storage = repository((&backend, &environment), &store, &accounts).await?;
             let project = project(&backend, &environment);
-            let archived = saved(Coverage { databases, ..Coverage::default() }, &storage, Some(policy), async |database| {
+            let archived = saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), async |database| {
                 let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
                 let subject = database.subject();
                 storage.discard_unfinished(&subject, |pending| pending.get_version() == Some(Version::SortRand) && pending < expired).await?;

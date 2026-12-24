@@ -8,9 +8,9 @@ use zirbana::names::Name;
 use zirbana_accounts::Provider;
 use zirbana_compute::machines::PowerState;
 use zirbana_dns::records::RecordSet;
-use zirbana_state::journal::{OperationId, OperationTarget};
 
 pub use crate::ingress::dns::DnsRetirement;
+use crate::journal::{OperationId, OperationTarget};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderImpact {

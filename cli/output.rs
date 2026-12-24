@@ -1,8 +1,6 @@
-use core::fmt::Display;
 use std::io::{self, Write};
 
-use serde::Serialize;
-use zirbana_deployment::requests::Reply;
+use zirbana_deployment::requests::{Answer, Reply};
 use zirbana_deployment::{DeploymentError, Operation};
 use zirbana_terminal::program::ignore_broken_pipe;
 
@@ -15,7 +13,7 @@ pub(crate) enum Output {
 }
 
 impl Reply for Output {
-    fn send(&mut self, value: &(impl Serialize + Display)) -> Result<(), DeploymentError> {
+    fn send(&mut self, value: &dyn Answer) -> Result<(), DeploymentError> {
         match self {
             Self::Json => print(&[serde_json::to_vec(value)?.as_slice(), b"\n"].concat()),
             Self::Text => print(value.to_string().as_bytes()),

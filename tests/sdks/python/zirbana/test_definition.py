@@ -55,7 +55,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                 "backend.py": """\
                     from collections import UserList
                     from types import MappingProxyType
-                    from zirbana import app, backend, container, daemon, ephemeral, files, local, node, secret
+                    from zirbana import app, backend, container, daemon, files, local, node, secret
 
                     build = node("./catalog", env={"MODE": "mode"})
                     shop = app(
@@ -69,7 +69,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                     finish = daemon("finish", command=("publish-feed",), after=UserList([ingest]))
                     env = MappingProxyType({"MODE": ""})
                     keep = MappingProxyType({"attempts": 0, "restart": None})
-                    scratch = eval('container("scratch", image="busybox:1.37.0", command=(), env=env, keep=keep, lifetime=ephemeral())')
+                    scratch = container("scratch", image="busybox:1.37.0", command=(), env=env, keep=keep, lifetime="ephemeral")
                     retained = container("retained", image="busybox:1.37.0", command=None, env=env)
                     project = backend("studio", shop, preview, local(scratch, retained, ingest, finish))
                     prototype = backend("prototype")
@@ -80,21 +80,21 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                 "apps": [
                     {
                         "id": "app:shop",
-                        "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./catalog", "env": {"MODE": "mode"}}}}},
+                        "source": {"files": {"folder": "dist", "from": {"node": {"path": "./catalog", "env": {"MODE": "mode"}}}}},
                         "processes": {"web": {"entry": ["node", "serve.js"], "port": 8080}},
                         "settings": {"mode": "secret"},
                     },
                     {
                         "id": "app:preview",
-                        "source": {"node": {"folder": "./catalog", "env": {"MODE": "mode"}}},
-                        "resources": {"catalog": {"app": "app:shop", "process": "web"}},
+                        "source": {"node": {"path": "./catalog", "env": {"MODE": "mode"}}},
+                        "resources": {"catalog": {"process": "app:shop/process:web"}},
                         "settings": {"mode": "preview", "catalogToken": {"secret": {}}},
                     },
                 ],
                 "local": {
                     "containers": [
                         {"id": "container:scratch", "image": "busybox:1.37.0", "command": [], "env": {"MODE": ""}, "keep": {"attempts": 0, "restart": None}, "lifetime": "ephemeral"},
-                        {"id": "container:retained", "image": "busybox:1.37.0", "command": None, "env": {"MODE": ""}},
+                        {"id": "container:retained", "image": "busybox:1.37.0", "env": {"MODE": ""}},
                     ],
                     "daemons": [{"id": "daemon:ingest", "command": ["import-feed", "daily"], "env": {}}, {"id": "daemon:finish", "command": ["publish-feed"], "after": ["daemon:ingest"]}],
                 },
@@ -107,6 +107,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                 (("apps", 0, "processes", "web"), "backend.py", 6),
                 (("apps", 1), "backend.py", 12),
                 (("apps", 1, "source"), "backend.py", 5),
+                (("apps", 1, "resources", "catalog"), "backend.py", 12),
                 (("apps", 1, "settings", "catalogToken"), "backend.py", 12),
                 (("local",), "backend.py", 19),
                 (("local", "containers", 0), "backend.py", 17),
@@ -140,7 +141,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                     project = backend("studio", web)
                     """,
             },
-            {"backend": "studio", "apps": [{"id": "app:web", "source": {"node": {"folder": "./web"}}, "resources": {"db": {"postgres": {}}}}]},
+            {"backend": "studio", "apps": [{"id": "app:web", "source": {"node": {"path": "./web"}}, "resources": {"db": {"postgres": {}}}}]},
             [
                 ((), str(Path("parts") / "studio.py"), 4),
                 (("apps", 0), str(Path("parts") / "studio.py"), 3),
@@ -238,10 +239,10 @@ def test_runner_refuses_the_specific_definition_without_publishing_either_file(p
             id="project-exception-hook",
         ),
         pytest.param(
-            {"backend.py": 'from zirbana import place\nplace({"entry": ["serve.js"]})\n'},
-            "TypeError: place(): `workload` takes container, daemon, or instance as a builder returned it, a row as a builder returned it, or postgres, bucket, cache, kv, stream, or identity uncalled, and was given {'entry': ['serve.js']}",
+            {"backend.py": 'from zirbana import local\nlocal({"id": "container:search"})\n'},
+            "TypeError: local() takes container, daemon, instance, or volume as its builder returns it, and was given {'id': 'container:search'}",
             1,
-            id="unattached-process-row",
+            id="record-no-builder-returned",
         ),
         pytest.param(
             {"backend.py": 'from zirbana import backend\nproject = backend("studio")\nprint("catalog export cancelled")\nraise SystemExit(23)\n'},

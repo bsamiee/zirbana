@@ -12,8 +12,13 @@ impl Accounts {
             DnsZone::External { .. } => External.into(),
             DnsZone::Cloudflare(place) => cloudflare::Zones { client: account.cloudflare(zone.id())?, account: place.account.clone() }.into(),
             DnsZone::Digitalocean(_) => digitalocean::Zones { client: account.digitalocean(zone.id())? }.into(),
-            DnsZone::Aws(place) => route53::Zones::new(&account.aws(place.region.as_deref().unwrap_or("us-east-1"), zone.id()).await?, Some(&place.hosted_zone)).into(),
-            DnsZone::Google(place) => cloud_dns::Zones { client: account.google(zone.id())?, project: place.project.clone(), managed_zone: place.managed_zone.clone() }.into(),
+            DnsZone::Aws(place) => route53::Zones::new(&account.aws(place.region.as_deref().unwrap_or("us-east-1"), zone.id()).await?, place.origin.id()).into(),
+            DnsZone::Google(place) => cloud_dns::Zones {
+                client: account.google(zone.id())?,
+                project: place.project.clone(),
+                managed_zone: place.origin.id().ok_or_else(|| AccountError::Unavailable { target: zone.id().to_string(), missing: "the name of its managed zone" })?.to_owned(),
+            }
+            .into(),
             DnsZone::Azure(place) => azure_dns::Zones { client: account.azure(zone.id())?, subscription: place.subscription.clone(), resource_group: place.resource_group.clone() }.into(),
         })
     }

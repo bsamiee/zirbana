@@ -35,16 +35,29 @@ fn record(name: &str, prefix: &str, fields: &[Field]) -> rust::Tokens {
     }
 }
 
+const fn typed(encoding: Encoding) -> &'static str {
+    match encoding {
+        Encoding::Text | Encoding::Store => "String",
+        Encoding::Port => "core::num::NonZero<u16>",
+        Encoding::Flag => "bool",
+        Encoding::Integer => "i64",
+    }
+}
+
+fn identifier(key: &str) -> String {
+    let name = AsSnakeCase(key).to_string();
+    match syn::parse_str::<syn::Ident>(&name) {
+        Ok(_) => name,
+        Err(_) if matches!(name.as_str(), "crate" | "self" | "super") => format!("{name}_"),
+        Err(_) => format!("r#{name}"),
+    }
+}
+
 fn public(need: &Connection<'_>) -> Vec<Field> {
     let fields = need.fields.iter().map(|field| {
         let name = AsSnakeCase(field.property.to_string()).to_string();
-        let typed = match field.encoding {
-            Encoding::Text | Encoding::Store => "String",
-            Encoding::Port => "core::num::NonZero<u16>",
-            Encoding::Flag => "bool",
-        };
         let read = quote!(variables.property(name, $(quoted(&name))));
-        Field { name, typed: typed.to_owned(), read }
+        Field { name, typed: typed(field.encoding).to_owned(), read }
     });
     fields.collect()
 }
@@ -56,7 +69,7 @@ pub(crate) fn render(app: &App, variables: &Variables<'_>, library: Library) -> 
         .into_iter()
         .map(|entry| {
             let typed = match &entry.typed {
-                Typed::Text => "String".to_owned(),
+                Typed::Plain(encoding) => typed(*encoding).to_owned(),
                 Typed::Secret => "Secret".to_owned(),
                 Typed::Connection(record) => record.clone(),
                 Typed::Public(record) => format!("Public{record}"),
@@ -66,7 +79,7 @@ pub(crate) fn render(app: &App, variables: &Variables<'_>, library: Library) -> 
         .collect::<Vec<_>>();
     let shared = entries.iter().filter_map(|(_, typed, entry)| matches!(entry.typed, Typed::Connection(_)).then_some(typed.as_str()));
     let imports = shared.chain(["Fault", "Resource", "Secret", "Unset", "Value", "Variables"]).sorted_unstable().dedup().format(", ").to_string();
-    let fields = entries.iter().map(|(constant, typed, entry)| Field { name: AsSnakeCase(entry.key.as_ref()).to_string(), typed: typed.clone(), read: quote!($constant.find(variables)) });
+    let fields = entries.iter().map(|(constant, typed, entry)| Field { name: identifier(entry.key.as_ref()), typed: typed.clone(), read: quote!($constant.find(variables)) });
     let tokens: rust::Tokens = quote! {
         $(format!("// {RESOURCES_HEADING}"))
         #![allow(dead_code, unused_imports, reason = "an app reads the part of its resources it uses")]

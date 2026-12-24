@@ -18,9 +18,7 @@ use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::{Daemon, Docker, Label};
 use zirbana_machine::Machine;
 use zirbana_placement::services::Instance;
-use zirbana_state::environment::{DeploymentIdentity, StateBasis};
-use zirbana_state::file::update;
-use zirbana_state::journal::{ReleaseSource, Revision};
+use zirbana_state::records::{Fingerprint, Revision};
 
 use crate::DeploymentError;
 use crate::application::process::Launch;
@@ -28,6 +26,7 @@ use crate::application::seeds;
 use crate::development::guest;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
+use crate::journal::ReleaseSource;
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::manager;
 use crate::ownership::{CheckoutDocker, WorkloadLabel, checkout, labelled, session};
@@ -38,6 +37,7 @@ use crate::report::{Local, Plan};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::apply_with_ports;
+use crate::state::{Claim, DeploymentIdentity};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -71,7 +71,7 @@ pub struct PublishedService {
 #[derive(Debug, Clone, Copy)]
 pub struct Promotion {
     pub source: ReleaseSource,
-    pub expected: Option<StateBasis>,
+    pub expected: Option<Fingerprint>,
 }
 
 #[derive(Debug, Serialize)]
@@ -136,7 +136,7 @@ pub(crate) async fn applied_services(
     mut plan: Option<&mut Plan>,
     bound: NonZero<usize>,
 ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>), DeploymentError> {
-    let (backend, project) = (&document.backend, services.project);
+    let project = services.project;
     let store = host.records(project);
     let names = services.names().cloned().collect::<Vec<_>>();
     let owner = session(EngineHome::User(&host.home), &host.engine.version, &project.name)?;
@@ -155,11 +155,17 @@ pub(crate) async fn applied_services(
         let record = match names.as_slice() {
             [] => previous,
             _ => {
-                let (saved, moved) = update(&store, backend, |before: Record| -> Result<_, DeploymentError> {
-                    let drawn = services.credentials(before.place(instances.iter().map(|instance| (instance, instance.placed)))?, &observed)?;
-                    Ok(assign_ports(drawn, services.ports(), &publishing, refused)?)
-                })
-                .await?;
+                let recording = async |claim: &Claim| {
+                    claim
+                        .update(|state| {
+                            let placed = core::mem::take(&mut state.contents.record).place(instances.iter().map(|instance| (instance, instance.placed)))?;
+                            let (assigned, moved) = assign_ports(services.credentials(placed, &observed)?, services.ports(), &publishing, refused)?;
+                            state.contents.record = assigned.clone();
+                            Ok::<_, DeploymentError>((assigned, moved))
+                        })
+                        .await
+                };
+                let (saved, moved) = seeds::claimed((document, project), host, recording).await?;
                 moved.into_iter().for_each(|Replaced { instance, port, was }| {
                     replaced.entry((instance, port)).or_insert(was);
                 });
@@ -181,15 +187,22 @@ pub(crate) async fn applied_services(
         Ok((record, operations))
     })
     .await?;
-    let kept = OptionFuture::from((!names.is_empty()).then(|| update(&store, backend, |_: Record| Ok::<_, DeploymentError>((record.clone(), ()))))).await.transpose()?;
+    let keeping = async |claim: &Claim| {
+        claim
+            .update(|state| {
+                state.contents.record = record.clone();
+                Ok::<_, DeploymentError>(())
+            })
+            .await
+    };
+    OptionFuture::from((!names.is_empty()).then(|| seeds::claimed((document, project), host, keeping))).await.transpose()?;
     NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
-    if kept.is_some() {
+    if !names.is_empty() {
         seeds::claimed((document, project), host, async |claim| {
             let revision = Revision::new(host.started);
-            let claim = tokio::sync::Mutex::new(claim);
-            let recording = async |instance: &Name, created: &BTreeSet<String>| seeds::intend(document, instances, instance, created, revision, None, *claim.lock().await).await;
+            let recording = async |instance: &Name, created: &BTreeSet<String>| seeds::intend(document, instances, instance, created, revision, None, claim).await;
             let (created, failures) = services.reconcile(docker, &record, &BTreeSet::new(), recording).await?;
-            let acknowledged = seeds::acknowledge((docker, project), document, instances, (&created, failures.is_none()), None, claim.into_inner()).await;
+            let acknowledged = seeds::acknowledge((docker, project), document, instances, (&created, failures.is_none()), None, claim).await;
             DeploymentError::all(failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()))
         })
         .await?;
