@@ -5,15 +5,15 @@ use futures::{StreamExt, TryStreamExt, stream};
 use hickory_resolver::proto::rr::RecordType;
 use itertools::{Either, Itertools};
 use reqwest::Method;
+use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use serde_with::skip_serializing_none;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
+use zirbana_accounts::http::stated;
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Replay, Scope, Submission, Supplier};
 
-use super::{Zone, ZoneProvider};
+use super::{Zone, ZoneProvider, unused};
 use crate::changes::{Capabilities, Record, RecordChange, at_names, batched, row_changes, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
@@ -97,37 +97,6 @@ impl NativeRecord {
     }
 }
 
-#[skip_serializing_none]
-#[derive(Serialize)]
-struct Post {
-    name: String,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    content: Option<String>,
-    priority: Option<u16>,
-    data: Option<Value>,
-    ttl: u32,
-    proxied: Option<bool>,
-    comment: String,
-}
-
-impl Post {
-    fn of(set: &RecordSet, Fields { priority, weight, port, flags, tag, data }: Fields, comment: String) -> Self {
-        let RecordKey { name, kind } = set.key();
-        let (content, priority, data) = match kind {
-            RecordType::CAA => (None, None, Some(json!({ "flags": flags, "tag": tag, "value": data }))),
-            RecordType::SRV => (None, None, Some(json!({ "priority": priority, "weight": weight, "port": port, "target": data.as_deref().map(bare) }))),
-            _ => (data.as_deref().map(|text| bare(text).to_owned()), priority, None),
-        };
-        let ttl = match set.ttl() {
-            Ttl::Automatic => 1,
-            Ttl::Seconds(seconds) => seconds,
-        };
-        let proxied = matches!(kind, RecordType::A | RecordType::AAAA | RecordType::CNAME).then_some(set.is_proxied());
-        Self { name: bare(&name.to_ascii()).to_owned(), kind: (*kind).into(), content, priority, data, ttl, proxied, comment }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
@@ -151,7 +120,10 @@ impl Supplier<Zone> for Zones {
 
     fn marks(&self) -> bool { false }
 
-    async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["zones", &found.identity.id]).await.map(|()| None) }
+    async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        unused(self, found).await?;
+        self.client.delete(["zones", &found.identity.id]).await.map(|()| None)
+    }
 }
 
 impl Zones {
@@ -189,7 +161,7 @@ impl ZoneProvider for Zones {
         let id = &zone.identity.id;
         let (removed, added) = row_changes(changes, held);
         let retired = removed.into_iter().map(|row| Ok((row.observed.key.name.clone(), Either::Left(json!({ "id": row.identity.id })))));
-        let wanted = added.into_iter().map(|(set, value)| Fields::encode(value).map(|fields| (set.key().name.clone(), Either::Right(Post::of(set, fields, comment(held, set.key(), owner))))));
+        let wanted = added.into_iter().map(|(set, value)| Fields::encode(value).map(|fields| (set.key().name.clone(), Either::Right(post(set, &fields, &comment(held, set.key(), owner))))));
         let rows = retired.chain(wanted).collect::<Result<Vec<_>, DnsError>>()?;
         let limit = if rows.len() > FREE_BATCH_CHANGES {
             let native = self.client.read::<Native>(self.client.request(Method::GET, ["zones", id])?).await?;
@@ -211,6 +183,18 @@ impl ZoneProvider for Zones {
         )
         .await
     }
+}
+
+fn post(set: &RecordSet, Fields { priority, weight, port, flags, tag, data }: &Fields, comment: &str) -> Value {
+    let (RecordKey { name, kind }, target) = (set.key(), data.as_deref().map(bare));
+    let (content, order, parts) = match kind {
+        RecordType::CAA => (None, None, json!({ "flags": flags, "tag": tag, "value": data })),
+        RecordType::SRV => (None, None, json!({ "priority": priority, "weight": weight, "port": port, "target": target })),
+        _ => (target, *priority, Value::Null),
+    };
+    let ttl = if let Ttl::Seconds(seconds) = set.ttl() { seconds } else { 1 };
+    let proxied = matches!(kind, RecordType::A | RecordType::AAAA | RecordType::CNAME).then_some(set.is_proxied());
+    stated(json!({ "name": bare(&name.to_ascii()), "type": kind, "content": content, "priority": order, "data": parts, "ttl": ttl, "proxied": proxied, "comment": comment }))
 }
 
 fn bare(name: &str) -> &str { name.strip_suffix('.').filter(|label| !label.is_empty()).unwrap_or(name) }

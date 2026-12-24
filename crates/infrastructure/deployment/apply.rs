@@ -152,7 +152,7 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
 }
 
 async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, reviewed): (&Plan, Option<&Executable>), source: Option<ReleaseSource>, claim: &Claim) -> Result<Outcome, DeploymentError> {
-    let Deployment { operator, named, placement, mut machines, images, input, schemas: captured, execution, .. } = deployment;
+    let Deployment { operator, named, placement, mut machines, images, builds, schemas: captured, execution, .. } = deployment;
     let (operator, document) = (&operator, operator.document);
     let authenticated = Host { auth_config: operator.held.docker_auth_config.clone(), ..operator.host.clone() };
     let inventory = plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?;
@@ -185,7 +185,7 @@ async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, reviewed): (&Plan,
         host.target.containers.push(zirbana::container::Container { on: (), ..container.clone() });
     }
     let intended = Intended::new(document, named, &placement, plan, &images, &captured, &claim.state())?;
-    let (release, operation) = intended.begin(&authenticated, (input, inventory), (source, execution), &operator.held.names, claim).await?;
+    let (release, operation) = intended.begin(&authenticated, (builds, inventory), (source, execution), &operator.held.names, claim).await?;
     refused.extend(release.unsettled.iter().cloned());
     let runs = |app: &Id<{ Kind::App }>| {
         placement.processes.iter().filter(|placed| placed.process.app == *app).flat_map(|placed| placed.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>()
@@ -426,7 +426,7 @@ impl<'run> Intended<'run> {
     async fn begin(
         &self,
         host: &Host,
-        built: (Option<crate::application::image::BuildInput>, &crate::inventory::Inventory),
+        built: (crate::application::image::Builds<'run>, &crate::inventory::Inventory),
         (source, execution): (Option<ReleaseSource>, Option<Fingerprint>),
         names: &BTreeMap<String, secrecy::SecretString>,
         claim: &Claim,

@@ -27,7 +27,7 @@ For a request such as `api.db`, the declaration identifies a database. An instan
 
 [deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns, and [journal](../crates/infrastructure/deployment/journal.rs) the operations it requested. [rollback](../crates/infrastructure/deployment/rollback.rs) restores a release. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
 
-Direct `apply` plans from current inputs. A [saved deployment](../crates/infrastructure/deployment/plan/saved.rs) binds a named environment to the reviewed definition, engine, state, schema files, image digests, placement and live resource identities. The executor observes the targets again and claims the observed state before acting. The journal distinguishes an interrupted execution from an unrelated change. [Releases](design/releases.md) describes the current limits.
+Direct `apply` plans from current inputs. A [saved deployment](../crates/infrastructure/deployment/plan/saved.rs) binds a named environment to the reviewed definition, engine, state, schema files, captured sources, image digests, placement and live resource identities. The executor observes the targets again and claims the observed state before acting. The journal distinguishes an interrupted execution from an unrelated change. [Releases](design/releases.md) describes the current limits.
 
 ## [03]-[INTERRUPTION_AND_OWNERSHIP]
 

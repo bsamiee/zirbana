@@ -1,9 +1,10 @@
+use core::future::ready;
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use azure_core::http::{Method, Url};
-use futures::TryStreamExt;
 use futures::future::join_all;
+use futures::{StreamExt, TryStreamExt, stream};
 use hickory_resolver::proto::rr::rdata::TXT;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use itertools::Itertools;
@@ -13,10 +14,10 @@ use serde_json::{Map, Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::azure::{Resource, ResourceType, Revision, Subscription};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
+use zirbana_accounts::rest::{Kind, Rest};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
 
-use super::{Visibility, Zone, ZoneProvider, named};
+use super::{Visibility, Zone, ZoneProvider, made, unused};
 use crate::changes::{Capabilities, Record, RecordChange, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
@@ -87,6 +88,10 @@ impl Kind<Subscription> for Zone {
 
     fn id(_: &Subscription, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
 
+    async fn recover(account: &Subscription, domain: &&str, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        Ok(account.find(Lookup::Id(domain)).await?.filter(|found| found.is_owned_by(owner)))
+    }
+
     async fn observe(_: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
         let (id, properties) = (id.to_ascii_lowercase(), native.decode::<ZoneProperties>()?);
         let visibility = match properties.zone_type.as_deref() {
@@ -100,7 +105,15 @@ impl Kind<Subscription> for Zone {
     }
 
     async fn create(account: &Subscription, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
+        if let Some(made) = made(account, domain, owner).await? {
+            return Ok(made);
+        }
         account.put::<Self>(domain, owner, json!({ "location": "global", "tags": { (Owner::KEY): owner }, "properties": { "zoneType": "Public" } })).await
+    }
+
+    async fn delete(account: &Subscription, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        unused(account, found).await?;
+        account.erase(ZONES, &found.identity.id, found.revision.as_deref(), request).await
     }
 }
 
@@ -108,7 +121,9 @@ impl Kind<Subscription> for Zone {
 impl ZoneProvider for Subscription {
     fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, unsupported: &UNSUPPORTED, ..Capabilities::default() } }
 
-    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> { if self.group.is_some() { named(self, domain) } else { Supplier::<Zone>::list(self) } }
+    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> {
+        if self.group.is_some() { stream::once(self.find(Lookup::Id(domain))).try_filter_map(|found| ready(Ok(found))).boxed() } else { Supplier::<Zone>::list(self) }
+    }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let (client, id, domain, apex) = (&self.client, &zone.identity.id, &zone.observed.domain, zone.observed.apex()?);

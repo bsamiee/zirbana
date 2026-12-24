@@ -166,7 +166,9 @@ pub fn stated(body: Value) -> Value {
     }
 }
 
-async fn send(provider: Provider, unsent: RequestBuilder) -> Result<Response, ProviderError> {
+fn send(provider: Provider, unsent: RequestBuilder) -> BoxFuture<'static, Result<Response, ProviderError>> { exchanged(provider, unsent).boxed() }
+
+async fn exchanged(provider: Provider, unsent: RequestBuilder) -> Result<Response, ProviderError> {
     let (client, built) = unsent.build_split();
     let mut request = built.map_err(ProviderError::sdk(provider, "build the request"))?;
     let call = Call { provider, endpoint: Box::new(request.url().clone()) };

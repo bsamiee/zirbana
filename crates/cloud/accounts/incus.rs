@@ -170,8 +170,6 @@ impl Scope for Project {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.client.project().to_owned())) }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -192,6 +190,8 @@ impl Rest for Project {
     async fn erase(&self, endpoint: Endpoint, id: &str, _: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.client.submit(Method::DELETE, &path_of(PROVIDER, endpoint.names, id)?, None, None).await
     }
+
+    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

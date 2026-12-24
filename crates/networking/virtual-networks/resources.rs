@@ -1,17 +1,18 @@
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZero;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Observation, Provider, Refusal, Standing};
+use uuid::Uuid;
+use zirbana_accounts::{Identity, Observation, Provider, Refusal, Standing};
 
 use crate::topology::NetworkSpec;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::From, strum::EnumTryAs)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::From, derive_more::TryInto, strum::EnumTryAs)]
 #[serde(rename_all = "camelCase")]
 pub enum Resource {
     Network(Network),
@@ -33,6 +34,18 @@ pub enum State {
     Other(String),
 }
 
+impl State {
+    const fn standing(&self) -> Standing {
+        match self {
+            Self::Pending => Standing::Underway,
+            Self::Active => Standing::Settled,
+            Self::Deleting | Self::Other(_) => Standing::Refused(Refusal::State("it is being deleted or has failed")),
+        }
+    }
+
+    const fn removal(&self) -> Standing { if matches!(self, Self::Deleting) { Standing::Underway } else { Standing::Differs } }
+}
+
 // --- [NETWORKS]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,10 +61,12 @@ impl zirbana_accounts::Resource for Network {
 
     fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, _: Provider) -> Standing {
         let held = &found.observed.prefixes;
-        match (held.is_subset(&wanted.prefixes), wanted.prefixes.is_subset(held)) {
-            (false, _) => Standing::Refused(Refusal::Unsupported("its address ranges cannot change")),
-            (true, true) => Standing::Settled,
-            (true, false) => Standing::Differs,
+        let is_within = held.iter().all(|range| wanted.prefixes.iter().any(|wanted| wanted.contains(range)));
+        match () {
+            () if !is_within => Standing::Refused(Refusal::Unsupported("its address ranges cannot change")),
+            () if !found.ready => Standing::Underway,
+            () if held.is_empty() || wanted.prefixes.is_subset(held) => Standing::Settled,
+            () => Standing::Differs,
         }
     }
 }
@@ -64,13 +79,26 @@ pub struct Subnet {
     pub default: bool,
 }
 
-impl zirbana_accounts::Resource for Subnet {
-    type Change<'input> = &'input Self;
-    type Request<'input> = &'input Self;
+#[derive(Debug, Clone, Copy)]
+pub struct Segment<'input> {
+    pub network: &'input str,
+    pub prefix: IpNet,
+    pub location: Option<&'input str>,
+}
 
-    fn compare(found: &Observation<Self>, wanted: &&Self, _: Provider) -> Standing {
-        if wanted.prefixes.is_subset(&found.observed.prefixes) { Standing::Settled } else { Standing::Refused(Refusal::Unsupported("its address range cannot change")) }
+impl zirbana_accounts::Resource for Subnet {
+    type Change<'input> = Segment<'input>;
+    type Request<'input> = Segment<'input>;
+
+    fn compare(found: &Observation<Self>, wanted: &Segment<'_>, _: Provider) -> Standing {
+        match () {
+            () if !found.observed.prefixes.contains(&wanted.prefix) => Standing::Refused(Refusal::Unsupported("its address range cannot change")),
+            () if !found.ready => Standing::Underway,
+            () => Standing::Settled,
+        }
     }
+
+    fn removal(found: &Observation<Self>) -> Standing { if found.observed.default { Standing::Settled } else { Standing::Differs } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,30 +108,69 @@ pub struct Peering {
     pub state: State,
 }
 
-impl zirbana_accounts::Resource for Peering {
-    type Change<'input> = ();
-    type Request<'input> = &'input Self;
+#[derive(Debug, Clone, Copy)]
+pub struct Connection<'input> {
+    pub network: &'input str,
+    pub remote: &'input str,
+    pub peer: &'input Network,
+    pub accepts: bool,
+}
 
-    fn compare(_: &Observation<Self>, (): &(), _: Provider) -> Standing { Standing::Settled }
+impl zirbana_accounts::Resource for Peering {
+    type Change<'input> = Connection<'input>;
+    type Request<'input> = Connection<'input>;
+
+    fn compare(found: &Observation<Self>, wanted: &Connection<'_>, _: Provider) -> Standing {
+        match (&found.observed.state, wanted.accepts) {
+            (State::Pending, true) => Standing::Differs,
+            (State::Pending, false) => Standing::Settled,
+            (state, _) => state.standing(),
+        }
+    }
+
+    fn removal(found: &Observation<Self>) -> Standing { found.observed.state.removal() }
 }
 
 // --- [INTERNET_ACCESS]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Firewall {
-    pub network: Option<String>,
+    pub subnets: Option<BTreeSet<IpNet>>,
     pub ingress: BTreeSet<IngressRule>,
     pub unmanaged: BTreeSet<IngressRule>,
     pub undecoded: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Perimeter<'input> {
+    pub network: &'input str,
+    pub subnets: BTreeMap<IpNet, &'input str>,
+    pub open: BTreeSet<IngressRule>,
+    pub close: BTreeSet<IngressRule>,
+}
+
+impl zirbana_accounts::Resource for Firewall {
+    type Change<'input> = Perimeter<'input>;
+    type Request<'input> = Perimeter<'input>;
+
+    fn compare(found: &Observation<Self>, wanted: &Perimeter<'_>, _: Provider) -> Standing {
+        let held = &found.observed;
+        let is_met = held.covers(&wanted.subnets) && wanted.open.iter().all(|rule| held.admits(rule)) && wanted.close.is_disjoint(&held.ingress);
+        match (is_met, found.ready) {
+            (false, _) => Standing::Differs,
+            (true, false) => Standing::Underway,
+            (true, true) => Standing::Settled,
+        }
+    }
+}
+
 impl Firewall {
     #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn new(network: Option<String>, rules: impl IntoIterator<Item = (bool, Result<IngressRule, String>)>) -> Self {
-        let mut firewall = Self { network, ..Self::default() };
-        for (is_own, rule) in rules {
+    pub(crate) fn new(owner: Option<Uuid>, subnets: Option<BTreeSet<IpNet>>, rules: impl IntoIterator<Item = (Option<Uuid>, Result<IngressRule, String>)>) -> Self {
+        let mut firewall = Self { subnets, ..Self::default() };
+        for (mark, rule) in rules {
             match rule {
-                Ok(rule) if is_own => firewall.ingress.insert(rule),
+                Ok(rule) if mark.is_some() && mark == owner => firewall.ingress.insert(rule),
                 Ok(rule) => firewall.unmanaged.insert(rule),
                 Err(text) => firewall.undecoded.insert(text),
             };
@@ -113,6 +180,8 @@ impl Firewall {
 
     #[must_use]
     pub fn admits(&self, rule: &IngressRule) -> bool { self.ingress.iter().chain(&self.unmanaged).any(|held| held.covers(rule)) }
+
+    pub(crate) fn covers(&self, subnets: &BTreeMap<IpNet, &str>) -> bool { self.subnets.as_ref().is_some_and(|held| subnets.keys().all(|range| held.contains(range))) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
@@ -185,20 +254,31 @@ pub struct NatGateway {
     pub timeouts: TimeoutSeconds,
 }
 
-impl zirbana_accounts::Resource for NatGateway {
-    type Change<'input> = &'input Self;
-    type Request<'input> = &'input Self;
+#[derive(Debug, Clone, Copy)]
+pub struct Translation<'input> {
+    pub network: &'input str,
+    pub subnet: &'input str,
+    pub size: Option<NonZero<u64>>,
+    pub addresses: &'input BTreeSet<Ipv4Addr>,
+    pub timeouts: TimeoutSeconds,
+}
 
-    fn compare(found: &Observation<Self>, wanted: &&Self, _: Provider) -> Standing {
+impl zirbana_accounts::Resource for NatGateway {
+    type Change<'input> = Translation<'input>;
+    type Request<'input> = Translation<'input>;
+
+    fn compare(found: &Observation<Self>, wanted: &Translation<'_>, _: Provider) -> Standing {
         let held = &found.observed;
-        let serves = |place: &Placement| wanted.placements.iter().any(|asked| asked.network == place.network && (place.subnet.is_none() || place.subnet == asked.subnet));
+        let is_served = held.placements.iter().any(|place| place.network == wanted.network && place.subnet.as_deref().is_none_or(|subnet| subnet == wanted.subnet));
+        let is_alike = wanted.size.is_none_or(|size| held.size == Some(size)) && wanted.timeouts.or(held.timeouts) == held.timeouts;
         match () {
-            () if !held.placements.iter().any(serves) || !wanted.addresses.is_subset(&held.addresses) =>
-                Standing::Refused(Refusal::State("the NAT gateway belongs to another subnet or fixed address")),
-            () if wanted.size.is_none_or(|size| held.size == Some(size)) && wanted.timeouts.or(held.timeouts) == held.timeouts => Standing::Settled,
-            () => Standing::Differs,
+            () if !is_served || !wanted.addresses.is_subset(&held.addresses) => Standing::Refused(Refusal::State("the NAT gateway belongs to another subnet or fixed address")),
+            () if held.state == State::Active && !is_alike => Standing::Differs,
+            () => held.state.standing(),
         }
     }
+
+    fn removal(found: &Observation<Self>) -> Standing { found.observed.state.removal() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -238,6 +318,42 @@ pub struct RouteTable {
     pub inherited: BTreeSet<Route>,
 }
 
+#[derive(Debug, Clone)]
+pub struct Routing<'input> {
+    pub network: &'input str,
+    pub subnet: &'input str,
+    pub routes: BTreeMap<IpNet, Option<NextHop>>,
+    pub members: Vec<&'input Machine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    pub identity: Identity,
+    pub zone: Option<String>,
+}
+
+impl zirbana_accounts::Resource for RouteTable {
+    type Change<'input> = Routing<'input>;
+    type Request<'input> = Routing<'input>;
+
+    fn compare(found: &Observation<Self>, wanted: &Routing<'_>, _: Provider) -> Standing {
+        let table = &found.observed;
+        let leads = |routes: &BTreeSet<Route>, destination: &IpNet, hop: &NextHop| routes.iter().any(|route| route.destination == *destination && route.ready && route.next_hop.as_ref() == Some(hop));
+        let is_routed = |(destination, hop): (&IpNet, &Option<NextHop>)| match (table.at(*destination), hop) {
+            (Some(_), Some(hop)) => leads(&table.routes, destination, hop),
+            (None, Some(hop)) => leads(&table.inherited, destination, hop),
+            (held, None) => held.is_none(),
+        };
+        let is_met = table.subnets.contains(wanted.subnet) && wanted.routes.iter().all(is_routed) && table.routes.iter().all(|route| !route.owned || wanted.routes.contains_key(&route.destination));
+        if found.ready && is_met { Standing::Settled } else { Standing::Differs }
+    }
+}
+
+impl RouteTable {
+    #[must_use]
+    pub fn at(&self, destination: IpNet) -> Option<&Route> { self.routes.iter().find(|route| route.destination == destination) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Route {
@@ -265,4 +381,26 @@ pub struct IpForwarding {
     pub network: String,
     pub enabled: bool,
     pub next_hops: BTreeSet<NextHop>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Forwarder<'input> {
+    pub network: &'input str,
+    pub subnet: &'input str,
+    pub machine: &'input Machine,
+}
+
+impl zirbana_accounts::Resource for IpForwarding {
+    type Change<'input> = Forwarder<'input>;
+    type Request<'input> = Forwarder<'input>;
+
+    fn compare(found: &Observation<Self>, _: &Forwarder<'_>, _: Provider) -> Standing {
+        match (found.observed.enabled, &found.owner) {
+            (true, _) => Standing::Settled,
+            (false, Some(_)) => Standing::Differs,
+            (false, None) => Standing::Refused(Refusal::Unsupported("the machine forwards traffic from its creation alone")),
+        }
+    }
+
+    fn removal(found: &Observation<Self>) -> Standing { if found.observed.enabled { Standing::Differs } else { Standing::Settled } }
 }

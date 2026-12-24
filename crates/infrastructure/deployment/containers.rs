@@ -175,7 +175,7 @@ pub(crate) async fn resolve_images<'read>(
     host: &crate::host::Host,
     bound: NonZero<usize>,
 ) -> Result<HashMap<&'read Reference, PinnedImage>, DeploymentError> {
-    let registry = Client::new(host.registries(None))?;
+    let registry = Client::new(host.registries(None));
     let (mut images, missing): (HashMap<_, _>, Vec<_>) = stream::iter(references.into_iter().unique())
         .map(async |reference| {
             if reference.digest().is_some() {

@@ -10,13 +10,14 @@ use oci_spec::distribution::Reference;
 pub use saved::Executable;
 use schemars::JsonSchema;
 use serde_with::DeserializeFromStr;
+use zirbana::app::App;
 use zirbana::app::source::Source;
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::provider::DnsZone;
-use zirbana::reference::{Address, Kind, LOCAL, Origin, Segment};
+use zirbana::reference::{Address, Id, Kind, LOCAL, Origin, Segment};
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::services::Hosting;
@@ -27,7 +28,7 @@ use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
-use crate::application::image::BuildInput;
+use crate::application::image::Builds;
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run, SYSTEM};
 use crate::inventory::{Reached, inventory, unread};
@@ -76,7 +77,7 @@ impl Target {
 
 enum Review<'plan> {
     Direct,
-    Capture,
+    Capture { saves: bool },
     Execute(&'plan Executable),
 }
 
@@ -125,7 +126,7 @@ pub(crate) struct Deployment<'project> {
     pub operator: Operator<'project>,
     pub named: &'project Environment,
     pub execution: Option<Fingerprint>,
-    pub input: Option<BuildInput>,
+    pub builds: Builds<'project>,
     pub schemas: SchemaInputs,
     pub basis: Fingerprint,
     pub images: HashMap<Reference, PinnedImage>,
@@ -189,12 +190,8 @@ fn unavailable_options(document: &Document, named: &Environment) -> Vec<Refusal>
         let at = root.key("overrides").index(index).key("resources");
         stated.resources.keys().map(move |key| at.key(key).refuse("using an existing database or bucket is unavailable"))
     });
-    let registry = document.registry(named).map(|repository| {
-        let at = if named.registry.is_some() { root.key("registry") } else { Site::from(Subject::Backend).key("registry") };
-        at.refuse(format!("publishing built images to `{repository}` is unavailable"))
-    });
     let declared = document.declarations(Some(named)).into_iter().flat_map(|declaration| unavailable(&declaration));
-    declared.chain(zones).chain(instances).chain(overrides).chain(registry).collect()
+    declared.chain(zones).chain(instances).chain(overrides).collect()
 }
 
 async fn observe<'project>(run: &Run, document: &'project Document, named: &'project Environment, host: &'project Host, review: Review<'_>) -> Result<Proposal<'project>, DeploymentError> {
@@ -214,7 +211,7 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
         })
         .collect::<BTreeMap<_, _>>();
     let references = iter::chain(placement.resources.containers.iter().map(|container| &container.image), apps.values().copied());
-    let registry = Client::new(operator.registries())?;
+    let registry = Client::new(operator.registries());
     let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
         inventory(document, named, &placement, accounts, bound, missing),
         registry.resolve_all(references),
@@ -306,26 +303,32 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
         inventory.undeclared = crate::retirement::resources::undeclared(state, named, &hosted);
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
-    let input = match &assigned {
-        Some(accepted) if !inventory.blocked() => crate::release::capture(document, host, &accepted.processes, bound).await.unwrap_or_else(|error| {
-            let reason = std::error::Report::new(error).to_string();
-            let built = document.apps.iter().filter(|app| running.contains(&app.id) && !matches!(app.source, Source::Image(_)));
-            inventory.failures.extend(built.map(|app| unread(&app.id, reason.as_str())));
-            None
-        }),
-        _ => None,
-    };
+    let (backend, repository) = (&document.backend, document.registry(named).map(AsRef::as_ref));
+    let mut builds = Builds { registry, repository, backend, project: project.clone(), input: None, planned: BTreeMap::new() };
+    if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.blocked()) {
+        let built = document.apps.iter().filter(|app| running.contains(&app.id) && !matches!(app.source, Source::Image(_)));
+        let engines = |app: &App| {
+            let hosts = accepted.processes.iter().filter(|placed| placed.process.app == app.id).flat_map(|placed| placed.on.keys()).map(Id::name).unique();
+            let engines = hosts.map(|name| machines.get(name)?.engine.as_ref().map(|(docker, daemon, _)| (docker, &daemon.platform)));
+            NEVec::try_from_vec(engines.collect::<Option<Vec<_>>>()?)
+        };
+        let host = Host { auth_config: operator.held.docker_auth_config.clone().or_else(|| host.auth_config.clone()), ..host.clone() };
+        let reviewed = |app: &Name| if let Review::Execute(saved) = review { saved.capture_of(app) } else { None };
+        let saves = matches!(review, Review::Capture { saves: true });
+        let failed = Box::pin(builds.plan(&host, built.map(|app| (app, engines(app))).collect(), (reviewed, saves), bound)).await;
+        inventory.failures.extend(failed.into_iter().map(|(app, error)| error.at(Segment::App(app))));
+    }
     let observed = images.values();
     let mut plan = match assigned.as_ref() {
         Some(chosen) => Plan::named(document, named, chosen, observed, inventory),
         None => Plan::unplaced(document, named, &placement, observed, inventory),
     };
-    plan.record_inputs(basis, input.as_ref(), &schemas);
+    plan.record_inputs(basis, &builds, &schemas);
     let excluded = !plan.backup_unavailable() && plan.inventory().is_some_and(crate::inventory::Inventory::excludes_operators);
     let (deployment, opening) = match (assigned, state.as_ref().zip(basis)) {
         (_, Some((_, basis))) if excluded => (None, Some(Opening { operator, named, basis })),
         (Some(chosen), Some((state, basis))) if plan.inventory().is_some_and(|reviewed| !reviewed.blocked()) => {
-            let mut deployment = Deployment { operator, named, execution: None, input, schemas, basis, images, placement: chosen, machines };
+            let mut deployment = Deployment { operator, named, execution: None, builds, schemas, basis, images, placement: chosen, machines };
             if !matches!(review, Review::Direct) && !plan.partial() {
                 plan.executable = Executable::capture(&deployment, &plan, state).await?.map(Box::new);
                 if let Review::Execute(saved) = review {
@@ -339,12 +342,12 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
     Ok(Proposal { plan, deployment, opening })
 }
 
-pub async fn inspect(run: &Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {
+pub async fn inspect(run: &Run, document: &Document, environment: &Target, host: &Host, saves: bool) -> Result<Plan, DeploymentError> {
     match environment {
         Target::Local => run.bounded(async || Box::pin(LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?.plan()).await).await,
         Target::Named(name) => {
             let named = self::environment(document, name)?;
-            Ok(run.bounded(async || Box::pin(observe(run, document, named, host, Review::Capture)).await).await?.plan)
+            Ok(run.bounded(async || Box::pin(observe(run, document, named, host, Review::Capture { saves })).await).await?.plan)
         }
     }
 }

@@ -79,7 +79,7 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
     let command = ["/bin/sh", "-c", script, "worker", "--verbatim argument"];
     [
         ("unknown argument", json!({"app":"app:web", "command":command, "stdni":"wrong"}), "unknown field `stdni`"),
-        ("typed input", json!({"app":"app:web", "command":command, "stdin":3}), "invalid type: number"),
+        ("typed input", json!({"app":"app:web", "command":command, "stdin":3}), "invalid type: integer `3`, expected a string"),
     ]
     .into_iter()
     .try_for_each(|(id, arguments, reason)| {

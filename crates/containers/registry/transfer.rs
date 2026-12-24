@@ -78,7 +78,7 @@ impl<'copy, S: Content> Transfer<'copy, S> {
 
     async fn upload(&self, descriptor: &Descriptor) -> Result<(), RegistryError> {
         let (Repository { client, reference, .. }, id) = (self.target, descriptor.digest().as_ref());
-        if client.blob_exists(reference, id).await.map_err(|source| self.target.failed(source))? {
+        if client.blob_exists(reference, id).await.map_err(|source| self.target.failed(reference, source))? {
             return Ok(());
         }
         if let Some(origin) = self.origin
@@ -88,7 +88,7 @@ impl<'copy, S: Content> Transfer<'copy, S> {
         }
         match self.source.blob(descriptor).await {
             Err(_) if descriptor.urls().as_ref().is_some_and(|urls| !urls.is_empty()) => Ok(()),
-            chunks => client.push_blob_stream(reference, chunks?, id, Some(descriptor.size())).await.map(drop).map_err(|source| self.target.failed(source)),
+            chunks => client.push_blob_stream(reference, chunks?, id, Some(descriptor.size())).await.map(drop).map_err(|source| self.target.failed(reference, source)),
         }
     }
 }

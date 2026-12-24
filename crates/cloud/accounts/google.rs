@@ -123,8 +123,6 @@ impl Scope for Project {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

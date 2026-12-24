@@ -61,7 +61,7 @@ Local development uses app requests by default. To group local databases, pass `
 |  [07]   | `aliases` and `protect`              | Unavailable                                                                    |
 |  [08]   | `adopt`                              | Machines, disks, snapshots, addresses, networks, subnets and NAT gateways      |
 |  [09]   | `existing`                           | Machines, Route 53 zones and Google Cloud zones                                |
-|  [10]   | `volume` and `registry`              | Unavailable                                                                    |
+|  [10]   | `volume`                             | Unavailable                                                                    |
 
 ## [02]-[APP_ACCESS]
 
@@ -135,7 +135,9 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 |  [11]   | `daemon status`, `daemon restart`                       | Inspect a supervised process or restart one installed unit                     |
 |  [12]   | `prune`                                                 | Remove what ended sessions, expired containers and unused engines left         |
 
-For a named environment with published app images (`image(...)`), existing SSH hosts and PostgreSQL on Docker or DigitalOcean, save the plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists what saved plans exclude. The guestbook above builds from local source, so deploy it with `zirbana apply production`.
+For a named environment with existing SSH hosts and PostgreSQL on Docker or DigitalOcean, save the plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists what saved plans exclude.
+
+Apps built from source are identified by a digest of their captured inputs, which `plan` prints. With `registry: 'ghcr.io/acme/shop'` on the backend or an environment, images go to that repository with the source each was built from. Anyone who can pull from it can read that source. A second runner then deploys the plan without the source or another build. Without `registry`, the image is built on a machine of the environment and copied to the others.
 
 Rollback and removal have separate plans, which `apply --plan` also runs. A rollback restores a release. Data recovery is a separate operation.
 

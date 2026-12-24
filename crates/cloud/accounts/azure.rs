@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
@@ -7,11 +8,13 @@ use azure_core::cloud::CloudConfiguration;
 use azure_core::cloud::resource_manager::CloudConfigurationExt;
 use azure_core::credentials::{AccessToken, Secret, TokenCredential, TokenRequestOptions};
 use azure_core::http::{ClientOptions, Method, Url};
-use azure_core::time::{Duration, OffsetDateTime};
+use azure_core::time::OffsetDateTime;
 use azure_identity::{
     ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions,
     WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
+use backon::{ExponentialBuilder, Retryable};
+use futures::future::BoxFuture;
 use futures::{FutureExt, Stream, TryStreamExt, stream};
 use reqwest::RequestBuilder;
 use reqwest::header::{ETAG, IF_MATCH, IF_NONE_MATCH};
@@ -117,7 +120,7 @@ impl Client {
 
     // --- [QUERIES]
 
-    async fn read(&self, url: Url) -> Result<Response, ProviderError> { self.0.api.send(self.request(reqwest::Method::GET, url).await?).await?.accepted() }
+    fn read(&self, url: Url) -> BoxFuture<'_, Result<Response, ProviderError>> { async { self.0.api.send(self.request(reqwest::Method::GET, url).await?).await?.accepted() }.boxed() }
 
     pub async fn get<T: DeserializeOwned>(&self, url: Url) -> Result<T, ProviderError> { self.read(url).await?.decode() }
 
@@ -144,18 +147,22 @@ impl Client {
     // --- [CHANGES]
 
     pub async fn change(&self, method: Method, url: &Url, revision: Option<Revision<'_>>, attempt: Uuid, body: Option<&impl Serialize>) -> Result<Option<Operation>, ProviderError> {
-        let native = method.as_str().parse().map_err(ProviderError::sdk(PROVIDER, "name the request's method"))?;
-        let request = self.request(native, url.clone()).await?.header("x-ms-client-request-id", attempt.to_string());
-        let request = match revision {
-            Some(Revision::New) => request.header(IF_NONE_MATCH, "*"),
-            Some(Revision::Match(etag)) => request.header(IF_MATCH, etag),
-            None => request,
+        let native = method.as_str().parse::<reqwest::Method>().map_err(ProviderError::sdk(PROVIDER, "name the request's method"))?;
+        let send = async || {
+            let request = self.request(native.clone(), url.clone()).await?.header("x-ms-client-request-id", attempt.to_string());
+            let request = match revision {
+                Some(Revision::New) => request.header(IF_NONE_MATCH, "*"),
+                Some(Revision::Match(etag)) => request.header(IF_MATCH, etag),
+                None => request,
+            };
+            let request = match body {
+                Some(body) => request.json(body),
+                None => request,
+            };
+            self.0.api.send(request).await.and_then(Response::accepted)
         };
-        let request = match body {
-            Some(body) => request.json(body),
-            None => request,
-        };
-        let answer = self.0.api.send(request).await.and_then(Response::accepted);
+        let waits = ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(10)).with_total_delay(Some(Duration::from_mins(2)));
+        let answer = send.retry(waits).when(|error| matches!(error, ProviderError::Answered { body: answer, .. } if answer.contains("AnotherOperationInProgress"))).await;
         let answer = if method == Method::Delete { present(answer) } else { answer.map(Some) };
         answer.map_err(ProviderError::mutation)?.map_or(Ok(None), |response| operations::started(method, &response).map_err(ProviderError::unconfirmed))
     }
@@ -174,7 +181,9 @@ struct IssuedToken(Secret);
 
 #[async_trait]
 impl TokenCredential for IssuedToken {
-    async fn get_token(&self, _: &[&str], _: Option<TokenRequestOptions<'_>>) -> azure_core::Result<AccessToken> { Ok(AccessToken::new(self.0.clone(), OffsetDateTime::now_utc() + Duration::HOUR)) }
+    async fn get_token(&self, _: &[&str], _: Option<TokenRequestOptions<'_>>) -> azure_core::Result<AccessToken> {
+        Ok(AccessToken::new(self.0.clone(), OffsetDateTime::now_utc() + Duration::from_hours(1)))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -21,7 +21,7 @@ use zirbana::quantities::Duration;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::{Host, Run};
 
-use crate::tools::{self, Answer, Scope};
+use crate::tools::{self, Answer, Call, Scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -126,16 +126,16 @@ impl Session {
         &self,
         context: RequestContext<RoleServer>,
         (command, background): (&'static str, bool),
-        scope: Scope,
-        work: impl AsyncFnOnce(&Run, &Host) -> Result<Answer, DeploymentError> + 'static,
+        call: Result<Call, ErrorData>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let Call { scope, work } = call?;
         let stop = self.0.stopped.child_token();
         let limit = scope.within.into_iter().chain(self.0.within).min();
         let work = {
             let (session, token) = (self.clone(), stop.clone());
             async move {
                 let directory = scope.directory.clone();
-                Box::pin(session.run(command, scope, token, work)).await.unwrap_or_else(|error| Answer::failed(&error, None)).in_directory(directory.as_deref())
+                Box::pin(session.run(command, scope, token, async move |run, host| work(run, host).await)).await.unwrap_or_else(|error| Answer::failed(&error, None)).in_directory(directory.as_deref())
             }
         };
         if background && context.client_capabilities().is_some_and(|client| client.supports_tasks()) {

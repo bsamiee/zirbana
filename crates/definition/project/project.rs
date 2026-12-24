@@ -54,7 +54,7 @@ pub struct Document {
     pub network: Option<Mesh> = None,
     #[schemars(description = "Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket.")]
     pub state: Option<Store> = None,
-    #[schemars(description = "Repository that receives images built from this definition, such as `ghcr.io/acme/shop`. An environment can name its own. Publishing to it is unavailable.")]
+    #[schemars(description = "Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own.")]
     pub registry: Option<ImageRepository> = None,
     #[schemars(description = "Default hosted services by resource category. Named environments can override individual categories.")]
     pub hosted: Vec<HostedService> = Vec::new(),

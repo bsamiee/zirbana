@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, snapshots};
-use zirbana_accounts::rest::Kind;
+use zirbana_accounts::rest::{Kind, Rest};
 use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot};
@@ -133,10 +133,11 @@ impl Kind<Project> for Disk {
         }
     }
 
-    async fn release(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> {
+    async fn delete(project: &Project, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let path = Project::path::<Self>(&found.identity.id)?.into_iter().chain(["snapshots"]).collect::<Vec<_>>();
         let snapshots = project.client.read::<Vec<String>>(&path, &[]).await?;
-        snapshots.is_empty().ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::State("the volume still has snapshots")))
+        snapshots.is_empty().ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::State("the volume still has snapshots")))?;
+        project.erase(<Self as Kind<Project>>::ENDPOINT, &found.identity.id, None, request).await
     }
 }
 

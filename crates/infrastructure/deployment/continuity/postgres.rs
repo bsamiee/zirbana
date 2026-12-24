@@ -34,7 +34,7 @@ pub(super) async fn restore(docker: &Docker, snapshot: &Snapshot, file: &NamedTe
     let image = match docker.image(&snapshot.image, Some(&platform)).await? {
         Some(found) => found,
         None => {
-            let resolved = Client::new(credentials)?.inspect(&portable(snapshot)?).await?;
+            let resolved = Client::new(credentials).inspect(&portable(snapshot)?).await?;
             docker.acquire(&resolved.image, Some(&platform)).await?
         }
     };

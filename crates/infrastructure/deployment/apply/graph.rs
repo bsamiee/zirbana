@@ -205,6 +205,7 @@ impl Deploying<'_> {
                 });
                 let table = segment.child(Segment::RouteTable);
                 changes.supply(table.clone(), Action::Update, hops.iter().cloned().chain(parts).chain([segment]), self.topology.work(&table)?);
+                changes.follow(&table, subnet.machines.iter().map(|member| machine(member.name(), None)));
                 let members = subnet.machines.iter().map(|member| machine(member.name(), Some(Segment::Runtime)));
                 let is_gateway = |runtime: &Address| hops.iter().any(|hop| hop.parent() == runtime.parent());
                 members.filter(|runtime| !is_gateway(runtime)).for_each(|runtime| changes.need(&runtime, [table.clone()]));

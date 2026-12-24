@@ -19,8 +19,7 @@ use zirbana_accounts::{Identity, Lookup, Provider, Recorded, Supplier};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_virtual_networks::Networks;
-use zirbana_virtual_networks::networks::Machine;
-use zirbana_virtual_networks::resources::IngressRule;
+use zirbana_virtual_networks::resources::{IngressRule, Machine};
 use zirbana_virtual_networks::topology::{self, Action, NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 
 use self::group::{Goal, Group, Members};
@@ -140,14 +139,12 @@ impl<'deployment> Topology<'deployment> {
 
     async fn observe_network(&self, native: &topology::Topology, declared: &Vpc, ingress: Option<&Ingress>) -> Result<Network, DeploymentError> {
         let name = declared.id.name().to_string();
-        let keys = native.keys().into_iter().filter(|key| key.network == name).collect::<Vec<_>>();
-        let observed = native.observe(keys.iter().cloned()).await?;
-        let changes = keys.into_iter().map(|key| Ok(native.action(&key, &observed, observed.get(&key))?.map(|action| (key, action))));
-        let changes = changes.filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
-        let closings = native.closings(&name, &observed).map(|key| (key, Action::Delete));
-        let firewall = observed.get(&ResourceKey { part: Part::Firewall, network: name.clone() });
-        let internet_access = firewall.and_then(|found| InternetAccess::of(self.environment, declared, ingress, found));
-        let changes = changes.into_iter().chain(closings).collect();
+        let keys = native.keys().into_iter().filter(|key| key.network == name);
+        let observed = native.observe(keys).await?;
+        let changes = native.changes(&name, &observed)?;
+        let is_ready = changes.iter().all(|(key, _)| key.part != Part::Firewall);
+        let firewall = observed.get(&ResourceKey { part: Part::Firewall, network: name });
+        let internet_access = firewall.and_then(|found| InternetAccess::of(self.environment, declared, ingress, (is_ready, found)));
         Ok(Network { observed, changes, internet_access })
     }
 
@@ -196,7 +193,7 @@ impl<'deployment> Topology<'deployment> {
             let keys = parts_of(address);
             let is_unchanged = |key: &ResourceKey| {
                 let reviewed = Name::try_new(&*key.network).ok().and_then(|name| networks.get(&name));
-                reviewed.is_some_and(|reviewed| reviewed.observed.contains_key(key) && reviewed.changes.iter().all(|(changed, _)| changed != key))
+                reviewed.is_some_and(|reviewed| (reviewed.observed.contains_key(key) || matches!(key.part, Part::RouteTable(_))) && reviewed.changes.iter().all(|(changed, _)| changed != key))
             };
             let admits = |access: &InternetAccess| access.ready && access.desired.iter().all(|rule| access.observed.admits(rule));
             match address.segments() {
@@ -362,6 +359,7 @@ impl<'deployment> Topology<'deployment> {
             }
             [Segment::Network(network), Segment::Ingress] =>
                 native.keys().into_iter().filter(|held| held.network == network.as_ref() && matches!(held.part, Part::Firewall | Part::Ingress(_))).collect(),
+            [.., Segment::RouteTable] => parts_of(address).into_iter().filter(|table| native.keys().contains(table)).collect(),
             _ => parts_of(address),
         };
         keys.into_iter().filter(|held| native.provider(&held.network).is_some()).collect()

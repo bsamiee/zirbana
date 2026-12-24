@@ -166,13 +166,16 @@ redis = { version = "2.0.0-rc.6", default-features = false, features = ["acl", "
 # --- [SQL]
 
 jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["derive", "runtime-tokio"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["derive"] }
+sqlx-core = { version = "0.9.1", default-features = false, features = ["_rt-tokio"] }
+sqlx-postgres = { version = "0.9.1", default-features = false }
 sqlx-sqlite = { version = "0.9.1", default-features = false, features = ["bundled"] }
 
 # --- [HTTP]
 
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 httpdate = { version = "1.0.4", default-features = false }
+idna_adapter = { version = "=1.1.0", default-features = false }
 http = { version = "1.6.0", default-features = false, features = ["std"] }
 http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
@@ -185,7 +188,7 @@ rustls-platform-verifier = { version = "0.7.1", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false }
 url = { version = "2.5.9", default-features = false, features = ["std"] }
 uuid = { version = "1.30.0", default-features = false }
-x509-parser = { version = "0.18.1", default-features = false }
+x509-cert = { version = "0.3.2", default-features = false }
 
 # --- [PROVIDERS]
 
@@ -201,7 +204,7 @@ google-cloud-monitoring-v3 = { version = "1.15.0", default-features = false, fea
 google-cloud-sql-v1 = { version = "=2.14.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-wkt = { version = "1.12.0", default-features = false }
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
-rust_decimal = { version = "1.43.0", default-features = false, features = ["serde", "serde-arbitrary-precision"] }
+rust_decimal = { version = "1.43.0", default-features = false, features = ["serde"] }
 
 # --- [AWS]
 

@@ -67,7 +67,7 @@ class Backend(TypedDict):
     network: NotRequired[Mesh]
     """Private connectivity shared across machines and CI."""
     registry: NotRequired[ImageRepository]
-    """Repository that receives images built from this definition, such as `ghcr.io/acme/shop`. An environment can name its own. Publishing to it is unavailable."""
+    """Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own."""
     schema: str
     """Definition schema version emitted by the SDK."""
     state: NotRequired[Store]
@@ -375,7 +375,7 @@ class Environment(TypedDict):
     prometheus: NotRequired[Sequence[Scrape]]
     """Prometheus endpoints to scrape while observing the environment."""
     registry: NotRequired[ImageRepository]
-    """Repository that receives images built for this environment. Defaults to the backend's `registry`. Publishing to it is unavailable."""
+    """Repository that receives images built for this environment and the source of each. Defaults to the backend's `registry`."""
     retireMachines: NotRequired[Sequence[RetireMachine]]
     """Recorded machines to retire explicitly. Removing a machine from `machines` leaves it in place."""
     routes: NotRequired[Sequence[Route]]
@@ -1305,7 +1305,7 @@ def backend(backend: str, /, *declarations: App | Environment | Local | Telemetr
         delivery: How a code host promotes revisions and manages previews for this backend.
         hosted: Default hosted services by resource category. Named environments can override individual categories.
         network: Private connectivity shared across machines and CI.
-        registry: Repository that receives images built from this definition, such as `ghcr.io/acme/shop`. An environment can name its own. Publishing to it is unavailable.
+        registry: Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own.
         state: Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket.
         timeout: Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation.
     """
@@ -1459,7 +1459,7 @@ def environment(name: str, /, *declarations: ReservedAddress | Backups | Contain
         hosted: Hosted service overrides by resource category. Categories omitted here inherit the backend defaults.
         label: Label added to route subdomains so environments can share a DNS zone.
         postgres: Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default.
-        registry: Repository that receives images built for this environment. Defaults to the backend's `registry`. Publishing to it is unavailable.
+        registry: Repository that receives images built for this environment and the source of each. Defaults to the backend's `registry`.
         scheduling: Scheduling mode. The current engine supports `machine`, which runs workloads on Docker Engine.
         secret_config: Secrets configuration name. Defaults to the environment name.
         self_hosted: Overrides for default self-hosted service implementations.

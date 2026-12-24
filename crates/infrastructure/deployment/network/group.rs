@@ -76,17 +76,6 @@ impl Scope for Group<'_> {
     fn provider(&self) -> Provider { self.provider }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let mut answer = Ok(Progress::Expired);
-        for key in &self.keys {
-            answer = self.topology.status(key, operation).await;
-            if answer.is_ok() {
-                break;
-            }
-        }
-        answer
-    }
 }
 
 #[async_trait]
@@ -124,5 +113,16 @@ impl Supplier<Members> for Group<'_> {
             Some((key, member)) => Ok(self.topology.delete(key, &around, member, request).await?.operation),
             None => Ok(None),
         }
+    }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let mut answer = Ok(Progress::Expired);
+        for key in &self.keys {
+            answer = self.topology.status(key, operation).await;
+            if answer.is_ok() {
+                break;
+            }
+        }
+        answer
     }
 }

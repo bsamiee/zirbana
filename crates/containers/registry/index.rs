@@ -34,7 +34,7 @@ pub(crate) struct Document {
 
 impl Document {
     pub(crate) fn new(manifest: Manifest) -> Result<Self, RegistryError> {
-        let bytes = serde_json::to_vec(&manifest).map_err(io::Error::from)?;
+        let bytes = serde_jcs::to_vec(&manifest).map_err(io::Error::from)?;
         Ok(Self { digest: sha256(Hash::hash(&bytes)), bytes: bytes.into(), manifest })
     }
 

@@ -1,13 +1,12 @@
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::config::Builder;
-use aws_sdk_ec2::config::retry::RetryConfig;
 use aws_sdk_ec2::types::{Filter, ResourceType, Tag, TagSpecification};
 use aws_types::SdkConfig;
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use uuid::Uuid;
 
-use crate::aws::{Account, home_region, read_error, write_error};
+use crate::aws::{Account, ThrottledAlone, home_region, read_error, write_error};
 use crate::errors::ProviderError;
 use crate::provider::{Operation, Provider, Replay, Submission};
 use crate::resource::{Discovery, Location, Lookup, Observation, Owner};
@@ -21,7 +20,7 @@ const PROVIDER: Provider = Provider::Aws;
 
 impl Account {
     #[must_use]
-    pub fn client(&self, location: &Location) -> Client { Client::new(&self.at(location)) }
+    pub fn writer(&self, location: &Location) -> Client { Client::from_conf(Builder::from(&self.at(location)).retry_classifier(ThrottledAlone).build()) }
 
     pub fn discover<'scope, T: Send + 'scope>(&'scope self, list: impl Fn(SdkConfig) -> Discovery<'scope, T> + Send + 'scope) -> Discovery<'scope, T> {
         let regional = move |region: String| {
@@ -32,7 +31,7 @@ impl Account {
     }
 
     pub async fn tag<T: Sync>(&self, found: &Observation<T>, owner: Uuid) -> Result<(), ProviderError> {
-        let call = self.client(&found.location).create_tags().resources(&found.identity.id).tags(tag(Owner::KEY, owner));
+        let call = self.writer(&found.location).create_tags().resources(&found.identity.id).tags(tag(Owner::KEY, owner));
         call.send().await.map(drop).map_err(write_error("tag the EC2 resource with its owner"))
     }
 
@@ -41,7 +40,7 @@ impl Account {
             Some(region) => Ok(vec![region.clone()]),
             None => {
                 let home = home_region(self.config().region().map_or("", AsRef::as_ref)).to_owned();
-                let answer = self.client(&Location { region: Some(home), zone: None }).describe_regions().send().await.map_err(read_error("list the account's regions"))?;
+                let answer = Client::new(&self.at(&Location { region: Some(home), zone: None })).describe_regions().send().await.map_err(read_error("list the account's regions"))?;
                 Ok(answer.regions.into_iter().flatten().filter_map(|region| region.region_name).collect())
             }
         }
@@ -52,10 +51,13 @@ impl Account {
 pub trait Kind: Resource {
     const FILTER: &'static str;
     const REPLAY: Replay = Replay::Mark;
+    const MARKS: bool = true;
 
     fn list(account: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self>;
 
-    async fn create(account: &Account, request: Self::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError>;
+    async fn recover(account: &Account, _: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { account.find(Lookup::Owner(owner)).await }
+
+    async fn create(_: &Account, _: &Client, _: Self::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Err(PROVIDER.uncreatable(owner)) }
 
     async fn apply(_: &Account, _: &Client, found: &Observation<Self>, _: &Self::Change<'_>) -> Result<(), ProviderError> { Err(PROVIDER.unchangeable(&found.identity.id)) }
 
@@ -68,20 +70,24 @@ impl<T: Kind> Supplier<T> for Account {
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> { lookup.select(PROVIDER, observations(self, Some(lookup))).await }
 
+    async fn recover(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { T::recover(self, request, owner).await }
+
     fn replay(&self) -> Replay { T::REPLAY }
 
+    fn marks(&self) -> bool { T::MARKS }
+
     async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let created = T::create(self, request, owner).await?;
+        let created = T::create(self, &self.writer(self.location()), request, owner).await?;
         created.map(|id| Submission::new(id, None)).ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("the resource created for {owner}")).unconfirmed())
     }
 
     async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.tag(found, owner).await.map(|()| None) }
 
     async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        T::apply(self, &self.client(&found.location), found, change).await.map(|()| None)
+        T::apply(self, &self.writer(&found.location), found, change).await.map(|()| None)
     }
 
-    async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { T::delete(self, &self.client(&found.location), found).await.map(|()| None) }
+    async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { T::delete(self, &self.writer(&found.location), found).await.map(|()| None) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -116,6 +122,3 @@ pub fn tag(key: &str, value: impl Into<String>) -> Tag { Tag::builder().key(key)
 
 #[must_use]
 pub fn owner_tags(resource: ResourceType, owner: Uuid) -> TagSpecification { TagSpecification::builder().resource_type(resource).tags(tag(Owner::KEY, owner)).build() }
-
-#[must_use]
-pub fn once() -> Builder { Builder::new().retry_config(RetryConfig::disabled()) }

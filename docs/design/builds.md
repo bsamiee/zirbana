@@ -2,7 +2,7 @@
 
 BuildKit turns application source into OCI images. File bundles and prebuilt images follow the same release contract. Definitions supply build and packaging choices.
 
-[Build package](../../crates/containers/build/README.md) operations capture a working tree, build each platform on a BuildKit that runs it and publish one index by digest with its provenance and capture. [Registry package](../../crates/containers/registry/README.md) operations copy, join, attach and serve images. Deployment builds on a target machine and copies the image to its peers. Publishing to a declared registry, builds in saved plans, package managers other than pnpm and uv, app LLB generation and hosted builders belong to the target contract below.
+[Build package](../../crates/containers/build/README.md) operations capture a working tree, build each platform on a BuildKit that runs it and publish one index by digest with its provenance and capture. [Registry package](../../crates/containers/registry/README.md) operations copy, join, attach and serve images. Deployment builds on the machines of the environment and puts the image in the declared `registry`, or in the engine of each machine. Package managers other than pnpm and uv, app LLB generation and hosted builders belong to the target contract below.
 
 ## [01]-[SOURCES]
 
@@ -25,6 +25,8 @@ Capture the working tree once and keep its identity through plan and build. Trac
 
 Captures hold one Git tree rooted at the project and an image definition. The definition states the tree, build steps, base images, embedded values, secret names, labels and target platforms. Its digest names the build in a registry. Equal inputs give one digest in every checkout, whichever commit or parent folder holds them. A registry stores the capture as an OCI artifact that refers to the image built from it. A runner that holds either one can fetch the capture and build it without the checkout.
 
+Planning captures each app and names it by that digest. Python, .NET and Rust projects are evaluated in a temporary container on the first machine that runs the app. An app whose machines do not exist yet is captured once they run.
+
 - Scope the capture to the application's inputs, including workspace manifests, inherited configuration and local dependencies
 - Resolve npm, pnpm, Yarn, Bun and Python lockfiles, MSBuild imports and Cargo workspace paths under their ecosystem's own rules
 - Read dependency graphs through the ecosystem's own tool in a container with no network, which ends with the build that started it
@@ -37,7 +39,9 @@ BuildKit receives the operation graph and platform, with files and ephemeral cre
 
 Builders must offer each required platform, unless the build compiles for it from another one or copies files alone. A platform with no builder is reported before the others stop. Local and SSH Docker Engine and self-hosted BuildKit are available. Depot, AWS CodeBuild and Google Cloud Build are candidates. Plans record the builder per platform. Builder and release target are independent choices.
 
-Each platform is pushed under the digest of the capture and its own name, then joined into one index. The tag of the digest names the capture until then and the index afterwards. A repeated or interrupted build continues from the platforms the registry holds. Separate runners can each build the platform they run, and any of them can join the results.
+Each platform is pushed by digest, then joined into one index. The digest of the capture tags the index, and the same digest followed by `-capture` or a platform tags its parts. A repeated or interrupted build continues from the parts the registry holds. Separate runners can each build the platform they run, and any of them can join the results.
+
+Registries offer no conditional write. A runner writes the tag of a platform once it is free, waits 2 s for writes that began before it, then takes the image the tag names. Runners that publish one capture together therefore join the same images. A runner that needs more than 2 s between its check and its write can still replace the tag.
 
 | [INDEX] | [CACHE]               | [OWNERSHIP]                                 |
 | :-----: | :-------------------- | :------------------------------------------ |
@@ -51,6 +55,8 @@ Builds share mutable cache mounts according to the tool's concurrency model. A r
 Use [BuildKit](https://docs.docker.com/build/buildkit/) for input graphs and caching, and [attestation storage](https://docs.docker.com/build/metadata/attestations/attestation-storage/) for OCI artifact conventions.
 
 ## [04]-[DELIVERY]
+
+With a `registry`, one index covers the platforms of the environment's machines. Each machine pulls its platform by digest with the credential of the runner, which it does not store. Another `registry`, or one that no longer holds the image of a release, takes a new release that publishes it again. The runner and the machines reach the registry under the same name, over HTTP on a loopback address and HTTPS elsewhere.
 
 Machines without a registry receive an OCI image by digest over the engine's SSH connection. The engine serves the image as a registry through a forwarded port, and Docker pulls the layers the machine lacks. A machine that forwards no port receives the whole image. A host program is an image of its files with its platform and arguments. Hosted compute receives a registry location and pull identity it supports. Selecting hosted compute does not select a registry. Planning names an unsupported source, platform or credential path before releasing a workload.
 

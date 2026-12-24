@@ -3,25 +3,22 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use aws_sdk_route53::Client;
 use aws_sdk_route53::config::Builder;
-use aws_sdk_route53::config::retry::RetryConfig;
-use aws_sdk_route53::error::{BuildError, ProvideErrorMetadata};
-use aws_sdk_route53::operation::delete_hosted_zone::DeleteHostedZoneError;
+use aws_sdk_route53::error::BuildError;
 use aws_sdk_route53::operation::get_change::GetChangeError;
 use aws_sdk_route53::operation::get_hosted_zone::GetHostedZoneError;
 use aws_sdk_route53::types::{
     Change, ChangeAction, ChangeBatch, ChangeInfo, ChangeStatus, DelegationSet, HostedZone, HostedZoneConfig, ResourceRecord, ResourceRecordSet, ResourceTagSet, RrType, Tag, TagResourceType,
 };
-use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream};
 use hickory_resolver::proto::rr::Name;
 use itertools::Itertools;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, read_error, write_error};
+use zirbana_accounts::aws::{Account, ThrottledAlone, read_error, write_error};
 use zirbana_accounts::http::pages;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Replay, Submission, Supplier};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Submission, Supplier};
 
-use super::{Visibility, Zone, ZoneProvider};
+use super::{Visibility, Zone, ZoneProvider, made, public, unused};
 use crate::changes::{Capabilities, Record, RecordChange, at_names, batched, sequence};
 use crate::errors::DnsError;
 use crate::records::native::{NativeSet, native_sets, parse_native};
@@ -67,25 +64,39 @@ impl Supplier<Zone> for Account {
         Ok(Some(observed(held, owner, answer.delegation_set(), visibility(held, answer.delegation_set(), !answer.vpcs().is_empty()))))
     }
 
-    fn replay(&self) -> Replay { Replay::Name }
+    async fn recover(&self, domain: &&str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> { Ok(public(self, domain).await?.filter(|found| found.is_owned_by(owner))) }
 
     async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
-        let answer = Client::new(self.config()).create_hosted_zone().name(domain).caller_reference(owner.to_string()).send().await.map_err(write_error("create a public Route 53 hosted zone"))?;
+        if let Some(made) = made(self, domain, owner).await? {
+            return Ok(made);
+        }
+        let answer = writer(self).create_hosted_zone().name(domain).caller_reference(owner.to_string()).send().await.map_err(write_error("create a public Route 53 hosted zone"))?;
         let made = answer.hosted_zone().ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed())?;
         Ok(Submission::new(identifier(made.id()), answer.change_info().map(submitted)))
     }
 
     async fn mark(&self, found: &Observation<Zone>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let request = Client::new(self.config()).change_tags_for_resource().resource_type(TagResourceType::Hostedzone).resource_id(&found.identity.id);
+        let request = writer(self).change_tags_for_resource().resource_type(TagResourceType::Hostedzone).resource_id(&found.identity.id);
         request.add_tags(Tag::builder().key(Owner::KEY).value(owner.to_string()).build()).send().await.map_err(write_error("mark the owner of the hosted zone"))?;
         Ok(None)
     }
 
     async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match Client::new(self.config()).delete_hosted_zone().id(&found.identity.id).send().await {
-            Ok(answer) => Ok(answer.change_info().map(submitted)),
-            Err(source) if source.as_service_error().is_some_and(DeleteHostedZoneError::is_no_such_hosted_zone) => Ok(None),
-            Err(source) => Err(write_error("delete the Route 53 hosted zone")(source)),
+        unused(self, found).await?;
+        let answer = writer(self).delete_hosted_zone().id(&found.identity.id).send().await.map_err(write_error("delete the Route 53 hosted zone"))?;
+        Ok(answer.change_info().map(submitted))
+    }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let id = operation.receipt::<String>(PROVIDER)?;
+        let answer = match Client::new(self.config()).get_change().id(&id).send().await {
+            Err(source) if source.as_service_error().is_some_and(GetChangeError::is_no_such_change) => return Ok(Progress::Expired),
+            answer => answer.map_err(read_error("read the Route 53 change"))?,
+        };
+        match answer.change_info().map(ChangeInfo::status) {
+            Some(ChangeStatus::Insync) => Ok(Progress::Finished),
+            Some(ChangeStatus::Pending) => Ok(Progress::Pending { after: None }),
+            status => Err(ProviderError::sdk(PROVIDER, "read the Route 53 change")(format!("{id} reported {status:?}"))),
         }
     }
 }
@@ -134,12 +145,7 @@ impl ZoneProvider for Account {
                 .map(async |batch| {
                     let request = Uuid::new_v4().to_string();
                     let batch = ChangeBatch::builder().comment(&request).set_changes(Some(batch)).build().map_err(refused)?;
-                    let call = Client::new(self.config()).change_resource_record_sets().hosted_zone_id(&zone.identity.id).change_batch(batch);
-                    let once = || Builder::new().retry_config(RetryConfig::disabled());
-                    let answer = (async || call.clone().customize().config_override(once()).send().await)
-                        .retry(ExponentialBuilder::default().with_jitter())
-                        .when(|source| matches!(source.as_service_error().and_then(ProvideErrorMetadata::code), Some("PriorRequestNotComplete" | "Throttling" | "ThrottlingException")))
-                        .await;
+                    let answer = writer(self).change_resource_record_sets().hosted_zone_id(&zone.identity.id).change_batch(batch).send().await;
                     match answer.map_err(write_error("change Route 53 record sets")) {
                         Ok(answer) => answer.change_info().map(submitted).map(Some).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the DNS change").unconfirmed().into()),
                         Err(error) if error.rejected() => Err(error.into()),
@@ -150,20 +156,9 @@ impl ZoneProvider for Account {
         )
         .await
     }
-
-    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let id = operation.receipt::<String>(PROVIDER)?;
-        let answer = match Client::new(self.config()).get_change().id(&id).send().await {
-            Err(source) if source.as_service_error().is_some_and(GetChangeError::is_no_such_change) => return Ok(Progress::Expired),
-            answer => answer.map_err(read_error("read the Route 53 change"))?,
-        };
-        match answer.change_info().map(ChangeInfo::status) {
-            Some(ChangeStatus::Insync) => Ok(Progress::Finished),
-            Some(ChangeStatus::Pending) => Ok(Progress::Pending { after: None }),
-            status => Err(ProviderError::sdk(PROVIDER, "read the Route 53 change")(format!("{id} reported {status:?}"))),
-        }
-    }
 }
+
+fn writer(account: &Account) -> Client { Client::from_conf(Builder::from(account.config()).retry_classifier(ThrottledAlone).build()) }
 
 async fn owners(account: &Account, ids: impl IntoIterator<Item = String>) -> Result<Vec<Option<Owner>>, ProviderError> {
     let ids = ids.into_iter().collect_vec();

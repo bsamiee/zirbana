@@ -59,7 +59,7 @@ export type Backend = {
     readonly local?: Local;
     /** Private connectivity shared across machines and CI. */
     readonly network?: Mesh;
-    /** Repository that receives images built from this definition, such as `ghcr.io/acme/shop`. An environment can name its own. Publishing to it is unavailable. */
+    /** Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own. */
     readonly registry?: ImageRepository;
     /** Definition schema version emitted by the SDK. */
     readonly schema: string;
@@ -337,7 +337,7 @@ export type Environment = {
     readonly postgres?: { readonly [key: string]: SettingValue };
     /** Prometheus endpoints to scrape while observing the environment. */
     readonly prometheus?: ReadonlyArray<Scrape>;
-    /** Repository that receives images built for this environment. Defaults to the backend's `registry`. Publishing to it is unavailable. */
+    /** Repository that receives images built for this environment and the source of each. Defaults to the backend's `registry`. */
     readonly registry?: ImageRepository;
     /** Recorded machines to retire explicitly. Removing a machine from `machines` leaves it in place. */
     readonly retireMachines?: ReadonlyArray<RetireMachine>;

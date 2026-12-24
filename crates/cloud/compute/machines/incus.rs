@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project};
-use zirbana_accounts::rest::Kind;
+use zirbana_accounts::rest::{Kind, Rest};
 use zirbana_accounts::{Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, Size, user_data};
@@ -222,7 +222,10 @@ impl Kind<Project> for Machine {
         }
     }
 
-    async fn release(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(project, found, None).await }
+    async fn delete(project: &Project, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        check_exclusive(project, found, None).await?;
+        project.erase(<Self as Kind<Project>>::ENDPOINT, &found.identity.id, None, request).await
+    }
 }
 
 pub async fn rebuild(project: &Project, machine: &Observation<Machine>, source: ImageSource<'_>) -> Result<Option<Operation>, ProviderError> {

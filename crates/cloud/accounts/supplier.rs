@@ -1,4 +1,4 @@
-use core::fmt::Debug;
+use core::fmt::{Debug, Display};
 use core::future::ready;
 
 use async_trait::async_trait;
@@ -22,7 +22,7 @@ pub enum Standing {
 }
 
 pub trait Resource: Debug + Send + Sync + Sized + 'static {
-    type Request<'input>: Send;
+    type Request<'input>: Send + Sync;
     type Change<'input>: Debug + Send + Sync;
 
     fn compare(found: &Observation<Self>, change: &Self::Change<'_>, provider: Provider) -> Standing;
@@ -38,19 +38,19 @@ pub trait Scope: Debug + Send + Sync {
     fn location(&self) -> &Location { const { &Location { region: None, zone: None } } }
 
     async fn account(&self) -> Result<Option<String>, ProviderError>;
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }
 }
 
 #[async_trait]
 pub trait Supplier<T: Resource>: Scope {
     fn list(&self) -> Discovery<'_, T>;
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError>;
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> { lookup.select(self.provider(), self.list()).await }
 
-    fn replay(&self) -> Replay;
+    async fn recover(&self, _: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { self.find(Lookup::Owner(owner)).await }
 
-    async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError>;
+    fn replay(&self) -> Replay { Replay::Name }
+
+    async fn create(&self, _: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { Err(self.provider().uncreatable(owner)) }
 
     fn marks(&self) -> bool { true }
 
@@ -58,17 +58,26 @@ pub trait Supplier<T: Resource>: Scope {
 
     async fn apply(&self, found: &Observation<T>, _: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().unchangeable(&found.identity.id)) }
 
-    async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+    async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().unchangeable(&found.identity.id)) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }
 }
 
 impl<T: Resource> dyn Supplier<T> + '_ {
     pub fn discover(&self) -> Discovery<'_, T> { self.list().try_filter(|found| ready(self.location().contains(self.provider(), &found.location))).boxed() }
 
     pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
-        match self.find(lookup).await? {
-            Some(found) if matches!(lookup, Lookup::Owner(owner) if !found.is_owned_by(owner)) => Err(self.provider().refuse(lookup, Refusal::Foreign)),
-            Some(found) if !self.location().contains(self.provider(), &found.location) => Err(self.provider().refuse(lookup, "it is outside the selected region or zone")),
-            found => Ok(found),
+        let owner = if let Lookup::Owner(owner) = lookup { Some(owner) } else { None };
+        self.placed(lookup, owner, self.find(lookup).await?)
+    }
+
+    pub async fn made(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { self.placed(owner, Some(owner), self.recover(request, owner).await?) }
+
+    fn placed(&self, subject: impl Display, owner: Option<Uuid>, found: Option<Observation<T>>) -> Result<Option<Observation<T>>, ProviderError> {
+        match &found {
+            Some(held) if owner.is_some_and(|owner| !held.is_owned_by(owner)) => Err(self.provider().refuse(subject, Refusal::Foreign)),
+            Some(held) if !self.location().contains(self.provider(), &held.location) => Err(self.provider().refuse(subject, "it is outside the selected region or zone")),
+            _ => Ok(found),
         }
     }
 

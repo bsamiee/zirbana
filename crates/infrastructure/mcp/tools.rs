@@ -4,12 +4,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures::future::LocalBoxFuture;
 use rmcp::ErrorData;
 use rmcp::handler::server::common::FromContextPart;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRoute, ToolRouter};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolRequestParams, CallToolResult, EmptyObject, JsonObject, Tool, ToolAnnotations};
-use rmcp::service::{RequestContext, RoleServer};
 use rmcp::task_manager::{TaskContext, TaskExit};
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
 use schemars::transform::{RecursiveTransform, Transform};
@@ -41,6 +41,7 @@ pub(crate) struct Scope {
 
 #[derive(JsonSchema)]
 #[schemars(deny_unknown_fields)]
+#[expect(dead_code, reason = "The schema reads both parts and no code builds them")]
 struct Arguments<R> {
     #[schemars(flatten)]
     scope: Scope,
@@ -48,19 +49,19 @@ struct Arguments<R> {
     request: R,
 }
 
-impl<R: DeserializeOwned> FromContextPart<ToolCallContext<'_, Session>> for Arguments<R> {
+impl FromContextPart<ToolCallContext<'_, Session>> for Scope {
     fn from_context_part(context: &mut ToolCallContext<'_, Session>) -> Result<Self, ErrorData> {
         let mut supplied = context.arguments.take().unwrap_or_default();
         context.arguments = Some(["directory", "within"].into_iter().filter_map(|field| supplied.remove_entry(field)).collect());
         let Parameters(scope) = Parameters::from_context_part(context)?;
         context.arguments = Some(supplied);
-        let Parameters(request) = Parameters::from_context_part(context)?;
-        Ok(Self { scope, request })
+        Ok(scope)
     }
 }
 
-impl FromContextPart<ToolCallContext<'_, Self>> for Session {
-    fn from_context_part(context: &mut ToolCallContext<'_, Self>) -> Result<Self, ErrorData> { Ok(context.service.clone()) }
+pub(crate) struct Call {
+    pub(crate) scope: Scope,
+    pub(crate) work: Box<dyn for<'run> FnOnce(&'run Run, &'run Host) -> LocalBoxFuture<'run, Result<Answer, DeploymentError>>>,
 }
 
 // --- [OUTPUTS]
@@ -297,8 +298,13 @@ fn command<R: DeserializeOwned + JsonSchema + clap::Args + 'static>(
 
 fn route<R: DeserializeOwned + 'static>(tool: Tool, command: &'static str, work: impl AsyncFnOnce(R, &Run, &Host) -> Result<Answer, DeploymentError> + Clone + 'static) -> ToolRoute<Session> {
     let background = !tool.annotations.as_ref().and_then(|hints| hints.read_only_hint).unwrap_or_default();
-    ToolRoute::new(tool, async move |session: Session, context: RequestContext<RoleServer>, Arguments { scope, request }: Arguments<R>| {
-        session.call(context, (command, background), scope, async move |run: &Run, host: &Host| work(request, run, host).await).await
+    ToolRoute::new_dyn(tool, move |mut context| {
+        let work = work.clone();
+        let call = Scope::from_context_part(&mut context).and_then(|scope| {
+            let Parameters(request) = Parameters::from_context_part(&mut context)?;
+            Ok(Call { scope, work: Box::new(move |run, host| Box::pin(work(request, run, host))) })
+        });
+        Box::pin(context.service.call(context.request_context, (command, background), call))
     })
 }
 

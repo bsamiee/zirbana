@@ -10,6 +10,9 @@ use aws_config::web_identity_token::{self, StaticConfiguration};
 use aws_sdk_sts::config::{Credentials, Region};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_async::future::pagination_stream::PaginationStream;
+use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
+use aws_smithy_runtime_api::client::retries::classifiers::{ClassifyRetry, RetryAction, RetryClassifierPriority, RetryReason};
+use aws_smithy_types::retry::ErrorKind;
 use aws_smithy_types_convert::stream::PaginationStreamExt;
 use aws_types::SdkConfig;
 use futures::{Stream, TryStreamExt};
@@ -121,6 +124,26 @@ pub fn home_region(region: &str) -> &'static str {
 pub async fn account_id(config: &SdkConfig) -> Result<String, ProviderError> {
     let caller = aws_sdk_sts::Client::new(config).get_caller_identity().send().await.map_err(read_error("identify the AWS account"))?;
     caller.account.filter(|id| !id.is_empty()).ok_or_else(|| ProviderError::sdk(Provider::Aws, "identify the AWS account")("the caller identity omitted the account ID"))
+}
+
+// --- [WRITES]
+
+#[derive(Debug)]
+pub struct ThrottledAlone;
+
+impl ClassifyRetry for ThrottledAlone {
+    fn classify_retry(&self, _: &InterceptorContext) -> RetryAction { RetryAction::NoActionIndicated }
+
+    fn classify_retry_v2(&self, _: &InterceptorContext, previous: &RetryAction) -> RetryAction {
+        match previous {
+            RetryAction::RetryIndicated(RetryReason::RetryableError { kind: ErrorKind::ThrottlingError, .. }) => RetryAction::NoActionIndicated,
+            _ => RetryAction::RetryForbidden,
+        }
+    }
+
+    fn name(&self) -> &'static str { "ThrottledAlone" }
+
+    fn priority(&self) -> RetryClassifierPriority { RetryClassifierPriority::run_after(RetryClassifierPriority::transient_error_classifier()) }
 }
 
 // --- [ANSWERS]
