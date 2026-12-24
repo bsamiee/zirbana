@@ -4,15 +4,16 @@ use std::env;
 use std::ffi::OsString;
 
 use jiff::Timestamp;
-use octocrab::Octocrab;
 use schemars::JsonSchema;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
 use zirbana::app::process::CronExpression;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
+use zirbana_accounts::Provider;
+use zirbana_accounts::http::Client;
 use zirbana_state::environment::ClaimStore;
 use zirbana_state::journal::ReleaseSource;
 
@@ -104,7 +105,7 @@ impl fmt::Display for Report {
 }
 
 struct Checkout<'delivery> {
-    github: &'delivery GitHub<'delivery>,
+    github: &'delivery GitHub,
     host: &'delivery Host,
     credential: Option<&'delivery SecretString>,
     scratch: TempDir,
@@ -170,14 +171,18 @@ pub async fn deliver(
     }
     let stated = |name| env::var(name).ok().filter(|value| !value.is_empty());
     let token = stated(TOKEN).map(SecretString::from);
-    let builder = stated("GITHUB_API_URL").map_or_else(|| Ok(Octocrab::builder()), |uri| Octocrab::builder().base_uri(uri)).map_err(GitHubError::from)?;
-    let client = token.iter().fold(builder, |builder, token| builder.personal_token(token.clone())).build().map_err(GitHubError::from)?;
+    let endpoint = stated("GITHUB_API_URL");
+    let client = Client::hosted(Provider::Github, endpoint.as_deref().unwrap_or("https://api.github.com")).map_err(GitHubError::from)?;
+    let client = match &token {
+        Some(token) => client.authorized("Bearer", token.expose_secret()).map_err(GitHubError::from)?,
+        None => client,
+    };
     let repository = match (settings.repository.as_deref(), declared_repository) {
         (Some(repository), _) => repository.parse().map_err(|_| DeliveryError::Repository)?,
         (None, Some(repository)) => repository,
         (None, None) => github_origin(&host.root)?,
     };
-    let github = run.bounded(async || GitHub::open(&client, &repository.owner, &repository.name).await.map_err(DeploymentError::from)).await?;
+    let github = run.bounded(async || GitHub::open(client, &repository.owner, &repository.name).await.map_err(DeploymentError::from)).await?;
     let branch = github.branch(settings.branch.as_deref())?;
     if let Some(Action::Pipeline { runner, schedule, .. }) = &action {
         return emit(&pipeline(runner.as_deref(), schedule.as_ref(), branch)?);

@@ -39,8 +39,7 @@ pub(super) async fn select(action: Option<Action>, branch: &str) -> Result<Trigg
         }
         (None, Some("push")) => {
             let reference = env::var("GITHUB_REF").map_err(|_| DeliveryError::Event("push".to_owned()))?;
-            let production = octocrab::params::repos::Reference::Branch(branch.to_owned());
-            Ok(if reference == production.full_ref_url() { Trigger::Branch } else { Trigger::Ignored })
+            Ok(if reference.strip_prefix("refs/heads/") == Some(branch) { Trigger::Branch } else { Trigger::Ignored })
         }
         (None, Some(event)) => Err(DeliveryError::Event(event.to_owned()).into()),
         (Some(Action::Pipeline { .. }), _) => Ok(Trigger::Ignored),

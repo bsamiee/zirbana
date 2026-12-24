@@ -7,17 +7,18 @@ use gix::remote::Direction;
 use gix::url::Scheme;
 use hmac_sha256::Hash;
 use jiff::Timestamp;
-use octocrab::Octocrab;
-use octocrab::models::repos::{Object, Ref};
-use octocrab::models::{IssueState, Repository, RepositoryId};
 use secrecy::SecretString;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
+use url::Url;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::provider::github;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Id, Kind};
+use zirbana_accounts::ProviderError;
+use zirbana_accounts::http::Client;
 use zirbana_state::journal::ReleaseSource;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -43,81 +44,127 @@ pub(crate) enum Pull {
     Retire(Result<Option<ReleaseSource>, GitHubError>),
 }
 
-#[derive(Debug)]
-pub(crate) struct GitHub<'client> {
-    client: &'client Octocrab,
-    repository: Repository,
-    origin: NonZero<u64>,
-    owner: String,
+#[derive(Debug, Deserialize)]
+struct Repository {
+    id: NonZero<u64>,
+    name: String,
+    owner: Owner,
+    default_branch: String,
+    clone_url: Url,
 }
 
-impl<'client> GitHub<'client> {
-    pub(crate) async fn open(client: &'client Octocrab, account: &str, name: &str) -> Result<Self, GitHubError> {
-        let repository = client.repos(account, name).get().await?;
-        let origin = NonZero::new(repository.id.0).ok_or(GitHubError::MissingRepository)?;
-        let owner = repository.owner.as_ref().ok_or(GitHubError::MissingRepository)?.login.clone();
-        Ok(Self { client, repository, origin, owner })
+#[derive(Debug, Deserialize)]
+struct Owner {
+    login: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct GitHub {
+    client: Client,
+    repository: Repository,
+}
+
+impl GitHub {
+    pub(crate) async fn open(client: Client, account: &str, name: &str) -> Result<Self, GitHubError> {
+        let repository = client.get(["repos", account, name], &[]).await?;
+        Ok(Self { client, repository })
     }
 
     #[must_use]
-    pub(crate) const fn id(&self) -> NonZero<u64> { self.origin }
+    pub(crate) const fn id(&self) -> NonZero<u64> { self.repository.id }
 
     pub(crate) fn branch<'branch>(&'branch self, stated: Option<&'branch str>) -> Result<&'branch str, GitHubError> {
-        let branch = stated.or(self.repository.default_branch.as_deref()).ok_or(GitHubError::MissingBranch(self.repository.id))?;
+        let branch = stated.unwrap_or(&self.repository.default_branch);
         github::valid_branch(branch).ok_or_else(|| GitHubError::InvalidBranch(branch.to_owned()))?;
         Ok(branch)
     }
 
     pub(crate) async fn head(&self, branch: &str) -> Result<ReleaseSource, GitHubError> {
+        #[derive(Deserialize)]
+        struct Reference {
+            object: Object,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum Object {
+            Commit {
+                sha: String,
+            },
+            #[serde(other)]
+            Other,
+        }
         github::valid_branch(branch).ok_or_else(|| GitHubError::InvalidBranch(branch.to_owned()))?;
-        let mut path = self.repository.url.clone();
-        path.path_segments_mut().map_err(|()| GitHubError::MissingRepository)?.pop_if_empty().extend(["git", "ref", "heads"]).extend(branch.split('/'));
-        let reference: Ref = self.client.get(path.path(), None::<&()>).await?;
-        match reference.object {
-            Object::Commit { sha, .. } => self.source(&sha),
-            _ => Err(GitHubError::NotCommit(reference.ref_field)),
+        match self.read(["git", "ref", "heads"].into_iter().chain(branch.split('/'))).await? {
+            Reference { object: Object::Commit { sha } } => self.source(&sha),
+            Reference { object: Object::Other } => Err(GitHubError::NotCommit(branch.to_owned())),
         }
     }
 
     pub(crate) async fn pull(&self, branch: &str, number: NonZero<u64>, previews: Option<Duration>, now: Timestamp) -> Result<Pull, GitHubError> {
-        let pull = self.client.pulls(&self.owner, &self.repository.name).get(number.get()).await?;
-        match pull.state {
-            Some(IssueState::Closed) => {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Status {
+            Open,
+            Closed,
+        }
+        #[derive(Deserialize)]
+        struct Origin {
+            id: NonZero<u64>,
+        }
+        #[derive(Deserialize)]
+        struct Revision {
+            r#ref: String,
+            sha: String,
+            repo: Option<Origin>,
+        }
+        #[derive(Deserialize)]
+        struct PullRequest {
+            state: Status,
+            merged: bool,
+            merge_commit_sha: Option<String>,
+            created_at: Timestamp,
+            base: Revision,
+            head: Revision,
+        }
+        let pull: PullRequest = self.read(["pulls", &number.to_string()]).await?;
+        match (pull.state, previews, pull.head.repo) {
+            (Status::Closed, ..) => {
                 let promotion = async {
-                    match (pull.merged_at.is_some() || pull.merged == Some(true), pull.merge_commit_sha, pull.base.ref_field == branch) {
-                        (true, Some(merge), true) => {
+                    match (pull.merged && pull.base.r#ref == branch, pull.merge_commit_sha) {
+                        (true, Some(merge)) => {
                             let merged = self.source(&merge)?;
                             Ok((self.head(branch).await? == merged).then_some(merged))
                         }
-                        (true, None, true) => Err(GitHubError::MissingMerge(number)),
-                        _ => Ok(None),
+                        (true, None) => Err(GitHubError::MissingMerge(number)),
+                        (false, _) => Ok(None),
                     }
                 }
                 .await;
                 Ok(Pull::Retire(promotion))
             }
-            Some(IssueState::Open) if pull.base.ref_field != branch => Ok(Pull::OtherBranch),
-            Some(IssueState::Open) => match (previews, pull.head.repo.as_ref()) {
-                (Some(lifetime), Some(origin)) if origin.id == self.repository.id => {
-                    let started = pull.created_at.ok_or(GitHubError::MissingPullDate(number))?;
-                    let expires = started.checked_add(*lifetime.as_ref())?;
-                    if now < expires { Ok(Pull::Stage(Preview { source: self.source(&pull.head.sha)?, pull: number, expires })) } else { Ok(Pull::Retire(Ok(None))) }
-                }
-                _ => Ok(Pull::OpenWithoutPreview),
-            },
-            _ => Err(GitHubError::MissingPullState(number)),
+            (Status::Open, ..) if pull.base.r#ref != branch => Ok(Pull::OtherBranch),
+            (Status::Open, Some(lifetime), Some(origin)) if origin.id == self.repository.id => {
+                let expires = pull.created_at.checked_add(*lifetime.as_ref())?;
+                if now < expires { Ok(Pull::Stage(Preview { source: self.source(&pull.head.sha)?, pull: number, expires })) } else { Ok(Pull::Retire(Ok(None))) }
+            }
+            (Status::Open, ..) => Ok(Pull::OpenWithoutPreview),
         }
     }
 
     pub(crate) async fn checkout(&self, source: ReleaseSource, credential: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
-        let url = self.repository.clone_url.as_ref().ok_or(GitHubError::MissingClone(self.repository.id))?;
-        (source.repository == self.origin).ok_or(GitHubError::WrongOrigin { source_id: source.repository, available: self.origin })?;
-        super::checkout::clone(url, source, credential, scratch).await
+        (source.repository == self.repository.id).ok_or(GitHubError::WrongOrigin { source_id: source.repository, available: self.repository.id })?;
+        super::checkout::clone(&self.repository.clone_url, source, credential, scratch).await
+    }
+
+    async fn read<'path, T>(&'path self, path: impl IntoIterator<Item = &'path str>) -> Result<T, GitHubError>
+    where T: DeserializeOwned {
+        let Repository { name, owner: Owner { login }, .. } = &self.repository;
+        Ok(self.client.get(["repos", login, name].into_iter().chain(path), &[]).await?)
     }
 
     fn source(&self, sha: &str) -> Result<ReleaseSource, GitHubError> {
         let commit = ObjectId::from_hex(sha.as_bytes()).map_err(|source| GitHubError::Commit { sha: sha.to_owned(), source })?;
-        Ok(ReleaseSource { repository: self.origin, commit })
+        Ok(ReleaseSource { repository: self.repository.id, commit })
     }
 }
 
@@ -143,23 +190,13 @@ pub enum GitHubError {
     #[error("the origin remote must identify a GitHub owner and repository")]
     Origin,
     #[error(transparent)]
-    GitHub(#[from] octocrab::Error),
-    #[error("GitHub did not identify the repository")]
-    MissingRepository,
-    #[error("GitHub did not provide the default branch for repository {0}")]
-    MissingBranch(RepositoryId),
+    GitHub(#[from] ProviderError),
     #[error("GitHub branch name {0} is invalid")]
     InvalidBranch(String),
-    #[error("GitHub did not provide a clone URL for repository {0}")]
-    MissingClone(RepositoryId),
     #[error("GitHub returned a non-commit object for {0}")]
     NotCommit(String),
     #[error("GitHub did not provide a merge commit for pull request {0}")]
     MissingMerge(NonZero<u64>),
-    #[error("GitHub did not provide the creation time for pull request {0}")]
-    MissingPullDate(NonZero<u64>),
-    #[error("GitHub did not provide the state of pull request {0}")]
-    MissingPullState(NonZero<u64>),
     #[error("the commit {sha} has an invalid object ID")]
     Commit { sha: String, source: <ObjectId as core::str::FromStr>::Err },
     #[error("source belongs to repository {source_id}, but the selected repository is {available}")]

@@ -79,6 +79,7 @@ secrecy = { version = "0.10.3", default-features = false }
 # --- [SERIALIZATION]
 
 jsonc-parser = { version = "0.34.2", default-features = false, features = ["serde"] }
+erased-serde = { version = "0.4.12", default-features = false, features = ["std"] }
 schemars = { version = "1.2.3", default-features = false }
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
@@ -122,7 +123,6 @@ gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha25
 gix-hash = { version = "0.29.0", default-features = false, features = ["sha1", "sha256"] }
 gix-validate = "0.13.2"
 glob = "0.3.4"
-octocrab = { version = "=0.55.6", default-features = false, features = ["default-client", "rustls", "rustls-aws-lc-rs", "timeout"] }
 
 # --- [BUILD]
 
@@ -155,10 +155,11 @@ russh = "0.67.1"
 
 redis = { version = "2.0.0-rc.6", default-features = false, features = ["acl", "tokio-comp"] }
 
-# --- [POSTGRESQL]
+# --- [SQL]
 
 jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["derive", "postgres", "runtime-tokio"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["derive", "runtime-tokio"] }
+sqlx-sqlite = { version = "0.9.1", default-features = false, features = ["bundled"] }
 
 # --- [HTTP]
 
@@ -288,10 +289,10 @@ shlex = { version = "2.0.1", default-features = false, features = ["std"] }
 
 insta = { version = "1.49.0", default-features = false, features = ["glob", "json"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rstest = { version = "0.29.1", default-features = false }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
-rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
 tiny_http = { version = "0.12.0", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
 
@@ -490,14 +491,23 @@ debug = "line-tables-only"
 incremental = false
 
 [profile.dev.package."*"]
-opt-level = 1
 debug = false
+
+[profile.dev.package.zirbana-cli]
+incremental = true
+
+[profile.dev.package.zirbana-deployment]
+incremental = true
+
+[profile.dev.package.zirbana-mcp]
+incremental = true
 
 [profile.release]
 lto = "thin"
 
 [profile.dist]
 inherits = "release"
+opt-level = "z"
 strip = "symbols"
 lto = "fat"
 codegen-units = 1
