@@ -48,8 +48,8 @@ pub struct ExceptionOrigin {
 #[serde(tag = "evidence", rename_all = "snake_case")]
 pub enum ErrorEvent {
     Exception(Box<ExceptionGroup>),
-    FailedSpan { at: Timestamp, resource: Vec<KeyValue>, span: Box<Span> },
-    ErrorLog { at: Timestamp, resource: Vec<KeyValue>, log: Box<LogRecord> },
+    FailedSpan { at: Timestamp, latest_trace: Option<String>, resource: Vec<KeyValue>, span: Box<Span> },
+    ErrorLog { at: Timestamp, latest_trace: Option<String>, resource: Vec<KeyValue>, log: Box<LogRecord> },
 }
 
 #[derive(Debug, Serialize)]
@@ -199,10 +199,18 @@ impl ErrorRow {
                 message,
                 first_deployment,
             }))),
-            (None, Some(_)) =>
-                batches.get(&batch).and_then(|held| held.spans().nth(position)).map(|(resource, span)| ErrorEvent::FailedSpan { at, resource: resource.to_vec(), span: Box::new(span.clone()) }),
-            (None, None) =>
-                batches.get(&batch).and_then(|held| held.log_records().nth(position)).map(|(resource, log)| ErrorEvent::ErrorLog { at, resource: resource.to_vec(), log: Box::new(log.clone()) }),
+            (None, Some(_)) => batches.get(&batch).and_then(|held| held.spans().nth(position)).map(|(resource, span)| ErrorEvent::FailedSpan {
+                at,
+                latest_trace: trace,
+                resource: resource.to_vec(),
+                span: Box::new(span.clone()),
+            }),
+            (None, None) => batches.get(&batch).and_then(|held| held.log_records().nth(position)).map(|(resource, log)| ErrorEvent::ErrorLog {
+                at,
+                latest_trace: trace,
+                resource: resource.to_vec(),
+                log: Box::new(log.clone()),
+            }),
         })
     }
 }

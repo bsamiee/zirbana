@@ -63,10 +63,10 @@ macro_rules! signals {
             }
 
             #[cfg(feature = "storage")]
-            pub(crate) fn retain(&mut self, describes: impl Fn(&[KeyValue]) -> bool, selection: &crate::storage::Selection, received: Timestamp) -> bool {
+            pub(crate) fn retain(&mut self, describes: impl Fn(&[KeyValue]) -> bool, selection: &crate::storage::Selection, received: Timestamp, mut trace: impl FnMut(&[u8]) -> bool) -> bool {
                 use crate::storage::{Record, retain};
                 match self { $(Self::$signal(request) => retain(&mut request.$groups, |group| {
-                    describes(described(group.resource.as_ref())) && retain(&mut group.$scopes, |scope| retain(&mut scope.$records, |record| record.narrow(selection, received)))
+                    describes(described(group.resource.as_ref())) && retain(&mut group.$scopes, |scope| retain(&mut scope.$records, |record| record.narrow(selection, received, &mut trace)))
                 })),+ }
             }
         }

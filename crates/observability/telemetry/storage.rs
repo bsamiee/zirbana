@@ -6,6 +6,7 @@ use core::future::ready;
 use core::num::NonZero;
 use core::ops::RangeInclusive;
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -98,6 +99,7 @@ pub struct StoredBatch {
     pub sequence: i64,
     pub received: Timestamp,
     pub batch: Batch,
+    pub traces: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, sqlx::FromRow)]
@@ -292,10 +294,12 @@ impl Selection {
             .fetch(readers)
             .map(|row| {
                 let (sequence, received, Text(kind), payload) = row?;
-                let decoded = try bikeshed Result<_, BoxDynError> { StoredBatch { sequence, received: from_nanoseconds(received)?, batch: Batch::decode(kind, Encoding::Protobuf, &payload)? } };
+                let decoded = try bikeshed Result<_, BoxDynError> {
+                    StoredBatch { sequence, received: from_nanoseconds(received)?, batch: Batch::decode(kind, Encoding::Protobuf, &payload)?, traces: BTreeSet::new() }
+                };
                 decoded.map_err(|source| sqlx::Error::ColumnDecode { index: format!("values of batch {sequence}"), source })
             })
-            .try_filter_map(async |mut record| Ok(self.narrow(&mut record.batch, record.received).then_some(record)))
+            .try_filter_map(async |mut record| Ok(self.narrow(&mut record).then_some(record)))
     }
 }
 
@@ -350,12 +354,16 @@ impl Selection {
         });
     }
 
-    fn narrow(&self, batch: &mut Batch, received: Timestamp) -> bool {
+    fn narrow(&self, StoredBatch { batch, received, traces, .. }: &mut StoredBatch) -> bool {
         let describes = |attributes: &[KeyValue]| self.resource.iter().all(|(attribute, _, value)| text(attributes, attribute) == Some(value));
-        batch.retain(describes, self, received)
+        let trace = |bytes: &[u8]| {
+            let id = records::trace_id(bytes);
+            let matches = self.trace.is_none() || id == self.trace;
+            traces.extend(id.filter(|_| matches).map(|id| id.to_string()));
+            matches
+        };
+        batch.retain(describes, self, *received, trace)
     }
 
     fn overlaps(&self, [start, end]: [Timestamp; 2]) -> bool { start <= *self.range.end() && end >= *self.range.start() }
-
-    fn traces(&self, trace: &[u8]) -> bool { self.trace.is_none_or(|id| trace == id.to_bytes()) }
 }

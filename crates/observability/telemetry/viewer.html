@@ -57,10 +57,7 @@
     const detail = document.createElement('details');
     const { service, batch, sequence, received, evidence, at, last, latest_trace } = record;
     const subject = [record.namespace, service, record.method, record.route].filter(Boolean).join(' ');
-    const spans = batch?.data?.resourceSpans?.flatMap(resource => resource.scopeSpans.flatMap(scope => scope.spans)) ?? [];
-    const logs = batch?.data?.resourceLogs?.flatMap(resource => resource.scopeLogs.flatMap(scope => scope.logRecords)) ?? [];
-    const traces = new Set([latest_trace, record.span?.traceId, record.log?.traceId, ...spans.map(span => span.traceId), ...logs.map(log => log.traceId)]
-      .filter(trace => typeof trace === 'string' && /^[a-f\d]{32}$/i.test(trace) && /[1-9a-f]/i.test(trace)));
+    const traces = record.traces ?? (latest_trace ? [latest_trace] : []);
     const ms = nanos => (nanos / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 });
     const comparison = 'baseline' in record;
     const p95 = side => side ? `p95 ${ms(side.p95_ns)} ms` : 'no requests';

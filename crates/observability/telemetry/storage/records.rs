@@ -19,7 +19,7 @@ use crate::signals::{metric_points, record_time, text, timestamp};
 pub(crate) trait Record {
     fn index(&self, resource: &mut ResourceRecord, position: u64, received: Timestamp);
 
-    fn narrow(&mut self, selection: &Selection, received: Timestamp) -> bool;
+    fn narrow(&mut self, selection: &Selection, received: Timestamp, trace: &mut impl FnMut(&[u8]) -> bool) -> bool;
 }
 
 impl Record for Metric {
@@ -31,11 +31,11 @@ impl Record for Metric {
         })), series => resource.measurements.extend(series.data_points.iter().map(|held| point(held.time_unix_nano, &[]))));
     }
 
-    fn narrow(&mut self, selection: &Selection, received: Timestamp) -> bool {
+    fn narrow(&mut self, selection: &Selection, received: Timestamp, trace: &mut impl FnMut(&[u8]) -> bool) -> bool {
         let dated = |nanos| selection.overlaps([timestamp(nanos).unwrap_or(received); 2]);
         self.data.as_mut().is_some_and(|data| {
             metric_points!(data, series => retain(&mut series.data_points, |point| {
-                dated(point.time_unix_nano) && (selection.trace.is_none() || retain(&mut point.exemplars, |sample| selection.traces(&sample.trace_id)))
+                dated(point.time_unix_nano) && (retain(&mut point.exemplars, |sample| trace(&sample.trace_id)) || selection.trace.is_none())
             }), series => selection.trace.is_none() && retain(&mut series.data_points, |point| dated(point.time_unix_nano)))
         })
     }
@@ -47,7 +47,7 @@ impl Record for LogRecord {
         resource.errors.extend(ErrorRecord::from_log(self, position, received));
     }
 
-    fn narrow(&mut self, selection: &Selection, received: Timestamp) -> bool { selection.overlaps([record_time(self, received); 2]) && selection.traces(&self.trace_id) }
+    fn narrow(&mut self, selection: &Selection, received: Timestamp, trace: &mut impl FnMut(&[u8]) -> bool) -> bool { selection.overlaps([record_time(self, received); 2]) && trace(&self.trace_id) }
 }
 
 impl Record for Span {
@@ -57,7 +57,7 @@ impl Record for Span {
         resource.errors.extend(ErrorRecord::from_span(self, position, received));
     }
 
-    fn narrow(&mut self, selection: &Selection, received: Timestamp) -> bool { selection.overlaps(span_range(self, received)) && selection.traces(&self.trace_id) }
+    fn narrow(&mut self, selection: &Selection, received: Timestamp, trace: &mut impl FnMut(&[u8]) -> bool) -> bool { selection.overlaps(span_range(self, received)) && trace(&self.trace_id) }
 }
 
 #[derive(Serialize)]
