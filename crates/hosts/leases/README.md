@@ -22,7 +22,7 @@ async fn serve(folder: PathBuf) -> Result<Stop, LeaseError> {
 
 ## [01]-[SHARED_LEASES]
 
-`Client::hold` keeps a key while the connection lives, or for a stated time that `renew` extends. When the last holder leaves, the server waits `Policy::grace` and calls the cleanup function. `ReleaseMode::Immediate` skips the wait and returns after cleanup, and `ReleaseMode::Timed` ends a timed hold. `status` lists holders, waiters and failed cleanups.
+`Client::hold` keeps a key while the connection lives, or for a stated time that `renew` extends. When the last holder leaves, the server waits `Policy::grace` and calls the cleanup function. `ReleaseMode::Immediate` skips the wait and returns after cleanup, and `ReleaseMode::Timed` ends a timed hold. `status` lists holders, waiters and failed cleanups. A caller can stop waiting for any call, and the client drops its late answer.
 
 `endpoint::Endpoint` starts one server per host on demand. `hold_or_start` connects, or starts the server and proves the process that answers is the one it started. The locks it takes keep an idle server from exiting between the connection and the first hold. `try_reclaim` returns the locks of a server that is gone.
 

@@ -19,7 +19,7 @@ use zirbana::project::Project;
 use zirbana_deployment::development::sessions::held;
 use zirbana_deployment::host::Host;
 use zirbana_deployment::{DeploymentError, configuration};
-use zirbana_leases::{LeaseKey, Process};
+use zirbana_leases::LeaseKey;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::statements::{DescribeError, Position};
 
@@ -49,7 +49,7 @@ async fn hosted(run: impl AsyncFnOnce(&Host, &Name) -> Result<(), Box<dyn Error>
     let host = &Host { home: home.path().to_owned(), ..services.host.clone() };
     own_home(&services.docker, &host.home)?;
     let mut leases = session(&host.home).await?;
-    let holder = Box::pin(held(&host.home, &host.engine, &LeaseKey::from(Process::current()?))).await?;
+    let holder = Box::pin(held(&host.home, &host.engine, &LeaseKey::of_this_process()?)).await?;
     let outcome = Box::pin(run(host, &services.backend)).await;
     drop(holder);
     let ended = timeout(DEADLINE, leases.wait()).await;

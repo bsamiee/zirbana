@@ -12,7 +12,7 @@ use zirbana_deployment::machines::daemons::wait_ready;
 use zirbana_deployment::requests::Reply;
 use zirbana_deployment::{DeploymentError, Exchange, worker};
 use zirbana_jobs::bindings::serve;
-use zirbana_leases::Process;
+use zirbana_leases::LeaseKey;
 use zirbana_leases::server::report_ready;
 use zirbana_terminal::process::{detach, raise_file_limit, wait_for_signal};
 use zirbana_terminal::standard_streams::{Reader, Writer};
@@ -43,9 +43,9 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
         Internal::Hold => {
             let (home, engine) = (project.home.ok_or(CliError::MissingHome)?, engine()?);
             blocked(async {
-                let holder = Process::caller().map_err(|source| DeploymentError::Session { exchange: Exchange::Start, source })?;
+                let holder = LeaseKey::of_caller().map_err(|source| DeploymentError::Session { exchange: Exchange::Start, source })?;
                 let streams = tokio::io::join(Reader::stdin()?, Writer::stdout()?);
-                Ok(sessions::attach(&home, &engine, holder, streams).await?)
+                Ok(sessions::attach(&home, &engine, &holder, streams).await?)
             })
         }
         Internal::Work => blocked(async {

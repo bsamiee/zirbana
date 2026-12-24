@@ -16,7 +16,7 @@ use zirbana::resource::Request;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::server::{Exclusive, Policy, report_ready};
-use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest, Process};
+use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest};
 use zirbana_postgres::docker::Fixture;
 
 use crate::development::fixtures::{connection, lease as lease_fixture, source_root};
@@ -45,9 +45,8 @@ pub async fn held(home: &Path, engine: &Engine, key: &LeaseKey) -> Result<Client
     })
 }
 
-pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), DeploymentError> {
-    let key = LeaseKey::from(holder);
-    let mut lease = held(home, engine, &key).await?;
+pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), DeploymentError> {
+    let mut lease = held(home, engine, key).await?;
     let host = EngineHome::User(home);
     let docker = guest::connect(host).await?;
     let root = OnceCell::new();
@@ -63,7 +62,7 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
     };
     let decode = |bytes: &[u8]| zirbana::decoding::read(bytes).map_err(|error| error.path().to_string());
     let server = Exclusive { concurrency: bound, .. };
-    let outcome = server.serve(stream, &key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
+    let outcome = server.serve(stream, key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
     let ended = outcome.result.map_err(|source| {
         let exchange = match source {
             LeaseError::LeaseLost(_) => Exchange::Hold,
