@@ -46,17 +46,14 @@ const FORMAT: ArchiveFormat = ArchiveFormat { content_type: "application/x-tar",
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, clap::Args)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, clap::Args, derive_more::Display)]
 #[serde(deny_unknown_fields)]
+#[display("{instance}/{name}")]
 pub struct Database {
     #[arg(long, required = false, requires = "name")]
     pub instance: Name,
     #[arg(long = "database", required = false, requires = "instance")]
     pub name: String,
-}
-
-impl fmt::Display for Database {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}.{}", self.instance, self.name) }
 }
 
 #[derive(Debug, Default, Serialize)]
