@@ -280,6 +280,7 @@ impl Deploying<'_> {
             [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name))).await?,
             [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
             [Segment::Machine(name), Segment::Daemons] => step.bounded(Box::pin(self.supervise(name))).await?,
+            [Segment::Machine(name), Segment::Artifacts] => step.bounded(Box::pin(self.discard(name))).await?,
             [Segment::Machine(name), Segment::Release] => step.bounded(Box::pin(self.finish_containers(name))).await?,
             [Segment::Machine(name), Segment::Ingress] => step.bounded(Box::pin(self.open_gateway(name))).await?,
             [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address)).await?,

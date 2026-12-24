@@ -12,7 +12,7 @@ Save every change in a plan. Extend `deployment/plan` from app images on existin
 
 Allow a team to select one app in `deployment/requests`, `cli/` and `infrastructure/mcp`. Carry the [selection](../crates/infrastructure/placement/README.md#02-selections) of `infrastructure/placement` through plans, claims and execution, and observe every running workload that holds capacity. Show the affected consumers of a shared service, including senders in other apps.
 
-State and concurrency. Narrow the claims of `deployment/` from the environment to the addresses a change writes and reads, so unrelated apps deploy concurrently. Add a command in `cli/` that settles a request with a lost reply.
+State and concurrency. Narrow the claims of `deployment/` from the environment to the addresses a change writes and reads, so unrelated apps deploy concurrently.
 
 Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Show in the plan what `cloud/accounts` discovers in an account, with its owners, managed fields and conflicts, before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
 
@@ -30,7 +30,7 @@ Report deliveries through a destination outage. In `deployment/worker` and `mess
 
 Replace a replica while serving traffic. Share replacement and recovery in `containers/docker`. Use native health and exit events, readiness, restart limits and separate traffic drain and termination budgets. Honor ordering and limits under launchd and systemd.
 
-Promote one artifact set across environments. In `deployment/rollout` and `deployment/rollback`, support rolling, weighted and blue-green traffic shifts. Stop on failed analysis. Record the point beyond which a task, incompatible schema or data change prevents rollback. Judge compatibility per app, including after its machine was replaced. Remove containers and images once no retained release needs them.
+Promote one artifact set across environments. In `deployment/rollout` and `deployment/rollback`, support rolling, weighted and blue-green traffic shifts. Stop on failed analysis. Record the point beyond which a task, incompatible schema or data change prevents rollback. Judge compatibility per app, including after its machine was replaced.
 
 Keep routes available through machine loss. In `deployment/ingress` and `networking/reverse-proxy`, reconcile a shared proxy per machine, redundant public endpoints, private origins behind NAT and healthy upstreams. Drain established connections before retirement. Move ingress to another machine, and withdraw the records of a machine its supplier no longer has.
 

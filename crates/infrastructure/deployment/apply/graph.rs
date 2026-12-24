@@ -389,6 +389,12 @@ impl Deploying<'_> {
             let held = running.get(state.app.id.name()).into_iter().flatten().map(|on| machine(on, Some(Segment::Runtime)));
             changes.follow(&release, parts.into_iter().chain(hosts).chain(held));
         }
+        let committed = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Release]));
+        for &name in self.hosts.keys() {
+            let unused = machine(name, Some(Segment::Artifacts));
+            changes.add(unused.clone(), Action::Remove, [machine(name, Some(Segment::Runtime))]);
+            changes.follow(&unused, committed.iter().cloned());
+        }
         if !self.is_complete {
             return Ok(());
         }
@@ -399,6 +405,7 @@ impl Deploying<'_> {
             changes.replace(record.address.clone(), record.action, record.work.clone(), withdrawal.into_iter().chain(hosts));
         }
         let released = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Release]));
+        changes.all(|segments| matches!(segments, [Segment::Machine(_), Segment::Artifacts])).iter().for_each(|unused| changes.follow(unused, released.iter().cloned()));
         let published = changes.all(|segments| matches!(segments, [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]));
         for instance in self.placement.resources.instances.iter().filter(|instance| self.holds_unclaimed(instance)) {
             changes.add(instance.address().child(Segment::Release), Action::Remove, released.iter().cloned().chain([instance.address()]));

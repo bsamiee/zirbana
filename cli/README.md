@@ -70,3 +70,12 @@ zirbana state share readers.txt
 ```
 
 `state share` seals every environment to those keys alone and refuses a file without your own. A removed reader can still read copies it already made. New environments and plans saved with `--out` take the same readers, and `apply --plan` opens such a plan with `ZIRBANA_ROOT_KEY`. Without a shared store, saved plans stay plain JSON.
+
+When a supplier never answered an order, `apply` waits for a decision where the order cannot be repeated safely. `state inspect` lists the open request. Look for its object at the supplier, then record what you found.
+
+```sh
+zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --id i-0123456789abcdef0
+zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
+```
+
+`--id` continues with that object. `--absent` lets the next `apply` order again. A decision about a request made of several orders concerns the last one alone.

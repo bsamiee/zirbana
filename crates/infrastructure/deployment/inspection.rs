@@ -30,7 +30,7 @@ use crate::state::{ClaimStore, DeploymentIdentity, OBJECT, Snapshot, state_key};
 
 mod repair;
 
-pub use repair::{Adoption, RepairReport, adopt, repair};
+pub use repair::{Adoption, Decision, RepairReport, adopt, decide, repair};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

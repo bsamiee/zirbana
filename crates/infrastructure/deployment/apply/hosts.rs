@@ -21,7 +21,7 @@ use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_ssh::forwarding::Forward;
 
 use super::Deploying;
-use crate::application::{launching, seeds};
+use crate::application::{application, launching, seeds};
 use crate::ingress::{ContainerScope, Gateway};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
@@ -29,8 +29,9 @@ use crate::machines::bootstrap::{Destination, destination, install_remote};
 use crate::machines::connections::enrolled;
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
-use crate::ownership::{labelled, unit};
+use crate::ownership::{NAMESPACE, WorkloadLabel, labelled, unit};
 use crate::record::{Instance, Record};
+use crate::release::{Running, containers, images, kept};
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, start};
 use crate::services::{Services, record_instance};
@@ -326,6 +327,21 @@ impl<'run> Deploying<'run> {
         let connectivity = self.paths(|paths| Ok(Connectivity::observe(self.operator.document, paths)))?;
         let (_, operations) = self.drawn(host, &self.resolved(host).0, &connectivity, (&BTreeSet::new(), Some(&BTreeSet::new()))).await?;
         docker.apply_plan(project, operations.removals(), self.bound).await?;
+        Ok(())
+    }
+
+    pub(super) async fn discard(&self, name: &Name) -> Result<(), DeploymentError> {
+        let (docker, project, state) = (&self.host(name)?.ready()?.docker, &self.operator.project, self.claim.state());
+        let earlier = state.released().filter_map(|(_, request)| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
+        let kept = kept(&state)?;
+        let containers = containers(&kept, name);
+        let listed = docker.project_containers(project).await?;
+        let unused = listed.iter().filter(|held| application(held).is_some() && project.retains(held)).filter_map(|held| held.id.as_deref()).filter(|id| !containers.contains(id));
+        let removed = stream::iter(unused).map(|id| docker.remove_owned(project, id)).buffer_unordered(self.bound.get()).filter_map(async |removed| removed.err()).collect::<Vec<_>>().await;
+        DeploymentError::all(removed.into_iter().map(DeploymentError::from))?;
+        let (known, needed) = (images(&earlier, name), images(&kept, name));
+        let pruned = docker.prune_images(&NAMESPACE.key(WorkloadLabel::Build), (&known, &needed), self.host.started, self.bound).await?;
+        tracing::info!(machine = %name, images = pruned.len(), "removed what no release needs");
         Ok(())
     }
 

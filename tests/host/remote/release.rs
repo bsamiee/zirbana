@@ -506,6 +506,24 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         let returned: Report = read(&succeeded(returned)?)?;
         let serving = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
         assert_eq!((returned.release.fingerprint, serving.as_deref()), (applied.release.fingerprint, Some(page.as_bytes())), "the rollback serves the first page from the image it kept");
+
+        fs_err::write(&page_file, page.to_uppercase())?;
+        assert_eq!(apply().await?.failures, Vec::<Value>::new());
+        let held = trial.workloads().await?;
+        let counted = [RUNNING, EXITED].map(|state| held.values().filter(|workload| workload.state == state).count());
+        assert_eq!((counted, held.len()), ([2, 2], 4), "the machine holds the running release and the one it replaced alone");
+        let earlier = changed.release.revision.id.to_string();
+        let older = timeout(WITHIN, trial.command(&trial.author, &["rollback", trial.environment.as_ref(), "--to", &earlier, "--apply", "--json"]).output()).await??;
+        let printed = String::from_utf8_lossy(&older.stdout);
+        let named = printed.contains("app:web") && printed.contains("the definition names no `registry`");
+        assert_eq!((older.status.success(), named), (is_published, !is_published), "{printed} {}", String::from_utf8_lossy(&older.stderr));
+        let shown = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let want = if is_published { next } else { page.to_uppercase() };
+        assert_eq!(
+            (shown.as_deref(), is_published || trial.workloads().await? == held),
+            (Some(want.as_bytes()), true),
+            "an older release needs its image from the registry, and without one nothing changes"
+        );
         fs_err::write(&page_file, &page)?;
         if let Some(repository) = &repository {
             let place = Reference::with_tag(repository.registry().to_owned(), format!("{}-moved", repository.repository()), String::new());

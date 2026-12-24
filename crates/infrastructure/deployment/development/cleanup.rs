@@ -112,7 +112,9 @@ pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
 async fn expire(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let (identity, deadlines) = (home_identity(home)?, home.path(Location::Directory(Directory::Deadlines)));
     let expired = docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before: now - CLEANUP_INTERVAL, bound }).await;
-    let images = docker.prune_images(&NAMESPACE.key(WorkloadLabel::Build), &[], now - RETENTION, bound).await;
+    let label = NAMESPACE.key(WorkloadLabel::Build);
+    let pruning = matches!(home, EngineHome::User(_)).then(|| docker.prune_images(&label, (&[], &[]), now - RETENTION, bound));
+    let images = OptionFuture::from(pruning).await.transpose();
     DeploymentError::all(expired.err().into_iter().chain(images.err()).map(DeploymentError::from))
 }
 

@@ -198,10 +198,13 @@ impl Docker {
         Ok(self.api().tag_image(held, Some(target)).await?)
     }
 
-    pub async fn prune_images(&self, label: &str, keep: &[Digest], oldest: Timestamp, bound: NonZero<usize>) -> Result<Vec<Digest>, NEVec<DockerError>> {
-        let options = ListImagesOptions { filters: Some([("label".to_owned(), vec![label.to_owned()])].into()), ..ListImagesOptions::default() };
-        let summaries = self.api().list_images(Some(options)).await.map_err(DockerError::from)?;
-        let removing = stream::iter(summaries.into_iter().map(|summary| summary.id).unique()).map(async |listed| {
+    pub async fn prune_images(&self, label: &str, (known, keep): (&[Digest], &[Digest]), oldest: Timestamp, bound: NonZero<usize>) -> Result<Vec<Digest>, NEVec<DockerError>> {
+        let summaries = self.api().list_images(None::<ListImagesOptions>).await.map_err(DockerError::from)?;
+        let candidates = summaries.into_iter().filter(|summary| {
+            let digests = summary.repo_digests.iter().filter_map(|name| name.rsplit_once('@')).map(|(_, digest)| digest).chain([summary.id.as_str()]);
+            summary.labels.contains_key(label) || digests.into_iter().any(|digest| digest.parse::<Digest>().is_ok_and(|digest| known.contains(&digest)))
+        });
+        let removing = stream::iter(candidates.map(|summary| summary.id).unique()).map(async |listed| {
             let held = self.image(&listed, None).await?.filter(|held| held.tagged.is_none_or(|tagged| tagged < oldest) && !keep.iter().any(|digest| held.has_digest(digest)));
             let Some(Image { id, names, .. }) = held else { return Ok(None) };
             let names = if names.is_empty() { vec![id.to_string()] } else { names };

@@ -238,6 +238,7 @@ pub enum Recovery {
     VerifyBackup,
     InspectState,
     RepairState,
+    SettleRequest,
 }
 
 impl DeploymentError {
@@ -260,7 +261,8 @@ impl DeploymentError {
         self.leaves().find_map(|leaf| match leaf {
             Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::Unlock, Some(environment.as_str()))),
             Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
-            Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open | Fault::Unresolved(_), .. }) => Some((Recovery::RepairState, None)),
+            Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
+            Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) => Some((Recovery::SettleRequest, None)),
             Self::Retirement(error) => match error.as_ref() {
                 retirement::RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
                 retirement::RemovalError::Drift | retirement::RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
