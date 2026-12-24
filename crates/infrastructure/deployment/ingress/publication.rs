@@ -289,7 +289,7 @@ pub(crate) fn recreated(operation: &Operation, project: &Project, owner: &Name, 
     if publication.release.backends.is_empty() {
         return Ok(false);
     }
-    let containers = |name: &Name| inventory.machines.get(name)?.host.as_ref()?.containers.as_ref();
+    let containers = |name: &Name| inventory.machines.get(name)?.host.as_ref()?.containers();
     let proxy_changed = containers(owner).is_some_and(|containers| containers.get(&proxy_name(project)).map(|held| &held.id) != Some(&publication.proxy));
     let backend_changed = publication.release.backends.iter().any(|(address, backend)| {
         containers(&backend.machine).is_some_and(|containers| {

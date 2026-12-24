@@ -350,12 +350,12 @@ fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZe
     });
     let overrides = environment.and_then(|environment| environment.settings.iter().find(|set| set.app == app.id));
     let settings = app.settings.iter().map(|(key, setting)| {
-        let source = match setting {
+        let origin = match setting {
             zirbana::app::Setting::Secret {} => SettingSource::Input(app_variable(&app.id, key)),
             zirbana::app::Setting::Plain(_) if overrides.is_some_and(|set| set.values.contains_key(key)) => SettingSource::Environment,
             zirbana::app::Setting::Plain(_) => SettingSource::Declaration,
         };
-        (VariableName::from(key), source)
+        (VariableName::from(key), origin)
     });
     let processes = runs.into_iter().map(|run| {
         let (entry, unavailable) = run.command(&app.source).map_or_else(|error| (None, Some(error)), |entry| (entry, None));

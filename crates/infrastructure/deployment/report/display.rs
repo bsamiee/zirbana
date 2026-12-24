@@ -109,8 +109,8 @@ impl fmt::Display for Process {
             ("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())),
             ("cpus", cpus.map(|count| count.to_string())),
             ("gpus", gpus.map(|count| count.to_string())),
-            ("port", port.map(|port| port.to_string())),
-            ("loopback port", published.map(|port| port.to_string())),
+            ("port", port.map(|inside| inside.to_string())),
+            ("loopback port", published.map(|bound| bound.to_string())),
         ];
         write!(f, "{} ({keep})", stated(limits))
     }

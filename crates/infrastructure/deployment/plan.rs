@@ -46,7 +46,7 @@ use crate::development::cleanup::{self, Installation};
 use crate::development::guest;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run, SYSTEM, processors};
-use crate::inventory::{inputs, inventory};
+use crate::inventory::{Failure, inputs, inventory};
 use crate::machines::daemons::{find_programs, manager, refusals, resolve_programs, service, service_prefix};
 use crate::network::Topology;
 use crate::ownership::{checkout, home_identity, project};
@@ -281,32 +281,30 @@ async fn observe<'project>(
         crate::remote::access(document, named, host, &held, &accounts, &named.machines, bound),
         SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );
-    inventory.failures.extend(schema_failures.into_iter().map(|error| std::error::Report::new(error).to_string()));
-    inventory.failures.extend(named.machines.iter().filter(|machine| !machine.uses_ssh()).map(|machine| format!("{} requires an existing server or an explicit provisioning request", machine.id)));
-    inventory.failures.extend(placement.resources.instances.iter().filter_map(crate::hosted::unsupported));
+    for error in schema_failures {
+        inventory.settle::<()>("schema inputs", Err(error));
+    }
+    inventory.failures.extend(
+        named.machines.iter().filter(|machine| !machine.uses_ssh()).map(|machine| Failure::Unsupported(format!("{} requires an existing server or an explicit provisioning request", machine.id))),
+    );
+    inventory.failures.extend(placement.resources.instances.iter().filter_map(crate::hosted::unsupported).map(Failure::Unsupported));
     if named.scheduling == zirbana::environment::Scheduling::Cluster {
-        inventory.failures.push("K3s deployment is unavailable".into());
+        inventory.failures.push(Failure::Unsupported("K3s deployment is unavailable".to_owned()));
     }
     let mut images = HashMap::with_capacity(discovered.len());
     for (reference, answer) in discovered.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()) {
-        match answer {
-            Ok(observed) => {
-                inventory.platforms.insert(reference.whole(), observed.linux_architectures());
-                images.insert(reference.clone(), observed.image);
-            }
-            Err(error) => inventory.failures.push(std::error::Report::new(error).to_string()),
+        if let Some(observed) = inventory.settle(format_args!("image {reference}"), answer) {
+            inventory.platforms.insert(reference.whole(), observed.linux_architectures());
+            images.insert(reference.clone(), observed.image);
         }
     }
-    let (reached, state) = match reached {
-        Ok((connections, state)) => (connections, Some(state)),
-        Err(failure) => {
-            inventory.failures.push(format!("environment state: {}", std::error::Report::new(failure)));
-            (BTreeMap::new(), None)
-        }
-    };
+    let (reached, state) = inventory.settle("environment state", reached).unzip();
+    let reached = reached.unwrap_or_default();
     if let Some(state) = &state {
-        let versions = placement.resources.instances.iter_mut().filter_map(|instance| crate::hosted::select_version(instance, &inventory.databases, state).err());
-        inventory.failures.extend(versions.map(|error| std::error::Report::new(error).to_string()));
+        for instance in &mut placement.resources.instances {
+            let selected = crate::hosted::select_version(instance, &inventory.databases, state);
+            inventory.settle(instance.name(), selected);
+        }
     }
     let project = project(&document.backend, named.id.name());
     let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
@@ -320,32 +318,12 @@ async fn observe<'project>(
         },
         topology.observe(state.as_ref(), named.public_ingress(&placement.routes), bound),
     );
-    inventory.connectivity = networks
-        .into_iter()
-        .filter_map(|(name, result)| match result {
-            Ok(network) => Some((name, network)),
-            Err(error) => {
-                inventory.failures.push(format!("network {name}: {}", std::error::Report::new(error)));
-                None
-            }
-        })
-        .collect();
-    inventory.assets = assets
-        .into_iter()
-        .filter_map(|(key, found)| match found {
-            Ok(resource) => Some((key, resource)),
-            Err(error) => {
-                inventory.failures.push(format!("{key}: {}", std::error::Report::new(error)));
-                None
-            }
-        })
-        .collect();
+    inventory.connectivity = networks.into_iter().filter_map(|(name, result)| inventory.settle(format_args!("network {name}"), result).map(|network| (name, network))).collect();
+    inventory.assets = assets.into_iter().filter_map(|(key, found)| inventory.settle(&key, found).map(|resource| (key, resource))).collect();
     let apps = apps.into_iter().map(|(id, image)| (id, image.whole())).collect();
     let assigned = inventory.assign(&placement, document, named, &apps, state.as_ref().map(|state| &state.contents.volumes), deadline).await;
     if let Some(accepted) = &assigned {
-        if let Err(error) = crate::ingress::preflight(named, accepted) {
-            inventory.failures.push(std::error::Report::new(error).to_string());
-        }
+        inventory.settle("ingress", crate::ingress::preflight(named, accepted));
         if let Some(state) = &state {
             inventory.rollout(&project, accepted, &named.postgres, &machines, state, bound).await;
             let managed = accepted.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
@@ -360,33 +338,16 @@ async fn observe<'project>(
                 .buffered(bound.get())
                 .collect::<Vec<_>>()
                 .await;
-            for (name, change) in observed {
-                match change {
-                    Ok(change) => drop(inventory.managed.insert(name.clone(), change)),
-                    Err(error) => inventory.failures.push(std::error::Report::new(error).to_string()),
-                }
-            }
+            inventory.managed = observed.into_iter().filter_map(|(name, change)| inventory.settle(name, change).map(|change| (name.clone(), change))).collect();
         }
     }
     if let Some(state) = &state {
         let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect();
-        match crate::retirement::resources::undeclared(state, named, &hosted, &accounts, &project).await {
-            Ok(undeclared) => inventory.undeclared = undeclared,
-            Err(error) => inventory.failures.push(std::error::Report::new(error).to_string()),
-        }
+        inventory.undeclared = inventory.settle("undeclared resources", crate::retirement::resources::undeclared(state, named, &hosted, &accounts, &project).await).unwrap_or_default();
     }
-    let basis = state.as_ref().and_then(|state| match state.basis() {
-        Ok(basis) => Some(basis),
-        Err(error) => {
-            inventory.failures.push(format!("environment state basis: {}", std::error::Report::new(error)));
-            None
-        }
-    });
+    let basis = state.as_ref().and_then(|state| inventory.settle("environment state basis", state.basis()));
     let input = match &assigned {
-        Some(accepted) if !inventory.partial() => crate::release::capture(document, host, &accepted.processes, bound).await.unwrap_or_else(|error| {
-            inventory.failures.push(std::error::Report::new(error).to_string());
-            None
-        }),
+        Some(accepted) if !inventory.partial() => inventory.settle("source tree", crate::release::capture(document, host, &accepted.processes, bound).await).flatten(),
         _ => None,
     };
     let observed = images.values();

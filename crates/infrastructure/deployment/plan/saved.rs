@@ -22,7 +22,7 @@ use zirbana_state::journal::{NativeReceipt, OperationOutcome, OperationTarget};
 use super::{Deployment, Proposal, Review, environment, observe};
 use crate::application::container::process_name;
 use crate::host::{Host, Run, processors};
-use crate::inventory::ssh::{Docker, current};
+use crate::inventory::ssh::current;
 use crate::ownership::{project, unit};
 use crate::record::Deployed;
 use crate::report::{Plan, Process, Schema, Supplier};
@@ -102,8 +102,8 @@ impl Executable {
             .iter()
             .map(|(name, machine)| {
                 let observation = machine.host.as_ref()?;
-                let Docker::Available { id: Some(engine), .. } = &observation.docker else { return None };
-                let observed = observation.containers.as_ref()?;
+                let engine = observation.engine()?.to_owned();
+                let observed = observation.containers()?;
                 let units = machine
                     .services
                     .keys()
@@ -114,10 +114,10 @@ impl Executable {
                         Some((unit, id))
                     })
                     .collect::<Option<_>>()?;
-                let containers = observed.iter().filter(|(_, container)| container.application).map(|(unit, container)| (unit.clone(), container.id.clone())).collect();
+                let containers = observed.iter().filter(|(_, container)| container.process.is_some()).map(|(unit, container)| (unit.clone(), container.id.clone())).collect();
                 let services = machine.services.iter().map(|(id, service)| (id.clone(), Service { image: service.image.clone(), volume: service.volume.clone(), created: service.created })).collect();
                 let key = deployment.machines.get(name)?.host_key().to_openssh().ok()?;
-                Some((name.clone(), Machine { host: key, engine: engine.clone(), containers, services, units }))
+                Some((name.clone(), Machine { host: key, engine, containers, services, units }))
             })
             .collect::<Option<BTreeMap<_, _>>>();
         let Some(machines) = machines else { return Ok(None) };
@@ -222,10 +222,8 @@ impl Executable {
                     return Err(self.stale(format_args!("the image or data volume of {id} on {name} changed")));
                 }
             }
-            let observed = plan
-                .inventory()
-                .and_then(|inventory| inventory.machines.get(name)?.host.as_ref()?.containers.as_ref())
-                .ok_or_else(|| self.stale(format_args!("containers on {name} are unobserved")))?;
+            let observed =
+                plan.inventory().and_then(|inventory| inventory.machines.get(name)?.host.as_ref()?.containers()).ok_or_else(|| self.stale(format_args!("containers on {name} are unobserved")))?;
             if !resuming && reviewed.units != live.units {
                 return Err(self.stale(format_args!("the service containers on {name} changed")));
             }

@@ -1,8 +1,8 @@
-use core::net::IpAddr;
 use core::num::NonZero;
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
+use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
@@ -11,6 +11,7 @@ use jiff::Timestamp;
 use oci_spec::image::Arch;
 use secrecy::ExposeSecret;
 use serde::Serialize;
+use serde_with::serde_as;
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
 use zirbana::hosting::{HostedService, ServiceKind};
@@ -34,9 +35,11 @@ use crate::accounts::requirements::{Scope, input_variables, required, unheld};
 use crate::accounts::{AccountError, Accounts, AssetDetails, Secrets};
 use crate::host::Host;
 use crate::remote::server::Access;
+use crate::report::outcomes::ErrorReport;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
+#[serde_as]
 #[derive(Debug, Default, Serialize)]
 pub struct Inventory {
     pub machines: BTreeMap<Name, Machine>,
@@ -55,13 +58,23 @@ pub struct Inventory {
     pub zones: Vec<zirbana_dns::zones::Zone>,
     pub overlay: Option<String>,
     pub peers: Vec<Peer>,
+    #[serde_as(as = "Option<ErrorReport>")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unscheduled: Option<String>,
+    pub unscheduled: Option<DeploymentError>,
     #[serde(rename = "quotaDiagnostics", skip_serializing_if = "Vec::is_empty")]
     quota_diagnostics: Vec<String>,
-    pub failures: Vec<String>,
+    #[serde_as(as = "Vec<ErrorReport>")]
+    pub failures: Vec<Failure>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub undeclared: Vec<OperationTarget>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Failure {
+    #[error("{subject}")]
+    Unread { subject: String, source: DeploymentError },
+    #[error("{_0}")]
+    Unsupported(String),
 }
 
 #[derive(Debug, Serialize)]
@@ -72,14 +85,15 @@ pub struct BucketEvidence {
     pub bucket: BucketState,
 }
 
+#[serde_as]
 #[derive(Debug, Serialize)]
 pub struct Machine {
     pub capacity: String,
     pub requested: Demand,
-    pub constraints: Vec<String>,
     pub observed: Option<Offer>,
+    #[serde_as(as = "Option<ErrorReport>")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub catalog_error: Option<String>,
+    pub catalog_error: Option<Arc<AccountError>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<machines::Machine>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,29 +137,18 @@ impl fmt::Display for Inventory {
         self.managed.iter().try_for_each(|(name, operation)| writeln!(f, "database {name} {operation}"))?;
         self.machines.iter().try_for_each(|(name, machine)| {
             write!(f, "machine {name}: {}", machine.capacity)?;
-            if let Some(offering) = &machine.observed {
-                write!(f, ", {offering}")?;
-            }
-            if let Some(error) = &machine.catalog_error {
-                write!(f, ", catalog unavailable ({error})")?;
-            }
-            if let Some(server) = &machine.server {
-                write!(f, ", server {server}")?;
-            }
-            if let Some(provision) = &machine.provision {
-                write!(f, ", {provision}")?;
-            }
-            if let Some(host) = &machine.host {
-                write!(f, ", {host}")?;
-            }
+            machine.observed.iter().try_for_each(|offering| write!(f, ", {offering}"))?;
+            machine.catalog_error.iter().try_for_each(|error| write!(f, ", catalog unavailable ({error})"))?;
+            machine.server.iter().try_for_each(|server| write!(f, ", server {server}"))?;
+            machine.provision.iter().try_for_each(|provision| write!(f, ", {provision}"))?;
+            machine.host.iter().try_for_each(|host| write!(f, ", {host}"))?;
             let Demand { replicas, containers, services, daemons, cpus, memory_bytes, gpus, unspecified_cpu, unspecified_memory } = machine.requested;
             writeln!(
                 f,
                 "\n  {replicas} process replicas, {containers} containers, {services} services, {daemons} daemons \
                 request {cpus} CPUs, {memory_bytes} bytes, {gpus} GPUs ({unspecified_cpu} CPU and {unspecified_memory} memory limits unset)"
             )?;
-            machine.services.iter().try_for_each(|(instance, change)| writeln!(f, "  service {instance} {change}"))?;
-            machine.constraints.iter().try_for_each(|reason| writeln!(f, "  cannot place: {reason}"))
+            machine.services.iter().try_for_each(|(instance, change)| writeln!(f, "  service {instance} {change}"))
         })?;
         for (asset, resource) in &self.assets {
             match resource {
@@ -172,7 +175,8 @@ impl fmt::Display for Inventory {
         })?;
         self.undeclared.iter().try_for_each(|target| writeln!(f, "undeclared: {target} left the definition and stays"))?;
         self.quota_diagnostics.iter().try_for_each(|error| writeln!(f, "quota: {error}"))?;
-        self.unscheduled.iter().chain(&self.failures).try_for_each(|error| writeln!(f, "unresolved: {error}"))?;
+        self.unscheduled.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
+        self.failures.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
         self.missing.iter().try_for_each(|item| writeln!(f, "missing: {item}"))
     }
 }
@@ -234,14 +238,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     let at = Timestamp::now();
     let capacities = stream::iter(requests).map(async |capacity| (capacity, accounts.offer(capacity, at).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
     let authorities = iter::chain(named.zone.iter(), named.routes.iter().filter_map(|route| route.zone.as_ref())).collect::<BTreeSet<_>>();
-    let dns = stream::iter(authorities)
-        .map(async |zone| match accounts.zone_client(zone).await {
-            Err(AccountError::MissingCredential { .. }) => None,
-            answer => Some(answer.map(|client| client.zone().clone()).map_err(|error| format!("{}: {error}", zone.id()))),
-        })
-        .buffered(bound.get())
-        .filter_map(core::future::ready)
-        .collect::<Vec<_>>();
+    let dns = stream::iter(authorities).map(async |zone| (zone.id(), accounts.zone_client(zone).await.map(|client| client.zone().clone()))).buffered(bound.get()).collect::<Vec<_>>();
     let overlay = document.network.as_ref();
     let access = OptionFuture::from(overlay.map(async |network| Ok::<_, AccountError>(accounts.mesh_peers(network)?.list().await?)));
     let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
@@ -283,62 +280,53 @@ pub(crate) async fn inventory<Machines, Processes>(
         })
         .buffered(bound.get())
         .collect::<Vec<_>>();
-    let (capacities, answers, access, catalogs, objects) = tokio::join!(capacities, dns, access, catalogs, objects);
-    let machines = named
-        .machines
-        .iter()
-        .map(|machine| {
-            let (observed, catalog_error) = match (!skips_catalog(machine)).then(|| capacities.get(&machine.capacity)).flatten() {
-                Some(Ok(offering)) => (offering.clone(), None),
-                None => (None, None),
-                Some(Err(error)) => (None, Some(error.to_string())),
-            };
-            let capacity = machine.capacity.to_string();
-            (
-                machine.id.name().clone(),
-                Machine { capacity, requested: Demand::default(), constraints: Vec::new(), observed, catalog_error, server: None, provision: None, host: None, services: BTreeMap::new() },
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    let (zones, mut failures): (Vec<_>, Vec<_>) = answers.into_iter().partition_result();
-    let mut databases = BTreeMap::new();
-    for (names, observation) in catalogs {
-        match observation {
-            Ok(Some(offer)) => databases.extend(names.into_iter().map(|name| (name, offer.clone()))),
-            Ok(None) | Err(AccountError::MissingCredential { .. }) => {}
-            Err(error) => failures.push(format!("{}: {error}", names.iter().format(", "))),
-        }
+    let (capacities, dns, access, catalogs, objects) = tokio::join!(capacities, dns, access, catalogs, objects);
+    let capacities = capacities.into_iter().map(|(capacity, offer)| (capacity, offer.map_err(Arc::new))).collect::<BTreeMap<_, _>>();
+    let machines = named.machines.iter().map(|machine| {
+        let (observed, catalog_error) = match capacities.get(&machine.capacity).filter(|_| !skips_catalog(machine)) {
+            Some(Ok(offering)) => (offering.clone(), None),
+            Some(Err(error)) => (None, Some(Arc::clone(error))),
+            None => (None, None),
+        };
+        let capacity = machine.capacity.to_string();
+        (machine.id.name().clone(), Machine { capacity, requested: Demand::default(), observed, catalog_error, server: None, provision: None, host: None, services: BTreeMap::new() })
+    });
+    let mut inventory = Inventory { machines: machines.collect(), missing, networks: named.networks.clone(), overlay: overlay.map(ToString::to_string), ..Inventory::default() };
+    inventory.zones = dns.into_iter().filter_map(|(zone, answer)| inventory.settle(zone, credentialed(answer))?).collect();
+    for (names, offer) in catalogs {
+        let offer = inventory.settle(names.iter().format(", "), credentialed(offer)).flatten().flatten();
+        inventory.databases.extend(names.into_iter().filter_map(|name| Some((name, offer.clone()?))));
     }
-    let (buckets, buckets_unread): (Vec<_>, Vec<_>) = objects
-        .into_iter()
-        .filter_map(|((offering, name), observation)| match observation {
-            Ok(Some(bucket)) => Some(Ok(BucketEvidence { offering: offering.clone(), name: name.clone(), bucket })),
-            Ok(None) | Err(DeploymentError::Account(AccountError::MissingCredential { .. })) => None,
-            Err(error) => Some(Err(format!("bucket {name} in {offering}: {}", Report::new(error)))),
-        })
-        .partition_result();
-    failures.extend(buckets_unread);
-    let peers = match access {
-        Some(Ok(peers)) => {
-            let candidates = peers.into_iter().filter(|peer| machines.contains_key(peer.name.as_str())).collect::<Vec<_>>();
-            let counts = candidates.iter().map(|peer| peer.name.as_str()).counts();
-            failures.extend(machines.keys().filter_map(|machine| match counts.get(machine.as_ref()).copied().unwrap_or_default() {
-                1 => None,
-                0 => Some(format!("no private-network peer named {machine}")),
-                count => Some(format!("{count} private-network peers named {machine}. A name alone cannot identify the machine")),
-            }));
-            candidates
-        }
-        Some(Err(AccountError::MissingCredential { .. })) | None => Vec::new(),
-        Some(Err(error)) => {
-            failures.push(error.to_string());
-            Vec::new()
-        }
-    };
-    Inventory { machines, databases, buckets, missing, networks: named.networks.clone(), zones, overlay: overlay.map(ToString::to_string), peers, failures, ..Inventory::default() }
+    let observed = objects.into_iter().filter_map(|((offering, name), bucket)| {
+        let bucket = inventory.settle(format_args!("bucket {name} in {offering}"), credentialed(bucket))???;
+        Some(BucketEvidence { offering: offering.clone(), name: name.clone(), bucket })
+    });
+    inventory.buckets = observed.collect();
+    if let Some(Some(Some(mut peers))) = inventory.settle("private network", credentialed(access.transpose())) {
+        peers.retain(|peer| inventory.machines.contains_key(peer.name.as_str()));
+        let counts = peers.iter().map(|peer| peer.name.as_str()).counts();
+        inventory.failures.extend(inventory.machines.keys().filter_map(|machine| match counts.get(machine.as_ref()).copied().unwrap_or_default() {
+            1 => None,
+            0 => Some(Failure::Unsupported(format!("no private-network peer named {machine}"))),
+            count => Some(Failure::Unsupported(format!("{count} private-network peers named {machine}. A name alone cannot identify the machine"))),
+        }));
+        inventory.peers = peers.into_iter().collect();
+    }
+    inventory
+}
+
+fn credentialed<T>(answer: Result<T, impl Into<DeploymentError>>) -> Result<Option<T>, DeploymentError> {
+    match answer.map_err(Into::into) {
+        Err(DeploymentError::Account(AccountError::MissingCredential { .. })) => Ok(None),
+        answer => answer.map(Some),
+    }
 }
 
 impl Inventory {
+    pub(crate) fn settle<T>(&mut self, subject: impl fmt::Display, reading: Result<T, impl Into<DeploymentError>>) -> Option<T> {
+        reading.map_err(|source| self.failures.push(Failure::Unread { subject: subject.to_string(), source: source.into() })).ok()
+    }
+
     pub(crate) async fn observe_machines(
         &mut self,
         reached: BTreeMap<Name, Result<Access, DeploymentError>>,
@@ -376,29 +364,14 @@ impl Inventory {
             .buffered(bound.get());
         let mut seen = core::pin::pin!(seen);
         while let Some((name, observed)) = seen.next().await {
-            match (self.machines.get_mut(&name), observed) {
-                (Some(machine), Ok((instance, connection, provision, evidence))) => {
-                    machine.server = instance;
-                    machine.provision = provision;
-                    machine.constraints.extend(
-                        (provision == Some(Provision::Allocate) && machine.observed.as_ref().is_some_and(Offer::is_unavailable))
-                            .then(|| "the provider reports no available location for this allocation".to_owned()),
-                    );
-                    match evidence {
-                        Some(Ok(host)) => machine.host = Some(host),
-                        Some(Err(error)) => self.failures.push(format!("{name}: {}", Report::new(error))),
-                        None => {}
-                    }
-                    match connection {
-                        Ok(Some(connection)) => {
-                            machines.insert(name, connection);
-                        }
-                        Err(error) => self.failures.push(format!("{name}: {}", Report::new(error))),
-                        Ok(None) => {}
-                    }
-                }
-                (_, Err(error)) => self.failures.push(format!("{name}: {}", Report::new(error))),
-                (None, Ok(_)) => {}
+            let Some((server, connection, provision, evidence)) = self.settle(&name, observed) else { continue };
+            let host = self.settle(&name, evidence.transpose()).flatten();
+            let connection = self.settle(&name, connection).flatten();
+            if let Some(machine) = self.machines.get_mut(&name) {
+                let unavailable = provision == Some(Provision::Allocate) && machine.observed.as_ref().is_some_and(Offer::is_unavailable);
+                self.failures.extend(unavailable.then(|| Failure::Unsupported(format!("{name}: the provider reports no available location for this allocation"))));
+                (machine.server, machine.provision, machine.host) = (server, provision, host);
+                machines.extend(connection.map(|connection| (name, connection)));
             }
         }
         machines
@@ -420,23 +393,10 @@ impl Inventory {
             || self.databases.values().any(|offer| !offer.warnings.is_empty())
             || self.buckets.iter().any(|evidence| !evidence.bucket.unresolved.is_empty())
             || self.machines.values().any(|machine| {
-                !machine.constraints.is_empty()
-                    || (machine.server.is_none() || machine.provision == Some(Provision::Resize))
-                        && (machine.catalog_error.is_some() || machine.observed.as_ref().is_some_and(|offer| !offer.warnings.is_empty()))
+                (machine.server.is_none() || machine.provision == Some(Provision::Resize))
+                    && (machine.catalog_error.is_some() || machine.observed.as_ref().is_some_and(|offer| !offer.warnings.is_empty()))
             })
     }
-}
-
-pub(crate) fn overlay_addresses<'peers>(addresses: &BTreeMap<Name, BTreeSet<IpAddr>>, peers: impl IntoIterator<Item = &'peers Peer>) -> BTreeMap<Name, BTreeSet<IpAddr>> {
-    let peers = peers.into_iter().into_group_map_by(|peer| peer.name.as_str());
-    addresses
-        .iter()
-        .filter_map(|(name, addresses)| {
-            let peer = peers.get(name.as_ref())?.iter().copied().exactly_one().ok()?;
-            let shared = (peer.connected != Some(false)).then(|| addresses.intersection(&peer.addresses).copied().collect::<BTreeSet<_>>())?;
-            (!shared.is_empty()).then_some((name.clone(), shared))
-        })
-        .collect()
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

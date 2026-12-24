@@ -101,7 +101,7 @@ impl From<&ContainerInspectResponse> for ObservedContainer {
             Some(SocketAddr::new(binding.host_ip.as_deref()?.parse().ok()?, port.get()))
         };
         let ports = published.into_iter().flatten().map(|(port, bindings)| (port.clone(), bindings.iter().flatten().filter_map(address).collect::<Vec<_>>()));
-        let ended = |state: &&ContainerState| matches!(state.status, Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED));
+        let ended = |held: &&ContainerState| matches!(held.status, Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED));
         Self {
             status: state.and_then(|state| state.status).filter(|status| *status != ContainerStateStatusEnum::EMPTY),
             health: state.and_then(|state| state.health.as_ref()?.status).filter(|health| *health != HealthStatusEnum::EMPTY),
