@@ -2,13 +2,12 @@ use async_trait::async_trait;
 use aws_sdk_ec2::types::{DomainType, ResourceType};
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission};
 
 use super::{Address, AddressFamily, AddressProvider};
 use crate::disks::Attachment;
 use crate::machines::Instance;
 use crate::machines::aws::{Effect, PROVIDER, Region, once, owner_tags, refused, selection, tagged_owner, unique};
-use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

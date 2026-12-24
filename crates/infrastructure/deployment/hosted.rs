@@ -16,8 +16,7 @@ use uuid::Uuid;
 use zirbana::hosting::HostedService;
 use zirbana::names::Name;
 use zirbana::provider::digitalocean::Postgres;
-use zirbana_accounts::Progress;
-use zirbana_compute::Lookup;
+use zirbana_accounts::{Lookup, Progress};
 use zirbana_managed_databases::offers::Offer;
 use zirbana_managed_databases::servers::digitalocean::{PoolSpec, Servers, matches_resize_source};
 use zirbana_managed_databases::servers::{Endpoint, Engine, Server, ServerSpec};
@@ -190,10 +189,13 @@ impl Change {
             _ => None,
         });
         match requested {
-            Some((owner, extension)) => Err(refuse(instance.name(), format!(
-                "the DigitalOcean offer does not establish whether PostgreSQL {} supplies `{extension}` for {owner}. Use a server with a known extension catalog before ordering",
-                self.intent.configuration.major,
-            ))),
+            Some((owner, extension)) => Err(refuse(
+                instance.name(),
+                format!(
+                    "the DigitalOcean offer does not establish whether PostgreSQL {} supplies `{extension}` for {owner}. Use a server with a known extension catalog before ordering",
+                    self.intent.configuration.major,
+                ),
+            )),
             None => Ok(()),
         }
     }

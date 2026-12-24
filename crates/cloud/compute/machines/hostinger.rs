@@ -12,12 +12,12 @@ use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::hostinger::Client;
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, Progress, Provider, ProviderError};
 
 use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, PowerState, Receipt};
 use crate::hardware::Hardware;
 use crate::offers::{self, Offer};
-use crate::resource::{Lookup, Observation, Scope};
+use crate::resource::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 

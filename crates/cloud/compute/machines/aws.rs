@@ -21,14 +21,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::aws::{account_id, read_error, write_error};
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, Progress, Provider, ProviderError};
 
 use super::{CreateRequest, DiskDisposition, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkInterface, PowerState, Receipt};
 use crate::cloud_init::user_data;
 use crate::disks::Disk;
 use crate::hardware::{Hardware, architecture};
 use crate::offers::{self, Offer};
-use crate::resource::{Lookup, Observation, Scope};
+use crate::resource::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 

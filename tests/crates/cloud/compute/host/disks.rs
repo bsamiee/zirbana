@@ -1,7 +1,7 @@
 use core::num::NonZero;
 
 use uuid::Uuid;
-use zirbana_compute::Lookup;
+use zirbana_accounts::Lookup;
 use zirbana_compute::machines::MachineIdentity;
 
 use crate::cloud::{Cloud, GIBIBYTE, Outcome, finished};

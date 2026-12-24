@@ -6,11 +6,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::ProviderError;
+use zirbana_accounts::{Identity, Lookup, Observation, ProviderError, Submission};
 
 use super::{PROVIDER, Project, name_of, owner, refused};
 use crate::machines::{MachineIdentity, PowerState};
-use crate::resource::{Identity, Lookup, Observation, Submission};
+use crate::resource::remove;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -76,7 +76,7 @@ impl Project {
         self.identified(machine).await?;
         let id = &snapshot.identity.id;
         let found = self.instance_snapshot(machine, id).await?.map(|native| native.describe(machine));
-        snapshot.remove(PROVIDER, found, async |_| self.client.submit(Method::DELETE, &["instances", machine.id, "snapshots", id], None, None::<&Value>).await).await
+        remove(snapshot, PROVIDER, found, async |_| self.client.submit(Method::DELETE, &["instances", machine.id, "snapshots", id], None, None::<&Value>).await).await
     }
 
     pub(crate) async fn recorded_snapshot(&self, machine: MachineIdentity<'_>, snapshot: &Identity) -> Result<bool, ProviderError> {

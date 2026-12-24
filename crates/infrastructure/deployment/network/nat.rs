@@ -36,9 +36,9 @@ impl<'desired> Gateway<'desired> {
         Ok(Some(Self { api, name: name(topology, network, subnet.cidr), network, subnet, desired }))
     }
 
-    async fn read(&self, known: Option<zirbana_compute::Lookup<'_>>) -> Result<Option<NatGateway>, ProviderError> {
+    async fn read(&self, known: Option<zirbana_accounts::Lookup<'_>>) -> Result<Option<NatGateway>, ProviderError> {
         let id = self.desired.existing.as_deref().or(match known {
-            Some(zirbana_compute::Lookup::Id(id)) => Some(id),
+            Some(zirbana_accounts::Lookup::Id(id)) => Some(id),
             _ => None,
         });
         self.api.read(id.map_or(Lookup::Owner(&self.name), Lookup::Id)).await
@@ -49,7 +49,7 @@ impl<'desired> Gateway<'desired> {
         let placement = self.placement(run.state(), parent)?;
         let is_placed = |found: &NatGateway| self.spec(&placement, Some(found)).is_ok_and(|spec| found.matches(&NatSpec { size: found.size, ..spec }));
         let acquisition = if self.desired.existing.is_some() { OperationAction::Adopt } else { OperationAction::Create };
-        let read = async |known: Option<zirbana_compute::Lookup<'_>>| match self.read(known).await? {
+        let read = async |known: Option<zirbana_accounts::Lookup<'_>>| match self.read(known).await? {
             Some(found) if !matches!(found.state, NatState::Provisioning | NatState::Active) => Err(refused(&target, "is no longer provisioning or active")),
             found => Ok(found),
         };

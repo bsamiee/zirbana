@@ -8,11 +8,11 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, Progress, Provider, ProviderError, Submission, is_same};
 
 use crate::hardware::Hardware;
 use crate::offers::Offer;
-use crate::resource::{Lookup, Observation, Scope, Submission, claimable, is_same, recorded};
+use crate::resource::{Scope, claimable, recorded};
 
 // --- [MODULES] -------------------------------------------------------------------------
 

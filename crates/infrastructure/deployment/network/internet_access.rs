@@ -8,7 +8,7 @@ use serde::Serialize;
 use zirbana::names::Name;
 use zirbana::network::INTERNET;
 use zirbana::route::Ingress;
-use zirbana_compute::Observation;
+use zirbana_accounts::Observation;
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};

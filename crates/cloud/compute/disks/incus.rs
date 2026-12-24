@@ -11,12 +11,12 @@ use serde_json::{Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::incus::VersionedResource;
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Identity, Lookup, Observation, Operation, ProviderError, Submission};
 
 use super::{Attachment, Disk, DiskProvider};
 use crate::machines::incus::{OWNER_KEY, PROVIDER, Project, is_volume, name_of, owner, refused, volume};
 use crate::machines::{Instance, MachineIdentity};
-use crate::resource::{Identity, Lookup, Observation, Submission, recorded};
+use crate::resource::recorded;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

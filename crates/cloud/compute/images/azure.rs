@@ -4,12 +4,11 @@ use azure_core::http::poller::PollerStatus;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission};
 
 use super::ImageProvider;
 use crate::machines::Instance;
 use crate::machines::azure::{InstanceView, ResourceGroup, ResourceType, refused, tagged_owner};
-use crate::resource::{Lookup, Observation, Submission};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

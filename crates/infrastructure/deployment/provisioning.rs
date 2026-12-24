@@ -9,9 +9,8 @@ use serde_json::Value;
 use tokio::time::{Instant, sleep, timeout_at};
 use uuid::Uuid;
 use zirbana::reference::{Id, Kind};
-use zirbana_accounts::{Operation, Progress, ProviderError};
+use zirbana_accounts::{Identity, Lookup, Operation, Progress, ProviderError, Submission};
 use zirbana_compute::machines::Machine;
-use zirbana_compute::{Identity, Lookup, Submission};
 use zirbana_edge::Tunnel;
 use zirbana_managed_databases::servers::Server;
 use zirbana_state::environment::{Claim, Snapshot};
@@ -62,7 +61,7 @@ impl Resource for Server {
     fn identity(&self) -> Identity { Identity { id: self.id.clone(), immutable: self.immutable_id.clone().unwrap_or_else(|| self.id.clone()) } }
 }
 
-impl<T: Serialize> Resource for zirbana_compute::Observation<T> {
+impl<T: Serialize> Resource for zirbana_accounts::Observation<T> {
     fn identity(&self) -> Identity { self.identity.clone() }
 }
 

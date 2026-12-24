@@ -13,14 +13,14 @@ use serde_json::json;
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Client, network_tag};
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, Progress, Provider, ProviderError};
 
 use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, PowerState, Receipt};
 use crate::cloud_init::user_data;
 use crate::disks::Disk;
 use crate::hardware::Hardware;
 use crate::offers::{self, Offer};
-use crate::resource::{Lookup, Observation, Scope};
+use crate::resource::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 

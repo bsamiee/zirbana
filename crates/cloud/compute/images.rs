@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use uuid::Uuid;
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, Progress, Provider, ProviderError, Submission};
 
 use crate::machines::{Instance, MachineIdentity};
-use crate::resource::{Lookup, Observation, Scope, Submission, holder};
+use crate::resource::{Scope, holder, remove};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -52,6 +52,6 @@ impl Images {
 
     pub async fn delete(&self, image: &Observation<()>, request: Uuid) -> Result<Submission, ProviderError> {
         let current = self.read(Lookup::Id(&image.identity.id)).await?;
-        image.remove(self.provider(), current, async |found| self.0.delete(&found, request).await).await
+        remove(image, self.provider(), current, async |found| self.0.delete(&found, request).await).await
     }
 }

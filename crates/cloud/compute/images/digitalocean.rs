@@ -1,13 +1,12 @@
 use async_trait::async_trait;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission};
 
 use super::ImageProvider;
 use crate::disks::digitalocean::{Snapshot, Snapshots};
 use crate::machines::Instance;
 use crate::machines::digitalocean::{Region, unique};
-use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

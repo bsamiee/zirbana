@@ -10,12 +10,12 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::Location;
 use zirbana_accounts::google::optional;
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Identity, Lookup, Observation, Operation, ProviderError, Submission};
 
 use super::{Attachment, Disk, DiskProvider, gibibytes};
 use crate::machines::Instance;
 use crate::machines::google::{PROVIDER, Zone, found_as, labelled_owner, labels, name_of, owned, refused, submit};
-use crate::resource::{Identity, Lookup, Observation, Submission, recorded};
+use crate::resource::recorded;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

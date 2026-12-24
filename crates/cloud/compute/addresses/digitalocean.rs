@@ -6,13 +6,12 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission};
 
 use super::{Address, AddressFamily, AddressProvider};
 use crate::disks::Attachment;
 use crate::machines::Instance;
 use crate::machines::digitalocean::{Links, PROVIDER, Region, RegionSlug, refused};
-use crate::resource::{Lookup, Observation, Submission};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

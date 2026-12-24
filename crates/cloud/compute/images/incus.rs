@@ -7,12 +7,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Identity, Lookup, Observation, Operation, ProviderError, Submission};
 
 use super::ImageProvider;
 use crate::machines::incus::{OWNER_KEY, PROVIDER, Project, name_of, owner, refused};
 use crate::machines::{Instance, MachineIdentity, PowerState};
-use crate::resource::{Identity, Lookup, Observation, Submission};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

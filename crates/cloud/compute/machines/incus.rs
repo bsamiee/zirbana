@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::incus::{Client, VersionedResource};
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, Progress, Provider, ProviderError};
 
 use super::{CreateRequest, DiskDisposition, DiskRetention, Instance, Machine, MachineDisk, MachineIdentity, MachineProvider, NetworkInterface, PowerState, Receipt};
 use crate::cloud_init::user_data;
@@ -21,7 +21,7 @@ use crate::disks::Disk;
 use crate::hardware::{Hardware, architecture};
 use crate::images::incus::ImageSource;
 use crate::offers::{self, Offer};
-use crate::resource::{Lookup, Observation, Scope, recorded};
+use crate::resource::{Scope, recorded};
 
 // --- [MODULES] -------------------------------------------------------------------------
 

@@ -13,4 +13,4 @@ pub mod reservations;
 mod resource;
 
 pub use machines::Machines;
-pub use resource::{Identity, Lookup, Observation, Scope, Submission, is_same};
+pub use resource::Scope;

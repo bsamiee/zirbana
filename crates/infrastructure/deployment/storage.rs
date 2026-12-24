@@ -16,12 +16,11 @@ use zirbana::environment::Environment;
 use zirbana::machine::{AddressFamily, AddressSource, Asset, AssetKey, Capacity, DiskPlacement, DiskSlot, DiskSnapshot, DiskSource, Machine, ProviderScope, Server, SnapshotSource};
 use zirbana::names::VariableName;
 use zirbana::reference::{Id, Kind};
-use zirbana_accounts::{Operation, Progress, ProviderError};
+use zirbana_accounts::{Identity, Lookup, Observation, Operation, Progress, ProviderError, Submission, is_same};
 use zirbana_compute::addresses::{self, Addresses};
 use zirbana_compute::disks::{Disk, Disks};
 use zirbana_compute::images::Images;
 use zirbana_compute::machines::{self, MachineIdentity};
-use zirbana_compute::{Identity, Lookup, Observation, Submission, is_same};
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 

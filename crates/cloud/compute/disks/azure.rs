@@ -10,12 +10,12 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::azure::Resource;
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Identity, Lookup, Observation, Operation, ProviderError, Submission, is_same};
 
 use super::{Attachment, Disk, DiskProvider, gibibytes};
 use crate::machines::Instance;
 use crate::machines::azure::{PROVIDER, ResourceGroup, ResourceType, refused, tagged_owner};
-use crate::resource::{Identity, Lookup, Observation, Scope, Submission, is_same};
+use crate::resource::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

@@ -281,7 +281,7 @@ impl Plan {
     }
 
     #[must_use]
-    pub fn assets(&self) -> &[(zirbana::machine::AssetKey, Option<zirbana_compute::Observation<crate::accounts::AssetDetails>>)] { self.inventory().map_or(&[], |inventory| &inventory.assets) }
+    pub fn assets(&self) -> &[(zirbana::machine::AssetKey, Option<zirbana_accounts::Observation<crate::accounts::AssetDetails>>)] { self.inventory().map_or(&[], |inventory| &inventory.assets) }
 
     #[must_use]
     pub fn partial(&self) -> bool {

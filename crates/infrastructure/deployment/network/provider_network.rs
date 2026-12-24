@@ -111,6 +111,6 @@ impl ProviderSubnet<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn mismatched(target: &OperationTarget, found: &networks::Network) -> Result<zirbana_compute::Submission, DeploymentError> {
+fn mismatched(target: &OperationTarget, found: &networks::Network) -> Result<zirbana_accounts::Submission, DeploymentError> {
     (!found.ready).then(|| submission(None, None)).ok_or_else(|| refused(target, "has no native resource matching the declaration"))
 }

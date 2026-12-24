@@ -8,13 +8,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{NetworkInterface, Reference, Resource, ResourceId, Revision};
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission, is_same};
 
 use super::{Address, AddressFamily, AddressProvider};
 use crate::disks::Attachment;
 use crate::machines::Instance;
 use crate::machines::azure::{PROVIDER, ResourceGroup, ResourceType, refused, tagged_owner};
-use crate::resource::{Lookup, Observation, Submission, is_same, recorded};
+use crate::resource::recorded;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

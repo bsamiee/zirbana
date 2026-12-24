@@ -18,13 +18,13 @@ use jiff::Timestamp;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, resource_path, submitted};
 use zirbana_accounts::google::{Client, items, optional};
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, Progress, Provider, ProviderError};
 
 use super::{CreateRequest, DiskDisposition, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkInterface, PowerState, Receipt};
 use crate::disks::Disk;
 use crate::hardware::Hardware;
 use crate::offers::{self, Offer};
-use crate::resource::{Lookup, Observation, Scope, recorded};
+use crate::resource::{Scope, recorded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 

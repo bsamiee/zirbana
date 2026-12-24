@@ -24,6 +24,8 @@ pub mod http;
 #[cfg(feature = "incus")]
 pub mod incus;
 mod provider;
+mod resource;
 
 pub use errors::{Call, ProviderError};
 pub use provider::{Operation, Progress, Provider};
+pub use resource::{Identity, Lookup, Observation, Submission, is_same};

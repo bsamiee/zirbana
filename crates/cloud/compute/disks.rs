@@ -4,10 +4,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Identity, Lookup, Observation, Operation, Progress, Provider, ProviderError, Submission, is_same};
 
 use crate::machines::{Instance, MachineIdentity};
-use crate::resource::{Identity, Lookup, Observation, Scope, Submission, claimable, holder, is_same, recorded};
+use crate::resource::{Scope, claimable, holder, recorded, remove};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -133,7 +133,7 @@ impl Disks {
 
     pub async fn delete(&self, disk: &Observation<Disk>, request: Uuid) -> Result<Submission, ProviderError> {
         let current = self.read(Lookup::Id(&disk.identity.id)).await?;
-        disk.remove(self.provider(), current, async |found| {
+        remove(disk, self.provider(), current, async |found| {
             found.observed.attached.is_empty().ok_or_else(|| self.refused(&disk.identity, "it is attached to a machine"))?;
             self.0.delete(&found, request).await
         })
@@ -148,7 +148,7 @@ impl Disks {
 
     pub async fn delete_snapshot(&self, disk: Option<&Identity>, snapshot: &Observation<()>, request: Uuid) -> Result<Submission, ProviderError> {
         let current = self.read_snapshot(disk, Lookup::Id(&snapshot.identity.id)).await?;
-        snapshot.remove(self.provider(), current, async |found| self.0.delete_snapshot(&found, request).await).await
+        remove(snapshot, self.provider(), current, async |found| self.0.delete_snapshot(&found, request).await).await
     }
 
     async fn recorded(&self, disk: &Identity, owner: Option<Uuid>) -> Result<Observation<Disk>, ProviderError> {

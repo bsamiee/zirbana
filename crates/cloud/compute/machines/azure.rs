@@ -12,14 +12,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, Client, DISK_API, NETWORK_API, NetworkInterface, Reference, Resource, Revision, identified_url, resource_url};
 use zirbana_accounts::http::parse;
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, Progress, Provider, ProviderError, Submission, is_same};
 
 use super::{CreateRequest, DiskDisposition, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, NetworkAttachment, PowerState, Receipt};
 use crate::addresses::azure::PublicIp;
 use crate::disks::Disk;
 use crate::hardware::Hardware;
 use crate::offers::{self, Offer};
-use crate::resource::{Lookup, Observation, Scope, Submission, is_same};
+use crate::resource::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 

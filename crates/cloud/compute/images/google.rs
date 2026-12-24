@@ -5,12 +5,11 @@ use google_cloud_gax::options::RequestOptionsBuilder;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::Location;
 use zirbana_accounts::google::optional;
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission};
 
 use super::ImageProvider;
 use crate::machines::Instance;
 use crate::machines::google::{Zone, found_as, labelled_owner, labels, name_of, owned, refused, submit};
-use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

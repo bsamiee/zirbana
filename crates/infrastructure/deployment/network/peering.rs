@@ -6,7 +6,7 @@ use serde::Serialize;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
-use zirbana_compute::Identity;
+use zirbana_accounts::Identity;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::networks;

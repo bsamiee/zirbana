@@ -5,12 +5,11 @@ use aws_sdk_ec2::types::{ResourceType, SnapshotState, Volume, VolumeAttachmentSt
 use bytesize::ByteSize;
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::{Identity, Lookup, Observation, Operation, ProviderError, Submission};
 
 use super::{Attachment, Disk, DiskProvider, gibibytes};
 use crate::machines::Instance;
 use crate::machines::aws::{Effect, PROVIDER, Region, filter, once, own_account, owner_tags, refused, selection, tagged_owner, unique};
-use crate::resource::{Identity, Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

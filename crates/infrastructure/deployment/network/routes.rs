@@ -116,7 +116,7 @@ impl SubnetRoutes<'_> {
         run.retire(&target, Steps { repeats: true, ..steps }).await
     }
 
-    async fn update(&self, table: Option<&TableIdentity>, change: RouteChange<'_>, request: uuid::Uuid) -> Result<zirbana_compute::Submission, DeploymentError> {
+    async fn update(&self, table: Option<&TableIdentity>, change: RouteChange<'_>, request: uuid::Uuid) -> Result<zirbana_accounts::Submission, DeploymentError> {
         Ok(match self.routes.update(table, change, request).await? {
             Outcome::Ready(route) => submission(route.map(|route| route.id), None),
             Outcome::Pending { resource, operation } => submission(resource, Some(operation)),
