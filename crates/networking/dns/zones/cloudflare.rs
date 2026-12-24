@@ -4,14 +4,14 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use hickory_resolver::proto::rr::RecordType;
 use itertools::{Either, Itertools};
-use reqwest::{Method, StatusCode};
+use reqwest::Method;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serde_with::skip_serializing_none;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Progress, Provider, ProviderError, Scope, Submission};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Replay, Scope, Submission, Supplier};
 
 use super::{Zone, ZoneProvider};
 use crate::changes::{Capabilities, Record, RecordChange, at_names, batched, row_changes, sequence};
@@ -40,11 +40,7 @@ pub struct Zones {
 impl Scope for Zones {
     fn provider(&self) -> Provider { PROVIDER }
 
-    fn location(&self) -> &Location { const { &Location { region: None, zone: None } } }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(self.account.clone()) }
-
-    async fn status(&self, _: &Operation) -> Result<Progress, ProviderError> { Ok(Progress::Finished) }
 }
 
 #[derive(Deserialize)]
@@ -135,24 +131,17 @@ impl Post {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl ZoneProvider for Zones {
-    fn capabilities(&self) -> Capabilities { Capabilities { proxies: true, marks_records: true, unsupported: &UNSUPPORTED, ..Capabilities::default() } }
+impl Supplier<Zone> for Zones {
+    fn list(&self) -> Discovery<'_, Zone> { self.named(None) }
 
-    fn zones<'zones>(&'zones self, domain: Option<&'zones str>) -> Discovery<'zones, Zone> {
-        let listed = async move {
-            let query = [("account.id", self.account.as_deref()), ("name", domain)].into_iter().filter_map(|(field, value)| Some((field, value?))).collect::<Vec<_>>();
-            let zones = self.client.list::<Native>(|| Ok(self.client.request(Method::GET, ["zones"])?.query(&query))).await?;
-            Ok(stream::iter(zones.into_iter().map(|zone| Ok(zone.observe()))))
-        };
-        stream::once(listed).try_flatten().boxed()
-    }
-
-    async fn read(&self, id: &str) -> Result<Option<Observation<Zone>>, ProviderError> {
-        match self.client.read::<Native>(self.client.request(Method::GET, ["zones", id])?).await {
-            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
-            found => found.map(|zone| Some(zone.observe())),
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> {
+        match lookup {
+            Lookup::Id(id) => Ok(self.client.find::<Native>(["zones", id]).await?.map(Native::observe)),
+            Lookup::Owner(_) => Ok(None),
         }
     }
+
+    fn replay(&self) -> Replay { Replay::Never }
 
     async fn create(&self, domain: &str, _: Uuid) -> Result<Submission, ProviderError> {
         let account = self.account.as_deref().ok_or_else(|| PROVIDER.refuse(domain, "creating a zone needs the account ID"))?;
@@ -160,7 +149,27 @@ impl ZoneProvider for Zones {
         self.client.write::<Native>(self.client.request(Method::POST, ["zones"])?.json(&body)).await.map(|zone| Submission::new(zone.id, None))
     }
 
+    fn marks(&self) -> bool { false }
+
     async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["zones", &found.identity.id]).await.map(|()| None) }
+}
+
+impl Zones {
+    fn named<'zones>(&'zones self, domain: Option<&'zones str>) -> Discovery<'zones, Zone> {
+        let listed = async move {
+            let query = [("account.id", self.account.as_deref()), ("name", domain)].into_iter().filter_map(|(field, value)| Some((field, value?))).collect::<Vec<_>>();
+            let zones = self.client.list::<Native>(|| Ok(self.client.request(Method::GET, ["zones"])?.query(&query))).await?;
+            Ok(stream::iter(zones.into_iter().map(|zone| Ok(zone.observe()))))
+        };
+        stream::once(listed).try_flatten().boxed()
+    }
+}
+
+#[async_trait]
+impl ZoneProvider for Zones {
+    fn capabilities(&self) -> Capabilities { Capabilities { proxies: true, marks_records: true, unsupported: &UNSUPPORTED, ..Capabilities::default() } }
+
+    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> { self.named(Some(domain)) }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let apex = zone.observed.apex()?;

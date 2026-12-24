@@ -1,20 +1,16 @@
-use core::num::NonZero;
-
 use async_trait::async_trait;
 use aws_sdk_rds::Client;
-use aws_sdk_rds::error::ProvideErrorMetadata;
-use aws_sdk_rds::types::{DbInstance, Tag};
+use aws_sdk_rds::types::{DbInstance, Filter, Tag};
 use aws_smithy_types::DateTime;
-use aws_smithy_types_convert::stream::PaginationStreamExt;
 use bytesize::GIB;
 use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use secrecy::ExposeSecret;
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, read_error, write_error};
+use zirbana_accounts::aws::{Account, items, read_error, write_error};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Submission, Supplier, http};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Request, Restore, Role, Server, Source, is_standby, reachable};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Request, Restore, Role, Server, Source, gibibytes, is_standby, reachable};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -29,7 +25,7 @@ impl Supplier<Server> for Account {
     fn list(&self) -> Discovery<'_, Server> { servers(self, None) }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Server>>, ProviderError> {
-        let id = if let Lookup::Id(id) = lookup { Some(id.to_owned()) } else { None };
+        let id = if let Lookup::Id(id) = lookup { Some(id) } else { None };
         lookup.select(PROVIDER, servers(self, id)).await
     }
 
@@ -38,64 +34,48 @@ impl Supplier<Server> for Account {
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let client = Client::new(self.config());
         (request.engine == Engine::Postgres).ok_or_else(|| PROVIDER.refuse(request.engine, Refusal::Unsupported("RDS runs no such engine")))?;
-        let groups = security_groups(request.sources)?;
-        let standby = is_standby(request.capacity, PROVIDER)?;
-        let subnets = request.network.map(|network| network.id.clone());
-        let public = subnets.is_none();
-        let created = match request.restore {
+        let (groups, standby, storage) = (security_groups(request.sources)?, is_standby(request.capacity, PROVIDER)?, gibibytes(PROVIDER, request.capacity.storage_bytes)?);
+        macro_rules! submit {
+            ($call:expr, $operation:literal) => {{
+                let call = $call.db_instance_class(&request.capacity.size).multi_az(standby).publicly_accessible(request.network.is_none()).tags(tag(owner));
+                let call = call.set_db_subnet_group_name(request.network.map(|network| network.id.clone())).set_vpc_security_group_ids((!groups.is_empty()).then_some(groups));
+                call.send().await.map(drop).map_err(write_error($operation))
+            }};
+        }
+        match request.restore {
             None => {
-                let call = client
-                    .create_db_instance()
-                    .db_instance_identifier(request.name)
-                    .engine("postgres")
-                    .set_engine_version(request.version.map(str::to_owned))
-                    .db_instance_class(&request.capacity.size)
-                    .set_allocated_storage(Some(storage(request.capacity)?.unwrap_or(20)))
-                    .storage_type("gp3")
-                    .storage_encrypted(true)
-                    .multi_az(standby)
-                    .publicly_accessible(public)
-                    .copy_tags_to_snapshot(true)
-                    .set_db_subnet_group_name(subnets)
-                    .set_vpc_security_group_ids(groups)
-                    .tags(tag(owner));
+                let call = client.create_db_instance().db_instance_identifier(request.name).engine("postgres").set_engine_version(request.version.map(str::to_owned));
+                let call = call.allocated_storage(storage.unwrap_or(20)).storage_type("gp3").storage_encrypted(true).copy_tags_to_snapshot(true);
                 let call = match request.administrator {
                     Some(Login { user, password }) => call.master_username(user).master_user_password(password.expose_secret()),
                     None => call.master_username("administrator").manage_master_user_password(true),
                 };
-                call.send().await.map(|answer| answer.db_instance).map_err(write_error("create the RDS instance"))
+                submit!(call, "create the RDS instance")
             }
             Some(Restore::Backup { backup, .. }) => {
-                let call = client.restore_db_instance_from_db_snapshot().db_instance_identifier(request.name).db_snapshot_identifier(backup).db_instance_class(&request.capacity.size);
-                let call = call.set_allocated_storage(storage(request.capacity)?).multi_az(standby).publicly_accessible(public).set_db_subnet_group_name(subnets);
-                call.set_vpc_security_group_ids(groups).tags(tag(owner)).send().await.map(|answer| answer.db_instance).map_err(write_error("restore the RDS snapshot"))
+                let call = client.restore_db_instance_from_db_snapshot().db_instance_identifier(request.name).db_snapshot_identifier(backup);
+                submit!(call.set_allocated_storage(storage), "restore the RDS snapshot")
             }
             Some(Restore::Time { server, at }) => {
-                let call =
-                    client.restore_db_instance_to_point_in_time().source_db_instance_identifier(server).target_db_instance_identifier(request.name).restore_time(DateTime::from_secs(at.as_second()));
-                let call =
-                    call.db_instance_class(&request.capacity.size).set_allocated_storage(storage(request.capacity)?).multi_az(standby).publicly_accessible(public).set_db_subnet_group_name(subnets);
-                call.set_vpc_security_group_ids(groups).tags(tag(owner)).send().await.map(|answer| answer.db_instance).map_err(write_error("restore the RDS instance to a time"))
+                let call = client.restore_db_instance_to_point_in_time().source_db_instance_identifier(server).target_db_instance_identifier(request.name);
+                submit!(call.set_allocated_storage(storage).restore_time(DateTime::from_secs(at.as_second())), "restore the RDS instance to a time")
             }
-        }?;
-        created.map(|_| Submission::new(request.name, None)).ok_or_else(|| ProviderError::incomplete(PROVIDER, request.name).unconfirmed())
+        }
+        .map(|()| Submission::new(request.name, None))
     }
 
     async fn mark(&self, found: &Observation<Server>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let client = Client::new(&self.at(&found.location));
-        let held = instance(&client, &found.identity.id).await?;
-        let arn = held.db_instance_arn.ok_or_else(|| ProviderError::incomplete(PROVIDER, &found.identity.id))?;
+        let (client, id) = (Client::new(&self.at(&found.location)), &found.identity.id);
+        let answer = client.describe_db_instances().db_instance_identifier(id).send().await.map_err(read_error("read the RDS instance"))?;
+        let arn = answer.db_instances().first().and_then(DbInstance::db_instance_arn).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
         client.add_tags_to_resource().resource_name(arn).tags(tag(owner)).send().await.map(|_| None).map_err(write_error("tag the RDS instance with its owner"))
     }
 
     async fn apply(&self, found: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let call = Client::new(&self.at(&found.location)).modify_db_instance().db_instance_identifier(&found.identity.id).apply_immediately(true);
         let call = match change {
-            Change::Resize(capacity) => {
-                let grows = capacity.storage_bytes > found.observed.capacity.as_ref().and_then(|held| held.storage_bytes);
-                call.db_instance_class(&capacity.size).multi_az(is_standby(capacity, PROVIDER)?).set_allocated_storage(storage(capacity)?.filter(|_| grows))
-            }
-            Change::Admit(sources) => call.set_vpc_security_group_ids(Some(security_groups(sources)?.unwrap_or_default())),
+            Change::Resize(capacity) => call.db_instance_class(&capacity.size).multi_az(is_standby(capacity, PROVIDER)?).set_allocated_storage(gibibytes(PROVIDER, capacity.growth(found))?),
+            Change::Admit(sources) => call.set_vpc_security_group_ids(Some(security_groups(sources)?)),
         };
         call.send().await.map(|_| None).map_err(write_error("change the RDS instance"))
     }
@@ -116,36 +96,24 @@ impl Access for Account {
 
     async fn backups(&self, server: &Observation<Server>) -> Result<Vec<Backup>, ProviderError> {
         let snapshots = Client::new(&self.at(&server.location)).describe_db_snapshots().db_instance_identifier(&server.identity.id).into_paginator().items().send();
-        let snapshots = snapshots.try_collect().await.map_err(read_error("list the RDS snapshots"))?;
-        let described = snapshots.into_iter().filter_map(|snapshot| {
-            Some(Backup {
-                id: snapshot.db_snapshot_identifier.clone()?,
+        let described = items(snapshots, "list the RDS snapshots").try_filter_map(async |snapshot| {
+            Ok(snapshot.db_snapshot_identifier.clone().map(|id| Backup {
+                id,
                 created_at: snapshot.snapshot_create_time().and_then(|at| Timestamp::from_second(at.secs()).ok()),
                 bytes: snapshot.allocated_storage().and_then(|size| u64::try_from(size).ok()?.checked_mul(GIB)),
                 ready: snapshot.status() == Some("available"),
-            })
+            }))
         });
-        Ok(described.collect())
+        described.try_collect().await
     }
 }
 
-fn servers(account: &Account, id: Option<String>) -> Discovery<'_, Server> {
+fn servers<'scope>(account: &'scope Account, id: Option<&str>) -> Discovery<'scope, Server> {
+    let filters = [("engine", Some("postgres")), ("db-instance-id", id)].into_iter().filter_map(|(name, value)| Some(Filter::builder().name(name).values(value?).build())).collect::<Vec<_>>();
     account.discover(move |config| {
-        let rows = Client::new(&config).describe_db_instances().set_db_instance_identifier(id.clone()).into_paginator().items().send().into_stream_03x();
-        rows.filter_map(async |row| match row {
-            Err(error) if error.as_service_error().is_some_and(|fault| fault.is_db_instance_not_found_fault() || fault.code() == Some("DBInstanceNotFoundFault")) => None,
-            row => Some(row),
-        })
-        .map_err(read_error("list the RDS instances"))
-        .try_filter(|native| core::future::ready(native.engine() == Some("postgres")))
-        .map(|native| describe(&native?))
-        .boxed()
+        let rows = Client::new(&config).describe_db_instances().set_filters(Some(filters.clone())).into_paginator().items().send();
+        items(rows, "list the RDS instances").map(|native| describe(&native?)).boxed()
     })
-}
-
-async fn instance(client: &Client, id: &str) -> Result<DbInstance, ProviderError> {
-    let answer = client.describe_db_instances().db_instance_identifier(id).send().await.map_err(read_error("read the RDS instance"))?;
-    answer.db_instances.into_iter().flatten().next().ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))
 }
 
 fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
@@ -158,12 +126,7 @@ fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
         let port = u16::try_from(endpoint.port()?).ok().filter(|&port| port > 0)?;
         Some(Endpoint { host, port, role, private: native.publicly_accessible().map(|public| !public), tls: None })
     });
-    let nodes = if native.multi_az() == Some(true) { const { NonZero::new(2).unwrap() } } else { NonZero::<u32>::MIN };
-    let capacity = native.db_instance_class().map(|size| Capacity {
-        size: size.to_owned(),
-        nodes,
-        storage_bytes: native.allocated_storage().and_then(|held| u64::try_from(held).ok()?.checked_mul(GIB)).and_then(NonZero::new),
-    });
+    let capacity = native.db_instance_class().map(|size| Capacity::observed(size.to_owned(), native.multi_az() == Some(true), native.allocated_storage()));
     let is_failed =
         native.db_instance_status().is_some_and(|status| matches!(status, "failed" | "restore-error" | "storage-full") || status.starts_with("incompatible-") || status.starts_with("inaccessible-"));
     let observed = Server {
@@ -188,15 +151,10 @@ fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
 
 fn tag(owner: Uuid) -> Tag { Tag::builder().key(Owner::KEY).value(owner.to_string()).build() }
 
-fn storage(capacity: &Capacity) -> Result<Option<i32>, ProviderError> {
-    capacity.storage_bytes.map(|bytes| i32::try_from(bytes.get().div_ceil(GIB))).transpose().map_err(ProviderError::sdk(PROVIDER, "represent the storage size in GiB"))
-}
-
-fn security_groups(sources: &std::collections::BTreeSet<Source>) -> Result<Option<Vec<String>>, ProviderError> {
+fn security_groups(sources: &std::collections::BTreeSet<Source>) -> Result<Vec<String>, ProviderError> {
     let of = |source: &Source| match source {
         Source::SecurityGroup(id) => Ok(id.clone()),
         source => Err(PROVIDER.refuse(source, Refusal::Unsupported("RDS admits the members of its security groups"))),
     };
-    let groups = sources.iter().map(of).collect::<Result<Vec<_>, _>>()?;
-    Ok((!groups.is_empty()).then_some(groups))
+    sources.iter().map(of).collect()
 }

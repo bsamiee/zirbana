@@ -8,18 +8,14 @@ use std::task::Wake;
 use rstest::rstest;
 use tokio::sync::Notify;
 use tokio::time::{self, Instant};
-use zirbana_jobs::{
-    Cancellation, CancellationReason, DeadLetterCause, HandlerRequest, JobsError, Lease, MemoryQueue, NewJob, Outcome, Poll, PositiveDuration, RetryPolicy, Shutdown, Worker, WorkerConfig, WorkerEvent,
-};
-use zirbana_jobs_tests::{Failed, ONE, completed, work};
+use zirbana_jobs::{Cancellation, CancellationReason, DeadLetterCause, JobsError, Lease, MemoryQueue, NewJob, Outcome, PositiveDuration, RetryPolicy, Worker, WorkerConfig, WorkerEvent};
+use zirbana_jobs_tests::{Failed, completed, work};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const NONE: Poll = Poll { slots: 0 };
-
-async fn answer(worker: &Worker, poll: Poll) -> Result<WorkerEvent, Failed> {
+async fn answer(worker: &Worker, slots: u16) -> Result<WorkerEvent, Failed> {
     let bound = Duration::from_secs(150);
-    Ok(time::timeout(bound, worker.poll(poll)).await.map_err(|source| Failed::Deadline { operation: "poll for cancellation or shutdown", bound, source })??)
+    Ok(time::timeout(bound, worker.poll(slots)).await.map_err(|source| Failed::Deadline { operation: "poll for cancellation or shutdown", bound, source })??)
 }
 
 #[track_caller]
@@ -80,7 +76,7 @@ async fn timeout_cancels_a_handler_and_the_lease_remains_held_until_expiry() -> 
     let lapsing_id = queue.send(NewJob::new(&74)?);
     let (inside, lapsing) = (work(&worker).await?, work(&worker).await?);
     assert_eq!((&inside.lease.id, &lapsing.lease.id), (&inside_id, &lapsing_id), "the two jobs are held before timing out");
-    let cancelled = [answer(&worker, NONE).await?, answer(&worker, NONE).await?];
+    let cancelled = [answer(&worker, 0).await?, answer(&worker, 0).await?];
     assert_eq!(start.elapsed(), timeout, "both handlers are cancelled at their shared timeout");
     let mut cancellations = cancelled.each_ref().map(|answer| match answer {
         WorkerEvent::Cancel(Cancellation { lease: expired, reason: CancellationReason::Timeout }) => Some(&expired.delivery),
@@ -94,7 +90,7 @@ async fn timeout_cancels_a_handler_and_the_lease_remains_held_until_expiry() -> 
     time::sleep_until(start + lease - Duration::from_millis(1)).await;
     completed(&worker, &inside, Outcome::Failed).await?;
     time::sleep_until(start + lease).await;
-    let refused = worker.handle(HandlerRequest::Step { id: lapsing_id.clone(), delivery: lapsing.lease.delivery.clone(), name: "charge".to_owned(), result: None }).await;
+    let refused = worker.step(&lapsing.lease, "charge", None).await;
     assert_matches!(
         refused,
         Err(JobsError::LeaseLost { id, delivery }) if id == lapsing_id && delivery == lapsing.lease.delivery,
@@ -105,12 +101,12 @@ async fn timeout_cancels_a_handler_and_the_lease_remains_held_until_expiry() -> 
         Err(JobsError::LeaseLost { id, delivery }) if id == lapsing_id && delivery == lapsing.lease.delivery,
         "a lapsed delivery cannot settle",
     );
-    assert_cancel(answer(&worker, NONE).await?, &lapsing.lease, CancellationReason::Lost);
+    assert_cancel(answer(&worker, 0).await?, &lapsing.lease, CancellationReason::Lost);
     let again = work(&worker).await?;
     assert_eq!((&again.lease.id, again.lease.attempt.get(), start.elapsed()), (&lapsing_id, 2, lease), "only the abandoned job becomes ready at lease expiry");
     assert_ne!(again.lease.delivery, lapsing.lease.delivery, "redelivery owns a fresh lease");
     completed(&worker, &again, Outcome::Completed).await?;
-    assert_matches!(queue.dead_letters(NonZero::<u16>::MAX).as_slice(), [letter] if letter.id == inside_id && letter.cause == DeadLetterCause::Failed, "the settlement inside the lease still applies");
+    assert_matches!(queue.dead_letters().as_slice(), [letter] if letter.id == inside_id && letter.cause == DeadLetterCause::Failed, "the settlement inside the lease still applies");
     Ok(())
 }
 
@@ -133,9 +129,9 @@ async fn repeated_lease_expiry_buries_exhausted_work_and_allows_the_next_job() -
     let abandon = async |attempt, at| {
         let held = work(&worker).await?;
         assert_eq!((&held.lease.id, held.lease.attempt.get(), start.elapsed()), (&exhausted, attempt, at), "each attempt starts at the previous lease's expiry");
-        assert_cancel(answer(&worker, NONE).await?, &held.lease, CancellationReason::Timeout);
+        assert_cancel(answer(&worker, 0).await?, &held.lease, CancellationReason::Timeout);
         assert_eq!(start.elapsed(), at + timeout, "each attempt times out with the same limit");
-        assert_cancel(answer(&worker, NONE).await?, &held.lease, CancellationReason::Lost);
+        assert_cancel(answer(&worker, 0).await?, &held.lease, CancellationReason::Lost);
         Ok::<_, Failed>(())
     };
     abandon(1, Duration::ZERO).await?;
@@ -144,7 +140,7 @@ async fn repeated_lease_expiry_buries_exhausted_work_and_allows_the_next_job() -
     assert_eq!((&next.lease.id, start.elapsed()), (&behind, available.get()), "the next due job bypasses exhausted work");
     completed(&worker, &next, Outcome::Completed).await?;
     assert_matches!(
-        queue.dead_letters(NonZero::<u16>::MAX).as_slice(),
+        queue.dead_letters().as_slice(),
         [letter] if letter.id == exhausted && letter.attempt.get() == 2 && letter.cause == DeadLetterCause::Attempts && letter.payload.get() == "73",
         "dead letters count only the two deliveries handed to the worker and preserve the exhausted payload",
     );
@@ -163,7 +159,7 @@ async fn zero_slots_receive_cancellation_without_taking_ready_work() -> Result<(
     let running = work(&worker).await?;
     let waiting = queue.send(NewJob::new(&74)?);
     assert_eq!(&running.lease.id, &id, "the first job owns the active delivery");
-    assert_cancel(answer(&worker, NONE).await?, &running.lease, CancellationReason::Timeout);
+    assert_cancel(answer(&worker, 0).await?, &running.lease, CancellationReason::Timeout);
     assert_eq!(start.elapsed(), limit, "renewals preserve the running delivery until its timeout");
     let next = work(&worker).await?;
     assert_eq!((&next.lease.id, next.lease.attempt.get()), (&waiting, 1), "the ready job stayed unleased while no slots were open");
@@ -180,7 +176,7 @@ async fn buffered_work_is_cancelled_when_first_handed_after_its_timeout() -> Res
     let start = Instant::now();
     let first = queue.send(NewJob::new(&73)?);
     let second = queue.send(NewJob::new(&74)?);
-    let initial = match answer(&worker, Poll { slots: 2 }).await? {
+    let initial = match answer(&worker, 2).await? {
         WorkerEvent::Work(envelope) => Ok(envelope),
         other @ (WorkerEvent::Cancel(_) | WorkerEvent::Shutdown) => Err(Failed::Unworked(Box::new(other))),
     }?;
@@ -190,7 +186,7 @@ async fn buffered_work_is_cancelled_when_first_handed_after_its_timeout() -> Res
     time::sleep_until(at).await;
     let held = work(&worker).await?;
     assert_eq!((&held.lease.id, held.lease.attempt.get(), Instant::now()), (&second, 1, at), "the second slot remains buffered past its timeout");
-    assert_cancel(answer(&worker, NONE).await?, &held.lease, CancellationReason::Timeout);
+    assert_cancel(answer(&worker, 0).await?, &held.lease, CancellationReason::Timeout);
     completed(&worker, &held, Outcome::Completed).await?;
     Ok(())
 }
@@ -206,7 +202,7 @@ async fn dropping_a_poll_preserves_only_the_lease_that_was_answered(#[case] unre
     let worker = queue.worker(WorkerConfig { timeout: PositiveDuration::new(limit), lease: PositiveDuration::new(lease).unwrap_or(PositiveDuration::MAX), ..WorkerConfig::default() });
     let id = queue.send(NewJob::new(&73)?);
     {
-        let mut dropped = core::pin::pin!(worker.poll(ONE));
+        let mut dropped = core::pin::pin!(worker.poll(1));
         assert_matches!(dropped.as_mut().poll(&mut Context::from_waker(Waker::noop())), core::task::Poll::Pending, "the first poll was dropped before an answer")
     };
     time::sleep(Duration::from_secs(4)).await;
@@ -214,7 +210,7 @@ async fn dropping_a_poll_preserves_only_the_lease_that_was_answered(#[case] unre
     let answered = Arc::new(Woken::default());
     let waker = Waker::from(Arc::clone(&answered));
     {
-        let mut unread = core::pin::pin!(worker.poll(ONE));
+        let mut unread = core::pin::pin!(worker.poll(1));
         assert_matches!(unread.as_mut().poll(&mut Context::from_waker(&waker)), core::task::Poll::Pending, "the second poll yields until its answer arrives");
         let bound = Duration::from_secs(1);
         time::timeout(bound, answered.0.notified()).await.map_err(|source| Failed::Deadline { operation: "wake an unread work poll", bound, source })?;
@@ -223,7 +219,7 @@ async fn dropping_a_poll_preserves_only_the_lease_that_was_answered(#[case] unre
 
     let restored = work(&worker).await?;
     assert_eq!((&restored.lease.id, restored.lease.attempt.get()), (&id, 1), "the unanswered poll spent no attempt and the unread answer is reusable");
-    assert_cancel(answer(&worker, NONE).await?, &restored.lease, CancellationReason::Timeout);
+    assert_cancel(answer(&worker, 0).await?, &restored.lease, CancellationReason::Timeout);
     assert_eq!(leased_at.elapsed(), limit.max(unread_for), "an unread delivery keeps its original timeout");
     completed(&worker, &restored, Outcome::Completed).await?;
     Ok(())
@@ -232,20 +228,20 @@ async fn dropping_a_poll_preserves_only_the_lease_that_was_answered(#[case] unre
 // --- [SHUTDOWN]
 
 #[tokio::test(start_paused = true)]
-async fn the_first_shutdown_grace_releases_a_running_delivery_to_another_worker() -> Result<(), Failed> {
+async fn the_shutdown_grace_releases_a_running_delivery_to_another_worker() -> Result<(), Failed> {
     let queue = MemoryQueue::new(PositiveDuration::week());
-    let config = WorkerConfig { retry: RetryPolicy { attempts: NonZero::<u32>::MIN, ..RetryPolicy::default() }, ..WorkerConfig::default() };
+    let grace = const { PositiveDuration::new(Duration::from_secs(5)).unwrap() };
+    let config = WorkerConfig { retry: RetryPolicy { attempts: NonZero::<u32>::MIN, ..RetryPolicy::default() }, grace_period: grace, ..WorkerConfig::default() };
     let worker = queue.worker(config.clone());
     let start = Instant::now();
     let id = queue.send(NewJob::new(&73)?);
     let running = work(&worker).await?;
     time::sleep(Duration::from_secs(1)).await;
-    let grace = const { PositiveDuration::new(Duration::from_secs(5)).unwrap() };
-    worker.shutdown(Shutdown { grace_period: grace });
-    worker.shutdown(Shutdown { grace_period: const { PositiveDuration::new(Duration::from_secs(1)).unwrap() } });
-    assert_cancel(answer(&worker, NONE).await?, &running.lease, CancellationReason::Shutdown);
-    assert_eq!(start.elapsed(), Duration::from_secs(1) + grace.get(), "the first shutdown grace governs cancellation");
-    assert_matches!((answer(&worker, ONE).await?, answer(&worker, ONE).await?), (WorkerEvent::Shutdown, WorkerEvent::Shutdown), "later polls also end");
+    worker.shutdown();
+    worker.shutdown();
+    assert_cancel(answer(&worker, 0).await?, &running.lease, CancellationReason::Shutdown);
+    assert_eq!(start.elapsed(), Duration::from_secs(1) + grace.get(), "a repeated request keeps the first deadline");
+    assert_matches!((answer(&worker, 1).await?, answer(&worker, 1).await?), (WorkerEvent::Shutdown, WorkerEvent::Shutdown), "later polls also end");
     assert_matches!(completed(&worker, &running, Outcome::Failed).await, Err(JobsError::WorkerStopped { source: None }), "the ended worker cannot settle");
     let replacement = queue.worker(config);
     let released = work(&replacement).await?;
@@ -262,29 +258,30 @@ async fn the_first_shutdown_grace_releases_a_running_delivery_to_another_worker(
 async fn settling_during_grace_ends_the_worker_before_its_deadline(#[case] timeout: Option<Duration>, #[case] settles: Duration) -> Result<(), Failed> {
     let start = Instant::now();
     let queue = MemoryQueue::new(PositiveDuration::week());
-    let worker = queue.worker(WorkerConfig { timeout: timeout.and_then(PositiveDuration::new), ..WorkerConfig::default() });
+    let grace_period = const { PositiveDuration::new(Duration::from_secs(20)).unwrap() };
+    let worker = queue.worker(WorkerConfig { timeout: timeout.and_then(PositiveDuration::new), grace_period, ..WorkerConfig::default() });
     let id = queue.send(NewJob::new(&73)?);
     let running = work(&worker).await?;
     let outcome = match timeout {
         Some(limit) => {
-            assert_cancel(answer(&worker, NONE).await?, &running.lease, CancellationReason::Timeout);
+            assert_cancel(answer(&worker, 0).await?, &running.lease, CancellationReason::Timeout);
             assert_eq!(start.elapsed(), limit, "the handler is cancelled before shutdown");
             time::sleep_until(start + limit + Duration::from_secs(1)).await;
             Outcome::Failed
         }
         None => Outcome::Completed,
     };
-    worker.shutdown(Shutdown { grace_period: const { PositiveDuration::new(Duration::from_secs(20)).unwrap() } });
+    worker.shutdown();
     let completing = async {
         time::sleep_until(start + settles).await;
         completed(&worker, &running, outcome).await
     };
-    let (ended, settled) = tokio::join!(answer(&worker, NONE), completing);
+    let (ended, settled) = tokio::join!(answer(&worker, 0), completing);
     settled?;
     assert_matches!(ended?, WorkerEvent::Shutdown, "settlement ends the open poll");
     assert_eq!(start.elapsed(), settles, "shutdown ends when the active delivery settles");
     assert_eq!(
-        queue.dead_letters(NonZero::<u16>::MAX).iter().map(|letter| (&letter.id, letter.cause)).collect::<Vec<_>>(),
+        queue.dead_letters().iter().map(|letter| (&letter.id, letter.cause)).collect::<Vec<_>>(),
         timeout.map(|_| (&id, DeadLetterCause::Failed)).into_iter().collect::<Vec<_>>(),
         "grace preserves the actual settlement of both running and previously cancelled handlers",
     );

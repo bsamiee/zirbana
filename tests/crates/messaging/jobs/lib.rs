@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::time::error::Elapsed;
 use tokio::time::timeout;
-use zirbana_jobs::{DeadLetter, Envelope, HandlerResponse, JobsError, MemoryQueue, Outcome, Poll, Replay, ScheduleError, Worker, WorkerConfig, WorkerEvent};
+use zirbana_jobs::{DeadLetter, Envelope, JobsError, MemoryQueue, Outcome, Replay, ScheduleError, Worker, WorkerConfig, WorkerEvent};
 
 mod contract;
 
@@ -32,7 +32,9 @@ impl Store for MemoryQueue {
 
     fn signal(&self, name: &str, payload: &RawValue) -> impl Future<Output = Result<usize, JobsError>> + Send { core::future::ready(self.signal(name.to_owned(), &payload)) }
 
-    fn dead_letters(&self, limit: NonZero<u16>) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> + Send { core::future::ready(Ok(self.dead_letters(limit))) }
+    fn dead_letters(&self, limit: NonZero<u16>) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> + Send {
+        core::future::ready(Ok(self.dead_letters().into_iter().take(NonZero::<usize>::from(limit).get()).collect()))
+    }
 
     fn replay(&self, id: &str) -> impl Future<Output = Result<Replay, JobsError>> + Send { core::future::ready(Ok(self.replay(id))) }
 }
@@ -51,15 +53,11 @@ pub enum Failed {
     Deadline { operation: &'static str, bound: Duration, source: Elapsed },
     #[error("expected work, received {0:?}")]
     Unworked(Box<WorkerEvent>),
-    #[error("expected a step result, received {0:?}")]
-    UnexpectedReply(Box<HandlerResponse>),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub const ONE: Poll = Poll { slots: 1 };
 
 pub fn decoded<'text, T: Deserialize<'text>>(text: &'text str) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
     let mut json = serde_json::Deserializer::from_str(text);
@@ -69,7 +67,7 @@ pub fn decoded<'text, T: Deserialize<'text>>(text: &'text str) -> Result<T, serd
 }
 
 pub async fn work(worker: &Worker) -> Result<Envelope, Failed> {
-    match answer(worker, ONE, "poll for work").await? {
+    match answer(worker, 1, "poll for work").await? {
         WorkerEvent::Work(envelope) => Ok(envelope),
         other @ (WorkerEvent::Cancel(_) | WorkerEvent::Shutdown) => Err(Failed::Unworked(Box::new(other))),
     }
@@ -77,7 +75,7 @@ pub async fn work(worker: &Worker) -> Result<Envelope, Failed> {
 
 pub async fn completed(worker: &Worker, envelope: &Envelope, outcome: Outcome) -> Result<(), JobsError> { worker.complete(envelope.lease.completion(outcome)).await }
 
-async fn answer(worker: &Worker, poll: Poll, operation: &'static str) -> Result<WorkerEvent, Failed> {
+async fn answer(worker: &Worker, slots: u16, operation: &'static str) -> Result<WorkerEvent, Failed> {
     let bound = Duration::from_secs(15);
-    Ok(timeout(bound, worker.poll(poll)).await.map_err(|source| Failed::Deadline { operation, bound, source })??)
+    Ok(timeout(bound, worker.poll(slots)).await.map_err(|source| Failed::Deadline { operation, bound, source })??)
 }

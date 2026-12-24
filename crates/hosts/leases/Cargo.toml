@@ -22,8 +22,7 @@ path = "../../../tests/crates/hosts/leases/main.rs"
 bytes.workspace = true
 derive_more = { workspace = true, features = ["as_ref", "display"] }
 fs-err.workspace = true
-futures = { workspace = true, features = ["alloc"] }
-backon.workspace = true
+futures = { workspace = true, features = ["alloc", "async-await"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 jsonrpsee-types.workspace = true
@@ -37,6 +36,7 @@ sysinfo.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"]  }
 tokio-stream = { workspace = true, features = ["net"] }
+tokio-io-timeout.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
 zirbana-filesystem = { workspace = true, features = ["async-locks"] }

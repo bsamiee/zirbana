@@ -4,7 +4,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+#[cfg(any(feature = "azure", feature = "digitalocean"))]
+use futures::StreamExt;
 use futures::TryStreamExt;
+#[cfg(any(feature = "azure", feature = "digitalocean"))]
+use futures::stream;
 use hickory_resolver::proto::rr::rdata::NS;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
@@ -103,28 +107,21 @@ impl fmt::Display for Zone {
 // --- [PROVIDERS]
 
 #[async_trait]
-pub trait ZoneProvider: Scope {
+pub trait ZoneProvider: Supplier<Zone> {
     fn capabilities(&self) -> Capabilities;
 
-    fn zones<'zones>(&'zones self, domain: Option<&'zones str>) -> Discovery<'zones, Zone>;
-
-    async fn read(&self, id: &str) -> Result<Option<Observation<Zone>>, ProviderError>;
-
-    async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError>;
-
-    fn marks(&self) -> bool { false }
-
-    async fn mark(&self, zone: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Err(self.provider().refuse(&zone.observed.domain, Refusal::Unsupported("the provider records no owner on it")))
-    }
-
-    async fn delete(&self, zone: &Observation<Zone>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone>;
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError>;
 
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], owner: Uuid) -> Result<Vec<Operation>, DnsError>;
 
     async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.status(operation).await }
+}
+
+#[cfg(any(feature = "azure", feature = "digitalocean"))]
+fn named<'zones>(account: &'zones dyn Supplier<Zone>, domain: &'zones str) -> Discovery<'zones, Zone> {
+    stream::once(account.find(Lookup::Id(domain))).try_filter_map(|found| ready(Ok(found))).boxed()
 }
 
 #[derive(Debug, Clone)]
@@ -147,17 +144,9 @@ impl Scope for Zones {
 
 #[async_trait]
 impl Supplier<Zone> for Zones {
-    fn list(&self) -> Discovery<'_, Zone> { self.0.zones(None) }
+    fn list(&self) -> Discovery<'_, Zone> { self.0.list() }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> {
-        match lookup {
-            Lookup::Id(id) => self.0.read(id).await,
-            Lookup::Owner(_) => match lookup.select(self.provider(), self.list()).await? {
-                Some(found) => self.0.read(&found.identity.id).await,
-                None => Ok(None),
-            },
-        }
-    }
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> { self.0.find(lookup).await }
 
     fn replay(&self) -> Replay { Replay::Name }
 
@@ -191,7 +180,7 @@ impl Supplier<Zone> for Zones {
 impl Zones {
     pub async fn open(&self, domain: &str, id: Option<&str>) -> Result<ZoneClient, DnsError> {
         let found = match id {
-            Some(id) => self.0.read(id).await?,
+            Some(id) => self.0.find(Lookup::Id(id)).await?,
             None => self.serving(domain).await?,
         };
         let zone = found.filter(|found| found.observed.serves(domain)).ok_or_else(|| DnsError::refused(domain, "the selected account has no zone for it"))?;
@@ -199,7 +188,7 @@ impl Zones {
     }
 
     async fn serving(&self, domain: &str) -> Result<Option<Observation<Zone>>, ProviderError> {
-        let public = self.0.zones(Some(domain)).try_filter(|found| ready(found.observed.serves(domain) && found.observed.visibility != Some(Visibility::Private)));
+        let public = self.0.serving(domain).try_filter(|found| ready(found.observed.serves(domain) && found.observed.visibility != Some(Visibility::Private)));
         self.provider().unique(domain, public.try_collect::<Vec<_>>().await?)
     }
 

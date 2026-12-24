@@ -1,12 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(any(feature = "aws", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
 use futures::future::join_all;
-use hickory_resolver::proto::rr::{Name, RData, RecordType};
+#[cfg(any(feature = "aws", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
+use hickory_resolver::proto::rr::Name;
+use hickory_resolver::proto::rr::{RData, RecordType};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
-use zirbana_accounts::{Observation, Operation, ProviderError};
+#[cfg(any(feature = "aws", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
+use zirbana_accounts::ProviderError;
+use zirbana_accounts::{Observation, Operation};
 
 use crate::errors::DnsError;
 use crate::records::{RecordKey, RecordSet, Ttl, is_supported};

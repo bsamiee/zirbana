@@ -21,7 +21,7 @@ use crate::schema::Annotation;
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "Standalone Docker container with its own lifetime and restart policy.")]
-#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>", serialize = "K: Serialize, I: fmt::Display"))]
+#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>", serialize = "K: Serialize, O: Serialize, I: fmt::Display"))]
 #[schemars(rename = "Container", bound = "K: JsonSchema + Default")]
 #[schemars(transform = Annotation::Builder { name: "container", module: "zirbana", positional: vec!["id"] })]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
@@ -57,7 +57,7 @@ pub struct Container<K = Supervision, O = (), I = Reference> {
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
     #[schemars(description = "Assigned machine, populated by the placement plan.")]
-    #[serde(skip)]
+    #[serde(skip_deserializing, skip_serializing_if = "is_undeclared")]
     #[schemars(skip)]
     pub on: O,
 }
@@ -116,6 +116,8 @@ pub struct Logs {
     #[schemars(description = "Maximum number of files including the active log. By default only the active log remains.")]
     pub max_files: NonZero<u32> = NonZero::<u32>::MIN,
 }
+
+pub(crate) const fn is_undeclared<O>(_: &O) -> bool { size_of::<O>() == 0 }
 
 struct Pulled;
 

@@ -7,11 +7,11 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Reference, Resource as Native, Subscription, identified_url};
+use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Reference, Resource as Native, Revision, Subscription, identified_url};
 use zirbana_accounts::{Observation, Operation, ProviderError, Refusal};
 
-use super::{PROVIDER, ROUTE_TABLES, Request, missing, observed, parts};
-use crate::networks::{Machine, NAME, rule_name};
+use super::{PROVIDER, Request, missing, observed, parts};
+use crate::networks::{Machine, rule_name};
 use crate::resources::{IpForwarding, NextHop, Resource, Route, RouteTable};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -71,7 +71,7 @@ pub(super) async fn put(
         let rows = rows.collect::<Result<Vec<_>, ProviderError>>()?;
         let operation = match held {
             Some(_) => super::edit(account, id, "routes", json!(rows), attempt).await?,
-            None => account.create(ROUTE_TABLES, &request.lookup().name(NAME), request.owner, json!({ "properties": { "routes": rows } })).await?.operation,
+            None => super::submit(account, id, Some(&super::body(account, request.owner, &json!({ "routes": rows }))?), Revision::New, attempt).await?,
         };
         if operation.is_some() {
             return Ok(operation);

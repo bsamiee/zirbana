@@ -2,7 +2,7 @@
 
 `zirbana-accounts` opens authenticated clients of cloud and hosting providers, and states one contract for every resource they hold. A capability package supplies the native calls of a machine, a disk or a database server. A caller then discovers, reads, adopts, changes and removes each of them in the same way.
 
-Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list, `aws-regions` covers every enabled region of an AWS account, `google-compute` follows Compute Engine operations and `google-sql` follows Cloud SQL operations. No feature is on by default.
+Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list, `aws-compute` supplies EC2 resources in every enabled region of an AWS account, `google-compute` supplies Compute Engine resources and follows their operations, and `google-sql` follows Cloud SQL operations. No feature is on by default.
 
 ## [01]-[USE]
 
@@ -59,14 +59,18 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 | :-----: | :---------- | :------------------------------------------------------------------------------------------------------------ |
 |  [01]   | `discover`  | Every resource in the scope, foreign ones included. A region that cannot be read is a failure beside the rest |
 |  [02]   | `read`      | One resource by native ID, or by the request that owns it                                                     |
-|  [03]   | `adoption`  | How each field a caller wants to manage compares, and what the provider cannot record                         |
-|  [04]   | `adopt`     | Writes the owner mark. Another owner's mark is refused                                                        |
-|  [05]   | `create`    | Submits one request under its owner. `replay` states how it can be sent again                                 |
-|  [06]   | `change`    | Compares the live resource with the change and submits it only when they differ                               |
-|  [07]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                               |
+|  [03]   | `adopt`     | Writes the owner mark. Another owner's mark is refused                                                        |
+|  [04]   | `create`    | Submits one request under its owner. `replay` states how it can be sent again                                 |
+|  [05]   | `change`    | Compares the live resource with the change and submits it only when they differ                               |
+|  [06]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                               |
 
 - `Recorded` holds the native identity and owner a caller stored. A change is refused when either no longer matches
 - `Observation::owner` is empty on an unmarked resource. It is `Owner::Request` for a UUID and `Owner::Other` for other text under the same key
+- `Resource::compare` states how a resource you read stands against one change. Compare each field you intend to manage before adopting it
+- `Supplier::marks` is false where the provider records no owner. An empty `Observation::revision` means that it reports no version
+- Implement `Kind` for a type to supply it from every account of a provider. It states the calls and fields that differ. Listing, lookup, marks and submission are shared
+- `ec2::Kind` covers AWS accounts and `compute_engine::Kind` Google Cloud projects. `rest::Kind<Account>` covers DigitalOcean, Azure, Hostinger, Incus and any account that implements `rest::Rest`
+- `Subscription` accepts a name in place of an ID within its resource group, and `Project` accepts the path of a Compute Engine resource
 - Marks are stored as the tag, label or key `owning-request`. A team's own `owner` tag stays as it is
 
 ## [04]-[OUTCOMES]
@@ -75,4 +79,5 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `ProviderError::refusal` separates an absent resource, a replaced one, another owner, a state to change first and an unsupported request
 - `Submission` holds the resource ID and the operation to follow. Without an operation, read the resource until it has the requested state
 - `Scope::status` reports an operation as pending with the provider's delay, awaiting a person, failed with its reason, finished or expired
+- `Scope::location` and `Scope::status` need no implementation for a provider without regions or named operations
 - Store an operation as JSON and follow it from any process

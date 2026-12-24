@@ -17,39 +17,80 @@ bench   = false
 [[test]]
 name = "service-manager"
 path = "../../../tests/crates/hosts/service-manager/main.rs"
+required-features = ["manager"]
 
 [[test]]
 name = "host"
 path = "../../../tests/crates/hosts/service-manager/host/main.rs"
+required-features = ["manager"]
 test = false
 
+[features]
+default = ["manager"]
+manager = [
+    "dep:async-trait",
+    "dep:backon",
+    "dep:croner",
+    "dep:fs-err",
+    "dep:futures",
+    "dep:hmac-sha256",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:jiff",
+    "dep:petgraph",
+    "dep:plist",
+    "dep:rustix",
+    "dep:serde_json",
+    "dep:serde_with",
+    "dep:strum",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:validated",
+    "dep:zbus",
+    "dep:zbus_systemd",
+    "dep:zirbana-filesystem",
+    "dep:zirbana-machine",
+    "dep:zirbana-ssh",
+    "dep:zirbana-terminal",
+]
+schema = ["dep:schemars"]
+
 [dependencies]
-async-trait.workspace = true
-backon.workspace = true
-croner.workspace = true
+async-trait = { workspace = true, optional = true }
+backon = { workspace = true, optional = true }
+croner = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["display"] }
-futures = { workspace = true, features = ["alloc"] }
-hmac-sha256.workspace = true
-http.workspace = true
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { workspace = true, features = ["tokio"] }
+fs-err = { workspace = true, optional = true }
+futures = { workspace = true, features = ["alloc"], optional = true }
+hmac-sha256 = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["client", "http1"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
 itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["std"] }
+jiff = { workspace = true, features = ["serde", "std"], optional = true }
 nonempty-collections = { workspace = true, features = ["serde"] }
-petgraph = { workspace = true, features = ["graphmap", "std"] }
-plist.workspace = true
-rustix.workspace = true
+petgraph = { workspace = true, features = ["graphmap", "std"], optional = true }
+plist = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true }
+schemars = { workspace = true, features = ["derive", "std"], optional = true }
 serde.workspace = true
-serde_json.workspace = true
-serde_with.workspace = true
-strum.workspace = true
-thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"] }
-tokio-util = { workspace = true, features = ["io"] }
-validated.workspace = true
-zirbana-machine.workspace = true
-zirbana-ssh.workspace = true
+serde_json = { workspace = true, optional = true }
+serde_with = { workspace = true, optional = true }
+strum = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"], optional = true }
+tokio-util = { workspace = true, features = ["io"], optional = true }
+validated = { workspace = true, optional = true }
+zbus = { workspace = true, optional = true }
+zbus_systemd = { workspace = true, features = ["systemd1"], optional = true }
+zirbana-filesystem = { workspace = true, optional = true }
+zirbana-machine = { workspace = true, optional = true }
+zirbana-ssh = { workspace = true, optional = true }
+zirbana-terminal = { workspace = true, features = ["serde"], optional = true }
 
 [dev-dependencies]
 fs-err = { workspace = true, features = ["tokio"] }

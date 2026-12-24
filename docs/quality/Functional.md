@@ -10,7 +10,7 @@ Pass the information a decision needs as values. Put I/O in the operation that a
 - Return the next decision or requested effect as a value. Execute it in the same branch that establishes its prerequisites
 - Return results as expressions. Bind repeated calculations once and defer work until a branch needs it
 
-`WorkerState::step` takes an event and both clock readings. The worker driver waits, calls the store and feeds responses into the state machine. Deadline arithmetic uses a monotonic clock. Schedules and timestamps use wall time. [Worker driver](../../crates/messaging/jobs/worker/driver.rs)
+`WorkerState::step` takes an event and both clock readings, and returns commands with the next wake or the end. Each held job has one stage. The worker driver waits, calls the store and feeds responses back. Deadline arithmetic uses a monotonic clock. Schedules and timestamps use wall time. [Worker driver](../../crates/messaging/jobs/worker/driver.rs)
 
 ## [02]-[TRAVERSAL]
 

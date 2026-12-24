@@ -117,7 +117,7 @@ impl<'declaration> Request<'declaration> {
                 let state = claim.state();
                 let held = state.contents.servers.get(name).ok_or_else(|| unsupported(machine, "there is no pending allocation to recover"))?;
                 let operation = self::creation(machine, held)?.clone();
-                let attempt = state.journal().require(&operation)?.request();
+                let attempt = claim.state().journal().require(&operation)?.request();
                 if matches!(creation, Creation::Retry) {
                     (held.launch.as_deref() == Some(fingerprint.as_str()))
                         .ok_or_else(|| unsupported(machine, format!("request {attempt} needs its original account, network, and SSH public key to be sent again")))?;
@@ -259,11 +259,11 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
             verify_scope(&machine.capacity, held)?;
             verify_reference(machine, held, id)?;
             let instance = located(accounts, &machine.capacity, id).await?;
-            let (managed, fits) = (matches!(origin, Origin::Adopt(_)), fits(&machine.capacity, &instance));
-            (managed || fits).ok_or_else(|| unsupported(machine, format!("declared {}, found {}", machine.capacity, instance.observed)))?;
+            let (managed, sized) = (matches!(origin, Origin::Adopt(_)), fits(&machine.capacity, &instance));
+            (managed || sized).ok_or_else(|| unsupported(machine, format!("declared {}, found {}", machine.capacity, instance.observed)))?;
             identity(machine, held.and_then(record_identity), &instance.identity.immutable)?;
             let outcome = held.and_then(|allocation| allocation.operation.as_ref()).and_then(|operation| state.journal().get(operation)).and_then(Operation::outcome);
-            let provision = match (fits, outcome) {
+            let provision = match (sized, outcome) {
                 _ if !managed => None,
                 (false, _) => Some(Provision::Resize),
                 (true, Some(OperationOutcome::Applied)) if is_running(&instance) => None,
@@ -529,7 +529,7 @@ pub(super) async fn provision(
     claim: &Claim,
 ) -> Result<Vec<(Name, DeploymentError)>, DeploymentError> {
     let accounts = Accounts::new(rollout.secrets, rollout.native);
-    let connections = Connections::new(rollout.project, rollout.environment, &accounts, rollout.secrets);
+    let connections = Connections::new(&rollout.host.home, rollout.project, rollout.environment, &accounts, rollout.secrets);
     let revision = claim.state().pending().map(|pending| pending.revision).ok_or_else(|| unsupported_environment(rollout, "machine allocation requires a recorded release identity"))?;
     let mut failures = Vec::new();
     let mut launches = Vec::new();

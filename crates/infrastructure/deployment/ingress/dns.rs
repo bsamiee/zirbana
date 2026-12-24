@@ -130,10 +130,12 @@ pub(super) async fn published(
             let held = OptionFuture::from((!external).then(|| bound.plan(holder, &previous, &previous, false))).await.transpose();
             held.is_ok_and(|held| held.is_none_or(|plan| plan.changes().is_empty()))
         };
-        if is_replaced && id.revision != revision {
-            let reason = "a corrected plan replaced it before any record changed".to_owned();
-            claim.finish(&id, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;
-            continue;
+        if is_replaced {
+            let next = OperationId { revision, ..id.clone() };
+            claim.update(|draft| draft.journal_mut().replace(&id, &next, Timestamp::now(), Some(owner.clone()))).await?;
+            if next != id {
+                continue;
+            }
         }
         let accepted = accepted.filter(|_| !is_replaced);
         let is_accepted = accepted.is_some();

@@ -15,7 +15,7 @@ use zirbana::route::Edge;
 use zirbana_accounts::{Lookup, Observation, Progress, Recorded, Supplier};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::Zone;
-use zirbana_docker::{Daemon, Docker, Project};
+use zirbana_docker::{Docker, Project};
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 use zirbana_edge::{Connector, Tunnel};
 use zirbana_placement::catalog::ServiceEngine;
@@ -49,14 +49,13 @@ struct Route {
 
 pub(super) async fn published(
     gateway: &Gateway<'_>,
-    daemon: &Daemon,
     routes: &[(&Domain, &DnsZone, &Edge)],
     (claim, revision): (&Claim, Revision),
     accounts: &Accounts,
     deadline: Instant,
 ) -> Result<(), DeploymentError> {
     for connection in prepared(gateway, routes, &Provisioning { claim, revision, deadline: Some(deadline) }, accounts).await? {
-        serve(gateway, daemon, &connection, (claim, revision), accounts, deadline).await?;
+        serve(gateway, &connection, (claim, revision), accounts, deadline).await?;
     }
     Ok(())
 }
@@ -84,7 +83,7 @@ async fn prepared(gateway: &Gateway<'_>, declared: &[(&Domain, &DnsZone, &Edge)]
     Ok(connections)
 }
 
-async fn serve(gateway: &Gateway<'_>, daemon: &Daemon, connection: &Connection, (claim, revision): (&Claim, Revision), accounts: &Accounts, deadline: Instant) -> Result<(), DeploymentError> {
+async fn serve(gateway: &Gateway<'_>, connection: &Connection, (claim, revision): (&Claim, Revision), accounts: &Accounts, deadline: Instant) -> Result<(), DeploymentError> {
     let Some(Route { tunnels, .. }) = connection.routes.first() else { return Ok(()) };
     let run = async |connector: Connector| {
         let body = ContainerCreateBody {
@@ -92,7 +91,7 @@ async fn serve(gateway: &Gateway<'_>, daemon: &Daemon, connection: &Connection, 
             env: Some(connector.environment.iter().map(|(name, value)| format!("{name}={}", value.expose_secret())).collect()),
             ..ContainerCreateBody::default()
         };
-        gateway.converge(daemon, &connector_name(&gateway.name, &connection.tunnel.identity.id), ServiceEngine::Cloudflared, body).await
+        gateway.converge(&connector_name(&gateway.name, &connection.tunnel.identity.id), ServiceEngine::Cloudflared, body).await.map(drop)
     };
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let served = Box::pin(tunnels.serve(&connection.tunnel, &connection.origins, Uuid::new_v4(), run, remaining())).await?;

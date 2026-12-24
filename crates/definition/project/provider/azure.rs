@@ -2,8 +2,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::names::VariableName;
-use crate::reference::{Origin, ResourceOptions, ZoneId};
-use crate::schema::Annotation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,18 +52,11 @@ pub struct FlexibleServer {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "AzureDnsZone")]
-pub struct DnsZone {
-    #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
-    pub id: ZoneId,
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "Azure")]
+pub struct Zone {
     pub subscription: String,
     pub resource_group: String,
-    pub credential: Option<VariableName>,
-    #[serde(flatten)]
-    pub origin: Origin,
-    #[serde(flatten)]
-    pub options: ResourceOptions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

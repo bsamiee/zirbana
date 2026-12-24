@@ -4,7 +4,6 @@ use core::time::Duration;
 
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
-use rustix::termios::Termios;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use zirbana_terminal::process::{ExitStatus, Group};
@@ -54,7 +53,7 @@ async fn a_command_takes_its_input_and_ends_while_a_descendant_holds_its_output(
 
 #[tokio::test]
 async fn a_pseudoterminal_returns_what_was_queued_when_its_command_exits() -> Result<(), Box<dyn Error>> {
-    let (pty, peer) = Pty::open(Termios::make_raw, None)?;
+    let (pty, peer) = Pty::open(None)?;
     let mut child = shell("test -t 1 && seq 1 2000").stdout(peer).kill_on_drop(true).spawn()?;
     let mut output = Vec::new();
     let exited = async { drop(child.wait().await) };

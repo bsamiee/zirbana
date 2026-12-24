@@ -460,7 +460,7 @@ async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt()
     assert_eq!(portfolio.completed, [&steps[0]]);
     assert_matches!(
         &portfolio.failed,
-        Some((step, ProviderError::Sdk { code: Some(code), source, .. })) if *step == &steps[1] && code == "AccessDenied" && format!("{source:?}").contains("replacement ACL has not loaded")
+        Some((step, ProviderError::Sdk { status: Some(StatusCode::FORBIDDEN), source, .. })) if *step == &steps[1] && format!("{source:?}").contains("replacement ACL has not loaded")
     );
     assert_eq!(shop.completed, [&steps[3]]);
     assert!(shop.failed.is_none());

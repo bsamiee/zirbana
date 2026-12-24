@@ -1,28 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::TryStreamExt;
-use google_cloud_compute_v1::client::Firewalls;
-use google_cloud_compute_v1::model::Firewall as Native;
+use google_cloud_compute_v1::model;
 use google_cloud_compute_v1::model::firewall::{Allowed, Direction};
+use google_cloud_compute_v1::model::firewalls::UpdateRequest;
 use ipnet::IpNet;
 use itertools::{Itertools, iproduct};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Location, resource_path};
-use zirbana_accounts::google::{Project, items};
+use zirbana_accounts::compute_engine::{Mutation, Native, Path, described, resource_path};
+use zirbana_accounts::google::Project;
 use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError};
 
-use super::{NAME, PROVIDER, Request, submit};
+use super::{NAME, Request};
 use crate::networks::{named_rules, rule_name};
 use crate::resources::{Firewall, IngressRule, Ports, Protocol, Resource};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn rules(account: &Project) -> Result<Firewalls, ProviderError> { account.client.open(Firewalls::builder()).await }
-
-pub(super) async fn list(account: &Project) -> Result<Vec<Native>, ProviderError> {
-    let listed = items(rules(account).await?.list().set_project(&account.id).by_item()).try_collect().await;
-    listed.map_err(ProviderError::sdk(PROVIDER, "list firewall rules"))
-}
+pub(super) async fn list(account: &Project) -> Result<Vec<model::Firewall>, ProviderError> { model::Firewall::list(account, None).try_collect().await }
 
 pub(super) async fn read(account: &Project, request: &Request<'_>, subnets: &BTreeMap<IpNet, &str>) -> Result<Observation<Resource>, ProviderError> {
     let network = request.network_id();
@@ -39,10 +34,10 @@ pub(super) async fn read(account: &Project, request: &Request<'_>, subnets: &BTr
 pub(super) async fn put(account: &Project, request: &Request<'_>, subnets: &BTreeMap<IpNet, &str>, found: Option<&Observation<Resource>>, attempt: Uuid) -> Result<Operation, ProviderError> {
     let name = request.lookup().name(NAME);
     let (sources, allowed) = within(subnets);
-    let body = Native::new().set_name(&*name).set_description(request.owner.to_string()).set_network(request.network_id()).set_source_ranges(sources).set_allowed(allowed);
+    let body = model::Firewall::new().set_description(request.owner).set_network(request.network_id()).set_source_ranges(sources).set_allowed(allowed);
     match found.filter(|found| found.identity.id != found.identity.immutable) {
-        Some(_) => submit!(account, Location::Global, rules(account).await?.update().set_firewall(&*name).set_body(body), attempt, "change the network's internal rule"),
-        None => submit!(account, Location::Global, rules(account).await?.insert().set_body(body), attempt, "admit the network's internal traffic"),
+        Some(_) => UpdateRequest::new().set_firewall(&*name).set_body(body.set_name(&*name)).submit(account, attempt).await,
+        None => body.insert(Path { place: "", name: &name }).submit(account, attempt).await,
     }
 }
 
@@ -50,14 +45,12 @@ pub(super) async fn open(account: &Project, request: &Request<'_>, rule: Ingress
     let IngressRule { protocol, ports, source } = rule;
     let allowed = Allowed::new().set_ip_protocol(if protocol == Protocol::Any { "all".to_owned() } else { protocol.to_string() });
     let ports = (ports != Ports::ALL && matches!(protocol, Protocol::Tcp | Protocol::Udp)).then(|| format!("{}-{}", ports.first, ports.last));
-    let body = Native::new().set_name(rule_name(request.owner, rule)).set_description(request.owner.to_string()).set_network(request.network_id()).set_source_ranges([source.to_string()]);
-    let call = rules(account).await?.insert().set_body(body.set_allowed([allowed.set_ports(ports)]));
-    submit!(account, Location::Global, call, attempt, "create the firewall rule")
+    let body = model::Firewall::new().set_description(request.owner).set_network(request.network_id()).set_source_ranges([source.to_string()]);
+    body.set_allowed([allowed.set_ports(ports)]).insert(Path { place: "", name: &rule_name(request.owner, rule) }).submit(account, attempt).await
 }
 
 pub(super) async fn close(account: &Project, name: &str, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
-    let attempt = Uuid::new_v5(&attempt, name.as_bytes());
-    match submit!(account, Location::Global, rules(account).await?.delete().set_firewall(name), attempt, "delete the firewall rule") {
+    match model::Firewall::delete(Path { place: "", name }).submit(account, Uuid::new_v5(&attempt, name.as_bytes())).await {
         Err(error) if error.status().is_some_and(|status| status.as_u16() == 404) => Ok(None),
         answer => answer.map(Some),
     }
@@ -74,21 +67,22 @@ pub(super) async fn delete(account: &Project, owner: Uuid, firewall: &Firewall, 
     Ok(None)
 }
 
-pub(super) fn firewalls(rules: Vec<Native>) -> Vec<Result<Observation<Resource>, ProviderError>> {
+pub(super) fn firewalls(rules: Vec<model::Firewall>) -> Vec<Observation<Resource>> {
     let networks = rules.into_iter().into_group_map_by(|rule| network_of(rule).to_owned());
     let described = networks.into_iter().map(|(network, held)| {
-        let owner = held.iter().find_map(owner_of);
-        Ok(Observation::new(&network, &network, owner.map(Owner::Request), true, firewall(&network, held.iter(), owner).into()))
+        let owner = held.iter().find_map(|rule| described(rule.description.as_deref()));
+        let own = if let Some(Owner::Request(owner)) = &owner { Some(*owner) } else { None };
+        Observation::new(&network, &network, owner, true, firewall(&network, held.iter(), own).into())
     });
     described.collect()
 }
 
-fn firewall<'rule>(network: &str, rules: impl Iterator<Item = &'rule Native>, owner: Option<Uuid>) -> Firewall {
+fn firewall<'rule>(network: &str, rules: impl Iterator<Item = &'rule model::Firewall>, owner: Option<Uuid>) -> Firewall {
     let inbound = rules.filter(|rule| rule.disabled != Some(true) && rule.direction.as_ref().is_none_or(|direction| *direction == Direction::Ingress));
     Firewall::new(Some(network.to_owned()), inbound.flat_map(|native| named_rules(owner, native.name.as_deref(), decode(native))))
 }
 
-fn decode(native: &Native) -> Result<Vec<IngressRule>, String> {
+fn decode(native: &model::Firewall) -> Result<Vec<IngressRule>, String> {
     let is_plain = native.denied.is_empty() && native.source_tags.is_empty() && native.source_service_accounts.is_empty() && native.target_tags.is_empty() && native.target_service_accounts.is_empty();
     let allowed = native.allowed.iter().map(|allowed| {
         let protocol = match allowed.ip_protocol.as_deref()? {
@@ -114,6 +108,4 @@ fn decode(native: &Native) -> Result<Vec<IngressRule>, String> {
 
 fn within(subnets: &BTreeMap<IpNet, &str>) -> (BTreeSet<String>, Vec<Allowed>) { (subnets.keys().map(|prefix| prefix.trunc().to_string()).collect(), vec![Allowed::new().set_ip_protocol("all")]) }
 
-fn network_of(rule: &Native) -> &str { rule.network.as_deref().map_or_default(resource_path) }
-
-fn owner_of(rule: &Native) -> Option<Uuid> { rule.description.as_deref()?.parse().ok() }
+fn network_of(rule: &model::Firewall) -> &str { rule.network.as_deref().map_or_default(resource_path) }

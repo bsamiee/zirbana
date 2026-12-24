@@ -9,7 +9,7 @@ use hickory_resolver::proto::rr::Name;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::google::{Project, items, optional, write_error};
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Submission};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Replay, Submission, Supplier};
 
 use super::{Visibility, Zone, ZoneProvider};
 use crate::changes::{Capabilities, Record, RecordChange, at_names};
@@ -24,21 +24,15 @@ const PROVIDER: Provider = Provider::Google;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl ZoneProvider for Project {
-    fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, ..Capabilities::default() } }
+impl Supplier<Zone> for Project {
+    fn list(&self) -> Discovery<'_, Zone> { zones(self, None) }
 
-    fn zones<'zones>(&'zones self, domain: Option<&'zones str>) -> Discovery<'zones, Zone> {
-        let listed = async move {
-            let request = self.client.open(ManagedZones::builder()).await?.list().set_project(&self.id).set_or_clear_dns_name(domain.map(dns_name).transpose()?);
-            Ok(items(request.by_item()).map(|zone| observed(self, &zone.map_err(ProviderError::sdk(PROVIDER, "list Cloud DNS zones"))?)))
-        };
-        stream::once(listed).try_flatten().boxed()
-    }
-
-    async fn read(&self, id: &str) -> Result<Option<Observation<Zone>>, ProviderError> {
-        let answer = self.client.open(ManagedZones::builder()).await?.get().set_project(&self.id).set_managed_zone(id).send().await;
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> {
+        let answer = self.client.open(ManagedZones::builder()).await?.get().set_project(&self.id).set_managed_zone(lookup.name("zone")).send().await;
         optional(answer, "read the Cloud DNS managed zone")?.map(|held| observed(self, &held)).transpose()
     }
+
+    fn replay(&self) -> Replay { Replay::Name }
 
     async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = ManagedZone::new().set_name(Lookup::Owner(owner).name("zone")).set_dns_name(dns_name(domain)?).set_description(format!("Records of {domain}"));
@@ -47,8 +41,6 @@ impl ZoneProvider for Project {
         let id = made.map_err(write_error("create a public Cloud DNS zone"))?.name.ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed())?;
         Ok(Submission::new(id, None))
     }
-
-    fn marks(&self) -> bool { true }
 
     async fn mark(&self, found: &Observation<Zone>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let zones = self.client.open(ManagedZones::builder()).await?;
@@ -62,6 +54,13 @@ impl ZoneProvider for Project {
         let request = self.client.open(ManagedZones::builder()).await?.delete().set_project(&self.id).set_managed_zone(&found.identity.id);
         request.send().await.map(|()| None).map_err(write_error("delete the Cloud DNS zone"))
     }
+}
+
+#[async_trait]
+impl ZoneProvider for Project {
+    fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, ..Capabilities::default() } }
+
+    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> { zones(self, Some(domain)) }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let client = self.client.open(ResourceRecordSets::builder()).await?;
@@ -104,6 +103,14 @@ impl ZoneProvider for Project {
             Some(status) => Err(ProviderError::sdk(PROVIDER, "read the Cloud DNS change")(format!("{id} reported {status:?}"))),
         }
     }
+}
+
+fn zones<'zones>(account: &'zones Project, domain: Option<&'zones str>) -> Discovery<'zones, Zone> {
+    let listed = async move {
+        let request = account.client.open(ManagedZones::builder()).await?.list().set_project(&account.id).set_or_clear_dns_name(domain.map(dns_name).transpose()?);
+        Ok(items(request.by_item()).map(|zone| observed(account, &zone.map_err(ProviderError::sdk(PROVIDER, "list Cloud DNS zones"))?)))
+    };
+    stream::once(listed).try_flatten().boxed()
 }
 
 fn dns_name(domain: &str) -> Result<String, ProviderError> { absolute(domain).map(|name| name.to_ascii()).map_err(ProviderError::sdk(PROVIDER, "read the domain")) }

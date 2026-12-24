@@ -141,11 +141,14 @@ impl Gateway<'_> {
         let publication = match recorded {
             Some(held) if held.proxy == proxy && held.release == release && (installed == release.configuration || !settled && installed == held.change.previous) => held,
             Some(held) if settled || installed != held.change.previous => return Err(refused(self.owner.name(), "the native proxy changed after this publication was dispatched")),
-            _ => {
+            unsent => {
                 let active = observe_until(deadline, async || Ok(Some(serving.loaded().await?))).await?;
                 expected.is_none_or(|before| before.are_loaded(&active)).ok_or_else(|| refused(self.owner.name(), "the live ingress configuration drifted from the recorded release"))?;
                 let change = serving.prepare(ROUTES, &release.configuration).await?;
                 let prepared = Publication { proxy, change, drain_for: Some(within), release };
+                if unsent.is_some() {
+                    claim.update(|draft| draft.journal_mut().replace(&id, &id, Timestamp::now(), Some(self.owner.clone()))).await?;
+                }
                 claim.receive(&id, NativeReceipt::Route { state: serde_json::to_value(&prepared)? }).await?;
                 prepared
             }
@@ -263,7 +266,7 @@ pub(crate) fn recreated(operation: &Operation, project: &Project, owner: &Name, 
     if publication.release.backends.is_empty() {
         return Ok(false);
     }
-    let containers = |name: &Name| inventory.machines.get(name)?.host.as_ref()?.containers.as_ref();
+    let containers = |name: &Name| inventory.machines.get(name)?.host.as_ref()?.containers();
     let proxy_changed = containers(owner).is_some_and(|containers| containers.get(&proxy_name(project)).map(|held| &held.id) != Some(&publication.proxy));
     let backend_changed = publication.release.backends.iter().any(|(address, backend)| {
         containers(&backend.machine).is_some_and(|containers| {

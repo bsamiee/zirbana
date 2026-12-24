@@ -3,15 +3,17 @@ use std::collections::BTreeMap;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::builders::IpPermissionBuilder;
 use aws_sdk_ec2::types::{AttributeBooleanValue, InternetGateway, IpPermission, IpRange, Ipv6Range, ResourceType, RouteState, RouteTable, SecurityGroup, Subnet};
+use futures::TryStreamExt;
 use futures::future::join4;
 use ipnet::IpNet;
 use itertools::{Either, Itertools};
 use uuid::Uuid;
 use zirbana_accounts::aws::write_error;
+use zirbana_accounts::ec2::{filter, once, owner, owner_tags, selection};
 use zirbana_accounts::{Lookup, Observation, Owner, ProviderError, Submission};
 
 use super::routes::{INTERNET, main_table, route_at};
-use super::{PROVIDER, Request, done, filter, marks, missing, once, owner, selection};
+use super::{PROVIDER, Request, done, missing};
 use crate::resources::{Firewall, IngressRule, NextHop, Ports, Protocol, Resource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -45,10 +47,11 @@ pub(super) async fn read(client: &Client, request: &Request<'_>, subnets: &BTree
 
 async fn perimeter(client: &Client, network: &str, subnets: &BTreeMap<IpNet, &str>) -> Result<Perimeter, ProviderError> {
     let within = || vec![filter("vpc-id", network)];
-    let groups = within().into_iter().chain([filter("group-name", "default")]).collect();
+    let groups = within().into_iter().chain([filter("group-name", "default")]).collect::<Vec<_>>();
     let gateways = vec![filter("attachment.vpc-id", network)];
-    let (gateways, tables, groups, held) =
-        join4(super::internet_gateways(client, gateways), super::route_tables(client, within()), super::security_groups(client, groups), super::subnets(client, within())).await;
+    let (gateways, tables) = (super::internet_gateways(client, Some(gateways)).try_collect::<Vec<_>>(), super::route_tables(client, Some(within())).try_collect::<Vec<_>>());
+    let (groups, held) = (super::security_groups(client, Some(groups)).try_collect::<Vec<_>>(), super::subnets(client, Some(within())).try_collect::<Vec<_>>());
+    let (gateways, tables, groups, held) = join4(gateways, tables, groups, held).await;
     let tables = tables?;
     let wanted = |id: &str| subnets.is_empty() || subnets.values().any(|subnet| *subnet == id);
     let foreign = tables.iter().filter(|table| owner(table.tags()).is_none() && route_at(table, INTERNET).is_none());
@@ -85,11 +88,11 @@ pub(super) async fn put(client: &Client, request: &Request<'_>, subnets: &BTreeM
 
 async fn attach_internet_gateway(client: &Client, network: &str, owner: Uuid) -> Result<String, ProviderError> {
     let lookup = Lookup::Owner(owner);
-    let detached = super::internet_gateways(client, selection("internet-gateway-id", lookup)).await?.into_iter().filter(|gateway| gateway.attachments().is_empty());
+    let detached = super::internet_gateways(client, Some(vec![selection("internet-gateway-id", lookup)])).try_collect::<Vec<_>>().await?.into_iter().filter(|gateway| gateway.attachments().is_empty());
     let gateway = match PROVIDER.unique(lookup, detached)? {
         Some(gateway) => Some(gateway),
         None => {
-            let creation = client.create_internet_gateway().tag_specifications(marks(owner, ResourceType::InternetGateway));
+            let creation = client.create_internet_gateway().tag_specifications(owner_tags(ResourceType::InternetGateway, owner));
             creation.customize().config_override(once()).send().await.map_err(write_error("create the internet gateway"))?.internet_gateway
         }
     };
@@ -101,7 +104,7 @@ async fn attach_internet_gateway(client: &Client, network: &str, owner: Uuid) ->
 
 pub(super) async fn delete(client: &Client, found: &Observation<Resource>, firewall: &Firewall) -> Result<(), ProviderError> {
     let network = firewall.network.as_deref().unwrap_or_default();
-    let gateways = super::internet_gateways(client, vec![filter("attachment.vpc-id", network)]).await?;
+    let gateways = super::internet_gateways(client, Some(vec![filter("attachment.vpc-id", network)])).try_collect::<Vec<_>>().await?;
     for gateway in gateways.into_iter().filter(|gateway| owner(gateway.tags()) == found.owner).filter_map(|gateway| gateway.internet_gateway_id) {
         let detachment = client.detach_internet_gateway().internet_gateway_id(&gateway).vpc_id(network).send().await;
         done(detachment, &["Gateway.NotAttached", "InvalidInternetGatewayID.NotFound"], "detach the internet gateway")?;

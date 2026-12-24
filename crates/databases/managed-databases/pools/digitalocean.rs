@@ -1,24 +1,23 @@
+use core::future::ready;
 use core::num::NonZero;
 
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::Method;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Resource, Submission, Supplier};
+use zirbana_accounts::digitalocean::{Endpoint, Team};
+use zirbana_accounts::http::stated;
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Resource, Submission};
 
 use super::{Pool, Request};
 use crate::servers::digitalocean::{Cluster, Credentials, PROVIDER};
 use crate::servers::{Engine, Role};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Answer {
-    pool: Native,
-}
 
 #[derive(Deserialize)]
 struct Native {
@@ -31,63 +30,42 @@ struct Native {
     private_connection: Option<Credentials>,
 }
 
-impl Native {
-    fn observe(self, server: &str) -> Observation<Pool> {
-        let id = format!("{server}/{}", self.name);
-        let owner = self.name.strip_prefix("pool-").and_then(|owner| owner.parse().ok()).map(Owner::Request);
-        let connections = [(&self.connection, false), (&self.private_connection, true)];
-        let endpoints = connections.into_iter().filter_map(|(held, private)| held.as_ref()?.endpoint(Role::Primary, private)).collect();
-        let connection_name = self.connection.and_then(|access| access.database).filter(|name| !name.is_empty()).unwrap_or_else(|| self.name.clone());
-        let observed = Pool { server: server.to_owned(), database: self.db, user: self.user, size: self.size, endpoints, connection_name };
-        Observation { name: Some(self.name), ..Observation::new(id.clone(), id, owner, self.mode == "transaction", observed) }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Supplier<Pool> for Team {
-    fn list(&self) -> Discovery<'_, Pool> {
-        let clusters = self.client.rows::<Cluster>(["databases"], []).try_filter(|cluster| core::future::ready(cluster.engine() == Some(Engine::Postgres)));
+impl Kind<Team> for Pool {
+    const ENDPOINT: Endpoint = Endpoint { names: |_| &["databases", "pools"], listings: &[], tagged_as: None };
+    const MARKS: bool = false;
+
+    fn rows(team: &Team) -> BoxStream<'_, Result<(String, Value), ProviderError>> {
+        let clusters = team.client.rows::<Cluster>(["databases"], []).try_filter(|cluster| ready(cluster.engine() == Some(Engine::Postgres)));
         let pools = clusters.and_then(async move |cluster| {
             let server = cluster.id.to_string();
-            let held = self.client.list::<Native>(["databases", &server, "pools"], []).await?;
-            Ok(stream::iter(held.into_iter().map(move |pool| Ok(pool.observe(&server)))))
+            let held = team.client.list::<Value>(["databases", &server, "pools"], []).await?;
+            Ok(stream::iter(held.into_iter().map(move |pool| PROVIDER.decode::<Native>(&pool).map(|native| (format!("{server}/{}", native.name), pool)))))
         });
         pools.try_flatten().boxed()
     }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Pool>>, ProviderError> {
-        match lookup {
-            Lookup::Owner(_) => lookup.select(PROVIDER, self.list()).await,
-            Lookup::Id(id) => {
-                let (server, name) = parts(id)?;
-                Ok(self.client.find::<Answer>(["databases", server, "pools", name]).await?.map(|answer| answer.pool.observe(server)))
-            }
-        }
+    async fn observe(_: &Team, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+        let pool = PROVIDER.decode::<Native>(native)?;
+        let server = id.split_once('/').map_or_default(|(server, _)| server.to_owned());
+        let connections = [(&pool.connection, false), (&pool.private_connection, true)];
+        let endpoints = connections.into_iter().filter_map(|(held, private)| held.as_ref()?.endpoint(Role::Primary, private)).collect();
+        let connection_name = pool.connection.and_then(|access| access.database).filter(|name| !name.is_empty()).unwrap_or_else(|| pool.name.clone());
+        let observed = Self { server, database: pool.db, user: pool.user, size: pool.size, endpoints, connection_name };
+        Ok(Some(Observation { name: Some(pool.name.clone()), ..Observation::new(id.clone(), id, Owner::named("pool", &pool.name), pool.mode == "transaction", observed) }))
     }
 
-    fn replay(&self) -> Replay { Replay::Name }
-
-    fn marks(&self) -> bool { false }
-
-    async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let server = &request.server.identity.id;
+    async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let (server, name) = (&request.server.identity.id, Lookup::Owner(owner).name("pool"));
         (request.server.observed.engine == Engine::Postgres).ok_or_else(|| PROVIDER.refuse(server, Refusal::Unsupported("connection pools require a PostgreSQL cluster")))?;
-        let body = json!({ "name": Lookup::Owner(owner).name("pool"), "mode": "transaction", "db": request.database, "user": request.user, "size": request.size });
-        self.client.write::<Answer>(Method::POST, ["databases", server, "pools"], &body).await.map(|answer| Submission::new(format!("{server}/{}", answer.pool.name), None))
+        let body = json!({ "name": name, "mode": "transaction", "db": request.database, "user": request.user, "size": request.size });
+        team.client.submit(Method::POST, ["databases", server, "pools"], Some(&body)).await.map(|()| Submission::new(format!("{server}/{name}"), None))
     }
 
-    async fn apply(&self, found: &Observation<Pool>, size: &<Pool as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (server, name) = parts(&found.identity.id)?;
+    async fn apply(team: &Team, found: &Observation<Self>, size: &<Self as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let body = json!({ "mode": "transaction", "db": found.observed.database, "user": found.observed.user, "size": size });
-        self.client.submit(Method::PUT, ["databases", server, "pools", name], Some(&body)).await.map(|()| None)
-    }
-
-    async fn delete(&self, found: &Observation<Pool>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (server, name) = parts(&found.identity.id)?;
-        self.client.delete(["databases", server, "pools", name]).await.map(|()| None)
+        team.client.submit(Method::PUT, Team::path::<Self>(&found.identity.id)?, Some(&stated(body))).await.map(|()| None)
     }
 }
-
-fn parts(id: &str) -> Result<(&str, &str), ProviderError> { id.split_once('/').ok_or_else(|| PROVIDER.refuse(id, "a pool is named by its cluster and its own name")) }

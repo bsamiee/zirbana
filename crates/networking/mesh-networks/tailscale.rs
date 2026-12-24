@@ -14,7 +14,7 @@ use serde_json::json;
 use serde_with::{DefaultOnNull, serde_as};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Progress, Provider, ProviderError, Scope, http};
+use zirbana_accounts::{Discovery, Observation, Provider, ProviderError, Scope, http};
 
 use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, member};
 
@@ -129,11 +129,7 @@ impl Tailnet {
 impl Scope for Tailnet {
     fn provider(&self) -> Provider { PROVIDER }
 
-    fn location(&self) -> &Location { const { &Location { region: None, zone: None } } }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.name.clone())) }
-
-    async fn status(&self, _: &Operation) -> Result<Progress, ProviderError> { Ok(Progress::Finished) }
 }
 
 #[async_trait]

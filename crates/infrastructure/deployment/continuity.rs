@@ -1,6 +1,7 @@
 use core::fmt;
 use std::collections::BTreeSet;
 use std::io;
+use std::path::Path;
 use std::time::Instant;
 
 use jiff::Timestamp;
@@ -13,7 +14,7 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_backup::{ArchiveFormat, Repository, RepositoryError, Subject};
 use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
@@ -187,6 +188,7 @@ impl fmt::Display for Recovery {
 }
 
 struct ArchiveSource<'source> {
+    home: &'source Path,
     project: &'source zirbana_docker::Project,
     environment: &'source Environment,
     held: &'source Secrets,
@@ -225,7 +227,7 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
         .bounded(async || {
             let accounts = Accounts::new(&held.names, native);
             let project = project(&document.backend, environment);
-            let archive = ArchiveSource { project: &project, environment: named, held: &held, accounts: &accounts, storage: &storage, deadline };
+            let archive = ArchiveSource { home: &host.home, project: &project, environment: named, held: &held, accounts: &accounts, storage: &storage, deadline };
             Box::pin(saved(requested, &storage, named.backup.as_ref().and_then(|backups| backups.schedule), async |database| Box::pin(archive.save(database, &claim)).await)).await
         })
         .await;
@@ -330,7 +332,7 @@ impl ArchiveSource<'_> {
                     }
                     None => None,
                 };
-                let connections = Connections::new(self.project, self.environment, self.accounts, &self.held.names);
+                let connections = Connections::new(self.home, self.project, self.environment, self.accounts, &self.held.names);
                 let connection = remote::server::observe(&connections, declared, &claim.state()).await?.connected(&machine)?;
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
                 let state = claim.state();
@@ -408,7 +410,7 @@ fn unrecorded(database: &Database) -> DriverError { DriverError::from(PlanError:
 
 // --- [RECOVERY]
 
-pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: &Host, request: &str) -> Result<Recovery, DeploymentError> {
+pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: &Host, request: &Address) -> Result<Recovery, DeploymentError> {
     let deadline = run.deadline();
     run.bounded(async || {
         let home = EngineHome::User(&host.home);
@@ -431,7 +433,7 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 state.contents.record.stored(&database.instance)?;
                 let declared = named.machines.iter().find(|item| item.id.name() == machine).ok_or_else(|| unreached(machine))?;
                 let project = project(&document.backend, named.id.name());
-                let connection = remote::server::observe(&Connections::new(&project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
+                let connection = remote::server::observe(&Connections::new(&host.home, &project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
                 let credentials = host.registries(held.docker_auth_config.as_ref());
                 (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, credentials, Some(machine.clone()))
             }
@@ -443,12 +445,11 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
     .await
 }
 
-fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>], subject: &str) -> Result<Database, DeploymentError> {
-    let missing = || DeploymentError::Destination { name: subject.to_owned(), reason: "choose a deployed PostgreSQL resource by app and key".to_owned() };
-    let (app, key) = subject.split_once('.').ok_or_else(missing)?;
-    let app = document.apps.iter().find(|declared| declared.id.name().as_ref() == app).ok_or_else(missing)?;
-    let key = key.parse().map_err(|_| missing())?;
-    match Bindings::new(instances).get(app, &key).map_err(DriverError::from)?.ok_or_else(missing)? {
+fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>], request: &Address) -> Result<Database, DeploymentError> {
+    let missing = || DeploymentError::Destination { name: request.to_string(), reason: "choose a deployed PostgreSQL resource of an app".to_owned() };
+    let [Segment::App(app), Segment::Database(key)] = request.segments() else { return Err(missing()) };
+    let app = document.apps.iter().find(|declared| declared.id.name() == app).ok_or_else(missing)?;
+    match Bindings::new(instances).get(app, key).map_err(DriverError::from)?.ok_or_else(missing)? {
         Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) =>
             database(binding.instance, binding.share).ok_or_else(|| BackupError::Database(Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() }).into()),
         _ => Err(missing()),

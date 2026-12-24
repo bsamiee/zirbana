@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::json;
 use uuid::Uuid;
 use validated::Validated;
-use zirbana_accounts::{Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier};
+use zirbana_accounts::{Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier};
 
 use self::access::{Access, PolicyChange, opened, public_read_change};
 use self::lifecycle::{RuleChange, expiration_change, expiration_days};
@@ -286,8 +286,6 @@ impl Scope for ObjectStorage {
         let answer = self.s3.list_buckets().max_buckets(1).send().await.map_err(self.read_error("identify the account"))?;
         Ok(answer.owner.and_then(|owner| owner.id))
     }
-
-    async fn status(&self, _: &Operation) -> Result<Progress, ProviderError> { Ok(Progress::Finished) }
 }
 
 #[async_trait]

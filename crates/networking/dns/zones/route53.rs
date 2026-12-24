@@ -19,7 +19,7 @@ use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, read_error, write_error};
 use zirbana_accounts::http::pages;
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, Progress, Provider, ProviderError, Submission};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Replay, Submission, Supplier};
 
 use super::{Visibility, Zone, ZoneProvider};
 use crate::changes::{Capabilities, Record, RecordChange, at_names, batched, sequence};
@@ -38,45 +38,42 @@ const TAGGED_ZONES: usize = 10;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl ZoneProvider for Account {
-    fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, ..Capabilities::default() } }
-
-    fn zones<'zones>(&'zones self, domain: Option<&'zones str>) -> Discovery<'zones, Zone> {
+impl Supplier<Zone> for Account {
+    fn list(&self) -> Discovery<'_, Zone> {
         let client = Client::new(self.config());
-        let Some(domain) = domain else {
-            let zones = stream::once(async move { client.list_hosted_zones().into_paginator().items().send().try_collect().await.map_err(read_error("list Route 53 hosted zones")) });
-            let tagged = zones.map_ok(|zones| stream::iter(zones.into_iter().chunks(TAGGED_ZONES).into_iter().map(|zones| Ok(zones.collect_vec())).collect_vec())).try_flatten();
-            let observed = tagged.and_then(async |batch: Vec<HostedZone>| {
-                let owners = owners(self, batch.iter().map(|zone| identifier(zone.id()).to_owned())).await?;
-                Ok(stream::iter(core::iter::zip(batch, owners).map(|(zone, owner)| Ok(observed(&zone, owner, None, visibility(&zone, None, false)))).collect_vec()))
-            });
-            return observed.try_flatten().boxed();
-        };
-        let named = async move {
-            let zones = client.list_hosted_zones_by_name().dns_name(domain).send().await.map_err(read_error("find a Route 53 hosted zone"))?.hosted_zones;
-            Ok(stream::iter(zones.into_iter().filter(move |zone| zone.name().trim_end_matches('.').eq_ignore_ascii_case(domain)).map(Ok)))
-        };
-        stream::once(named).try_flatten().try_filter_map(async |zone: HostedZone| self.read(zone.id()).await).boxed()
+        let zones = stream::once(async move { client.list_hosted_zones().into_paginator().items().send().try_collect().await.map_err(read_error("list Route 53 hosted zones")) });
+        let tagged = zones.map_ok(|zones| stream::iter(zones.into_iter().chunks(TAGGED_ZONES).into_iter().map(|zones| Ok(zones.collect_vec())).collect_vec())).try_flatten();
+        let observed = tagged.and_then(async |batch: Vec<HostedZone>| {
+            let owners = owners(self, batch.iter().map(|zone| identifier(zone.id()).to_owned())).await?;
+            Ok(stream::iter(core::iter::zip(batch, owners).map(|(zone, owner)| Ok(observed(&zone, owner, None, visibility(&zone, None, false)))).collect_vec()))
+        });
+        observed.try_flatten().boxed()
     }
 
-    async fn read(&self, id: &str) -> Result<Option<Observation<Zone>>, ProviderError> {
-        let id = identifier(id);
-        let answer = match Client::new(self.config()).get_hosted_zone().id(id).send().await {
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> {
+        let id = match lookup {
+            Lookup::Id(id) => identifier(id).to_owned(),
+            Lookup::Owner(_) => match lookup.select(PROVIDER, Supplier::<Zone>::list(self)).await? {
+                Some(found) => found.identity.id,
+                None => return Ok(None),
+            },
+        };
+        let answer = match Client::new(self.config()).get_hosted_zone().id(&id).send().await {
             Err(source) if source.as_service_error().is_some_and(GetHostedZoneError::is_no_such_hosted_zone) => return Ok(None),
             answer => answer.map_err(read_error("read the Route 53 hosted zone"))?,
         };
         let held = answer.hosted_zone().ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("hosted zone {id}")))?;
-        let owner = owners(self, [id.to_owned()]).await?.into_iter().next().flatten();
+        let owner = owners(self, [id]).await?.into_iter().next().flatten();
         Ok(Some(observed(held, owner, answer.delegation_set(), visibility(held, answer.delegation_set(), !answer.vpcs().is_empty()))))
     }
+
+    fn replay(&self) -> Replay { Replay::Name }
 
     async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
         let answer = Client::new(self.config()).create_hosted_zone().name(domain).caller_reference(owner.to_string()).send().await.map_err(write_error("create a public Route 53 hosted zone"))?;
         let made = answer.hosted_zone().ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed())?;
         Ok(Submission::new(identifier(made.id()), answer.change_info().map(submitted)))
     }
-
-    fn marks(&self) -> bool { true }
 
     async fn mark(&self, found: &Observation<Zone>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let request = Client::new(self.config()).change_tags_for_resource().resource_type(TagResourceType::Hostedzone).resource_id(&found.identity.id);
@@ -90,6 +87,20 @@ impl ZoneProvider for Account {
             Err(source) if source.as_service_error().is_some_and(DeleteHostedZoneError::is_no_such_hosted_zone) => Ok(None),
             Err(source) => Err(write_error("delete the Route 53 hosted zone")(source)),
         }
+    }
+}
+
+#[async_trait]
+impl ZoneProvider for Account {
+    fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, ..Capabilities::default() } }
+
+    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> {
+        let client = Client::new(self.config());
+        let named = async move {
+            let zones = client.list_hosted_zones_by_name().dns_name(domain).send().await.map_err(read_error("find a Route 53 hosted zone"))?.hosted_zones;
+            Ok(stream::iter(zones.into_iter().filter(move |zone| zone.name().trim_end_matches('.').eq_ignore_ascii_case(domain)).map(Ok)))
+        };
+        stream::once(named).try_flatten().try_filter_map(async |zone: HostedZone| Supplier::<Zone>::find(self, Lookup::Id(zone.id())).await).boxed()
     }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {

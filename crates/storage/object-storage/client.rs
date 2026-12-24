@@ -159,7 +159,5 @@ pub(crate) fn compatible(endpoint: &str, region: &str, key: AccessKey<'_>) -> aw
 pub(crate) fn has_code<E: ProvideErrorMetadata>(error: &SdkError<E>, expected: &str) -> bool { error.as_service_error().and_then(ProvideErrorMetadata::code) == Some(expected) }
 
 pub(crate) fn is_unsupported(error: &ProviderError) -> bool {
-    matches!(error.status(), Some(StatusCode::NOT_IMPLEMENTED | StatusCode::METHOD_NOT_ALLOWED))
-        || matches!(error.refusal(), Some(Refusal::Unsupported(_)))
-        || matches!(error, ProviderError::Sdk { code: Some(code), .. } if matches!(code.as_str(), "NotImplemented" | "MethodNotAllowed"))
+    matches!(error.status(), Some(StatusCode::NOT_IMPLEMENTED | StatusCode::METHOD_NOT_ALLOWED)) || matches!(error.refusal(), Some(Refusal::Unsupported(_)))
 }

@@ -18,9 +18,9 @@ async fn a_disk_keeps_its_owner_through_growth_attachment_and_snapshots() -> Out
 
     let created = disks.create(Request { bytes: GIBIBYTE, kind: None, snapshot: None }, owner).await?;
     let id = created.id.ok_or("the disk has no ID")?;
-    let disk = settled(disks, &id, |disk| disk.ready).await?;
-    assert_eq!((disk.observed.bytes, disk.observed.attached.len(), disk.is_owned_by(owner)), (Some(GIBIBYTE.get()), 0, true));
-    let held = Recorded { identity: disk.identity.clone(), owner: Some(owner) };
+    let unattached = settled(disks, &id, |disk| disk.ready).await?;
+    assert_eq!((unattached.observed.bytes, unattached.observed.attached.len(), unattached.is_owned_by(owner)), (Some(GIBIBYTE.get()), 0, true));
+    let held = Recorded { identity: unattached.identity.clone(), owner: Some(owner) };
     let doubled = Change::Grow(GIBIBYTE.saturating_mul(const { NonZero::new(2).unwrap() }));
     let stranger = Recorded { owner: Some(Uuid::new_v4()), ..held.clone() };
     assert_eq!(disks.change(&stranger, &doubled, request).await.err().and_then(|error| error.refusal()), Some(Refusal::Foreign), "another owner grows nothing");
@@ -30,7 +30,7 @@ async fn a_disk_keeps_its_owner_through_growth_attachment_and_snapshots() -> Out
     let place = Placement { machine: &machine, interface: Some("/dev/sdf") };
     disks.change(&held, &Change::Attach(place), request).await?;
     let attached = settled(disks, &id, |disk| disk.ready && !disk.observed.attached.is_empty()).await?;
-    assert_eq!(attached.observed.attached.first().map(|held| held.machine.as_str()), Some(machine.identity.id.as_str()));
+    assert_eq!(attached.observed.attached.first().map(|attachment| attachment.machine.as_str()), Some(machine.identity.id.as_str()));
     assert!(disks.remove(&held, request).await.is_err_and(|error| error.rejected()), "an attached disk stays");
 
     let copy = Uuid::new_v4();

@@ -3,7 +3,7 @@ use core::time::Duration;
 
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::errors::{ProviderError, Refusal};
 
@@ -39,6 +39,15 @@ impl Provider {
         ProviderError::Refused { provider: self, resource: resource.to_string(), refusal: refusal.into() }
     }
 
+    pub(crate) fn unchangeable(self, id: &str) -> ProviderError { self.refuse(id, Refusal::Unsupported("the provider has no change for it")) }
+
+    pub(crate) fn unmarkable(self, id: &str) -> ProviderError { self.refuse(id, Refusal::Unsupported("the provider records no owner on it")) }
+
+    pub fn decode<'wire, T>(self, value: impl Deserializer<'wire, Error = serde_json::Error>) -> Result<T, ProviderError>
+    where T: Deserialize<'wire> {
+        serde_path_to_error::deserialize(value).map_err(ProviderError::sdk(self, "decode the resource"))
+    }
+
     pub fn unique<T>(self, resource: impl fmt::Display, found: impl IntoIterator<Item = T>) -> Result<Option<T>, ProviderError> {
         found.into_iter().at_most_one().map_err(|_| ProviderError::ambiguous(self, resource))
     }
@@ -58,7 +67,7 @@ impl Operation {
     pub fn receipt<T>(&self, provider: Provider) -> Result<T, ProviderError>
     where T: DeserializeOwned {
         (self.provider == provider).ok_or_else(|| provider.refuse(self, "the operation belongs to another provider"))?;
-        serde_path_to_error::deserialize(&self.receipt).map_err(ProviderError::sdk(provider, "read a recorded operation"))
+        provider.decode(&self.receipt)
     }
 }
 
@@ -74,4 +83,35 @@ pub enum Progress {
 impl Progress {
     #[must_use]
     pub const fn is_pending(&self) -> bool { matches!(self, Self::Pending { .. }) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submission {
+    pub id: Option<String>,
+    pub operation: Option<Operation>,
+}
+
+impl Submission {
+    #[must_use]
+    pub fn new(id: impl Into<String>, operation: impl Into<Option<Operation>>) -> Self { Self { id: Some(id.into()), operation: operation.into() } }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Replay {
+    Token { valid: Duration },
+    Name,
+    Mark,
+    Never,
+}
+
+impl Replay {
+    #[must_use]
+    pub fn repeats(self, elapsed: Duration) -> bool {
+        match self {
+            Self::Token { valid } => elapsed < valid,
+            Self::Name => true,
+            Self::Mark | Self::Never => false,
+        }
+    }
 }

@@ -10,10 +10,8 @@ use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
 use zirbana_docker::containers::is_running;
-use zirbana_docker::images::ImageReference;
-use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
-use zirbana_docker::{ContainerSpec, Daemon, Docker, Label, Project};
+use zirbana_docker::{ContainerSpec, Docker, Label, Project};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
 use zirbana_reverse_proxy::traefik::{Host, Proxy};
@@ -110,7 +108,7 @@ impl<'deployment> Gateway<'deployment> {
 
     // --- [CONTAINERS]
 
-    pub(super) async fn container(&self, daemon: &Daemon, (public, private): (&[IpAddr], &BTreeSet<IpAddr>), certificates: Option<&Acme>) -> Result<String, DeploymentError> {
+    pub(super) async fn container(&self, (public, private): (&[IpAddr], &BTreeSet<IpAddr>), certificates: Option<&Acme>) -> Result<String, DeploymentError> {
         let volume = format!("{}.state", self.name);
         if retained_proxy(self.docker, self.project).await?.is_some() && self.docker.volume(&volume).await?.is_none() {
             return Err(refused(self.owner.name(), format!("retained ingress state {volume} is missing")));
@@ -153,28 +151,18 @@ impl<'deployment> Gateway<'deployment> {
             }),
             ..ContainerCreateBody::default()
         };
-        crate::application::ready_bridge(self.docker, self.project).await?;
-        self.converge(daemon, &self.name, ServiceEngine::Traefik, body).await?;
-        retained_proxy(self.docker, self.project).await?.ok_or_else(|| refused(self.owner.name(), "Docker did not return the ingress proxy identity"))
+        self.converge(&self.name, ServiceEngine::Traefik, body).await
     }
 
-    pub(super) async fn converge(&self, daemon: &Daemon, name: &str, engine: ServiceEngine, mut body: ContainerCreateBody) -> Result<(), DeploymentError> {
+    pub(super) async fn converge(&self, name: &str, engine: ServiceEngine, mut body: ContainerCreateBody) -> Result<String, DeploymentError> {
         let host = body.host_config.get_or_insert_default();
         host.network_mode = Some(self.bridge.clone());
         host.restart_policy = Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() });
         body.networking_config = Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(self.bridge.clone(), EndpointSettings::default())])) });
         body.labels = Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Ingress), name.to_owned()), (NAMESPACE.key(Label::Manager), "ingress".to_owned())]));
-        let image = pinned(engine.image());
-        let spec = ContainerSpec { project: self.project.clone(), name: name.to_owned(), identity: name.to_owned(), image: ImageReference::from(&image), body, .. };
-        let change = match self.docker.container(name).await? {
-            None => Change::Create(Box::new(spec)),
-            Some(held) => self.docker.plan_container(&spec, &held).await?,
-        };
-        if matches!(change, Change::Create(_) | Change::Recreate { .. }) {
-            self.docker.acquire(&image, Some(&daemon.platform)).await?;
-        }
         let retention = if name == self.name { Retention::Keep } else { Retention::Remove };
-        Ok(Box::pin(self.docker.apply_change(self.project, change, retention)).await?)
+        let spec = ContainerSpec { project: self.project.clone(), name: name.to_owned(), identity: name.to_owned(), image: pinned(engine.image()), body, retention, .. };
+        Ok(self.docker.converge(&spec).await?)
     }
 
     // --- [BACKENDS]

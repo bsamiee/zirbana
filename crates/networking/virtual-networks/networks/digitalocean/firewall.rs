@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Team, network_tag};
+use zirbana_accounts::digitalocean::{Answer, Team, network_tag};
 use zirbana_accounts::{Lookup, Observation, Operation, Owner, Progress, ProviderError, Refusal, Submission};
 
 use super::{DROPLET, NAME, PROVIDER, named_owner};
@@ -103,11 +103,6 @@ impl Native {
 }
 
 #[derive(Deserialize)]
-struct Single {
-    firewall: Native,
-}
-
-#[derive(Deserialize)]
 struct Droplet {
     id: u64,
     tags: BTreeSet<String>,
@@ -154,8 +149,8 @@ pub(super) async fn put(account: &Team, network: &str, owner: Uuid) -> Result<Su
     });
     let firewall = match own {
         Some(firewall) if is_held => firewall,
-        Some(firewall) => account.client.write::<Single>(Method::PUT, [PATH, &firewall.id], &body).await?.firewall,
-        None => account.client.write::<Single>(Method::POST, [PATH], &body).await?.firewall,
+        Some(firewall) => account.client.write::<Answer<Native>>(Method::PUT, [PATH, &firewall.id], &body).await?.item,
+        None => account.client.write::<Answer<Native>>(Method::POST, [PATH], &body).await?.item,
     };
     Ok(Submission::new(&firewall.id, Operation::new(PROVIDER, firewall.id.clone().into())))
 }
@@ -169,7 +164,7 @@ pub(super) async fn change_rule(account: &Team, method: Method, firewall: &str, 
 
 pub(super) async fn progress(account: &Team, operation: &Operation) -> Result<Progress, ProviderError> {
     let id = operation.receipt::<String>(PROVIDER)?;
-    Ok(match account.client.find::<Single>([PATH, &id]).await?.map(|found| found.firewall.status).as_deref() {
+    Ok(match account.client.find::<Answer<Native>>([PATH, &id]).await?.map(|found| found.item.status).as_deref() {
         None => Progress::Expired,
         Some("succeeded") => Progress::Finished,
         Some("waiting") => Progress::Pending { after: None },
@@ -182,14 +177,10 @@ async fn droplets(account: &Team, network: &str) -> Result<Vec<Droplet>, Provide
     struct Member {
         urn: String,
     }
-    #[derive(Deserialize)]
-    struct Answer {
-        droplet: Droplet,
-    }
 
     let members = account.client.list::<Member>(["vpcs", network, "members"], [("resource_type", "droplet")]).await?;
-    let found = join_all(members.iter().filter_map(|member| member.urn.strip_prefix(DROPLET)).map(async |id| account.client.find::<Answer>(["droplets", id]).await)).await;
-    found.into_iter().filter_map(Result::transpose).map_ok(|answer| answer.droplet).collect()
+    let found = join_all(members.iter().filter_map(|member| member.urn.strip_prefix(DROPLET)).map(async |id| account.client.find::<Answer<Droplet>>(["droplets", id]).await)).await;
+    found.into_iter().filter_map(Result::transpose).map_ok(|answer| answer.item).collect()
 }
 
 fn every(peers: &[IpNet]) -> BTreeSet<IngressRule> {

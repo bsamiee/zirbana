@@ -1,6 +1,6 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {written} from "#/values";
+import {build} from "#/values";
 
 /** An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing. */
 export type AwsEc2 = {
@@ -39,8 +39,7 @@ export type AwsS3 = {
     readonly region?: string;
 };
 
-/** Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain. */
-export type Route53Zone = {
+export type AwsZone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -59,52 +58,57 @@ export type Route53Zone = {
 /** An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing. */
 function ec2(options: AwsEc2): {
     readonly "aws.ec2": AwsEc2;
-} {
-    return written("Capacity", { "aws.ec2": { ...options } });
+};
+function ec2(...stated: unknown[]): unknown {
+    return build({"builder":"aws.ec2","kind":"Capacity","tag":"aws.ec2"}, stated);
 }
 
 /** Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable. */
 function rds(options: AwsRds): {
     readonly "aws.rds": AwsRds;
-} {
-    return written("HostedService", { "aws.rds": { ...options } });
+};
+function rds(...stated: unknown[]): unknown {
+    return build({"builder":"aws.rds","kind":"HostedService","tag":"aws.rds"}, stated);
 }
 
 /** Amazon S3 for app object storage. Provisioning is unavailable. */
 function objectStorage(options: import("#/definition").ObjectStorage): {
     readonly "aws.objectStorage": import("#/definition").ObjectStorage;
-} {
-    return written("HostedService", { "aws.objectStorage": { ...options } });
+};
+function objectStorage(...stated: unknown[]): unknown {
+    return build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, stated);
 }
 
-function vpc(region: string, options: {
+function vpc(region: string, options?: {
     readonly credential?: string;
-} = {}): {
+}): {
     readonly "aws.vpc": {
         readonly credential?: string;
         readonly region: string;
     };
-} {
-    return written("NetworkProvider", { "aws.vpc": { ...options, region } });
+};
+function vpc(...stated: unknown[]): unknown {
+    return build({"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc","arguments":["region"]}, stated);
 }
 
 /** An existing Amazon S3 bucket. */
-function s3(bucket: string, options: Omit<AwsS3, "bucket"> = {}): {
+function s3(bucket: string, options?: Omit<AwsS3, "bucket">): {
     readonly "aws.s3": AwsS3;
-} {
-    return written("Store", { "aws.s3": { ...options, bucket } });
+};
+function s3(...stated: unknown[]): unknown {
+    return build({"builder":"aws.s3","kind":"Store","tag":"aws.s3","arguments":["bucket"]}, stated);
 }
 
 /**
- * Amazon Route 53 hosted zone.
+ * Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function route53(domain: string, options: Omit<Route53Zone, "id"> = {}): {
-    readonly "aws.route53": Route53Zone;
-} {
-    const id = `zone:${domain}` as const;
-    return written("Zone", { "aws.route53": { ...options, id } });
+function route53(domain: string, options?: Omit<AwsZone, "id">): {
+    readonly "aws.route53": AwsZone;
+};
+function route53(...stated: unknown[]): unknown {
+    return build({"builder":"aws.route53","kind":"Zone","tag":"aws.route53","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
 export const aws: { readonly ec2: typeof ec2; readonly rds: typeof rds; readonly objectStorage: typeof objectStorage; readonly vpc: typeof vpc; readonly s3: typeof s3; readonly route53: typeof route53 } = { ec2, rds, objectStorage, vpc, s3, route53 };

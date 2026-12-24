@@ -29,6 +29,19 @@ pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, Error>>
     relay(messages, &mut OutputStreams::new(stdout, stderr), Mode::Logs).await
 }
 
+pub(super) fn attributed(source: Option<&str>, line: LogOutput) -> LogOutput {
+    let Some(source) = source else { return line };
+    let marked = |message: &[u8]| {
+        let ending: &[u8] = if message.ends_with(b"\n") { b"" } else { b"\n" };
+        [source.as_bytes(), b" ", message, ending].concat().into()
+    };
+    match line {
+        LogOutput::StdErr { message } => LogOutput::StdErr { message: marked(&message) },
+        LogOutput::StdOut { message } | LogOutput::Console { message } => LogOutput::StdOut { message: marked(&message) },
+        input @ LogOutput::StdIn { .. } => input,
+    }
+}
+
 async fn relay(messages: impl Stream<Item = Result<LogOutput, Error>>, output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>, mode: Mode) -> Result<(), DeploymentError> {
     let mut messages = pin!(messages);
     while let Some(frame) = messages.next().await {
@@ -83,5 +96,5 @@ pub(super) async fn attached(
         )
         .await?;
     let status = docker.exit_status(&id).await?;
-    u8::try_from(status).map(ExitStatus::Exited).map_err(|_| DockerError::Missing { subject: id }.into())
+    u32::try_from(status).map(ExitStatus::Exited).map_err(|_| DockerError::Missing { subject: id }.into())
 }

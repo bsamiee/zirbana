@@ -6,7 +6,6 @@ pub mod bindings;
 pub mod postgres;
 #[cfg(feature = "resources")]
 pub mod resources;
-pub mod statistics;
 
 mod duration;
 mod errors;
@@ -20,10 +19,10 @@ mod workflow;
 pub use duration::PositiveDuration;
 pub use errors::{ErrorCode, JobsError, StepError};
 pub use job::{Cancellation, CancellationReason, Completion, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, InitialPosition, JobStatus, Lease, NewJob, Outcome, Replay, StreamOrigin};
-pub use memory::{MemoryQueue, MemoryStream};
+pub use memory::MemoryQueue;
 #[cfg(feature = "postgres")]
 pub use postgres::Postgres;
 pub use retry::RetryPolicy;
 pub use schedule::{Cron, DstRule, MissedTimes, Schedule, ScheduleError};
-pub use worker::{Poll, Shutdown, Worker, WorkerConfig, WorkerEvent};
-pub use workflow::{Delivery, HandlerRequest, HandlerResponse, Operation, OperationKind, SignalResult};
+pub use worker::{Worker, WorkerConfig, WorkerEvent};
+pub use workflow::{Delivery, Operation, OperationKind, SignalResult};

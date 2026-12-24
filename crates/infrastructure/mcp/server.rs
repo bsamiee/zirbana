@@ -6,9 +6,8 @@ use jiff::Timestamp;
 use rmcp::handler::server::common::reject_cursor;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CancelTaskParams, CompleteRequestParams, CompleteResult, CreateTaskResult, GetTaskParams, GetTaskResult, Implementation, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProgressToken, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
-    UpdateTaskParams,
+    CallToolRequestParams, CallToolResponse, CancelTaskParams, CreateTaskResult, GetTaskParams, GetTaskResult, Implementation, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ProgressNotificationParam, ProgressToken, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool, UpdateTaskParams,
 };
 use rmcp::service::{Peer, QuitReason, RequestContext, RoleServer, ServerInitializeError, serve_server_with_ct};
 use rmcp::task_manager::{DEFAULT_TASK_TTL_MS, TaskExit, TaskManager, TaskOptions};
@@ -140,35 +139,34 @@ impl Session {
                 Box::pin(session.run(command, scope, token, work)).await.unwrap_or_else(|error| Answer::failed(&error, None)).in_directory(directory.as_deref())
             }
         };
-        match limit.filter(|_| background && context.client_capabilities().is_some_and(|client| client.supports_tasks())) {
-            Some(limit) => {
+        if background && context.client_capabilities().is_some_and(|client| client.supports_tasks()) {
+            let retained = limit.map(|limit| {
                 let budget = core::time::Duration::from(limit).saturating_add(Stop::within().into());
-                let ttl = DEFAULT_TASK_TTL_MS.max(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
-                let options = TaskOptions::new().with_ttl_ms(ttl).with_status_message("Running");
-                let task = self.0.tasks.spawn(options, move |task| {
-                    let cancel = stop.clone().drop_guard();
-                    let worker = task.clone();
-                    let operation = self.0.children.spawn_local(async move { observed(work, stop, context, worker.cancelled()).await });
-                    Box::pin(async move {
-                        let answer = operation.await.map_err(|error| TaskExit::Error(internal(error)))?;
-                        drop(cancel.disarm());
-                        answer.finish(&task)
-                    })
-                });
-                Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
-            }
-            None => {
-                let cancelled = context.ct.clone();
-                let answer = self.0.children.spawn_local(async move { observed(work, stop, context, cancelled.cancelled()).await }).await.map_err(internal)?;
-                Ok(answer.into_result().into())
-            }
+                DEFAULT_TASK_TTL_MS.max(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
+            });
+            let options = TaskOptions::new().with_ttl_ms(retained).with_status_message("Running");
+            let task = self.0.tasks.spawn(options, move |task| {
+                let cancel = stop.clone().drop_guard();
+                let worker = task.clone();
+                let operation = self.0.children.spawn_local(async move { observed(work, stop, context, worker.cancelled()).await });
+                Box::pin(async move {
+                    let answer = operation.await.map_err(|error| TaskExit::Error(internal(error)))?;
+                    drop(cancel.disarm());
+                    answer.finish(&task)
+                })
+            });
+            Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
+        } else {
+            let cancelled = context.ct.clone();
+            let answer = self.0.children.spawn_local(async move { observed(work, stop, context, cancelled.cancelled()).await }).await.map_err(internal)?;
+            Ok(answer.into_result().into())
         }
     }
 }
 
 impl ServerHandler for Session {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().enable_completions().enable_tasks().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().enable_tasks().build())
             .with_server_info(Implementation::new("zirbana", env!("CARGO_PKG_VERSION")))
             .with_instructions("Operate a backend from its definition. Use directory to select a project by path. Set within to bound a background task.")
     }
@@ -196,12 +194,6 @@ impl ServerHandler for Session {
     fn list_resources(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> impl Future<Output = Result<ListResourcesResult, ErrorData>> {
         Self::resources(request.as_ref())
     }
-
-    fn list_resource_templates(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> impl Future<Output = Result<ListResourceTemplatesResult, ErrorData>> {
-        Self::resource_templates(request.as_ref())
-    }
-
-    async fn complete(&self, request: CompleteRequestParams, context: RequestContext<RoleServer>) -> Result<CompleteResult, ErrorData> { self.complete_environment(request, context).await }
 
     async fn read_resource(&self, request: ReadResourceRequestParams, context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> { self.resource(request, context).await }
 }

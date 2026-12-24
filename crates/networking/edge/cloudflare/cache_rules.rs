@@ -48,13 +48,7 @@ impl CacheRules {
         self.client.delete(["zones", &self.zone, "rulesets", &ruleset.id, "rules", id]).await
     }
 
-    async fn ruleset(&self) -> Result<Option<Ruleset>, ProviderError> {
-        match self.client.read::<Ruleset>(self.client.request(Method::GET, ["zones", &self.zone, "rulesets", "phases", PHASE, "entrypoint"])?).await {
-            Ok(ruleset) => Ok(Some(ruleset)),
-            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
+    async fn ruleset(&self) -> Result<Option<Ruleset>, ProviderError> { self.client.find(["zones", &self.zone, "rulesets", "phases", PHASE, "entrypoint"]).await }
 
     async fn create_ruleset(&self) -> Result<Ruleset, ProviderError> {
         let request = self.client.request(Method::POST, ["zones", &self.zone, "rulesets"])?.json(&json!({ "name": "Cache rules", "kind": "zone", "phase": PHASE, "rules": [] }));

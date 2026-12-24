@@ -11,8 +11,8 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{Reference, Resource as Native, Revision, Subscription};
 use zirbana_accounts::{Observation, Operation, Owner, ProviderError, Refusal};
 
-use super::{NativeSubnet, PROVIDER, Request, SECURITY_GROUPS, missing, observed, parts};
-use crate::networks::{NAME, named_rules, rule_name};
+use super::{NativeSubnet, PROVIDER, Request, missing, observed, parts};
+use crate::networks::{named_rules, rule_name};
 use crate::resources::{Firewall, IngressRule, Ports, Protocol, Resource};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -82,7 +82,7 @@ pub(super) async fn put(
     attempt: Uuid,
 ) -> Result<Option<Operation>, ProviderError> {
     if found.is_none_or(|found| found.revision.is_none()) {
-        let operation = account.create(SECURITY_GROUPS, &request.lookup().name(NAME), request.owner, json!({ "properties": {} })).await?.operation;
+        let operation = super::submit(account, id, Some(&super::body(account, request.owner, &json!({}))?), Revision::New, attempt).await?;
         if operation.is_some() {
             return Ok(operation);
         }
@@ -119,12 +119,12 @@ pub(super) async fn open(account: &Subscription, owner: Uuid, group: &str, rule:
 
 pub(super) fn group(native: &Native<SecurityGroup>, asked: Option<Uuid>, others: &[Native<SecurityGroup>]) -> Result<Observation<Resource>, ProviderError> {
     let (id, properties) = parts(native)?;
-    let found = observed(native, &id, properties.resource_guid.as_deref(), properties.provisioning_state.as_ref(), Firewall::default().into())?;
+    let found = observed(native, &id, properties.resource_guid.as_deref(), properties.provisioning_state.as_ref(), ())?;
     let owner = match &found.owner {
         Some(Owner::Request(owner)) => Some(*owner).filter(|owner| asked.is_none_or(|asked| asked == *owner)),
         _ => None,
     };
-    Ok(found.map(|_| firewall(&properties.security_rules, owner, others).into()))
+    Ok(found.map(|()| firewall(&properties.security_rules, owner, others).into()))
 }
 
 fn firewall(own: &[Native<SecurityRule>], owner: Option<Uuid>, others: &[Native<SecurityGroup>]) -> Firewall {

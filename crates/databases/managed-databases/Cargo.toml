@@ -22,7 +22,7 @@ aws = [
     "dep:bytesize",
     "dep:futures",
     "dep:reqwest",
-    "zirbana-accounts/aws-regions",
+    "zirbana-accounts/aws-compute",
     "zirbana-costs/aws-prices",
 ]
 azure = ["dep:azure_core", "dep:bytesize", "dep:futures", "dep:serde_json", "zirbana-accounts/azure", "zirbana-costs/azure"]

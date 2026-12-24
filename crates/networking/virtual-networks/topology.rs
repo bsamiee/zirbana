@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
-use zirbana_accounts::{Observation, Operation, Progress, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Observation, Operation, Progress, Provider, ProviderError, Refusal, Standing, Submission};
 
 use crate::networks::{Capability, Desired, Machine, Networks, Request};
-use crate::resources::{IngressRule, NatGateway, NextHop, Peering, Placement, Resource, Route, RouteTable, State, TimeoutSeconds};
+use crate::resources::{IngressRule, NatGateway, NextHop, Peering, Placement, Resource, Route, RouteTable, State, Subnet, TimeoutSeconds};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -301,9 +301,15 @@ impl Topology {
     async fn read(&self, key: &ResourceKey, held: &Observed) -> Result<Option<Observation<Resource>>, ProviderError> {
         let Some((networks, request)) = self.request(key, held) else { return Ok(None) };
         let found = networks.read(&request).await?.map(|found| networks.held(request.owner, request.source, found));
-        let is_placed = |native: &Observation<Resource>| matches!(request.desired, Desired::Subnet { location: Some(_), .. }) || networks.location().contains(networks.provider(), &native.location);
-        found.as_ref().is_none_or(is_placed).ok_or_else(|| networks.provider().refuse(key, "it is outside the selected region"))?;
-        Ok(found)
+        let is_placed = |native: &Observation<Resource>| match (&request.desired, &native.observed) {
+            (Desired::Subnet(wanted), Resource::Subnet(subnet)) if wanted.location.is_some() => {
+                let places = [&native.location.region, &native.location.zone, &subnet.location];
+                places.iter().all(|place| place.is_none()) || places.contains(&&wanted.location)
+            }
+            _ => networks.location().contains(networks.provider(), &native.location),
+        };
+        found.as_ref().is_none_or(is_placed).ok_or_else(|| networks.provider().refuse(key, "it is outside the selected region or zone"))?;
+        Ok(found.filter(|found| found.observed.try_as_subnet_ref().is_none_or(|subnet| subnet.network == request.network_id())))
     }
 
     pub async fn status(&self, key: &ResourceKey, operation: &Operation) -> Result<Progress, ProviderError> {
@@ -370,7 +376,7 @@ impl Topology {
             (Source::Adopt(_), Some(found)) if found.owner.is_none() => Ok(Some(Action::Adopt)),
             (Source::Create, Some(Observation { owner: None, observed: Resource::Ingress(_), .. })) => Ok(None),
             (Source::Create | Source::Adopt(_), Some(found)) if !found.is_owned_by(request.owner) => refused(Refusal::Foreign),
-            (_, Some(found)) if request.is_known && request.desired.is_met(found, networks.has(Capability::SubnetsHoldRanges)) => Ok(None),
+            (_, Some(found)) if request.is_known && request.desired.is_met(found, networks.provider(), networks.has(Capability::SubnetsHoldRanges)) => Ok(None),
             (_, Some(found)) if found.failure.is_some() || matches!(found.observed.state(), Some(State::Deleting | State::Other(_))) => refused(Refusal::State("it is being deleted or has failed")),
             (Source::Read(_), Some(found)) if found.ready => refused(Refusal::Foreign),
             (_, Some(_)) => Ok(Some(Action::Update)),
@@ -387,10 +393,7 @@ impl Topology {
         match (action, found, &asked.desired) {
             (Action::Adopt, Some(found), _) => networks.adopt(found, asked.owner, request).await,
             (_, Some(found), _) if !found.ready && found.observed.settles() => Ok(known),
-            (_, Some(_), Desired::Subnet { .. }) => refused("its address range cannot change"),
-            (_, Some(found), Desired::Network(spec))
-                if networks.has(Capability::SubnetsHoldRanges) || !found.observed.try_as_network_ref().is_some_and(|network| network.prefixes.is_subset(&spec.prefixes)) =>
-                refused("its address ranges cannot change"),
+            (_, Some(_), Desired::Subnet(_)) => refused("its address range cannot change"),
             (_, _, Desired::IpForwarding { .. }) if !networks.has(Capability::SetsForwarding) => refused(FORWARDS),
             _ => networks.put(&asked, found, request).await,
         }
@@ -525,13 +528,22 @@ impl Topology {
         let native = |part: Part| held.get(&ResourceKey { part, network: key.network.clone() });
         let subnet_id = |prefix: IpNet| native(Part::Subnet(prefix)).map(|found| found.identity.id.as_str());
         let network = native(Part::Network);
+        let network_id = || network.map(|network| network.identity.id.clone());
         let mut is_known = self.unidentified(key).is_empty();
         let desired = match &key.part {
             Part::Network => Desired::Network(spec),
-            Part::Subnet(prefix) => Desired::Subnet { prefix: *prefix, location: spec.subnets.get(prefix).and_then(|subnet| subnet.location.as_deref()) },
+            Part::Subnet(prefix) => {
+                let location = spec.subnets.get(prefix).and_then(|subnet| subnet.location.clone());
+                Desired::Subnet(Subnet { network: network_id()?, prefixes: BTreeSet::from([*prefix]), location, default: false })
+            }
             Part::Firewall => Desired::Firewall { subnets: spec.subnets.keys().filter_map(|prefix| Some((*prefix, subnet_id(*prefix)?))).collect() },
             Part::Ingress(rule) => Desired::Ingress { firewall: &native(Part::Firewall)?.identity.id, rule: *rule },
-            Part::NatGateway(prefix) => Desired::NatGateway { subnet: subnet_id(self.uplink(&key.network, *prefix))?, spec: spec.subnets.get(prefix)?.nat.as_ref()? },
+            Part::NatGateway(prefix) => {
+                let NatSpec { size, addresses, timeouts, .. } = spec.subnets.get(prefix)?.nat.as_ref()?;
+                let subnet = subnet_id(self.uplink(&key.network, *prefix))?.to_owned();
+                let placements = BTreeSet::from([Placement { network: network_id()?, subnet: Some(subnet), default_gateway: false }]);
+                Desired::NatGateway(NatGateway { state: State::Active, size: *size, placements, addresses: addresses.clone(), timeouts: *timeouts })
+            }
             Part::Peering(remote) => {
                 let found = held.get(&ResourceKey { part: Part::Network, network: remote.clone() })?;
                 Desired::Peering { remote: &found.identity.id, network: found.observed.try_as_network_ref()?, accepts: key.network < *remote }
@@ -602,23 +614,17 @@ impl Desired<'_> {
         })
     }
 
-    fn is_met(&self, found: &Observation<Resource>, subnets_hold_ranges: bool) -> bool {
+    fn is_met(&self, found: &Observation<Resource>, provider: Provider, subnets_hold_ranges: bool) -> bool {
         match (self, &found.observed) {
             (Self::Network(spec), Resource::Network(network)) => {
                 let within = network.prefixes.iter().all(|held| spec.prefixes.iter().any(|range| range.contains(held)));
                 found.ready && within && (subnets_hold_ranges || spec.prefixes.is_subset(&network.prefixes))
             }
-            (Self::Subnet { prefix, .. }, Resource::Subnet(subnet)) => found.ready && subnet.prefixes.contains(prefix),
+            (Self::Subnet(wanted), Resource::Subnet(subnet)) => found.ready && wanted.prefixes.is_subset(&subnet.prefixes),
             (Self::Firewall { .. }, Resource::Firewall(_)) => found.ready,
             (Self::Ingress { rule, .. }, Resource::Ingress(held)) => held == rule,
-            (Self::NatGateway { subnet, spec }, Resource::NatGateway(gateway)) => {
-                let is_placed = |placement: &Placement| placement.subnet.as_deref().is_none_or(|held| held == *subnet);
-                found.ready
-                    && gateway.placements.iter().any(is_placed)
-                    && spec.addresses.is_subset(&gateway.addresses)
-                    && spec.size.is_none_or(|size| gateway.size == Some(size))
-                    && spec.timeouts.or(gateway.timeouts) == gateway.timeouts
-            }
+            (Self::NatGateway(wanted), Resource::NatGateway(gateway)) =>
+                found.ready && <NatGateway as zirbana_accounts::Resource>::compare(&found.clone().map(|_| gateway.clone()), &wanted, provider) == Standing::Settled,
             (Self::Peering { accepts, .. }, Resource::Peering(peering)) => peering.state == State::Active || !accepts && peering.state == State::Pending,
             (Self::IpForwarding { .. }, Resource::IpForwarding(forwarding)) => forwarding.enabled,
             (Self::RouteTable { subnet, routes, .. }, Resource::RouteTable(table)) => {

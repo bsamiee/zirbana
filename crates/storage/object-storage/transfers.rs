@@ -12,8 +12,8 @@ use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::MultipartUpload;
 use futures::{TryStreamExt, stream};
 use tokio::runtime::{Handle, RuntimeFlavor};
-use zirbana_accounts::ProviderError;
 use zirbana_accounts::http::pages;
+use zirbana_accounts::{ProviderError, aws_sdk};
 
 use crate::client::{ObjectStorage, has_code};
 
@@ -99,7 +99,7 @@ impl ObjectStorage {
     }
 
     fn failed(&self, operation: &'static str, error: Error) -> ProviderError {
-        ProviderError::Sdk { provider: self.provider, operation, status: None, after: None, code: error.code().map(str::to_owned), source: Box::new(error) }
+        ProviderError::Sdk { provider: self.provider, operation, status: error.code().and_then(aws_sdk::status), after: None, source: Box::new(error) }
     }
 
     async fn transfer_client(&self) -> Result<&aws_s3_transfer::Client, ProviderError> {

@@ -1,12 +1,10 @@
-use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
-use std::process::Stdio;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use zirbana_filesystem::locks::{Access, Lock};
 
-use crate::commands::{Privilege, local};
+use crate::commands::{Privilege, shell};
 use crate::{Machine, MachineError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -23,46 +21,19 @@ impl Machine {
         "#;
         let work = Box::pin(work);
         async move {
-            let failure = |source: io::Error| failed(source.into());
-            let words = || {
-                let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-                ["sh", "-c", HOLD, "sh"].map(OsStr::new).into_iter().chain([parent.as_os_str(), path.as_os_str()]).map(OsString::from).collect::<Vec<_>>()
-            };
-            let (outcome, release) = match self {
-                Self::Local if privilege == Privilege::User || rustix::process::geteuid().is_root() => {
-                    let _guard = Lock::acquire_async(path, Access::Exclusive).await.map_err(failure)?;
-                    return work.await;
-                }
-                Self::Local => {
-                    let words = words();
-                    let invocation = self.elevated(&words, privilege);
-                    let error = |source| failed(self.unstarted(&words, source));
-                    let mut child = local(&invocation).map_err(error)?.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(error)?;
-                    let mut stdout = child.stdout.take().ok_or_else(|| error(io::ErrorKind::BrokenPipe.into()))?;
-                    let outcome = held(path, &mut stdout, work).await;
-                    let release = child.wait_with_output().await.map_err(MachineError::from).and_then(|output| {
-                        output.status.success().ok_or_else(|| MachineError::Ended {
-                            host: self.host().into_owned(),
-                            command: format!("lock {}", path.display()),
-                            status: output.status,
-                            stderr: String::from_utf8_lossy_owned(output.stderr),
-                        })
-                    });
-                    (outcome, release)
-                }
-                #[cfg(feature = "ssh")]
-                Self::Ssh(client) => {
-                    let connected = client.reconnect().await.map_err(|source| failed(source.into()))?;
-                    let mut process = connected.process(self.elevated(&words(), privilege)).await.map_err(|source| failed(source.into()))?.fail_on_exit_status();
-                    let outcome = held(path, &mut process, work).await;
-                    (outcome, process.wait_success().await.map_err(MachineError::from))
-                }
-            };
-            match (outcome, release) {
+            if matches!(self, Self::Local) && (privilege == Privilege::User || rustix::process::geteuid().is_root()) {
+                let _guard = Lock::acquire_async(path, Access::Exclusive).await.map_err(|source| failed(source.into()))?;
+                return work.await;
+            }
+            let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let command = shell(HOLD, [parent, path]);
+            let mut holder = self.reconnect().await.map_err(&failed)?.open(command, privilege).await.map_err(&failed)?;
+            let outcome = held(path, &mut holder, work).await;
+            match (outcome, holder.success(tokio::io::empty()).await) {
                 (Ok(Err(source)), _) => Err(source),
-                (Ok(Ok(value)), Ok(())) => Ok(value),
+                (Ok(Ok(value)), Ok(_)) => Ok(value),
                 (_, Err(source)) => Err(failed(source)),
-                (Err(source), Ok(())) => Err(failure(source)),
+                (Err(source), Ok(_)) => Err(failed(source.into())),
             }
         }
     }

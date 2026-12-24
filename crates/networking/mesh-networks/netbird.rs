@@ -6,7 +6,7 @@ use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::json;
 use serde_with::{DefaultOnNull, NoneAsEmptyString, serde_as};
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Progress, Provider, ProviderError, Scope, http};
+use zirbana_accounts::{Discovery, Observation, Provider, ProviderError, Scope, http};
 
 use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, member};
 
@@ -38,11 +38,7 @@ impl Client {
 impl Scope for Client {
     fn provider(&self) -> Provider { PROVIDER }
 
-    fn location(&self) -> &Location { const { &Location { region: None, zone: None } } }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.network.clone())) }
-
-    async fn status(&self, _: &Operation) -> Result<Progress, ProviderError> { Ok(Progress::Finished) }
 }
 
 #[async_trait]

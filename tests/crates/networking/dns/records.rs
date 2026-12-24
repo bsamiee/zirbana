@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Progress, Provider, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
 use zirbana_dns::DnsError;
 use zirbana_dns::changes::{Capabilities, Record, RecordChange, RecordPlan};
 use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
@@ -49,7 +49,7 @@ enum Failure {
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct Authority(RecordSet, Location);
+struct Authority(RecordSet);
 
 const READ_ONLY: Refusal = Refusal::Unsupported("read-only zone");
 
@@ -57,27 +57,30 @@ const READ_ONLY: Refusal = Refusal::Unsupported("read-only zone");
 impl Scope for Authority {
     fn provider(&self) -> Provider { Provider::Cloudflare }
 
-    fn location(&self) -> &Location { &self.1 }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
+}
 
-    async fn status(&self, _: &Operation) -> Result<Progress, ProviderError> { Ok(Progress::Finished) }
+#[async_trait]
+impl Supplier<Zone> for Authority {
+    fn list(&self) -> Discovery<'_, Zone> { stream::empty().boxed() }
+
+    async fn find(&self, _: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> { Ok(None) }
+
+    fn replay(&self) -> Replay { Replay::Never }
+
+    async fn create(&self, domain: &str, _: Uuid) -> Result<Submission, ProviderError> { Err(self.provider().refuse(domain, READ_ONLY)) }
+
+    async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().refuse(&found.identity.id, READ_ONLY)) }
 }
 
 #[async_trait]
 impl ZoneProvider for Authority {
     fn capabilities(&self) -> Capabilities { Capabilities::default() }
 
-    fn zones<'zones>(&'zones self, domain: Option<&'zones str>) -> Discovery<'zones, Zone> {
-        let zone = |name: &str| Zone { domain: name.to_owned(), provider: None, account: None, status: None, visibility: None, name_servers: BTreeSet::new() };
-        stream::iter(domain.map(|name| Ok(Observation::new(name, name, None, true, zone(name))))).boxed()
+    fn serving<'zones>(&'zones self, name: &'zones str) -> Discovery<'zones, Zone> {
+        let zone = Zone { domain: name.to_owned(), provider: None, account: None, status: None, visibility: None, name_servers: BTreeSet::new() };
+        stream::iter([Ok(Observation::new(name, name, None, true, zone))]).boxed()
     }
-
-    async fn read(&self, _: &str) -> Result<Option<Observation<Zone>>, ProviderError> { Ok(None) }
-
-    async fn create(&self, domain: &str, _: Uuid) -> Result<Submission, ProviderError> { Err(self.provider().refuse(domain, READ_ONLY)) }
-
-    async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().refuse(&found.identity.id, READ_ONLY)) }
 
     async fn records(&self, _: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let held = keys.map_or_else(|| Some(self.0.key()), |keys| keys.get(self.0.key()));
@@ -213,7 +216,7 @@ async fn a_saved_challenge_adds_its_proof_beside_existing_txt_chunks_at_the_held
     let name = "_acme-challenge.store_eu.xn--bcher-kva.example.";
     let previous = RecordSet::parse(name, "TXT", Ttl::Seconds(91), [r#""a" "bc""#])?;
     let proof = RecordSet::parse(name, "TXT", TTL, ["abc"])?;
-    let zone = Zones::from(Authority(previous.clone(), Location::default())).open("xn--bcher-kva.example", None).await?;
+    let zone = Zones::from(Authority(previous.clone())).open("xn--bcher-kva.example", None).await?;
     let saved = reload(&zone.present_challenge(SHOP, &proof, false).await?)?;
     let desired = RecordSet::parse(name, "TXT", Ttl::Seconds(91), [r#""a" "bc""#, "abc"])?;
     assert_eq!(saved.changes(), [RecordChange::Update { previous, desired }], "{name}");

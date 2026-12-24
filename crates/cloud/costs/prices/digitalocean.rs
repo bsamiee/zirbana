@@ -1,22 +1,15 @@
-use std::collections::BTreeMap;
+use core::iter;
 
-use futures::{TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts::http::{gather, pages};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Charge, Measure, Period, Price};
+use super::{Charge, Listing, Measure, Period, Price, Product};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct Sku {
-    pub id: String,
-    pub attributes: BTreeMap<String, String>,
-    pub prices: Vec<Price>,
-}
 
 #[derive(Deserialize)]
 struct Page {
@@ -47,41 +40,32 @@ struct Rate {
     monthly_cap: Option<Decimal>,
 }
 
-impl Rate {
-    fn prices(self, sku: &str) -> impl Iterator<Item = Price> + use<> {
-        let billed = match self.unit.as_str() {
-            "ITEM_PER_SECOND" => Some((Measure::Item, Period::Second)),
-            "ITEM_PER_HOUR" => Some((Measure::Item, Period::Hour)),
-            "GIB_PER_HOUR" => Some((Measure::Gibibyte, Period::Hour)),
-            _ => None,
-        };
-        let quote = {
-            let sku = sku.to_owned();
-            move |amount, charge, measure, period| Price { measure, ..Price::public(sku.clone(), self.currency.clone(), amount, charge, period) }
-        };
-        let cap = self.monthly_cap.filter(|amount| *amount > Decimal::ZERO);
-        billed.into_iter().flat_map(move |(measure, period)| {
-            let cap = cap.map(|amount| quote(amount, Charge::Cap, measure, Period::Month));
-            core::iter::once(quote(self.amount, Charge::Usage, measure, period)).chain(cap).collect::<Vec<_>>()
-        })
+impl From<Listed> for Product {
+    fn from(Listed { sku, attributes, prices }: Listed) -> Self {
+        let quoted = prices.into_iter().filter_map(|Rate { currency, amount, unit, monthly_cap }| {
+            let (measure, period) = match unit.as_str() {
+                "ITEM_PER_SECOND" => (Measure::Item, Period::Second),
+                "ITEM_PER_HOUR" => (Measure::Item, Period::Hour),
+                "GIB_PER_HOUR" => (Measure::Gibibyte, Period::Hour),
+                _ => return None,
+            };
+            let usage = Price { product: sku.clone(), currency, amount, measure, period, .. };
+            let cap = monthly_cap.filter(|cap| *cap > Decimal::ZERO).map(|cap| Price { amount: cap, charge: Charge::Cap, period: Period::Month, ..usage.clone() });
+            Some(iter::once(usage).chain(cap))
+        });
+        Self { attributes: attributes.into_iter().map(|attribute| (attribute.name, attribute.value)).collect(), prices: quoted.flatten().collect() }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn skus(client: &Client, group: &str, filters: &[(&str, &str)]) -> (Vec<Sku>, Option<ProviderError>) {
-    let filters = filters.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>();
-    let listed = pages(Provider::Digitalocean, None, async |token: Option<String>| {
-        let cursor = token.as_deref().map(|token| ("page_token", token));
-        let query = filters.iter().map(|filter| ("filter", filter.as_str())).chain([("page_size", "100")]).chain(cursor).collect::<Vec<_>>();
-        let page = client.get::<Page>(["catalog", "product-groups", group, "skus"], &query).await?;
-        Ok((page.skus, Ok(page.next_page_token.filter(|next| !next.is_empty()).map(Some))))
-    });
-    gather(listed.map_ok(|page| stream::iter(page.into_iter().map(|native| Ok(sku(native))))).try_flatten()).await
+pub async fn skus(client: &Client, groups: &[&str]) -> Listing {
+    let listed = stream::iter(groups.iter().copied()).flat_map(|group| pages(Provider::Digitalocean, None, move |token| page(client, group, token)));
+    gather(listed.map_ok(|skus| stream::iter(skus).map(Product::from).map(Ok)).try_flatten().boxed()).await.into()
 }
 
-fn sku(listed: Listed) -> Sku {
-    let Listed { sku: id, attributes, prices } = listed;
-    let prices = prices.into_iter().flat_map(|rate| rate.prices(&id)).collect();
-    Sku { id, attributes: attributes.into_iter().map(|attribute| (attribute.name, attribute.value)).collect(), prices }
+async fn page(client: &Client, group: &str, token: Option<String>) -> Result<(Vec<Listed>, Result<Option<Option<String>>, ProviderError>), ProviderError> {
+    let query = iter::once(("page_size", "100")).chain(token.as_deref().map(|token| ("page_token", token))).collect::<Vec<_>>();
+    let page = client.get::<Page>(["catalog", "product-groups", group, "skus"], &query).await?;
+    Ok((page.skus, Ok(page.next_page_token.filter(|next| !next.is_empty()).map(Some))))
 }

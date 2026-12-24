@@ -149,6 +149,10 @@ impl Provisioning<'_> {
         pending.unwrap_or_else(|| OperationId { revision: self.revision, target: target.clone(), action })
     }
 
+    pub(crate) fn latest(&self, id: &OperationId) -> OperationId {
+        self.state().journal().latest_where(&id.target, |held, _| held.action == id.action).map_or_else(|| id.clone(), |(held, _)| held.clone())
+    }
+
     pub(crate) async fn ensure<T: Resource>(
         &self,
         (target, acquisition, replaces): (&OperationTarget, OperationAction, bool),
@@ -203,7 +207,7 @@ impl Provisioning<'_> {
     ) -> Result<OperationId, DeploymentError> {
         let id = self.operation(target, OperationAction::Retire);
         match self.converge(&id, steps).await? {
-            Poll::Ready(_) => Ok(id),
+            Poll::Ready(_) => Ok(self.latest(&id)),
             Poll::Pending => Err(refused(target, "removal is pending")),
         }
     }
@@ -293,7 +297,8 @@ impl Provisioning<'_> {
         let state = self.state();
         let existing = state.journal().get(id);
         let settled = existing.is_some_and(|entry| entry.outcome().is_some());
-        let (request, mut evidence) = self.begin(id, machine, intent).await?;
+        let (id, request, mut evidence) = self.begin(id, machine, intent).await?;
+        let id = &id;
         let held = allocation(&self.state(), &id.target)?.ok_or_else(|| refused(&id.target, "has no active operation"))?;
         let creates = matches!(id.action, OperationAction::Create | OperationAction::Capture);
         let once = !repeats && (creates || precondition.is_some());
@@ -383,9 +388,9 @@ impl Provisioning<'_> {
         }
     }
 
-    pub(crate) async fn prepare(&self, id: &OperationId, intent: Value) -> Result<Uuid, DeploymentError> { self.begin(id, None, intent).await.map(|(request, _)| request) }
+    pub(crate) async fn prepare(&self, id: &OperationId, intent: Value) -> Result<Uuid, DeploymentError> { self.begin(id, None, intent).await.map(|(_, request, _)| request) }
 
-    async fn begin(&self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(Uuid, Evidence), DeploymentError> {
+    async fn begin(&self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(OperationId, Uuid, Evidence), DeploymentError> {
         let stored = self.state();
         let journal = stored.journal();
         if let Some(entry) = journal.get(id) {
@@ -393,16 +398,20 @@ impl Provisioning<'_> {
                 return Err(refused(&id.target, reason));
             }
             let recorded = Evidence::of(entry)?.unwrap_or_else(|| Evidence { intent: intent.clone(), owner: None, dispatch: Dispatch::Prepared, observed: None });
-            let evidence = match recorded.dispatch {
-                _ if recorded.intent == intent => recorded,
+            return match recorded.dispatch {
+                _ if recorded.intent == intent => Ok((id.clone(), entry.request(), recorded)),
                 Dispatch::Prepared if entry.outcome().is_none() => {
-                    let corrected = Evidence { intent, ..recorded };
-                    self.claim.receive(id, corrected.receipt(entry.request())?).await?;
-                    corrected
+                    let (next, corrected) = (OperationId { revision: self.revision, ..id.clone() }, Evidence { intent, ..recorded });
+                    let replace = |state: &mut Snapshot| {
+                        let request = state.journal_mut().replace(id, &next, Timestamp::now(), machine)?;
+                        state.journal_mut().receive(&next, corrected.receipt(request)?)?;
+                        Ok::<_, DeploymentError>(request)
+                    };
+                    let request = self.claim.update(replace).await?;
+                    Ok((next, request, corrected))
                 }
-                _ => return Err(refused(&id.target, "was requested with settings that differ from the declared ones, and the provider may hold that request")),
+                _ => Err(refused(&id.target, "was requested with settings that differ from the declared ones, and the provider may hold that request")),
             };
-            return Ok((entry.request(), evidence));
         }
         let held = allocation(&self.state(), &id.target)?;
         let evidence = Evidence { intent, owner: held.as_ref().map(|held| held.owner), dispatch: Dispatch::Prepared, observed: held.and_then(|held| Some((held.identity?, held.observed))) };
@@ -411,7 +420,7 @@ impl Provisioning<'_> {
                 let (draft, now) = (state.journal_mut(), Timestamp::now());
                 let request = draft.intend(id, now, machine)?;
                 draft.receive(id, evidence.receipt(request)?)?;
-                Ok((request, evidence))
+                Ok((id.clone(), request, evidence))
             })
             .await
     }

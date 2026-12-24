@@ -164,7 +164,7 @@ pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment
                 };
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
                 claim.require_current().await?;
-                let recovered = docker.recover_replacements(&project, None).await;
+                let recovered = docker.recover_replacements(&project).await;
                 engines.insert(name.clone(), docker);
                 recovered.map(|()| true).map_err(|failures| DeploymentError::Machines(nonempty_collections::nev![(name.clone(), failures.into())]))
             }
@@ -344,7 +344,7 @@ async fn locked<T>(
         .await?;
     let claim = storage.open(named.id.name(), &owner).await?;
     let (accounts, project) = (Accounts::new(&held.names, native), project(&document.backend, named.id.name()));
-    let connections = Connections::new(&project, named, &accounts, &held.names);
+    let connections = Connections::new(&host.home, &project, named, &accounts, &held.names);
     let outcome = run.bounded(async || work(&claim, &connections).await).await;
     released(claim, outcome).await
 }

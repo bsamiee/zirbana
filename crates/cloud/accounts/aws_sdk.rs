@@ -11,16 +11,24 @@ use crate::provider::Provider;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[must_use]
+pub fn status(code: &str) -> Option<StatusCode> {
+    match code {
+        "AuthFailure" | "ExpiredToken" | "ExpiredTokenException" | "InvalidAccessKeyId" | "InvalidClientTokenId" | "UnrecognizedClientException" => Some(StatusCode::UNAUTHORIZED),
+        "AccessDenied" | "AccessDeniedException" | "SignatureDoesNotMatch" | "UnauthorizedOperation" => Some(StatusCode::FORBIDDEN),
+        "MethodNotAllowed" => Some(StatusCode::METHOD_NOT_ALLOWED),
+        "NotImplemented" => Some(StatusCode::NOT_IMPLEMENTED),
+        "PreconditionFailed" => Some(StatusCode::PRECONDITION_FAILED),
+        _ => None,
+    }
+}
+
 pub fn read_error<E>(provider: Provider, operation: &'static str) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
     move |source| {
-        let code = source.as_service_error().and_then(ProvideErrorMetadata::code);
-        let status = match code {
-            Some("AuthFailure" | "ExpiredToken" | "ExpiredTokenException" | "InvalidAccessKeyId" | "InvalidClientTokenId" | "UnrecognizedClientException") => Some(StatusCode::UNAUTHORIZED),
-            Some("AccessDenied" | "AccessDeniedException" | "SignatureDoesNotMatch" | "UnauthorizedOperation") => Some(StatusCode::FORBIDDEN),
-            _ => source.raw_response().and_then(|response| StatusCode::from_u16(response.status().as_u16()).ok()),
-        };
-        ProviderError::Sdk { provider, operation, status, after: None, code: code.map(str::to_owned), source: Box::new(source) }
+        let answered = || StatusCode::from_u16(source.raw_response()?.status().as_u16()).ok();
+        let status = source.as_service_error().and_then(ProvideErrorMetadata::code).and_then(status).or_else(answered);
+        ProviderError::Sdk { provider, operation, status, after: None, source: Box::new(source) }
     }
 }
 

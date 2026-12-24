@@ -2,7 +2,7 @@
 
 `zirbana-dns` manages public zones and their records. It publishes a set of records, follows the provider's change and proves the answer on every authoritative name server.
 
-Providers are features: `aws` (Route 53), `azure` (Azure DNS), `cloudflare`, `digitalocean` and `google` (Cloud DNS). No feature is on by default. `Zones` is made from the account type of `zirbana-accounts`, from `cloudflare::Zones` or from any other `ZoneProvider`. `ZoneClient::external` proves propagation for a zone whose records are managed elsewhere.
+Providers are features: `aws` (Route 53), `azure` (Azure DNS), `cloudflare`, `digitalocean` and `google` (Cloud DNS). No feature is on by default. `Zones` is made from the account type of `zirbana-accounts`, from `cloudflare::Zones` or from any other `Supplier<Zone>` that implements `ZoneProvider`. `ZoneClient::external` proves propagation for a zone whose records are managed elsewhere.
 
 ## [01]-[USE]
 

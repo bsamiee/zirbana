@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use zirbana_ssh::SshError;
 use zirbana_ssh_tests::{Opened, with_peer};
 use zirbana_terminal::console::Console;
-use zirbana_terminal::process::ExitStatus;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -64,13 +64,13 @@ async fn process_distinguishes_output_eof_from_a_failed_command(#[case] checked:
             if checked {
                 let failure = read.err().ok_or("checked EOF must surface the command exit")?;
                 assert_matches!(failure.get_ref().and_then(|source| source.downcast_ref::<SshError>()),
-                    Some(SshError::Exited { host: target, command, status: 37, stderr })
+                    Some(SshError::Command { host: target, source: CommandError { command, status: ExitStatus::Exited(37), stderr } })
                         if target == "127.0.0.1" && command == "compile fixture" && stderr == "compiler exited\n");
                 assert_eq!(process.read(&mut [0]).await?, 0);
             } else {
                 assert_eq!(read?, output.len());
+                assert_eq!(process.output(tokio::io::empty()).await?.status, ExitStatus::Exited(37));
             }
-            assert_eq!(process.wait().await?, 37);
             Ok::<_, Box<dyn Error>>(())
         };
         let (served, received) = tokio::join!(peer, client);
@@ -132,11 +132,11 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
 }
 
 #[rstest]
-#[case::numeric_exit(Ok(140), Ok(ExitStatus::Exited(140)))]
-#[case::unix_signal(Err(Sig::Custom("USR2".to_owned())), Ok(ExitStatus::Signalled(Signal::USR2.as_raw())))]
-#[case::numeric_status_outside_local_range(Ok(256), Err(256))]
+#[case::numeric_exit(Ok(140), ExitStatus::Exited(140))]
+#[case::unix_signal(Err(Sig::Custom("USR2".to_owned())), ExitStatus::Signalled(Signal::USR2.as_raw()))]
+#[case::numeric_status_outside_local_range(Ok(256), ExitStatus::Exited(256))]
 #[tokio::test]
-async fn attached_command_retains_remote_termination_after_draining_both_outputs(#[case] sent: Result<u32, Sig>, #[case] want: Result<ExitStatus, u32>) -> Result<(), Box<dyn Error>> {
+async fn attached_command_retains_remote_termination_after_draining_both_outputs(#[case] sent: Result<u32, Sig>, #[case] want: ExitStatus) -> Result<(), Box<dyn Error>> {
     let (report, mut opened) = mpsc::unbounded_channel();
     with_peer(report, async |host| {
         let peer = async {
@@ -157,12 +157,7 @@ async fn attached_command_retains_remote_termination_after_draining_both_outputs
         let console = Console::new(Cursor::new(b"draft\0"), &mut stdout, &mut stderr, None);
         let (served, result) = tokio::join!(peer, host.attach(Some(&words), console, "dumb"));
         served?;
-        let ended = match result {
-            Ok(status) => Ok(status),
-            Err(SshError::Exited { command, host: remote, status, .. }) if command == "render preview" && remote == host.host() => Err(status),
-            Err(error) => return Err(error.into()),
-        };
-        assert_eq!(ended, want);
+        assert_eq!(result?, want);
         assert_eq!((stdout.as_slice(), stderr.as_slice()), (b"preview\0\n".as_slice(), b"renderer diagnostic\n".as_slice()));
         Ok(())
     })

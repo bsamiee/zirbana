@@ -3,8 +3,8 @@ use core::num::NonZero;
 use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
 use aws_sdk_s3::types::{Delete, Object, ObjectIdentifier};
 use futures::{StreamExt, TryStreamExt, stream};
-use zirbana_accounts::ProviderError;
 use zirbana_accounts::http::pages;
+use zirbana_accounts::{ProviderError, aws_sdk};
 
 use crate::client::{ObjectStorage, is_unsupported};
 
@@ -61,7 +61,7 @@ impl ObjectStorage {
         let answer = self.s3.delete_objects().bucket(bucket).delete(delete).send().await.map_err(self.write_error(DELETE))?;
         let failed = answer.errors.into_iter().flatten().map(|error| {
             let source = format!("{}: {}", error.key().unwrap_or(bucket), error.message().or(error.code()).unwrap_or("the store gave no reason"));
-            ProviderError::Sdk { provider: self.provider, operation: DELETE, status: None, after: None, code: error.code, source: source.into() }
+            ProviderError::Sdk { provider: self.provider, operation: DELETE, status: error.code().and_then(aws_sdk::status), after: None, source: source.into() }
         });
         Ok(failed.collect())
     }

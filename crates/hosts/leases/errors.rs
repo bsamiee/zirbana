@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use core::time::Duration;
 use std::io;
 use std::path::PathBuf;
@@ -26,7 +25,7 @@ pub enum LeaseError {
     #[error("the lease peer sent {found}")]
     Protocol { found: String, source: Option<serde_json::Error> },
     #[error("the lease frame exceeded {limit} bytes")]
-    Oversized { limit: NonZero<usize> },
+    Oversized { limit: usize },
     #[error("could not encode the lease message")]
     Encode(#[from] serde_json::Error),
     #[error("the shared lease behind these exclusive ones was lost")]

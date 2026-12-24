@@ -2,14 +2,15 @@ use core::iter;
 use core::ops::Range;
 
 use async_trait::async_trait;
-use futures::future::{join_all, join3};
+use futures::future::join3;
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use jiff::civil::Date;
 use jiff::{Timestamp, ToSpan};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use zirbana_accounts::digitalocean::Client;
-use zirbana_accounts::http::{gather, pages, parse};
+use zirbana_accounts::http::{pages, parse};
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Balance, Billing, Charge, Statement};
@@ -30,15 +31,14 @@ struct Balances {
 
 #[derive(Deserialize)]
 struct Insights {
-    current_page: u64,
     total_pages: u64,
     data_points: Vec<Box<RawValue>>,
 }
 
 #[derive(Deserialize)]
 struct Insight {
-    start_date: Option<Date>,
-    total_amount: Option<Decimal>,
+    start_date: Date,
+    total_amount: Decimal,
     region: Option<String>,
     sku: Option<String>,
     description: Option<String>,
@@ -46,19 +46,20 @@ struct Insight {
     usage_team_urn: Option<String>,
 }
 
-impl Insight {
-    fn charge(self) -> Result<Charge, String> {
-        let period_start = self.start_date.ok_or_else(|| "A billing insight omitted the usage date".to_owned())?;
-        let billed_cost = self.total_amount.ok_or_else(|| format!("The {period_start} billing insight omitted the amount"))?;
-        Ok(Charge {
-            region_id: self.region,
-            sku_id: self.sku,
-            resource_group: self.group_description.filter(|group| !group.is_empty()),
-            sub_account_id: self.usage_team_urn,
-            description: self.description,
+impl From<Insight> for Charge {
+    fn from(insight: Insight) -> Self {
+        Self {
+            period_start: insight.start_date,
+            billed_cost: insight.total_amount,
+            billing_currency: "USD".to_owned(),
+            region_id: insight.region,
+            sku_id: insight.sku,
+            resource_group: insight.group_description.filter(|group| !group.is_empty()),
+            sub_account_id: insight.usage_team_urn,
+            description: insight.description,
             estimated: true,
-            ..Charge::new(period_start, billed_cost, "USD".to_owned())
-        })
+            ..
+        }
     }
 }
 
@@ -67,46 +68,33 @@ impl Insight {
 #[async_trait]
 impl Billing for Client {
     async fn statement(&self, period: Range<Date>, _: Timestamp) -> Result<Statement, ProviderError> {
-        let window = |start: Date| start..start.saturating_add(31.days()).min(period.end);
-        let windows = iter::successors((!period.is_empty()).then(|| window(period.start)), |dates| (dates.end < period.end).then(|| window(dates.end)));
-        let usage = join_all(windows.map(|dates| insights(self, dates)));
-        let (account, balance, usage) = join3(self.account(), self.get::<Balances>(["customers", "my", "balance"], &[]), usage).await;
-        let team = account.map(|account| account.team().map(str::to_owned));
-        let unknown = match &team {
-            Ok(Some(_)) => None,
-            Ok(None) => Some("DigitalOcean did not report the billing team".to_owned()),
-            Err(error) => Some(error.to_string()),
-        };
-        let warnings = unknown.into_iter().chain(balance.as_ref().err().map(ToString::to_string)).map(Err);
-        let balances = balance.map_or_default(|held| {
-            let amounts = [("account", held.account_balance), ("month to date", held.month_to_date_balance), ("usage", held.month_to_date_usage)];
-            amounts.into_iter().filter_map(|(name, amount)| Some(Balance { name, amount: amount?, reported: held.generated_at })).collect()
-        });
-        Ok(Statement { balances, ..Statement::new(PROVIDER, team.ok().flatten(), period, usage.into_iter().flatten().chain(warnings)) })
+        let (account, balance, charges) = join3(self.account(), self.get::<Balances>(["customers", "my", "balance"], &[]), charges(self, period.clone()).collect::<Vec<_>>()).await;
+        let unnamed = || PROVIDER.refuse("the account", "it reports no billing team");
+        let team = account.and_then(|account| account.team().map(str::to_owned).ok_or_else(unnamed));
+        let (team, unidentified) = team.map_or_else(|error| (None, Some(error)), |team| (Some(team), None));
+        let (balances, unread) = balance.map_or_else(
+            |error| (Vec::new(), Some(error)),
+            |held| {
+                let amounts = [("account", held.account_balance), ("month to date", held.month_to_date_balance), ("usage", held.month_to_date_usage)];
+                (amounts.into_iter().filter_map(|(name, amount)| Some(Balance { name, amount: amount?, reported: held.generated_at })).collect(), None)
+            },
+        );
+        Ok(Statement { balances, ..Statement::new(PROVIDER, team, period, charges.into_iter().chain(unidentified.into_iter().chain(unread).map(Err))) })
     }
 }
 
-async fn insights(client: &Client, window: Range<Date>) -> Vec<Result<Charge, String>> {
-    let start = window.start.to_string();
-    let last = window.end.yesterday().unwrap_or(window.start).to_string();
-    let (read, failure) = gather(pages(PROVIDER, 1_u64, |page| read_page(client, &start, &last, page))).await;
-    let within = |row: &Result<Charge, String>| row.as_ref().map_or(true, |charge| window.contains(&charge.period_start));
-    read.into_iter().flatten().filter(within).chain(failure.map(|error| Err(error.to_string()))).collect()
+fn charges(client: &Client, period: Range<Date>) -> impl Stream<Item = Result<Charge, ProviderError>> + '_ {
+    let months = iter::successors(Some(period.start), |start| Some(start.saturating_add(31.days()))).take_while(move |start| *start < period.end);
+    let listed = stream::iter(months).flat_map(move |start| {
+        let last = start.saturating_add(31.days()).min(period.end).yesterday().unwrap_or(start);
+        pages(PROVIDER, 1, move |page| insights(client, start, last, page))
+    });
+    let decoded = |row: Box<RawValue>| parse::<Insight>(row.get().as_bytes()).map(Charge::from).map_err(ProviderError::sdk(PROVIDER, "read a billing insight"));
+    listed.map_ok(move |rows| stream::iter(rows).map(decoded)).try_flatten()
 }
 
-async fn read_page(client: &Client, start: &str, last: &str, page: u64) -> Result<(Vec<Result<Charge, String>>, Result<Option<u64>, ProviderError>), ProviderError> {
-    let found = client.get::<Insights>(["billing", "my", "insights", start, last], &[("page", &page.to_string()), ("per_page", "200")]).await?;
-    let empty = page == 1 && found.total_pages == 0 && found.data_points.is_empty();
-    (found.current_page == page && (page <= found.total_pages || empty)).then_some(()).ok_or_else(|| {
-        ProviderError::sdk(PROVIDER, "read billing insights")(format!("requested page {page} for {start} through {last}, received page {} of {}", found.current_page, found.total_pages))
-    })?;
-    let rows = found
-        .data_points
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| {
-            parse::<Insight>(item.get().as_bytes()).map_err(|error| format!("DigitalOcean billing insight {} of page {page} for {start} through {last}: {error}", index + 1)).and_then(Insight::charge)
-        })
-        .collect();
-    Ok((rows, Ok(page.checked_add(1).filter(|next| *next <= found.total_pages))))
+async fn insights(client: &Client, start: Date, last: Date, page: u64) -> Result<(Vec<Box<RawValue>>, Result<Option<u64>, ProviderError>), ProviderError> {
+    let path = ["billing", "my", "insights", &start.to_string(), &last.to_string()];
+    let found = client.get::<Insights>(path, &[("page", &page.to_string()), ("per_page", "200")]).await?;
+    Ok((found.data_points, Ok((page < found.total_pages).then_some(page + 1))))
 }

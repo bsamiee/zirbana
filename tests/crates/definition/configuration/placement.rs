@@ -27,7 +27,7 @@ fn project_tree(files: &[(&str, &str)]) -> Result<(TempDir, PathBuf), Failure> {
     Ok((temp, root))
 }
 
-fn source_tree(root: &Path) -> SourceTree<'_> { SourceTree::new(root).with_toolchain(Toolchain { compiler_root: Some(Path::new(ROOT)), ..Toolchain::default() }) }
+fn source_tree(root: &Path) -> SourceTree<'_> { SourceTree { root, toolchain: Toolchain { compiler_root: Some(Path::new(ROOT)), .. }, .. } }
 
 async fn rendered(root: &Path, app: &App) -> Result<(PathBuf, String), Failure> {
     let file = source_tree(root).locate(&app.source).await?.ok_or_else(|| Failure::Unplaced { project: root.to_owned() })?;

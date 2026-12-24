@@ -11,8 +11,7 @@ use zirbana_compute::disks::{Attachment, Disk, Snapshot};
 use zirbana_compute::images;
 use zirbana_compute::machines::{self, DiskDisposition, DiskRetention, Launch, Machine, Size, hostinger};
 use zirbana_compute::offers::{Catalog, Offer};
-use zirbana_compute::quotas::Quota;
-use zirbana_compute::reservations::Reservation;
+use zirbana_compute::quotas::{Quota, Reservation};
 
 use super::{AccountError, Accounts};
 
@@ -123,8 +122,8 @@ impl ComputeAccount {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub(crate) async fn compute(&self, capacity: &Capacity, native: Option<&str>) -> Result<ComputeAccount, AccountError> {
-        self.scope(capacity.credential_scope()).placed(capacity, placement(capacity, native)).await
+    pub(crate) async fn compute(&self, capacity: &Capacity, id: Option<&str>) -> Result<ComputeAccount, AccountError> {
+        self.scope(capacity.credential_scope()).placed(capacity, placement(capacity, id)).await
     }
 
     pub(crate) async fn placed(&self, capacity: &Capacity, placement: Option<DiskPlacement>) -> Result<ComputeAccount, AccountError> {
@@ -153,18 +152,22 @@ impl Accounts {
         let catalog = account.catalog();
         let (offer, quotas, reservations) = tokio::join!(catalog.offer(&size, at), catalog.quotas(&size, at), catalog.reservations(&size, at));
         let unread = |subject: &str, error: &zirbana_accounts::ProviderError| format!("{subject} could not be read: {error}");
-        let (quotas, uncounted) = quotas.unwrap_or_else(|error| (Vec::new(), vec![unread("quotas", &error)]));
+        let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.unwrap_or_else(|error| vec![Err(error)]).into_iter().partition_result();
         let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(unread("reservations", &error))), |held| (held, None));
         let offer = offer?;
-        Ok(Some(Offering { offer: Offer { warnings: offer.warnings.into_iter().chain(uncounted).chain(unreserved).collect(), ..offer }, quotas, reservations }))
+        Ok(Some(Offering {
+            offer: Offer { warnings: offer.warnings.into_iter().chain(uncounted.iter().map(|error| unread("quotas", error))).chain(unreserved).collect(), ..offer },
+            quotas,
+            reservations,
+        }))
     }
 }
 
-pub(crate) fn placement(capacity: &Capacity, native: Option<&str>) -> Option<DiskPlacement> {
+pub(crate) fn placement(capacity: &Capacity, id: Option<&str>) -> Option<DiskPlacement> {
     match capacity {
         Capacity::Azure(spec) => {
-            let holding = |id: &str| id.split('/').tuple_windows().find_map(|(part, group)| part.eq_ignore_ascii_case("resourceGroups").then(|| group.to_owned()));
-            spec.resource_group.clone().or_else(|| holding(native?)).map(DiskPlacement::ResourceGroup)
+            let holding = |path: &str| path.split('/').tuple_windows().find_map(|(part, group)| part.eq_ignore_ascii_case("resourceGroups").then(|| group.to_owned()));
+            spec.resource_group.clone().or_else(|| holding(id?)).map(DiskPlacement::ResourceGroup)
         }
         Capacity::Incus(spec) => spec.pool.clone().map(DiskPlacement::StoragePool),
         _ => None,
@@ -185,35 +188,44 @@ pub(crate) fn size(capacity: &Capacity) -> Option<Size> {
 
 pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<Launch> {
     let user = login.user.to_string();
-    match capacity {
-        Capacity::Ssh(_) => None,
-        Capacity::Aws(spec) => spec.ami.clone().map(|image| {
-            let (subnet, security_groups) = (spec.subnet.clone(), spec.security_groups.clone());
-            machines::aws::Launch { image, subnet, security_groups, ssh_key: spec.ssh_key.clone(), public_ip: spec.public_ip, user }.into()
-        }),
-        Capacity::Azure(spec) => spec.image.as_ref().map(|image| {
-            let image = match image {
+    Some(match capacity {
+        Capacity::Ssh(_) => return None,
+        Capacity::Aws(spec) => machines::aws::Launch {
+            image: spec.ami.clone()?,
+            subnet: spec.subnet.clone(),
+            security_groups: spec.security_groups.clone(),
+            ssh_key: spec.ssh_key.clone(),
+            public_ip: spec.public_ip,
+            user,
+        }
+        .into(),
+        Capacity::Azure(spec) => machines::azure::Launch {
+            image: match spec.image.as_ref()? {
                 Image::Id(id) => machines::azure::Image::Id(id.clone()),
                 Image::Marketplace { publisher, offer, sku, version } =>
                     machines::azure::Image::Marketplace { publisher: publisher.clone(), offer: offer.clone(), sku: sku.clone(), version: version.clone() },
-            };
-            machines::azure::Launch { image, network_interface: spec.network_interface.clone(), private: login.private, user }.into()
-        }),
-        Capacity::Digitalocean(spec) => spec.image.clone().map(|image| machines::digitalocean::Launch { image, vpc: spec.vpc.clone(), subnet: spec.subnet.clone(), ipv6: spec.ipv6 }.into()),
-        Capacity::Google(spec) => spec.image.clone().map(|image| {
-            let (network, subnetwork) = (spec.network.clone(), spec.subnetwork.clone());
-            machines::google::Launch { image, network, subnetwork, external_ip: spec.external_ip, user }.into()
-        }),
-        Capacity::Hostinger(spec) => spec
-            .order
-            .as_ref()
-            .map(|order| hostinger::Launch { price: order.price.clone(), template: order.template, payment_method: order.payment_method, post_install_script: order.post_install_script }.into()),
-        Capacity::Incus(spec) => spec.image.clone().map(|image| {
-            let remote = spec.remote.as_ref().map(|address| address.as_ref().clone());
-            let profiles = (!spec.profiles.is_empty()).then(|| spec.profiles.clone());
-            machines::incus::Launch { image, remote, network: spec.network.clone(), profiles, user }.into()
-        }),
-    }
+            },
+            network_interface: spec.network_interface.clone(),
+            private: login.private,
+            user,
+        }
+        .into(),
+        Capacity::Digitalocean(spec) => machines::digitalocean::Launch { image: spec.image.clone()?, vpc: spec.vpc.clone(), subnet: spec.subnet.clone(), ipv6: spec.ipv6 }.into(),
+        Capacity::Google(spec) =>
+            machines::google::Launch { image: spec.image.clone()?, network: spec.network.clone(), subnetwork: spec.subnetwork.clone(), external_ip: spec.external_ip, user }.into(),
+        Capacity::Hostinger(spec) => {
+            let order = spec.order.as_ref()?;
+            hostinger::Launch { price: order.price.clone(), template: order.template, payment_method: order.payment_method, post_install_script: order.post_install_script }.into()
+        }
+        Capacity::Incus(spec) => machines::incus::Launch {
+            image: spec.image.clone()?,
+            remote: spec.remote.as_ref().map(|address| address.as_ref().clone()),
+            network: spec.network.clone(),
+            profiles: (!spec.profiles.is_empty()).then(|| spec.profiles.clone()),
+            user,
+        }
+        .into(),
+    })
 }
 
 pub(crate) const fn provider(capacity: &Capacity) -> Option<Provider> {

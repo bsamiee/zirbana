@@ -281,7 +281,7 @@ async fn detach(run: &mut Run, document: &Document, environment: &Name, host: &H
     let result = run
         .bounded(async || {
             let accounts = Accounts::new(&held.names, native);
-            let connections = Connections::new(&project, preview, &accounts, &held.names);
+            let connections = Connections::new(&host.home, &project, preview, &accounts, &held.names);
             let connection = crate::remote::server::observe(&connections, machine, &claim.state()).await?.connected(machine.id.name())?;
             let docker = zirbana_docker::Docker::connect(zirbana_docker::Host::from(&connection))?;
             let within = deadline.saturating_duration_since(tokio::time::Instant::now());

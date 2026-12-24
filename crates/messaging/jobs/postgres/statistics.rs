@@ -1,5 +1,10 @@
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use sqlx::PgExecutor;
+use sqlx::types::Json;
+
+use super::schema::Schema;
+use crate::errors::JobsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,4 +44,13 @@ pub struct Outbox {
     pub pending: u64,
     pub conflicts: u64,
     pub oldest_pending: Option<SignedDuration>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Schema {
+    pub async fn statistics(&self, executor: impl PgExecutor<'_>) -> Result<Snapshot, JobsError> {
+        let Json(snapshot) = sqlx::query_scalar(self.sql(include_str!("statistics.sql"))).fetch_one(executor).await?;
+        Ok(snapshot)
+    }
 }

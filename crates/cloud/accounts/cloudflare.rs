@@ -3,7 +3,7 @@ use core::num::NonZero;
 use derive_more::Deref;
 use futures::{TryStreamExt, stream};
 use itertools::Itertools;
-use reqwest::RequestBuilder;
+use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -22,6 +22,11 @@ impl Client {
     pub async fn read<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>
     where T: DeserializeOwned {
         self.answered(request).await.map(|(value, _)| value)
+    }
+
+    pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
+    where T: DeserializeOwned {
+        http::present(self.read(self.request(Method::GET, path)?).await)
     }
 
     pub async fn write<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>

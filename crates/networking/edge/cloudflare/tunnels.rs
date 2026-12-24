@@ -7,14 +7,14 @@ use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
-use reqwest::{Method, RequestBuilder, StatusCode};
+use reqwest::{Method, RequestBuilder};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Recorded, Refusal, Replay, Resource, Scope, Submission, Supplier};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Recorded, Refusal, Replay, Resource, Scope, Submission, Supplier};
 
 use super::PROVIDER;
 use crate::tunnels::{hostname, service};
@@ -101,8 +101,8 @@ impl Tunnels {
         let held = if is_managed { Some(self.configuration(&id).await?) } else { None };
         let revision = held.as_ref().map(|held| held.version.to_string());
         let routes = held.map(|held| held.config.unwrap_or_default().ingress.into_iter().filter(Ingress::matches_every_path).filter_map(|route| Some((route.host()?, route.service))).collect());
-        let owner = name.strip_prefix("tunnel-").and_then(|mark| mark.parse().ok()).map(Owner::Request);
         let tunnel = Tunnel { status, hostname: format!("{id}.cfargotunnel.com"), routes };
+        let owner = Owner::named("tunnel", &name);
         Ok(Observation { name: Some(name), revision, ..Observation::new(&id, &id, owner, true, tunnel) })
     }
 }
@@ -117,11 +117,7 @@ impl Deref for Tunnels {
 impl Scope for Tunnels {
     fn provider(&self) -> Provider { PROVIDER }
 
-    fn location(&self) -> &Location { const { &Location { region: None, zone: None } } }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
-
-    async fn status(&self, _: &Operation) -> Result<Progress, ProviderError> { Ok(Progress::Finished) }
 }
 
 #[async_trait]
@@ -133,10 +129,7 @@ impl Supplier<Tunnel> for Tunnels {
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Tunnel>>, ProviderError> {
         let found = match lookup {
-            Lookup::Id(id) => match self.client.read::<Native>(self.request(Method::GET, &[id])?).await {
-                Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => None,
-                found => Some(found?).filter(|found| found.deleted_at.is_none()),
-            },
+            Lookup::Id(id) => self.client.find::<Native>(["accounts", &self.account, "cfd_tunnel", id]).await?.filter(|found| found.deleted_at.is_none()),
             Lookup::Owner(_) => {
                 let name = lookup.name("tunnel");
                 PROVIDER.unique(lookup, self.natives(Some(&name)).await?.into_iter().filter(|found| found.name == name))?

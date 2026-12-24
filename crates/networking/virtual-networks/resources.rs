@@ -5,6 +5,9 @@ use std::collections::BTreeSet;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use zirbana_accounts::{Observation, Provider, Refusal, Standing};
+
+use crate::topology::NetworkSpec;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,6 +42,20 @@ pub struct Network {
     pub region: Option<String>,
 }
 
+impl zirbana_accounts::Resource for Network {
+    type Change<'input> = &'input NetworkSpec;
+    type Request<'input> = &'input NetworkSpec;
+
+    fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, _: Provider) -> Standing {
+        let held = &found.observed.prefixes;
+        match (held.is_subset(&wanted.prefixes), wanted.prefixes.is_subset(held)) {
+            (false, _) => Standing::Refused(Refusal::Unsupported("its address ranges cannot change")),
+            (true, true) => Standing::Settled,
+            (true, false) => Standing::Differs,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subnet {
     pub network: String,
@@ -47,11 +64,27 @@ pub struct Subnet {
     pub default: bool,
 }
 
+impl zirbana_accounts::Resource for Subnet {
+    type Change<'input> = &'input Self;
+    type Request<'input> = &'input Self;
+
+    fn compare(found: &Observation<Self>, wanted: &&Self, _: Provider) -> Standing {
+        if wanted.prefixes.is_subset(&found.observed.prefixes) { Standing::Settled } else { Standing::Refused(Refusal::Unsupported("its address range cannot change")) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peering {
     pub network: String,
     pub remote: String,
     pub state: State,
+}
+
+impl zirbana_accounts::Resource for Peering {
+    type Change<'input> = ();
+    type Request<'input> = &'input Self;
+
+    fn compare(_: &Observation<Self>, (): &(), _: Provider) -> Standing { Standing::Settled }
 }
 
 // --- [INTERNET_ACCESS]
@@ -150,6 +183,22 @@ pub struct NatGateway {
     pub placements: BTreeSet<Placement>,
     pub addresses: BTreeSet<Ipv4Addr>,
     pub timeouts: TimeoutSeconds,
+}
+
+impl zirbana_accounts::Resource for NatGateway {
+    type Change<'input> = &'input Self;
+    type Request<'input> = &'input Self;
+
+    fn compare(found: &Observation<Self>, wanted: &&Self, _: Provider) -> Standing {
+        let held = &found.observed;
+        let serves = |place: &Placement| wanted.placements.iter().any(|asked| asked.network == place.network && (place.subnet.is_none() || place.subnet == asked.subnet));
+        match () {
+            () if !held.placements.iter().any(serves) || !wanted.addresses.is_subset(&held.addresses) =>
+                Standing::Refused(Refusal::State("the NAT gateway belongs to another subnet or fixed address")),
+            () if wanted.size.is_none_or(|size| held.size == Some(size)) && wanted.timeouts.or(held.timeouts) == held.timeouts => Standing::Settled,
+            () => Standing::Differs,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

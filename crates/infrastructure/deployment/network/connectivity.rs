@@ -17,7 +17,6 @@ use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_compute::machines::NetworkAttachment;
-use zirbana_docker::containers::health::probe_image;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Project};
 use zirbana_machine::MachineError;
@@ -31,6 +30,7 @@ use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
 
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
+use crate::application::container::hostnames;
 use crate::record::Record;
 use crate::services::serving;
 
@@ -247,17 +247,18 @@ impl Connectivity {
                 return Ok(BTreeMap::new());
             }
             crate::application::ready_bridge(docker, project).await?;
-            docker.acquire(&probe_image()?, None).await?;
             let window = core::time::Duration::from(Ready::within());
             Ok::<_, DeploymentError>(docker.reachable(project, &endpoints, bound, window).await?.into_iter().filter_map(|(endpoint, outcome)| Some((endpoint, Arc::new(outcome.err()?)))).collect())
         }
         .await
         .map_err(|source| Arc::new(PathError::Probe { machine: machine.clone(), source: Box::new(source) }));
+        let single = placement.runs_on(machine).filter(|(_, copies)| *copies == NonZero::<usize>::MIN);
+        let names = hostnames(project, single.map(|(run, copies)| (&run.process, Some(copies))));
         let (values, refused) = requested.into_iter().partition_map(|(app, requested)| {
             let determined = requested.and_then(|candidates| {
                 let hosts = candidates.into_iter().map(|(service, candidates)| self.reached(machine, service, candidates, measured.as_ref().map_err(Arc::clone)?)).collect::<Result<_, _>>()?;
                 let bindings = resolver
-                    .connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &BTreeMap::new())
+                    .connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &names)
                     .map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(crate::DriverError::from).collect()))?;
                 let secret = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {}));
                 let settings = secret.filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_variable(&app.id, key).as_ref())?.clone())));

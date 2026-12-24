@@ -215,9 +215,7 @@ fn changed(index: usize) -> Object { stored(content(LENGTH).iter().enumerate().m
 
 fn archive(length: usize) -> Result<Archive, Box<dyn Error>> { Ok(Archive { subject: orders(), id: ID, stored: "2026-12-23T20:47:01Z".parse()?, bytes: length.try_into()? }) }
 
-fn unconfirmed(upload: &ProviderError, expected: Option<&str>) -> bool {
-    matches!(upload, ProviderError::Unconfirmed(source) if matches!(&**source, ProviderError::Sdk { code, .. } if code.as_deref() == expected))
-}
+fn unconfirmed(upload: &ProviderError, expected: Option<StatusCode>) -> bool { !upload.rejected() && upload.status() == expected }
 
 #[track_caller]
 fn assert_conflict(result: Result<Archive, RepositoryError>, held: &Object) {
@@ -272,7 +270,7 @@ async fn a_conflict_keeps_the_original_archive_on_every_attempt(#[case] held: Ob
 async fn a_retry_after_a_failed_read_accepts_reordered_metadata() -> Result<(), Box<dyn Error>> {
     let held = stored(content(LENGTH)).with(SOURCE, r#"{"port":5432,"host":"primary"}"#);
     let store = Store::serving(&held.body, Some(&held)).await?;
-    assert_matches!(store.save(Some(Fault::ReadRefused)).await, Err(RepositoryError::Storage(upload)) if unconfirmed(&upload, Some("PreconditionFailed")));
+    assert_matches!(store.save(Some(Fault::ReadRefused)).await, Err(RepositoryError::Storage(upload)) if unconfirmed(&upload, Some(StatusCode::PRECONDITION_FAILED)));
     store.assert_archives(Some(&held));
     assert_eq!(store.save(None).await?, archive(LENGTH)?);
     store.assert_archives(Some(&held));
@@ -309,13 +307,13 @@ async fn an_accepted_write_needs_readable_confirmation() -> Result<(), Box<dyn E
 }
 
 #[rstest]
-#[case::refused(Fault::WriteRefused, "AccessDenied")]
+#[case::refused(Fault::WriteRefused, StatusCode::FORBIDDEN)]
 #[case::lost(Fault::WriteLost)]
 #[tokio::test]
-async fn a_missing_key_preserves_the_upload_failure_and_permits_a_later_create(#[case] fault: Fault, #[case(opt)] code: Option<&str>) -> Result<(), Box<dyn Error>> {
+async fn a_missing_key_preserves_the_upload_failure_and_permits_a_later_create(#[case] fault: Fault, #[case(opt)] status: Option<StatusCode>) -> Result<(), Box<dyn Error>> {
     let object = stored(content(1));
     let store = Store::serving(&object.body, None).await?;
-    assert_matches!(store.save(Some(fault)).await, Err(RepositoryError::Storage(upload)) if unconfirmed(&upload, code), "under {fault:?}");
+    assert_matches!(store.save(Some(fault)).await, Err(RepositoryError::Storage(upload)) if unconfirmed(&upload, status), "under {fault:?}");
     store.assert_archives(None);
     assert_eq!(store.save(None).await?, archive(object.body.len())?);
     store.assert_archives(Some(&object));

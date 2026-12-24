@@ -1,13 +1,14 @@
 use core::fmt;
 use std::sync::Arc;
 
+use futures::TryStreamExt;
 use zirbana::network::{Mesh, Provider};
-use zirbana_accounts::Location;
 use zirbana_accounts::aws::Account;
 use zirbana_accounts::azure::Subscription;
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::google::Project;
-use zirbana_mesh_networks::peers::Peers;
+use zirbana_accounts::{Location, Observation};
+use zirbana_mesh_networks::peers::{Peer, Peers};
 use zirbana_mesh_networks::{netbird, tailscale};
 use zirbana_virtual_networks::Networks;
 
@@ -29,12 +30,13 @@ impl Accounts {
         })
     }
 
-    pub(crate) fn mesh_peers(&self, mesh: &Mesh) -> Result<Arc<dyn Peers>, AccountError> {
+    pub(crate) async fn mesh_peers(&self, mesh: &Mesh) -> Result<Vec<Observation<Peer>>, AccountError> {
         let account = self.scope(mesh.credential_scope());
-        Ok(match mesh {
+        let peers: Arc<dyn Peers> = match mesh {
             Mesh::Netbird { endpoint, .. } => Arc::new(netbird::Client::connect(endpoint.clone(), account.token(NETBIRD, mesh)?)?),
             Mesh::Tailscale { tailnet, .. } => Arc::new(account.tailscale(mesh)?.tailnet(tailnet)),
-        })
+        };
+        Ok(peers.discover().try_collect().await?)
     }
 
     fn tailscale(&self, target: &Mesh) -> Result<tailscale::Client, AccountError> {

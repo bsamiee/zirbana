@@ -182,7 +182,7 @@ fn provider(error: &ProviderError) -> FailureClass { if error.refusal().is_some(
 const fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
-        SshError::PrivateKey { .. } | SshError::Argument { .. } => FailureClass::Refused,
+        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }
@@ -204,7 +204,12 @@ fn docker(error: &DockerError) -> FailureClass {
         DockerError::Registry(source) => registry(source),
         DockerError::Ssh(source) => ssh(source),
         DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
-        DockerError::Conflict(_) | DockerError::DependencyCycle { .. } | DockerError::Exited { .. } | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
+        DockerError::Conflict(_)
+        | DockerError::Occupied { .. }
+        | DockerError::SharedUpload { .. }
+        | DockerError::Unretainable { .. }
+        | DockerError::Exited { .. }
+        | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
         DockerError::Encode(_) => FailureClass::Defect,
         _ => FailureClass::Unavailable,
     }

@@ -1,6 +1,6 @@
 use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockRetentionMode};
 use futures::{StreamExt, TryStreamExt, stream};
-use reqwest::{Method, RequestBuilder, StatusCode};
+use reqwest::{Method, RequestBuilder};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -130,10 +130,7 @@ impl Account {
 
     async fn read<T>(&self, path: &[&str]) -> Result<Option<T>, ProviderError>
     where T: DeserializeOwned {
-        match self.client.read(self.request(Method::GET, path)?).await {
-            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
-            answer => answer.map(Some),
-        }
+        self.client.find(["accounts", &self.id, "r2", "buckets"].into_iter().chain(path.iter().copied())).await
     }
 
     async fn write(&self, path: &[&str], body: &(impl Serialize + Sync)) -> Result<(), ProviderError> { self.client.write::<IgnoredAny>(self.request(Method::PUT, path)?.json(body)).await.map(drop) }

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::{Discovery, Identity, Lookup, Observation, Operation, Owner, Progress, ProviderError, Refusal, Scope, Submission};
 
-use crate::resources::{IngressRule, Network, NextHop, Resource};
-use crate::topology::{NatSpec, NetworkSpec, Source};
+use crate::resources::{IngressRule, NatGateway, Network, NextHop, Resource, Subnet};
+use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -76,10 +76,10 @@ impl Request<'_> {
 #[derive(Debug, Clone)]
 pub enum Desired<'request> {
     Network(&'request NetworkSpec),
-    Subnet { prefix: IpNet, location: Option<&'request str> },
+    Subnet(Subnet),
     Firewall { subnets: BTreeMap<IpNet, &'request str> },
     Ingress { firewall: &'request str, rule: IngressRule },
-    NatGateway { subnet: &'request str, spec: &'request NatSpec },
+    NatGateway(NatGateway),
     Peering { remote: &'request str, network: &'request Network, accepts: bool },
     IpForwarding { subnet: &'request str, machine: &'request Machine },
     RouteTable { subnet: &'request str, routes: BTreeMap<IpNet, Option<NextHop>>, members: Vec<&'request Machine> },
@@ -137,13 +137,49 @@ impl dyn Networks + '_ {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[cfg(any(feature = "aws", feature = "digitalocean", feature = "google"))]
+fn resources<'scope, T>(found: Discovery<'scope, T>) -> Discovery<'scope, Resource>
+where
+    T: Send + 'scope,
+    Resource: From<T>,
+{
+    found.map_ok(|found| found.map(Resource::from)).boxed()
+}
+
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-fn listed<T>(found: Result<impl IntoIterator<Item = T>, ProviderError>, describe: impl Fn(T) -> Result<Observation<Resource>, ProviderError>) -> Vec<Result<Observation<Resource>, ProviderError>> {
-    found.map_or_else(|error| vec![Err(error)], |found| found.into_iter().map(describe).collect())
+async fn found<T>(supplier: &dyn zirbana_accounts::Supplier<T>, lookup: Lookup<'_>) -> Result<Option<Observation<Resource>>, ProviderError>
+where
+    T: zirbana_accounts::Resource,
+    Resource: From<T>,
+{
+    Ok(supplier.find(lookup).await?.map(|found| found.map(Resource::from)))
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+async fn put<T>(
+    supplier: &dyn zirbana_accounts::Supplier<T>,
+    (owner, id): (Uuid, Uuid),
+    found: Option<&Observation<Resource>>,
+    wanted: T::Request<'_>,
+    change: &T::Change<'_>,
+) -> Result<Submission, ProviderError>
+where
+    T: zirbana_accounts::Resource,
+{
+    match found {
+        Some(found) => supplier.change(&zirbana_accounts::Recorded { identity: found.identity.clone(), owner: Some(owner) }, change, id).await,
+        None => supplier.create(wanted, owner).await,
+    }
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+async fn erase<T>(supplier: &dyn zirbana_accounts::Supplier<T>, found: &Observation<Resource>, held: &T, id: Uuid) -> Result<Submission, ProviderError>
+where T: zirbana_accounts::Resource + Clone {
+    supplier.delete(&found.clone().map(|_| held.clone()), id).await.map(|operation| Submission::new(&found.identity.id, operation))
 }
 
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
-fn named_owner(name: &str) -> Option<Owner> { name.strip_prefix(NAME)?.strip_prefix('-')?.parse().ok().map(Owner::Request) }
+fn named_owner(name: &str) -> Option<Owner> { Owner::named(NAME, name) }
 
 #[cfg(any(feature = "azure", feature = "google"))]
 fn rule_name(owner: Uuid, rule: impl core::fmt::Display) -> String { Lookup::Owner(Uuid::new_v5(&owner, rule.to_string().as_bytes())).name(NAME).into_owned() }

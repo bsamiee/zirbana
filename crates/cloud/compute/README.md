@@ -72,7 +72,7 @@ Store `owner` before the call. After a lost reply, read `Lookup::Owner(owner)`. 
 
 ## [04]-[OFFERS]
 
-`offers::Catalog` belongs to the same accounts. `offers` streams every size a location sells, and `offer` reads one. `quotas` and `reservations` state how much of that size the account can still start. `warnings` and `price_warnings` list each fact the provider left out.
+`offers::Catalog` belongs to the same accounts. `offers` reads every size a location sells, or the one it is given, and `offer` returns that one. From `quotas::Allowance`, `quotas` and `reservations` state how much of a size the account can still start. A quota the provider reports in part is an error beside the complete ones. `warnings` and `price_warnings` list each fact the provider left out of an offer.
 
 ## [05]-[PROVIDER_DETAILS]
 

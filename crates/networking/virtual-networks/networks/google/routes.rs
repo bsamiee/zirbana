@@ -2,18 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::TryStreamExt;
 use futures::future::join_all;
-use google_cloud_compute_v1::client;
 use google_cloud_compute_v1::model::instance::Status;
+use google_cloud_compute_v1::model::instances::SetTagsRequest;
 use google_cloud_compute_v1::model::route::{RouteStatus, RouteType};
 use google_cloud_compute_v1::model::{self, Instance, NetworkInterface, Tags};
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Location, resource_path};
-use zirbana_accounts::google::{Project, items};
+use zirbana_accounts::compute_engine::{Mutation, Native, Path, described, resource_path};
+use zirbana_accounts::google::Project;
 use zirbana_accounts::{Observation, Operation, Owner, ProviderError, Refusal};
 
-use super::{NAME, PROVIDER, Request, missing, rule_name, submit};
+use super::{NAME, PROVIDER, Request, rule_name};
 use crate::networks::Machine;
 use crate::resources::{IpForwarding, NextHop, Resource, Route, RouteTable};
 
@@ -23,14 +23,7 @@ const DEFAULT_PRIORITY: u32 = 1_000;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn static_routes(account: &Project) -> Result<client::Routes, ProviderError> { account.client.open(client::Routes::builder()).await }
-
-async fn instances(account: &Project) -> Result<client::Instances, ProviderError> { account.client.open(client::Instances::builder()).await }
-
-pub(super) async fn list(account: &Project) -> Result<Vec<model::Route>, ProviderError> {
-    let listed = items(static_routes(account).await?.list().set_project(&account.id).by_item()).try_collect().await;
-    listed.map_err(ProviderError::sdk(PROVIDER, "list VPC routes"))
-}
+pub(super) async fn list(account: &Project) -> Result<Vec<model::Route>, ProviderError> { model::Route::list(account, None).try_collect().await }
 
 // --- [TABLES]
 
@@ -70,15 +63,15 @@ pub(super) async fn put(account: &Project, request: &Request<'_>, routes: &BTree
             (Some(NextHop::Address(address)), [], [] | [_]) => {
                 let priority = if other.first().is_some_and(|(_, priority)| *priority == DEFAULT_PRIORITY) { DEFAULT_PRIORITY - 1 } else { DEFAULT_PRIORITY };
                 let body = model::Route::new()
-                    .set_name(rule_name(request.owner, format_args!("{destination} via {address} at {priority}")))
-                    .set_description(request.owner.to_string())
+                    .set_description(request.owner)
                     .set_network(request.network_id())
                     .set_dest_range(destination.to_string())
                     .set_tags([&tag])
                     .set_next_hop_ip(address.to_string())
                     .set_priority(priority);
+                let name = rule_name(request.owner, format_args!("{destination} via {address} at {priority}"));
                 let attempt = Uuid::new_v5(&attempt, destination.to_string().as_bytes());
-                return submit!(account, Location::Global, static_routes(account).await?.insert().set_body(body), attempt, "create the static route").map(Some);
+                return body.insert(Path { place: "", name: &name }).submit(account, attempt).await.map(Some);
             }
             (Some(NextHop::Address(_)), ..) => return refused("the static routes of one destination are not ready"),
             (Some(_), ..) => return Err(PROVIDER.refuse(&*tag, Refusal::Unsupported("a static route needs the address of its next hop"))),
@@ -88,8 +81,7 @@ pub(super) async fn put(account: &Project, request: &Request<'_>, routes: &BTree
 }
 
 pub(super) async fn delete(account: &Project, name: &str, attempt: Uuid) -> Result<Operation, ProviderError> {
-    let attempt = Uuid::new_v5(&attempt, name.as_bytes());
-    submit!(account, Location::Global, static_routes(account).await?.delete().set_route(name), attempt, "delete the static route")
+    model::Route::delete(Path { place: "", name }).submit(account, Uuid::new_v5(&attempt, name.as_bytes())).await
 }
 
 // --- [MEMBERS]
@@ -107,15 +99,14 @@ async fn untagged(account: &Project, tag: &str, subnet: &str, members: &[&Machin
 async fn tag_members(account: &Project, tag: &str, members: &[&Machine], attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
     for machine in members {
         let instance = instance(account, machine).await?;
-        let tags = instance.tags.ok_or_else(|| missing(&machine.identity.id))?;
+        let tags = instance.tags.unwrap_or_default();
         if tags.items.iter().any(|held| held == tag) {
             continue;
         }
         let zone = machine.zone.as_deref().unwrap_or_default();
         let body = Tags::new().set_or_clear_fingerprint(tags.fingerprint).set_items(tags.items.into_iter().chain([tag.to_owned()]));
-        let call = instances(account).await?.set_tags().set_zone(zone).set_instance(&machine.identity.id).set_body(body);
-        let attempt = Uuid::new_v5(&attempt, machine.identity.immutable.as_bytes());
-        return submit!(account, Location::Zone(zone.to_owned()), call, attempt, "tag the machine for its subnet's routes").map(Some);
+        let call = SetTagsRequest::new().set_zone(zone).set_instance(&machine.identity.id).set_body(body);
+        return call.submit(account, Uuid::new_v5(&attempt, machine.identity.immutable.as_bytes())).await.map(Some);
     }
     Ok(None)
 }
@@ -133,28 +124,26 @@ pub(super) async fn ip_forwarding(account: &Project, network: &str, subnet: &str
 async fn instance(account: &Project, machine: &Machine) -> Result<Instance, ProviderError> {
     let id = &machine.identity.id;
     let zone = machine.zone.as_deref().ok_or_else(|| PROVIDER.refuse(id, "a machine is identified within its zone"))?;
-    let answer = instances(account).await?.get().set_project(&account.id).set_zone(zone).set_instance(id).send().await;
-    let found = answer.map_err(ProviderError::sdk(PROVIDER, "read the subnet's machine"))?;
+    let found = Instance::read(account, Path { place: zone, name: id }).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
     found.id.is_some_and(|held| held.to_string() == machine.identity.immutable).then_some(found).ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))
 }
 
-pub(super) fn tables(routes: Vec<model::Route>) -> Vec<Result<Observation<Resource>, ProviderError>> {
+pub(super) fn tables(routes: Vec<model::Route>) -> Vec<Observation<Resource>> {
     let networks = routes.into_iter().into_group_map_by(|native| network_of(native).to_owned());
     let described = networks.into_iter().map(|(network, held)| {
         let table = RouteTable { network: network.clone(), subnets: BTreeSet::new(), routes: held.iter().filter_map(|native| route(native, None)).collect(), inherited: BTreeSet::new() };
-        Ok(Observation::new(&network, &network, None, true, table.into()))
+        Observation::new(&network, &network, None, true, table.into())
     });
     described.collect()
 }
 
 fn route(native: &model::Route, owner: Option<Uuid>) -> Option<Route> {
-    let marked = native.description.as_deref().and_then(|text| text.parse().ok());
     let is_active = native.route_status.as_ref().is_none_or(|status| *status == RouteStatus::Active) && native.route_type.as_ref().is_none_or(|kind| *kind == RouteType::Static);
     Some(Route {
         destination: native.dest_range.as_deref()?.parse().ok()?,
         id: native.name.clone()?,
         next_hop: native.next_hop_ip.as_deref().and_then(|address| address.parse().ok()).map(NextHop::Address),
-        owned: owner.is_some() && marked == owner,
+        owned: owner.is_some() && described(native.description.as_deref()) == owner.map(Owner::Request),
         ready: is_active && native.warnings.is_empty(),
     })
 }

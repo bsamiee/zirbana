@@ -89,6 +89,15 @@ impl Capacity {
     pub fn holds(&self, wanted: &Self) -> bool {
         self.size == wanted.size && self.nodes == wanted.nodes && wanted.storage_bytes.is_none_or(|bytes| self.storage_bytes.is_some_and(|held| held >= bytes))
     }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    fn growth(&self, found: &Observation<Server>) -> Option<NonZero<u64>> { self.storage_bytes.filter(|bytes| Some(*bytes) > found.observed.capacity.as_ref().and_then(|held| held.storage_bytes)) }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+    fn observed(size: String, has_standby: bool, gibibytes: Option<impl TryInto<u64>>) -> Self {
+        let storage_bytes = gibibytes.and_then(|held| NonZero::new(held.try_into().ok()?.checked_mul(bytesize::GIB)?));
+        Self { size, nodes: if has_standby { const { NonZero::new(2).unwrap() } } else { NonZero::<u32>::MIN }, storage_bytes }
+    }
 }
 
 impl fmt::Display for Capacity {
@@ -207,6 +216,12 @@ pub struct Backup {
 
 #[cfg(any(feature = "azure", feature = "google"))]
 const fn postgres_endpoint(host: String, role: Role, private: Option<bool>) -> Endpoint { Endpoint { host, port: 5432, role, private, tls: None } }
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+fn gibibytes<Count>(provider: Provider, bytes: Option<NonZero<u64>>) -> Result<Option<Count>, ProviderError>
+where Count: TryFrom<u64, Error: Into<Box<dyn core::error::Error + Send + Sync>>> {
+    bytes.map(|bytes| bytes.get().div_ceil(bytesize::GIB).try_into()).transpose().map_err(ProviderError::sdk(provider, "represent the storage size in GiB"))
+}
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 fn is_standby(capacity: &Capacity, provider: Provider) -> Result<bool, ProviderError> {

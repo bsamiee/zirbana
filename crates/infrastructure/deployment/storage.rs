@@ -25,7 +25,7 @@ use zirbana_state::records::Revision;
 use crate::DeploymentError;
 use crate::accounts::compute::{ComputeAccount, placement};
 use crate::accounts::{Accounts, AssetDetails};
-use crate::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
+use crate::journal::{self, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::provisioning::{Provisioning, Steps, allocation, refused, submission};
 use crate::remote::server::located;
 use crate::state::{self, Claim};
@@ -153,17 +153,22 @@ impl<'definition> AssetWork<'definition> {
 
     async fn create(&self, found: Option<&Observation<AssetDetails>>, owner: Uuid) -> Result<Submission, DeploymentError> {
         let source = || self.source.as_ref().ok_or_else(|| self.refuse("its source is not ready"));
-        let created = match (self.asset, self.acquisition()) {
-            (Asset::Disk(disk), OperationAction::Create) => {
+        let created = match (self.acquisition(), self.asset) {
+            (OperationAction::Adopt, _) => {
+                let found = found.ok_or_else(|| self.refuse("the declared resource was not found"))?;
+                let held = Recorded { identity: found.identity.clone(), owner: Some(owner) };
+                supplied!(self, supplier => supplier.adopt(&held).await)
+            }
+            (_, Asset::Disk(disk)) => {
                 let size = disk.size.ok_or_else(|| self.refuse("a new disk needs a size"))?;
                 let snapshot = disk.snapshot.as_ref().map(|_| source()).transpose()?;
                 self.provider.storage::<Disk>()?.create(disks::Request { bytes: size.0, kind: None, snapshot: snapshot.map(|held| &held.identity) }, owner).await
             }
-            (Asset::Snapshot(_), OperationAction::Capture) => {
+            (_, Asset::Snapshot(_)) => {
                 let disk = self.provider.storage::<Disk>()?.require(source()?).await?;
                 self.provider.storage::<Snapshot>()?.create(&disk, owner).await
             }
-            (Asset::Address(address), OperationAction::Create) => {
+            (_, Asset::Address(address)) => {
                 let family = match address.family {
                     AddressFamily::Ipv4 => addresses::AddressFamily::Ipv4,
                     AddressFamily::Ipv6 => addresses::AddressFamily::Ipv6,
@@ -171,15 +176,10 @@ impl<'definition> AssetWork<'definition> {
                 let machine = OptionFuture::from(self.holder.as_ref().map(|holder| self.machine(self.target_machine(), holder))).await.transpose()?;
                 self.provider.addresses()?.create(addresses::Request { family, machine: machine.as_ref() }, owner).await
             }
-            (Asset::Image(_), OperationAction::Capture) => {
+            (_, Asset::Image(_)) => {
                 let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the image source does not have a recorded machine allocation"))?;
                 let machine = self.stopped(self.scope, holder, "capture requires the recorded source machine to be stopped").await?;
                 self.provider.storage::<Image>()?.create(&machine, owner).await
-            }
-            _ => {
-                let found = found.ok_or_else(|| self.refuse("the declared ID was not found at the provider"))?;
-                let held = Recorded { identity: found.identity.clone(), owner: Some(owner) };
-                supplied!(self, supplier => supplier.adopt(&held).await)
             }
         };
         Ok(created?)
@@ -306,8 +306,7 @@ impl<'definition> AssetWork<'definition> {
     }
 
     fn writer(&self, state: &state::Snapshot) -> Option<(&'definition Machine, Recorded)> {
-        let applied =
-            |id: &OperationId, entry: &crate::journal::Operation| matches!(id.action, OperationAction::Attach | OperationAction::Assign) && entry.outcome() == Some(&OperationOutcome::Applied);
+        let applied = |id: &OperationId, entry: &journal::Operation| matches!(id.action, OperationAction::Attach | OperationAction::Assign) && entry.outcome() == Some(&OperationOutcome::Applied);
         let previous = state.journal().latest_where(&self.target(), applied)?.1.machine()?;
         let location = self.environment.machines.iter().find(|machine| machine.id == *previous).unwrap_or(self.scope);
         Some((location, recorded_machine(previous, state)?))

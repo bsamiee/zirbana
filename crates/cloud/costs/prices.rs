@@ -1,8 +1,10 @@
 use core::fmt;
 use core::time::Duration;
+use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use zirbana_accounts::ProviderError;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -21,22 +23,17 @@ pub mod google;
 #[serde(rename_all = "camelCase")]
 pub struct Price {
     pub product: String,
-    pub scope: PriceScope,
+    pub scope: PriceScope = PriceScope::Public,
     pub currency: String,
     pub amount: Decimal,
-    pub charge: Charge,
-    pub measure: Measure,
+    pub charge: Charge = Charge::Usage,
+    pub measure: Measure = Measure::Item,
     pub period: Period,
-    pub count: u32,
-    pub first_amount: Option<Decimal>,
+    pub count: u32 = 1,
+    pub first_amount: Option<Decimal> = None,
 }
 
 impl Price {
-    #[must_use]
-    pub const fn public(product: String, currency: String, amount: Decimal, charge: Charge, period: Period) -> Self {
-        Self { product, scope: PriceScope::Public, currency, amount, charge, measure: Measure::Item, period, count: 1, first_amount: None }
-    }
-
     #[must_use]
     pub fn unit_rate(&self) -> Option<Decimal> {
         let seconds = match (self.charge, self.period) {
@@ -57,6 +54,7 @@ impl fmt::Display for Price {
         match measure {
             Measure::Item => Ok(()),
             Measure::Gibibyte => formatter.write_str(" per GiB"),
+            Measure::Gigabyte => formatter.write_str(" per GB"),
         }?;
         match (period, count) {
             (Period::Once, _) => write!(formatter, " {period}"),
@@ -72,6 +70,7 @@ impl fmt::Display for Price {
 pub enum Measure {
     Item,
     Gibibyte,
+    Gigabyte,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -108,4 +107,40 @@ pub enum PriceScope {
     #[serde(rename = "account-catalog")]
     #[display("account catalog")]
     Account,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Product {
+    pub attributes: BTreeMap<String, String>,
+    pub prices: Vec<Price>,
+}
+
+impl Product {
+    #[must_use]
+    pub fn has(&self, attribute: &str, value: &str) -> bool { self.attributes.get(attribute).is_some_and(|held| held.eq_ignore_ascii_case(value)) }
+}
+
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub products: Vec<Product>,
+    pub failure: Option<ProviderError>,
+}
+
+impl Listing {
+    pub fn quote(&self, subject: &str, sells: impl Fn(&Product) -> bool) -> (Vec<Price>, Vec<String>) {
+        let prices = self.products.iter().filter(|product| sells(product)).flat_map(|product| product.prices.iter().cloned()).collect::<Vec<_>>();
+        let missing = (prices.is_empty() && self.failure.is_none()).then(|| format!("The catalog names no price for {subject}"));
+        let warnings = self.failure.as_ref().map(ToString::to_string).into_iter().chain(missing).collect();
+        (prices, warnings)
+    }
+
+    pub fn prices(self) -> Result<Vec<Price>, ProviderError> { self.failure.map_or_else(|| Ok(self.products.into_iter().flat_map(|product| product.prices).collect()), Err) }
+}
+
+impl From<ProviderError> for Listing {
+    fn from(failure: ProviderError) -> Self { Self { products: Vec::new(), failure: Some(failure) } }
+}
+
+impl From<(Vec<Product>, Option<ProviderError>)> for Listing {
+    fn from((products, failure): (Vec<Product>, Option<ProviderError>)) -> Self { Self { products, failure } }
 }

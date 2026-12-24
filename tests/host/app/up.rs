@@ -163,7 +163,7 @@ createServer(async ({ url }, response) => {
             Duration::from_mins(1),
             run(&[
                 "exec",
-                "portfolio",
+                "app:portfolio",
                 "--",
                 "node",
                 "--input-type=module",

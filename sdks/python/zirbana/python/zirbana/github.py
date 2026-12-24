@@ -46,4 +46,4 @@ def delivery(production: zirbana.Environment, /, *, branch: str | None = None, d
         repository: Repository owned by the named GitHub user or organization.
         runner: GitHub Actions runner label for the workflow.
     """
-    return cast(zirbana.DeliveryGithubDelivery, zirbana._values.written("Delivery", {"production": production, "branch": branch, "drift": drift, "preview": preview, "repository": repository, "runner": runner}, tag="github.delivery"))
+    return cast(zirbana.DeliveryGithubDelivery, zirbana._values.build({"builder":"github.delivery","kind":"Delivery","tag":"github.delivery","arguments":["production"]}, {"production": production, "branch": branch, "drift": drift, "preview": preview, "repository": repository, "runner": runner}))

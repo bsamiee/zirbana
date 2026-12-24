@@ -6,9 +6,7 @@ use async_trait::async_trait;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::{Provider, Refusal};
-use zirbana_accounts::{ProviderError, Scope};
+use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_costs::prices::Price;
 
 use crate::servers::Engine;
@@ -37,19 +35,25 @@ pub struct Terms<'input> {
 
 #[async_trait]
 pub trait Catalog: Scope {
-    async fn list(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError>;
+    fn engines(&self) -> &'static [Engine] { &[Engine::Postgres] }
+
+    async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError>;
 }
 
 impl dyn Catalog + '_ {
     pub async fn offer(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError> {
-        let offer = self.list(terms).await?;
-        let (engine, size) = (terms.engine, terms.size);
-        let unlisted = match terms.major {
+        let Terms { engine, size, major, .. } = *terms;
+        let listed = if self.engines().contains(&engine) { self.list(terms).await? } else { None };
+        let region = self.location().region.as_deref().unwrap_or("the account");
+        let unsupported = || self.provider().refuse(format_args!("{engine} {size} in {region}"), Refusal::Unsupported("the provider lists no offer of this size there"));
+        let offer = listed.ok_or_else(unsupported)?;
+        let versions = match major {
             _ if offer.versions.is_empty() => Some(format!("No available {engine} versions confirmed")),
-            Some(version) if !offer.versions.iter().any(|listed| major_version(listed) == Some(version)) => Some(format!("{engine} {version} is not listed for {size}")),
-            Some(_) | None => None,
+            Some(major) if !offer.versions.iter().any(|version| major_version(version) == Some(major)) => Some(format!("{engine} {major} is not listed for {size}")),
+            _ => None,
         };
-        Ok(Offer { warnings: offer.warnings.into_iter().chain(unlisted).collect(), ..offer })
+        let unknown = [versions, offer.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"))];
+        Ok(Offer { warnings: offer.warnings.into_iter().chain(unknown.into_iter().flatten()).collect(), ..offer })
     }
 }
 
@@ -58,40 +62,22 @@ impl dyn Catalog + '_ {
 pub struct Offer {
     pub engine: Engine,
     pub versions: BTreeSet<String>,
-    pub zones: BTreeSet<String>,
-    pub storage: BTreeSet<String>,
-    pub high_availability: Option<bool>,
-    pub replicas: Option<bool>,
-    pub memory_bytes: Option<u64>,
-    pub vcpus: Option<u32>,
+    pub zones: BTreeSet<String> = BTreeSet::new(),
+    pub storage: BTreeSet<String> = BTreeSet::new(),
+    pub high_availability: Option<bool> = None,
+    pub replicas: Option<bool> = None,
+    pub memory_bytes: Option<u64> = None,
+    pub vcpus: Option<u32> = None,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub parameters: BTreeMap<String, Parameter>,
+    pub parameters: BTreeMap<String, Parameter> = BTreeMap::new(),
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub extensions: Option<BTreeSet<String>>,
+    pub extensions: Option<BTreeSet<String>> = None,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub prices: Vec<Price>,
+    pub prices: Vec<Price> = Vec::new(),
     pub warnings: Vec<String>,
 }
 
 impl Offer {
-    #[must_use]
-    pub const fn new(engine: Engine) -> Self {
-        Self {
-            engine,
-            versions: BTreeSet::new(),
-            zones: BTreeSet::new(),
-            storage: BTreeSet::new(),
-            high_availability: None,
-            replicas: None,
-            memory_bytes: None,
-            vcpus: None,
-            parameters: BTreeMap::new(),
-            extensions: None,
-            prices: Vec::new(),
-            warnings: Vec::new(),
-        }
-    }
-
     #[must_use]
     pub fn latest_major(&self) -> Option<NonZero<u16>> { self.versions.iter().filter_map(|version| major_version(version)).max() }
 }
@@ -128,8 +114,3 @@ pub struct Parameter {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn major_version(name: &str) -> Option<NonZero<u16>> { name.split(['.', '_', '-']).next()?.parse().ok() }
-
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-fn not_offered(provider: Provider, terms: &Terms<'_>, location: &str) -> ProviderError {
-    provider.refuse(format_args!("{} {} in {location}", terms.engine, terms.size), Refusal::Unsupported("the provider lists no offer of this size there"))
-}

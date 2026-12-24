@@ -1,133 +1,87 @@
-create or replace function jobs.expired_partitions() returns table (stream text, first_position bigint, detach text) language sql as $$
-    with parts as (
-        select p.stream, p.first_position, p.end_position, p.relation, h.next_position, h.max_bytes, q.retention,
-               i.inhrelid is null as detached, coalesce(i.inhdetachpending, false) as pending, pg_total_relation_size(p.relation) as bytes
-        from jobs.stream_partition p join jobs.stream h on h.name = p.stream join jobs.queue q on q.name = p.stream
-        left join pg_inherits i on i.inhrelid = p.relation and i.inhparent = 'jobs.stream_record'::regclass
-    ), ranked as (
-        select p.*, sum(p.bytes) over (partition by p.stream order by p.first_position desc) as newer_bytes from parts p
-    )
-    select r.stream, r.first_position,
-           case when r.detached then null
-                when r.pending then format('alter table jobs.stream_record detach partition %s finalize', r.relation)
-                else format('alter table jobs.stream_record detach partition %s concurrently', r.relation) end
-    from ranked r
-    where r.detached or r.pending
-       or (r.end_position <= r.next_position
-           and (not exists (select from jobs.stream_record l where l.stream = r.stream and l.position >= r.first_position and l.position < r.end_position
-                            and l.sent_at >= statement_timestamp() - r.retention)
-                or r.newer_bytes > r.max_bytes))
-    order by r.stream, r.first_position
-$$;
-
-create or replace function jobs.drop_partition(stream text, first_position bigint) returns bigint language plpgsql as $$
+create or replace function jobs.advance_visibility_floor() returns boolean language plpgsql as $$
 declare
-    held jobs.stream_partition;
-    unread bigint;
+    held jobs.installation;
+    writers text[];
 begin
-    delete from jobs.stream_partition p where p.stream = drop_partition.stream and p.first_position = drop_partition.first_position returning * into held;
-    if not found then
-        raise exception 'stream % holds no partition from position %', drop_partition.stream, drop_partition.first_position using errcode = 'undefined_table';
+    update jobs.installation i set clock_offset = i.clock_offset + greatest(i.clock_read_at - r.at, '0'), clock_read_at = greatest(i.clock_read_at, r.at)
+        from (select clock_timestamp() + i.clock_offset as at from jobs.installation i) r returning i.* into held;
+    writers := array(select l.virtualtransaction from pg_locks l
+                     where l.locktype = 'relation' and l.database = (select d.oid from pg_database d where d.datname = current_database())
+                       and l.relation = 'jobs.job'::regclass and l.mode = 'RowExclusiveLock');
+    if exists (select from pg_locks l where l.virtualtransaction = any(held.floor_writers)) then
+        return false;
     end if;
-    if exists (select from pg_inherits i where i.inhrelid = held.relation and i.inhparent = 'jobs.stream_record'::regclass) then
-        raise exception 'partition % is still attached', held.relation using errcode = 'object_not_in_prerequisite_state';
-    end if;
-    execute format('select count(*) from %s where position >= (select min(r.position) from jobs.consumer_group r where r.stream = %L)',
-                   held.relation, drop_partition.stream) into unread;
-    update jobs.stream h set dropped_records = h.dropped_records + unread where h.name = drop_partition.stream;
-    execute format('drop table %s', held.relation);
-    return unread;
+    update jobs.queue q set visible_from = floor.at
+        from jobs.queue f cross join lateral (
+            select least(held.floor_sampled_at, min(w.visible_at)) as at
+            from (select '' as name union all select g.name from jobs.consumer_group g where g.stream = f.name) reader left join lateral (
+                select j.visible_at from jobs.job j where j.queue = f.name and j.stream_group = reader.name and j.finished_at is null and j.visible_at >= f.visible_from order by j.visible_at limit 1
+            ) w on true
+        ) floor
+        where held.floor_sampled_at is not null and f.remote_app is null and q.name = f.name and q.visible_from < floor.at;
+    update jobs.installation set floor_sampled_at = held.clock_read_at, floor_writers = writers;
+    return held.floor_sampled_at is not null;
 end $$;
 
 create or replace function jobs.delete_expired(out deleted_jobs int, out deleted_signals int, out deleted_messages int, out deleted_records int) language plpgsql as $$
-declare
-    budget bigint := pg_size_bytes(current_setting('work_mem'));
-    spent bigint := 0;
-    finished uuid[] := '{}';
-    sends uuid[] := '{}';
-    queues text[] := '{}';
-    names text[] := '{}';
-    settled uuid[] := '{}';
-    deliveries uuid[] := '{}';
-    cleared text[];
-    positions bigint[];
-    ended record;
-    receipt record;
-    acked record;
-    emission record;
-    logged record;
-    entry record;
-    expired_through bigint;
-    removed int;
-    unread int;
 begin
-    for ended in select j.id, pg_column_size(j.*) as size from jobs.job j join jobs.queue q on q.name = j.queue
-                 where j.state <> 'waiting' and j.finished_at <= clock_timestamp() - q.retention
-                 order by j.finished_at for update of j skip locked loop
-        exit when spent > 0 and spent + ended.size > budget;
-        finished := finished || ended.id;
-        spent := spent + ended.size;
-    end loop;
-    delete from jobs.job j where j.id = any(finished);
-    get diagnostics deleted_jobs = row_count;
-    spent := 0;
-    for receipt in select r.job, r.delivery, pg_column_size(r.*) as size from jobs.attempt_result r
-                   where r.recorded_at < statement_timestamp() - jobs.retention_horizon(null)
-                   order by r.recorded_at for update skip locked loop
-        exit when spent > 0 and spent + receipt.size > budget;
-        settled := settled || receipt.job;
-        deliveries := deliveries || receipt.delivery;
-        spent := spent + receipt.size;
-    end loop;
-    delete from jobs.attempt_result s using unnest(settled, deliveries) due (job, delivery) where (s.job, s.delivery) = (due.job, due.delivery);
-    spent := 0;
-    for emission in select e.queue, e.name, pg_column_size(e.*) as size from jobs.signal e join jobs.queue q on q.name = e.queue
-                    where e.sent_at < clock_timestamp() - q.retention
-                      and not exists (select from jobs.workflow_step o join jobs.job j on j.id = o.job
-                                      where j.queue = e.queue and j.state = 'waiting' and o.kind = 'wait' and o.status = 'pending' and o.name = e.name)
-                    order by e.sent_at for update of e skip locked loop
-        exit when spent > 0 and spent + emission.size > budget;
-        queues := queues || emission.queue;
-        names := names || emission.name;
-        spent := spent + emission.size;
-    end loop;
-    delete from jobs.signal e using unnest(queues, names) d (queue, name) where e.queue = d.queue and e.name = d.name;
-    get diagnostics deleted_signals = row_count;
-    spent := 0;
-    for acked in with retiring as materialized (
-                     select q.name, q.remote_restore_window from jobs.queue q where exists (
-                         select from jobs.outbox o where o.queue = q.name and o.acknowledged_at < clock_timestamp() - jobs.retention_horizon(q.remote_restore_window)
-                     ) for no key update skip locked
-                 ) select o.id, pg_column_size(o.*) as size from jobs.outbox o join retiring q on q.name = o.queue
-                 where o.acknowledged_at < clock_timestamp() - jobs.retention_horizon(q.remote_restore_window)
-                 order by o.acknowledged_at for update of o skip locked loop
-        exit when spent > 0 and spent + acked.size > budget;
-        sends := sends || acked.id;
-        spent := spent + acked.size;
-    end loop;
-    with gone as (delete from jobs.outbox o where o.id = any(sends) returning o.queue, o.position)
-    select coalesce(array_agg(g.queue), '{}'), coalesce(array_agg(g.position), '{}') into cleared, positions from gone g;
-    deleted_messages := cardinality(positions);
-    update jobs.queue q set pruned_through = greatest(q.pruned_through, d.deleted)
-        from (select u.queue, max(u.position) as deleted from unnest(cleared, positions) u (queue, position) group by u.queue) d where q.name = d.queue;
-    deleted_records := 0;
-    for logged in select h.name as stream, h.next_position, q.retention,
-                         coalesce((select max(p.first_position) from jobs.stream_partition p
-                                   where p.stream = h.name and p.first_position <= h.next_position and p.end_position > h.next_position), h.next_position) as first_position
-                  from jobs.stream h join jobs.queue q on q.name = h.name
-                  where q.remote_app is null order by h.name for update of h loop
-        spent := 0;
-        expired_through := null;
-        for entry in select l.position, l.sent_at, pg_column_size(l.*) as size from jobs.stream_record l
-                     where l.stream = logged.stream and l.position >= logged.first_position and l.position < logged.next_position order by l.position loop
-            exit when entry.sent_at >= clock_timestamp() - logged.retention or (spent > 0 and spent + entry.size > budget);
-            expired_through := entry.position;
-            spent := spent + entry.size;
-        end loop;
-        with gone as (delete from jobs.stream_record l where l.stream = logged.stream and l.position >= logged.first_position and l.position <= expired_through returning l.position)
-        select count(*), count(*) filter (where g.position >= (select min(r.position) from jobs.consumer_group r where r.stream = logged.stream))
-            into removed, unread from gone g;
-        update jobs.stream h set dropped_records = h.dropped_records + unread where h.name = logged.stream and unread > 0;
-        deleted_records := deleted_records + removed;
-    end loop;
+    with due as (select j.id from jobs.queue q cross join (values (false), (true)) ended (dead) cross join lateral (
+                     select j.id from jobs.job j where j.queue = q.name and (j.outcome >= 'failed') = ended.dead
+                        and j.finished_at <= statement_timestamp() - case when q.stream and not ended.dead then interval '1 minute' else q.retention end
+                     order by j.finished_at, j.id limit 1000 for update skip locked) j),
+         gone as (delete from jobs.job j using due d where j.id = d.id returning 1)
+    select count(*) into deleted_jobs from gone;
+    with due as (select s.queue, s.name from jobs.signal s where s.expires_at < jobs.now() order by s.expires_at limit 1000 for update skip locked),
+         oldest as (select j.queue, min(j.enqueued_at) as at from jobs.job j where j.queue in (select d.queue from due d) and (j.outcome is null or j.outcome >= 'failed') group by j.queue),
+         kept as (update jobs.signal s set expires_at = jobs.now() + interval '1 day' from due d join oldest o on o.queue = d.queue
+                  where s.queue = d.queue and s.name = d.name and o.at <= s.expires_at returning s.queue, s.name),
+         gone as (delete from jobs.signal s using due d where s.queue = d.queue and s.name = d.name and not exists (select from oldest o where o.queue = s.queue and o.at <= s.expires_at) returning 1)
+    select count(*) into deleted_signals from gone;
+    with due as (select o.id from jobs.queue q cross join lateral (
+                     select o.id from jobs.outbox o where o.queue = q.name and o.acknowledged_at < statement_timestamp() - interval '1 day'
+                     order by o.acknowledged_at limit 1000 for update skip locked) o),
+         gone as (delete from jobs.outbox o using due d where o.id = d.id returning o.queue, o.position),
+         pruned as (update jobs.queue q set pruned_through = greatest(q.pruned_through, g.position) from (select queue, max(position) as position from gone group by queue) g where q.name = g.queue)
+    select count(*) into deleted_messages from gone;
+    with oldest as (select h.name, l.position, bool_and(l.sent_at < statement_timestamp() - q.retention) over (partition by h.name order by l.position) as expired
+                    from jobs.stream h join jobs.queue q on q.name = h.name cross join lateral (
+                        select r.position, r.sent_at from jobs.stream_record r
+                        where r.stream = h.name and r.position >= coalesce((select max(p.first_position) from jobs.stream_partition p where p.stream = h.name and p.first_position <= h.next_position), 0)
+                        order by r.position limit 1000) l),
+         gone as (delete from jobs.stream_record r using oldest o where o.expired and r.stream = o.name and r.position = o.position returning 1)
+    select count(*) into deleted_records from gone;
+end $$;
+
+create or replace function jobs.maintain() returns interval language plpgsql security definer set search_path = pg_catalog, pg_temp set lock_timeout = '1s' as $$
+declare
+    idle constant interval := '30 seconds';
+    settled boolean;
+    most int;
+    expired text;
+begin
+    if not pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) then
+        return idle;
+    end if;
+    settled := jobs.advance_visibility_floor();
+    select greatest(d.deleted_jobs, d.deleted_signals, d.deleted_messages, d.deleted_records) into most from jobs.delete_expired() d;
+    most := greatest(most, (select max(jobs.append_records(h.name)) from jobs.stream h where exists (select from jobs.stream_buffer b where b.stream = h.name)));
+    begin
+        with sized as (select p.*, h.next_position, h.max_bytes, q.retention, sum(pg_total_relation_size(p.relation)) over (partition by p.stream order by p.first_position desc) as newer_bytes
+                       from jobs.stream_partition p join jobs.stream h on h.name = p.stream join jobs.queue q on q.name = p.stream),
+             gone as (delete from jobs.stream_partition p using sized z
+                      where p.relation = z.relation and z.end_position <= z.next_position
+                        and (z.newer_bytes > z.max_bytes
+                             or (select r.position from jobs.stream_record r where r.stream = z.stream and r.position >= z.first_position and r.position < z.end_position
+                                   and r.sent_at >= statement_timestamp() - z.retention order by r.position desc limit 1) is null)
+                      returning p.relation)
+        select 'drop table ' || string_agg(g.relation::text, ', ') into expired from gone g;
+        if expired is not null then
+            execute expired;
+        end if;
+    exception when lock_not_available then
+        null;
+    end;
+    return case when most >= 1000 then interval '0'
+                when not settled or exists (select from jobs.queue q cross join lateral (select from jobs.job j where j.queue = q.name and not (j.outcome >= 'failed') and j.finished_at > clock_timestamp() - idle limit 1) j) then interval '1 second'
+                else idle end;
 end $$;

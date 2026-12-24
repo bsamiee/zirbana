@@ -1,6 +1,7 @@
 use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
@@ -31,13 +32,14 @@ use crate::state::Snapshot;
 use crate::{DeploymentError, DriverError};
 
 pub(super) struct Inputs<'definition> {
+    home: &'definition Path,
     pub(super) named: &'definition Environment,
     pub(super) held: Secrets,
     desired: Desired,
 }
 
 impl<'definition> Inputs<'definition> {
-    pub(super) async fn read(document: &'definition Document, environment: &Name, host: &Host, selection: &Selection) -> Result<Self, DeploymentError> {
+    pub(super) async fn read(document: &'definition Document, environment: &Name, host: &'definition Host, selection: &Selection) -> Result<Self, DeploymentError> {
         let named = crate::plan::environment(document, environment)?;
         let desired = match (selection, named.machines.as_slice()) {
             (Selection::Obsolete { .. }, []) if !named.routes.is_empty() || !named.daemons.is_empty() =>
@@ -61,7 +63,7 @@ impl<'definition> Inputs<'definition> {
             }
         };
         let (held, _) = access_inputs(document, named, host).await;
-        Ok(Self { named, held, desired })
+        Ok(Self { home: &host.home, named, held, desired })
     }
 }
 
@@ -82,7 +84,7 @@ pub(super) struct Discovery {
 impl Inputs<'_> {
     pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot, selection: &Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
         let (named, Resources { project, accounts, recorded, .. }) = (self.named, *removal);
-        let connections = Connections::new(project, named, accounts, &self.held.names);
+        let connections = Connections::new(self.home, project, named, accounts, &self.held.names);
         let reached = stream::iter(&named.machines)
             .map(async |machine| {
                 let runtime = async {

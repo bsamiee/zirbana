@@ -79,8 +79,7 @@ pub async fn import<'document>(store: &TelemetryStore, destination: Option<&str>
     let environment = environment.id.name();
     let state = storage.read(environment).await?;
     let at = Timestamp::now();
-    let releases = stream::iter(state.journal().revisions())
-        .then(async |(revision, operations)| {
+    let releases = stream::iter(state.journal().revisions()).then(async |(revision, operations)| {
         let signals = stream::iter(signals(&document.backend, environment, revision, &operations)).then(async |batch| {
             let sequence = store.record(&batch, at, Some(revision.id), destination.as_slice()).await?;
             Ok::<_, Failure>(StoredSignal { signal: batch.signal(), sequence })

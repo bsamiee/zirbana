@@ -1,3 +1,7 @@
+use std::io::{self, ErrorKind};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
 #[cfg(feature = "cache")]
 pub mod cache;
 pub mod directories;
@@ -12,3 +16,15 @@ pub use cache::Cache;
 pub use downloads::{Download, DownloadError};
 pub use locks::Lock;
 pub use replacement::replace;
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn existing<T>(held: io::Result<T>) -> io::Result<Option<T>> {
+    match held {
+        Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(None),
+        held => held.map(Some),
+    }
+}
+
+#[cfg(feature = "async-locks")]
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> { tokio::task::spawn_blocking(work).await? }

@@ -107,7 +107,7 @@ async fn execute<T: DeserializeOwned>(host: &Host, client: Client, program: &str
     fs_err::os::unix::fs::symlink(Path::new(SDK).join("node_modules/postgres"), host.root.join("node_modules/postgres"))?;
     completed(engine(host)?.arg("generate")).await?;
     completed(engine(host)?.arg("apply")).await?;
-    let printed = completed(engine(host)?.args(["exec", "shop", "--", interpreter, file, seed])).await?;
+    let printed = completed(engine(host)?.args(["exec", "app:shop", "--", interpreter, file, seed])).await?;
     Ok(zirbana::decoding::read(&printed)?)
 }
 

@@ -1,10 +1,9 @@
-use core::future::ready;
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use azure_core::http::{Method, Url};
+use futures::TryStreamExt;
 use futures::future::join_all;
-use futures::{StreamExt, TryStreamExt, stream};
 use hickory_resolver::proto::rr::rdata::TXT;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use itertools::Itertools;
@@ -13,10 +12,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Page, Resource, ResourceType, Revision, Subscription, resource_url};
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, Provider, ProviderError, Submission};
+use zirbana_accounts::azure::{Resource, ResourceType, Revision, Subscription};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Discovery, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
 
-use super::{Visibility, Zone, ZoneProvider};
+use super::{Visibility, Zone, ZoneProvider, named};
 use crate::changes::{Capabilities, Record, RecordChange, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
@@ -26,9 +26,7 @@ use crate::records::{RecordKey, RecordSet, Ttl, relative};
 
 const PROVIDER: Provider = Provider::Azure;
 
-const DNS_API: &str = "2018-05-01";
-
-const ZONES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "dnsZones", version: DNS_API };
+const ZONES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "dnsZones", version: "2018-05-01" };
 
 const UNSUPPORTED: [RecordType; 2] = [RecordType::HTTPS, RecordType::SVCB];
 
@@ -84,32 +82,33 @@ impl RecordProperties {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
+impl Kind<Subscription> for Zone {
+    const ENDPOINT: ResourceType = ZONES;
+
+    fn id(_: &Subscription, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
+
+    async fn observe(_: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
+        let (id, properties) = (id.to_ascii_lowercase(), native.decode::<ZoneProperties>()?);
+        let visibility = match properties.zone_type.as_deref() {
+            Some("Public") => Some(Visibility::Public),
+            Some("Private") => Some(Visibility::Private),
+            _ => None,
+        };
+        let name = native.name.as_deref().ok_or_else(|| native.incomplete())?;
+        let zone = Self { visibility, ..Self::new(name, Some(PROVIDER), &properties.name_servers) };
+        Ok(Some(Observation { revision: native.etag.clone(), ..Observation::new(&id, &id, native.owner(), true, zone) }))
+    }
+
+    async fn create(account: &Subscription, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
+        account.put::<Self>(domain, owner, json!({ "location": "global", "tags": { (Owner::KEY): owner }, "properties": { "zoneType": "Public" } })).await
+    }
+}
+
+#[async_trait]
 impl ZoneProvider for Subscription {
     fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, unsupported: &UNSUPPORTED, ..Capabilities::default() } }
 
-    fn zones<'zones>(&'zones self, domain: Option<&'zones str>) -> Discovery<'zones, Zone> {
-        match domain.filter(|_| self.group.is_some()) {
-            Some(domain) => stream::once(self.read(domain)).try_filter_map(|found| ready(Ok(found))).boxed(),
-            None => self.list::<ZoneProperties>(ZONES).map(|native| observed(&native?)).boxed(),
-        }
-    }
-
-    async fn read(&self, id: &str) -> Result<Option<Observation<Zone>>, ProviderError> {
-        self.client.resource::<ZoneProperties>(&url(self, id, &[])?).await?.map(|native| observed(&native)).transpose()
-    }
-
-    async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
-        let url = url(self, domain, &[])?;
-        let body = json!({ "location": "global", "tags": { (Owner::KEY): owner }, "properties": { "zoneType": "Public" } });
-        let operation = self.client.change("create the public DNS zone", Method::Put, &url, Some(Revision::New), owner, Some(&body)).await?;
-        Ok(Submission::new(url.path().to_ascii_lowercase(), operation))
-    }
-
-    fn marks(&self) -> bool { true }
-
-    async fn mark(&self, found: &Observation<Zone>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.mark(ZONES, &found.identity.id, owner).await }
-
-    async fn delete(&self, found: &Observation<Zone>, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.change(ZONES, Method::Delete, found, request, None).await }
+    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> { if self.group.is_some() { named(self, domain) } else { Supplier::<Zone>::list(self) } }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let (client, id, domain, apex) = (&self.client, &zone.identity.id, &zone.observed.domain, zone.observed.apex()?);
@@ -124,8 +123,7 @@ impl ZoneProvider for Subscription {
                 .collect::<Result<Vec<_>, _>>()?;
             found.into_iter().flatten().collect()
         } else {
-            let pages = client.list(url(self, id, &["all"])?, |page: &mut Page<Resource<RecordProperties>>| page.next_link.take());
-            pages.map_ok(|page| stream::iter(page.value.into_iter().map(Ok::<_, ProviderError>))).try_flatten().try_collect::<Vec<_>>().await?
+            client.list::<Resource<RecordProperties>>(url(self, id, &["all"])?).try_collect::<Vec<_>>().await?
         };
         let observe = |row: Resource<RecordProperties>| {
             let missing = || ProviderError::incomplete(PROVIDER, domain);
@@ -157,7 +155,7 @@ impl ZoneProvider for Subscription {
                 .map(async |(key, url, etag, body)| {
                     let method = body.as_ref().map_or(Method::Delete, |_| Method::Put);
                     let revision = etag.map_or(Revision::New, Revision::Match);
-                    let answer = self.client.change("change the DNS record set", method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await;
+                    let answer = self.client.change(method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await;
                     answer.map_err(|source| if source.status() == Some(StatusCode::PRECONDITION_FAILED) { DnsError::Stale(key.to_string()) } else { source.into() })
                 })
                 .collect(),
@@ -167,26 +165,9 @@ impl ZoneProvider for Subscription {
 }
 
 fn url(account: &Subscription, zone: &str, record: &[&str]) -> Result<Url, ProviderError> {
-    let named = |group| ["resourceGroups", group, "providers", ZONES.namespace, ZONES.name, zone].map(str::to_owned);
-    let path = match (zone.strip_prefix("/subscriptions/").and_then(|path| path.split_once('/')), &account.group) {
-        (Some((_, path)), _) => path.split('/').map(str::to_owned).collect(),
-        (None, Some(group)) => named(group).to_vec(),
-        (None, None) => return Err(PROVIDER.refuse(zone, "naming it needs a resource group")),
-    };
-    resource_url(&account.id, &path.iter().map(String::as_str).chain(record.iter().copied()).collect::<Vec<_>>(), DNS_API)
-}
-
-fn observed(native: &Resource<ZoneProperties>) -> Result<Observation<Zone>, ProviderError> {
-    let missing = || ProviderError::incomplete(PROVIDER, native.name.as_deref().unwrap_or("a DNS zone"));
-    let ((id, name), properties) = native.id.as_deref().zip(native.name.as_deref()).zip(native.properties.as_ref()).ok_or_else(missing)?;
-    let visibility = match properties.zone_type.as_deref() {
-        Some("Public") => Some(Visibility::Public),
-        Some("Private") => Some(Visibility::Private),
-        _ => None,
-    };
-    let id = id.to_ascii_lowercase();
-    let zone = Zone { visibility, ..Zone::new(name, Some(PROVIDER), &properties.name_servers) };
-    Ok(Observation { revision: native.etag.clone(), ..Observation::new(&id, &id, native.owner(), true, zone) })
+    let mut url = account.url(ZONES, zone)?;
+    url.path_segments_mut().map_err(|()| ProviderError::incomplete(PROVIDER, zone))?.extend(record);
+    Ok(url)
 }
 
 fn layout(key: &RecordKey) -> Result<(&'static str, &'static str), DnsError> {

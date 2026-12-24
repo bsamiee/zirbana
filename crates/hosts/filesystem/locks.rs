@@ -1,13 +1,15 @@
 #[cfg(feature = "async-locks")]
 use core::time::Duration;
 use std::fs::{File, TryLockError};
-use std::io::{self, ErrorKind};
+use std::io;
 use std::path::Path;
 
 #[cfg(feature = "async-locks")]
 use backon::{BackoffBuilder, ExponentialBuilder};
 
-use crate::directories;
+#[cfg(feature = "async-locks")]
+use crate::blocking;
+use crate::{directories, existing};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,7 +37,7 @@ impl Lock {
     #[cfg(feature = "async-locks")]
     pub async fn acquire_async(path: impl Into<std::path::PathBuf>, access: Access) -> io::Result<Self> {
         let path = path.into();
-        let file = tokio::task::spawn_blocking(move || open(&path)).await.map_err(io::Error::from)??;
+        let file = blocking(move || open(&path)).await?;
         let mut delays = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_millis(250)).without_max_times().build();
         while !granted(&file, access)? {
             tokio::time::sleep(delays.next().unwrap_or_default()).await;
@@ -49,10 +51,8 @@ impl Lock {
     }
 
     pub fn is_held(path: &Path) -> io::Result<bool> {
-        match fs_err::OpenOptions::new().read(true).write(true).open(path) {
-            Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(false),
-            opened => granted(opened?.file(), Access::Exclusive).map(|granted| !granted),
-        }
+        let held = existing(fs_err::OpenOptions::new().read(true).write(true).open(path))?;
+        held.map_or(Ok(false), |file| granted(file.file(), Access::Exclusive).map(|granted| !granted))
     }
 }
 

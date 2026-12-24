@@ -28,7 +28,7 @@ use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
 use crate::journal::ReleaseSource;
 use crate::machines::bootstrap::install_local;
-use crate::machines::daemons::{manager, service_prefix};
+use crate::machines::daemons::manager;
 use crate::ownership::{CheckoutDocker, WorkloadLabel, checkout, labelled, session};
 use crate::plan::{Mode, Target, local, local_workloads};
 use crate::record::{Record, Replaced, assign_ports};
@@ -201,7 +201,7 @@ pub(crate) async fn applied_services(
         seeds::claimed((document, project), host, async |claim| {
             let revision = Revision::new(host.started);
             let recording = async |instance: &Name, created: &BTreeSet<String>| seeds::intend(document, instances, instance, created, revision, None, claim).await;
-            let (created, failures) = services.reconcile(docker, &record, &BTreeSet::new(), recording).await?;
+            let (created, failures) = services.reconcile(docker, &record, recording).await?;
             let acknowledged = seeds::acknowledge((docker, project), document, instances, (&created, failures.is_none()), None, claim).await;
             DeploymentError::all(failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()))
         })
@@ -225,9 +225,9 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
         if reached.is_none() && !(resources.containers.is_empty() && resources.instances.is_empty()) {
             return Err(guest::stopped(EngineHome::User(&host.home)).into());
         }
-        let mut plan = Plan::local(document, &resources, &report, None);
+        let mut plan = Plan::local(document, &resources, &report, None)?;
         let Local { install, daemons, .. } = report;
-        install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;
+        install_local(host, install).await?;
         let services = async {
             match reached {
                 Some((docker, daemon)) => applied_services((&docker, &daemon), (document, host), (&resources.containers, &resources.instances), &services, Some(&mut plan), bound).await.map(drop),

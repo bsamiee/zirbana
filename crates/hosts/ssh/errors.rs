@@ -1,18 +1,20 @@
-use core::fmt;
 use core::net::SocketAddr;
 use core::num::NonZero;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use russh::client::RemoteDisconnectInfo;
 use russh::keys::ssh_key::Fingerprint;
-use russh::{ChannelOpenFailure, Disconnect, Sig};
+use russh::{ChannelOpenFailure, Disconnect};
+use zirbana_terminal::TerminalError;
+use zirbana_terminal::process::CommandError;
 
 use crate::forwarding::Target;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum NoExitStatus {
     #[display("ended with no exit status")]
     Missing,
@@ -20,20 +22,14 @@ pub enum NoExitStatus {
     Refused,
     #[display("was refused an interactive terminal by the SSH server")]
     Terminal,
-}
-
-#[derive(Clone, Debug)]
-pub struct ExitSignal {
-    pub signal: Sig,
-    pub core_dumped: bool,
-    pub message: String,
-    pub language: String,
+    #[display("ended by signal {_0}, which has no number here")]
+    Signal(String),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
-    #[error("`{host}` presented host key {presented}, expected {expected}")]
-    HostKey { host: String, expected: Box<Fingerprint>, presented: Box<Fingerprint> },
+    #[error("`{host}` presented host key {presented}, which is none of the keys known for it")]
+    HostKey { host: String, expected: Vec<Fingerprint>, presented: Box<Fingerprint> },
     #[error("`{host}` presented no identity its host key policy accepts")]
     HostIdentity { host: String, source: Option<Box<russh::keys::ssh_key::Error>> },
     #[error("`{host}` refused login as `{user}`")]
@@ -54,11 +50,9 @@ pub enum SshError {
     ChannelOpen { host: String, address: Target, reason: ChannelOpenFailure },
     #[error("could not listen locally at {address} for SSH on `{host}`")]
     Listen { host: String, address: SocketAddr, source: io::Error },
-    #[error("`{command}` on `{host}` exited {status}{}", diagnostic(stderr))]
-    Exited { host: String, command: String, status: u32, stderr: String },
-    #[error("`{command}` on `{host}` ended by signal {:?}{}", .exit.signal, diagnostic(if stderr.is_empty() { &exit.message } else { stderr }))]
-    Signalled { host: String, command: String, exit: Box<ExitSignal>, stderr: String },
-    #[error("`{command}` on `{host}` {reason}{}", diagnostic(stderr))]
+    #[error("a command on `{host}` failed")]
+    Command { host: String, source: CommandError },
+    #[error("`{command}` on `{host}` {reason}{}{stderr}", if stderr.is_empty() { "" } else { ": " })]
     NoExitStatus {
         host: String,
         command: String,
@@ -69,11 +63,10 @@ pub enum SshError {
     },
     #[error("SSH cannot send `{}`", found.escape_debug())]
     Argument { found: String },
-    #[error("could not stream input to `{command}` on `{host}`")]
-    Input { host: String, command: String, source: io::Error },
-    #[cfg(feature = "terminal")]
+    #[error("could not read known hosts from `{}`", path.display())]
+    KnownHosts { path: PathBuf, source: Box<russh::keys::Error> },
     #[error("terminal I/O with SSH on `{host}` failed: {source}")]
-    ShellIo { host: String, source: zirbana_terminal::TerminalError },
+    ShellIo { host: String, source: TerminalError },
     #[error("SSH on `{host}` could not {operation}: {source}")]
     Transport { host: String, operation: &'static str, source: Box<russh::Error> },
     #[error("SSH on `{host}` ended while trying to {operation}: {source}")]
@@ -86,6 +79,10 @@ pub enum SshError {
 
 impl From<russh::Error> for SshError {
     fn from(value: russh::Error) -> Self { Self::Ssh(Box::new(value)) }
+}
+
+impl From<io::Error> for SshError {
+    fn from(value: io::Error) -> Self { russh::Error::from(value).into() }
 }
 
 impl SshError {
@@ -117,13 +114,6 @@ impl SshError {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn diagnostic(stderr: &str) -> impl fmt::Display {
-    fmt::from_fn(move |out| match stderr {
-        "" => Ok(()),
-        _ => write!(out, ": {stderr}"),
-    })
-}
 
 pub(crate) fn transport_loss(source: &russh::Error) -> bool {
     use io::ErrorKind;

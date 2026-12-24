@@ -11,12 +11,13 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{NETWORK_API, Reference, Resource as Native, ResourceId, ResourceType, Revision, Subscription, is_pending, resource_url};
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::azure::{NETWORK_API, Reference, Resource as Native, ResourceId, ResourceType, Revision, Subscription, failure, is_pending, resource_url};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
 
 use self::firewall::SecurityGroup;
 use self::routes::Table;
-use super::{Capability, Desired, NAME, Networks, Request, UNSUPPORTED, named_owner, rule_name};
+use super::{Capability, Desired, NAME, Networks, Request, UNSUPPORTED, erase, found, named_owner, put, rule_name};
 use crate::resources::{Network, Peering, Resource, State, Subnet};
 use crate::topology::NetworkSpec;
 
@@ -83,43 +84,39 @@ impl Networks for Subscription {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> { (!spec.prefixes.is_empty()).ok_or_else(|| PROVIDER.refuse("a virtual network", "creating it needs an address range")) }
 
     fn list(&self) -> Discovery<'_, Resource> {
-        let networks = self.list::<VirtualNetwork>(NETWORKS).map_ok(|native| stream::iter(contents(&native))).try_flatten().boxed();
-        let groups = self.list::<SecurityGroup>(SECURITY_GROUPS).map(|native| firewall::group(&native?, None, &[])).boxed();
-        let tables = self.list::<Table>(ROUTE_TABLES).map(|native| routes::table(&native?)).boxed();
+        let networks = self.resources::<VirtualNetwork>(NETWORKS).map_ok(|native| stream::iter(contents(&native))).try_flatten().boxed();
+        let groups = self.resources::<SecurityGroup>(SECURITY_GROUPS).map(|native| firewall::group(&native?, None, &[])).boxed();
+        let tables = self.resources::<Table>(ROUTE_TABLES).map(|native| routes::table(&native?)).boxed();
         stream::select_all([networks, groups, tables]).boxed()
     }
 
     async fn read(&self, request: &Request<'_>) -> Result<Option<Observation<Resource>>, ProviderError> {
         let id = resource_id(self, request)?;
         match &request.desired {
-            Desired::Network(_) => find::<VirtualNetwork>(self, &id).await?.map(|found| network(&found)).transpose(),
-            Desired::Subnet { .. } => find::<NativeSubnet>(self, &id).await?.map(|found| subnet(&found)).transpose(),
+            Desired::Network(_) => found::<Network>(self, Lookup::Id(&id)).await,
+            Desired::Subnet(_) => find::<NativeSubnet>(self, &id).await?.map(|found| subnet(&found)).transpose(),
             Desired::Peering { .. } => find::<NativePeering>(self, &id).await?.map(|found| peering(&found)).transpose(),
             Desired::Firewall { .. } => firewall::read(self, request, &id).await,
             Desired::RouteTable { .. } => find::<Table>(self, &id).await?.map(|found| routes::table(&found)).transpose(),
             Desired::IpForwarding { subnet, machine } => routes::ip_forwarding(self, request.network_id(), subnet, machine).await.map(Some),
-            Desired::Ingress { .. } | Desired::NatGateway { .. } => Ok(None),
+            Desired::Ingress { .. } | Desired::NatGateway(_) => Ok(None),
         }
     }
 
-    async fn put(&self, request: &Request<'_>, found: Option<&Observation<Resource>>, attempt: Uuid) -> Result<Submission, ProviderError> {
+    async fn put(&self, request: &Request<'_>, held: Option<&Observation<Resource>>, attempt: Uuid) -> Result<Submission, ProviderError> {
         let id = resource_id(self, request)?;
-        let revision = found.map_or(Ok(Revision::New), matching)?;
+        let revision = held.map_or(Ok(Revision::New), matching)?;
         let operation = match &request.desired {
-            Desired::Network(spec) if found.is_some() => edit(self, &id, "addressSpace", json!({ "addressPrefixes": spec.prefixes }), attempt).await?,
-            Desired::Network(spec) => {
-                let settings = json!({ "properties": { "addressSpace": { "addressPrefixes": spec.prefixes } } });
-                self.create(NETWORKS, &request.lookup().name(NAME), request.owner, settings).await?.operation
-            }
-            Desired::Subnet { prefix, .. } => submit(self, &id, Some(&json!({ "properties": { "addressPrefix": prefix } })), revision, attempt).await?,
+            Desired::Network(spec) => return put::<Network>(self, (request.owner, attempt), held, spec, spec).await,
+            Desired::Subnet(wanted) => submit(self, &id, Some(&json!({ "properties": { "addressPrefix": wanted.prefixes.first() } })), revision, attempt).await?,
             Desired::Peering { remote, .. } => {
                 let body = json!({ "properties": { "remoteVirtualNetwork": { "id": remote }, "allowVirtualNetworkAccess": true } });
                 submit(self, &id, Some(&body), revision, attempt).await?
             }
-            Desired::Firewall { subnets } => firewall::put(self, request, &id, subnets, found, attempt).await?,
+            Desired::Firewall { subnets } => firewall::put(self, request, &id, subnets, held, attempt).await?,
             Desired::Ingress { firewall, rule } => firewall::open(self, request.owner, firewall, *rule, attempt).await?,
-            Desired::RouteTable { subnet, routes, .. } => routes::put(self, request, &id, subnet, routes, found, attempt).await?,
-            Desired::IpForwarding { .. } | Desired::NatGateway { .. } => return Err(PROVIDER.refuse(&id, UNSUPPORTED)),
+            Desired::RouteTable { subnet, routes, .. } => routes::put(self, request, &id, subnet, routes, held, attempt).await?,
+            Desired::IpForwarding { .. } | Desired::NatGateway(_) => return Err(PROVIDER.refuse(&id, UNSUPPORTED)),
         };
         Ok(Submission::new(id, operation))
     }
@@ -138,7 +135,8 @@ impl Networks for Subscription {
             },
             Resource::Firewall(_) => detach::<SecurityGroup>(self, id, "networkSecurityGroup", |group| &group.subnets, attempt).await?,
             Resource::RouteTable(_) => detach::<Table>(self, id, "routeTable", |table| &table.subnets, attempt).await?,
-            Resource::Network(_) | Resource::Subnet(_) | Resource::Peering(_) => submit(self, id, None, matching(found)?, attempt).await?,
+            Resource::Network(network) => return erase(self, found, network, attempt).await,
+            Resource::Subnet(_) | Resource::Peering(_) => submit(self, id, None, matching(found)?, attempt).await?,
             Resource::IpForwarding(_) | Resource::NatGateway(_) => return Err(PROVIDER.refuse(id, UNSUPPORTED)),
         };
         Ok(Submission::new(id, operation))
@@ -150,17 +148,14 @@ impl Networks for Subscription {
 fn resource_id(account: &Subscription, request: &Request<'_>) -> Result<String, ProviderError> {
     let name = request.lookup().name(NAME);
     let child = |kind: &str| Ok(format!("{}/{kind}/{name}", request.network_id()));
-    let sibling = |kind: ResourceType| {
-        let group = account.group.as_deref().ok_or_else(|| PROVIDER.refuse(&*name, "naming it needs a resource group"))?;
-        Ok(format!("/subscriptions/{}/resourcegroups/{group}/providers/{}/{}/{name}", account.id, kind.namespace, kind.name))
-    };
+    let sibling = |kind: ResourceType| account.url(kind, &name).map(|url| url.path().to_owned());
     let id = match &request.desired {
         _ if name.starts_with('/') => Ok(name.clone().into_owned()),
-        Desired::Subnet { .. } => child("subnets"),
+        Desired::Subnet(_) => child("subnets"),
         Desired::Peering { .. } => child("virtualnetworkpeerings"),
         Desired::Firewall { .. } | Desired::Ingress { .. } => sibling(SECURITY_GROUPS),
         Desired::RouteTable { .. } => sibling(ROUTE_TABLES),
-        Desired::Network(_) | Desired::NatGateway { .. } | Desired::IpForwarding { .. } => sibling(NETWORKS),
+        Desired::Network(_) | Desired::NatGateway(_) | Desired::IpForwarding { .. } => sibling(NETWORKS),
     };
     id.map(|id| id.to_ascii_lowercase())
 }
@@ -177,7 +172,11 @@ async fn find<P: DeserializeOwned>(account: &Subscription, id: &str) -> Result<O
 
 async fn submit(account: &Subscription, id: &str, body: Option<&Value>, revision: Revision<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
     let attempt = Uuid::new_v5(&attempt, id.as_bytes());
-    account.client.change("change the network resource", body.map_or(Method::Delete, |_| Method::Put), &url(account, id)?, Some(revision), attempt, body).await
+    account.client.change(body.map_or(Method::Delete, |_| Method::Put), &url(account, id)?, Some(revision), attempt, body).await
+}
+
+fn body(account: &Subscription, owner: Uuid, properties: &Value) -> Result<Value, ProviderError> {
+    Ok(json!({ "location": account.region()?, "tags": { (Owner::KEY): owner }, "properties": properties }))
 }
 
 async fn edit(account: &Subscription, id: &str, field: &str, value: Value, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -202,18 +201,36 @@ async fn detach<P: DeserializeOwned>(account: &Subscription, id: &str, field: &s
 
 // --- [OBSERVATIONS]
 
+#[async_trait]
+impl Kind<Subscription> for Network {
+    const ENDPOINT: ResourceType = NETWORKS;
+
+    fn id(account: &Subscription, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(account.url(NETWORKS, &Lookup::Owner(owner).name(NAME))?.path().to_owned())) }
+
+    async fn observe(_: &Subscription, _: String, native: Native<Value>) -> Result<Option<Observation<Self>>, ProviderError> { network(&native, &native.decode()?).map(Some) }
+
+    async fn create(account: &Subscription, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
+        account.put::<Self>(&Lookup::Owner(owner).name(NAME), owner, body(account, owner, &json!({ "addressSpace": { "addressPrefixes": spec.prefixes } }))?).await
+    }
+
+    async fn apply(account: &Subscription, found: &Observation<Self>, spec: &&NetworkSpec, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+        edit(account, &found.identity.id, "addressSpace", json!({ "addressPrefixes": spec.prefixes }), attempt).await
+    }
+}
+
 fn contents(native: &Native<VirtualNetwork>) -> Vec<Result<Observation<Resource>, ProviderError>> {
     let held = native.properties.as_ref();
     let subnets = held.into_iter().flat_map(|network| &network.subnets).map(subnet);
     let peerings = held.into_iter().flat_map(|network| &network.peerings).map(peering);
-    iter::once(network(native)).chain(subnets).chain(peerings).collect()
+    let own = parts(native).and_then(|(_, properties)| network(native, properties)).map(|found| found.map(Resource::from));
+    iter::once(own).chain(subnets).chain(peerings).collect()
 }
 
-fn network(native: &Native<VirtualNetwork>) -> Result<Observation<Resource>, ProviderError> {
-    let (id, properties) = parts(native)?;
+fn network<P>(native: &Native<P>, properties: &VirtualNetwork) -> Result<Observation<Network>, ProviderError> {
+    let id = identity(native)?;
     let prefixes = properties.address_space.as_ref().map_or_default(|space| space.address_prefixes.clone());
     let network = Network { prefixes, account: None, region: native.location.clone() };
-    observed(native, &id, properties.resource_guid.as_deref(), properties.provisioning_state.as_ref(), network.into())
+    observed(native, &id, properties.resource_guid.as_deref(), properties.provisioning_state.as_ref(), network)
 }
 
 fn subnet(native: &Native<NativeSubnet>) -> Result<Observation<Resource>, ProviderError> {
@@ -238,15 +255,12 @@ fn peering(native: &Native<NativePeering>) -> Result<Observation<Resource>, Prov
     Ok(Observation { ready, ..found })
 }
 
-fn parts<P>(native: &Native<P>) -> Result<(String, &P), ProviderError> {
-    let id = native.id.as_deref().ok_or_else(|| missing("a network resource"))?.to_ascii_lowercase();
-    let properties = native.properties.as_ref().ok_or_else(|| missing(&id))?;
-    Ok((id, properties))
-}
+fn identity<P>(native: &Native<P>) -> Result<String, ProviderError> { native.id.as_deref().map(str::to_ascii_lowercase).ok_or_else(|| native.incomplete()) }
 
-fn observed<P>(native: &Native<P>, id: &str, guid: Option<&str>, state: Option<&PollerStatus>, resource: Resource) -> Result<Observation<Resource>, ProviderError> {
-    let state = state.ok_or_else(|| missing(id))?;
-    let failure = matches!(state, PollerStatus::Failed | PollerStatus::Canceled).then(|| format!("its provisioning ended as {state:?}"));
+fn parts<P>(native: &Native<P>) -> Result<(String, &P), ProviderError> { Ok((identity(native)?, native.properties.as_ref().ok_or_else(|| native.incomplete())?)) }
+
+fn observed<P, T>(native: &Native<P>, id: &str, guid: Option<&str>, state: Option<&PollerStatus>, resource: T) -> Result<Observation<T>, ProviderError> {
+    let (state, failure) = (state.ok_or_else(|| native.incomplete())?, failure(state));
     let owner = native.owner().or_else(|| named_owner(ResourceId::parse(id)?.name));
     let location = Location { region: native.location.clone(), zone: None };
     let immutable = guid.map_or_else(|| id.to_owned(), str::to_ascii_lowercase);

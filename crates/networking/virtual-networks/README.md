@@ -2,7 +2,7 @@
 
 `zirbana-virtual-networks` finds, adopts, creates, changes and removes private networks at cloud providers: networks, subnets, firewalls, peerings, NAT gateways, IP forwarding and route tables.
 
-Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. A feature implements `Networks` for the account type of `zirbana-accounts`. Implement it for a type of your own to add another provider.
+Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. A feature implements `Networks` for the account type of `zirbana-accounts`. Implement it for a type of your own to add another provider. Each account is also a `Supplier<Network>`. AWS and Google Cloud supply a `Subnet` the same way, and DigitalOcean a `Peering` and a `NatGateway`.
 
 | [INDEX] | [RESOURCE]    | [AWS] | [AZURE] | [DIGITALOCEAN] | [GOOGLE_CLOUD] |
 | :-----: | :------------ | :---: | :-----: | :------------: | :------------: |
@@ -58,7 +58,8 @@ pub async fn shop(account: Account, owner: Uuid, request: Uuid, office: IpNet) -
 
 ## [02]-[OWNERSHIP]
 
-- `NetworkSpec::owner` identifies the caller. Tags record it on AWS and Azure, and names record it on Google Cloud, DigitalOcean and Azure subnets
+- `NetworkSpec::owner` identifies the caller. Tags record it on AWS and Azure, descriptions on Google Cloud and names on DigitalOcean
+- Names also record it on Azure subnets and on Azure and Google Cloud peerings
 - `Source::Create` makes the resource, `Source::Read` uses one that exists and `Source::Adopt` takes over its management
 - DigitalOcean, Google Cloud and Azure subnets keep no mark on an adopted resource. Record the adoption yourself
 - Every change and removal refuses a resource with another owner
