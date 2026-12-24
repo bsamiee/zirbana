@@ -10490,6 +10490,7 @@ dependencies = [
  "clap",
  "derive_more",
  "fs-err",
+ "futures",
  "jiff 1.1.1",
  "rmcp",
  "schemars 1.2.3",

@@ -22,6 +22,7 @@ stdio = ["rmcp/transport-io"]
 clap.workspace = true
 derive_more = { workspace = true, features = ["debug"] }
 fs-err = { workspace = true, features = ["tokio"] }
+futures = { workspace = true, features = ["alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 rmcp.workspace = true
 schemars.workspace = true
