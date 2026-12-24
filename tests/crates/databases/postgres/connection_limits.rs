@@ -1,4 +1,3 @@
-use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +12,7 @@ use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, ServerSpec};
 
-use super::fixtures::{FREE, requested, roles, server, spec};
+use super::fixtures::{FREE, accepted, requested, roles, server, spec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -74,7 +73,7 @@ fn temporary_disk_limits_follow_the_connection_budget(
         (database.name.to_owned(), held)
     });
     let observed = LiveState { roles: held_roles.collect(), databases: databases.collect(), free_bytes: free, ..server(max_connections) };
-    let got = spec(&wanted).plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
+    let got = accepted(spec(&wanted).plan(&observed, NonZero::<usize>::MIN))?;
     let limits = wanted.iter().zip(expected).filter_map(|(database, &(connections, _))| Some(DatabaseChange::LimitConnections { role: database.name.to_owned(), connections: connections? }));
     let bounds = wanted.iter().zip(expected).filter_map(|(database, &(_, limit))| {
         Some(DatabaseChange::SetTempFileLimit { database: database.name.to_owned(), roles: vec![database.roles.writer.clone(), database.roles.reader.clone()], kibibytes: Some(limit?) })
@@ -92,7 +91,7 @@ fn a_database_with_no_pooled_session_reports_its_own_capacity_refusal(#[case] re
     let wanted = names.iter().zip(replicas).map(|(names, &replicas)| DatabaseSpec { replicas, ..requested(names) }).collect::<Vec<_>>();
     let expected = wanted.iter().map(|database| DatabaseRefusal::Connections { database: database.name.to_owned(), available });
     let observed = server(max_connections);
-    assert_matches!(spec(&wanted).plan(&observed, NonZero::<usize>::MIN), Err(refusals) if refusals.iter().cloned().eq(expected));
+    assert_eq!(spec(&wanted).plan(&observed, NonZero::<usize>::MIN).1, expected.collect::<Vec<_>>());
 }
 
 proptest! {
@@ -114,7 +113,7 @@ proptest! {
         }).collect::<Vec<_>>();
         let wanted = ServerSpec { logins: &relays, ..spec(&databases) };
         let observed = LiveState { reserved_connections, ..server(max_connections) };
-        let planned = wanted.plan(&observed, NonZero::new(concurrent).ok_or_else(|| io::Error::other("zero concurrency"))?).map_err(|refusals| refusals.first().clone())?;
+        let planned = accepted(wanted.plan(&observed, NonZero::new(concurrent).ok_or_else(|| io::Error::other("zero concurrency"))?))?;
         let limits = role_limits(&planned.changes);
         let pooler = planned.pooler_limits.ok_or_else(|| io::Error::other("new PgBouncer configuration"))?;
         let pooled = pooler.users.iter().map(|(role, user)| Ok((role.as_str(), i32::try_from(user.connections)?))).collect::<Result<BTreeMap<_, _>, core::num::TryFromIntError>>()?;
@@ -141,7 +140,7 @@ proptest! {
 fn a_database_takes_its_stated_reserve_and_share_of_the_disk() -> Result<(), Box<dyn Error>> {
     let [shop, blog] = ["shop_db", "blog_db"].map(roles);
     let wanted = [DatabaseSpec { reserved_connections: 5, temp_file_percent: NonZero::new(10), ..requested(&shop) }, requested(&blog)];
-    let planned = spec(&wanted).plan(&server(40), NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
+    let planned = accepted(spec(&wanted).plan(&server(40), NonZero::<usize>::MIN))?;
     let connections = role_limits(&planned.changes);
     let bounds = planned.changes.iter().filter_map(|change| match change {
         DatabaseChange::SetTempFileLimit { database, kibibytes, .. } => Some((database.as_str(), (*kibibytes)?)),
@@ -177,7 +176,7 @@ fn pg_bouncer_configuration_changes_when_a_single_role_limit_differs(#[case] sho
         .into(),
     });
     let observed = LiveState { pooler: active, ..server(16) };
-    let planned = spec(&wanted).plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
+    let planned = accepted(spec(&wanted).plan(&observed, NonZero::<usize>::MIN))?;
     assert_eq!(planned.pooler_limits.map(|pooler| pooler.to_string()).as_deref(), changes.then_some(LIMITS));
     Ok(())
 }
@@ -189,7 +188,7 @@ fn login_admission_shares_the_remaining_descriptors_across_unequal_demands() -> 
     let login = |role, direct_connections, clients: &[(&'static str, u64)]| LoginSpec { role, direct_connections, pooled_clients: clients.iter().copied().collect() };
     let relays = [login("studio_db_relay", 3, &[("studio_db", 1)]), login("shop_db_relay", 3, &[("shop_db", 1)])];
     let observed = LiveState { open_files: Some(31), ..server(80) };
-    let plan = |logins: &[LoginSpec<'_>]| ServerSpec { logins, ..spec(&wanted) }.plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone());
+    let plan = |logins: &[LoginSpec<'_>]| accepted(ServerSpec { logins, ..spec(&wanted) }.plan(&observed, NonZero::<usize>::MIN));
     let independent = plan(&[relays.as_slice(), &[login("studio_publish", 1, &[("studio_db", 4)]), login("shop_upload", 1, &[("shop_db", 8)])]].concat())?;
     let expected = "max_client_conn = 12\n\n[users]\n\
                     postgres = pool_size=1 max_user_connections=1 max_user_client_connections=2\n\

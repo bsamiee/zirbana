@@ -4,6 +4,7 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
@@ -13,7 +14,7 @@ use zirbana::app::source::Source;
 use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{Address, LOCAL, Segment};
 use zirbana::{container, literal};
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::containers::{labels, name_of};
@@ -37,12 +38,12 @@ use crate::machines::bootstrap::{Installation, install_local, installations};
 use crate::machines::daemons::{located, manager, refused, service, service_prefix};
 use crate::ownership::{WorkloadLabel, checkout, labelled, session};
 use crate::plan::local_resources;
-use crate::record::{Record, assign_ports};
+use crate::record::{Instance, Record, assign_ports};
 use crate::report::{Local, Plan};
 use crate::services::containers::ServiceLifetime;
-use crate::services::ports::{Operations, apply_with_ports};
+use crate::services::ports::{Operations, start};
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::services::{Services, record_services};
+use crate::services::{Services, record_instance};
 use crate::state::{Claim, ClaimStore, local};
 use crate::worker::{finish, routes};
 use crate::{DeploymentError, Exchange};
@@ -150,7 +151,7 @@ impl<'run> LocalEnvironment<'run> {
 
     async fn services(&self) -> Result<Services<'_>, DeploymentError> {
         let (inputs, failures) = SchemaInputs::capture(&self.host.root, &self.resources.instances, self.bound).await;
-        let (services, refused) = Services::resolve(&self.project, &self.resources.instances, &self.document.local.postgres, self.bound, &inputs)?;
+        let (services, refused) = Services::resolve(&self.project, &self.resources.instances, &self.document.local.postgres, self.bound, &inputs);
         DeploymentError::owned(failures.into_iter().chain(refused).map(|(owner, error)| (Some(owner), error))).map(|()| services)
     }
 
@@ -172,8 +173,10 @@ impl<'run> LocalEnvironment<'run> {
         refused: &BTreeSet<NonZero<u16>>,
     ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, Operations), DeploymentError> {
         let owner = session(EngineHome::User(&self.host.home), &self.host.engine.version, &self.project.name)?;
-        let placed = previous.place(self.resources.instances.iter().map(|instance| (instance, instance.placed)))?;
-        let (record, replaced) = assign_ports(services.credentials(placed, &observed)?, services.ports(), &published(&observed.containers), refused)?;
+        let (placed, misplaced) = previous.place(self.resources.instances.iter().map(|instance| (instance, instance.placed)));
+        let (drawn, undrawn) = services.credentials(placed, &observed);
+        let unusable = misplaced.into_iter().map(|(address, error)| (address, error.into())).chain(undrawn).unique_by(|(address, _)| address.clone()).collect();
+        let (record, replaced) = assign_ports(drawn, services.ports(), &published(&observed.containers), refused)?;
         let durable = observed.containers.iter().filter(|container| labelled(labels(container), WorkloadLabel::ServiceEngine).is_some() && labelled(labels(container), Label::Session).is_none());
         let durable = durable.filter_map(name_of).map(str::to_owned).collect();
         let (retain_others, lifetime) = match self.lifetime {
@@ -181,7 +184,7 @@ impl<'run> LocalEnvironment<'run> {
             Lifetime::Session | Lifetime::Command => (true, ServiceLifetime::Session { owner: &owner, durable: &durable }),
         };
         let observed = Observation { home: Some(owner.home.clone()), retain_others, ..observed };
-        let operations = services.changes(&record, (self.host, docker, daemon), (&self.resources.containers, None, None), observed, lifetime, None).await?;
+        let operations = services.changes((&record, unusable), (self.host, docker, daemon), (&self.resources.containers, None, None), observed, lifetime, None).await?;
         Ok((record, replaced, operations))
     }
 
@@ -273,29 +276,38 @@ impl<'run> LocalEnvironment<'run> {
     async fn serve(&self, services: &Services<'_>, (docker, daemon): (&Docker, &Daemon), claim: &Claim, plan: &mut Plan) -> Result<BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, DeploymentError> {
         let Self { document, host, resources, project, bound, .. } = self;
         let (records, id) = (host.records(project), daemon.info.id.as_deref());
-        let mut bound_docker = CheckoutDocker::read(&records).await?;
+        let bound_docker = CheckoutDocker::read(&records).await?;
         bound_docker.iter().try_for_each(|held| held.require(&host.root, id))?;
-        let mut moved = BTreeMap::new();
-        let names = services.names().cloned().collect::<Vec<_>>();
-        let stored = claim.state().contents.record.clone();
-        let (record, failed) = apply_with_ports((docker, daemon, project), &names, *bound, services.reserved_ports(), stored, async |_, _, refused, previous| {
+        let bound_docker = Mutex::new(bound_docker);
+        let (moved, observed_plan, failed) = (Mutex::new(BTreeMap::new()), Mutex::new(plan), Mutex::new(Vec::new()));
+        let prepare = async |refused: &BTreeSet<NonZero<u16>>, owners: Option<&BTreeSet<Address>>| {
             let observed = docker.observe_project(project, *bound).await?;
             let networks = observed.networks.iter().map(|network| network.labels.as_ref());
             let mut owned = networks.chain(observed.volumes.iter().map(|volume| Some(&volume.labels)));
             if self.needs_docker() || !observed.containers.is_empty() || owned.any(|labels| labelled(labels, Label::Project) == Some(project.name.as_str())) {
-                CheckoutDocker::bind(&mut bound_docker, (&records, &host.root), (docker, id))?;
+                CheckoutDocker::bind(&mut bound_docker.lock().unwrap_or_else(PoisonError::into_inner), (&records, &host.root), (docker, id))?;
             }
-            plan.observe_local(&observed);
-            let (record, replaced, operations) = self.changes(services, (docker, daemon), observed, previous, refused).await?;
-            record_services(claim, &names, &record).await?;
+            observed_plan.lock().unwrap_or_else(PoisonError::into_inner).observe_local(&observed);
+            let (record, replaced, operations) = self.changes(services, (docker, daemon), observed, claim.state().contents.record.clone(), refused).await?;
+            let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&Segment::Instance((*name).clone()).into())));
+            let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
+            let drawing = |state: &mut crate::state::Snapshot| {
+                state.contents.record.instances.extend(drawn);
+                Ok::<_, DeploymentError>(())
+            };
+            claim.update(drawing).await?;
+            let mut moved = moved.lock().unwrap_or_else(PoisonError::into_inner);
             replaced.into_iter().for_each(|(port, was)| _ = moved.entry(port).or_insert(was));
-            plan.execute_local(&operations);
+            observed_plan.lock().unwrap_or_else(PoisonError::into_inner).execute_local(&operations);
             Ok((record, operations))
-        })
-        .await?;
-        record_services(claim, &names, &record).await?;
-        DeploymentError::owned(failed)?;
-        let failures = seeds::reconcile(services, (docker, &record), (document, &resources.instances), (Revision::new(host.started), None), true, claim).await?;
-        DeploymentError::owned(failures.into_iter().map(|(owner, error)| (Some(owner), error))).map(|()| moved)
+        };
+        let recorded = async |name: &Name, held: &Instance| record_instance(claim, name, held).await;
+        let settled = |owner: &Address, result: Result<(), DeploymentError>| failed.lock().unwrap_or_else(PoisonError::into_inner).extend(result.err().map(|error| (Some(owner.clone()), error)));
+        start((docker, project), *bound, services.reserved_ports(), prepare, recorded, settled).await?;
+        DeploymentError::owned(core::mem::take(&mut *failed.lock().unwrap_or_else(PoisonError::into_inner)))?;
+        let record = claim.state().contents.record.clone();
+        let failures = seeds::reconcile(services, (docker, &record), (document, &resources.instances), (Revision::new(host.started), None), true, claim, settled).await?;
+        let unsettled = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
+        DeploymentError::owned(failures.into_iter().map(|(owner, error)| (Some(owner), error)).chain(unsettled)).map(|()| moved.into_inner().unwrap_or_else(PoisonError::into_inner))
     }
 }

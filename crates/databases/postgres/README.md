@@ -52,7 +52,7 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 - `Installation` derives preloaded libraries, background worker databases and replication settings from the extensions each database requests
 - `Server::containers` returns container definitions for a caller with its own Docker plan
 - `Server::needs_restart` names the container a change restarts. `Server::reload` applies the rest in place and restores the former file on failure
-- `Server::observe`, `plan` and `apply` are the steps of `reconcile`. `apply` runs a callback between database and schema changes
+- `Server::observe`, `plan` and `apply` are the steps of `reconcile`. Unreadable, refused and failed databases are returned by name, and `apply` finishes the others independently
 - Sessions use a forwarded port when Docker is reached over SSH
 
 ## [02]-[RECOVERY]

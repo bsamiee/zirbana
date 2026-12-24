@@ -13,7 +13,6 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::Bindings;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, resource_name};
-use zirbana_postgres::databases::ChangeTarget;
 use zirbana_postgres::roles::privileges::{SchemaGrant, grant_schema};
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
 use zirbana_postgres::schema::installation::{is_current, reconcile_owned};
@@ -176,12 +175,12 @@ pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request
 
 // --- [EXECUTION]
 
-pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<'_>, is_ready: &(dyn Fn(ChangeTarget<'_>) -> bool + Sync)) -> Result<(), DeploymentError> {
+pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<'_>, is_ready: &(dyn Fn(&str) -> bool + Sync)) -> Result<(), DeploymentError> {
     let QueueWork { roles, wanted, is_draining, is_current, .. } = *work;
     let writer = roles.writer.as_str();
     let sends = wanted.iter().any(|queue| matches!(&queue.location, QueueLocation::Remote { senders, .. } if senders.iter().any(|sender| sender == writer)));
     let expected = producers(wanted).into_iter().chain(sends.then_some(writer)).collect::<BTreeSet<_>>();
-    let Some(relay) = roles.additional.first().filter(|relay| expected.iter().copied().chain([writer, relay.as_str()]).all(|role| is_ready(ChangeTarget::Role(role)))) else { return Ok(()) };
+    let Some(relay) = roles.additional.first().filter(|relay| expected.iter().copied().chain([writer, relay.as_str()]).all(is_ready)) else { return Ok(()) };
     let schema = Schema::default();
     let changed = async |connection: &mut PgConnection| -> Result<(), JobsError> {
         let mut transaction = connection.begin().await?;

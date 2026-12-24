@@ -3,9 +3,10 @@ use core::net::IpAddr;
 use core::num::NonZero;
 use core::task::Poll;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError};
 
+use futures::TryStreamExt;
 use futures::future::OptionFuture;
-use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -17,11 +18,13 @@ use zirbana::errors::{Refusal, Site};
 use zirbana::hosting::HostedService;
 use zirbana::names::Name;
 use zirbana::provider::digitalocean::Postgres;
+use zirbana::reference::Address;
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Lookup, Observation, Recorded, Scope, Supplier};
 use zirbana_managed_databases::offers::Offer;
 use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Endpoint, Engine, Server};
+use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
 use zirbana_placement::postgres::{EngineRole, engine_role};
@@ -329,23 +332,21 @@ impl Cluster<'_> {
         attempt: Uuid,
         claim: &Claim,
         bound: NonZero<usize>,
-    ) -> Result<(Host<String>, NonZero<u16>, BTreeMap<String, BTreeMap<String, NamedPool>>), DeploymentError> {
+    ) -> Result<(HostedEndpoint, BTreeMap<Address, DeploymentError>), DeploymentError> {
         let (name, pools) = (self.name, self.team as &dyn Supplier<Pool>);
         let access = self.team.connection(cluster, false).await?;
         let administrator = access.login.as_ref().ok_or_else(|| refuse(name, "the provider supplied no administrator"))?;
         let (host, port) = endpoint(name, &access.endpoint)?;
         let logins = instance.shares.iter().flat_map(|share| [share.native_name.clone(), engine_role(&share.native_name, EngineRole::Reader)]).collect::<Vec<_>>();
-        if !logins.is_empty() {
-            claim
-                .update(|state| {
-                    let record = core::mem::take(&mut state.contents.record);
-                    state.contents.record = draw_credentials(record, name, logins.iter().map(|role| (role.as_str(), CredentialKind::Login)), UnwrapErr(SysRng));
-                    Ok::<_, DeploymentError>(())
-                })
-                .await?;
-        }
+        claim
+            .update(|state| {
+                let record = core::mem::take(&mut state.contents.record);
+                state.contents.record = draw_credentials(record, name, logins.iter().map(|role| (role.as_str(), CredentialKind::Login)), UnwrapErr(SysRng));
+                Ok::<_, DeploymentError>(())
+            })
+            .await?;
         let state = claim.state();
-        let Some(record) = state.contents.record.instances.get(name) else { return Ok((host, port, BTreeMap::new())) };
+        let Some(record) = state.contents.record.instances.get(name) else { return Err(PlanError::unrecorded(name).into()) };
         let requests = instance
             .shares
             .iter()
@@ -370,10 +371,14 @@ impl Cluster<'_> {
             ..
         };
         let server = postgres::server(endpoints, bound);
-        let observed = server.observe(&spec, &postgres::passwords(record)).await?;
-        let planned = spec.plan(&observed, bound).map_err(|refusals| postgres::refused(&refusals, name, &requests))?;
-        let (_, failures) = server.apply(&planned, &|role| record.share_secret(role, Generated::Password), async |_| Vec::new()).await;
-        DeploymentError::all(failures.into_iter().map(|(_, failure)| failure))?;
+        let (observed, unread) = server.observe(&spec, &postgres::passwords(record)).await?;
+        let (planned, refused) = server.plan(&spec, &observed, unread).await;
+        let failed = refused.into_iter().map(|(database, failure)| (postgres::refused(failure, name, postgres::owner(&requests, &database)), database)).map(|(failure, database)| (database, failure));
+        let failed = Mutex::new(failed.collect::<BTreeMap<_, _>>());
+        let fail =
+            |database: &str, result: Result<(), DeploymentError>| drop(result.err().and_then(|failure| failed.lock().unwrap_or_else(PoisonError::into_inner).insert(database.to_owned(), failure)));
+        let left = server.apply(&planned, &BTreeSet::new(), &|role| record.share_secret(role, Generated::Password), async |_, _| Ok(()), async |database: &str, result| fail(database, result)).await;
+        DeploymentError::all(left)?;
         let held = pools.discover().try_filter(|pool| ready(pool.observed.server == cluster.identity.id)).try_collect::<Vec<_>>().await?;
         let owner = |database: &str| Uuid::new_v5(&attempt, database.as_bytes());
         let kept = |database: &str| {
@@ -383,19 +388,36 @@ impl Cluster<'_> {
         };
         let sizes = spec.pooled_connections(&observed, bound);
         let stored = InstanceRecord { name, instance: record };
-        let named = futures::stream::iter(&databases).then(async |&DatabaseSpec { name: database, .. }| {
-            let size = sizes.get(database).and_then(|&connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| refuse(name, "invalid pool size"))?;
-            let changed = match kept(database) {
-                Some((_, pool)) => pools.change(&pool, &size, attempt).await,
-                None => pools.create(pools::Request { server: cluster, database, user: database, size }, owner(database)).await,
-            }?;
-            let pool = OptionFuture::from(changed.id.as_deref().map(|id| pools.read(Lookup::Id(id)))).await.transpose()?.flatten().ok_or_else(|| refuse(name, "the provider holds no such pool"))?;
-            let public = pool.observed.endpoints.iter().find(|endpoint| endpoint.private != Some(true)).ok_or_else(|| refuse(name, "the pool has no public endpoint"))?;
-            let (pool_host, pool_port) = endpoint(name, public)?;
-            Endpoints { host: &public.host, server: pool_port, ..endpoints }.verify_login(database, stored.credential(database, Generated::Password)?, &pool.observed.connection_name).await?;
-            Ok::<_, DeploymentError>((database.to_owned(), BTreeMap::from([(database.to_owned(), NamedPool { host: pool_host, port: pool_port, database: pool.observed.connection_name })])))
-        });
-        Ok((host, port, named.try_collect().await?))
+        let mut named = BTreeMap::new();
+        for &DatabaseSpec { name: database, .. } in &databases {
+            if failed.lock().unwrap_or_else(PoisonError::into_inner).contains_key(database) {
+                continue;
+            }
+            let pooled = async {
+                let size = sizes.get(database).and_then(|&connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| refuse(name, "invalid pool size"))?;
+                let changed = match kept(database) {
+                    Some((_, pool)) => pools.change(&pool, &size, attempt).await,
+                    None => pools.create(pools::Request { server: cluster, database, user: database, size }, owner(database)).await,
+                }?;
+                let pool = OptionFuture::from(changed.id.as_deref().map(|id| pools.read(Lookup::Id(id)))).await.transpose()?.flatten();
+                let pool = pool.ok_or_else(|| refuse(name, "the provider holds no such pool"))?;
+                let public = pool.observed.endpoints.iter().find(|endpoint| endpoint.private != Some(true)).ok_or_else(|| refuse(name, "the pool has no public endpoint"))?;
+                let (pool_host, pool_port) = endpoint(name, public)?;
+                Endpoints { host: &public.host, server: pool_port, ..endpoints }.verify_login(database, stored.credential(database, Generated::Password)?, &pool.observed.connection_name).await?;
+                Ok::<_, DeploymentError>(NamedPool { host: pool_host, port: pool_port, database: pool.observed.connection_name })
+            };
+            match pooled.await {
+                Ok(pool) => drop(named.insert(database.to_owned(), BTreeMap::from([(database.to_owned(), pool)]))),
+                Err(error) => fail(database, Err(error)),
+            }
+        }
+        let failed = failed
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .into_iter()
+            .map(|(database, failure)| (postgres::owner(&requests, &database).cloned().unwrap_or_else(|| instance.address()), failure));
+        let endpoint = HostedEndpoint { host, port, pool: Some(PostgresPool::Named(named)), reader: None, region: cluster.location.region.clone(), tls: Tls::Require };
+        Ok((endpoint, failed.collect()))
     }
 }
 
@@ -413,7 +435,13 @@ pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine
     }
 }
 
-pub(crate) async fn converge(change: &Change, instance: &Instance<InstancePlacement>, accounts: &Accounts, run: &Provisioning<'_>, bound: NonZero<usize>) -> Result<HostedEndpoint, DeploymentError> {
+pub(crate) async fn converge(
+    change: &Change,
+    instance: &Instance<InstancePlacement>,
+    accounts: &Accounts,
+    run: &Provisioning<'_>,
+    bound: NonZero<usize>,
+) -> Result<(HostedEndpoint, BTreeMap<Address, DeploymentError>), DeploymentError> {
     let name = instance.name();
     unsupported(instance).map_or(Ok(()), |refused| Err(refuse(name, refused.reason)))?;
     change.require_offer(instance)?;
@@ -421,8 +449,7 @@ pub(crate) async fn converge(change: &Change, instance: &Instance<InstancePlacem
     let team = configuration.account(accounts).await?;
     let managed = Cluster { name, configuration, team: &team };
     let (cluster, attempt) = managed.acquire(run, change).await?;
-    let (host, port, pools) = managed.share(instance, &cluster, attempt, run.claim, bound).await?;
-    Ok(HostedEndpoint { host, port, pool: Some(PostgresPool::Named(pools)), reader: None, region: cluster.location.region, tls: Tls::Require })
+    managed.share(instance, &cluster, attempt, run.claim, bound).await
 }
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {

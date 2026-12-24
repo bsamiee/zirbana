@@ -4,8 +4,8 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io;
+use std::sync::{Mutex, PoisonError};
 
-use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use sqlx::{Connection, PgConnection};
 use zirbana_docker::containers::files::Upload;
@@ -70,14 +70,16 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
         let administered = Server { endpoints, owner: "trial", reserved_schemas: &[], concurrency: const { NonZero::new(2).unwrap() }, .. };
         let roles = RoleNames { writer: "maps".to_owned(), reader: "maps_read".to_owned(), owner: "maps_owner".to_owned(), additional: Vec::new() };
         let credentials = roles.runtime().into_iter().map(|role| (role.to_owned(), &password)).collect::<BTreeMap<_, _>>();
-        let failed = |errors: NEVec<PostgresError>| io::Error::other(format!("{errors:?}"));
         let converge = async |extensions: &BTreeMap<String, Option<String>>, settings: &BTreeMap<String, String>| {
             let databases = [DatabaseSpec { name: "maps", roles: &roles, extensions, settings, schema: None, replicas: 1, .. }];
             let spec = ServerSpec { databases: &databases, logins: &[], recorded: const { &BTreeMap::new() } };
-            let observed = administered.observe(&spec, &credentials).await.map_err(failed)?;
-            let plan = spec.plan(&observed, administered.concurrency).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
-            let (_, failures) = administered.apply::<PostgresError>(&plan, &|_| Some(&password), async |_| Vec::new()).await;
-            assert!(failures.is_empty(), "{failures:?}");
+            let (observed, unread) = administered.observe(&spec, &credentials).await.map_err(io::Error::other)?;
+            let (plan, refusals) = spec.plan(&observed, administered.concurrency);
+            let failures = Mutex::new(Vec::new());
+            let settled = async |_: &str, result: Result<(), PostgresError>| failures.lock().unwrap_or_else(PoisonError::into_inner).extend(result.err());
+            let left = administered.apply::<PostgresError>(&plan, &BTreeSet::new(), &|_| Some(&password), async |_, _| Ok(()), settled).await;
+            let failures = failures.into_inner().unwrap_or_else(PoisonError::into_inner);
+            assert!(unread.is_empty() && refusals.is_empty() && left.is_empty() && failures.is_empty(), "{unread:?} {refusals:?} {left:?} {failures:?}");
             Ok::<_, io::Error>((observed, plan))
         };
         let extensions = BTreeMap::from([("citext".to_owned(), Some("1.6".to_owned())), ("earthdistance".to_owned(), None), ("vector".to_owned(), None)]);
@@ -102,7 +104,7 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
         let refused = async |stated: &BTreeMap<String, Option<String>>, parameters: &BTreeMap<String, String>| {
             let databases = [DatabaseSpec { name: "maps", roles: &roles, extensions: stated, settings: parameters, schema: None, replicas: 1, .. }];
             let spec = ServerSpec { databases: &databases, logins: &[], recorded: const { &BTreeMap::new() } };
-            administered.observe(&spec, &credentials).await.err().map(|errors| errors.iter().map(|error| Report::new(error).to_string()).collect::<Vec<_>>().join("; "))
+            administered.observe(&spec, &credentials).await.ok()?.1.remove("maps").map(|error| Report::new(error).to_string())
         };
         let missing =
             refused(&BTreeMap::from([("absent".to_owned(), None), ("citext".to_owned(), Some("0.1".to_owned()))]), &owned(&[("role", "postgres"), ("transaction_isolation", "serializable")]))

@@ -12,7 +12,7 @@ use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::network::{Subnet, Vpc};
-use zirbana::reference::{Id, Kind, Origin};
+use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
 use zirbana_accounts::Identity;
 use zirbana_compute::machines::NetworkAttachment;
@@ -148,10 +148,13 @@ impl<'deployment> Topology<'deployment> {
 
     // --- [RECONCILIATION]
 
-    pub(crate) fn preflight(&self) -> Result<(), DeploymentError> {
+    pub(crate) fn unattachable(&self) -> impl Iterator<Item = (Address, DeploymentError)> {
         let memberships = grouped::<_, _, Vec<_>>(self.members().map(|(network, machine)| (machine.name(), [network])));
-        let shared = memberships.into_iter().find(|(_, networks)| networks.len() > 1);
-        shared.map_or(Ok(()), |(machine, networks)| Err(refuse(machine, format!("subnets of {} require multiple network interfaces", networks.into_iter().format(" and ")))))
+        let shared = memberships.into_iter().filter(|(_, networks)| networks.len() > 1);
+        shared.map(|(machine, networks)| {
+            let reason = format!("subnets of {} require multiple network interfaces", networks.into_iter().format(" and "));
+            (Segment::Machine(machine.clone()).into(), refuse(machine, reason))
+        })
     }
 
     pub(crate) async fn converge(&self, target: &OperationTarget, planned: Option<&Network>, run: &Provisioning<'_>) -> Result<Vec<(Name, NetworkAttachment)>, DeploymentError> {

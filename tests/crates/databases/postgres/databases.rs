@@ -11,7 +11,7 @@ use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec};
 
-use super::fixtures::{FREE, files, requested, roles, server, spec};
+use super::fixtures::{FREE, accepted, files, requested, roles, server, spec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -127,7 +127,7 @@ fn database_changes_keep_native_prerequisites_in_order(
         free_bytes: Some(FREE * 2),
         ..server(14)
     };
-    let got = spec(&[wanted]).plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
+    let got = accepted(spec(&[wanted]).plan(&observed, NonZero::<usize>::MIN))?;
     assert_eq!(got.changes.into_iter().filter(|step| matches!(step.target(), ChangeTarget::Database(_))).collect::<Vec<_>>(), expected, "{wanted:?} with {observed:?}");
     Ok(())
 }
@@ -162,7 +162,7 @@ fn login_reconciliation_preserves_foreign_roles_and_precedes_database_work() -> 
     .map(|(role, state, connection_limit)| (role.to_owned(), Role { state, connection_limit }))
     .collect();
     let observed = LiveState { roles: held_roles, databases: BTreeMap::from([("old_db".to_owned(), held("old_db", SchemaState::Unmanaged))]), ..server(100) };
-    let planned = spec(&wanted).plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
+    let planned = accepted(spec(&wanted).plan(&observed, NonZero::<usize>::MIN))?;
     let first_database = planned.changes.iter().position(|step| matches!(step.target(), ChangeTarget::Database(_))).ok_or("missing database work")?;
     let (role_steps, database_steps) = planned.changes.split_at(first_database);
     let changes = role_steps.iter().filter(|step| !matches!(step, DatabaseChange::LimitConnections { .. })).cloned().collect::<Vec<_>>();
