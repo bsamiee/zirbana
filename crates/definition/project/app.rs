@@ -6,7 +6,7 @@ use std::path::{Component, PathBuf};
 use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{Error, IntoDeserializer, MapAccess};
+use serde::de::{DeserializeSeed, Error, IntoDeserializer, MapAccess};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
 
@@ -130,14 +130,22 @@ pub enum Setting {
 
 struct Secret;
 
+struct NoFields;
+
+impl<'de> DeserializeSeed<'de> for NoFields {
+    type Value = !;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        Err(D::Error::unknown_field(&String::deserialize(deserializer)?, &[]))
+    }
+}
+
 impl<'de> Tagged<'de> for Secret {
     const EXPECTED: &'static str = "an empty object for a secret reference";
 
     fn entries<A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
-        match map.next_key::<String>()? {
-            Some(field) => Err(A::Error::unknown_field(&field, &[])),
-            None => Ok(Self),
-        }
+        let None = map.next_key_seed(NoFields)?;
+        Ok(Self)
     }
 }
 

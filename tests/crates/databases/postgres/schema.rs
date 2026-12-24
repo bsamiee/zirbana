@@ -37,7 +37,12 @@ async fn compared((live, desired): (&Value, &Value), plans: &[(&str, Value, Valu
         match program {
             "psql" if arguments.iter().any(|argument| argument.starts_with("reserved=")) => {
                 let edges = if environment.iter().any(|value| value == "PGHOST=live") { live } else { desired };
-                json!({"names":["data","api","web"],"edges":edges,"reserved":[],"unsupported":[]}).to_string().into_bytes()
+                json!({
+                    "names":["data", "api", "web"], "tables":{}, "extension_tables":{}, "retained_tables":{},
+                    "edges":edges, "reserved":[], "unsupported":[]
+                })
+                .to_string()
+                .into_bytes()
             }
             "pgschema" => {
                 let (steps, hazards) = plans.iter().find(|(schema, ..)| stated(schema)).map_or((Value::Null, json!([])), |(_, steps, hazards)| (steps.clone(), hazards.clone()));
@@ -116,9 +121,9 @@ async fn sql_folders_distinguish_invalid_roots_and_broken_declarations_from_unre
 
 #[tokio::test]
 async fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloaded_routines() -> Result<(), Box<dyn Error>> {
-    let field = json!({"dependent":"api","prerequisite":"data","kind":"type","object":"data.status"});
-    let method = json!({"dependent":"web","prerequisite":"data","kind":"routine","object":"data.f","signature":"(text)","view":"web.page"});
-    let page = json!({"dependent":"web","prerequisite":"api","kind":"relation","object":"api.listing","view":"web.page"});
+    let field = json!({"retained":false,"dependent":"api","prerequisite":"data","kind":"type","object":"data.status"});
+    let method = json!({"retained":false,"dependent":"web","prerequisite":"data","kind":"routine","object":"data.f","signature":"(text)","view":"web.page"});
+    let page = json!({"retained":false,"dependent":"web","prerequisite":"api","kind":"relation","object":"api.listing","view":"web.page"});
     let (live, wanted) = (json!([field, method, page]), json!([method, page]));
     let release = json!([{"type":"view","operation":"alter","path":"api.listing","sql":"CREATE OR REPLACE VIEW listing AS SELECT 1"}]);
     let drop = |parameter| {
@@ -130,7 +135,7 @@ async fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloade
     let apply = async |desired: &Value, data| compared((&live, desired), &[("api", release.clone(), json!([])), ("data", data, json!([]))], &[]).await;
     assert_eq!(apply(&wanted, drop("integer")).await?.into_iter().map(|step| step.schema).collect::<Vec<_>>(), ["api", "data"]);
     assert_matches!(apply(&wanted, drop("text")).await, Err(PostgresError::Refused { reason, .. }) if reason == "cannot change data.f while schema web depends on it");
-    let reconnected = json!([{"dependent":"api","prerequisite":"data","kind":"relation","object":"data.new_table"}]);
+    let reconnected = json!([{"retained":false,"dependent":"api","prerequisite":"data","kind":"relation","object":"data.new_table"}]);
     assert_matches!(apply(&reconnected, drop("integer")).await, Err(PostgresError::Refused { reason, .. }) if reason.ends_with("api, data"));
     Ok(())
 }

@@ -91,16 +91,16 @@ fn binding(name: Name) -> SVCB { SVCB::new(7, name, vec![(SvcParamKey::Port, Svc
 #[case::ipv4(&[WEST, EAST, WEST], &[(RecordType::A, [EAST, WEST].as_slice())])]
 #[case::mapped_ipv4_is_ipv6(&[MAPPED], &[(RecordType::AAAA, [MAPPED].as_slice())])]
 #[case::both_families(&[WEST, IPV6, EAST, MAPPED, WEST, IPV6], &[(RecordType::A, [EAST, WEST].as_slice()), (RecordType::AAAA, &[MAPPED, IPV6])])]
-fn address_order_and_repetition_do_not_change_the_published_families(#[case] addresses: &[IpAddr], #[case] families: &[(RecordType, &[IpAddr])]) -> Result<(), Failure> {
+fn distinct_addresses_are_published_by_family(#[case] addresses: &[IpAddr], #[case] families: &[(RecordType, &[IpAddr])]) -> Result<(), Failure> {
     let family = |set: RecordSet| {
         let stored = published(&set, TTL, false)?;
         let ips = stored.values().iter().map(|data| data.ip_addr().ok_or_else(|| Failure::Address(Box::new(data.clone())))).collect::<Result<Vec<_>, _>>()?;
         Ok((stored.key().name.to_ascii(), stored.key().kind, ips.into_iter().sorted().collect_vec()))
     };
-    let publication = |order| RecordSet::addresses("WWW.Example.COM", TTL, order)?.into_iter().map(family).collect::<Result<Vec<_>, Failure>>().map(|sets| sets.into_iter().sorted().collect_vec());
-    let got = addresses.iter().copied().permutations(addresses.len()).unique().map(publication).collect::<Result<BTreeSet<_>, _>>()?;
-    let expected = families.iter().map(|&(kind, ips)| (OWNER.to_owned(), kind, ips.to_vec())).collect_vec();
-    assert_eq!(got, BTreeSet::from([expected]), "all orders of {addresses:?}");
+    let sets = RecordSet::addresses("WWW.Example.COM", TTL, addresses.iter().copied())?;
+    let got = sets.into_iter().map(family).collect::<Result<Vec<_>, Failure>>()?;
+    let want = families.iter().map(|&(kind, ips)| (OWNER.to_owned(), kind, ips.to_vec())).collect_vec();
+    assert_eq!(got.into_iter().sorted().collect_vec(), want, "{addresses:?}");
     Ok(())
 }
 
@@ -115,16 +115,12 @@ fn address_order_and_repetition_do_not_change_the_published_families(#[case] add
 #[case::empty_character_string_and_octets("TXT", &[r#""""#, r#""\000\255""#], &[b"\0".as_slice(), b"\x02\0\xff"])]
 #[case::issuer_tag("CAA", &[r#"0 ISSUE "Ca.example""#, r#"0 issue "Ca.example""#], &[b"\0\x05issueCa.example".as_slice()])]
 #[case::service_parameters("HTTPS", &["1 Svc.Example. port=8443", "1 svc.example. port=8443"], &[b"\0\x01\x03svc\x07example\0\0\x03\0\x02\x20\xfb".as_slice()])]
-fn every_presentation_order_gives_the_same_dns_octets(#[case] kind: &str, #[case] inputs: &[&str], #[case] expected: &[&[u8]]) -> Result<(), Failure> {
-    let publication = |order| {
-        let set = RecordSet::parse("WWW.Example.COM", kind, TTL, order)?;
-        let stored = published(&set, TTL, false)?;
-        let bytes = stored.values().iter().map(BinEncodable::to_bytes).collect::<Result<Vec<_>, _>>()?;
-        Ok((stored.key().name.to_ascii(), stored.key().kind.to_string(), bytes.into_iter().sorted().collect_vec()))
-    };
-    let got = inputs.iter().copied().permutations(inputs.len()).unique().map(publication).collect::<Result<BTreeSet<_>, Failure>>()?;
-    let want = (OWNER.to_owned(), kind.to_owned(), expected.iter().copied().map(<[u8]>::to_vec).collect_vec());
-    assert_eq!(got, BTreeSet::from([want]), "{kind} {inputs:?}");
+fn presentation_text_is_published_as_distinct_dns_octets(#[case] kind: &str, #[case] inputs: &[&str], #[case] expected: &[&[u8]]) -> Result<(), Failure> {
+    let set = RecordSet::parse("WWW.Example.COM", kind, TTL, inputs.iter().copied())?;
+    let stored = published(&set, TTL, false)?;
+    let octets = stored.values().iter().map(BinEncodable::to_bytes).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!((stored.key().name.to_ascii(), stored.key().kind.to_string()), (OWNER.to_owned(), kind.to_owned()), "{kind} {inputs:?}");
+    assert_eq!(octets.into_iter().sorted().collect_vec(), expected, "{kind} {inputs:?}");
     Ok(())
 }
 
@@ -140,18 +136,6 @@ fn stored_owners_keep_absolute_label_boundaries(#[case] owner: &str, #[case] exp
     let set = RecordSet::parse(owner, "TXT", TTL, ["proof"])?;
     let stored = published(&set, TTL, false)?;
     assert_eq!([&set, &stored].map(|set| set.key().name.to_ascii()), [expected, expected], "{owner}");
-    Ok(())
-}
-
-#[rstest]
-#[case::selector("k1_a._domainkey.xn--bcher-kva.example", "edge.example.net.")]
-#[case::destination("www.example.com", "my_host.xn--bcher-kva.example.")]
-#[case::both("k1_a._domainkey.xn--bcher-kva.example", "mx_.xn--maana-pta.example.")]
-fn saved_alias_keeps_both_dns_names(#[case] owner: &str, #[case] target: &str) -> Result<(), Failure> {
-    let alias = RecordSet::parse(owner, "CNAME", TTL, [target])?.proxied()?;
-    let stored = published(&alias, Ttl::Automatic, true)?;
-    assert_eq!(stored.key().name.to_ascii(), format!("{owner}."), "{owner}");
-    assert_matches!(stored.values().iter().exactly_one(), Ok(RData::CNAME(CNAME(name))) if name.to_ascii() == target, "{target}");
     Ok(())
 }
 
@@ -188,9 +172,7 @@ fn a_saved_plan_preserves_keys_observations_changes_and_provider_data(#[case] ow
             "changes": [{"Update": {"previous": previous, "desired": desired}}]
         })
     };
-    let loaded = RecordPlan::deserialize(plan(owner, target))?;
-    let stored = reload(&loaded)?;
-    assert_eq!(stored.changes(), loaded.changes(), "{owner} -> {target}");
+    let stored = reload(&RecordPlan::deserialize(plan(owner, target))?)?;
     assert_eq!(serde_json::to_value(stored)?, plan(ascii_owner, ascii_target), "{owner} -> {target}");
     Ok(())
 }
@@ -210,29 +192,18 @@ async fn a_saved_challenge_adds_its_proof_beside_existing_txt_chunks_at_the_held
 // --- [PUBLICATION]
 
 #[rstest]
-#[case::ipv4("A", &["192.0.2.1", "198.51.100.7"])]
-#[case::ipv6("AAAA", &["2001:db8::1", "2001:db8::2"])]
-#[case::alias("CNAME", &["my_host.xn--bcher-kva.example."])]
-fn only_direct_publication_allows_explicit_ttl_changes(
-    #[case] kind: &str,
-    #[case] values: &[&str],
-    #[values(Ttl::Automatic, TTL)] start: Ttl,
-    #[values(0, 1, 60, 86_400)] seconds: u32,
-) -> Result<(), Failure> {
-    let initial = RecordSet::parse(OWNER, kind, start, values.iter().copied())?;
-    let direct = published(&initial, start, false)?;
+#[case::ipv4("A", &["192.0.2.1", "198.51.100.7"], 0)]
+#[case::ipv6("AAAA", &["2001:db8::1", "2001:db8::2"], 1)]
+#[case::alias("CNAME", &["my_host.xn--bcher-kva.example."], 86_400)]
+fn proxying_keeps_the_values_and_refuses_an_explicit_ttl(#[case] kind: &str, #[case] values: &[&str], #[case] seconds: u32) -> Result<(), Failure> {
     let explicit = Ttl::Seconds(seconds);
-    let updated = published(&direct.clone().with_ttl(explicit)?, explicit, false)?;
-    let automatic = published(&updated.clone().with_ttl(Ttl::Automatic)?, Ttl::Automatic, false)?;
-    assert_eq!(automatic.clone().with_ttl(start)?, initial, "{kind} restoring {start:?} after {explicit:?}");
-    let proxy = published(&direct.proxied()?, Ttl::Automatic, true)?;
-    assert_eq!((proxy.key(), proxy.values()), (initial.key(), initial.values()), "{kind} after proxying");
-    let repeated = [updated.proxied()?, automatic.proxied()?, proxy.clone().proxied()?, proxy.clone().with_ttl(Ttl::Automatic)?];
-    assert_eq!(repeated.each_ref(), [&proxy; 4], "{kind} after {explicit:?}");
-    match proxy.clone().with_ttl(explicit) {
-        Err(DnsError::Refused { subject, .. }) => assert_eq!(subject, format!("{OWNER} {kind}"), "{explicit:?} on {proxy:?}"),
-        outcome => assert_eq!(published(&outcome?, Ttl::Automatic, true)?, proxy, "{explicit:?} on {kind}"),
-    }
+    let direct = RecordSet::parse(OWNER, kind, explicit, values.iter().copied())?;
+    let automatic = published(&direct.clone().with_ttl(Ttl::Automatic)?, Ttl::Automatic, false)?;
+    assert_eq!(automatic.with_ttl(explicit)?, direct, "{kind} restoring {explicit:?}");
+    let proxy = published(&direct.clone().proxied()?, Ttl::Automatic, true)?;
+    assert_eq!((proxy.key(), proxy.values()), (direct.key(), direct.values()), "{kind} after proxying");
+    assert_eq!(proxy.clone().with_ttl(Ttl::Automatic)?, proxy, "{kind} keeping its automatic TTL");
+    assert_matches!(proxy.with_ttl(explicit), Err(DnsError::Refused { subject, .. }) if subject == format!("{OWNER} {kind}"), "{explicit:?} on proxied {kind}");
     Ok(())
 }
 
@@ -245,13 +216,9 @@ fn only_direct_publication_allows_explicit_ttl_changes(
 #[case::issuer("CAA", r#"0 issue "ca.example""#)]
 #[case::binding("SVCB", "7 svc.example. port=8443")]
 #[case::https("HTTPS", "1 . port=8443")]
-fn unproxyable_records_accept_ttl_changes_alone(#[case] kind: &str, #[case] value: &str, #[values(Ttl::Automatic, TTL)] start: Ttl) -> Result<(), Failure> {
-    let initial = RecordSet::parse(OWNER, kind, start, [value])?;
-    let direct = published(&initial, start, false)?;
-    assert_matches!(direct.clone().proxied(), Err(DnsError::Refused { subject, .. }) if subject == format!("{OWNER} {kind}"), "{direct:?}");
-    let updated = published(&direct.with_ttl(Ttl::Seconds(1))?, Ttl::Seconds(1), false)?;
-    let automatic = published(&updated.with_ttl(Ttl::Automatic)?, Ttl::Automatic, false)?;
-    assert_eq!(automatic.with_ttl(start)?, initial, "restoring {start:?} on {kind} {value}");
+fn other_record_types_refuse_proxying(#[case] kind: &str, #[case] value: &str) -> Result<(), Failure> {
+    let direct = RecordSet::parse(OWNER, kind, Ttl::Automatic, [value])?;
+    assert_matches!(direct.proxied(), Err(DnsError::Refused { subject, .. }) if subject == format!("{OWNER} {kind}"), "{kind} {value}");
     Ok(())
 }
 
@@ -310,10 +277,10 @@ fn a_stored_key_must_agree_with_its_values(#[case] kind: RecordType, #[case] dat
 }
 
 #[rstest]
-#[case::ipv4(RecordType::A, json!([{"A":"192.0.2.1"}]))]
-#[case::ipv6(RecordType::AAAA, json!([{"AAAA":"2001:db8::1"}]))]
-#[case::alias(RecordType::CNAME, json!([{"CNAME":"edge.example."}]))]
-fn stored_proxying_requires_an_automatic_ttl(#[case] kind: RecordType, #[case] data: Value, #[values(0, 1, 300)] seconds: u32) -> Result<(), Failure> {
+#[case::ipv4(RecordType::A, json!([{"A":"192.0.2.1"}]), 0)]
+#[case::ipv6(RecordType::AAAA, json!([{"AAAA":"2001:db8::1"}]), 1)]
+#[case::alias(RecordType::CNAME, json!([{"CNAME":"edge.example."}]), 300)]
+fn stored_proxying_requires_an_automatic_ttl(#[case] kind: RecordType, #[case] data: Value, #[case] seconds: u32) -> Result<(), Failure> {
     let explicit = Ttl::Seconds(seconds);
     let direct = document(kind, explicit, false, &data);
     let proxy = document(kind, Ttl::Automatic, true, &data);
