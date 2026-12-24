@@ -10523,6 +10523,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "tokio",
+ "uuid",
  "zirbana-accounts",
 ]
 

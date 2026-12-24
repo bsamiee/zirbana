@@ -27,10 +27,11 @@ pub async fn enroll(token: &str) -> Result<EnrollmentKey, ProviderError> {
 }
 ```
 
-- `Peers::discover` streams every peer, `read` finds one by its ID and `delete` removes an observed peer
+- `Peers` is a `Supplier<Peer>` of [`zirbana-accounts`](../../cloud/accounts/README.md): `discover`, `read`, `change` and `remove`
+- `change` sets the routes of a peer that Tailscale enables. `Peer::routes` holds the advertised and the enabled ones, and is `None` at NetBird
+- Control planes record no owner, so `remove` takes the identity you recorded
 - Hold any control plane as `Arc<dyn Peers>`, and implement `Peers` to add another
 - Enrollment keys enroll one peer each into their groups: tags at Tailscale, group IDs at NetBird
-- Peers and enrollment keys name their network, and another network refuses them
+- Enrollment keys name their network, and another network refuses them. NetBird needs a lifetime from one day to one year
 - `tailscale::Client` takes an access token or an OAuth client, and renews the OAuth grant before it expires
-- `tailscale::Tailnet` reads and enables the routes a peer advertises
 - `netbird::Client` takes the URL of the management API and a token
