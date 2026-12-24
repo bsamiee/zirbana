@@ -32,32 +32,31 @@ pub struct WorkerOptions {
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase", deny_unknown_fields)]
-pub enum Source {
-    Queue {
-        url: String,
-        pool_url: Option<String>,
-        name: String,
-    },
-    Stream {
-        url: String,
-        pool_url: Option<String>,
-        name: String,
-        group: String,
-        #[serde(default)]
-        from: InitialPosition,
-    },
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub url: String,
+    pub pool_url: Option<String>,
+    pub name: String,
+    pub group: Option<Group>,
+}
+
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub name: String,
+    #[serde(default)]
+    pub from: InitialPosition,
 }
 
 const fn one() -> NonZero<u16> { NonZero::<u16>::MIN }
 
 impl Source {
     pub async fn open(self, config: WorkerConfig) -> Result<Worker, JobsError> {
-        let (Self::Queue { url, pool_url, .. } | Self::Stream { url, pool_url, .. }) = &self;
-        let store = Postgres::connect_with(pool_url.as_ref().unwrap_or(url).parse()?).await?.with_notifications(url.parse()?);
-        Ok(match self {
-            Self::Queue { name, .. } => store.queue(name, config),
-            Self::Stream { name, group, from, .. } => store.stream(name, group, from, config),
+        let Self { url, pool_url, name, group } = self;
+        let store = Postgres::connect_with(pool_url.as_ref().unwrap_or(&url).parse()?).await?.with_notifications(url.parse()?);
+        Ok(match group {
+            None => store.queue(name, config),
+            Some(Group { name: group, from }) => store.stream(name, group, from, config),
         })
     }
 }

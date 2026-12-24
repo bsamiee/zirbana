@@ -118,9 +118,11 @@ impl HeldJob {
         }
     }
 
+    const fn is_handled(&self) -> bool { matches!(self.stage, Stage::Running | Stage::Cancelled) }
+
     fn settle(&mut self, change: DeliveryChange, reply: Option<Reply>, now: Instant) { (self.stage, self.next) = (Stage::Settling(change, reply), now); }
 
-    fn cancel(&mut self, reason: CancellationReason) { self.notice = matches!(self.stage, Stage::Running | Stage::Cancelled).then_some(reason).or(self.notice); }
+    fn cancel(&mut self, reason: CancellationReason) { self.notice = self.is_handled().then_some(reason).or(self.notice); }
 
     fn end(&mut self, answer: Recorded) -> Option<Command> {
         self.cancel(CancellationReason::Lost);
@@ -129,8 +131,6 @@ impl HeldJob {
             Stage::Unread(_) | Stage::Running | Stage::Cancelled | Stage::Ended => None,
         }
     }
-
-    fn lost(&self) -> JobsError { JobsError::LeaseLost { id: self.lease.id.clone(), delivery: self.lease.delivery.clone() } }
 
     fn advance(&mut self, now: Instant, stopping: Option<Instant>) {
         match self.stage {
@@ -162,7 +162,7 @@ impl HeldJob {
                 None
             }
             (_, LeaseStatus::Applied, _) => self.end(Ok(None)),
-            (_, LeaseStatus::Lost, _) => self.end(Err(self.lost())),
+            (_, LeaseStatus::Lost, _) => self.end(Err(self.lease.lost())),
         }
     }
 
@@ -269,12 +269,12 @@ impl WorkerState {
             Input::ShutdownRequested => _ = self.stopping.get_or_insert(now + self.config.grace_period.get()),
             Input::Polled(slots) => self.slots = slots,
             Input::Completed(Completion { id, delivery, outcome }, reply) => match handled(&mut self.held, &id, &delivery, now) {
-                Some(held) => held.settle(DeliveryChange::settling(outcome, &held.lease, &self.config.retry), Some(reply), now),
-                None => answers.push(Command::Answer(reply, Err(JobsError::LeaseLost { id, delivery }))),
+                Ok(held) => held.settle(DeliveryChange::settling(outcome, &held.lease, &self.config.retry), Some(reply), now),
+                Err(lost) => answers.push(Command::Answer(reply, Err(lost))),
             },
             Input::StepRequested(request, reply) => answers.push(match handled(&mut self.held, &request.lease.id, &request.lease.delivery, now) {
-                Some(held) => Command::RecordStep(StepRequest { position: NonZero::new(held.replayed + 1), ..request }, reply),
-                None => Command::Answer(reply, Err(JobsError::LeaseLost { id: request.lease.id, delivery: request.lease.delivery })),
+                Ok(held) => Command::RecordStep(StepRequest { position: NonZero::new(held.replayed + 1), ..request }, reply),
+                Err(lost) => Command::Answer(reply, Err(lost)),
             }),
             Input::StepRecorded { delivery, kind, recorded, reply } => {
                 self.held.iter_mut().filter(|held| held.lease.delivery == delivery).for_each(|held| held.recorded(kind, &recorded, now));
@@ -365,6 +365,7 @@ impl WorkerState {
     }
 }
 
-fn handled<'held>(held: &'held mut [HeldJob], id: &str, delivery: &str, now: Instant) -> Option<&'held mut HeldJob> {
-    held.iter_mut().find(|held| held.lease.delivery == delivery && held.lease.id == id && held.deadline > now && matches!(held.stage, Stage::Running | Stage::Cancelled))
+fn handled<'held>(held: &'held mut [HeldJob], id: &str, delivery: &str, now: Instant) -> Result<&'held mut HeldJob, JobsError> {
+    let is_held = |job: &&mut HeldJob| job.lease.delivery == delivery && job.lease.id == id && job.deadline > now && job.is_handled();
+    held.iter_mut().find(is_held).ok_or_else(|| JobsError::LeaseLost { id: id.to_owned(), delivery: delivery.to_owned() })
 }

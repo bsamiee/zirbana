@@ -16,7 +16,7 @@ use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue
 use zirbana_jobs::{Cron, ErrorCode, JobsError, MissedTimes, NewJob, Outcome, PositiveDuration, Postgres, Schedule, ScheduleError, Worker, WorkerConfig};
 use zirbana_jobs_tests::{completed, work};
 
-use super::worker::{Failed, leased, on, relay, stored};
+use super::worker::{Failed, lease, leased, on, relay, stored};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -182,7 +182,7 @@ async fn concurrent_replicas_send_once_and_only_a_committed_lease_can_finish(
         assert_eq!(identity.enqueue_behind(pool, holder, ending, slot).await?, slot, "waiting replica of {identity:?} after {ending:?}");
         let expected = occurrences(earlier.into_iter().map(|due| (identity, due)).chain([(identity, slot), (sibling, other)]));
         assert_eq!(sent(pool).await?, expected, "all jobs after {ending:?} of {identity:?}");
-        let finished = Schema::default().complete(pool, &id, &delivery).await;
+        let finished = Schema::default().complete(pool, &lease(&id, &delivery)).await;
         match ending {
             Ending::Commit => assert!(finished?, "commit keeps delivery {delivery} of {id}"),
             Ending::Rollback => assert_eq!(finished.err().and_then(|error| error.code()), Some(ErrorCode::LeaseExpired), "rolled back delivery {delivery} of {id}"),
@@ -228,7 +228,7 @@ async fn retirement_drains_committed_work_including_late_relay_deliveries_and_st
                 let attempted = stream::iter([DIGEST, UNNAMED, INVENTORY]).then(|identity| identity.enqueue(pool, during, false)).try_collect::<Vec<_>>().await?;
                 assert_eq!(pending(pool).await?, waiting, "retired schedule replies {attempted:?}");
                 assert_eq!(relay(source, pool).await?, ["accepted"], "forward {remote} after retirement");
-                assert!(schema.complete(pool, &id, &delivery).await?, "finish original {delivery}");
+                assert!(schema.complete(pool, &lease(&id, &delivery)).await?, "finish original {delivery}");
                 let unleased = waiting.into_iter().filter(|held| held != &id).chain([remote.clone()]).sorted().collect::<Vec<_>>();
                 assert_eq!(drain(pool).await?, unleased, "committed uploads including {remote}");
                 assert!(!schema.has_worker_work(pool).await?, "no work left after drain");
@@ -300,7 +300,7 @@ async fn an_active_cursor_outlives_expired_jobs_and_prevents_repurposing(
     database("schedule-expire", async |pool| {
         assert_eq!(identity.enqueue(pool, slot, false).await?, slot, "first occurrence");
         let (id, delivery) = leased(pool, UPLOADS, "10 min").await?;
-        assert!(schema.complete(pool, &id, &delivery).await?, "complete {id}");
+        assert!(schema.complete(pool, &lease(&id, &delivery)).await?, "complete {id}");
         sqlx::query("UPDATE jobs.job j SET finished_at = finished_at - q.retention FROM jobs.queue q WHERE j.queue = q.name").execute(pool).await?;
         let deleted = sqlx::query_scalar::<_, i32>("SELECT deleted_jobs FROM jobs.delete_expired()").fetch_one(pool).await?;
         assert_eq!((deleted, sent(pool).await?), (1, Vec::new()), "expire {id}");

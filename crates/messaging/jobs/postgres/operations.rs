@@ -1,3 +1,4 @@
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 
@@ -9,7 +10,6 @@ use sqlx::{PgExecutor, PgPool};
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use super::queue::identity;
 use super::relay::{ConflictResolution, ConflictingMessage};
 use super::schema::Schema;
 use super::{REQUEST_LIMIT, ask};
@@ -23,9 +23,7 @@ use crate::workflow::{Operation, OperationKind, StepRequest};
 
 impl Schema {
     pub async fn send(&self, executor: impl PgExecutor<'_>, queue: &str, job: &NewJob) -> Result<String, JobsError> {
-        let NewJob { payload, key, delay, headers } = job;
-        let send = sqlx::query_scalar::<_, Uuid>(self.sql("SELECT jobs.send($1, $2::json, $3, $4, $5)")).bind(queue).bind(payload.get()).bind(key.as_deref());
-        Ok(send.bind(delay.map(PositiveDuration::get)).bind(Json(headers)).fetch_one(executor).await?.to_string())
+        self.send_batch(executor, iter::once((queue, job))).await?.pop().ok_or(JobsError::UnexpectedReply)
     }
 
     pub async fn send_batch<'row>(&self, executor: impl PgExecutor<'_>, jobs: impl Iterator<Item = (&'row str, &'row NewJob)> + Clone + 'row) -> Result<Vec<String>, JobsError> {
@@ -50,8 +48,8 @@ impl Schema {
 
     // --- [DELIVERIES]
 
-    pub async fn complete(&self, executor: impl PgExecutor<'_>, id: &str, delivery: &str) -> Result<bool, JobsError> {
-        let (id, delivery) = identity(id, delivery)?;
+    pub async fn complete(&self, executor: impl PgExecutor<'_>, lease: &Lease) -> Result<bool, JobsError> {
+        let (id, delivery) = lease.identity()?;
         Ok(sqlx::query_scalar(self.sql("SELECT jobs.complete($1, $2)")).bind(id).bind(delivery).fetch_one(executor).await?)
     }
 
@@ -61,7 +59,7 @@ impl Schema {
     }
 
     pub(super) async fn record_step(&self, executor: impl PgExecutor<'_>, StepRequest { lease, position, operation, result, delay }: &StepRequest) -> Recorded {
-        let (id, delivery) = identity(&lease.id, &lease.delivery)?;
+        let (id, delivery) = lease.identity()?;
         let recorded = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql("SELECT jobs.record_step($1, $2, $3::jobs.operation_kind, $4, $5, $6, $7)")).bind(id).bind(delivery);
         let recorded =
             recorded.bind(operation.kind).bind(&operation.name).bind(result.as_deref().map(Json)).bind(delay.map(PositiveDuration::get)).bind(position.map(NonZero::<u32>::get).map(i64::from));
@@ -69,9 +67,9 @@ impl Schema {
     }
 
     pub(super) async fn open_operation(&self, executor: impl PgExecutor<'_>, lease: &Lease) -> Result<(), JobsError> {
-        let (id, delivery) = identity(&lease.id, &lease.delivery)?;
+        let (id, delivery) = lease.identity()?;
         let opened = sqlx::query(self.sql("SELECT jobs.set_operation_context(j.id, j.replayed + 1) FROM jobs.job j WHERE j.id = $1 AND j.delivery = $2")).bind(id).bind(delivery);
-        opened.fetch_optional(executor).await?.map(drop).ok_or_else(|| JobsError::LeaseLost { id: lease.id.clone(), delivery: lease.delivery.clone() })
+        opened.fetch_optional(executor).await?.map(drop).ok_or_else(|| lease.lost())
     }
 
     // --- [JOBS]

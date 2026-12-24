@@ -12,6 +12,7 @@ use tracing::Span;
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 
 use crate::duration::PositiveDuration;
+use crate::errors::JobsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -79,6 +80,8 @@ pub struct Lease {
 impl Lease {
     #[must_use]
     pub fn completion(&self, outcome: Outcome) -> Completion { Completion { id: self.id.clone(), delivery: self.delivery.clone(), outcome } }
+
+    pub(crate) fn lost(&self) -> JobsError { JobsError::LeaseLost { id: self.id.clone(), delivery: self.delivery.clone() } }
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -25,7 +25,7 @@ use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_postgres::{Endpoints, PostgresError};
 
 use super::server::{login, options, sqlstate};
-use super::worker::{leased, relay};
+use super::worker::{lease, leased, relay};
 use crate::support::services::{LocalServices, credential, driver, endpoints, shared};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -253,7 +253,7 @@ async fn a_lease_blocks_a_move_after_receipts_expire_until_the_worker_finishes_a
     sqlx::query("SELECT jobs.receipts_pruned($1::json)").bind(positions).execute(&source.mover).await?;
 
     queues.refused(("archive", "db"), "media_db").await?;
-    assert!(Schema::default().complete(&media.app, &job, &token).await?, "original delivery {token} of {job}");
+    assert!(Schema::default().complete(&media.app, &lease(&job, &token)).await?, "original delivery {token} of {job}");
     queues.refused(("archive", "db"), "media_db").await?;
     place(&queues.case, None).await?;
     queues.move_to_archive().await?;
@@ -270,7 +270,7 @@ async fn a_receipt_keeps_its_home_after_the_job_expires_and_the_source_is_restor
     let mut admin = endpoints(&queues.held)?.connect("postgres").await?;
     sqlx::query("CREATE DATABASE api_restored TEMPLATE api_db").execute(&mut admin).await?;
     let (job, token) = queues.leased_upload().await?;
-    assert!(Schema::default().complete(&queues.media.app, &job, &token).await?, "delivery {token} of {job}");
+    assert!(Schema::default().complete(&queues.media.app, &lease(&job, &token)).await?, "delivery {token} of {job}");
     sqlx::query("UPDATE jobs.job j SET finished_at = finished_at - q.retention FROM jobs.queue q WHERE j.queue = q.name").execute(&queues.media.mover).await?;
     let expired = sqlx::query_scalar::<_, i32>("SELECT deleted_jobs FROM jobs.delete_expired()").fetch_one(&queues.media.mover).await?;
     assert_eq!(expired, 1, "media_db expires {job}");

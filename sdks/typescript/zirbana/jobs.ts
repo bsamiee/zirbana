@@ -123,7 +123,7 @@ export async function work(
     let ended: unknown = 'lost';
     using _stop = signal === undefined ? undefined : addAbortListener(signal, () => { write('shutdown'); });
     try {
-        write({ source: { queue: { url: queue.url, pool_url: queue.poolUrl, name: queue.name } }, slots, worker: { timeout, retry, version } });
+        write({ source: { url: queue.url, pool_url: queue.poolUrl, name: queue.name }, slots, worker: { timeout, retry, version } });
         for await (const event of events(child.stdout)) {
             if (event === 'shutdown') {
                 ended = event;

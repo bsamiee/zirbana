@@ -203,7 +203,7 @@ async def work(
     executable = Engine() if engine is None else engine
     cancellation = asyncio.Event()
     options = {
-        "source": {"queue": {"url": queue.url, "pool_url": queue.pool_url, "name": queue.name}},
+        "source": {"url": queue.url, "pool_url": queue.pool_url, "name": queue.name},
         "slots": slots,
         "worker": {
             "timeout": _duration(handler_timeout) if handler_timeout is not None else None,

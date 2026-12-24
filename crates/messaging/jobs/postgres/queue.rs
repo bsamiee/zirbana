@@ -87,9 +87,5 @@ impl InitialPosition {
 }
 
 impl Lease {
-    pub(super) fn identity(&self) -> Result<(Uuid, Uuid), JobsError> { identity(&self.id, &self.delivery) }
-}
-
-pub(super) fn identity(id: &str, delivery: &str) -> Result<(Uuid, Uuid), JobsError> {
-    iter::zip(id.parse(), delivery.parse()).next().ok_or_else(|| JobsError::LeaseLost { id: id.to_owned(), delivery: delivery.to_owned() })
+    pub(super) fn identity(&self) -> Result<(Uuid, Uuid), JobsError> { iter::zip(self.id.parse(), self.delivery.parse()).next().ok_or_else(|| self.lost()) }
 }

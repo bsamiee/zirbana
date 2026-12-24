@@ -182,7 +182,7 @@ impl State {
 
     fn record_step(&mut self, StepRequest { lease, position, operation, result, delay }: StepRequest, now: Instant) -> Recorded {
         let signalled = self.signals.get(&operation.name).filter(|_| operation.kind == OperationKind::Wait).cloned();
-        let Some(job) = self.leased(&lease) else { return Err(JobsError::LeaseLost { id: lease.id, delivery: lease.delivery }) };
+        let Some(job) = self.leased(&lease) else { return Err(lease.lost()) };
         let place = position.map_or(job.replayed, |place| usize::try_from(place.get() - 1).unwrap_or(usize::MAX));
         let met = job.steps.get(place);
         if let Some(recorded) = met.map(|step| &step.operation).filter(|recorded| **recorded != operation) {

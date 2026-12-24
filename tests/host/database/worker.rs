@@ -25,7 +25,9 @@ use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
-use zirbana_jobs::{Cron, DeadLetter, DeadLetterCause, ErrorCode, InitialPosition, JobsError, NewJob, Outcome, PositiveDuration, Postgres, Replay, ScheduleError, Worker, WorkerConfig, WorkerEvent};
+use zirbana_jobs::{
+    Cron, DeadLetter, DeadLetterCause, ErrorCode, InitialPosition, JobsError, Lease, NewJob, Outcome, PositiveDuration, Postgres, Replay, ScheduleError, Worker, WorkerConfig, WorkerEvent,
+};
 use zirbana_jobs_tests::{Case, Store, completed, decoded, work};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::PORT;
@@ -179,6 +181,8 @@ pub(super) async fn leased(pool: &PgPool, queue: &str, lease: &str) -> Result<(S
     Ok((id.to_string(), delivery.to_string()))
 }
 
+pub(super) fn lease(id: &str, delivery: &str) -> Lease { Lease { id: id.to_owned(), delivery: delivery.to_owned(), attempt: NonZero::<u32>::MIN } }
+
 fn store(pool: &PgPool) -> Postgres { Postgres::new(pool.clone(), Schema::default()) }
 
 pub(super) async fn relay(source: &PgPool, target: &PgPool) -> Result<Vec<String>, sqlx::Error> {
@@ -264,14 +268,14 @@ async fn a_delivery_another_took_over_completes_nothing_in_its_callers_transacti
         assert_ne!(retry, delivery);
         let mut attempt = media.begin().await?;
         sqlx::query("INSERT INTO charge VALUES (17)").execute(&mut *attempt).await?;
-        let rejected = Schema::default().complete(&mut *attempt, &id, &delivery).await;
+        let rejected = Schema::default().complete(&mut *attempt, &lease(&id, &delivery)).await;
         assert_matches!(rejected, Err(JobsError::Store { code: ErrorCode::LeaseExpired, .. }));
         assert_eq!(sqlstate(sqlx::query("SELECT amount FROM charge").execute(&mut *attempt).await)?.as_deref(), Some("25P02"));
         attempt.rollback().await?;
         assert!(!sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM charge)").fetch_one(&media).await?);
         let settle = async |amount, commit| {
             let mut settling = media.begin().await?;
-            Schema::default().complete(&mut *settling, &id, &retry).await?;
+            Schema::default().complete(&mut *settling, &lease(&id, &retry)).await?;
             sqlx::query("INSERT INTO charge VALUES ($1)").bind(amount).execute(&mut *settling).await?;
             if commit {
                 settling.commit().await?
@@ -287,8 +291,8 @@ async fn a_delivery_another_took_over_completes_nothing_in_its_callers_transacti
             .await?;
         assert_eq!(pending, ("waiting".to_owned(), true, true));
         settle(17, true).await?;
-        Schema::default().complete(&media, &id, &retry).await?;
-        assert_matches!(Schema::default().complete(&media, &id, &delivery).await, Err(JobsError::Store { code: ErrorCode::LeaseExpired, .. }));
+        Schema::default().complete(&media, &lease(&id, &retry)).await?;
+        assert_matches!(Schema::default().complete(&media, &lease(&id, &delivery)).await, Err(JobsError::Store { code: ErrorCode::LeaseExpired, .. }));
         let finished = sqlx::query_as::<_, (i32, String, i32)>("SELECT charge.amount, coalesce(job.outcome::text, 'waiting'), job.attempt FROM charge CROSS JOIN jobs.job").fetch_all(&media).await?;
         assert_eq!(finished, [(17, "done".to_owned(), 2)]);
         Ok(())
@@ -581,7 +585,7 @@ async fn a_rerun_after_its_destination_is_restored_sends_the_ids_of_its_first_ru
         let (id, delivery) = leased(&source, "uploads", "1 min").await?;
         let completed = async |pool: &PgPool, holder: &str| {
             let mut transaction = pool.begin().await?;
-            Schema::default().complete(&mut *transaction, &id, holder).await?;
+            Schema::default().complete(&mut *transaction, &lease(&id, holder)).await?;
             let ids = vec![
                 Schema::default().send(&mut *transaction, "transcoded", &NewJob::new(&serde_json::json!({ "r": "720" }))?).await?,
                 Schema::default().send(&mut *transaction, "transcoded", &NewJob::new(&serde_json::json!({ "r": "1080" }))?).await?,

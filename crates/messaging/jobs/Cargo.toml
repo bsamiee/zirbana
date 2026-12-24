@@ -16,12 +16,12 @@ bench = false
 
 [features]
 bindings = ["postgres", "dep:schemars"]
-postgres = ["dep:backon", "dep:jiff-sqlx", "dep:sqlx", "dep:zirbana-postgres"]
+postgres = ["dep:jiff-sqlx", "dep:sqlx", "dep:zirbana-postgres"]
 resources = ["postgres", "dep:zirbana-resources"]
 time-zones = ["jiff/tzdb-bundle-always"]
 
 [dependencies]
-backon = { workspace = true, optional = true }
+backon.workspace = true
 croner.workspace = true
 derive_more = { workspace = true, features = ["from_str"] }
 futures = { workspace = true, features = ["alloc"] }

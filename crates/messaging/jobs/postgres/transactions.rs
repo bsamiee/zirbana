@@ -34,7 +34,7 @@ impl Delivery<'_> {
         let lease = &self.envelope.lease;
         let (schema, mut transaction) = self.begin().await?;
         effect(&mut transaction).await.map_err(StepError::Handler)?;
-        match schema.complete(&mut *transaction, &lease.id, &lease.delivery).await {
+        match schema.complete(&mut *transaction, lease).await {
             Ok(true) => Ok(commit(transaction).await?),
             Ok(false) => Ok(transaction.rollback().await.map_err(JobsError::from)?),
             Err(error) if error.code() == Some(ErrorCode::NonDeterministic) => {
