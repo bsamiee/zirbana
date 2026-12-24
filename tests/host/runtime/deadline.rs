@@ -78,9 +78,9 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
             .and_then(|networks| networks.get(&bridge)?.ip_address.clone())
             .ok_or_else(|| io::Error::other(format!("Docker omitted the cache address on {bridge}")))?;
         let address = core::net::SocketAddr::new(address.parse()?, port.get());
-        let engine = EngineHome::User(home.path());
-        let deadlines = engine.path(Location::Directory(Directory::Deadlines));
-        let file = engine.path(Location::Deadline { id });
+        let paths = EngineHome::User(home.path());
+        let deadlines = paths.path(Location::Directory(Directory::Deadlines));
+        let file = paths.path(Location::Deadline { id });
         let mut host = Command::new("docker")
             .args(["run", "--rm", "-i", "--network", "host", "--label", &label, "--name", &format!("{backend}-held"), "--entrypoint", "socat", super::SOCAT, "STDIO", &format!("TCP:{address}")])
             .env("DOCKER_HOST", docker_host()?)
