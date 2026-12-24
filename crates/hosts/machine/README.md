@@ -26,7 +26,7 @@ async fn prepare(machine: &Machine) -> Result<Host, MachineError> {
 |  [04]   | `sysctl`     | Live kernel settings kept in a profile under `/etc/sysctl.d`                    |
 |  [05]   | `cloud_init` | First boot across reconnects                                                    |
 
-`Machine::open` starts a command and returns its streams as one `Process`, whichever the machine. `run` collects its output, `exec` requires success, and `batch` runs independent commands in one round trip. `Privilege::Root` runs through `sudo` for another user.
+`Machine::open` starts a command and returns its streams as one `Process`, whichever the machine. `run` collects its output, `exec` requires success, and `batch` runs independent commands in one round trip. `commands::shell` turns a script and its arguments into such a command, with the system administration folders on its search path. `Privilege::Root` runs through `sudo` for another user.
 
 Files take the same path on every machine: a shell script reads, compares and places them, so any number of files costs one round trip. A written file is staged beside its destination and renamed into place. `install` places a program from a URL and leaves it alone when its digest matches, `upload` sends a local file, `link` points a name at a target, and `place` applies files, links and removals together.
 

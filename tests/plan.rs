@@ -132,7 +132,7 @@ fn timer_effect_depends_on_native_state_and_both_unit_files(
     };
     let planned = services.plan(&timer.id.name, core::slice::from_ref(&timer), &observed).map_err(Failure::Daemons)?;
     let action = planned.stages().flatten().map(|change| change.action.clone()).collect::<Vec<_>>();
-    let install = Installation { version: env!("CARGO_PKG_VERSION").to_owned(), scope: timer.id.scope, differs: engine == Action::Write, timer: planned };
+    let install = Installation { version: env!("CARGO_PKG_VERSION").to_owned(), scope: zirbana::daemon::Scope::User, differs: engine == Action::Write, timer: planned };
     let wanted = match expected {
         Action::Load => zirbana_service_manager::plan::Action::Start(desired),
         Action::Reload => zirbana_service_manager::plan::Action::Restart(desired),
@@ -223,8 +223,8 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     let requested = resources.daemons.iter().map(|daemon| service(prefix, daemon, home, home)).collect::<Vec<_>>();
     let daemons = services.plan(prefix, &requested, &observed).map_err(Failure::Daemons)?;
     let install = vec![
-        Installation { version: "1.4.2".to_owned(), scope: user, differs: true, timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())) },
-        Installation { version: "2.1.0".to_owned(), scope: system, differs: false, timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())) },
+        Installation { version: "1.4.2".to_owned(), scope: zirbana::daemon::Scope::User, differs: true, timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())) },
+        Installation { version: "2.1.0".to_owned(), scope: zirbana::daemon::Scope::System, differs: false, timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())) },
     ];
     let guest = zirbana_lima::Change::Edit { running: true, settings: nev![".param.release = \"29.10.1\"".to_owned()] };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];

@@ -12,8 +12,7 @@ use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana_filesystem::Download;
 use zirbana_machine::Machine;
-use zirbana_machine::commands::Privilege;
-use zirbana_service_manager::supervision;
+use zirbana_machine::commands::{Privilege, shell};
 
 use super::daemons::{manager, scope_of};
 use crate::DeploymentError;
@@ -45,11 +44,7 @@ pub(crate) async fn install_local(host: &Host, installations: Vec<Installation>)
         return Ok(());
     }
     let services = manager(Machine::Local, &host.home);
-    for planned in installations {
-        let scope = match planned.scope {
-            supervision::Scope::User => Scope::User,
-            supervision::Scope::System => Scope::System,
-        };
+    for Installation { scope, .. } in installations {
         let home = EngineHome::new(scope, &host.home);
         Machine::Local
             .while_locked(
@@ -150,7 +145,7 @@ pub(crate) async fn install_remote(
 }
 
 pub(crate) async fn destination(machine: &Machine, target: &Name) -> Result<Destination, DeploymentError> {
-    let answered = machine.exec(["sh", "-c", r#"printf '%s\n' "$HOME"; exec uname -sm"#], &[], Privilege::User).await?;
+    let answered = machine.exec(shell(r#"printf '%s\n' "$HOME"; exec uname -sm"#, [""; 0]), &[], Privilege::User).await?;
     let unsupported =
         || DeploymentError::Unsupported { target: target.clone(), reason: format!("needs a Linux home and a released engine architecture, got {:?}", String::from_utf8_lossy(&answered)) };
     let (home, platform) = str::from_utf8(&answered).ok().and_then(|text| text.split_once('\n')).ok_or_else(unsupported)?;

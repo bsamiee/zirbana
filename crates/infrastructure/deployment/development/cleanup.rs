@@ -20,6 +20,7 @@ use zirbana_build::{BuildError, WorkingTree};
 use zirbana_docker::expiry::Sweep;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_docker::{Docker, Project};
+use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_registry::AuthConfig;
@@ -47,7 +48,7 @@ const RETENTION: SignedDuration = SignedDuration::from_hours(30 * 24);
 #[derive(Debug, PartialEq, Eq)]
 pub struct Installation {
     pub version: String,
-    pub scope: zirbana_service_manager::supervision::Scope,
+    pub scope: zirbana::daemon::Scope,
     pub differs: bool,
     pub timer: Plan,
 }
@@ -145,10 +146,8 @@ async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Proj
     let path = home.path(Location::CheckoutLock { project: &project.name });
     let locking = task::spawn_blocking(move || Lock::try_acquire(&path, Access::Exclusive)).await.map_err(|failure| DriverError::from(io::Error::from(failure)))?;
     let Some(holding) = locking.map_err(DriverError::from)? else { return Ok(()) };
-    let root = match fs_err::tokio::read(home.path(Location::CheckoutFolder { project: &project.name })).await {
-        Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(()),
-        read => PathBuf::from(OsString::from_vec(read.map_err(DriverError::from)?)),
-    };
+    let recorded = existing(fs_err::tokio::read(home.path(Location::CheckoutFolder { project: &project.name })).await).map_err(DriverError::from)?;
+    let Some(root) = recorded.map(|bytes| PathBuf::from(OsString::from_vec(bytes))) else { return Ok(()) };
     if fs_err::tokio::try_exists(&root).await.map_err(DriverError::from)? {
         return Ok(());
     }
@@ -290,7 +289,7 @@ pub async fn installations(home: &Path, engine: &Engine, scopes: impl IntoIterat
         let matches = selected && Machine::Local.digests([installed.as_path()], true, scope_of(scope).into()).await.map_err(ServiceError::from)?.get(&installed) == Some(digest);
         let (name, timer) = (service_name(folder), [timer(&services, folder)?]);
         let timer = services.plan(&name, &timer, &services.observe(&name, &timer).await?)?;
-        Ok::<_, NEVec<ServiceError>>(Installation { version: version.clone(), scope: scope_of(scope), differs: !matches, timer })
+        Ok::<_, NEVec<ServiceError>>(Installation { version: version.clone(), scope, differs: !matches, timer })
     });
     let (planned, failed): (Vec<_>, Vec<_>) = future::join_all(planned).await.into_iter().partition_result();
     NEVec::try_from_vec(failed.into_iter().flatten().collect()).map_or(Ok(planned), Err)
@@ -306,14 +305,9 @@ fn services(home: EngineHome<'_>) -> ServiceManager {
 }
 
 async fn entries(folder: PathBuf) -> Result<Vec<(PathBuf, Metadata)>, ServiceError> {
-    let listed = task::spawn_blocking(move || match fs_err::read_dir(&folder) {
-        Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        listing => listing?
-            .filter_map(|read| match read.and_then(|entry| entry.metadata().map(|metadata| (entry.path(), metadata))) {
-                Err(absent) if absent.kind() == io::ErrorKind::NotFound => None,
-                outcome => Some(outcome),
-            })
-            .collect::<io::Result<Vec<_>>>(),
+    let listed = task::spawn_blocking(move || {
+        let listing = existing(fs_err::read_dir(&folder))?.into_iter().flatten();
+        listing.filter_map(|read| existing(read.and_then(|entry| entry.metadata().map(|metadata| (entry.path(), metadata)))).transpose()).collect::<io::Result<Vec<_>>>()
     });
     Ok(listed.await.map_err(io::Error::from)??)
 }
@@ -340,10 +334,7 @@ pub fn plan(home: EngineHome<'_>, EngineFiles { engines, current, services }: &E
 pub async fn prune(home: EngineHome<'_>, engines: BTreeSet<String>) -> Result<(), NEVec<ServiceError>> {
     let (folder, session) = (home.path(Location::Directory(Directory::Engine)), home.path(Location::Log { name: SESSION_NAME }));
     let pruned = task::spawn_blocking(move || {
-        let removed = engines.into_iter().map(|version| match fs_err::remove_dir_all(folder.join(version)) {
-            Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
-            removal => removal,
-        });
+        let removed = engines.into_iter().map(|version| existing(fs_err::remove_dir_all(folder.join(version))).map(drop));
         removed.chain([Logs::default().rotate(&session)]).map(|step| step.map_err(ServiceError::from)).collect::<Validated<(), _>>()
     });
     pruned.await.map_err(io::Error::from).map_err(ServiceError::from)?.ok()
