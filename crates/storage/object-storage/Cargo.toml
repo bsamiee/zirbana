@@ -21,7 +21,7 @@ required-features = ["seaweedfs"]
 
 [features]
 backblaze = ["dep:reqwest", "dep:url", "dep:zirbana-accounts", "url/serde"]
-seaweedfs = ["dep:aws-sdk-iam", "dep:nonempty-collections", "dep:percent-encoding", "dep:url", "dep:validated"]
+seaweedfs = ["dep:aws-sdk-iam", "dep:nonempty-collections", "dep:percent-encoding", "dep:secrecy", "dep:url", "dep:validated"]
 transfers = ["dep:aws-s3-transfer", "tokio/rt", "tokio/sync"]
 
 [dependencies]
@@ -31,13 +31,13 @@ aws-sdk-s3.workspace = true
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
 derive_more = { workspace = true, features = ["display"] }
-futures = { workspace = true, features = ["alloc"] }
+futures = { workspace = true, features = ["alloc", "async-await"] }
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 nonempty-collections = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["json", "rustls"], optional = true }
-secrecy.workspace = true
+secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
