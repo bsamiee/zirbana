@@ -9,9 +9,9 @@ use nonempty_collections::NEVec;
 use validated::Validated;
 use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Signal, Start, Supervision};
 use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope};
-use zirbana::errors::{Refusal, Site, Subject, grouped};
+use zirbana::errors::{Refusal, Site, grouped};
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Id, Kind, Segment};
 use zirbana_docker::Project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::readiness::{Check, Readiness};
@@ -50,7 +50,7 @@ pub(crate) const fn scope_of(scope: Scope) -> zirbana_service_manager::Scope {
 
 #[must_use]
 pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, home: &Path, root: &Path) -> Service {
-    let Daemon { id, command: CommandLine { program, arguments }, binary, scope, env, cwd, user, limits: Limits { memory, cpus, files }, after, logs: _, keep, on: () } = daemon;
+    let Daemon { id, command: CommandLine { program, arguments }, binary, scope, env, cwd, user, limits: Limits { memory, cpus, files }, after, logs: _, keep, on: (), origin: _, options: _ } = daemon;
     let Supervision { start, restart, attempts, ready, stop } = keep;
     let name = format!("{prefix}{}", id.name());
     let readiness = ready.as_ref().map(|ready| match ready {
@@ -127,7 +127,7 @@ const fn signal_of(signal: Signal) -> zirbana_service_manager::Signal {
 pub(crate) fn refusals(failures: NEVec<ServiceError>, prefix: &str) -> Result<NEVec<Refusal>, NEVec<ServiceError>> {
     let translate = |failure: &ServiceError| {
         let ServiceError::Unsupported { service, field, manager, found } = failure else { return None };
-        let at = Site::from(Subject::Named { kind: Kind::Daemon, name: service.strip_prefix(prefix)?.parse().ok()? });
+        let at = Site::from(Segment::Daemon(service.strip_prefix(prefix)?.parse().ok()?));
         let at = match field {
             zirbana_service_manager::Field::WorkingDirectory => at.key("cwd"),
             zirbana_service_manager::Field::OpenFiles => at.keys(&["limits", "files"]),

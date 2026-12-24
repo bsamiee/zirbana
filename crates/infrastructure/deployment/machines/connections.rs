@@ -12,7 +12,7 @@ use russh::{Preferred, keys};
 use secrecy::SecretString;
 use tokio::sync::Mutex;
 use zirbana::environment::Environment;
-use zirbana::machine::{Algorithms, Capacity, Connection, HostIdentity, Identity, Machine, Server, ServerConnection, Ssh};
+use zirbana::machine::{Algorithms, Capacity, Connection, HostIdentity, Identity, Machine, ServerConnection, Ssh};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::Observation;
@@ -51,10 +51,7 @@ impl<'environment> Connections<'environment> {
             Capacity::Ssh(Ssh { host, port, user }) => self.dial(machine, (host.as_ref().into(), *port, user.as_ref()), state).await,
             capacity => {
                 let recorded = state.contents.servers.get(machine.id.name()).and_then(|held| held.id.as_deref());
-                let reference = recorded.or(match &machine.server {
-                    Some(Server::Existing { id, .. }) => Some(id),
-                    _ => None,
-                });
+                let reference = recorded.or(machine.origin.id());
                 let instance = located(self.accounts, capacity, reference.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?).await?;
                 self.open_instance(machine, &instance, state).await
             }
@@ -67,7 +64,7 @@ impl<'environment> Connections<'environment> {
         let policy = machine.server_connection().ok_or_else(|| unsupported(machine, "the provider server has no SSH connection policy"))?;
         let family = if policy.private { "private" } else { "public" };
         let host = address(&policy, observed).ok_or_else(|| unsupported(machine, format!("server {reference} has no {family} address")))?;
-        self.dial(machine, (host.to_string().into(), policy.port, policy.user.as_ref().as_ref()), state).await
+        self.dial(machine, (host.to_string().into(), policy.port, policy.user.as_ref()), state).await
     }
 
     async fn dial(&self, machine: &Machine, endpoint: (Arc<str>, NonZero<u16>, &str), state: &Snapshot<Deployed>) -> Result<Client, DeploymentError> {
@@ -162,7 +159,7 @@ pub(crate) fn login_key(login: &Auth) -> Cow<'_, PublicKey> {
     }
 }
 
-pub(crate) fn address(policy: &ServerConnection<'_>, instance: &machines::Machine) -> Option<IpAddr> {
+pub(crate) fn address(policy: &ServerConnection, instance: &machines::Machine) -> Option<IpAddr> {
     let named = if policy.private { &instance.private } else { &instance.public };
     named.iter().map(IpAddr::to_canonical).filter(routable).min()
 }

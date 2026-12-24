@@ -1,5 +1,6 @@
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use zirbana::names::Name;
@@ -17,11 +18,12 @@ pub struct Inspect {
     pub environment: Name,
 }
 
+#[async_trait(?Send)]
 impl Request for Inspect {
     const NAME: &'static str = "state inspect";
     const ABOUT: &'static str = "Read stored release identities, claims, assignments and operation receipts";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&inspection::inspect(run, definition.document(), host, &self.environment).await?)).await
     }
 }
@@ -36,11 +38,12 @@ pub struct Revisions {
     pub limit: Option<NonZero<usize>>,
 }
 
+#[async_trait(?Send)]
 impl Request for Revisions {
     const NAME: &'static str = "state history";
     const ABOUT: &'static str = "List retained deployment revisions with the newest first";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&inspection::history(run, definition.document(), host, &self.environment, self.limit).await?)).await
     }
 }
@@ -55,11 +58,12 @@ pub struct Repair {
     pub machine: Option<Name>,
 }
 
+#[async_trait(?Send)]
 impl Request for Repair {
     const NAME: &'static str = "state repair";
     const ABOUT: &'static str = "Settle interrupted operations from their recorded and native evidence";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let repaired = Box::pin(inspection::repair(run, definition.document(), host, &self.environment, self.machine.as_ref())).await?;
             reply.send_partial(&repaired, repaired.partial().then_some(DeploymentError::Unresolved("state recovery operations")))
@@ -77,11 +81,12 @@ pub struct Adopt {
     pub machine: Name,
 }
 
+#[async_trait(?Send)]
 impl Request for Adopt {
     const NAME: &'static str = "state adopt";
     const ABOUT: &'static str = "Record the native identity of a declared existing machine";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&Box::pin(inspection::adopt(run, definition.document(), host, &self.environment, &self.machine)).await?)).await
     }
 }
@@ -93,11 +98,12 @@ pub struct Unlock {
     pub environment: Name,
 }
 
+#[async_trait(?Send)]
 impl Request for Unlock {
     const NAME: &'static str = "state unlock";
     const ABOUT: &'static str = "Release the claim on an environment's state after the previous holder has stopped";
 
-    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&inspection::unlock(run, definition.document(), host, self.environment).await?)).await
     }
 }

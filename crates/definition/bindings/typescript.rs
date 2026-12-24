@@ -1,17 +1,16 @@
 use core::iter;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use genco::lang::js;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use heck::AsUpperCamelCase;
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use zirbana::schema::Annotation;
 
-use crate::builders::{Accepted, Artifact, Bindings, Builder, Language, Made, Module, Parameter, ParameterKind, Tag, Uncalled, formatted, identifier, lines};
-use crate::schema::{Field, SchemaNode, SchemaType};
+use crate::builders::{Artifact, Bindings, Builder, Child, Conversion, Form, Language, Module, Parameter, ParameterKind, Target, formatted, identifier, lines};
+use crate::schema::{SchemaNode, SchemaType};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -33,29 +32,18 @@ struct Site<'read, 'description> {
 fn modules(read: &Bindings<'_>, _: &str) -> Vec<Artifact> { read.modules.iter().map(|(module, builders)| file(Site { read, module }, builders)).collect() }
 
 fn file(site: Site<'_, '_>, builders: &[Builder<'_>]) -> Artifact {
-    fn reached<'read, 'description>(read: &'read Bindings<'description>, node: &SchemaNode<'description>) -> Vec<Uncalled<'read, 'description>> {
-        read.uncalled(node).unwrap_or_else(|| match &node.shape {
-            SchemaType::List { item, .. } => reached(read, item),
-            _ => node.members().iter().flat_map(|member| reached(read, member)).collect(),
-        })
-    }
-
     let Site { read, module } = site;
-    let provider = module.provider();
-    let shapes = read.shapes.iter().filter(|(_, (home, _))| home == module).collect::<Vec<_>>();
-    let imported = builders.iter().flat_map(Builder::parameters).flat_map(|entry| reached(read, &entry.field.node)).filter(|uncalled| uncalled.module != module);
-    let imported = imported.map(|uncalled| uncalled.module.provider().unwrap_or(uncalled.builder.name));
-    let reserved = builders.iter().map(|built| built.name).chain(provider).chain(imported).chain(shapes.iter().map(|(name, _)| **name)).collect::<BTreeSet<_>>();
-    let aliases = builders.iter().filter(|built| built.options().next().is_some() && (built.said().is_some() || built.declarations().next().is_some() || options_argument(built).is_some()));
-    let aliases = aliases.map(|built| (built.name, format!("{}Options", AsUpperCamelCase(built.name)))).filter(|(_, alias)| !reserved.contains(alias.as_str())).collect::<BTreeMap<_, _>>();
+    let shapes = read.shapes.iter().filter(|(_, (home, _))| home == module).map(|(name, (_, node))| (name, node));
+    let handles = read.children().filter(|child| read.home(child.row) == Some(module));
     let tokens: js::Tokens = quote! {
-        $(for (name, (_, node)) in shapes join ($['\n']) =>
-            $(comment(lines(node)))
-            export type $(*name) = $(typed(site, node, false));
+        $(for (name, node) in shapes join ($['\n']) =>
+            $(comment(lines(node.doc)))
+            export type $(*name) = $(typed(site, node));
         )
+        $(for child in handles => $['\n']export type $(handle(child.row)) = $(child.row) & import($(quoted(VALUES))).Referenced;)
         $['\n']
-        $(for built in builders join ($['\n']) => $(function(site, built, aliases.get(built.name).map(String::as_str))))
-        $(if let Some(provider) = provider =>
+        $(for built in builders join ($['\n']) => $(function(site, built)))
+        $(if let Some(provider) = module.provider() =>
             $['\n']
             export const $provider: { $(for built in builders join (; ) => readonly $(built.name): typeof $(built.name)) } = { $(for built in builders join (, ) => $(built.name)) };
         )
@@ -72,33 +60,20 @@ fn stem(module: &Module<'_>) -> String {
     }
 }
 
-fn specifier(module: &Module<'_>) -> String { format!("#/{}", stem(module)) }
-
-fn builder(module: &Module<'_>, home: &Module<'_>, exported: &str) -> js::Tokens {
-    match home.provider() {
-        _ if home == module => quote!($exported),
-        Some(provider) => quote!($(js::import(specifier(home), provider)).$exported),
-        None => quote!($(js::import(specifier(home), exported))),
-    }
-}
-
-fn named(site: Site<'_, '_>, name: &str) -> js::Tokens {
-    match site.read.shapes.get(name) {
-        Some((home, _)) if home != site.module => quote!(import($(quoted(specifier(home)))).$name),
+fn named(site: Site<'_, '_>, home: &str, name: &str) -> js::Tokens {
+    match site.read.home(home) {
+        Some(home) if home != site.module => quote!(import($(quoted(format!("#/{}", stem(home))))).$name),
         Some(_) | None => quote!($name),
     }
 }
 
+fn handle(row: &str) -> String { format!("{row}Handle") }
+
+fn address(kind: &str, name: &str) -> String { format!("`{kind}:${{{name}}}`") }
+
 fn key(name: &str) -> js::Tokens { if identifier(name) { quote!($name) } else { quote!($(quoted(name))) } }
 
-fn option(field: &str) -> js::Tokens { if identifier(field) { quote!(options.$field) } else { quote!(options[$(quoted(field))]) } }
-
-fn kept(field: &str) -> String { format!("_{}", AsUpperCamelCase(field)) }
-
-fn caller(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
-    let called = site.module.provider().map_or_else(|| built.name.to_owned(), |provider| format!("{provider}.{}", built.name));
-    quote!($(quoted(called)))
-}
+fn called(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens { quote!($(quoted(site.module.provider().into_iter().chain([built.name]).join(".")))) }
 
 // --- [TYPES]
 
@@ -115,91 +90,52 @@ where Line: AsRef<str> {
     }
 }
 
-fn differs(read: &Bindings<'_>, node: &SchemaNode<'_>) -> bool {
-    read.keyed_builder(node).is_some()
-        || read.uncalled(node).is_some()
-        || !read.projected_map(node).is_empty()
-        || match &node.shape {
-            SchemaType::Named { name, .. } => read.attached.contains_key(name) || read.identities.contains_key(name),
-            SchemaType::List { item, .. } | SchemaType::Map(item) => differs(read, item),
-            SchemaType::Union(members) => members.iter().any(|member| differs(read, member)),
-            SchemaType::Record(fields) => fields.values().any(|field| differs(read, &field.node)),
-            _ => false,
-        }
-}
-
-fn typed(site: Site<'_, '_>, node: &SchemaNode<'_>, referred: bool) -> js::Tokens { annotation(site, node, referred, true) }
-
-fn annotation(site: Site<'_, '_>, node: &SchemaNode<'_>, referred: bool, role: bool) -> js::Tokens {
-    fn known(read: &Bindings<'_>, node: &SchemaNode<'_>) -> bool {
-        match &node.shape {
-            SchemaType::Word(_) => true,
-            SchemaType::Union(members) => members.iter().all(|member| known(read, member)),
-            SchemaType::Named { name, .. } => read.shapes.get(name).is_some_and(|(_, named)| known(read, named)),
-            _ => false,
-        }
-    }
-    fn primitive<'read, 'description>(read: &'read Bindings<'description>, node: &'read SchemaNode<'description>) -> Option<&'read SchemaNode<'description>> {
-        match &node.shape {
-            SchemaType::Null | SchemaType::String | SchemaType::Integer | SchemaType::Number | SchemaType::Boolean => node.role.is_none().then_some(node),
-            SchemaType::Named { name, .. } => read.shapes.get(name).and_then(|(_, named)| primitive(read, named)),
-            _ => None,
-        }
-    }
+fn typed(site: Site<'_, '_>, node: &SchemaNode<'_>) -> js::Tokens {
     let read = site.read;
-    match &node.shape {
-        _ if role
-            && referred
-            && let Some(builders) = read.uncalled(node) =>
-            quote!($(for uncalled in builders join ($[' ']|$[' ']) => typeof $(builder(site.module, uncalled.module, uncalled.builder.name)))),
-        _ if role && let Some(target) = read.keyed_builder(node) => quote!($(annotation(site, node, false, false)) | $(returns(site, target))),
-        SchemaType::Null => quote!(null),
-        SchemaType::String => quote!(string),
-        SchemaType::Integer | SchemaType::Number => quote!(number),
-        SchemaType::Boolean => quote!(boolean),
-        SchemaType::Word(word) => quote!($(quoted(*word))),
-        SchemaType::List { item, non_empty } => match (typed(site, item, referred), non_empty) {
-            (item, false) => quote!(ReadonlyArray<$item>),
-            (item, true) => quote!(readonly [$(&item), ...ReadonlyArray<$item>]),
-        },
-        SchemaType::Map(item) => {
-            let value = typed(site, item, false);
-            let projected = referred.then(|| read.projected_map(node)).into_iter().flatten().map(|reference| {
-                let row = read.attached.get(reference).map(|attach| quote!(($(named(site, attach.row)) | $(named(site, attach.parent)))));
-                let marker = js::import(VALUES, "reference");
-                quote!($[' ']| ($row & { readonly [$marker]: $(named(site, reference)) }))
-            });
-            quote!({ readonly [key: string]: $value$(for arm in projected => $arm) })
+    let referred = |targets: Vec<Target<'_>>| targets.into_iter().unique().map(|target| self::target(site, target)).collect::<Vec<_>>();
+    let union = |members: Vec<js::Tokens>| quote!($(for member in members join ($[' ']|$[' ']) => $member));
+    let list = |item: js::Tokens, non_empty: bool| if non_empty { quote!(readonly [$(&item), ...ReadonlyArray<$item>]) } else { quote!(ReadonlyArray<$item>) };
+    match (&node.role, &node.shape) {
+        (Some(Annotation::Reference(kinds)), shape) => {
+            let targets = union(referred(kinds.iter().flat_map(|kind| read.targets(kind)).collect()));
+            if let SchemaType::List { non_empty, .. } = shape { list(targets, *non_empty) } else { targets }
         }
-        SchemaType::Record(fields) if fields.is_empty() => quote!(Record<string, never>),
-        SchemaType::Record(fields) => record(fields.iter().map(|(&name, field)| (name, lines(&field.node), field.required, nullable(field, typed(site, &field.node, false))))),
-        SchemaType::Union(members)
-            if let Some(primitives) = members.iter().map(|member| primitive(read, member)).collect::<Option<Vec<_>>>()
-                && let [first, ..] = primitives.as_slice()
-                && primitives.iter().map(|held| &held.shape).all_equal() =>
-            typed(site, first, referred),
-        SchemaType::Union(members) => {
-            let open = members.iter().any(|member| known(read, member));
-            let members = members
-                .iter()
-                .map(|member| if open && matches!(member.shape, SchemaType::String) && read.keyed_builder(member).is_none() { quote!((string & {})) } else { typed(site, member, referred) });
-            quote!($(for member in members join ($[' ']|$[' ']) => $member))
-        }
-        SchemaType::Named { name, required } => match (read.attached.get(name), read.identities.get(name)) {
-            (Some(attach), _) if referred => quote!(($(named(site, attach.row)) | $(named(site, attach.parent))) & { readonly [$(js::import(VALUES, "reference"))]: $(named(site, name)) }),
-            (_, Some(kind)) if referred => named(site, kind.shape),
-            (_, Some(kind)) => quote!($[str]($[const](kind.word):$(string))),
-            (_, None) if required.is_empty() => named(site, name),
-            (_, None) => picked(&named(site, name), required.iter().copied()),
+        (Some(Annotation::Key(tag)), _) => union(iter::once(quote!(string)).chain(read.tagged(tag).map(|built| returned(site, built, built.forms.first()))).collect()),
+        (Some(Annotation::Children { .. }), SchemaType::Map(item)) if let Some(row) = item.shape.named() => quote!({ readonly [key: string]: $(named(site, row, &handle(row))) }),
+        (role, SchemaType::Named(name)) => match read.identified(name).map(|kind| (kind, if *role == Some(Annotation::Identity) { Vec::new() } else { read.targets(kind) })) {
+            None => named(site, name, name),
+            Some((kind, targets)) if targets.is_empty() => quote!($(address(kind, "string"))),
+            Some((_, targets)) => union(referred(targets)),
         },
+        (_, SchemaType::String) => quote!(string),
+        (_, SchemaType::Integer | SchemaType::Number) => quote!(number),
+        (_, SchemaType::Boolean) => quote!(boolean),
+        (_, SchemaType::Word(word)) => quote!($(quoted(*word))),
+        (_, SchemaType::List { item, non_empty }) => list(typed(site, item), *non_empty),
+        (_, SchemaType::Map(item)) =>
+            quote!({ readonly [key: string]: $(typed(site, item))$(if let Some(Conversion::Linked { child, .. }) = read.conversion(node) => $[' ']| $(union(referred(read.targets(child.kind))))) }),
+        (_, SchemaType::Record(fields)) if fields.is_empty() => quote!(Record<string, never>),
+        (_, SchemaType::Record(fields)) => record(fields.iter().map(|(&name, field)| (name, lines(field.node.doc), field.required, typed(site, &field.node)))),
+        (_, SchemaType::Union(members)) => union(members.iter().map(|member| typed(site, member)).collect()),
     }
 }
 
-fn picked<'field>(ty: &js::Tokens, required: impl IntoIterator<Item = &'field str>) -> js::Tokens {
-    quote!($ty & Required<Pick<$ty, $(for field in required join ($[' ']|$[' ']) => $(quoted(field)))>>)
+fn accepted(site: Site<'_, '_>, parameter: &Parameter<'_>) -> js::Tokens {
+    match parameter.node.role {
+        Some(Annotation::Copied(tag)) if let Some(built) = site.read.tagged(tag) => returned(site, built, built.forms.first()),
+        _ => typed(site, &parameter.node),
+    }
 }
 
-fn omitted<'field>(ty: &js::Tokens, dropped: impl IntoIterator<Item = &'field str>) -> js::Tokens { quote!(Omit<$ty, $(for field in dropped join ($[' ']|$[' ']) => $(quoted(field)))>) }
+fn target(site: Site<'_, '_>, target: Target<'_>) -> js::Tokens {
+    match target {
+        Target::Shape(name) => named(site, name, name),
+        Target::Child(row) => named(site, row, &handle(row)),
+        Target::Built { builder, form } => quote!($(site.read.builders().find(|(_, built)| built.name == builder).and_then(|(_, built)| Some(returned(site, built, built.forms.get(form)?))))),
+    }
+}
+
+fn returned(site: Site<'_, '_>, built: &Builder<'_>, form: &Form<'_>) -> js::Tokens { form.member.as_ref().map_or_else(|| named(site, built.shape, built.shape), |member| typed(site, member)) }
 
 fn record<'field>(fields: impl IntoIterator<Item = (&'field str, Vec<Cow<'field, str>>, bool, js::Tokens)>) -> js::Tokens {
     quote! {
@@ -212,358 +148,164 @@ fn record<'field>(fields: impl IntoIterator<Item = (&'field str, Vec<Cow<'field,
     }
 }
 
-fn returns(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
-    match (&built.made, &built.form) {
-        (Made::Word(word), _) => quote!($(quoted(*word))),
-        (Made::Record { .. }, Some(form)) => typed(site, form, false),
-        (Made::Record { .. }, None) => named(site, built.shape),
-    }
+fn options(site: Site<'_, '_>, form: &Form<'_>, replaced: &[&str]) -> Option<js::Tokens> {
+    form.options().next()?;
+    let dropped = form.parameters.iter().filter(|parameter| !matches!(parameter.kind, ParameterKind::Option) || replaced.contains(&parameter.key)).map(|parameter| parameter.key).collect::<Vec<_>>();
+    Some(match (form.owner, dropped.as_slice()) {
+        (None, _) => record(form.options().map(|parameter| (parameter.key, lines(parameter.node.doc), parameter.required, typed(site, &parameter.node)))),
+        (Some(owner), []) => named(site, owner, owner),
+        (Some(owner), dropped) => quote!(Omit<$(named(site, owner, owner)), $(for field in dropped join ($[' ']|$[' ']) => $(quoted(*field)))>),
+    })
 }
-
-fn accepted(site: Site<'_, '_>, entry: &Parameter<'_>, narrowed: &[&str]) -> js::Tokens {
-    let (field, placed) = (entry.key, &entry.field);
-    let value = if narrowed.contains(&field) { quote!($(kept(field))) } else { typed(site, &placed.node, true) };
-    nullable(placed, value)
-}
-
-fn nullable(field: &Field<'_>, value: js::Tokens) -> js::Tokens { if field.nullable { quote!($value | null) } else { value } }
 
 // --- [BODIES]
 
-fn named_call(site: Site<'_, '_>, built: &Builder<'_>, word: &str, part: &str) -> js::Tokens { quote!($(js::import(VALUES, "named"))($(quoted(word)), $part, $(caller(site, built)), $(quoted(part)))) }
+fn parent(child: Child<'_>) -> js::Tokens { quote!({ kind: $(quoted(child.builder)), field: $(quoted(child.field)), implied: $(quoted(format!("{}:{}", child.kind, child.implied))) }) }
 
-fn accepts(site: Site<'_, '_>, step: &Accepted<'_, '_>) -> js::Tokens {
-    let Accepted { kinds, rows, builders, words, tags, .. } = step;
-    let listing = |held: &[&str]| quote!([$(for word in held.iter().unique() join (, ) => $(quoted(*word)))]);
-    let uncalled = builders
-        .iter()
-        .unique_by(|uncalled| (uncalled.word, uncalled.module, uncalled.builder.name))
-        .map(|uncalled| quote!([$(builder(site.module, uncalled.module, uncalled.builder.name)), $(quoted(uncalled.word))]));
-    let parts = [
-        (!kinds.is_empty()).then(|| quote!(kinds: $(listing(&kinds.iter().copied().collect::<Vec<_>>())))),
-        rows.then(|| quote!(rows: true)),
-        (!builders.is_empty()).then(|| quote!(builders: [$(for pair in uncalled join (, ) => $pair)])),
-        (!words.is_empty()).then(|| quote!(words: $(listing(words)))),
-        (!tags.is_empty()).then(|| quote!(tags: $(listing(tags)))),
-        step.nested.as_deref().map(|each| quote!(each: $(accepts(site, each)))),
-    ];
-    quote!({ $(for part in parts.into_iter().flatten() join (, ) => $part) })
+fn converted(site: Site<'_, '_>, parameter: &Parameter<'_>, value: js::Tokens) -> js::Tokens {
+    let import = |item: &'static str| js::import(VALUES, item);
+    match site.read.conversion(&parameter.node) {
+        None => value,
+        Some(Conversion::Children(child)) => quote!($(import("children"))(id, $(quoted(child.kind)), $(quoted(child.row)), $value)),
+        Some(Conversion::Linked { tag, shape, child }) => quote!($(import("linked"))<$(named(site, shape, shape))>($value, $(quoted(tag)), $(quoted(shape)), $(quoted(child.row)), $(parent(child)))),
+        Some(Conversion::Sole(child)) => quote!($(import("sole"))<$(typed(site, &parameter.node))>($value, $(parent(child)))),
+        Some(Conversion::Copied { tag, dropped }) => quote!($(import("without"))($value.$tag, $(quoted(dropped)))),
+    }
 }
 
 fn body(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&str>) -> js::Tokens {
-    fn changed<'built>(site: Site<'_, '_>, built: &'built Builder<'_>) -> Vec<&'built str> {
-        built
-            .options()
-            .filter(|entry| {
-                let node = &entry.field.node;
-                matches!(node.role, Some(Annotation::Shared { .. }))
-                    || site.read.accepted(node).is_some()
-                    || !site.read.projected_map(node).is_empty()
-                    || built.keyed_by(entry.key).next().is_some()
-                    || built.attach(entry.key).is_some()
-            })
-            .map(|entry| entry.key)
-            .collect()
+    let import = |item: &'static str| js::import(VALUES, item);
+    let form = built.forms.first();
+    let write = |record: js::Tokens, stated: Option<js::Tokens>| {
+        let record = built.tag.map_or_else(|| record.clone(), |tag| quote!({ $(key(tag)): $(&record) }));
+        let printed = form.options().any(|parameter| matches!(parameter.node.role, Some(Annotation::Children { .. }))).then(|| returned(site, built, form));
+        quote!(return $(import("written"))($(quoted(built.kind())), $record$(if let Some(stated) = stated => , $stated))$(if let Some(printed) = printed => $[' ']as $printed);)
+    };
+    if let Some(field) = built.leading() {
+        let owners = built.forms.iter().filter_map(|held| held.owner).unique().map(|owner| named(site, owner, owner));
+        let shared = form.shared().map(|(key, kind)| quote!($(quoted(key)) in given ? { reference: $(address(kind, &format!("given.{key}"))) } : undefined));
+        return quote! {
+            const given = $(import("leading"))<$(for owner in owners join ($[' ']|$[' ']) => $owner)>($(quoted(field)), stated);
+            $(write(quote!(given), shared))
+        };
     }
-
-    fn entry(site: Site<'_, '_>, built: &Builder<'_>, entry: &Parameter<'_>, value: &js::Tokens) -> js::Tokens {
-        let (field, placed) = (entry.key, &entry.field);
-        let projected = match placed.node.role {
-            Some(Annotation::Shared { tag, omit }) => Some(quote!($(js::import(VALUES, "shared"))($value, $(quoted(tag)), $(quoted(omit))))),
-            _ => (!site.read.projected_map(&placed.node).is_empty()).then(|| quote!($(js::import(VALUES, "project"))($value))),
-        };
-        let selected = projected.as_ref().unwrap_or(value);
-        let stepped = site.read.accepted(&placed.node).map(|step| {
-            let accepted = accepts(site, &step);
-            let printed = typed(site, &placed.node, false);
-            quote!($(js::import(VALUES, "refer"))<$printed>($selected, $accepted, $(caller(site, built)), $(quoted(field))))
-        });
-
-        let given = |by: &str| match built.parameters().iter().find(|candidate| candidate.key == by).map(|candidate| candidate.kind) {
-            Some(ParameterKind::Argument) => quote!($by),
-            _ => option(by),
-        };
-        let runs = |paths: &[Vec<Option<&str>>]| quote!([$(for path in paths join (, ) => [$(for step in path join (, ) => $(match step { Some(step) => $(quoted(*step)), None => null }))])]);
-        let keyed = built.keyed_by(field);
-        let through = keyed.fold(stepped.or(projected), |printed, (by, paths)| Some(quote!($(js::import(VALUES, "keyed"))($(printed.unwrap_or_else(|| value.clone())), $(given(by)), $(runs(paths))))));
-        let held = match built.attach(field) {
-            Some(attach) => {
-                let own_naming = built.naming();
-                let item = if own_naming.is_some_and(|naming| naming.part == "key") { "_key" } else { "key" };
-                let own = own_naming.map(|naming| named_call(site, built, naming.word, naming.part));
-                let reference = quote!({ $(key(attach.identity)): $own, $(key(attach.name)): $item });
-                let attached = through.unwrap_or_else(|| value.clone());
-                Some(quote!($(js::import(VALUES, "attach"))($attached, ($item): $(named(site, attach.shape)) => ($reference), $(caller(site, built)), $(quoted(field)))))
-            }
-            None => through,
-        };
-        let held = held.map_or_else(|| value.clone(), |printed| if placed.nullable { quote!($value === null ? null : $printed) } else { printed });
-        if placed.required { quote!($(key(field)): $held) } else { quote!(...($value !== undefined && { $(key(field)): $held })) }
-    }
-
-    match &built.made {
-        Made::Word(word) => quote!(return $(quoted(*word));),
-        Made::Record { tag, fields } => {
-            let arguments = built.arguments().collect::<Vec<_>>();
-            let options = built.options().collect::<Vec<_>>();
-            let changed = changed(site, built);
-            let rest = if changed.is_empty() { "options" } else { "_options" };
-            let positions = changed.iter().copied().zip(0..).collect::<BTreeMap<_, _>>();
-            let declarations = built.declarations().collect::<Vec<_>>();
-            let groups = quote!({ $(for (field, word, _) in &declarations join (, ) => $(key(word)): $(quoted(*field))) });
-            let entries = fields.iter().filter_map(|held| match held.kind {
-                ParameterKind::Declarations { .. } => None,
-                ParameterKind::Name { word, part } => Some(quote!($(key(held.key)): $(named_call(site, built, word, part)))),
-                ParameterKind::Argument => Some(entry(site, built, held, &quote!($(held.key)))),
-                ParameterKind::Option => {
-                    let index = positions.get(held.key)?;
-                    Some(entry(site, built, held, &quote!($(format!("_{index}")))))
-                }
-                ParameterKind::Version => Some(quote!($(key(held.key)): $(js::import(VALUES, "version")))),
-            });
-            let record = quote!({ $(for held in iter::chain(options.first().map(|_| quote!(...$rest)), entries) join (, ) => $held) });
-            let reference = built.attached.first().map(|attach| {
-                let id = built.naming().map(|naming| named_call(site, built, naming.word, naming.part));
-                quote!(, { field: $(quoted(attach.field)), implied: { $(key(attach.identity)): $id, $(key(attach.name)): $(quoted(attach.implied)) } })
-            });
-            let declaration = site.read.singletons.contains(built.shape).then(|| quote!(, $(quoted(built.name))));
-            let written = |object: &js::Tokens| quote!($(js::import(VALUES, "written"))($object$reference$declaration));
-            let tagged = match (tag, arguments.first()) {
-                (Some(Tag { key: tag, said: Some(_) }), Some(argument)) => {
-                    let absent = iter::once(quote!($(argument.key))).chain(options.iter().filter(|_| !argument.field.required).map(|entry| option(entry.key)));
-                    quote!($(for value in absent join ($[' ']&&$[' ']) => $value === undefined) ? $(quoted(*tag)) : $(written(&quote!({ $(key(tag)): $record }))))
-                }
-                (Some(Tag { key: tag, .. }), _) => written(&quote!({ $(key(tag)): $record })),
-                (None, _) => written(&record),
-            };
-            quote! {
-                $(if !declarations.is_empty() {
-                    const options = $(js::import(VALUES, "compose"))<$alias>(declarations, $groups, $(caller(site, built)));
-                })
-                $(if !changed.is_empty() {
-                    const { $(for (index, field) in changed.iter().enumerate() join (, ) => $(key(field)): _$index), ..._options } = options;
-                })
-                return $tagged;
-            }
+    let naming = form.naming();
+    let groups = |single: bool| quote!({ $(for (field, builder, _, _) in form.declarations().filter(|&(.., held)| held == single) join (, ) => $(key(builder)): $(quoted(field))) });
+    let spread = match form.declarations().next() {
+        Some(_) => Some(quote!(...$(import("compose"))<$alias>($(called(site, built)), declarations, $(groups(false)), $(groups(true))))),
+        None => form.options().next().map(|_| quote!(...options)),
+    };
+    let entries = form.parameters.iter().filter_map(|parameter| {
+        let field = parameter.key;
+        let changes = site.read.conversion(&parameter.node).is_some();
+        match parameter.kind {
+            ParameterKind::Version => Some(quote!($(key(field)): $(import("version")))),
+            ParameterKind::Name { .. } if field == "id" => Some(quote!(id)),
+            ParameterKind::Name { .. } => Some(quote!($(key(field)): id)),
+            ParameterKind::Argument if !parameter.required => Some(quote!(...($field !== undefined && { $field }))),
+            ParameterKind::Argument if !changes => Some(quote!($field)),
+            ParameterKind::Argument => Some(quote!($(key(field)): $(converted(site, parameter, quote!($field))))),
+            ParameterKind::Option if changes => Some(quote!(...(options.$field !== undefined && { $field: $(converted(site, parameter, quote!(options.$field))) }))),
+            ParameterKind::Declarations { .. } | ParameterKind::Option => None,
         }
+    });
+    let record = match (spread, entries.collect::<Vec<_>>()) {
+        (None, entries) if entries.is_empty() => quote!({}),
+        (spread, entries) => quote!({ $(for entry in spread.into_iter().chain(entries) join (, ) => $entry) }),
+    };
+    let collections = site.read.collections(form).collect::<Vec<_>>();
+    let stated =
+        [naming.filter(|_| form.member.is_none()).map(|_| quote!(reference: id)), (!collections.is_empty()).then(|| quote!(collections: [$(for field in collections join (, ) => $(quoted(field)))]))];
+    let stated = stated.into_iter().flatten().collect::<Vec<_>>();
+    quote! {
+        $(if let Some((_, kind, part)) = naming => const id = $(address(kind, part)) as const;$['\r'])
+        $(write(record, (!stated.is_empty()).then(|| quote!({ $(for part in stated join (, ) => $part) }))))
     }
 }
 
 // --- [SIGNATURES]
 
-fn documented(built: &Builder<'_>) -> js::Tokens {
-    let arguments = built.arguments().collect::<Vec<_>>();
-    let parameters = arguments.iter().filter_map(|entry| {
-        let parameter = match entry.kind {
-            ParameterKind::Name { part, .. } => part,
-            _ => entry.key,
-        };
-        let lines = lines(&entry.field.node);
-        (!lines.is_empty()).then(|| format!("@param {parameter} {}", lines.join("\n")))
+fn documented(built: &Builder<'_>, form: &Form<'_>) -> js::Tokens {
+    let doc = if built.forms.iter().map(|held| held.owner).all_equal() { built.doc } else { form.doc.or(built.doc) };
+    let described = form.arguments().filter_map(|parameter| {
+        let name = if let ParameterKind::Name { part, .. } = parameter.kind { part } else { parameter.key };
+        parameter.node.doc.map(|text| format!("@param {name} {text}"))
     });
-    let parameters = parameters.collect::<Vec<_>>();
-    let summary = built.doc.iter().flat_map(|text| text.lines());
-    comment(summary.chain(built.doc.and_then(|_| parameters.first()).map(|_| "")).chain(parameters.iter().flat_map(|parameter| parameter.lines())))
+    let described = described.collect::<Vec<_>>();
+    comment(lines(doc).into_iter().chain(doc.and_then(|_| described.first()).map(|_| Cow::Borrowed(""))).chain(described.iter().flat_map(|text| text.lines()).map(Cow::Borrowed)))
 }
 
-fn options_shape(site: Site<'_, '_>, built: &Builder<'_>, options: &[&Parameter<'_>], narrowed: &[&str]) -> Option<(js::Tokens, bool)> {
-    fn field_entry<'field>(site: Site<'_, '_>, entry: &'field Parameter<'field>, narrowed: &[&str]) -> (&'field str, Vec<Cow<'field, str>>, bool, js::Tokens) {
-        let required = entry.field.required;
-        (entry.key, lines(&entry.field.node), required, accepted(site, entry, narrowed))
-    }
-
-    options.first()?;
-    let all_optional = options.iter().all(|entry| !entry.field.required);
-    let built_shape = built.owner.and_then(|owner| {
-        let inherited = options.iter().filter(|entry| !narrowed.contains(&entry.key) && !differs(site.read, &entry.field.node)).map(|entry| entry.key).collect::<BTreeSet<_>>();
-        inherited.first()?;
-        let dropped = built.parameters().iter().map(|entry| entry.key).filter(|field| !inherited.contains(field)).collect::<Vec<_>>();
-        let overrides = options.iter().filter(|entry| !inherited.contains(entry.key)).map(|entry| field_entry(site, entry, narrowed)).collect::<Vec<_>>();
-        let base = if dropped.is_empty() { named(site, owner) } else { omitted(&named(site, owner), dropped) };
-        Some(if overrides.is_empty() { base } else { quote!($base & $(record(overrides))) })
-    });
-    let ty = built_shape.unwrap_or_else(|| record(options.iter().map(|entry| field_entry(site, entry, narrowed))));
-    let names = options.iter().map(|entry| entry.key).collect::<BTreeSet<_>>();
-    let mut exclusive = BTreeSet::new();
-    let mut dependencies = BTreeMap::<_, BTreeSet<_>>::new();
-    for node in site.read.constraints(built) {
-        exclusive.extend(node.exclusive.iter().filter(|fields| fields.is_subset(&names)));
-        for (&field, others) in &node.dependencies {
-            if names.contains(field) && !others.is_empty() && others.iter().all(|&name| names.contains(name)) {
-                dependencies.entry(field).or_default().extend(others.iter().copied());
+fn function(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
+    let (name, first) = (built.name, built.forms.first());
+    let exported = if site.module.provider().is_none() { "export " } else { "" };
+    let children = first.options().filter_map(|parameter| if let Some(Conversion::Children(child)) = site.read.conversion(&parameter.node) { Some(child) } else { None }).collect::<Vec<_>>();
+    let alias = first.declarations().next().map(|_| format!("{}Options", AsUpperCamelCase(name)));
+    let parameters = |form: &Form<'_>, taken: Option<js::Tokens>, defaulted: bool| {
+        let arguments = form.arguments().map(|parameter| match parameter.kind {
+            ParameterKind::Name { part, .. } => quote!($part: string),
+            _ => quote!($(parameter.key)$(if !parameter.required { ? }): $(accepted(site, parameter))),
+        });
+        let optional = form.options().all(|parameter| !parameter.required);
+        let members = form.declarations().map(|(_, _, shape, _)| named(site, shape, shape)).collect::<Vec<_>>();
+        let rest = match (members.as_slice(), taken) {
+            ([], None) => None,
+            ([], Some(taken)) if optional && defaulted => Some(quote!(options: $taken = {})),
+            ([], Some(taken)) => Some(quote!(options$(if optional { ? }): $taken)),
+            (members, taken) => {
+                let items = quote!(($(for member in members join ($[' ']|$[' ']) => $member))[]);
+                Some(quote!(...declarations: $(&items)$(if let Some(taken) = taken => $[' ']| [...$items, options: $taken])))
             }
-        }
-    }
-    let forbidden = exclusive.into_iter().map(|fields| {
-        let alternatives = fields.iter().map(|&field| quote!({ readonly $(key(field))?: never }));
-        quote!($[' ']& ($(for alternative in alternatives join ($[' ']|$[' ']) => $alternative)))
-    });
-    let required = dependencies
-        .into_iter()
-        .map(|(field, required)| quote!($[' ']& ({ readonly $(key(field))?: never } | Required<Pick<$(&ty), $(for dependency in required join ($[' ']|$[' ']) => $(quoted(dependency)))>>)));
-    let constraints = forbidden.chain(required).collect::<Vec<_>>();
-    Some((quote!($ty$(for constraint in constraints => $constraint)), all_optional))
-}
-
-fn options_argument<'description>(built: &Builder<'description>) -> Option<&'description str> {
-    let last = built.arguments().last()?;
-    let ordered = built.arguments().all(|earlier| earlier.field.required || earlier.key == last.key);
-    (built.options().next().is_some() && !last.field.required && matches!(last.field.node.shape, SchemaType::String) && ordered).then_some(last.key)
-}
-
-fn function(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&str>) -> js::Tokens {
-    fn worded_unit(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&str>, unit: (&str, Option<&str>), entry: &Parameter<'_>) -> js::Tokens {
-        let (argument, placed) = (entry.key, &entry.field);
-        let (name, (tag, said)) = (built.name, unit);
-        let exported = if site.module.provider().is_none() { "export " } else { "" };
-        let options = built.options().collect::<Vec<_>>();
-        let (returns, documented, value, tagged) = (returns(site, built), documented(built), body(site, built, alias), quote!($(quoted(tag))));
-        let ty = accepted(site, entry, &[]);
-        let shape = options_shape(site, built, &options, &[]).map(|(taken, _)| taken);
-        let declared = shape.as_ref().zip(alias).map(|(taken, alias_name)| quote!(type $alias_name = $taken;));
-        let taken = alias.filter(|_| shape.is_some()).map_or_else(|| shape.clone(), |alias_name| Some(quote!($alias_name)));
-        let named_options = taken.as_ref().map(|options_ty| match site.read.exclusive(built, argument) {
-            Some(field) => quote!($options_ty & { readonly $(key(field))?: never }),
-            None => quote!($options_ty),
-        });
-        let (dependent, independent): (Vec<_>, Vec<_>) =
-            options.iter().map(|setting| setting.key).partition_map(|field| if site.read.requires_argument(built, field, argument) { Either::Left(field) } else { Either::Right(field) });
-        let options_only = taken.as_ref().filter(|_| !placed.required).map(|options_ty| match dependent.as_slice() {
-            [] => options_ty.clone(),
-            fields => quote!($options_ty & { $(for &field in fields => readonly $(key(field))?: never;) }),
-        });
-        let alone = options_only.as_ref().filter(|_| !independent.is_empty()).map(|options_ty| {
-            let clauses = independent.iter().map(|&field| quote!(Required<Pick<$(taken.as_ref()), $(quoted(field))>>));
-            let present = if independent.len() == 1 { quote!($(for clause in clauses => $clause)) } else { quote!(($(for clause in clauses join ($[' ']|$[' ']) => $clause))) };
-            quote!($(exported)function $name(options: $options_ty & $present): $(&returns);)
-        });
-        let widened = options_only.as_ref().map(|options_ty| quote!($(exported)function $name(options: $options_ty): $(&tagged) | $(&returns);));
-        let rebound = options_only.map(|_| quote!(if (typeof $argument === "object"$(if placed.nullable => $[' ']&& $argument !== null)) [$argument, options] = [undefined, $argument];));
-        let inner = built.form.as_ref().and_then(|node| node.shape.record()).and_then(|entries| entries.get(tag));
-        let narrow = inner.filter(|_| !placed.required).map(|field| typed(site, &field.node, false));
-        let filled = narrow.map_or_else(|| returns.clone(), |held| quote!({ readonly $(key(tag)): $(picked(&held, [argument])) }));
+        };
+        arguments.chain(rest).collect::<Vec<_>>()
+    };
+    let aliased = |form: &Form<'_>| options(site, form, &[]).map(|stated| alias.as_ref().map_or(stated, |alias| quote!($alias)));
+    let signatures = built.forms.iter().map(|form| {
         quote! {
-            $(if let Some(declared) = declared => $declared$['\n'])
-            $(comment(said.iter().flat_map(|text| text.lines())))
-            $(exported)function $name(): $(&tagged);
-            $(&documented)
-            $(exported)function $name($argument: $(&ty)$(if let Some(options_ty) = &named_options { , options?: $options_ty })): $filled;
-            $alone
-            $widened
-            $(exported)function $name($argument?: $(&ty)$(if let Some(options_ty) = &taken { $(if !placed.required { $[' ']| $options_ty }), options: $options_ty = {} })): $(&tagged) | $(&returns) {
-                $rebound
-                $value
-            }
+            $(documented(built, form))
+            $(exported)function $name($(for parameter in parameters(form, aliased(form), false) join (, ) => $parameter)): $(returned(site, built, form));
         }
-    }
-
-    fn structured(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&str>) -> js::Tokens {
-        let arguments = built.arguments().collect::<Vec<_>>();
-        let options = built.options().collect::<Vec<_>>();
-        let name = built.name;
-        let exported = if site.module.provider().is_none() { "export " } else { "" };
-        let documented = documented(built);
-        let value = body(site, built, alias);
-        let returns = returns(site, built);
-        let attached = built
-            .attached
-            .iter()
-            .filter_map(|attach| {
-                let field = arguments.iter().chain(&options).find(|entry| entry.key == attach.field)?;
-                Some((attach, field.field.required))
-            })
-            .collect::<Vec<_>>();
-        let attached_fields = attached.iter().map(|(attach, _)| attach.field).collect::<Vec<_>>();
-        let generic = attached.iter().sorted_by_key(|(_, required)| !required).map(|(attach, required)| {
-            let parameter = kept(attach.field);
-            let constraint = quote!(Readonly<Record<string, $(named(site, attach.row))>>);
-            quote!($parameter extends $constraint$(if !required => $[' ']| undefined = undefined))
-        });
-        let generic = quote!($(if !attached.is_empty() => <$(for parameter in generic join (, ) => $parameter)>));
-        let narrowed_options = (!attached_fields.is_empty()).then(|| options_shape(site, built, &options, &attached_fields)).flatten();
-        let base_options = options_shape(site, built, &options, &[]);
-        let rebound = options_argument(built);
-        let declarations = built.declarations().map(|(_, _, shape)| named(site, shape)).collect::<Vec<_>>();
-        let declared = alias.and_then(|option_name| base_options.as_ref().map(|(ty, _)| quote!(type $option_name = $ty;)));
-        let base = base_options.map(|(ty, optional)| (alias.map_or(ty, |option_name| quote!($option_name)), optional));
-        let parameters = |narrowed: &[&str], skip: Option<&str>, widen: bool| {
-            let record = if narrowed.is_empty() { base.as_ref() } else { narrowed_options.as_ref() };
-            arguments
-                .iter()
-                .filter(|entry| skip != Some(entry.key))
-                .map(|entry| match entry.kind {
-                    ParameterKind::Name { part, .. } => quote!($part: string),
-                    _ => {
-                        let ty = accepted(site, entry, narrowed);
-                        let alternate = record.filter(|_| widen && rebound == Some(entry.key)).map(|(options_type, _)| quote!($[' ']| $options_type));
-                        match (entry.field.required, record.is_some_and(|(_, optional)| !optional), widen) {
-                            (false, true, _) => quote!($(entry.key): $ty$alternate | undefined),
-                            _ => quote!($(entry.key)$(if !entry.field.required { ? }): $ty$alternate),
-                        }
-                    }
-                })
-                .chain(record.map(|(ty, optional)| match (*optional, widen, skip) {
-                    _ if !declarations.is_empty() => {
-                        let members = quote!(($(for declaration in &declarations join ($[' ']|$[' ']) => $declaration))[]);
-                        quote!(...declarations: $(&members) | [...$members, options: $ty])
-                    }
-                    (true, true, _) => quote!(options: $ty = {}),
-                    (true, false, None) => quote!(options?: $ty),
-                    _ => quote!(options: $ty),
-                }))
-                .collect::<Vec<_>>()
-        };
-        let precise = match attached_fields.as_slice() {
-            [] => returns.clone(),
-            _ => {
-                let original = omitted(&returns, attached_fields.iter().copied());
-                let fields = attached.iter().map(|(attach, required)| {
-                    let parameter = kept(attach.field);
-                    let field = quoted(attach.field);
-                    let rows = quote!(import($(quoted(VALUES))).Attached<$(&parameter), $(named(site, attach.shape))>);
-                    let taken = quote!({ readonly $(key(attach.field)): $rows });
-                    if *required { taken } else { quote!(($parameter extends Readonly<Record<string, object>> ? $taken : Pick<$(&returns), $field>)) }
-                });
-                let target = attached.first().map(|(attach, _)| named(site, attach.shape));
-                quote!($original$(for attachment in fields => $[' ']& $attachment) & { readonly [$(js::import(VALUES, "reference"))]: $target })
-            }
-        };
-        let declaration = (!attached.is_empty()).then(|| format!("{}Declaration", built.shape));
-        let result = match &declaration {
-            Some(declaration) => quote!($declaration<$(for field in &attached_fields join (, ) => $(kept(field)))>),
-            None => precise.clone(),
-        };
-        let narrowed_parameters = parameters(&attached_fields, None, false);
-        let rebound_signature = rebound.map(|rebound| {
-            let parameters = parameters(&attached_fields, Some(rebound), false);
-            quote!($(exported)function $name$(&generic)($(for parameter in parameters join (, ) => $parameter)): $(&precise);)
-        });
-        let signature = (!attached.is_empty() || rebound.is_some()).then(|| {
-            quote!(
-                $(exported)function $name$(&generic)($(for parameter in narrowed_parameters join (, ) => $parameter)): $result;
-            )
-        });
-        let taken = parameters(&[], None, true);
-        let rebinding = rebound.map(|argument| {
-            let nullable = arguments.last().is_some_and(|entry| entry.field.nullable);
-            quote!(if (typeof $argument === "object"$(if nullable => $[' ']&& $argument !== null)) [$argument, options] = [undefined, $argument];)
-        });
+    });
+    let fields = children.iter().map(|child| child.field).collect::<Vec<_>>();
+    let rows = |typed: &dyn Fn(&Child<'_>) -> js::Tokens| quote!($(options(site, first, &fields)) & { $(for child in &children join ($[' ']) => readonly $(child.field)?: $(typed(child));) });
+    let row = |child: &Child<'_>| quote!({ readonly [key: string]: $(named(site, child.row, child.row)) });
+    let attached = children.first().map(|_| {
+        let generic = |child: &Child<'_>| quote!($(AsUpperCamelCase(child.field).to_string()));
+        let printed = |child: &Child<'_>| quote!({ readonly [Key in keyof $(generic(child))]: $(named(site, child.row, &handle(child.row))) });
+        let generics = quote!($(for child in &children join (, ) => const $(generic(child)) extends $(row(child)) = Record<never, never>));
+        let replaced = quote!($(for field in &fields join ($[' ']|$[' ']) => $(quoted(*field))));
+        let result = quote!(Omit<$(returned(site, built, first)), $replaced> & { $(for child in &children join ($[' ']) => readonly $(child.field): $(printed(child));) });
         quote! {
-            $(if let Some(declared) = declared => $declared$['\n'])
-            $(if let Some(declaration) = declaration => export type $declaration$generic = $precise;$['\n'])
-            $documented
-            $signature
-            $rebound_signature
-            $(exported)function $name($(for parameter in taken join (, ) => $parameter)): $returns {
-                $rebinding
-                $value
+            $(documented(built, first))
+            $(exported)function $name<$generics>($(for parameter in parameters(first, Some(rows(&generic)), false) join (, ) => $parameter)): $result;
+        }
+    });
+    let implemented = |taken: Vec<js::Tokens>, result: js::Tokens| {
+        quote! {
+            $(exported)function $name($(for parameter in taken join (, ) => $parameter)): $result {
+                $(body(site, built, alias.as_deref()))
             }
         }
-    }
-
-    let arguments = built.arguments().collect::<Vec<_>>();
-    match (built.said(), arguments.first()) {
-        (Some(unit), Some(argument)) => worded_unit(site, built, alias, unit, argument),
-        (Some(_) | None, _) => structured(site, built, alias),
+    };
+    let every = || {
+        let results = built.forms.iter().map(|form| returned(site, built, form)).unique_by(|tokens| tokens.to_string().unwrap_or_default());
+        quote!($(for result in results join ($[' ']|$[' ']) => $result))
+    };
+    let declared = alias.as_ref().zip(options(site, first, &[])).map(|(alias, stated)| quote!(export type $alias = $stated;));
+    quote! {
+        $(if let Some(declared) = declared => $declared$['\n'])
+        $(match (built.leading(), attached) {
+            (Some(_), _) => {
+                $(for signature in signatures => $signature$['\r'])
+                $(implemented(vec![quote!(...stated: unknown[])], every()))
+            }
+            (None, Some(attached)) => {
+                $attached
+                $(implemented(parameters(first, Some(rows(&row)), true), returned(site, built, first)))
+            }
+            (None, None) => {
+                $(documented(built, first))
+                $(implemented(parameters(first, aliased(first), true), returned(site, built, first)))
+            }
+        })
     }
 }

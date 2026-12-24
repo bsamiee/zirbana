@@ -32,6 +32,7 @@
 - Return `impl Trait` when callers rely on the declared bounds. Use a named associated type when callers need to constrain the result themselves
 - Use `use<…>` to limit captures in an opaque return. Use a lifetime-indexed associated type when the return borrows reusable receiver storage
 - Use `AsyncFnOnce`, `AsyncFnMut` or `AsyncFn` when the call's future borrows arguments or captures. Select the trait by call pattern
+- Box the future of a large operation at its entry point. Each package that awaits an `async fn` compiles its body and everything it awaits
 - State whether method futures support spawning across threads
 - Require `Send` in the method's return contract or use return type notation to constrain the future at the caller
 

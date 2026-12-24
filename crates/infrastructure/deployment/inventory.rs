@@ -13,17 +13,17 @@ use secrecy::ExposeSecret;
 use serde::Serialize;
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
-use zirbana::hosting::{HostedService, ServiceKind};
-use zirbana::machine::{ExistingPolicy, Server};
+use zirbana::hosting::{HostedService, Replicas, ServiceKind};
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::project::Document;
+use zirbana::reference::{Address, Origin};
 use zirbana_accounts::{Observation, Refusal};
 use zirbana_compute::machines;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::Bucket;
-use zirbana_placement::placement::{Candidates, Placement, Replicas};
+use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, hosted_service};
 use zirbana_state::journal::OperationTarget;
 
@@ -40,7 +40,7 @@ use crate::remote::server::Access;
 pub struct Inventory {
     pub machines: BTreeMap<Name, Machine>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub assets: Vec<(zirbana::machine::AssetKey, Option<Observation<AssetDetails>>)>,
+    pub assets: Vec<(Address, Option<Observation<AssetDetails>>)>,
     pub databases: BTreeMap<Name, offers::Offer>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) managed: BTreeMap<Name, crate::hosted::Change>,
@@ -161,14 +161,14 @@ impl fmt::Display for Inventory {
         })?;
         self.platforms.iter().try_for_each(|(image, arches)| writeln!(f, "{image} runs on Linux {}", arches.iter().format(", ")))?;
         self.networks.iter().try_for_each(|network| {
-            writeln!(f, "declared network {}: {}", network.name, network.blocks.iter().format(", "))?;
+            writeln!(f, "declared network {}: {}", network.id.name(), network.blocks.iter().format(", "))?;
             network.subnets.iter().try_for_each(|subnet| {
                 writeln!(f, "  {}: {}", subnet.cidr, subnet.machines.iter().format(", "))?;
                 subnet.routes.iter().try_for_each(|route| writeln!(f, "    {} via {}", route.to, route.via))
             })?;
-            let observed = self.connectivity.get(&network.name);
+            let observed = self.connectivity.get(network.id.name());
             observed.into_iter().flat_map(|observed| &observed.changes).try_for_each(|(key, action)| writeln!(f, "  {action} {key}"))?;
-            observed.and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.name))
+            observed.and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.id.name()))
         })?;
         self.zones.iter().try_for_each(|zone| writeln!(f, "zone {}", zone.observed))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
@@ -195,7 +195,7 @@ pub(crate) async fn access_inputs(document: &Document, named: &Environment, host
 }
 
 pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted: BTreeSet<(Secret, Subject)>, host: &Host) -> (Secrets, Vec<String>, bool) {
-    let managed = matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject));
+    let managed = matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {}));
     let (project, config) = (&document.backend, named.secret_configuration());
     let empty = || Secrets::default();
     let mut missing = Vec::new();
@@ -235,7 +235,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     bound: NonZero<usize>,
     missing: Vec<String>,
 ) -> Inventory {
-    let skips_catalog = |machine: &zirbana::machine::Machine| matches!(machine.server, Some(Server::Existing { policy: ExistingPolicy::Observe | ExistingPolicy::Adopt, .. }));
+    let skips_catalog = |machine: &zirbana::machine::Machine| matches!(machine.origin, Origin::Existing(_));
     let requests = named.machines.iter().filter(|machine| !skips_catalog(machine)).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
     let at = Timestamp::now();
     let capacities = stream::iter(requests).map(async |capacity| (capacity, accounts.offering(capacity, at).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
@@ -362,7 +362,7 @@ impl Inventory {
                                 project,
                                 useful.map(|run| {
                                     let copies = match run.on.replicas {
-                                        Replicas::Every => NonZero::<usize>::MIN,
+                                        Replicas::Each => NonZero::<usize>::MIN,
                                         Replicas::Count(count) => NonZero::<usize>::from(count),
                                     };
                                     (run, copies)
@@ -410,7 +410,7 @@ impl Inventory {
 
     pub(crate) fn excludes_operators(&self) -> bool {
         self.networks.iter().any(|network| {
-            let access = self.connectivity.get(&network.name).and_then(|observed| observed.internet_access.as_ref());
+            let access = self.connectivity.get(network.id.name()).and_then(|observed| observed.internet_access.as_ref());
             let mut members = network.subnets.iter().flat_map(|subnet| &subnet.machines).filter_map(|id| self.machines.get(id.name()));
             access.is_some_and(|access| !access.admits_operators()) && members.any(|machine| machine.server.is_some() && machine.provision.is_none() && machine.host.is_none())
         })

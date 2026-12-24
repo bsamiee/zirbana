@@ -9,7 +9,7 @@ mod providers;
 use core::assert_matches;
 
 use rstest::rstest;
-use serde_json::{Value, json};
+use serde_json::json;
 use zirbana::diagnostics::{SourceMap, SourcePosition};
 use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError, Version};
@@ -37,8 +37,8 @@ fn smallest_document_decodes_to_its_release_and_backend_name(#[case] text: &str)
 fn missing_delivery_targets_and_shared_storage_retain_their_related_sites() -> Result<(), Box<dyn core::error::Error>> {
     let text = r#"{
         "schema":"<version>", "backend":"studio",
-        "state":{"s3.compatible":{"bucket":"shared","endpoint":"https://storage.example.com","region":"west","credential":"STATE"}},
-        "environments":[{"id":"environment:archive","backup":{"s3.compatible":{"bucket":"shared","endpoint":"https://storage.example.com/","region":"west","credential":"ARCHIVE"}}}],
+        "state":{"s3Compatible":{"bucket":"shared","endpoint":"https://storage.example.com","region":"west","credential":"STATE"}},
+        "environments":[{"id":"environment:archive","backup":{"store":{"s3Compatible":{"bucket":"shared","endpoint":"https://storage.example.com/","region":"west","credential":"ARCHIVE"}}}}],
         "delivery":{"github.delivery":{"production":"environment:missing","preview":{"environment":"environment:missing","lifetime":"PT24H"}}}
     }"#;
     let Err(DocumentError::Rules { document, refusals }) = project(text) else { return Err("expected delivery and storage refusals".into()) };
@@ -46,7 +46,7 @@ fn missing_delivery_targets_and_shared_storage_retain_their_related_sites() -> R
         br#"[
         [[],"backend.ts",1],
         [["state"],"backend.ts",2],
-        [["environments",0,"backup"],"backend.ts",3],
+        [["environments",0,"backup","store"],"backend.ts",3],
         [["delivery","github.delivery","production"],"backend.ts",4],
         [["delivery","github.delivery","preview","environment"],"backend.ts",5]
     ]"#,
@@ -112,8 +112,6 @@ fn refused_value_prints_its_path_and_its_refusal(#[case] text: &str, #[case] pat
 #[case::missing_schema(r#"{"backend":"tools"}"#, ".", "missing field `schema`")]
 #[case::missing_backend(r#"{"schema":"<version>"}"#, ".", "missing field `backend`")]
 #[case::input_after_the_document(r#"{"schema":"<version>","backend":"tools"} 1"#, ".", "trailing characters")]
-#[case::document_as_a_list(r#"["<version>","tools"]"#, ".", "invalid type: sequence")]
-#[case::local_as_a_list(r#"{"schema":"<version>","backend":"tools","local":[null,[],[]]}"#, "local", "invalid type: sequence")]
 #[case::network_word_as_a_record(r#"{"schema":"<version>","backend":"tools","network":{"tailscale.tailnet":null}}"#, "network.tailscale.tailnet", "invalid type: null")]
 fn refused_document_names_the_path_and_cause(#[case] document: &str, #[case] path: &str, #[case] reason: &str) { assert_refused_at(document, path, reason); }
 
@@ -121,21 +119,14 @@ fn refused_document_names_the_path_and_cause(#[case] document: &str, #[case] pat
 fn schema_preserves_app_local_references_for_declaration_hosts() {
     let schema = Document::schema();
     let shape = schema.as_value();
-    let binding = json!({"key":{"field":"resources","tag":"postgres"}});
     let roles = [
         ("/properties/schema/x-builder", json!("version")),
-        ("/$defs/App/properties/processes/x-builder", json!({"attach":{"reference":"ProcessReference","implied":"web"}})),
-        ("/$defs/Once/oneOf/1/oneOf/0/properties/seed/properties/database/x-builder", binding.clone()),
-        ("/$defs/Stream/properties/from/x-builder", binding),
+        ("/$defs/App/properties/processes/x-builder", json!({"children":{"kind":"process","implied":"web"}})),
+        ("/$defs/Stream/properties/from/x-builder", json!({"key":"postgres"})),
+        ("/$defs/NamedQueue/properties/name/x-builder", json!({"named":"queue"})),
+        ("/$defs/ProcessReference/x-builder", json!({"reference":["process"]})),
     ];
     assert_eq!(roles.iter().map(|(path, _)| (path, shape.pointer(path))).collect::<Vec<_>>(), roles.iter().map(|(path, role)| (path, Some(role))).collect::<Vec<_>>());
-    let required = shape.pointer("/$defs/ProcessReference/required").and_then(Value::as_array).map(|fields| {
-        let mut names = fields.iter().map(Value::as_str).collect::<Vec<_>>();
-        names.sort_unstable();
-        names
-    });
-    assert_eq!(required, Some(vec![Some("app"), Some("process")]));
-    assert_eq!(shape.pointer("/$defs/ProcessReference/additionalProperties"), Some(&json!(false)));
 }
 
 #[test]
@@ -149,7 +140,7 @@ fn semantic_refusal_keeps_the_declaration_and_locates_independent_causes() -> Re
                 {"id":"daemon:sync","command":["sync"],"after":["daemon:vpn"]},
                 {"id":"daemon:loop","command":["loop"],"after":["daemon:loop"]}]},
         "apps":[{"id":"app:portal","source":{"files":{"folder":"public"}}},{"id":"app:portal","source":{"files":{"folder":"manual"}}},
-                {"id":"app:reader","source":{"node":{"folder":"reader"}},"resources":{"portal":{"app":"app:portal","process":"worker"}}}],
+                {"id":"app:reader","source":{"node":{"path":"reader"}},"resources":{"portal":{ "process": "app:portal/process:worker" }}}],
         "environments":[{"id":"environment:production","apps":["app:portal","app:reader"],"machines":[{"id":"machine:edge","capacity":{"ssh":{"host":"10.0.0.7"}}}]}]}"#;
     let outcome = Document::decode(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes())?.compile();
     let Err(DocumentError::Rules { document, refusals }) = outcome else { return Err("the refused declaration compiled".into()) };

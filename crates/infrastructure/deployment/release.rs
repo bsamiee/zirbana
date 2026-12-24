@@ -10,7 +10,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{Mutex, OnceCell, Semaphore};
-use zirbana::app::process::Once;
+use zirbana::app::process::Trigger;
 use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
@@ -27,7 +27,6 @@ use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, Operatio
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::application::LaunchFailure;
-use crate::application::configuration::plain;
 use crate::application::container::process_name;
 use crate::application::image::{self, BuildInput, Runnable};
 use crate::host::Host;
@@ -208,9 +207,8 @@ impl<'definition> Release<'definition> {
                 Some(artifact) => Ok(artifact),
                 None => {
                     let _building = OptionFuture::from(builders.get(machine.name()).map(Semaphore::acquire)).await.transpose().map_err(io::Error::other)?;
-                    let settings = plain(app, Some(self.environment));
                     let project = crate::ownership::project(&self.document.backend, self.environment.id.name());
-                    let image = Box::pin(image::image((builder, platform_host), host, (&self.document.backend, &project), app, self.input.as_ref(), &settings, (Some(images), bound))).await?;
+                    let image = Box::pin(image::image((builder, platform_host), host, (&self.document.backend, &project), app, self.input.as_ref(), (Some(images), bound))).await?;
                     match recorded_digest.as_ref() {
                         Some(digest) if digest != &image.reference.digest => Err(DockerError::ImageChanged { image: app.id.to_string(), digest: digest.clone() }.into()),
                         _ => Ok((builder, image)),
@@ -280,9 +278,9 @@ pub(crate) async fn capture(document: &Document, host: &Host, runs: &[Run], boun
 
 fn reusable_seed(state: &Snapshot<Deployed>, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {
     resumed
-        && runs
-            .iter()
-            .any(|run| run.process.app == *app && run.process.process == *process && matches!(run.once, Once::Seed { .. }) && entry.machine().is_some_and(|machine| run.on.keys().next().0 == machine))
+        && runs.iter().any(|run| {
+            run.process.app == *app && run.process.process == *process && matches!(run.trigger, Trigger::Seed(_)) && entry.machine().is_some_and(|machine| run.on.keys().next().0 == machine)
+        })
         && state.journal().latest_where(&id.target, |other, _| other.action == OperationAction::Run).is_some_and(|(latest, _)| latest == id)
         && state.journal().for_revision(id.revision).try_fold(false, |seeded, (entry_id, _)| match entry_id.target {
             OperationTarget::DatabaseSeed { .. } => Some(true),

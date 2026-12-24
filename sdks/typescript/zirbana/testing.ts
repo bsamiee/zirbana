@@ -1,22 +1,13 @@
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
+import { fixtures, type RelationalDatabase } from '#/database';
 import type { Request } from '#/definition';
 import { Engine } from '#/engine';
 import { held } from '#/values';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-export interface RelationalDatabase {
-    readonly host: string;
-    readonly port: number;
-    readonly user: string;
-    readonly password: string;
-    readonly database: string;
-    readonly url: string;
-    readonly poolUrl: string;
-    readonly readUrl: string;
-    readonly tls: boolean;
-}
+export type { RelationalDatabase } from '#/database';
 
 export type DatabaseRequest = Extract<Request, { readonly postgres: unknown }>;
 
@@ -140,34 +131,6 @@ const allocates = (value: unknown): value is { readonly handle: number; readonly
 const hasValues = (value: unknown): value is Values =>
     held(value) && !Array.isArray(value) && Object.values(value).every((text) => typeof text === 'string');
 
-const relationalDatabase = (values: Values): RelationalDatabase => {
-    const text = (name: string): string => {
-        const value = values[name];
-        if (value === undefined) throw new TypeError(`The engine gave the database no ${name}`);
-        return value;
-    };
-    const port = text('PORT');
-    const tls = text('TLS');
-    const number = Number(port);
-    if (!Number.isInteger(number) || number < 1 || number > 65_535 || String(number) !== port) {
-        throw new TypeError('The engine returned an invalid database port');
-    }
-    if (tls !== 'true' && tls !== 'false') throw new TypeError('The engine returned an invalid database TLS value');
-    const database = {
-        host: text('HOST'),
-        port: number,
-        user: text('USER'),
-        password: text('PASSWORD'),
-        database: text('DATABASE'),
-        url: text('URL'),
-        poolUrl: text('POOL_URL'),
-        readUrl: text('READ_URL'),
-        tls: tls === 'true',
-    };
-    const value = (): RelationalDatabase => ({ ...database, password: '<hidden>', url: '<hidden>', poolUrl: '<hidden>', readUrl: '<hidden>' });
-    return Object.defineProperties(database, { toJSON: { value }, [inspect.custom]: { value } });
-};
-
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 const local = new Engine();
@@ -179,7 +142,7 @@ const sessions = new WeakMap<Engine, Session>();
 export function fixture<Resource extends object>(source: Fixture<Resource>, options?: FixtureOptions): Promise<Resource & AsyncDisposable>;
 export function fixture(source: DatabaseRequest, options?: FixtureOptions): Promise<RelationalDatabase & AsyncDisposable>;
 export async function fixture(source: DatabaseRequest | Fixture<object>, { engine = local, instance }: FixtureOptions = {}): Promise<object> {
-    const { request, read } = 'read' in source ? source : { request: source, read: relationalDatabase };
+    const { request, read } = 'read' in source ? source : { request: source, read: fixtures.database.read };
     const session = sessions.getOrInsertComputed(engine, attach);
     session.users++;
     const leave = (): void => {

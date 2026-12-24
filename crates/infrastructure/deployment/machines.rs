@@ -32,7 +32,6 @@ use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::network::Routes;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::resources::Run;
-use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::services::Instance;
 use zirbana_registry::PinnedImage;
 use zirbana_ssh::forwarding::Forward;
@@ -42,7 +41,7 @@ use zirbana_state::journal::Revision;
 use crate::accounts::{AccountError, Accounts};
 use crate::host::Host;
 use crate::host::paths::{EngineHome, Location};
-use crate::inventory::{demand, overlay_addresses, ssh};
+use crate::inventory::{demand, ssh};
 use crate::record::{Deployed, Record};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
@@ -96,22 +95,7 @@ impl Rollout<'_> {
         }));
         let (observed, peers) = tokio::join!(hosts, overlay);
         let live = observed.iter().filter_map(|(&name, (_, result, _))| Some((name, result.as_ref().ok()?)));
-        let duplicate = demand::overlaps(live.clone());
-        let shared = duplicate.flat_map(|(names, reason)| names.into_iter().map(move |name| (name.clone(), [reason.clone()])));
-        let mut diagnostics = grouped::<_, _, Vec<_>>(shared);
-        let machines = live
-            .clone()
-            .map(|(name, observation)| {
-                let limits = observation.limits();
-                (name.clone(), zirbana_placement::scheduling::Limits { available: limits.available && !diagnostics.contains_key(name), ..limits })
-            })
-            .collect();
-        let addresses = live.filter_map(|(name, observation)| Some((name.clone(), observation.addresses()?))).collect();
-        let verified_overlay = match peers.as_ref() {
-            Some(Ok(peers)) => overlay_addresses(&addresses, peers),
-            Some(Err(_)) | None => BTreeMap::new(),
-        };
-        let evidence = Evidence { machines, addresses, overlay_addresses: verified_overlay, ..Evidence::default() };
+        let (evidence, mut diagnostics) = demand::evidence(live, peers.iter().flatten().flatten());
         let overlay_error = peers.as_ref().and_then(|outcome| outcome.as_ref().err());
         let (routes, accepted) = placement.admit(self.document, self.environment, &evidence);
         match accepted {

@@ -1,276 +1,213 @@
-use core::iter;
 use core::num::NonZero;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
 use microlp::{SolveOptions, TerminationReason};
-use nonempty_collections::NEVec;
-use petgraph::unionfind::UnionFind;
+use nonempty_collections::{IntoIteratorExt, NonEmptyIterator};
+use strum::VariantArray;
 use zirbana::errors::grouped;
-use zirbana::hosting::Move;
-use zirbana::names::Name;
-use zirbana::quantities::Size;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 
-use super::evidence::{Compute, Evidence, Limits, Resource, Workload};
-use super::{Connectivity, Prerequisite};
+use super::evidence::{Compute, Evidence, Limits, Resource};
+use super::solver::Program;
 use crate::PlanError;
-use crate::errors::{PlacementConflict, conflicts};
+use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
-use crate::services::{Instance, InstancePlacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-pub(super) struct Demand {
-    pub(super) workload: Workload,
-    pub(super) copies: usize,
-    pub(super) machines: BTreeMap<Id<{ Kind::Machine }>, RangeInclusive<usize>>,
-    pub(super) compute: Compute,
-    pub(super) disk: u64,
-    pub(super) port: Option<NonZero<u16>>,
-    pub(super) ingress: Option<Id<{ Kind::Machine }>>,
-    pub(super) transfer: Option<Move>,
-    pub(super) proxy: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Demand {
+    pub workload: Address,
+    pub copies: usize,
+    pub machines: BTreeMap<Id<{ Kind::Machine }>, RangeInclusive<usize>>,
+    pub compute: Compute = Compute { .. },
+    pub port: Option<NonZero<u16>> = None,
 }
 
 impl Demand {
-    pub(super) fn demand(&self, resource: Resource) -> u64 {
-        match resource {
-            Resource::Cpu => self.compute.cpus.map_or(0, |count| NonZero::<u64>::from(count).get()),
-            Resource::Memory => self.compute.memory.map_or(0, |Size(bytes)| bytes.get()),
-            Resource::Gpu => self.compute.gpus.map_or(0, |count| NonZero::<u64>::from(count).get()),
-            Resource::Disk => self.disk,
-        }
+    pub(super) fn pinned(workload: Address, machine: &Id<{ Kind::Machine }>) -> Self { Self { workload, copies: 1, machines: BTreeMap::from([(machine.clone(), 1..=1)]), .. } }
+
+    pub(super) fn assigned(self, hosts: impl IntoIterator<Item = (Id<{ Kind::Machine }>, usize)>) -> Self {
+        let machines = hosts.into_iter().map(|(machine, copies)| (machine, copies..=copies)).collect::<BTreeMap<_, _>>();
+        Self { copies: total(machines.values().map(RangeInclusive::end)), machines, ..self }
     }
 
-    fn suitable<'evidence>(&self, machine: &Id<{ Kind::Machine }>, evidence: &'evidence Evidence, paths: &Routes, provisional: bool) -> Result<&'evidence Limits, PlacementConflict> {
-        let (workload, name) = (&self.workload, machine.name());
-        let unsuitable = |reason: String| PlacementConflict::Unsuitable { workload: workload.clone(), machine: name.clone(), reason };
-        let limits = evidence.machines.get(name).ok_or_else(|| unsuitable("its availability is unobserved".to_owned()))?;
-        let retained = match workload {
-            Workload::Instance(instance) => evidence.retained.get(instance).filter(|&retained| retained != name),
-            Workload::Process(_) | Workload::Container(_) | Workload::Daemon(_) => None,
-        };
-        match (&self.ingress, retained) {
-            _ if !limits.available => Err(unsuitable("the machine is unavailable".to_owned())),
-            (Some(ingress), _) if !evidence.machines.get(ingress.name()).is_some_and(|observed| observed.available) || !paths.reachable(ingress, machine, true, evidence, provisional) =>
-                Err(PlacementConflict::Unreachable { workload: workload.clone(), machine: name.clone(), destination: format!("ingress on {}", ingress.name()) }),
-            (_, Some(retained)) =>
-                Err(unsuitable(self.transfer.map_or_else(|| format!("its retained data is on {retained}"), |method| format!("the declared {method} transfer from {retained} is unavailable")))),
-            _ if limits.incompatible.contains(workload) => Err(unsuitable("its runtime is incompatible".to_owned())),
-            _ => Ok(limits),
-        }
-    }
+    pub(super) fn observed(self, evidence: &Evidence) -> Self { Self { compute: self.compute.reserve(evidence.compute.get(&self.workload).copied().unwrap_or_default()), ..self } }
+
+    pub(super) fn hosts(&self) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, usize)> { self.machines.iter().map(|(machine, copies)| (machine, *copies.start())).filter(|(_, copies)| *copies > 0) }
 }
 
-#[derive(Debug)]
-pub(super) struct Proxy {
-    pub(super) instance: Instance<InstancePlacement>,
-    pub(super) demand: Demand,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Prerequisite {
+    pub workload: Address,
+    pub target: Address,
+    pub private: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Workloads {
+    pub requested: BTreeMap<Address, Demand>,
+    pub held: BTreeMap<Address, Demand>,
+    pub prerequisites: BTreeSet<Prerequisite>,
+}
+
+impl Workloads {
+    pub(super) fn get(&self, workload: &Address) -> Option<&Demand> { self.requested.get(workload).or_else(|| self.held.get(workload)) }
+
+    pub(super) fn hosts(&self, workload: &Address) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, usize)> { self.get(workload).into_iter().flat_map(Demand::hosts) }
+
+    pub(super) fn machine(&self, workload: &Address) -> Option<Id<{ Kind::Machine }>> { self.hosts(workload).next().map(|(machine, _)| machine.clone()) }
+
+    pub(super) fn demands(&self) -> impl Iterator<Item = &Demand> { self.requested.values().chain(self.held.values()).filter(|demand| demand.workload.kind() != Kind::Machine) }
+
+    pub(super) fn connections(&self) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Id<{ Kind::Machine }>)> {
+        let ends = self.prerequisites.iter().filter(|edge| edge.private).map(|edge| match edge.target.kind() {
+            Kind::Machine => (&edge.target, &edge.workload),
+            _ => (&edge.workload, &edge.target),
+        });
+        ends.flat_map(|(source, target)| self.hosts(source).cartesian_product(self.hosts(target).collect_vec())).map(|((source, _), (target, _))| (source, target))
+    }
 }
 
 pub(super) struct Eligible<'model> {
-    pub(super) active: BTreeMap<&'model Id<{ Kind::Machine }>, (RangeInclusive<usize>, &'model Limits)>,
+    pub(super) demand: &'model Demand,
+    pub(super) active: BTreeMap<&'model Id<{ Kind::Machine }>, RangeInclusive<usize>>,
     pub(super) omitted: Vec<(bool, PlacementConflict)>,
 }
 
 impl Eligible<'_> {
-    pub(super) fn total(&self) -> usize { self.active.values().map(|(bounds, _)| *bounds.end()).fold(0, usize::saturating_add) }
+    fn total(&self) -> usize { total(self.active.values().map(RangeInclusive::end)) }
 
-    pub(super) fn refusals(&self, needed: usize, workload: &Workload) -> impl Iterator<Item = PlacementConflict> {
-        let available = self.total();
-        let short = available < needed;
-        self.omitted.iter().filter(move |(required, _)| short || *required).map(|(_, reason)| reason.clone()).chain(short.then(|| PlacementConflict::Count {
-            workload: workload.clone(),
-            copies: needed,
-            assigned: available,
-        }))
+    pub(super) fn least(&self, copies: &RangeInclusive<usize>) -> usize { (*copies.start()).max(self.demand.copies.saturating_sub(self.total() - *copies.end())) }
+
+    fn refusals(&self) -> impl Iterator<Item = PlacementConflict> {
+        let (copies, assigned) = (self.demand.copies, self.total());
+        let count = (assigned < copies).then(|| PlacementConflict::Count { workload: self.demand.workload.clone(), copies, assigned });
+        self.omitted.iter().filter(move |(required, _)| *required || assigned < copies).map(|(_, reason)| reason.clone()).chain(count)
+    }
+
+    fn forced(&self) -> Option<Demand> {
+        let hosts = self.active.iter().map(|(&machine, copies)| (machine.clone(), self.least(copies))).filter(|(_, copies)| *copies > 0);
+        let forced = self.demand.clone().assigned(hosts);
+        (forced.copies == self.demand.copies).then_some(forced)
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Model<'model> {
-    pub(super) requests: &'model BTreeMap<Workload, Demand>,
-    pub(super) dependencies: &'model BTreeSet<Prerequisite>,
+    pub(super) workloads: &'model Workloads,
     pub(super) evidence: &'model Evidence,
     pub(super) paths: &'model Routes,
-    pub(super) proxies: &'model BTreeMap<Id<{ Kind::Machine }>, Proxy>,
     pub(super) provisional: bool,
 }
 
 impl<'model> Model<'model> {
-    pub(super) fn disks_pending(&self, machine: &Name, limits: &Limits) -> bool { self.provisional && limits.disk_bytes.is_none() && self.evidence.pending_disk.contains(machine) }
-
-    pub(super) fn reachable(&self, source: &Id<{ Kind::Machine }>, target: &Id<{ Kind::Machine }>, connectivity: Connectivity) -> bool {
-        self.paths.reachable(source, target, connectivity == Connectivity::PrivateRoute, self.evidence, self.provisional)
+    pub(super) fn reachable(&self, source: &Id<{ Kind::Machine }>, target: &Id<{ Kind::Machine }>, private: bool) -> bool {
+        self.paths.reachable(source, target, private, self.evidence, self.provisional)
     }
 
-    pub(super) fn admit<'ids, A>(&self, placed: impl Fn(&Workload) -> A) -> Result<(), PlanError>
-    where A: Iterator<Item = (&'ids Id<{ Kind::Machine }>, usize)> {
-        let hosts = self.requests.values().flat_map(|request| placed(&request.workload).map(move |(machine, copies)| (machine, [(request, copies)])));
-        let mut grouped = grouped::<_, _, Vec<_>>(hosts);
-        for (&machine, assigned) in &mut grouped {
-            if assigned.iter().any(|(request, _)| request.proxy)
-                && let Some(proxy) = self.proxies.get(machine)
-            {
-                assigned.push((&proxy.demand, 1));
-            }
-        }
-        let quotas = self.evidence.quotas.iter().filter_map(|quota| {
-            let assigned = grouped.keys().filter(|id| !self.evidence.allocating.contains(id.name())).filter_map(|id| quota.by_machine.get(id.name())).map(|&charge| u128::from(charge));
-            quota.conflict(assigned.fold(quota.fixed(self.evidence), u128::saturating_add))
-        });
-        let faults = grouped.iter().flat_map(|(machine, assigned)| {
-            let unsuitable = assigned.iter().filter_map(|(request, _)| request.suitable(machine, self.evidence, self.paths, self.provisional).err());
-            let limits = self.evidence.machines.get(machine.name()).into_iter();
-            let exceeded = limits.flat_map(|limits| host_conflicts(machine.name(), limits, self.disks_pending(machine.name(), limits), assigned.iter().copied()));
-            unsuitable.chain(exceeded)
-        });
-        let unreachable = self.dependencies.iter().flat_map(|edge| {
-            let targets = &placed;
-            placed(&edge.workload)
-                .filter(move |(source, _)| !targets(&edge.target).any(|(target, _)| self.reachable(source, target, edge.connectivity)))
-                .map(|(machine, _)| PlacementConflict::Unreachable { workload: edge.workload.clone(), machine: machine.name().clone(), destination: edge.target.to_string() })
-        });
-        conflicts(faults.chain(unreachable).chain(quotas))
+    pub(super) fn neighbors(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Demand, usize)> {
+        self.workloads.held.values().filter_map(move |demand| Some((demand, *demand.machines.get(machine)?.end())))
     }
 
-    fn eligible(&self, request: &Demand, machine: &Id<{ Kind::Machine }>, bounds: &RangeInclusive<usize>) -> Result<(RangeInclusive<usize>, &'model Limits), PlacementConflict> {
-        request.suitable(machine, self.evidence, self.paths, self.provisional).and_then(|limits| {
-            let pending = self.disks_pending(machine.name(), limits);
-            let proxy = self.proxies.get(machine).filter(|_| request.proxy).map(|proxy| &proxy.demand);
-            proxy.map(|proxy| proxy.suitable(machine, self.evidence, self.paths, self.provisional)).transpose()?;
-            let maximum = Resource::requested(pending)
-                .filter_map(|resource| {
-                    let reserved = proxy.map_or(0, |proxy| proxy.demand(resource));
-                    match limits.capacity(resource).unwrap_or_default().checked_sub(reserved) {
-                        Some(available) => available.checked_div(request.demand(resource)),
-                        None => Some(0),
-                    }
-                })
-                .min()
-                .and_then(|value| usize::try_from(value).ok())
-                .map_or(*bounds.end(), |value| value.min(*bounds.end()));
-            let minimum = (*bounds.start()).max(1);
-            if maximum >= minimum {
-                Ok((*bounds.start()..=maximum, limits))
-            } else {
-                Err(host_conflicts(machine.name(), limits, pending, iter::once((request, minimum)).chain(proxy.map(|proxy| (proxy, 1)))).next().unwrap_or_else(|| PlacementConflict::Count {
-                    workload: request.workload.clone(),
-                    copies: request.copies,
-                    assigned: maximum,
-                }))
-            }
-        })
+    pub(super) fn available(&self, machine: &Id<{ Kind::Machine }>, limits: &Limits, resource: Resource) -> Option<u128> {
+        let pending = self.provisional && resource == Resource::Disk && limits.disk_bytes.is_none() && self.evidence.pending_disk.contains(machine.name());
+        (!pending).then(|| u128::from(limits.capacity(resource).unwrap_or_default()).saturating_sub(required(self.neighbors(machine), resource)))
     }
 
-    pub(super) fn solve(&self, mut options: SolveOptions) -> Result<(BTreeMap<Workload, BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>, Option<TerminationReason>), PlanError> {
-        conflicts(self.evidence.quotas.iter().filter_map(|quota| quota.conflict(quota.fixed(self.evidence))))?;
-        let indices = self.requests.keys().enumerate().map(|(index, workload)| (workload, index)).collect::<BTreeMap<_, _>>();
-        let mut groups = UnionFind::new(indices.len());
-        let mut hosts = BTreeMap::new();
-        for (index, request) in self.requests.values().enumerate() {
-            for machine in request.machines.keys() {
-                groups.union(index, *hosts.entry(machine.name()).or_insert(index));
-            }
-        }
-        for edge in self.dependencies {
-            indices.get(&edge.workload).zip(indices.get(&edge.target)).into_iter().for_each(|(&left, &right)| {
-                groups.union(left, right);
+    pub(super) fn overcommitted(&self, placed: impl IntoIterator<Item = (&'model Demand, &'model Id<{ Kind::Machine }>, usize)>) -> Vec<PlacementConflict> {
+        let hosts = grouped::<_, _, Vec<_>>(placed.into_iter().map(|(demand, machine, copies)| (machine, [(demand, copies)])));
+        let quotas = self.evidence.quotas.iter().filter_map(|quota| quota.conflict(quota.required(self.evidence, hosts.keys().map(|machine| machine.name()))));
+        let machines = hosts.iter().filter_map(|(&machine, demands)| Some((machine, self.evidence.machines.get(machine.name())?, demands)));
+        let exceeded = machines.flat_map(|(machine, limits, demands)| {
+            let resources = Resource::VARIANTS.iter().filter_map(|&resource| {
+                let needed = required(demands.iter().copied(), resource);
+                let held = || required(self.neighbors(machine), resource);
+                let short = needed > 0 && self.available(machine, limits, resource).is_some_and(|available| needed > available);
+                short.then(|| PlacementConflict::Capacity { machine: machine.name().clone(), resource, required: needed, held: held(), observed: limits.capacity(resource) })
             });
-        }
-        for quota in &self.evidence.quotas {
-            let mut affected = quota.by_machine.keys().filter(|name| !self.evidence.allocating.contains(*name)).filter_map(|name| hosts.get(name).copied());
-            if let Some(first) = affected.next() {
-                affected.for_each(|other| {
-                    groups.union(first, other);
-                });
-            }
-        }
-        let components = grouped::<_, _, BTreeSet<_>>(indices.iter().map(|(&workload, &index)| (groups.find_mut(index), [workload])));
-        let (placed, refused): (Vec<_>, Vec<_>) = components.into_values().map(|workloads| self.solve_component(&workloads, &mut options)).partition_result();
-        let refused = refused.into_iter().map(|error| match error {
-            PlanError::Conflicts(found) => Ok(found),
-            error => Err(error),
+            let publishing = demands.iter().map(|&(demand, _)| (demand, true)).chain(self.neighbors(machine).map(|(demand, _)| (demand, false)));
+            let ports = grouped::<_, _, Vec<_>>(publishing.filter_map(|(demand, added)| Some((demand.port?, [(&demand.workload, added)]))));
+            let occupied = ports.into_iter().filter(|(_, claims)| claims.len() > 1 && claims.iter().any(|(_, added)| *added));
+            let occupied = occupied.filter_map(|(port, claims)| {
+                Some(PlacementConflict::Port { machine: machine.name().clone(), port, workloads: claims.into_iter().map(|(workload, _)| workload.clone()).try_into_nonempty_iter()?.collect() })
+            });
+            resources.chain(occupied).collect_vec()
         });
-        conflicts(refused.collect::<Result<Vec<_>, _>>()?.into_iter().flatten())?;
-        let termination = placed.iter().find_map(|(_, stop)| *stop);
-        Ok((placed.into_iter().flat_map(|(assignments, _)| assignments).collect(), termination))
+        exceeded.chain(quotas).collect()
     }
 
-    pub(super) fn eligible_component(&self, component: &BTreeSet<&'model Workload>) -> BTreeMap<&'model Workload, Eligible<'model>> {
-        let mut choices = component
-            .iter()
-            .filter_map(|&workload| Some((workload, self.requests.get(workload)?)))
-            .map(|(workload, request)| {
-                let (active, omitted) = request.machines.iter().partition_map(|(machine, bounds)| match self.eligible(request, machine, bounds) {
-                    Ok(bounds) => Either::Left((machine, bounds)),
-                    Err(error) => Either::Right((*bounds.start() > 0, error)),
-                });
-                (workload, Eligible { active, omitted })
-            })
-            .collect::<BTreeMap<_, _>>();
-        loop {
-            let current = &choices;
-            let blocked = self.dependencies.iter().flat_map(|edge| {
-                let sources = current.get(&edge.workload).into_iter().flat_map(|choice| &choice.active);
-                let targets = current.get(&edge.target).into_iter().flat_map(|choice| &choice.active);
-                let forward_targets = targets.clone();
-                let forwards = sources.clone().filter_map(move |(&source, _)| {
-                    (!forward_targets.clone().any(|(&target, _)| self.reachable(source, target, edge.connectivity))).then_some(((&edge.workload, source), [&edge.target]))
-                });
-                let source_copies = self.requests.get(&edge.workload).map_or(0, |request| request.copies);
-                let single_target = self.requests.get(&edge.target).is_some_and(|request| request.copies == 1);
-                let source_total = sources.clone().try_fold(0_usize, |sum, (_, (bounds, _))| sum.checked_add(*bounds.end()));
-                let backwards = targets.clone().filter_map(move |(&target, _)| {
-                    (single_target
-                        && sources.clone().any(|(&source, (bounds, _))| {
-                            (*bounds.start() > 0 || source_total.is_some_and(|total| total - *bounds.end() < source_copies)) && !self.reachable(source, target, edge.connectivity)
-                        }))
-                    .then_some(((&edge.target, target), [&edge.workload]))
-                });
-                forwards.chain(backwards)
-            });
-            let blocked = grouped::<_, _, BTreeSet<_>>(blocked);
-            if blocked.is_empty() {
-                break;
-            }
-            for ((workload, machine), dependencies) in blocked {
-                if let Some(eligible) = choices.get_mut(workload)
-                    && let Some((bounds, _)) = eligible.active.remove(machine)
-                {
-                    eligible.omitted.extend(
-                        dependencies.into_iter().map(|dependency| {
-                            (*bounds.start() > 0, PlacementConflict::Unreachable { workload: workload.clone(), machine: machine.name().clone(), destination: dependency.to_string() })
-                        }),
-                    );
-                }
-            }
-        }
-        choices
+    fn suitable(&self, demand: &Demand, machine: &Id<{ Kind::Machine }>) -> Result<&'model Limits, PlacementConflict> {
+        let (workload, name) = (&demand.workload, machine.name());
+        let limits = self.evidence.machines.get(name);
+        let stored = self.evidence.retained.iter().find(|(instance, stored)| matches!(workload.segments(), [Segment::Instance(held)] if held == *instance) && *stored != name);
+        let reason = match (limits, stored) {
+            (None, _) => "its availability is unobserved".to_owned(),
+            (Some(limits), _) if !limits.available => "the machine is unavailable".to_owned(),
+            (_, Some((_, stored))) => format!("its retained data is on {stored}"),
+            (Some(limits), None) if limits.incompatible.contains(workload) => "its runtime is incompatible".to_owned(),
+            (Some(limits), None) => return Ok(limits),
+        };
+        Err(PlacementConflict::Unsuitable { workload: workload.clone(), machine: name.clone(), reason })
+    }
+
+    fn unreachable(&self, demand: &Demand, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = PlacementConflict> {
+        let conflict = |destination| PlacementConflict::Unreachable { workload: demand.workload.clone(), machine: machine.name().clone(), destination };
+        let edges = self.workloads.prerequisites.iter();
+        let providers = edges.clone().filter(|edge| edge.workload == demand.workload).filter_map(move |edge| match self.workloads.get(&edge.target) {
+            Some(target) => (!target.machines.keys().any(|target| self.reachable(machine, target, edge.private))).then(|| conflict(edge.target.to_string())),
+            None => Some(conflict(format!("{} (not running)", edge.target))),
+        });
+        let callers = edges.filter(|edge| edge.target == demand.workload).filter_map(|edge| Some((edge, self.workloads.held.get(&edge.workload)?))).filter_map(move |(edge, caller)| {
+            let serving = demand.machines.keys().filter(|target| demand.copies > 1 || *target == machine);
+            let isolated = caller.hosts().any(|(source, _)| !serving.clone().any(|target| self.reachable(source, target, edge.private)));
+            isolated.then(|| conflict(edge.workload.to_string()))
+        });
+        providers.chain(callers)
+    }
+
+    pub(super) fn admit(&self) -> Result<(), PlanError> {
+        let placed = self.workloads.requested.values().flat_map(|demand| demand.hosts().map(move |(machine, copies)| (demand, machine, copies))).collect_vec();
+        let unsuitable = placed.iter().filter_map(|(demand, machine, _)| self.suitable(demand, machine).err());
+        let unreachable = placed.iter().flat_map(|(demand, machine, _)| self.unreachable(demand, machine));
+        none(unsuitable.chain(self.overcommitted(placed.iter().copied())).chain(unreachable)).map_err(PlanError::Conflicts)
+    }
+
+    fn eligible(&self, demand: &'model Demand, machine: &'model Id<{ Kind::Machine }>, copies: &RangeInclusive<usize>) -> Result<RangeInclusive<usize>, PlacementConflict> {
+        let limits = self.suitable(demand, machine)?;
+        let fits = Resource::VARIANTS.iter().filter_map(|&resource| self.available(machine, limits, resource)?.checked_div(demand.compute.amount(resource).into()));
+        let most = fits.min().map_or(*copies.end(), |fits| usize::try_from(fits).unwrap_or(usize::MAX).min(*copies.end()));
+        self.unreachable(demand, machine).chain(self.overcommitted([(demand, machine, (*copies.start()).max(1))])).next().map_or_else(|| Ok(*copies.start()..=most), Err)
+    }
+
+    pub(super) fn choice(&self, demand: &'model Demand) -> Eligible<'model> {
+        let (active, omitted) = demand.machines.iter().partition_map(|(machine, copies)| match self.eligible(demand, machine, copies) {
+            Ok(copies) => Either::Left((machine, copies)),
+            Err(conflict) => Either::Right((*copies.start() > 0, conflict)),
+        });
+        Eligible { demand, active, omitted }
+    }
+
+    pub(super) fn solve(&self, options: &mut SolveOptions) -> Result<(Workloads, Option<TerminationReason>), PlanError> {
+        let choices = self.workloads.requested.values().map(|demand| self.choice(demand)).collect_vec();
+        none(choices.iter().flat_map(Eligible::refusals).chain(self.overcommitted([]))).map_err(PlanError::Conflicts)?;
+        let (assigned, termination) = match choices.iter().map(Eligible::forced).collect::<Option<Vec<_>>>() {
+            Some(forced) => (forced, None),
+            None => Program::new(*self, &choices).solve(options)?,
+        };
+        let requested = assigned.into_iter().map(|demand| (demand.workload.clone(), demand)).collect();
+        let workloads = Workloads { requested, ..self.workloads.clone() };
+        Model { workloads: &workloads, ..*self }.admit()?;
+        Ok((workloads, termination))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn host_conflicts<'model>(
-    machine: &'model Name,
-    limits: &'model Limits,
-    pending: bool,
-    assigned: impl Iterator<Item = (&'model Demand, usize)> + Clone + 'model,
-) -> impl Iterator<Item = PlacementConflict> + 'model {
-    let ports = grouped::<_, _, Vec<_>>(assigned.clone().filter_map(|(request, copies)| Some((request.port?, [NonZero::new(copies).map(|_| &request.workload)?]))));
-    let exceeded = Resource::requested(pending).filter_map(move |resource| {
-        let required = assigned.clone().map(|(request, copies)| u128::from(request.demand(resource)) * (copies as u128)).fold(0, u128::saturating_add);
-        let observed = limits.capacity(resource);
-        (required > u128::from(observed.unwrap_or_default())).then(|| PlacementConflict::Capacity { machine: machine.clone(), resource, required, observed })
-    });
-    let occupied = ports.into_iter().filter_map(|(port, workloads)| {
-        let [first, second, tail @ ..] = workloads.as_slice() else { return None };
-        let conflicts = NEVec::from(((**first).clone(), iter::once(*second).chain(tail.iter().copied()).cloned().collect()));
-        Some(PlacementConflict::Port { machine: machine.clone(), port, workloads: conflicts })
-    });
-    exceeded.chain(occupied)
+fn total<'copies>(copies: impl IntoIterator<Item = &'copies usize>) -> usize { copies.into_iter().copied().fold(0, usize::saturating_add) }
+
+fn required<'demand>(placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> u128 {
+    placed.into_iter().map(|(demand, copies)| u128::from(demand.compute.amount(resource)).saturating_mul(copies as u128)).fold(0, u128::saturating_add)
 }

@@ -78,7 +78,7 @@ async fn forward_guest(
         async |_| read().await,
         |found, _| found.is_some(),
         async |_, _| {
-            sysctl::reconcile(&host, &topology.owner(&network.name).simple().to_string(), &settings).await?;
+            sysctl::reconcile(&host, &topology.owner(network.id.name()).simple().to_string(), &settings).await?;
             Ok(submission(None, None))
         },
         async |_| Ok(Progress::Finished),

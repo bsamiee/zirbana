@@ -135,7 +135,14 @@ impl Response {
 
 // --- [REQUESTS]
 
-pub(crate) fn builder() -> ClientBuilder { reqwest::Client::builder().redirect(Policy::none()).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_mins(1)).retry(reqwest::retry::never()) }
+pub(crate) fn builder() -> ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")))
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_mins(1))
+        .retry(reqwest::retry::never())
+}
 
 pub fn client() -> Result<reqwest::Client, ProviderError> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();

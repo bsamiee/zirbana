@@ -1,14 +1,11 @@
 """Values the generated builders return, and the document they serialize into."""
 
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
-import copy
-from dataclasses import dataclass
-from functools import reduce
+from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path, PurePath
 import traceback
-from typing import Any, cast, Protocol
+from typing import Any
 
 # --- [VALUES] ---------------------------------------------------------------------------
 
@@ -19,82 +16,22 @@ _OWN = PurePath(__file__).parent
 type _Position = tuple[tuple[object, ...], str, int]
 
 
-class _Builder(Protocol):
-    __name__: str
+class Written(dict[str, object]):
+    """Record a builder returned, its declaration line, and the reference it prints outside its collection."""
 
-    def __call__(self, *args: Any, **kwargs: Any) -> object: ...
+    __slots__ = ("collections", "kind", "reference", "site")
 
-
-class _Written(dict[str, object]):
-    __slots__ = ("declaration", "site", "target")
-    declaration: str | None
-    site: tuple[str, int] | None
-    target: tuple[str, object] | None
-
-    def __init__(self, record: Mapping[Any, object], /) -> None:
+    def __init__(self, kind: str, record: Mapping[Any, object], /, *, reference: str | None = None, collections: Sequence[str] = ()) -> None:
+        """Copy the record and find the line that wrote it."""
         super().__init__(record)
-        self.declaration = None
-        self.target = None
+        self.kind = kind
+        self.reference = reference
+        self.collections = collections
         frames = ((frame.f_code.co_filename, line) for frame, line in traceback.walk_stack(None))
         self.site = next(((file, line) for file, line in frames if Path(file).is_absolute() and not PurePath(file).is_relative_to(_OWN)), None)
 
 
-class Declared(_Written):
-    """Record a `backend(...)` call returned."""
-
-    __slots__ = ()
-
-
-class Row[R](_Written):
-    """Record of a map field and the reference other builders print for it."""
-
-    __slots__ = ("reference",)
-    reference: R
-
-    def __init__(self, row: Mapping[str, object], reference: R, /) -> None:
-        """Copy `row` and hold its reference."""
-        super().__init__(row)
-        self.reference = reference
-
-    @staticmethod
-    def of[S](row: Mapping[str, object], reference: S, builder: str, field: str, /) -> Row[S]:
-        """Attach a reference to a stated row, refusing any other value."""
-        match row:
-            case Mapping():
-                return Row(row, reference)
-            case _:
-                raise _refused(builder, field, "a row", row)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Accepted:
-    """Values a builder argument takes as a reference."""
-
-    kinds: tuple[str, ...] = ()
-    rows: bool = False
-    builders: tuple[tuple[_Builder, str], ...] = ()
-    words: tuple[str, ...] = ()
-    tags: tuple[str, ...] = ()
-    each: Accepted | None = None
-
-    @property
-    def wanted(self) -> str:
-        """Text a refusal names the accepted values by."""
-        return _listed((
-            *((f"{_listed(self.kinds)} as a builder returned it",) if self.kinds else ()),
-            *(("a row as a builder returned it",) if self.rows else ()),
-            *((f"{_listed(tuple(taken.__name__ for taken, _ in self.builders))} uncalled",) if self.builders else ()),
-            *(f"`{word}`" for word in self.words),
-            *(f"a record under `{tag}` as a builder returned it" for tag in self.tags),
-            *((f"a list, each {self.each.wanted}",) if self.each is not None else ()),
-        ))
-
-
 # --- [OPERATIONS] -----------------------------------------------------------------------
-
-
-def _refused(builder: str, field: str, wanted: str, value: object, /) -> TypeError:
-    return TypeError(f"{builder}(): `{field}` takes {wanted}, and was given {value!r}")
 
 
 def _listed(items: Sequence[str], /) -> str:
@@ -105,159 +42,111 @@ def _listed(items: Sequence[str], /) -> str:
             return "".join(items)
 
 
-def written[V](value: V, kind: type[_Written] = _Written, /, *, target: tuple[str, object] | None = None, declaration: str | None = None) -> V:
-    """Hold the line that wrote a record."""
-    match value:
-        case dict():
-            record = kind(value)
-            record.target = target
-            record.declaration = declaration
-            return cast("V", record)
-        case _:
-            return value
+def written(kind: str, record: Mapping[str, object], /, *, tag: str | None = None, reference: str | None = None, collections: Sequence[str] = ()) -> object:
+    """Return the record of a builder call without the options it left out."""
+    stated = {key: value for key, value in record.items() if value is not None}
+    return Written(kind, stated if tag is None else {tag: stated}, reference=reference, collections=collections)
 
 
-def named(word: str, name: object, builder: str, part: str, /) -> str:
-    """Join a kind and a name into an identity."""
-    if not isinstance(name, str):
-        raise _refused(builder, part, "text", name)
-    return f"{word}:{name}"
-
-
-def compose(declarations: Sequence[object], fields: Mapping[str, str], builder: str, /) -> dict[str, object]:
-    """Group named declarations and keep each unnamed declaration once."""
-    groups = defaultdict[str, list[_Written]](list)
-    singles: dict[str, _Written] = {}
+def compose(builder: str, declarations: Sequence[object], lists: Mapping[str, str], singles: Mapping[str, str], /) -> dict[str, object]:
+    """Group declarations under the field that holds their kind."""
+    fields = {**lists, **singles}
+    groups = defaultdict[str, list[Written]](list)
     for declaration in declarations:
         match declaration:
-            case _Written(declaration=str(kind)) if (field := fields.get(kind)) is not None:
-                if field in singles:
-                    raise TypeError(f"{builder}() takes one {kind} declaration")
-                singles[field] = declaration
-            case {"id": str(identity)} if isinstance(declaration, _Written) and (field := fields.get(identity.partition(":")[0])) is not None:
-                groups[field].append(declaration)
+            case Written(kind=kind) if kind in fields:
+                groups[kind].append(declaration)
             case _:
-                raise _refused(builder, "declarations", _listed(tuple(fields)), declaration)
-    return {**singles, **groups}
+                raise TypeError(f"{builder}() takes {_listed(tuple(fields))} as its builder returns it, and was given {declaration!r}")
+    if (repeated := next((kind for kind in singles if len(groups[kind]) > 1), None)) is not None:
+        raise TypeError(f"{builder}() takes one {repeated}")
+    return {fields[kind]: rows[0] if kind in singles else rows for kind, rows in groups.items() if rows}
 
 
-def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], builder: str, field: str, /) -> frozendict[str, Row[R]]:
-    """Attach to each row the reference its key gives it."""
-    match rows:
-        case Mapping():
-            return frozendict((key, Row.of(row, of(key), builder, f"{field}.{key}")) for key, row in rows.items())
-        case _:
-            raise _refused(builder, field, "a map of rows", rows)
+def children[Handle: Written](parent: str, kind: str, handle: type[Handle], shape: str, rows: Mapping[str, Mapping[str, object]] | None, /) -> dict[str, Handle] | None:
+    """Give each named row the address other builders reference it by."""
+    return None if rows is None else {key: handle(shape, row, reference=f"{parent}/{kind}:{key}") for key, row in rows.items()}
 
 
-def _reference(value: _Written, /) -> object:
+def sole(value: object, kind: str, field: str, implied: str, /) -> object:
+    """Resolve a declaration to its only child, or return any other value unchanged."""
     match value:
-        case Row():
-            return value.reference
-        case _Written(target=(field, implied)):
+        case Written(kind=held) if held == kind:
             match value.get(field):
+                case Mapping() as rows if len(rows) > 1:
+                    raise TypeError(f"{value.reference} has several {field}. Choose {_listed(tuple(map(str, rows)))}")
                 case Mapping() as rows if rows:
-                    match tuple(rows.values()):
-                        case [Row(reference=reference)]:
-                            return reference
-                        case _:
-                            raise TypeError(f"{value['id']} has multiple {field}. Choose {_listed(tuple(map(str, rows)))}")
+                    return next(iter(rows.values()))
                 case _:
-                    return implied
+                    return f"{value.reference}/{implied}"
         case _:
             return value
 
 
-def project[Wire](values: Mapping[str, Wire | Row[Wire]], /) -> Mapping[str, Wire]:
-    """Resolve a selected process or a single-process app to its reference."""
-    return frozendict((key, cast("Wire", _reference(value)) if isinstance(value, _Written) else value) for key, value in values.items())
+def linked(rows: Mapping[str, object] | None, tag: str, shape: str, child: str, parent: tuple[str, str, str], /) -> dict[str, object] | None:
+    """Write a request for each row that references another declaration's child."""
+
+    def link(row: object) -> object:
+        match sole(row, *parent):
+            case str() as target:
+                return written(shape, {tag: target})
+            case Written(kind=held) as target if held == child:
+                return written(shape, {tag: target})
+            case target:
+                return target
+
+    return None if rows is None else {key: link(row) for key, row in rows.items()}
 
 
-def refer(value: object, accepted: Accepted, builder: str, field: str, /) -> object:
-    """Return the reference a value prints, refusing one the argument does not accept."""
-    match value:
-        case [*items] if accepted.each is not None:
-            return tuple(refer(item, accepted.each, builder, field) for item in items)
-        case _Written() if accepted.rows and (isinstance(value, Row) or value.target is not None):
-            return _reference(value)
-        case {"id": str(identity)} if isinstance(value, _Written) and any(identity.startswith(f"{kind}:") for kind in accepted.kinds):
-            return identity
-        case _ if (word := next((word for taken, word in accepted.builders if taken is value), None)) is not None:
-            return word
-        case str() if value in accepted.words:
-            return value
-        case _Written() if any(tag in value for tag in accepted.tags):
-            return value
-        case _:
-            raise _refused(builder, field, accepted.wanted, value)
+def without(value: Mapping[str, object], field: str, /) -> dict[str, object]:
+    """Copy a record without one field."""
+    return {key: item for key, item in value.items() if key != field}
 
 
-def shared[V](value: V, tag: str, omit: str, /) -> V:
-    """Keep the declaration site and shared fields when a reference crosses apps."""
-    if isinstance(value, _Written) and isinstance(fields := value.get(tag), Mapping) and omit in fields:
-        copied = copy.copy(value)
-        copied[tag] = {key: item for key, item in fields.items() if key != omit}
-        return copied
-    return value
+def _printed(value: Written, above: Sequence[Written], /) -> tuple[object, str | None]:
+    if value.reference is not None:
+        return value.reference, None
+    collected = (record.get(name) for record in reversed(above) for name in record.collections)
+    declared = next((rows for rows in collected if isinstance(rows, Mapping) and any(isinstance(row, Written) and row.kind == value.kind for row in rows.values())), None)
+    match None if declared is None else [str(key) for key, row in declared.items() if row is value]:
+        case None:
+            return value, None
+        case [key]:
+            return key, None
+        case []:
+            return value, "a request its app declares under no key"
+        case keys:
+            return value, f"a request its app declares as {' and '.join(keys)}. State one of these keys"
 
 
-def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequence[str | None]], /) -> V:
-    """Replace a value held under one key by that key at each path."""
-    names = defaultdict[int, list[str]](list)
-    for name, kept in (keys or {}).items():
-        names[id(kept)].append(name)
-
-    def at(held: object, path: Sequence[str | None]) -> object:
-        match path:
-            case [] if isinstance(held, _Written):
-                match names[id(held)]:
-                    case [name]:
-                        return name
-                    case []:
-                        raise TypeError("The referenced value must be declared on this app")
-                    case choices:
-                        raise TypeError(f"The referenced value has multiple names on this app. Specify {_listed(choices)}")
-            case _ if not isinstance(held, Mapping):
-                return held
-            case [None, *rest]:
-                return {key: at(item, rest) for key, item in held.items()}
-            case [str(step), *rest] if step in held:
-                copied = copy.copy(held) if isinstance(held, _Written) else dict(held.items())
-                copied[step] = at(copied[step], rest)
-                return copied
-            case _:
-                return held
-
-    return cast("V", reduce(at, paths, value))
-
-
-def serialize(value: object, root: Path, /) -> tuple[object, list[_Position]]:
+def serialize(value: Written, root: Path, /) -> tuple[object, list[_Position]]:
     """Return the JSON document of a value and the written line of each record in it."""
     active: set[int] = set()
     sites: list[_Position] = []
 
-    def walk(node: object, path: tuple[object, ...]) -> object:
-        if isinstance(node, _Written) and node.site is not None:
+    def walk(node: object, path: tuple[object, ...], above: tuple[Written, ...], *, collection: bool = False, member: bool = False) -> object:
+        printed, refusal = _printed(node, above) if isinstance(node, Written) and not member else (node, None)
+        if printed is not node or not isinstance(node, (Mapping, Sequence)) or isinstance(node, (str, bytes)):
+            return printed
+        if (held := "itself" if id(node) in active else refusal) is not None:
+            raise ValueError(f"the value at `{''.join(f'[{step!r}]' for step in path)}` holds {held}")
+        if isinstance(node, Written) and node.site is not None:
             file, line = node.site
             sites.append((path, os.path.relpath(file, root), line))
-        match node:
-            case Mapping() | [*_]:
-                identity = id(node)
-                if identity in active:
-                    raise ValueError(f"the value at `{''.join(f'[{step!r}]' for step in path)}` holds itself")
-                active.add(identity)
-                try:
-                    return (
-                        frozendict((key, walk(item, (*path, key))) for key, item in node.items()) if isinstance(node, Mapping) else tuple(walk(item, (*path, index)) for index, item in enumerate(node))
-                    )
-                finally:
-                    active.remove(identity)
-            case _:
-                return node
+        within, collections = ((*above, node), node.collections) if isinstance(node, Written) else (above, ())
+        active.add(id(node))
+        try:
+            match node:
+                case Mapping():
+                    return {key: walk(item, (*path, key), within, collection=key in collections, member=collection) for key, item in node.items()}
+                case _:
+                    return [walk(item, (*path, index), within, member=collection) for index, item in enumerate(node)]
+        finally:
+            active.remove(id(node))
 
-    return walk(value, ()), sites
+    return walk(value, (), (), member=True), sites
 
 
 # --- [EXPORTS] --------------------------------------------------------------------------
 
-__all__ = ["Accepted", "Declared", "Row", "attach", "compose", "keyed", "named", "project", "refer", "serialize", "written"]
+__all__ = ["Written", "children", "compose", "linked", "serialize", "sole", "without", "written"]

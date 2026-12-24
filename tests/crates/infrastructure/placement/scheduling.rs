@@ -8,18 +8,19 @@ use zirbana::errors::InvalidValue;
 use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::provider::{digitalocean, google};
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::placed;
-use zirbana_placement::scheduling::{Evidence, Limits, Resource, Workload};
+use zirbana_placement::scheduling::{Evidence, Limits, Resource};
+use zirbana_placement::selection::Change;
 use zirbana_placement::services::Hosting;
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
 
 use super::{ONE, app, planned, realized};
-use crate::{Failure, process};
+use crate::Failure;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -33,10 +34,12 @@ const DAEMON: &str = r#","daemons":[{"id":"daemon:sync","command":["sync"]}]"#;
 
 fn document(apps: &str, fields: &str) -> String {
     format!(
-        r#"{{"schema":"<version>","backend":"studio","hosted":["cloudflare.r2","doppler.project"],"apps":[{apps}],
+        r#"{{"schema":"<version>","backend":"studio","hosted":[{{"cloudflare.objectStorage":{{}}}},{{"doppler.project":{{}}}}],"apps":[{apps}],
         "environments":[{{"id":"environment:production"{fields}}}]}}"#
     )
 }
+
+fn at(address: &str) -> Result<Address, InvalidValue> { address.parse() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -45,14 +48,14 @@ fn document(apps: &str, fields: &str) -> String {
 #[test]
 fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
     let apps = [
-        app("portfolio", r#","resources":{"db":{"postgres":{}},"files":{"bucket":{}},"sessions":"cache"},"processes":{"web":{"port":3000},"work":{}}"#),
-        r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"resources":{"db":{"postgres":{}}},"processes":{"work":{}}}"#.to_owned(),
-        r#"{"id":"app:docs","source":{"node":{"folder":"./apps/docs"}},"resources":{"sessions":"kv"},"processes":{"web":{}}}"#.to_owned(),
+        app("portfolio", r#","resources":{"db":{"postgres":{}},"files":{"bucket":{}},"sessions": { "cache": {} }},"processes":{"web":{"port":3000},"work":{}}"#),
+        r#"{"id":"app:resize","source":{"node":{"path":"./apps/resize"}},"resources":{"db":{"postgres":{}}},"processes":{"work":{}}}"#.to_owned(),
+        r#"{"id":"app:docs","source":{"node":{"path":"./apps/docs"}},"resources":{"sessions": { "kv": {} }},"processes":{"web":{}}}"#.to_owned(),
     ];
     let rows = [
-        r#"{"workload":{"app":"app:portfolio","process":"web"}}"#,
-        r#"{"workload":{"app":"app:portfolio","process":"work"},"on":"machine:box"}"#,
-        r#"{"workload":{"app":"app:resize","process":"work"},"on":"machine:web","replicas":2}"#,
+        r#"{"workload":"app:portfolio/process:web","replicas":"each"}"#,
+        r#"{"workload":"app:portfolio/process:work","on":"machine:box"}"#,
+        r#"{"workload":"app:resize/process:work","on":"machine:web","replicas":2}"#,
         r#"{"workload":"container:search","on":"machine:box"}"#,
         r#"{"workload":"daemon:sync","on":"machine:box"}"#,
         r#"{"workload":"instance:main","on":"machine:box"}"#,
@@ -60,7 +63,7 @@ fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
         r#"{"workload":"cache","on":"machine:web"}"#,
     ];
     let instances = r#","instances":[{"service":"postgres","id":"instance:main"},{"service":"postgres","id":"instance:jobs","serves":["app:resize"]}]"#;
-    let network = r#","networks":[{"name":"office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web","machine:box"]}]}]"#;
+    let network = r#","networks":[{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web","machine:box"]}]}]"#;
     let fields = format!(r#"{TWO},"apps":["app:portfolio","app:resize"]{network}{instances}{CONTAINER}{DAEMON},"place":[{}]"#, rows.join(","));
     let definition = decode(&document(&apps.join(","), &fields))?;
     let environment = definition.environments.first().ok_or(Failure::Environment)?;
@@ -68,17 +71,17 @@ fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
     let mut evidence = observed(environment);
     evidence.addresses = BTreeMap::from([(web.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 7).into()])), (storage.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 8).into()]))]);
     let placement = solved(&definition, environment, evidence)?;
-    let got = placement.allocations().map(|allocation| (allocation.workload, allocation.machine.clone(), allocation.copies)).sorted_unstable().collect::<Vec<_>>();
+    let got = placement.allocations().map(|allocation| (allocation.workload.clone(), allocation.machine.clone(), allocation.copies)).sorted_unstable().collect::<Vec<_>>();
     let want = [
-        (Workload::Container("container:search".parse()?), storage.clone(), 1),
-        (Workload::Daemon("daemon:sync".parse()?), storage.clone(), 1),
-        (Workload::Instance(Name::try_new("main")?), storage.clone(), 1),
-        (Workload::Instance(Name::try_new("jobs")?), web.clone(), 1),
-        (Workload::Instance(Name::try_new("cache-app-portfolio-sessions")?), web.clone(), 1),
-        (Workload::Process(process("portfolio", "web")?), web.clone(), 1),
-        (Workload::Process(process("portfolio", "web")?), storage.clone(), 1),
-        (Workload::Process(process("portfolio", "work")?), storage.clone(), 1),
-        (Workload::Process(process("resize", "work")?), web.clone(), 2),
+        (at("container:search")?, storage.clone(), 1),
+        (at("daemon:sync")?, storage.clone(), 1),
+        (at("instance:main")?, storage.clone(), 1),
+        (at("instance:jobs")?, web.clone(), 1),
+        (at("instance:cache-app-portfolio-sessions")?, web.clone(), 1),
+        (at("app:portfolio/process:web")?, web.clone(), 1),
+        (at("app:portfolio/process:web")?, storage.clone(), 1),
+        (at("app:portfolio/process:work")?, storage.clone(), 1),
+        (at("app:resize/process:work")?, web.clone(), 2),
     ];
     assert_eq!(got, want.into_iter().sorted_unstable().collect::<Vec<_>>());
     let hosted = placement
@@ -90,10 +93,10 @@ fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
             Hosting::Machine { .. } => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(hosted, [(ServiceKind::ObjectStorage, &HostedService::CloudflareR2)]);
+    assert_eq!(hosted, [(ServiceKind::ObjectStorage, &HostedService::CloudflareR2 {})]);
     for (source, destination, address) in [(&web, &storage, Ipv4Addr::new(10, 30, 1, 8)), (&storage, &web, Ipv4Addr::new(10, 30, 1, 7))] {
         let paths = placement
-            .paths()
+            .paths
             .between(source, destination)
             .iter()
             .map(|path| (path.network.as_ref().map(Name::as_ref), path.source.to_string(), path.destination.to_string(), path.kind.as_ref(), path.observed));
@@ -113,10 +116,10 @@ fn placement_omits_apps_without_a_target() -> Result<(), Failure> {
 #[case::container_of_no_machine("", CONTAINER, &["`environment:production` machines"])]
 #[case::container_everywhere_would_create_two_copies(
     "",
-    &format!(r#"{TWO}{CONTAINER},"place":[{{"workload":"container:search","on":["machine:web","machine:box"]}}]"#),
+    &format!(r#"{TWO}{CONTAINER},"place":[{{"workload":"container:search","on":["machine:web","machine:box"],"replicas":"each"}}]"#),
     &["`environment:production` place[0].replicas"]
 )]
-#[case::daemon_everywhere_would_create_two_copies("", &format!(r#"{TWO}{DAEMON},"place":[{{"workload":"daemon:sync"}}]"#), &["`environment:production` place[0].replicas"])]
+#[case::daemon_everywhere_would_create_two_copies("", &format!(r#"{TWO}{DAEMON},"place":[{{"workload":"daemon:sync","replicas":"each"}}]"#), &["`environment:production` place[0].replicas"])]
 #[case::instance_of_two_copies_on_one_machine(
     "",
     &format!(r#"{ONE},"instances":[{{"service":"cache","id":"instance:sessions"}}],"place":[{{"workload":"instance:sessions","on":"machine:web","replicas":2}}]"#),
@@ -132,21 +135,21 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
     let fields = format!(r#"{TWO}{CONTAINER},"place":[{{"workload":"container:search","on":["machine:box","machine:web"],"replicas":1}}]"#);
     let definition = decode(&document("", &fields))?;
     let environment = definition.environments.first().ok_or(Failure::Environment)?;
-    let workload = Workload::Container("container:search".parse()?);
+    let workload = at("container:search")?;
     let (box_name, web) = (Name::try_new("box")?, Name::try_new("web")?);
     let mut evidence = observed(environment);
     evidence.machines.get_mut(&box_name).ok_or(Failure::Missing("box evidence"))?.available = false;
     let intent = placed(&definition, environment).map_err(PlanError::Refused)?;
-    let initial = intent.schedule(&definition, environment, evidence.clone())?;
+    let initial = intent.schedule(&definition, environment, Change::default(), evidence.clone());
     let unsuitable = |found: &PlacementConflict, name: &Name| matches!(found, PlacementConflict::Unsuitable { workload: refused, machine, .. } if *refused == workload && machine == name);
-    let eligible = initial.eligibility(&workload).map(|(host, bounds)| (host.name().as_ref(), bounds)).collect::<BTreeMap<_, _>>();
+    let eligible = initial.eligibility(&workload)?.into_iter().map(|(host, bounds)| (host.name().to_string(), bounds)).collect::<BTreeMap<_, _>>();
     assert_matches!((eligible.get("box"), eligible.get("web")), (Some(Err(conflict)), Some(Ok(bounds))) if unsuitable(conflict, &box_name) && *bounds == (0..=1), "{eligible:?}");
     let placement = initial.solve(microlp::SolveOptions::default())?;
-    assert_eq!(placement.allocations().map(|entry| (entry.workload, entry.machine.name(), entry.copies)).collect::<Vec<_>>(), [(workload.clone(), &web, 1)]);
+    assert_eq!(placement.allocations().map(|entry| (entry.workload.clone(), entry.machine.name(), entry.copies)).collect::<Vec<_>>(), [(workload.clone(), &web, 1)]);
 
     evidence.machines.remove(&web);
     assert_matches!(placement.admit(&definition, environment, &evidence).1, Err(PlanError::Conflicts(conflicts)) if matches!(conflicts.as_ref().as_slice(), [only] if unsuitable(only, &web)));
-    let outcome = intent.schedule(&definition, environment, evidence)?.solve(microlp::SolveOptions::default());
+    let outcome = intent.schedule(&definition, environment, Change::default(), evidence).solve(microlp::SolveOptions::default());
     assert_matches!(outcome, Err(PlanError::Conflicts(conflicts)) if matches!(
         conflicts.as_ref().as_slice(),
         [first, second, PlacementConflict::Count { copies: 1, assigned: 0, .. }] if unsuitable(first, &box_name) && unsuitable(second, &web)
@@ -156,10 +159,11 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
 
 #[test]
 fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Result<(), Failure> {
-    let source = app("portfolio", r#","resources":{"db":{"postgres":{}}},"processes":{"web":{"port":3000,"cpus":2},"work":{"once":true,"gpus":1}}"#);
-    let network = r#","networks":[{"name":"office","blocks":["10.20.0.0/16"],"subnets":[{"cidr":"10.20.1.0/24","machines":["machine:web"]},{"cidr":"10.20.2.0/24","machines":["machine:box"]}]}]"#;
-    let rows = r#","place":[{"workload":{"app":"app:portfolio","process":"web"},"on":["machine:web","machine:box"],"replicas":3},
-        {"workload":{"app":"app:portfolio","process":"work"},"on":"machine:box"},{"workload":"postgres","on":"machine:box"}]"#;
+    let source = app("portfolio", r#","resources":{"db":{"postgres":{}}},"processes":{"web":{"port":3000,"cpus":2},"work":{"run": "release","gpus":1}}"#);
+    let network =
+        r#","networks":[{"id":"network:office","blocks":["10.20.0.0/16"],"subnets":[{"cidr":"10.20.1.0/24","machines":["machine:web"]},{"cidr":"10.20.2.0/24","machines":["machine:box"]}]}]"#;
+    let rows = r#","place":[{"workload":"app:portfolio/process:web","on":["machine:web","machine:box"],"replicas":3},
+        {"workload":"app:portfolio/process:work","on":"machine:box"},{"workload":"postgres","on":"machine:box"}]"#;
     let definition = decode(&document(&source, &format!("{TWO}{network}{rows}")))?;
     let environment = definition.environments.first().ok_or(Failure::Environment)?;
     let (web, storage) = (Name::try_new("web")?, Name::try_new("box")?);
@@ -177,14 +181,17 @@ fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Re
     let changed = placement.admit(&definition, environment, &evidence).1;
     assert_matches!(changed, Err(PlanError::Conflicts(conflicts)) if matches!(
         conflicts.as_ref().as_slice(),
-        [PlacementConflict::Capacity { machine: short, resource: Resource::Cpu, required: 2, observed: Some(1) }, PlacementConflict::Unreachable { machine: cut, .. }] if *short == web && *cut == web
+        [
+            PlacementConflict::Capacity { machine: short, resource: Resource::Cpu, required: 2, observed: Some(1), .. },
+            PlacementConflict::Unreachable { machine: cut, .. }
+        ] if *short == web && *cut == web
     ));
 
     evidence.machines.get_mut(&storage).ok_or(Failure::Missing("box evidence"))?.gpus = None;
     let unobserved = solved(&definition, environment, evidence);
     assert_matches!(unobserved, Err(PlanError::Conflicts(conflicts)) if conflicts.iter().any(|conflict| matches!(
         conflict,
-        PlacementConflict::Capacity { machine, resource: Resource::Gpu, required: 1, observed: None } if *machine == storage
+        PlacementConflict::Capacity { machine, resource: Resource::Gpu, required: 1, observed: None, .. } if *machine == storage
     )));
     Ok(())
 }
@@ -192,7 +199,7 @@ fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Re
 // --- [HOSTING]
 
 #[rstest]
-#[case::bucket_uses_the_backend_provider(r#""files":{"bucket":{}}"#, "", ServiceKind::ObjectStorage, || Ok(Hosting::Provider(HostedService::CloudflareR2)))]
+#[case::bucket_uses_the_backend_provider(r#""files":{"bucket":{}}"#, "", ServiceKind::ObjectStorage, || Ok(Hosting::Provider(HostedService::CloudflareR2 {})))]
 #[case::bucket_self_hosted_where_its_row_names_a_machine(
     r#""files":{"bucket":{}}"#,
     r#","place":[{"workload":"bucket","on":"machine:web"}]"#,
@@ -208,7 +215,7 @@ fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Re
         Ok(Hosting::Provider(HostedService::GoogleCloudSql(database)))
     }
 )]
-#[case::redis_database(r#""sessions":"kv""#, r#","selfHosted":["redis"]"#, ServiceKind::KeyValue, || Ok(Hosting::Machine { engine: ServiceEngine::Redis, on: "machine:web".parse()? }))]
+#[case::redis_database(r#""sessions": { "kv": {} }"#, r#","selfHosted":["redis"]"#, ServiceKind::KeyValue, || Ok(Hosting::Machine { engine: ServiceEngine::Redis, on: "machine:web".parse()? }))]
 fn environment_selects_the_host_or_service_engine(
     #[case] resources: &str,
     #[case] fields: &str,
@@ -227,7 +234,9 @@ fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(),
     let source = app("portfolio", r#","resources":{"db":{"postgres":{}},"events":{"stream":{"from":"db"}}}"#);
     let text = document(
         &source,
-        &format!(r#"{ONE},"place":[{{"workload":"postgres","on":"machine:web"}},{{"workload":"stream","on":{{"digitalocean.postgres":{{"region":"fra1","size":"db-s-2vcpu-4gb"}}}}}}]"#),
+        &format!(
+            r#"{ONE},"instances":[{{"service":"stream","id":"instance:events","hosted":{{"digitalocean.postgres":{{"region":"fra1","size":"db-s-2vcpu-4gb"}}}}}}],"place":[{{"workload":"postgres","on":"machine:web"}}]"#
+        ),
     );
     let placement = realized(&text)?;
     let got = placement
@@ -253,17 +262,17 @@ fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(),
 
 #[rstest]
 #[case::environment_providers_for_one_category(
-    &document("", &format!(r#"{ONE},"hosted":["cloudflare.r2",{{"digitalocean.spaces":{{"region":"fra1"}}}}]"#)),
+    &document("", &format!(r#"{ONE},"hosted":[{{"cloudflare.objectStorage":{{}}}},{{"digitalocean.spaces":{{"region":"fra1"}}}}]"#)),
     &["`environment:production` hosted[1] <- `environment:production` hosted[0]"]
 )]
 #[case::backend_providers_for_one_category(
-    r#"{"schema":"<version>","backend":"studio","hosted":["cloudflare.r2","cloudflare.r2"],
+    r#"{"schema":"<version>","backend":"studio","hosted":[{"cloudflare.objectStorage":{}},{"cloudflare.objectStorage":{}}],
     "environments":[{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]}]}"#,
     &["the backend hosted[1] <- the backend hosted[0]"]
 )]
 #[case::members_of_one_category(
     &document(&app("portfolio", r#","resources":{"files":{"bucket":{}}}"#), &format!(r#"{ONE},"selfHosted":["rustfs","rustfs"],"place":[{{"workload":"bucket","on":"machine:web"}}]"#)),
-    &["`environment:production` selfHosted[1] <- `environment:production` selfHosted[0]", "`portfolio.files`"]
+    &["`environment:production` selfHosted[1] <- `environment:production` selfHosted[0]", "`app:portfolio/bucket:files`"]
 )]
 fn conflicting_hosting_choices_for_one_category_are_refused(#[case] text: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     assert_refused(planned(text)?, want, "two hosted or members of one category");
@@ -279,6 +288,6 @@ fn cluster_environment_reports_its_scheduling_beside_each_other_fault() -> Resul
         &app("portfolio", &format!(r#","resources":{{"{long}":{{"postgres":{{}}}}}}"#)),
         &format!(r#"{ONE},"scheduling":"cluster","daemons":[{{"id":"daemon:sync","command":["sync"],"keep":{{"start":"login"}}}}]"#),
     );
-    assert_refused(planned(&text)?, &["`environment:production` scheduling", &format!("`portfolio.{long}`"), "`daemon:sync` keep.start"], "an environment under `cluster`");
+    assert_refused(planned(&text)?, &["`environment:production` scheduling", &format!("`app:portfolio/database:{long}`"), "`daemon:sync` keep.start"], "an environment under `cluster`");
     Ok(())
 }

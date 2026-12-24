@@ -40,6 +40,7 @@ const fn reader(encoding: Encoding) -> (&'static str, &'static str) {
         Encoding::Text | Encoding::Store => ("text", "string"),
         Encoding::Port => ("port", "number"),
         Encoding::Flag => ("flag", "boolean"),
+        Encoding::Integer => ("integer", "number"),
     }
 }
 
@@ -96,7 +97,10 @@ pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool, queries:
     let bindings = resources
         .iter()
         .map(|resource| (resource.name, resource.interface.as_str(), quote!($(format!("decode{}", resource.interface))(source, $(quoted(&resource.prefix)))), false))
-        .chain(variables.settings.iter().map(|setting| (setting.key.as_ref(), "string", quote!(source.text($(quoted(setting.variable.as_ref())))), setting.hidden)))
+        .chain(variables.settings.iter().map(|setting| {
+            let (read, returned) = reader(setting.encoding);
+            (setting.key.as_ref(), returned, quote!(source.$read($(quoted(setting.variable.as_ref())))), setting.hidden)
+        }))
         .collect::<Vec<_>>();
     let results = object(bindings.iter().map(|(key, _, decode, hidden)| (*key, decode.clone(), *hidden)));
     let hidden = resources.iter().flat_map(|resource| &resource.fields).any(|field| field.hidden) || variables.settings.iter().any(|setting| setting.hidden);
@@ -121,6 +125,14 @@ pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool, queries:
                     const port = Number(value);
                     if (value !== undefined && (!Number.isInteger(port) || port < 1 || port > $(maximum.as_str()) || String(port) !== value)) malformed(name, value, $(quoted(formed)));
                     return port;
+                };
+            },
+            Encoding::Integer => quote! {
+                $signature {
+                    const value = lookup(name);
+                    const integer = Number(value);
+                    if (value !== undefined && (!Number.isSafeInteger(integer) || String(integer) !== value)) malformed(name, value, $(quoted(formed)));
+                    return integer;
                 };
             },
             Encoding::Flag => quote! {

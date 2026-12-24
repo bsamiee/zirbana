@@ -7,22 +7,25 @@ use nonempty_collections::NEVec;
 use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::{DiGraphMap, NodeTrait};
 use schemars::JsonSchema;
+use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::app::{App, resource};
-use crate::decoding::decode;
+use crate::app::App;
+use crate::app::source::ImageRepository;
+use crate::decoding::read;
 use crate::environment::{Environment, Local};
-use crate::errors::{InvalidValue, Refusal, Site, Subject};
+use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, repeated};
 use crate::hosting::HostedService;
 use crate::names::Name;
 use crate::network::Mesh;
-use crate::provider::ExistingBucket;
+use crate::provider::Store;
 use crate::provider::github::Delivery;
 use crate::quantities::Duration;
+use crate::reference::{Address, Kind, Origin, ResourceOptions};
 use crate::resource::Request;
 use crate::resource::postgres::{InvalidSetting, check_settings};
-use crate::schema::Annotation;
+use crate::schema::{Annotation, OmitNull};
 use crate::telemetry::Telemetry;
 use crate::{app, environment, hosting};
 
@@ -54,8 +57,10 @@ pub struct Document {
     pub backend: Name,
     #[schemars(description = "Private connectivity shared across machines and CI.")]
     pub network: Option<Mesh> = None,
-    #[schemars(description = "Existing dedicated bucket for remote state. It must support conditional object writes and be separate from the backup bucket.")]
-    pub state: Option<ExistingBucket> = None,
+    #[schemars(description = "Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket.")]
+    pub state: Option<Store> = None,
+    #[schemars(description = "Repository that receives images built from this definition, such as `ghcr.io/acme/shop`. An environment can name its own. Publishing to it is unavailable.")]
+    pub registry: Option<ImageRepository> = None,
     #[schemars(description = "Default hosted services by resource category. Named environments can override individual categories.")]
     #[serde(default)]
     pub hosted: Vec<HostedService> = Vec::new(),
@@ -96,24 +101,40 @@ impl Document {
         }
     }
 
+    #[must_use]
+    pub fn registry<'document>(&'document self, environment: &'document Environment) -> Option<&'document ImageRepository> { environment.registry.as_ref().or(self.registry.as_ref()) }
+
+    #[must_use]
+    pub fn declarations<'document>(&'document self, environment: Option<&'document Environment>) -> Vec<Declaration<'document>> {
+        let root = &Site::from(Subject::Backend);
+        let running = self.apps.iter().enumerate().filter(|(_, app)| environment.is_none_or(|environment| environment.runs(&app.id)));
+        let apps = running.flat_map(|(index, app)| {
+            let own = Declaration { options: Some(&app.options), ..Declaration::new(Address::from(&app.id), root.key("apps").index(index)) };
+            iter::once(own).chain(app.declarations())
+        });
+        let environments = self.environments.iter().enumerate().map(|(index, held)| Declaration::new(Address::from(&held.id), root.key("environments").index(index)));
+        let local = environment.is_none().then(|| self.local.declarations());
+        apps.chain(environments).chain(local.into_iter().flatten()).chain(environment.into_iter().flat_map(Environment::declarations)).collect()
+    }
+
     fn check(&self) -> Vec<Refusal> {
         let root = Site::from(Subject::Backend);
         let apps = &index(self.apps.iter().map(|app| (&app.id, app)));
-        let state = self.state.iter().flat_map(|bucket| {
+        let backups = || self.environments.iter().filter_map(|environment| Some((Site::from(&environment.id).keys(&["backup", "store"]), &environment.backup.as_ref()?.store)));
+        let state = self.state.iter().flat_map(|store| {
             let stated = root.key("state");
-            let unconditional = (!bucket.supports_conditional_writes()).then(|| stated.clone().refuse("Backblaze B2 lacks the conditional PutObject remote state needs"));
-            let shared = environment::declarations(&self.environments).filter(|(_, environment)| environment.backup.as_ref().is_some_and(|backup| bucket.same_bucket(backup)));
-            unconditional
-                .into_iter()
-                .chain(shared.map(move |(at, _)| Refusal { related: Box::new([stated.clone()]), ..at.key("backup").refuse("backups need a bucket apart from the backend's state") }))
+            let unconditional = (!store.supports_conditional_writes()).then(|| stated.clone().refuse("Backblaze B2 lacks the conditional PutObject remote state needs"));
+            let shared = backups().filter(|(_, backup)| backup.location() == store.location());
+            unconditional.into_iter().chain(shared.map(move |(at, _)| Refusal { related: Box::new([stated.clone()]), ..at.refuse("backups need a bucket apart from the backend's state") }))
         });
-        let databases = app::declarations(&self.apps).flat_map(|(at, app)| {
+        let relational = backups().filter(|(_, store)| matches!(store, Store::Postgres(_))).map(|(at, _)| at.refuse("backups need object storage"));
+        let databases = self.apps.iter().flat_map(|app| {
             app.resources.iter().filter_map(move |(key, request)| match request {
-                Request::Postgres(database) => Some((resource(&at, app, key).keys(&["postgres", "settings"]), &database.settings)),
+                Request::Postgres(database) => Some((app.request_site(key).keys(&["postgres", "settings"]), &database.settings)),
                 _ => None,
             })
         });
-        let servers = environment::declarations(&self.environments).map(|(at, environment)| (at.key("postgres"), &environment.postgres));
+        let servers = self.environments.iter().map(|environment| (Site::from(&environment.id).key("postgres"), &environment.postgres));
         let configured = iter::once((Site::from(Subject::Local).key("postgres"), &self.local.postgres)).chain(servers).chain(databases);
         let settings = configured.flat_map(|(at, settings)| check_settings(settings).map(move |InvalidSetting { name, reason }| at.key(&name).refuse(reason)));
         let undelivered = self
@@ -122,24 +143,35 @@ impl Document {
             .flat_map(Delivery::targets)
             .filter(|(target, _)| self.environments.iter().all(|environment| environment.id != **target))
             .map(|(target, path)| path.iter().fold(root.key("delivery"), |at, key| at.key(*key)).refuse(format!("`{target}` is not declared")));
+        let scopes = iter::chain([None], self.environments.iter().map(Some)).map(|scope| (scope, self.declarations(scope))).collect::<Vec<_>>();
+        let unique = |address: &Address| address.parent().is_none() && !matches!(address.kind(), Kind::Bucket | Kind::Queue | Kind::Route | Kind::Zone);
+        let stated = scopes.iter().flat_map(|(scope, declarations)| {
+            let stated = declarations.iter().filter(|declaration| unique(&declaration.address));
+            stated.map(|Declaration { address, at, .. }| ((scope.filter(|_| !matches!(address.kind(), Kind::App | Kind::Environment | Kind::Machine)).map(|scope| &scope.id), address), at.clone()))
+        });
+        let stated = repeated(stated.sorted_unstable().dedup(), |(_, address)| format!("`{address}` is stated more than once"));
+        let renamed = scopes.iter().flat_map(|(_, declarations)| check_aliases(declarations)).collect::<BTreeSet<_>>();
         environment::check_workloads(&Site::from(Subject::Local), &self.local.containers, &self.local.daemons)
             .into_iter()
             .chain(hosting::check_local(&self.local.instances, &self.apps))
             .chain(app::check(&self.apps))
             .chain(app::check_processes(&self.apps, &self.environments, apps))
             .chain(state)
+            .chain(relational)
             .chain(settings)
             .chain(undelivered)
             .chain(environment::check(self, apps))
+            .chain(stated)
+            .chain(renamed)
             .collect()
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> { decode(bytes) }
+    pub fn decode(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> { read(bytes) }
 
     pub fn write_json(&self, destination: impl std::io::Write) -> serde_json::Result<()> { serde_json::to_writer(destination, self) }
 
     #[must_use]
-    pub fn schema() -> schemars::Schema { schemars::schema_for!(Self) }
+    pub fn schema() -> schemars::Schema { SchemaSettings::draft2020_12().with_transform(OmitNull).into_generator().into_root_schema_for::<Self>() }
 }
 
 #[derive(Debug)]
@@ -153,6 +185,43 @@ impl Project {
 
     #[must_use]
     pub fn into_document(self) -> Document { self.0 }
+
+    #[must_use]
+    pub fn renames(&self, environment: Option<&Environment>) -> Renames {
+        Renames(self.0.declarations(environment).into_iter().flat_map(|declaration| declaration.aliases().iter().map(|former| (former.clone(), declaration.address.clone())).collect_vec()).collect())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Declaration<'document> {
+    pub address: Address,
+    pub at: Site,
+    pub options: Option<&'document ResourceOptions>,
+    pub origin: &'document Origin,
+}
+
+impl<'document> Declaration<'document> {
+    pub(crate) const fn new(address: Address, at: Site) -> Self { Self { address, at, options: None, origin: &Origin::Create } }
+
+    #[must_use]
+    pub fn aliases(&self) -> &'document [Address] { self.options.map_or(&[], |options| &options.aliases) }
+
+    #[must_use]
+    pub fn is_protected(&self) -> bool { self.options.is_some_and(|options| options.protect) }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Renames(BTreeMap<Address, Address>);
+
+impl Renames {
+    #[must_use]
+    pub fn current(&self, recorded: &Address) -> Address {
+        let moved = |held: &Address| {
+            let (former, current) = self.0.iter().filter(|(former, _)| former.contains(held)).max_by_key(|(former, _)| former.segments().len())?;
+            held.moved(former, current)
+        };
+        iter::successors(Some(recorded.clone()), moved).last().unwrap_or_else(|| recorded.clone())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -170,6 +239,34 @@ pub(crate) fn index<'document, K: Ord, T>(rows: impl IntoIterator<Item = (&'docu
         held.entry(key).and_modify(|repeated| *repeated = None).or_insert(Some(value));
         held
     })
+}
+
+fn check_aliases(declarations: &[Declaration<'_>]) -> Vec<Refusal> {
+    let declared = declarations.iter().rev().map(|declaration| (&declaration.address, declaration)).collect::<BTreeMap<_, _>>();
+    let aliases = || declarations.iter().flat_map(|declaration| declaration.aliases().iter().enumerate().map(move |(index, former)| (former, declaration, declaration.at.key("aliases").index(index))));
+    let single = aliases().filter_map(|(former, Declaration { address, .. }, at)| match declared.get(former) {
+        Some(live) if live.address == *address => Some(at.refuse(format!("`{address}` lists its own address"))),
+        Some(live) => {
+            let reason = match live.aliases() {
+                [] => format!("`{former}` is still declared, so `{address}` cannot take its place"),
+                [earlier, ..] => format!("`{address}` was `{former}`, which was `{earlier}` and is still declared. Give one declaration every former address"),
+            };
+            Some(Refusal { related: Box::new([live.at.clone()]), ..at.refuse(reason) })
+        }
+        None if address.kind() == Kind::Zone => Some(at.refuse("a zone's domain is its identity")),
+        None => (former.kind() != address.kind()).then(|| at.refuse(format!("`{former}` was no {}", address.kind()))),
+    });
+    let implied = aliases().filter_map(|(former, declaration, at)| {
+        let moved = aliases().filter(|(above, ..)| *above != former).find_map(|(above, parent, _)| declared.get(&former.moved(above, &parent.address)?).copied())?;
+        (moved.address != declaration.address).then(|| (former, [(&moved.address, moved.at.clone()), (&declaration.address, at)]))
+    });
+    let explicit = aliases().map(|(former, declaration, at)| (former, [(&declaration.address, at)]));
+    let claims = grouped::<_, _, BTreeMap<_, _>>(explicit.map(|(former, claim)| (former, claim.to_vec())).chain(implied.map(|(former, claims)| (former, claims.to_vec()))));
+    let contested = claims.into_iter().filter(|(_, claims)| claims.len() > 1).flat_map(|(former, claims)| {
+        let reason = format!("`{former}` is the former address of {}", claims.keys().format_with(" and ", |address, write| write(&format_args!("`{address}`"))));
+        repeated(claims.into_values().map(|at| ((), at)), move |()| reason.clone())
+    });
+    single.chain(contested).collect()
 }
 
 pub(crate) fn cycles<T: NodeTrait>(edges: impl IntoIterator<Item = (T, T)>) -> BTreeSet<T> {

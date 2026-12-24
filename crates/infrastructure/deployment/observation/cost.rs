@@ -11,9 +11,9 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Serialize;
 use serde_with::serde_as;
-use zirbana::machine::{ExistingPolicy, Server};
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
+use zirbana::reference::Origin;
 use zirbana_costs::charges::Statement;
 
 use super::Failure;
@@ -148,16 +148,9 @@ pub async fn read<'document>(document: &'document Document, target: &Target, hos
     billed.as_ref().filter(|dates| dates.is_empty()).map_or(Ok(()), |_| Err(io::Error::new(io::ErrorKind::InvalidInput, "The first billing date must precede the exclusive end date")))?;
     let (held, native) = access_inputs(document, environment, host).await;
     let accounts = Accounts::new(&held.names, native);
-    let mut existing_machines = Vec::new();
-    let mut catalog = BTreeMap::<_, Vec<_>>::new();
-    environment.machines.iter().for_each(|machine| match &machine.server {
-        Some(Server::Existing { policy: ExistingPolicy::Observe | ExistingPolicy::Adopt, .. }) => existing_machines.push(machine.id.name()),
-        Some(Server::Existing { policy: ExistingPolicy::Resize, .. }) => {
-            existing_machines.push(machine.id.name());
-            catalog.entry(&machine.capacity).or_default().push(machine.id.name());
-        }
-        _ => catalog.entry(&machine.capacity).or_default().push(machine.id.name()),
-    });
+    let existing_machines = environment.machines.iter().filter(|machine| machine.origin.id().is_some()).map(|machine| machine.id.name()).collect();
+    let priced = environment.machines.iter().filter(|machine| !matches!(machine.origin, Origin::Existing(_)));
+    let catalog = zirbana::errors::grouped::<_, _, Vec<_>>(priced.map(|machine| (&machine.capacity, [machine.id.name()])));
     let at = Timestamp::now();
     let quotes = stream::iter(catalog)
         .map(async |(capacity, machines)| Quote { machines, account: capacity.credential_scope(), evidence: accounts.offering(capacity, at).await })
