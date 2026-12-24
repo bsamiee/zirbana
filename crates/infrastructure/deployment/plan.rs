@@ -37,7 +37,7 @@ use zirbana_machine::commands::Privilege;
 use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::Hosting;
 use zirbana_registry::PinnedImage;
-use zirbana_state::environment::StateBasis;
+use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::application::image::{BuildInput, registry_client};
@@ -56,6 +56,7 @@ use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::Operations;
 use crate::services::postgres::schemas::SchemaInputs;
+use crate::state::local_services;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -144,7 +145,7 @@ pub(crate) struct Opening<'project> {
     pub bound: NonZero<usize>,
     pub held: crate::accounts::Secrets,
     pub native: bool,
-    pub basis: StateBasis,
+    pub basis: Fingerprint,
 }
 
 pub(crate) struct Deployment<'project> {
@@ -152,11 +153,11 @@ pub(crate) struct Deployment<'project> {
     pub named: &'project Environment,
     pub host: &'project Host,
     pub bound: NonZero<usize>,
-    pub execution: Option<oci_spec::image::Digest>,
+    pub execution: Option<Fingerprint>,
     pub input: Option<BuildInput>,
     pub schemas: SchemaInputs,
     pub native: bool,
-    pub basis: StateBasis,
+    pub basis: Fingerprint,
     pub images: HashMap<Reference, PinnedImage>,
     pub placement: zirbana_placement::placement::Placement,
     pub held: crate::accounts::Secrets,
@@ -431,7 +432,7 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
                             Record::default()
                         } else {
                             let placed = resources.instances.iter().map(|instance| (instance, instance.placed));
-                            services.credentials(zirbana_state::file::read::<Record>(&host.records(&project), &document.backend).await?.place(placed)?, &observed)?
+                            services.credentials(local_services(host, &project, &document.backend).await?.place(placed)?, &observed)?
                         };
                         let missing = services.ports().any(|(name, port)| record.instances.get(name).is_none_or(|instance| !instance.ports.contains_key(&port)));
                         let (images, plan) = if missing {

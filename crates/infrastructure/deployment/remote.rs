@@ -1,7 +1,6 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
@@ -19,26 +18,25 @@ use zirbana_docker::{Daemon, Docker};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::Resources;
 use zirbana_placement::services::Hosting;
-use zirbana_state::encryption::StateKey;
-use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
-use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget, ReleaseSource, Revision};
+use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_state::{Files, StateFailure, StateKey};
 
 use crate::accounts::credentials::ROOT_KEY;
 use crate::accounts::{Accounts, Secrets};
 use crate::application::{Runtime, seeds};
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run, store};
+use crate::journal::{NativeReceipt, OperationAction, OperationTarget, ReleaseSource};
 use crate::machines::connections::{Connections, enrolled};
 use crate::network::Topology;
 use crate::plan::{Deployment, Executable, Opening};
 use crate::provisioning::Provisioning;
-use crate::record::Deployed;
 use crate::release::{Release, app_failure};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Promotion, PublishedService};
 use crate::services::Services;
 use crate::services::postgres::schemas::SchemaInputs;
+use crate::state::{Claim, ClaimStore, Snapshot};
 use crate::{DeploymentError, machines};
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -46,14 +44,14 @@ use crate::{DeploymentError, machines};
 pub(crate) async fn environment_store(document: &Document, host: &Host, held: &Secrets) -> Result<ClaimStore, DeploymentError> {
     let backend = &document.backend;
     match &document.state {
-        None => Ok(ClaimStore::File { store: EngineHome::User(&host.home).path(Location::Directory(Directory::Store)), backend: backend.clone() }),
+        None => Ok(ClaimStore::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))), backend, None)),
         Some(bucket) => {
             let root = held
                 .names
                 .get(ROOT_KEY)
                 .and_then(|value| value.expose_secret().trim().parse::<StateKey>().ok())
                 .ok_or_else(|| DeploymentError::Unsupported { target: backend.clone(), reason: format!("{ROOT_KEY} must contain an age identity to open the state bucket") })?;
-            Ok(ClaimStore::Bucket { store: store(backend, bucket, &held.names).await?, root: Arc::new(root) })
+            Ok(ClaimStore::new(store(bucket, &held.names).await?, backend, Some(root)))
         }
     }
 }
@@ -68,7 +66,7 @@ pub(crate) async fn access<'machine>(
     accounts: &Accounts,
     machines: impl IntoIterator<Item = &'machine Machine>,
     bound: NonZero<usize>,
-) -> Result<(BTreeMap<Name, Result<server::Access, DeploymentError>>, Snapshot<Deployed>), DeploymentError> {
+) -> Result<(BTreeMap<Name, Result<server::Access, DeploymentError>>, Snapshot), DeploymentError> {
     let machines = machines.into_iter().filter(|machine| machine.uses_ssh());
     let storage = environment_store(document, host, held).await?;
     let state = storage.read(named.id.name()).await?;
@@ -88,7 +86,7 @@ pub(crate) async fn access<'machine>(
 pub(crate) async fn admit_operators(run: &mut Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
     let Opening { document, named, host, held, native, basis, .. } = opening;
     let storage = run.bounded(async || environment_store(document, host, held).await).await?;
-    let mut claim = storage.open(named.id.name(), &host.claimant(format_args!("apply {}", named.id.name()))?).await?;
+    let claim = storage.open(named.id.name(), &host.claimant(format_args!("apply {}", named.id.name()))).await?;
     let deadline = run.readiness_deadline(document.timeout);
     let accounts = Accounts::new(&held.names, *native);
     let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
@@ -96,7 +94,7 @@ pub(crate) async fn admit_operators(run: &mut Run, plan: &Plan, opening: &Openin
         .bounded(async || {
             claim.require_basis(*basis).await?;
             let networks = plan.inventory().map(|evidence| &evidence.connectivity).into_iter().flatten();
-            Box::pin(topology.admit_operators(networks, &mut Provisioning { claim: &mut claim, revision: Revision::new(host.started), deadline: Some(deadline) })).await?;
+            Box::pin(topology.admit_operators(networks, &Provisioning { claim: &claim, revision: Revision::new(host.started), deadline: Some(deadline) })).await?;
             Ok(claim.state().basis()?)
         })
         .await;
@@ -107,9 +105,9 @@ pub(crate) async fn admit_operators(run: &mut Run, plan: &Plan, opening: &Openin
 pub(crate) async fn apply(run: &mut Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
     let Deployment { document, named, host, bound, basis, held, placement, native, machines, images, input, schemas, execution } = deployment;
     let target = named.id.name();
-    let holder = host.claimant(format_args!("apply {target}"))?;
+    let holder = host.claimant(format_args!("apply {target}"));
     let storage = run.bounded(async || environment_store(document, host, &held).await).await?;
-    let mut claim = storage.open(target, &holder).await?;
+    let claim = storage.open(target, &holder).await?;
     let authenticated = Host { auth_config: held.docker_auth_config, ..host.clone() };
     let project = crate::ownership::project(&document.backend, target);
     let approved = plan.executable.take();
@@ -131,18 +129,16 @@ pub(crate) async fn apply(run: &mut Run, mut plan: Plan, deployment: Deployment<
             for expected in promotion.and_then(|promotion| promotion.expected).into_iter().chain([basis]) {
                 claim.require_basis(expected).await?;
             }
-            if let Some(identity) = execution {
-                let state = claim.state();
-                if state.execution() == Some(&identity)
-                    && state.pending().is_none()
-                    && let Some(release) = state.applied()
-                {
-                    return Ok(Applied { plan, release: Some(release.clone()), machines: BTreeMap::new(), failures: Vec::new() });
-                }
-                claim.execute(identity);
+            let state = claim.state();
+            if execution.is_some()
+                && state.execution == execution
+                && state.pending().is_none()
+                && let Some(release) = state.applied()
+            {
+                return Ok(Applied { plan, release: Some(release.clone()), machines: BTreeMap::new(), failures: Vec::new() });
             }
             let source = promotion.map(|promotion| promotion.source);
-            let (release, machines, failures) = Box::pin(deploy(&mut rollout, (&plan, approved.as_deref()), &placement, machines, (input, schemas), source, &mut claim)).await?;
+            let (release, machines, failures) = Box::pin(deploy(&mut rollout, (&plan, approved.as_deref()), &placement, machines, (input, schemas), (source, execution), &claim)).await?;
             Ok(Applied { plan, release: Some(release), machines, failures })
         })
         .await;
@@ -156,13 +152,13 @@ async fn deploy(
     placement: &zirbana_placement::placement::Placement,
     mut machines: BTreeMap<Name, zirbana_ssh::Client>,
     (input, captured): (Option<crate::application::image::BuildInput>, SchemaInputs),
-    source: Option<ReleaseSource>,
-    claim: &mut Claim<'_, Deployed>,
-) -> Result<(zirbana_state::environment::DeploymentIdentity, BTreeMap<Name, MachineApplied>, Vec<(Name, DeploymentError)>), DeploymentError> {
+    (source, execution): (Option<ReleaseSource>, Option<Fingerprint>),
+    claim: &Claim,
+) -> Result<(crate::state::DeploymentIdentity, BTreeMap<Name, MachineApplied>, Vec<(Name, DeploymentError)>), DeploymentError> {
     let (document, named, bound) = (rollout.document, rollout.environment, rollout.bound);
     let target = named.id.name();
     let (hosts, mut engines) = match approved {
-        Some(reviewed) => connect_reviewed(named, reviewed, &mut machines, claim.state(), bound).await?,
+        Some(reviewed) => connect_reviewed(named, reviewed, &mut machines, &claim.state(), bound).await?,
         None => (BTreeMap::new(), BTreeMap::new()),
     };
     let Resources { instances, containers, daemons } = &placement.resources;
@@ -234,6 +230,7 @@ async fn deploy(
             state.contents.record = core::mem::take(&mut state.contents.record).place(ownership)?;
             let now = Timestamp::now();
             let operation = release.begin(state, source, now)?;
+            state.execution = execution;
             for machine in named.machines.iter().filter(|machine| engines.contains_key(machine.id.name())) {
                 let id = &machine.id;
                 state.journal_mut().intend(&release.operation(OperationTarget::Machine(id.clone()), OperationAction::Apply), now, Some(id.clone()))?;
@@ -250,10 +247,9 @@ async fn deploy(
                 Box::pin(crate::storage::prepare(named, &accounts, plan.assets(), revision, claim, (bound, rollout.deadline))).await?;
                 let networks = &inventory.connectivity;
                 let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
-                let (attachments, peerings) =
-                    topology.prepare(networks, named.public_ingress(&placement.routes), &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) }, bound).await?;
+                let (attachments, peerings) = topology.prepare(networks, named.public_ingress(&placement.routes), &Provisioning { claim, revision, deadline: Some(rollout.deadline) }, bound).await?;
                 failures.extend(Box::pin(server::provision(rollout, plan, &attachments, &mut machines, claim)).await?);
-                let provisioning = &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) };
+                let provisioning = &Provisioning { claim, revision, deadline: Some(rollout.deadline) };
                 if let Err(error) = Box::pin(topology.reconcile_routes(networks, &attachments, &machines, provisioning)).await {
                     failed(target, error, &mut failures)?;
                 }
@@ -292,7 +288,7 @@ async fn deploy(
             _ => None,
         })
         .collect::<BTreeSet<_>>();
-    let retained_backends = crate::ingress::retained_backends(claim.state())?;
+    let retained_backends = crate::ingress::retained_backends(&claim.state())?;
     let container_scope = |machine: &Name| crate::ingress::ContainerScope { origin: origins.get(machine).copied(), routed: &routed_containers, retained: retained_backends.get(machine) };
     let work = named
         .machines
@@ -458,9 +454,9 @@ async fn deploy(
         .update(|state| {
             let held = &state.contents;
             let observed = (&held.servers, &held.hosts, &held.volumes, &held.record);
-            let inputs = serde_json::to_vec(&(&guarded, observed)).map_err(std::io::Error::from)?;
-            let digest = state.release_guard(&inputs.into())?;
-            state.journal_mut().receive(&operation, NativeReceipt::ReleaseGuard { digest: digest.clone() })?;
+            let inputs = serde_json::to_value((&guarded, observed))?;
+            let digest = state.fingerprint(&inputs)?;
+            state.journal_mut().receive(&operation, NativeReceipt::ReleaseGuard { digest })?;
             Ok::<_, StateFailure>(digest)
         })
         .await?;
@@ -667,7 +663,7 @@ async fn connect_reviewed(
     named: &Environment,
     reviewed: &Executable,
     machines: &mut BTreeMap<Name, zirbana_ssh::Client>,
-    state: &Snapshot<Deployed>,
+    state: &Snapshot,
     bound: NonZero<usize>,
 ) -> Result<(BTreeMap<Name, String>, BTreeMap<Name, (zirbana_ssh::Client, Docker, Daemon)>), DeploymentError> {
     let mut connected = Vec::new();
@@ -701,7 +697,7 @@ async fn initialize_engines(
     named: &Environment,
     release: &Release<'_>,
     machines: &mut BTreeMap<Name, zirbana_ssh::Client>,
-    claim: &mut Claim<'_, Deployed>,
+    claim: &Claim,
     (deadline, bound): (tokio::time::Instant, NonZero<usize>),
     engines: &mut BTreeMap<Name, (zirbana_ssh::Client, Docker, Daemon)>,
     failures: &mut Vec<(Name, DeploymentError)>,
@@ -722,7 +718,7 @@ async fn initialize_engines(
     }
     let mut awaiting = Vec::new();
     for (machine, connection) in connected {
-        match server::initialization_pending(machine, claim.state()) {
+        match server::initialization_pending(machine, &claim.state()) {
             Ok(pending) => awaiting.push((machine, connection, pending)),
             Err(error) => failed(machine.id.name(), error, failures)?,
         }
@@ -778,7 +774,7 @@ async fn settle_failure(rollout: &mut machines::Rollout<'_>, machine: &Name) {
     }
 }
 
-fn process_operation(release: &Release<'_>, machine: &Id<{ Kind::Machine }>, reference: &ProcessReference, replica: Option<NonZero<usize>>) -> zirbana_state::journal::OperationId {
+fn process_operation(release: &Release<'_>, machine: &Id<{ Kind::Machine }>, reference: &ProcessReference, replica: Option<NonZero<usize>>) -> crate::journal::OperationId {
     release.operation(OperationTarget::Process { machine: machine.clone(), app: reference.app.clone(), process: reference.process.clone(), replica }, OperationAction::Apply)
 }
 
@@ -798,7 +794,7 @@ async fn tasks(
     release: &Release<'_>,
     targets: &BTreeMap<&Name, machines::Target>,
     prepared: &BTreeMap<Name, machines::Outcome>,
-    claim: &mut Claim<'_, Deployed>,
+    claim: &Claim,
     failures: &mut Vec<(Name, DeploymentError)>,
 ) -> Result<BTreeSet<Id<{ Kind::App }>>, DeploymentError> {
     let placement = rollout.runs.iter().map(|run| (&run.process, &run.on)).collect::<BTreeMap<_, _>>();
@@ -815,7 +811,7 @@ async fn tasks(
             let task = async {
                 let outcome = prepared.get(id).ok_or_else(|| DeploymentError::Unplaced { environment: id.clone() })?;
                 let operation = match &process.once {
-                    Once::Release => release.task(claim.state(), OperationTarget::Task { app: app.id.clone(), process: reference.process.clone(), replica: None }),
+                    Once::Release => release.task(&claim.state(), OperationTarget::Task { app: app.id.clone(), process: reference.process.clone(), replica: None }),
                     Once::Seed { database: key } => {
                         let target = targets.get(id).ok_or_else(|| DeploymentError::Unplaced { environment: id.clone() })?;
                         let (instance, native_name) = seeds::binding(app, &zirbana_placement::connection::Bindings::new(&target.instances), key)?
@@ -823,7 +819,7 @@ async fn tasks(
                         let database = seeds::database_identity(&outcome.docker, rollout.project, instance, native_name).await?;
                         seeds::check_cluster(&claim.state().contents.record, instance, native_name, database)?;
                         let seed = OperationTarget::Seed { app: app.id.clone(), process: reference.process.clone(), database };
-                        match seeds::recorded(claim.state(), &seed) {
+                        match seeds::recorded(&claim.state(), &seed) {
                             Some((recorded, _)) => recorded.clone(),
                             None => return Ok(()),
                         }

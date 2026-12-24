@@ -5464,6 +5464,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "object_store"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "051c2a7c924939feca727590c50b06d1dbe6cd3842f017c5229980cfabbf9c89"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "crc-fast",
+ "form_urlencoded",
+ "futures-channel",
+ "futures-core",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "itertools 0.15.0",
+ "md-5",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "quick-xml",
+ "rand 0.10.5",
+ "reqwest",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "wasm-bindgen-futures",
+ "web-time",
+]
+
+[[package]]
 name = "oci-client"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6238,6 +6276,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]
@@ -9808,6 +9847,8 @@ dependencies = [
 name = "zirbana-deployment"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "aws-credential-types",
  "aws-types",
  "axum",
  "backon",
@@ -9820,6 +9861,7 @@ dependencies = [
  "fs-err",
  "futures",
  "gix",
+ "gix-hash",
  "heck",
  "hex",
  "hmac-sha256",
@@ -9829,6 +9871,7 @@ dependencies = [
  "jiff 1.1.1",
  "microlp",
  "nonempty-collections",
+ "object_store",
  "oci-spec",
  "octocrab",
  "opentelemetry",
@@ -10481,35 +10524,29 @@ name = "zirbana-state"
 version = "0.0.0"
 dependencies = [
  "age",
- "aws-sdk-s3",
- "aws-smithy-http-client",
- "base64 0.23.1",
+ "async-trait",
+ "bytes",
+ "chacha20poly1305",
  "derive_more",
  "fs-err",
- "gix-hash",
+ "futures",
  "hex",
  "hmac-sha256",
  "http",
- "ipnet",
- "itertools 0.16.0",
  "jiff 1.1.1",
- "nonempty-collections",
- "oci-spec",
- "rand 0.10.5",
- "rstest",
- "rustix",
+ "jiff-sqlx",
+ "object_store",
  "secrecy",
- "semver",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "sqlx",
  "tempfile",
  "thiserror 2.0.21",
- "tiny_http",
  "tokio",
  "uuid",
- "zirbana",
+ "walkdir 3.1.1",
  "zirbana-filesystem",
 ]
 

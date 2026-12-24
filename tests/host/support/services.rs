@@ -1,3 +1,5 @@
+use zirbana_state::Files;
+use zirbana_deployment::state::ClaimStore;
 use core::error::Error;
 use core::num::NonZero;
 use std::io;
@@ -65,10 +67,10 @@ impl LocalServices {
     }
 
     pub(crate) async fn stored(&self, category: ServiceKind) -> io::Result<Instance> {
-        let store = EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name });
-        let mut record = zirbana_state::file::read::<Record>(&store, &self.backend).await.map_err(io::Error::other)?;
+        let store = ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name })), &self.backend, None);
+        let mut state = store.read(&literal!(Name, LOCAL)).await.map_err(io::Error::other)?;
         let name = instance(category);
-        record.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
+        state.contents.record.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
     }
 
     pub(crate) fn container(&self, category: ServiceKind) -> String { self.project.container_name(instance(category)) }

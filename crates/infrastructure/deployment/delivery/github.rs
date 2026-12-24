@@ -18,7 +18,8 @@ use zirbana::names::Name;
 use zirbana::provider::github;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Id, Kind};
-use zirbana_state::journal::ReleaseSource;
+
+use crate::journal::ReleaseSource;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

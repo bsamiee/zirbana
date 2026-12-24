@@ -1,3 +1,6 @@
+use zirbana_state::Files;
+use zirbana_state::records::Fingerprint;
+use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use core::error::Error;
 use core::future::pending;
 use core::net::Ipv4Addr;
@@ -39,7 +42,6 @@ use zirbana_deployment::record::Deployed;
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{POOLER, POOLER_PORT, PORT};
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot, StateBasis};
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
@@ -161,7 +163,7 @@ struct Workload {
 
 struct Deployment {
     release: DeploymentIdentity,
-    basis: StateBasis,
+    basis: Fingerprint,
     workloads: BTreeMap<String, Workload>,
     database: Name,
     cluster: i64,
@@ -220,14 +222,14 @@ impl Trial {
 
     async fn apply(&self, checkout: &TempDir) -> Result<Output, Box<dyn Error>> { Ok(timeout(WITHIN, self.applying(checkout).output()).await??) }
 
-    async fn applied(&self, checkout: &TempDir) -> Result<(Report, Snapshot<Deployed>), Box<dyn Error>> {
+    async fn applied(&self, checkout: &TempDir) -> Result<(Report, Snapshot), Box<dyn Error>> {
         let report: Report = read(&succeeded(self.apply(checkout).await?)?)?;
         let state = self.state().await?;
         assert_eq!((report.failures.as_slice(), state.pending(), state.applied()), ([].as_slice(), None, Some(&report.release)), "apply of {} from {}", self.project, checkout.path().display());
         Ok((report, state))
     }
 
-    async fn state(&self) -> Result<Snapshot<Deployed>, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
+    async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
 
     fn name(&self, role: Role, database: &Name) -> Result<String, Box<dyn Error>> {
         Ok(match role {
@@ -304,7 +306,7 @@ impl Trial {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn assigned(state: &Snapshot<Deployed>) -> Result<&Name, Box<dyn Error>> {
+fn assigned(state: &Snapshot) -> Result<&Name, Box<dyn Error>> {
     let (database, machine) = state.contents.volumes.iter().exactly_one().map_err(|held| format!("{} assignments for one volume", held.len()))?;
     assert_eq!(machine.as_ref(), "web", "machine holding {database}");
     Ok(database)
@@ -355,7 +357,7 @@ async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<
         }]
     });
     [&author, &runner].into_iter().try_for_each(|checkout| fs_err::write(checkout.path().join("backend.ts"), format!("export default {definition};\n")))?;
-    let store = ClaimStore::File { store: EngineHome::User(&folder.path().join("home")).path(Location::Directory(Directory::Store)), backend };
+    let store = ClaimStore::new(Files::new(EngineHome::User(&folder.path().join("home")).path(Location::Directory(Directory::Store))), &backend, None);
     let key = login.to_openssh(LineEnding::LF)?.to_string();
     let mut trial = Trial { docker, machine, project, environment, store, folder, author, runner, key };
     let outcome = tokio::select! {

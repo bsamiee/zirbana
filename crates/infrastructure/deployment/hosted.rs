@@ -25,14 +25,15 @@ use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls
 use zirbana_placement::postgres::{EngineRole, IDLE_IN_TRANSACTION, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
 use zirbana_postgres::{DatabaseSpec, Endpoints};
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use crate::accounts::Accounts;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::provisioning::{Allocation, Provisioning, Steps, allocation, dispatched, intent, origin, refused, requested, submission};
-use crate::record::{CredentialKind, Deployed, InstanceRecord, draw_credentials};
+use crate::record::{CredentialKind, InstanceRecord, draw_credentials};
 use crate::services::postgres::{self, DatabaseRequest};
 use crate::services::raised;
+use crate::state::{Claim, Snapshot};
 use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -118,7 +119,7 @@ impl Change {
         instance: &Instance<InstancePlacement>,
         provider: &Postgres,
         accounts: &Accounts,
-        state: &Snapshot<Deployed>,
+        state: &Snapshot,
     ) -> Result<Self, DeploymentError> {
         let name = instance.name();
         let target = OperationTarget::ManagedDatabase(name.clone());
@@ -240,10 +241,10 @@ struct Cluster<'cluster> {
 }
 
 impl Cluster<'_> {
-    async fn change(&self, run: &mut Provisioning<'_, '_>, id: &OperationId, plan: &Request) -> Result<Option<Server>, DeploymentError> {
+    async fn change(&self, run: &Provisioning<'_>, id: &OperationId, plan: &Request) -> Result<Option<Server>, DeploymentError> {
         let version = self.configuration.major.to_string();
         let spec = self.configuration.settings(&version);
-        if id.action == OperationAction::Resize && allocation(run.state(), &id.target)?.is_none_or(|held| Some(held.owner) != plan.owner) {
+        if id.action == OperationAction::Resize && allocation(&run.state(), &id.target)?.is_none_or(|held| Some(held.owner) != plan.owner) {
             return Err(refused(&id.target, "changed owner before dispatching the resize"));
         }
         let settings = serde_json::to_value(plan)?;
@@ -275,10 +276,10 @@ impl Cluster<'_> {
         }
     }
 
-    async fn acquire(&self, run: &mut Provisioning<'_, '_>, change: &Change) -> Result<(Server, Uuid), DeploymentError> {
+    async fn acquire(&self, run: &Provisioning<'_>, change: &Change) -> Result<(Server, Uuid), DeploymentError> {
         let target = OperationTarget::ManagedDatabase(self.name.clone());
         if change.action == OperationAction::Retain {
-            let held = allocation(run.state(), &target)?.ok_or_else(|| refused(&target, "has no recorded database allocation"))?;
+            let held = allocation(&run.state(), &target)?.ok_or_else(|| refused(&target, "has no recorded database allocation"))?;
             let version = self.configuration.major.to_string();
             let spec = self.configuration.settings(&version);
             let live = read(self.servers, &held, &target, &spec).await?;
@@ -288,10 +289,11 @@ impl Cluster<'_> {
             return Ok((server, held.owner));
         }
         let id = run.operation(&target, change.action);
-        let plan = intent::<Request>(run.state(), &id)?.unwrap_or_else(|| change.intent.clone());
+        let plan = intent::<Request>(&run.state(), &id)?.unwrap_or_else(|| change.intent.clone());
         (plan.configuration == change.intent.configuration).ok_or_else(|| refused(&target, "has an operation with different settings"))?;
         let server = self.change(run, &id, &plan).await?.ok_or_else(|| refused(&target, "has not finished provisioning"))?;
-        let (_, entry) = origin(run.state(), &target).ok_or_else(|| refused(&target, "has no recorded creation request"))?;
+        let state = run.state();
+        let (_, entry) = origin(&state, &target).ok_or_else(|| refused(&target, "has no recorded creation request"))?;
         Ok((server, entry.request()))
     }
 
@@ -300,7 +302,7 @@ impl Cluster<'_> {
         instance: &Instance<InstancePlacement>,
         cluster: &str,
         attempt: Uuid,
-        claim: &mut Claim<'_, Deployed>,
+        claim: &Claim,
         bound: NonZero<usize>,
     ) -> Result<(Host<String>, NonZero<u16>, BTreeMap<String, BTreeMap<String, NamedPool>>), DeploymentError> {
         let (name, servers) = (self.name, self.servers);
@@ -316,7 +318,8 @@ impl Cluster<'_> {
                 })
                 .await?;
         }
-        let Some(record) = claim.state().contents.record.instances.get(name) else { return Ok((host, port, BTreeMap::new())) };
+        let state = claim.state();
+        let Some(record) = state.contents.record.instances.get(name) else { return Ok((host, port, BTreeMap::new())) };
         let requests = instance
             .shares
             .iter()
@@ -380,7 +383,7 @@ pub(crate) async fn reconcile(
     instances: &[Instance<InstancePlacement>],
     accounts: &Accounts,
     revision: Revision,
-    claim: &mut Claim<'_, Deployed>,
+    claim: &Claim,
     (bound, deadline): (NonZero<usize>, Instant),
 ) -> Result<(BTreeMap<Name, HostedEndpoint>, Vec<(Name, DeploymentError)>), DeploymentError> {
     let mut endpoints = BTreeMap::new();
@@ -394,7 +397,7 @@ pub(crate) async fn reconcile(
             let configuration = &change.intent.configuration;
             let servers = configuration.client(accounts).await?;
             let managed = Cluster { name, configuration, servers: &servers };
-            let (cluster, attempt) = managed.acquire(&mut Provisioning { claim, revision, deadline: Some(deadline) }, change).await?;
+            let (cluster, attempt) = managed.acquire(&Provisioning { claim, revision, deadline: Some(deadline) }, change).await?;
             let (host, port, pools) = managed.share(instance, &cluster.id, attempt, claim, bound).await?;
             Ok::<_, DeploymentError>(HostedEndpoint { host, port, pool: Some(PostgresPool::Named(pools)), reader: None, region: Some(cluster.region), tls: Tls::Require })
         };
@@ -407,7 +410,7 @@ pub(crate) async fn reconcile(
     Ok((endpoints, failures))
 }
 
-pub(crate) fn select_version<Machine>(instance: &mut Instance<InstancePlacement<Machine>>, offers: &BTreeMap<Name, Offer>, state: &Snapshot<Deployed>) -> Result<(), DeploymentError> {
+pub(crate) fn select_version<Machine>(instance: &mut Instance<InstancePlacement<Machine>>, offers: &BTreeMap<Name, Offer>, state: &Snapshot) -> Result<(), DeploymentError> {
     let name = instance.name();
     let target = OperationTarget::ManagedDatabase(name.clone());
     let prior = configuration(state, &target)?;
@@ -430,20 +433,20 @@ pub(crate) fn select_version<Machine>(instance: &mut Instance<InstancePlacement<
     Ok(())
 }
 
-pub(crate) async fn repair(accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(accounts: &Accounts, claim: &Claim, id: &OperationId) -> Result<bool, DeploymentError> {
     let OperationTarget::ManagedDatabase(name) = &id.target else { return Ok(false) };
-    let Some(plan) = intent::<Request>(claim.state(), id)? else { return Ok(false) };
+    let Some(plan) = intent::<Request>(&claim.state(), id)? else { return Ok(false) };
     let servers = plan.configuration.client(accounts).await?;
     let cluster = Cluster { name, configuration: &plan.configuration, servers: &servers };
-    let mut run = Provisioning { claim, revision: id.revision, deadline: None };
-    Ok(cluster.change(&mut run, id, &plan).await?.is_some())
+    let run = Provisioning { claim, revision: id.revision, deadline: None };
+    Ok(cluster.change(&run, id, &plan).await?.is_some())
 }
 
-pub(crate) fn configuration(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<Configuration>, DeploymentError> {
+pub(crate) fn configuration(state: &Snapshot, target: &OperationTarget) -> Result<Option<Configuration>, DeploymentError> {
     origin(state, target).map(|(_, entry)| requested::<Request>(entry)).transpose().map(|request| request.flatten().map(|request| request.configuration))
 }
 
-pub(crate) async fn find(accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<Server>, DeploymentError> {
+pub(crate) async fn find(accounts: &Accounts, state: &Snapshot, target: &OperationTarget) -> Result<Option<Server>, DeploymentError> {
     let Some(configuration) = configuration(state, target)? else { return Ok(None) };
     let held = allocation(state, target)?.ok_or_else(|| refused(target, "has no recorded database allocation"))?;
     let servers = configuration.client(accounts).await?;
@@ -459,10 +462,10 @@ async fn read(servers: &Servers, held: &Allocation, target: &OperationTarget, sp
     Ok(found)
 }
 
-pub(crate) async fn remove(accounts: &Accounts, target: &OperationTarget, run: &mut Provisioning<'_, '_>) -> Result<OperationId, DeploymentError> {
-    let configuration = configuration(run.state(), target)?.ok_or_else(|| refused(target, "has no recorded database request"))?;
+pub(crate) async fn remove(accounts: &Accounts, target: &OperationTarget, run: &Provisioning<'_>) -> Result<OperationId, DeploymentError> {
+    let configuration = configuration(&run.state(), target)?.ok_or_else(|| refused(target, "has no recorded database request"))?;
     let servers = configuration.client(accounts).await?;
-    let held = allocation(run.state(), target)?.ok_or_else(|| refused(target, "has no recorded database allocation"))?;
+    let held = allocation(&run.state(), target)?.ok_or_else(|| refused(target, "has no recorded database allocation"))?;
     let version = configuration.major.to_string();
     let spec = configuration.settings(&version);
     let steps = Steps::of(

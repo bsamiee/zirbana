@@ -3,12 +3,12 @@ use std::collections::BTreeSet;
 use ipnet::IpNet;
 use zirbana::network::{Provider, Subnet, Vpc};
 use zirbana_accounts::{Operation, ProviderError};
-use zirbana_state::journal::{OperationAction, OperationTarget};
 use zirbana_virtual_networks::networks::{self, Lookup, NetworkSpec, Networks, SubnetSpec, prefix_name};
 use zirbana_virtual_networks::routes::Routes;
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
+use crate::journal::{OperationAction, OperationTarget};
 use crate::provisioning::{Provisioning, Steps, refused, sent, submission};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,7 +42,7 @@ impl<'definition> ProviderNetwork<'definition> {
 
     pub(super) async fn status(&self, operation: &Operation) -> Result<zirbana_accounts::Progress, ProviderError> { self.networks.status(operation).await }
 
-    pub(super) async fn ensure(&self, run: &mut Provisioning<'_, '_>) -> Result<Option<networks::Network>, DeploymentError> {
+    pub(super) async fn ensure(&self, run: &Provisioning<'_>) -> Result<Option<networks::Network>, DeploymentError> {
         let target = self.target();
         let steps = Steps::of(
             async |_| Ok(self.read().await?),
@@ -82,7 +82,7 @@ impl ProviderSubnet<'_> {
         self.network.networks.read_subnet(&self.spec, self.existing.map_or(Lookup::Owner(&self.owner), Lookup::Id)).await
     }
 
-    pub(super) async fn ensure(&self, run: &mut Provisioning<'_, '_>) -> Result<Option<networks::Network>, DeploymentError> {
+    pub(super) async fn ensure(&self, run: &Provisioning<'_>) -> Result<Option<networks::Network>, DeploymentError> {
         let networks = &self.network.networks;
         let target = OperationTarget::Subnet { network: self.network.declared.name.clone(), subnet: self.spec.prefix };
         let steps = Steps::of(

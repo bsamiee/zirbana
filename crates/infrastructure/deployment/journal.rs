@@ -1,5 +1,6 @@
+use core::cmp::Ordering;
+use core::fmt;
 use core::num::NonZero;
-use core::{fmt, slice};
 use std::collections::{BTreeMap, BTreeSet};
 
 use gix_hash::ObjectId;
@@ -10,28 +11,16 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
 use uuid::Uuid;
+use zirbana::errors::grouped;
 use zirbana::machine::AssetKey;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Id, Kind};
-
-use crate::errors::StateFailure;
+use zirbana_state::StateFailure;
+use zirbana_state::records::{Address, Fingerprint, Receipt, Revision};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [IDENTITY]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
-#[serde(deny_unknown_fields)]
-#[display("{at}/{id}")]
-pub struct Revision {
-    pub at: Timestamp,
-    pub id: Uuid,
-}
-
-impl Revision {
-    #[must_use]
-    pub fn new(at: Timestamp) -> Self { Self { at, id: Uuid::new_v4() } }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +126,20 @@ pub enum OperationTarget {
     SubnetRoute { network: Name, subnet: IpNet, destination: IpNet },
     #[display("backup of {instance}/{database}")]
     Backup { instance: Name, database: String },
+    #[display("service {_0}")]
+    Service(Name),
+}
+
+impl PartialOrd for OperationTarget {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+
+impl Ord for OperationTarget {
+    fn cmp(&self, other: &Self) -> Ordering { self.to_string().cmp(&other.to_string()) }
+}
+
+impl Address for OperationTarget {
+    fn contains(&self, other: &Self) -> bool { *self == Self::Release || self == other }
 }
 
 impl From<AssetKey> for OperationTarget {
@@ -150,45 +153,18 @@ impl From<AssetKey> for OperationTarget {
     }
 }
 
-impl OperationTarget {
-    const fn provider(&self) -> bool {
-        !matches!(
-            self,
-            Self::Release
-                | Self::Artifact { .. }
-                | Self::ArtifactReplica { .. }
-                | Self::Task { .. }
-                | Self::Process { .. }
-                | Self::Seed { .. }
-                | Self::Preview { .. }
-                | Self::Route(_)
-                | Self::Ingress(_)
-                | Self::Container { .. }
-                | Self::Network { .. }
-                | Self::Backup { .. },
-        )
-    }
-}
-
 impl OperationId {
     pub(crate) const fn is_release(&self) -> bool { matches!((&self.target, self.action), (OperationTarget::Release, OperationAction::Apply | OperationAction::Rollback)) }
 
-    const fn belongs_to_release(&self, held: &Operation) -> bool {
-        match (&self.target, self.action) {
+    const fn belongs_to_release(&self) -> bool {
+        matches!(
+            (&self.target, self.action),
             (OperationTarget::Release | OperationTarget::Artifact { .. } | OperationTarget::ArtifactReplica { .. } | OperationTarget::Process { .. }, _)
-            | (OperationTarget::Machine(_), OperationAction::Apply) => true,
-            (OperationTarget::Task { .. }, _) => held.receipts.is_empty(),
-            _ => false,
-        }
+                | (OperationTarget::Machine(_), OperationAction::Apply)
+        )
     }
 
-    const fn exclusive(&self) -> bool {
-        match (&self.target, self.action) {
-            (OperationTarget::Machine(_), OperationAction::Apply) => false,
-            (OperationTarget::Route(_) | OperationTarget::Ingress(_) | OperationTarget::Backup { .. } | OperationTarget::Container { .. } | OperationTarget::Network { .. }, _) => true,
-            (target, _) => target.provider(),
-        }
-    }
+    const fn is_exclusive(&self) -> bool { !self.belongs_to_release() && !matches!(self.target, OperationTarget::Task { .. } | OperationTarget::Seed { .. } | OperationTarget::Preview { .. }) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -248,7 +224,7 @@ pub enum NativeReceipt {
         source: Revision,
     },
     ReleaseGuard {
-        digest: Digest,
+        digest: Fingerprint,
     },
     Rollback {
         from: Revision,
@@ -271,43 +247,31 @@ impl NativeReceipt {
         }
     }
 
-    fn completes(&self, id: &OperationId) -> Option<bool> {
-        let (target, retires) = (&id.target, id.action == OperationAction::Retire);
-        let (belongs, terminal) = match self {
-            Self::Artifact { .. } => (matches!(target, OperationTarget::Artifact { .. } | OperationTarget::ArtifactReplica { .. }), true),
-            Self::Machine { .. } => (matches!(target, OperationTarget::Machine(_)), true),
-            Self::ProviderOperation { .. } => (target.provider(), false),
-            Self::ProviderAllocation { .. } => (target.provider(), true),
-            Self::Task { exit, .. } => (matches!(target, OperationTarget::Task { .. } | OperationTarget::Seed { .. }), *exit == Some(0)),
-            Self::Process { .. } => (matches!(target, OperationTarget::Process { .. }), true),
-            Self::Preview { .. } => (matches!(target, OperationTarget::Preview { .. }), true),
-            Self::ReleaseSource(_) => (matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Apply)), false),
-            Self::ReleaseRepair { source } => (matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Apply)) && source.id != id.revision.id, false),
-            Self::Rollback { .. } => (matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Rollback)), false),
-            Self::ReleaseGuard { .. } => (id.is_release(), true),
-            Self::Route { .. } => (matches!(target, OperationTarget::Route(_) | OperationTarget::Ingress(_)), true),
-            Self::Backup { .. } => (matches!(target, OperationTarget::Backup { .. }), true),
-            Self::Removed => (retires, true),
-        };
-        belongs.then_some(terminal && retires == matches!(self, Self::Removed))
+    const fn settles(&self, action: OperationAction) -> bool {
+        match self {
+            Self::Removed => matches!(action, OperationAction::Retire),
+            Self::Task { exit, .. } => matches!(exit, Some(0)),
+            Self::ProviderOperation { .. } | Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. } => false,
+            _ => !matches!(action, OperationAction::Retire),
+        }
     }
 
-    fn follows(&self, previous: &Self, target: &OperationTarget) -> bool {
-        match (previous, self) {
-            (Self::Task { container: held, exit: None }, Self::Task { container: identity, exit: Some(_) })
-            | (Self::Machine { identity: held } | Self::ProviderAllocation { identity: held, .. }, Self::Machine { identity } | Self::ProviderAllocation { identity, .. }) => held == identity,
-            (Self::Task { exit: None, .. }, Self::Task { exit: None, .. }) => matches!(target, OperationTarget::Task { .. }),
-            (Self::ProviderOperation { locator: held, .. }, Self::ProviderOperation { locator, .. }) => held == locator,
+    fn succeeds(&self, held: &Self) -> bool {
+        match (held, self) {
+            (Self::Task { container: held, exit: None }, Self::Task { container: next, .. })
+            | (Self::ProviderOperation { locator: held, .. }, Self::ProviderOperation { locator: next, .. })
+            | (Self::Machine { identity: held } | Self::ProviderAllocation { identity: held, .. }, Self::Machine { identity: next } | Self::ProviderAllocation { identity: next, .. }) => held == next,
             (_, Self::Removed)
-            | (Self::ReleaseGuard { .. }, Self::ReleaseGuard { .. })
+            | (Self::ReleaseGuard { .. } | Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. }, Self::ReleaseGuard { .. })
             | (Self::Route { .. }, Self::Route { .. })
-            | (Self::ReleaseSource(_) | Self::ReleaseRepair { .. } | Self::Rollback { .. }, Self::ReleaseGuard { .. })
             | (Self::ProviderOperation { .. }, Self::ProviderAllocation { .. })
             | (Self::ProviderAllocation { .. }, Self::ProviderOperation { .. }) => true,
             _ => false,
         }
     }
 }
+
+impl Receipt for NativeReceipt {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -379,42 +343,38 @@ impl Operation {
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Journal(#[serde_as(as = "MapPreventDuplicates<_, _>")] BTreeMap<Uuid, Vec<(OperationId, Operation)>>);
+pub struct Journal(#[serde_as(as = "MapPreventDuplicates<_, _>")] BTreeMap<NonZero<usize>, (OperationId, Operation)>);
 
 impl Journal {
     #[must_use]
     pub const fn is_empty(&self) -> bool { self.0.is_empty() }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&OperationId, &Operation)> { self.0.values().flatten().map(|(id, operation)| (id, operation)) }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&OperationId, &Operation)> + Clone { self.0.values().map(|(id, operation)| (id, operation)) }
 
-    pub fn releases(&self) -> impl Iterator<Item = (Revision, &[(OperationId, Operation)])> { self.0.values().filter_map(|release| release.first().map(|(id, _)| (id.revision, release.as_slice()))) }
+    pub fn unsettled(&self) -> impl DoubleEndedIterator<Item = (&OperationId, &Operation)> { self.iter().filter(|(_, operation)| operation.settlement.is_none()) }
 
-    pub fn unsettled(&self) -> impl Iterator<Item = (&OperationId, &Operation)> { self.iter().filter(|(_, operation)| operation.settlement.is_none()) }
+    pub fn for_revision(&self, revision: Revision) -> impl DoubleEndedIterator<Item = (&OperationId, &Operation)> { self.iter().filter(move |(id, _)| id.revision == revision) }
 
     #[must_use]
-    pub fn get(&self, id: &OperationId) -> Option<&Operation> { self.for_revision(id.revision).find_map(|(held, operation)| (held == id).then_some(operation)) }
+    pub fn revisions(&self) -> BTreeMap<Revision, Vec<(&OperationId, &Operation)>> { grouped(self.iter().map(|(id, operation)| (id.revision, [(id, operation)]))) }
 
-    pub fn require(&self, id: &OperationId) -> Result<&Operation, StateFailure> { self.get(id).ok_or_else(|| conflict(id, "the operation has no persisted intent")) }
+    #[must_use]
+    pub fn get(&self, id: &OperationId) -> Option<&Operation> { self.iter().rfind(|(held, _)| *held == id).map(|(_, operation)| operation) }
 
-    pub fn for_revision(&self, revision: Revision) -> impl DoubleEndedIterator<Item = (&OperationId, &Operation)> {
-        self.0.get(&revision.id).into_iter().flatten().filter(move |(id, _)| id.revision == revision).map(|(id, operation)| (id, operation))
-    }
+    pub fn require(&self, id: &OperationId) -> Result<&Operation, StateFailure> { self.get(id).ok_or_else(|| conflict(id, "has no recorded intent")) }
 
     #[must_use]
     pub fn repair_source(&self, revision: Revision) -> Option<Revision> {
         let release = self.get(&OperationId { revision, target: OperationTarget::Release, action: OperationAction::Apply })?;
-        let source = release.receipts().iter().find_map(|receipt| match receipt {
+        let source = release.receipts.iter().find_map(|receipt| match receipt {
             NativeReceipt::ReleaseRepair { source } => Some(*source),
             _ => None,
         })?;
-        self.for_revision(source).any(|(id, predecessor)| id.is_release() && predecessor.sequence() < release.sequence()).then_some(source)
+        self.for_revision(source).any(|(id, predecessor)| id.is_release() && predecessor.sequence < release.sequence).then_some(source)
     }
 
-    #[must_use]
-    pub fn latest(&self, target: &OperationTarget) -> Option<(&OperationId, &Operation)> { self.latest_where(target, |_, _| true) }
-
     pub fn latest_where(&self, target: &OperationTarget, matches: impl Fn(&OperationId, &Operation) -> bool) -> Option<(&OperationId, &Operation)> {
-        self.iter().filter(|(id, operation)| &id.target == target && matches(id, operation)).max_by_key(|(_, operation)| operation.sequence())
+        self.iter().rfind(|(id, operation)| id.target == *target && matches(id, operation))
     }
 
     #[must_use]
@@ -431,81 +391,68 @@ impl Journal {
     pub fn intend(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>) -> Result<Uuid, StateFailure> { self.begin(id, at, machine, None) }
 
     pub(crate) fn begin(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>, receipt: Option<NativeReceipt>) -> Result<Uuid, StateFailure> {
-        if self.0.get(&id.revision.id).and_then(|entries| entries.first()).is_some_and(|(prior, _)| prior.revision != id.revision) {
-            return Err(conflict(id, "the revision identifier was already used with a different start time"));
-        }
         match self.get(id) {
-            Some(held) if held.machine != machine => Err(conflict(id, "the operation was accepted for a different machine")),
-            Some(held) if receipt.as_ref().is_none_or(|prior| held.receipts.contains(prior)) => Ok(held.request),
-            Some(held) => {
-                let request = held.request;
-                self.record(id, receipt, None).map(|()| request)
+            Some(held) if held.machine != machine => return Err(conflict(id, "was accepted for a different machine")),
+            Some(held) if receipt.as_ref().is_none_or(|prior| held.receipts.contains(prior)) => return Ok(held.request),
+            Some(_) => (),
+            None => {
+                let open = self.unsettled().find(|(prior, _)| id.is_exclusive() && prior.is_exclusive() && prior.target == id.target);
+                open.map_or(Ok(()), |(prior, held)| Err(conflict(id, format_args!("must wait. Recover pending request {} for {prior} first", held.request))))?;
+                let sequence = self.0.last_key_value().map_or(NonZero::<usize>::MIN, |(last, _)| last.saturating_add(1));
+                self.0.insert(sequence, (id.clone(), Operation { request: Uuid::new_v4(), sequence, at, machine, receipts: Vec::new(), settlement: None }));
             }
-            None => match id.exclusive().then(|| self.unsettled().find(|(prior, _)| prior.target == id.target && prior.exclusive())).flatten() {
-                Some((prior, operation)) => Err(conflict(id, format_args!("recover pending request {} for {prior} before changing this resource", operation.request))),
-                None => {
-                    let sequence = NonZero::<usize>::MIN.checked_add(self.0.values().map(Vec::len).sum()).ok_or_else(|| conflict(id, "the journal has exhausted its operation sequence"))?;
-                    let mut operation = Operation { request: Uuid::new_v4(), sequence, at, machine, receipts: Vec::new(), settlement: None };
-                    apply_record(&mut operation, id, receipt, None)?;
-                    let request = operation.request;
-                    self.0.entry(id.revision.id).or_default().push((id.clone(), operation));
-                    Ok(request)
-                }
-            },
         }
+        self.record(id, receipt, None)
     }
 
-    pub fn receive(&mut self, id: &OperationId, receipt: NativeReceipt) -> Result<(), StateFailure> { self.record(id, Some(receipt), None) }
+    pub fn receive(&mut self, id: &OperationId, receipt: NativeReceipt) -> Result<(), StateFailure> { self.record(id, Some(receipt), None).map(drop) }
 
-    pub fn finish(&mut self, id: &OperationId, outcome: OperationOutcome, at: Timestamp) -> Result<(), StateFailure> { self.record(id, None, Some(Settlement { outcome, at })) }
+    pub fn finish(&mut self, id: &OperationId, outcome: OperationOutcome, at: Timestamp) -> Result<(), StateFailure> { self.record(id, None, Some(Settlement { outcome, at })).map(drop) }
 
     pub fn complete(&mut self, id: &OperationId, receipt: NativeReceipt, at: Timestamp) -> Result<(), StateFailure> {
-        self.record(id, Some(receipt), Some(Settlement { outcome: OperationOutcome::Applied, at }))
+        self.record(id, Some(receipt), Some(Settlement { outcome: OperationOutcome::Applied, at })).map(drop)
     }
 
-    pub(super) fn replace_releases(&mut self, current: Option<Revision>, at: Timestamp) {
-        let reason = |previous| current.map_or_else(|| "its release was withdrawn".to_owned(), |revision| format!("release {revision} replaced {previous}"));
+    pub(crate) fn replace_releases(&mut self, current: Option<Revision>, at: Timestamp) {
         let repairs = core::iter::successors(current.and_then(|revision| self.repair_source(revision)), |&revision| self.repair_source(revision)).collect::<BTreeSet<_>>();
-        let replaced = self.0.values_mut().flatten().filter(|(id, held)| {
-            Some(id.revision) != current
-                && held.settlement.is_none()
-                && id.belongs_to_release(held)
-                && !(matches!((&id.target, id.action), (OperationTarget::Task { .. }, OperationAction::Run)) && repairs.contains(&id.revision))
+        let replaced = self.0.values_mut().filter(|(id, held)| {
+            let untouched = matches!(id.target, OperationTarget::Task { .. }) && held.receipts.is_empty() && !repairs.contains(&id.revision);
+            Some(id.revision) != current && held.settlement.is_none() && (id.belongs_to_release() || untouched)
         });
-        replaced.for_each(|(id, held)| held.settlement = Some(Settlement { outcome: OperationOutcome::Rejected { reason: reason(id.revision) }, at }));
+        replaced.for_each(|(id, held)| {
+            let reason = current.map_or_else(|| "its release was withdrawn".to_owned(), |revision| format!("release {revision} replaced {}", id.revision));
+            held.settlement = Some(Settlement { outcome: OperationOutcome::Rejected { reason }, at });
+        });
     }
 
-    fn record(&mut self, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<(), StateFailure> {
-        let held = self.0.get_mut(&id.revision.id).into_iter().flatten().find_map(|(held, operation)| (held == id).then_some(operation));
-        apply_record(held.ok_or_else(|| conflict(id, "the operation has no persisted intent"))?, id, receipt, settlement)
+    pub(crate) fn split(self) -> BTreeMap<OperationTarget, Self> {
+        self.0.into_iter().fold(BTreeMap::<_, Self>::new(), |mut held, (sequence, entry)| {
+            held.entry(entry.0.target.clone()).or_default().0.insert(sequence, entry);
+            held
+        })
+    }
+
+    pub(crate) fn join(&mut self, part: Self) { self.0.extend(part.0); }
+
+    fn record(&mut self, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<Uuid, StateFailure> {
+        let (_, held) = self.0.values_mut().rfind(|(held, _)| held == id).ok_or_else(|| conflict(id, "has no recorded intent"))?;
+        let next = receipt.filter(|next| held.receipts.last() != Some(next));
+        let completes = next.as_ref().or_else(|| held.receipts.last()).is_some_and(|last| last.settles(id.action));
+        let admitted = next.as_ref().is_none_or(|received| {
+            let open = held.settlement.as_ref().is_none_or(|settled| settled.outcome == OperationOutcome::Applied && matches!(received, NativeReceipt::ReleaseGuard { .. }));
+            open && held.receipts.iter().all(|prior| received.succeeds(prior))
+        });
+        admitted.ok_or_else(|| conflict(id, "cannot accept this receipt after the recorded ones"))?;
+        let settles = settlement.as_ref().is_none_or(|settling| held.settlement.as_ref().map_or(completes || settling.outcome != OperationOutcome::Applied, |prior| prior.outcome == settling.outcome));
+        settles.ok_or_else(|| conflict(id, "has a different result or no receipt that completes it"))?;
+        held.receipts.extend(next);
+        held.settlement = held.settlement.take().or(settlement);
+        Ok(held.request)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn apply_record(Operation { receipts, settlement: settled, .. }: &mut Operation, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<(), StateFailure> {
-    let advance = receipt.filter(|next| receipts.last() != Some(next));
-    let predecessors = match (&id.target, receipts.as_slice()) {
-        (OperationTarget::Task { .. }, [.., last]) => slice::from_ref(last),
-        _ => receipts.as_slice(),
-    };
-    if let Some(next) = &advance
-        && (settled.as_ref().is_some_and(|prior| !matches!((&prior.outcome, next), (OperationOutcome::Applied, NativeReceipt::ReleaseGuard { .. })))
-            || next.completes(id).is_none()
-            || !predecessors.iter().all(|prior| next.follows(prior, &id.target)))
-    {
-        return Err(conflict(id, "the receipt conflicts with the recorded evidence or the operation target"));
-    }
-    let settles = settlement.as_ref().is_none_or(|next| match settled {
-        Some(prior) => prior.outcome == next.outcome,
-        None => next.outcome != OperationOutcome::Applied || advance.as_ref().or_else(|| receipts.last()).and_then(|last| last.completes(id)) == Some(true),
-    });
-    settles.ok_or_else(|| conflict(id, "the result conflicts with a previous completion or lacks native evidence"))?;
-    receipts.extend(advance);
-    *settled = settled.take().or(settlement);
-    Ok(())
-}
-
-fn conflict(id: &OperationId, reason: impl fmt::Display) -> StateFailure { StateFailure::Operation { id: Box::new(id.clone()), reason: reason.to_string() } }
+fn conflict(id: &OperationId, reason: impl fmt::Display) -> StateFailure { StateFailure::Conflict { subject: id.to_string(), reason: reason.to_string() } }
 
 fn suffix(mark: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |output| value.as_ref().map_or(Ok(()), |held| write!(output, "{mark}{held}"))) }
