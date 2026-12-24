@@ -69,7 +69,7 @@ pub async fn import_releases<'document>(
 
 pub async fn publish(run: &mut Run, report: &Collection, document: &Document, target: &Target, file: PathBuf, otlp: bool) -> Result<(), DeploymentError> {
     run.bounded(async || {
-        let store = TelemetryStore::open(&file).await?;
+        let store = TelemetryStore::new(&file);
         let destination = report.subject();
         store.record(&report.batch(), Timestamp::now(), None, otlp.then_some(destination.as_str()).as_slice()).await?;
         if otlp {
