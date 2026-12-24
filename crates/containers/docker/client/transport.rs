@@ -115,15 +115,19 @@ pub(super) fn connect(dialer: &Dialer) -> Result<bollard::Docker, Error> {
     let build = |idle| Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(idle).build(dialer.clone());
     let client = build(usize::MAX);
     #[cfg(feature = "ssh")]
-    let (client, fallback, channels) = (Arc::new(Mutex::new(Some(client))), build(0), dialer.channels.clone());
+    let (client, direct) = match dialer.host {
+        Host::Ssh(_) => (build(0), Some((dialer.channels.clone(), Arc::new(Mutex::new(Some(client)))))),
+        Host::Socket(_) | Host::VirtualMachine(_) => (client, None),
+    };
     let send = move |request: BollardRequest| {
         #[cfg(feature = "ssh")]
-        let client = {
-            let mut slot = client.lock().unwrap_or_else(PoisonError::into_inner);
-            if channels.uses_command() {
-                slot.take();
+        let client = match &direct {
+            Some((channels, pooled)) => {
+                let mut slot = pooled.lock().unwrap_or_else(PoisonError::into_inner);
+                slot.take_if(|_| channels.uses_command());
+                slot.as_ref().unwrap_or(&client).clone()
             }
-            slot.as_ref().unwrap_or(&fallback).clone()
+            None => client.clone(),
         };
         #[cfg(not(feature = "ssh"))]
         let client = client.clone();
