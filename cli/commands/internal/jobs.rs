@@ -38,11 +38,7 @@ async fn emit(output: &mut Writer, event: &WorkerEvent) -> Result<(), CliError> 
     let mut message = serde_json::to_vec(event).map_err(JobsError::from)?;
     message.retain(|byte| !matches!(byte, b'\r' | b'\n'));
     message.push(b'\n');
-    let written = async {
-        output.write_all(&message).await?;
-        output.flush().await
-    };
-    written.await.map_err(|source| CliError::Io { action: Action::Worker, source })
+    output.write_all(&message).await.map_err(|source| CliError::Io { action: Action::Worker, source })
 }
 
 pub(super) async fn run() -> Result<(), CliError> {
