@@ -20,7 +20,7 @@ use tokio::task;
 use tokio_util::io::ReaderStream;
 
 use crate::errors::RegistryError;
-use crate::index::{Chunks, Content, Document, Manifest, Variant, decode, digest, select, sha256, variants};
+use crate::index::{Chunks, Content, Document, Manifest, Variant, decode, encoded, select, sha256, variants};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -219,14 +219,14 @@ fn package(archive: &mut Builder<NamedTempFile>, kind: Kind, write: impl FnOnce(
     drop(layer);
     let Digesting { inner: encoder, hash: unpacked, .. } = content;
     let Digesting { inner: mut compressed, hash, length } = encoder.finish()?;
-    let packed = Descriptor::new(MediaType::ImageLayerGzip, length, digest(hash.finalize()));
+    let packed = Descriptor::new(MediaType::ImageLayerGzip, length, encoded(hash.finalize()));
     compressed.rewind()?;
     archive.append_data(&mut header(length), blob(packed.digest()), compressed)?;
     let (platform, configuration) = match kind {
         Kind::Artifact(media_type, configuration) => (None, store(archive, media_type, &configuration)?),
         Kind::Image(platform, config) => {
             let (mut root, mut configuration) = (RootFs::default(), ImageConfiguration::default());
-            root.set_diff_ids(vec![digest(unpacked.finalize()).to_string()]);
+            root.set_diff_ids(vec![encoded(unpacked.finalize()).to_string()]);
             configuration.set_architecture(platform.architecture().clone()).set_os(platform.os().clone()).set_variant(platform.variant().clone()).set_config(Some(*config)).set_rootfs(root);
             (Some(platform), store(archive, MediaType::ImageConfig, &json(&configuration)?)?)
         }

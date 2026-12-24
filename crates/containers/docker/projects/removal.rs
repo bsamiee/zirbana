@@ -1,4 +1,3 @@
-use core::fmt;
 use core::num::NonZero;
 use core::pin::Pin;
 use std::collections::{BTreeSet, HashMap};
@@ -52,14 +51,13 @@ impl Scope<'_> {
     }
 }
 
+#[derive(derive_more::Debug)]
 pub struct Reaper {
     name: String,
+    #[debug(skip)]
     input: Pin<Box<dyn AsyncWrite + Send>>,
+    #[debug(skip)]
     answers: Lines<Pin<Box<dyn AsyncBufRead + Send>>>,
-}
-
-impl fmt::Debug for Reaper {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Reaper").field("name", &self.name).finish_non_exhaustive() }
 }
 
 impl Reaper {
@@ -88,7 +86,7 @@ impl Docker {
     pub async fn reaper(&self, scope: Scope<'_>) -> Result<Reaper, DockerError> {
         let filter = serde_json::to_string(&scope.filter())?;
         let name = format!("{}.reaper.{}", scope.namespace, hex::encode(Hash::hash(filter.as_bytes())));
-        let labels = Scope { session: scope.session.or(Some(&name)), ..scope }.stated().map(|(label, value)| (scope.namespace.key(label), value.to_owned())).collect::<HashMap<_, _>>();
+        let labels = scope.namespace.keyed(Scope { session: scope.session.or(Some(&name)), ..scope }.stated()).collect::<HashMap<_, _>>();
         let image = self.acquire(&IMAGES.curl, None).await?.id.to_string();
         let start = async |socket: &Path| {
             let socket = Mount { typ: Some(MountType::BIND), source: Some(socket.display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
@@ -138,7 +136,7 @@ impl Docker {
     }
 
     pub async fn remove_owned(&self, project: &Project, id: &str) -> Result<(), DockerError> {
-        let durable = |held: Option<&String>, labels| held.is_some_and(|held| held == id) && project.owns(labels) && project.label(labels, Label::Session).is_none();
+        let durable = |held: Option<&String>, labels| held.is_some_and(|held| held == id) && project.owns(labels) && project.namespace.value(labels, Label::Session).is_none();
         let (container, network) = future::join(self.container(id), self.network(id)).await;
         let owner = match (container?, network?) {
             (None, None) => return Ok(()),

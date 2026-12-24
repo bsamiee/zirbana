@@ -2,7 +2,6 @@ mod file_sync;
 mod progress;
 mod session;
 
-use core::fmt;
 use core::pin::pin;
 use core::task::{Context, Poll};
 use std::collections::{BTreeMap, HashMap};
@@ -40,15 +39,13 @@ use crate::errors::BuildError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, derive_more::Debug)]
 pub struct Builder {
     platforms: Vec<Platform>,
+    #[debug(skip)]
     client: ControlClient<Connection>,
+    #[debug(skip)]
     _connection: Arc<AbortOnDropHandle<()>>,
-}
-
-impl fmt::Debug for Builder {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Builder").field("platforms", &self.platforms).finish_non_exhaustive() }
 }
 
 #[derive(Clone)]

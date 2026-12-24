@@ -98,17 +98,16 @@ enum Access {
     Writing,
 }
 
+#[derive(derive_more::Debug)]
 pub struct Client {
+    #[debug(skip)]
     options: Box<dyn Fn() -> ClientConfig + Send + Sync>,
+    #[debug(skip)]
     transports: Mutex<HashMap<(Access, bool), oci_client::Client>>,
     credentials: AuthConfig,
     mirrors: BTreeMap<Host, Host>,
     requests: Semaphore,
     uploads: Semaphore,
-}
-
-impl fmt::Debug for Client {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result { output.debug_struct("Client").field("mirrors", &self.mirrors).finish_non_exhaustive() }
 }
 
 impl Client {

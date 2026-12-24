@@ -116,7 +116,7 @@ impl Docker {
 
 pub(crate) fn recorded_probe(project: &Project, held: &ContainerInspectResponse) -> Result<Probe, DockerError> {
     let name = name_of(held).unwrap_or("container");
-    decode(name, project.label(labels(held), Label::Readiness).ok_or_else(|| DockerError::missing(format!("recorded probe of {name}")))?.as_bytes())
+    decode(name, project.namespace.value(labels(held), Label::Readiness).ok_or_else(|| DockerError::missing(format!("recorded probe of {name}")))?.as_bytes())
 }
 
 struct Waiting<'spec> {

@@ -1,4 +1,3 @@
-use core::fmt;
 use core::pin::{Pin, pin};
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -60,14 +59,13 @@ impl From<&ContainerState> for Exit {
     }
 }
 
+#[derive(derive_more::Debug)]
 pub struct Attached {
     pub id: String,
+    #[debug(skip)]
     pub input: Pin<Box<dyn AsyncWrite + Send>>,
+    #[debug(skip)]
     pub output: Pin<Box<dyn Stream<Item = Result<LogOutput, Error>> + Send>>,
-}
-
-impl fmt::Debug for Attached {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result { output.debug_struct("Attached").field("id", &self.id).finish_non_exhaustive() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

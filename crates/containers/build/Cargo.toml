@@ -23,7 +23,7 @@ bollard-buildkit-proto = { workspace = true, features = ["grpc"] }
 bollard.workspace = true
 bytes.workspace = true
 cargo-util-schemas.workspace = true
-derive_more = { workspace = true, features = ["display", "from_str"] }
+derive_more = { workspace = true, features = ["debug", "display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
 gix = { workspace = true, features = ["parallel"] }

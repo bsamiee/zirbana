@@ -120,7 +120,7 @@ impl Docker {
                 self.wait_ready(spec, &id).await?;
             }
             if restart_policy.is_some() {
-                self.update(&id, ContainerUpdateBody { restart_policy, ..ContainerUpdateBody::default() }).await?;
+                self.api().update_container(&id, ContainerUpdateBody { restart_policy, ..ContainerUpdateBody::default() }).await.map_err(DockerError::from)?;
             }
             candidates.push((*spec, id));
         }

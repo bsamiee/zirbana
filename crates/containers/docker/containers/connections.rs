@@ -121,7 +121,7 @@ impl Docker {
 
     pub(crate) async fn drain_and_stop(&self, project: &Project, container: &str) -> Result<(), DockerError> {
         let held = self.container(container).await?.filter(is_running);
-        let within = held.as_ref().and_then(|held| project.label(labels(held), Label::Drain)?.parse().ok()).map_or(Duration::ZERO, Duration::from_millis);
+        let within = held.as_ref().and_then(|held| project.namespace.value(labels(held), Label::Drain)?.parse().ok()).map_or(Duration::ZERO, Duration::from_millis);
         if !within.is_zero()
             && let Err(error) = self.wait_idle(&project.namespace, container, within).await
         {

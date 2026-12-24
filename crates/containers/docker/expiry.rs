@@ -41,11 +41,8 @@ impl Lifetime {
     #[must_use]
     pub fn labels(&self, project: &Project, identity: &str, deadline: Timestamp) -> HashMap<String, String> {
         let renewal = self.renews_on_activity.then(|| (Label::Renew, "activity".to_owned()));
-        [(Label::Time, self.time.to_string()), (Label::Expiry, self.hash(project, identity)), (Label::Deadline, deadline.to_string())]
-            .into_iter()
-            .chain(renewal)
-            .map(|(label, value)| (project.namespace.key(label), value))
-            .collect()
+        let stated = [(Label::Time, self.time.to_string()), (Label::Expiry, self.hash(project, identity)), (Label::Deadline, deadline.to_string())];
+        project.namespace.keyed(stated.into_iter().chain(renewal)).collect()
     }
 
     pub fn deadline(
@@ -58,7 +55,7 @@ impl Lifetime {
     ) -> Result<Timestamp, DockerError> {
         let hash = self.hash(project, identity);
         let same = |held: &&ContainerInspectResponse| {
-            let lifetime = project.label(labels(held), Label::Expiry);
+            let lifetime = project.namespace.value(labels(held), Label::Expiry);
             name_of(held) == Some(name) && project.owns(labels(held)) && lifetime.is_none_or(|lifetime| lifetime == hash)
         };
         let standing = observed.iter().find(same).and_then(|held| due(&project.namespace, held.id.as_ref().and_then(|id| deadlines.get(id)), labels(held)));

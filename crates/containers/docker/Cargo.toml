@@ -32,7 +32,7 @@ ssh = ["dep:zirbana-ssh", "zirbana-registry/server"]
 [dependencies]
 backon.workspace = true
 bollard.workspace = true
-derive_more = { workspace = true, features = ["display", "from_str"] }
+derive_more = { workspace = true, features = ["debug", "display", "from", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
