@@ -1,3 +1,5 @@
+#[cfg(feature = "ssh")]
+use core::net::Ipv4Addr;
 use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use std::collections::BTreeSet;
@@ -9,6 +11,8 @@ use procfs_core::net::{TcpNetEntries, TcpState};
 use procfs_core::{ExplicitSystemInfo, FromBufReadSI};
 
 use crate::client::Docker;
+#[cfg(feature = "ssh")]
+use crate::client::Host;
 use crate::containers::is_running;
 use crate::errors::DockerError;
 
@@ -87,6 +91,23 @@ pub(crate) fn allocated(message: &str) -> Option<NonZero<u16>> {
 // --- [CONNECTIONS]
 
 impl Docker {
+    pub async fn with_loopback<T, E: From<DockerError>>(&self, port: NonZero<u16>, run: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, E> {
+        #[cfg(feature = "ssh")]
+        if let Host::Ssh(connection) = self.host() {
+            let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port.get()));
+            let forward = connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), target.into()).await.map_err(DockerError::from)?;
+            let result = run(forward.port()).await;
+            return match (result, forward.close().await.map_err(DockerError::from)) {
+                (Ok(_), Err(error)) => Err(error.into()),
+                (result, closed) => {
+                    closed.unwrap_or_else(|error| tracing::warn!(%error, "could not close the forwarded port"));
+                    result
+                }
+            };
+        }
+        run(port).await
+    }
+
     pub async fn tcp_peers(&self, container: &str) -> Result<BTreeSet<SocketAddr>, DockerError> {
         const SYSTEM: ExplicitSystemInfo = ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 0, page_size: 0, is_little_endian: cfg!(target_endian = "little") };
         let command = ["cat", "/proc/net/tcp", "/proc/net/tcp6"].map(str::to_owned).into();
