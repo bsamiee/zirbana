@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
-use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+use zirbana_accounts::{Provider, Refusal};
+use zirbana_accounts::{ProviderError, Scope};
 use zirbana_costs::prices::Price;
 
 use crate::servers::Engine;
