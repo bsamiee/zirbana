@@ -8,7 +8,6 @@ use http::StatusCode;
 use jiff::Timestamp;
 use object_store::path::Path;
 use object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, Result, RetryError, UpdateVersion};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::errors::StateFailure;
@@ -82,49 +81,17 @@ impl<T: ObjectStore> Store for T {
     }
 }
 
-pub(crate) struct Document<'store, T> {
-    store: &'store dyn Store,
-    key: Path,
-    pub(crate) version: Option<UpdateVersion>,
-    pub(crate) value: Option<T>,
-}
-
-impl<'store, T: DeserializeOwned + Serialize> Document<'store, T> {
-    pub(crate) async fn open(store: &'store dyn Store, key: Path) -> Result<Self, StateFailure> {
-        let found = store.read(&key).await?;
-        let mut document = Self { store, key, version: None, value: None };
-        document.hold(found)?;
-        Ok(document)
-    }
-
-    pub(crate) async fn replace(&mut self, next: T) -> Result<bool, StateFailure> {
-        match put(self.store, &self.key, self.version.as_ref(), &serde_json::to_vec(&next)?.into()).await? {
-            Ok(version) => {
-                (self.version, self.value) = (Some(version), Some(next));
-                Ok(true)
-            }
-            Err(found) => self.hold(found).map(|()| false),
-        }
-    }
-
-    fn hold(&mut self, found: Option<Stored>) -> Result<(), StateFailure> {
-        self.value = found.as_ref().map(|found| decode(self.store, &self.key, &found.bytes)).transpose()?;
-        self.version = found.map(|found| found.version);
-        Ok(())
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn put(store: &dyn Store, key: &Path, at: Option<&UpdateVersion>, bytes: &Bytes) -> Result<Result<UpdateVersion, Option<Stored>>> {
-    match store.write(key, at, bytes.clone()).await {
-        Ok(Some(version)) => Ok(Ok(version)),
-        refused => match (store.read(key).await, refused.err()) {
-            (Ok(Some(found)), _) if found.bytes == *bytes => Ok(Ok(found.version)),
-            (Ok(found), Some(source)) if found.as_ref().map(|found| &found.version) == at => Err(source),
-            (Ok(found), _) => Ok(Err(found)),
-            (Err(_), Some(source)) | (Err(source), None) => Err(source),
-        },
+pub(crate) async fn put(store: &dyn Store, key: &Path, at: Option<&UpdateVersion>, bytes: &Bytes) -> Result<Option<UpdateVersion>> {
+    let refused = match store.write(key, at, bytes.clone()).await {
+        Ok(Some(version)) => return Ok(Some(version)),
+        refused => refused,
+    };
+    match (store.read(key).await?, refused) {
+        (Some(found), _) if found.bytes == *bytes => Ok(Some(found.version)),
+        (found, Err(source)) if found.as_ref().map(|found| &found.version) == at => Err(source),
+        _ => Ok(None),
     }
 }
 

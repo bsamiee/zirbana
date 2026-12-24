@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Claims, a request journal and release history in local files, object stores and PostgreSQL"
-keywords = ["state", "lock", "journal", "object-store", "postgres"]
+description = "One value per address that many programs change at once, in local files, object stores and PostgreSQL"
+keywords = ["state", "lock", "fencing", "object-store", "postgres"]
 categories = ["data-structures", "asynchronous"]
 
 [lib]
@@ -26,7 +26,7 @@ age.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
-derive_more = { workspace = true, features = ["debug", "display"] }
+derive_more = { workspace = true, features = ["debug", "deref", "display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
@@ -35,6 +35,7 @@ http.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
 jiff-sqlx = { workspace = true, optional = true }
 object_store.workspace = true
+rpds.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }

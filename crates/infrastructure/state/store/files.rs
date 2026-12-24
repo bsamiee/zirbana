@@ -73,11 +73,14 @@ impl Store for Files {
     }
 
     async fn hold(&self, key: &Path) -> Result<Option<Box<dyn Any + Send + Sync>>> {
-        let hold = |_: &std::path::Path, file: PathBuf| Lock::acquire(&file, Access::Exclusive).map(|held| -> Option<Box<dyn Any + Send + Sync>> { Some(Box::new(held)) });
+        let hold = |root: &std::path::Path, file: PathBuf| {
+            let _writing = Lock::acquire(&root.join("lock"), Access::Exclusive)?;
+            Lock::acquire(&file, Access::Exclusive).map(|held| -> Option<Box<dyn Any + Send + Sync>> { Some(Box::new(held)) })
+        };
         self.blocking(key, hold).await
     }
 
-    async fn is_held(&self, key: &Path) -> Result<Option<bool>> { self.blocking(key, |_, file| Lock::try_acquire(&file, Access::Shared).map(|free| Some(free.is_none()))).await }
+    async fn is_held(&self, key: &Path) -> Result<Option<bool>> { self.blocking(key, |_, file| Lock::is_held(&file).map(Some)).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
