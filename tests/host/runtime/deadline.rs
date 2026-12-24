@@ -1,11 +1,11 @@
 use core::assert_matches;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::process::Stdio;
 
-use bollard::models::ExecConfig;
+use bollard::models::{ExecConfig, HealthStatusEnum};
 use jiff::{Timestamp, ToSpan};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -17,9 +17,9 @@ use zirbana_deployment::containers::{declared, pinned};
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, labelled, project};
+use zirbana_docker::Label;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::{ImageReference, Label};
 use zirbana_placement::catalog::{ServiceEngine, ports};
 use zirbana_placement::resources::resolved;
 
@@ -59,10 +59,9 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
             let assessed = resolved(definition.document(), SYSTEM).map_err(super::diagnostics)?;
             let seen = docker.observe_project(&project, NonZero::<usize>::MIN).await.map_err(super::diagnostics)?;
             let [container] = assessed.containers.as_slice() else { return Err(io::Error::other("expected the declared cache container").into()) };
-            let spec = declared(&project, container, gateway, &ImageReference::from(&image), instant, (&seen.containers, records))?;
+            let spec = declared(&project, container, gateway, &image, instant, (&seen.containers, records))?;
             let plan = Plan::new(&project, &[spec], &[], &seen)?;
-            let images = plan.images([&image])?;
-            docker.apply_plan(&project, plan, images, &BTreeSet::new(), NonZero::<usize>::MIN).await.map_err(super::diagnostics)?;
+            docker.apply_plan(&project, plan, NonZero::<usize>::MIN).await.map_err(super::diagnostics)?;
             let listed = docker.project_containers(&project).await?;
             let current = listed.into_iter().find(|candidate| project.runs_currently(candidate)).ok_or_else(|| io::Error::other(format!("Docker lists no {name}")))?;
             Ok::<_, Box<dyn core::error::Error>>(current)
@@ -71,7 +70,7 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
         let id = first.id.as_ref().ok_or_else(|| io::Error::other("Docker omitted the cache container ID"))?;
         let initial = docker.api().inspect_container(id, None).await?;
         assert_eq!(labelled(first.labels.as_ref(), Label::Deadline).map(str::parse).transpose()?, Some(original));
-        assert_matches!(initial.state.as_ref(), Some(state) if state.running == Some(true) && state.health.is_none(), "the declared exec passed with no Docker health check");
+        assert_matches!(initial.state.as_ref(), Some(state) if state.running == Some(true) && state.health.as_ref().is_some_and(|health| health.status == Some(HealthStatusEnum::HEALTHY)), "the declared exec is Docker's own health check");
         let address = initial
             .network_settings
             .and_then(|settings| settings.networks)

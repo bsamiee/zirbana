@@ -1,6 +1,6 @@
 mod placement;
 
-use core::net::{Ipv6Addr, SocketAddr};
+use core::net::Ipv6Addr;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -553,14 +553,14 @@ fn app_process_connections_use_observed_addresses_or_the_declared_peer_without_a
     let project = definition(STOREFRONT)?;
     let app = named(&project, "storefront")?;
     let process = ProcessReference { app: named(&project, "catalog")?.id.clone(), process: Name::try_new("http")? };
-    let socket = SocketAddr::new(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x25).into(), 9188);
+    let host = url::Host::Ipv6(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x25));
     let resources = resolved(project.document(), Os::Linux).map_err(Failure::Resources)?;
     let values =
-        Bindings::new(&resources.instances).connect(project.document(), app, &BTreeMap::new(), Access::Bridge { proxy: None }, &BTreeMap::from([(process, socket)])).map_err(Failure::Connections)?;
+        Bindings::new(&resources.instances).connect(project.document(), app, &BTreeMap::new(), Access::Bridge { proxy: None }, &BTreeMap::from([(process, host)])).map_err(Failure::Connections)?;
     let found = ran(language, app, values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())), language.of(CONNECTIONS))?;
     assert_eq!(
         zirbana::decoding::read::<Value>(found.as_bytes())?,
-        json!([["2001:db8::25", 9188, "http://[2001:db8::25]:9188/"], ["catalog.health", 8299, "http://catalog.health:8299/"], false]),
+        json!([["2001:db8::25", 8188, "http://[2001:db8::25]:8188/"], ["catalog.health", 8299, "http://catalog.health:8299/"], false]),
         "{language:?}"
     );
     Ok(())

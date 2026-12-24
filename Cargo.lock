@@ -9779,6 +9779,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
+ "url",
  "zirbana",
  "zirbana-filesystem",
  "zirbana-placement",
@@ -9949,6 +9950,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
+ "petgraph",
  "procfs-core",
  "proptest",
  "regex-syntax",
@@ -9956,6 +9958,7 @@ dependencies = [
  "rustix",
  "secrecy",
  "serde",
+ "serde_jcs",
  "serde_json",
  "serde_path_to_error",
  "smol-tar",
@@ -9966,7 +9969,7 @@ dependencies = [
  "tiny_http",
  "tokio",
  "tokio-util",
- "tower-service",
+ "tower",
  "tracing",
  "url",
  "uuid",
@@ -10096,19 +10099,19 @@ dependencies = [
 name = "zirbana-lima"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "fs-err",
- "futures",
  "hex-literal",
- "nonempty-collections",
  "reqwest",
  "rstest",
  "serde",
+ "serde-saphyr",
  "serde_json",
- "serde_path_to_error",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "zirbana-filesystem",
+ "zirbana-machine",
 ]
 
 [[package]]

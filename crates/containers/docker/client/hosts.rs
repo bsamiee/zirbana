@@ -3,8 +3,6 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::net::UnixStream;
-
 use crate::client::Docker;
 use crate::errors::DockerError;
 
@@ -28,14 +26,11 @@ impl Host {
     pub fn socket(path: &Path) -> Self { Self::Socket(path.into()) }
 
     pub async fn answer(self) -> Result<Option<Docker>, DockerError> {
-        match &self {
-            Self::Socket(socket) | Self::VirtualMachine(socket) => match UnixStream::connect(socket).await {
-                Ok(_) => Docker::connect(self).map(Some),
-                Err(stopped) if matches!(stopped.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
-                Err(source) => Err(DockerError::Unreachable { socket: socket.to_path_buf(), source }),
-            },
-            #[cfg(feature = "ssh")]
-            Self::Ssh(_) => Docker::connect(self).map(Some),
+        let docker = Docker::connect(self)?;
+        match docker.open_stream().await {
+            Ok(_) => Ok(Some(docker)),
+            Err(DockerError::Unreachable { source, .. }) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
+            Err(refused) => Err(refused),
         }
     }
 }

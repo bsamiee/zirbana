@@ -7,8 +7,8 @@ use serde::Serialize;
 use zirbana::errors::grouped;
 use zirbana_docker::Label;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{Change, Plan};
-use zirbana_registry::PinnedImage;
+use zirbana_docker::projects::plan::{self, Change, Plan, Run};
+use zirbana_docker::projects::replacement::Member;
 
 use super::{Local, ObservedContainer};
 use crate::development::cleanup::Installation;
@@ -68,6 +68,8 @@ pub enum Action {
     EditAndStart,
     #[display("blocked by supervisor overrides")]
     Blocked,
+    #[display("settle an unfinished replacement")]
+    Settle,
     #[display("reconcile shares")]
     Reconcile,
     #[display("reconcile once Docker and published ports are known")]
@@ -127,7 +129,7 @@ pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer
 
 pub(super) fn effects<C>(local: &Local<C>) -> Effects
 where for<'any> &'any C: Into<Option<&'any Plan>> {
-    let Local { guest, restarted, install, acquisitions, containers, services, deferred_services, daemons } = local;
+    let Local { guest, restarted, install, containers, services, deferred_services, daemons } = local;
     let row = |kind, name, change| Effect { kind, name, change };
     let action = |act: &zirbana_service_manager::plan::Action| match act {
         zirbana_service_manager::plan::Action::Start(_) => Action::Load,
@@ -153,32 +155,44 @@ where for<'any> &'any C: Into<Option<&'any Plan>> {
         zirbana_lima::Change::Unchanged => Action::Unchanged,
     });
     let restarted = restarted.iter().map(|name| row(Resource::Container, name.clone(), Action::Restart)).collect();
-    let actions = containers.into().map(|plan| actions(acquisitions, plan));
+    let actions = containers.into().map(actions);
     let services = services.iter().map(|name| row(Resource::Service, name.to_string(), if *deferred_services { Action::Deferred } else { Action::Reconcile })).collect();
     let daemons = daemons.stages().flatten().map(|change| row(Resource::Daemon, change.service.name.clone(), action(&change.action))).collect();
     Effects { guest, restarted, engine, containers: actions, services, daemons }
 }
 
-fn actions(acquisitions: &[PinnedImage], Plan { create, levels, remove, .. }: &Plan) -> Vec<Effect> {
-    let row = |kind, name, change| Effect { kind, name, change };
-    let changes = create.iter().chain(levels.iter().flatten()).chain(remove).map(|change| {
-        let (kind, name, act) = match change {
-            Change::Replace { name, members } if members.iter().all(|unit| matches!(unit, Change::Create(_))) => (Resource::Service, name.as_str(), Action::Create),
-            Change::Replace { name, .. } => (Resource::Service, name.as_str(), Action::Replace),
-            Change::CreateNetwork(network) => (Resource::Network, network.name.as_str(), Action::Create),
-            Change::RemoveNetwork { name, .. } => (Resource::Network, name.as_str(), Action::Remove),
-            Change::CreateVolume { name, .. } => (Resource::Volume, name.as_str(), Action::Create),
-            Change::Create(made) => (Resource::Container, made.name.as_str(), Action::Create),
-            Change::Recreate { spec, .. } => (Resource::Container, spec.name.as_str(), Action::Recreate),
-            Change::Start { spec, .. } => (Resource::Container, spec.name.as_str(), Action::Start),
-            Change::Update { name, .. } => (Resource::Container, name.as_str(), Action::Update),
-            Change::Unchanged { name } => (Resource::Container, name.as_str(), Action::Unchanged),
-            Change::Probe { spec, .. } => (Resource::Container, spec.name.as_str(), Action::Probe),
-            Change::Remove { name, .. } => (Resource::Container, name.as_str(), Action::Remove),
+fn actions(plan: &Plan) -> Vec<Effect> {
+    let effects = plan.steps.iter().map(|step| {
+        let (kind, name, act) = match &step.change {
+            Change::Pull(image) => (Resource::Image, image.to_string(), Action::Pull),
+            Change::CreateNetwork(network) => (Resource::Network, network.name.clone(), Action::Create),
+            Change::CreateVolume(volume) => (Resource::Volume, volume.name.clone().unwrap_or_default(), Action::Create),
+            Change::Install(members) => {
+                let Member { spec, predecessor, .. } = members.first();
+                let (kind, act) = match predecessor {
+                    _ if members.len().get() > 1 => (Resource::Service, Action::Replace),
+                    Some(_) => (Resource::Container, Action::Recreate),
+                    None => (Resource::Container, Action::Create),
+                };
+                (kind, spec.name.clone(), act)
+            }
+            Change::Keep { spec, update, run, .. } => {
+                let act = match (run, update) {
+                    (Some(Run::Start), _) => Action::Start,
+                    (_, Some(_)) => Action::Update,
+                    (Some(Run::Probe), None) => Action::Probe,
+                    (None, None) => Action::Unchanged,
+                };
+                (Resource::Container, spec.name.clone(), act)
+            }
+            Change::Settle { name, .. } => (Resource::Container, name.clone(), Action::Settle),
+            Change::Remove { resource: plan::Resource::Network(name), .. } => (Resource::Network, name.clone(), Action::Remove),
+            Change::Remove { resource: plan::Resource::Container(name) | plan::Resource::Image(name) | plan::Resource::Replacement(name) | plan::Resource::Volume(name), .. } =>
+                (Resource::Container, name.clone(), Action::Remove),
         };
-        row(kind, name.to_owned(), act)
+        Effect { kind, name, change: act }
     });
-    acquisitions.iter().map(|image| row(Resource::Image, image.to_string(), Action::Pull)).chain(changes).collect()
+    effects.collect()
 }
 
 // --- [DISPLAY] -------------------------------------------------------------------------
@@ -190,7 +204,7 @@ where for<'local> &'local C: Into<Option<&'local Plan>>
 }
 
 impl Effects {
-    pub(super) fn executing(&mut self, operations: &crate::services::ports::Operations) { self.containers = Some(actions(&operations.images, &operations.plan)); }
+    pub(super) fn executing(&mut self, operations: &crate::services::ports::Operations) { self.containers = Some(actions(&operations.plan)); }
 }
 
 impl fmt::Display for Effects {

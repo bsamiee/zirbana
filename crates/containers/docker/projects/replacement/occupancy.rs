@@ -7,10 +7,11 @@ use itertools::Itertools;
 use uuid::Uuid;
 
 use crate::containers::{auto_removes, is_active, is_running, ports};
+use crate::devices::identity;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Occupancy<'held> {
+pub(crate) struct Occupancy<'held> {
     host: Option<&'held HostConfig>,
     networks: Option<&'held HashMap<String, EndpointSettings>>,
     storage: Option<Vec<(Option<MountType>, Option<&'held str>, bool)>>,
@@ -42,27 +43,28 @@ impl<'held> From<&'held ContainerInspectResponse> for Occupancy<'held> {
 }
 
 impl Occupancy<'_> {
-    pub(super) fn can_run_beside(&self, held: &ContainerInspectResponse) -> bool {
-        let hosts = [held.host_config.as_ref(), self.host].into_iter().flatten().collect::<Vec<_>>();
-        let shares_namespace = |host: &&HostConfig| host.network_mode.as_deref().is_some_and(|mode| mode == "host" || mode.starts_with("container:"));
-        let inherits_mounts = |host: &&HostConfig| host.volumes_from.as_ref().is_some_and(|from| !from.is_empty()) || host.binds.as_ref().is_some_and(|binds| !binds.is_empty());
+    pub(crate) fn conflicts(&self, held: &ContainerInspectResponse) -> bool {
+        let settings = held.network_settings.as_ref();
         let published = self.host.and_then(|host| host.port_bindings.as_ref());
-        let live = held.network_settings.as_ref().and_then(|settings| settings.ports.as_ref());
-        let declared = held.host_config.as_ref().and_then(|host| host.port_bindings.as_ref());
-        let attached = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
+        let bound = [settings.and_then(|settings| settings.ports.as_ref()), held.host_config.as_ref().and_then(|host| host.port_bindings.as_ref())];
+        let attached = settings.and_then(|settings| settings.networks.as_ref());
         let same_address = self.networks.into_iter().flatten().any(|(network, next)| attached.and_then(|networks| networks.get(network)).is_some_and(|endpoint| reserves_same_address(next, endpoint)));
         let same_storage = held
             .mounts
             .as_deref()
             .zip(self.storage.as_ref())
             .is_none_or(|(held, next)| next.iter().any(|&(typ, source, read_only)| held.iter().any(|held| !(read_only && held.rw == Some(false)) && is_same_storage(typ, source, held))));
-        is_running(held)
-            && !hosts.iter().any(|host| auto_removes(Some(host)) || shares_namespace(host) || inherits_mounts(host))
-            && !matches!(hosts.as_slice(), [current, next] if shares_device(current, next))
-            && !same_address
-            && !same_storage
-            && !ports::conflict(published, live)
-            && !ports::conflict(published, declared)
+        same_address
+            || same_storage
+            || held.host_config.as_ref().zip(self.host).is_some_and(|(held, next)| shares_device(held, next))
+            || bound.into_iter().any(|bound| ports::conflict(published, bound))
+    }
+
+    pub(super) fn can_run_beside(&self, held: &ContainerInspectResponse) -> bool {
+        let shares_namespace = |host: &HostConfig| host.network_mode.as_deref().is_some_and(|mode| mode == "host" || mode.starts_with("container:"));
+        let inherits_mounts = |host: &HostConfig| host.volumes_from.as_ref().is_some_and(|from| !from.is_empty()) || host.binds.as_ref().is_some_and(|binds| !binds.is_empty());
+        let mut hosts = [held.host_config.as_ref(), self.host].into_iter().flatten();
+        is_running(held) && !hosts.any(|host| auto_removes(Some(host)) || shares_namespace(host) || inherits_mounts(host)) && !self.conflicts(held)
     }
 }
 
@@ -85,16 +87,14 @@ fn reserves_same_address(next: &EndpointSettings, held: &EndpointSettings) -> bo
 }
 
 fn shares_device(held: &HostConfig, next: &HostConfig) -> bool {
+    fn identities(ids: &[String]) -> Option<BTreeSet<(&str, Uuid)>> { ids.iter().map(|device| identity(device)).collect() }
     let requests = |host: &HostConfig| host.device_requests.as_ref().is_some_and(|devices| !devices.is_empty());
     let mapped = |host: &HostConfig| host.devices.as_ref().is_some_and(|devices| !devices.is_empty());
-    let uuids = |ids: &[String]| {
-        let uuid = |device: &str| Uuid::parse_str(device.strip_prefix("nvidia.com/gpu=").unwrap_or(device).strip_prefix("GPU-")?).ok();
-        ids.iter().map(|device| uuid(device)).collect::<Option<BTreeSet<_>>>()
-    };
+    let separate = |one: &BTreeSet<(&str, Uuid)>, other: &BTreeSet<(&str, Uuid)>| one.is_disjoint(other) && one.iter().chain(other).map(|(kind, _)| kind).all_equal();
     mapped(held) && (mapped(next) || requests(next))
         || mapped(next) && requests(held)
         || held.device_requests.iter().flatten().cartesian_product(next.device_requests.iter().flatten()).any(|(held, next)| match (held.device_ids.as_deref(), next.device_ids.as_deref()) {
-            (Some(held @ [_, ..]), Some(next @ [_, ..])) => uuids(held).zip(uuids(next)).is_none_or(|(held, next)| !held.is_disjoint(&next)),
+            (Some(held @ [_, ..]), Some(next @ [_, ..])) => identities(held).zip(identities(next)).is_none_or(|(held, next)| !separate(&held, &next)),
             _ => true,
         })
 }

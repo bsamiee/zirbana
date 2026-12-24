@@ -5,9 +5,9 @@ use std::path::Path;
 
 use bollard::models::{ContainerCreateBody, ExecConfig};
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
+use zirbana_docker::containers::connections::probe_image;
 use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::containers::files::File;
-use zirbana_docker::containers::health::probe_image;
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::{Docker, Host};
 use zirbana_registry::PinnedImage;
@@ -33,7 +33,7 @@ async fn a_file_is_replaced_whole_with_its_mode_in_a_container_with_no_programs(
     let (docker, container) = started(&PinnedImage::parse(WITHOUT_PROGRAMS)?, &[]).await?;
     let replaced = async {
         for (mode, content) in [(0o640, b"first".as_slice()), (0o600, b"second \0 generation")] {
-            docker.replace_file(container.id(), File { path: "/public/settings.toml", mode, content, .. }).await?;
+            docker.replace_file(container.id(), Upload { path: "/public/settings.toml".to_owned(), mode, bytes: content.to_vec().into(), .. }).await?;
         }
         let mode = docker.file_status(container.id(), "/public/settings.toml").await?.map(|held| held.file_mode & 0o777);
         let content = docker.read_file(container.id(), "/public/settings.toml", 1024).await?;

@@ -62,12 +62,6 @@ impl Image {
 // --- [OBSERVATION]
 
 impl Docker {
-    pub(crate) async fn image_for(&self, reference: &ImageReference) -> Result<Image, DockerError> {
-        let ImageReference { name, digest } = reference;
-        let held = self.image(name, None).await?.ok_or_else(|| DockerError::ImageMissing { digest: digest.clone() })?;
-        held.has_digest(digest).then_some(held).ok_or_else(|| DockerError::ImageChanged { image: name.clone(), digest: digest.clone() })
-    }
-
     pub async fn image(&self, name: &str, platform: Option<&Platform>) -> Result<Option<Image>, DockerError> {
         let digest = |held: &ImageInspect| held.id.as_deref().unwrap_or_default().parse::<Digest>().map_err(|_| DockerError::missing(format!("digest of image {name}")));
         let Some(held) = found(self.api().inspect_image(name, None::<InspectImageOptions>).await)? else { return Ok(None) };

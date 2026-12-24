@@ -317,7 +317,7 @@ async fn deploy(
                         Some((resolved, installed))
                     }
                 };
-                engine.1.recover_replacements(project, None).await?;
+                engine.1.recover_replacements(project).await?;
                 Ok::<_, DeploymentError>((entry, engine.1.observe_project(project, bound).await?))
             }
             .await;
@@ -365,7 +365,7 @@ async fn deploy(
         .map(async |(id, outcome, mut workers, destination, has_apps, archived, entry)| {
             let result = async {
                 if outcome.replaced {
-                    outcome.docker.recover_replacements(project, None).await?;
+                    outcome.docker.recover_replacements(project).await?;
                 }
                 if has_apps {
                     crate::application::ready_bridge(&outcome.docker, project).await?;
@@ -852,7 +852,7 @@ async fn tasks(
 
 async fn recover_machine(project: &zirbana_docker::Project, machine: &Name, docker: Docker) -> bool {
     let docker = docker.with_request_timeout(core::time::Duration::from(zirbana::app::process::Ready::within()));
-    let recovered = docker.recover_replacements(project, None).await;
+    let recovered = docker.recover_replacements(project).await;
     if let Err(errors) = &recovered {
         errors.iter().for_each(|error| tracing::error!(%machine, %error, "container recovery failed"));
     }

@@ -26,13 +26,14 @@ use zirbana_deployment::report::local::Action;
 use zirbana_deployment::report::{Local, Plan, Scope};
 use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::{ContainerSpec, ImageReference, Project};
+use zirbana_docker::projects::plan::{Change, Resource, Step};
+use zirbana_docker::projects::replacement::Member;
+use zirbana_docker::{ContainerSpec, Project};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::placement::placed;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::scheduling::{Evidence, Limits};
-use zirbana_placement::selection::Change;
 use zirbana_project_tests::decode;
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
@@ -188,35 +189,31 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     let member = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
     let member_ref = format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}");
     let member_image = PinnedImage::parse(&member_ref)?;
-    let image = ImageReference::from(&member_image);
     let wanted = |name: &str| ContainerSpec {
         project: Project::new(NAMESPACE, "tools.local"),
         name: name.to_owned(),
         identity: name.to_owned(),
-        image: Clone::clone(&image),
+        image: member_image.clone(),
         body: ContainerCreateBody::default(),
         ..
     };
     let app = "sha256:9a8b7c6d5e4f30211f2e3d4c5b6a79880f1e2d3c4b5a69788796a5b4c3d2e1f0";
-    let acquisitions = vec![member_image, signed("ghcr.io/bsamiee/app:1", "ghcr.io", app)?];
-    let containers = zirbana_docker::projects::plan::Plan {
-        create: vec![
-            zirbana_docker::projects::plan::Change::CreateNetwork(Box::new(NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() })),
-            zirbana_docker::projects::plan::Change::CreateVolume { name: "zirbana.tools.local.postgres".to_owned(), body: Box::<VolumeCreateRequest>::default() },
-            zirbana_docker::projects::plan::Change::Remove { name: "zirbana.tools.local.old".to_owned(), id: "old".to_owned() },
-        ],
-        levels: vec![
-            vec![
-                zirbana_docker::projects::plan::Change::Create(Box::new(wanted("zirbana.tools.local.postgres"))),
-                zirbana_docker::projects::plan::Change::Recreate { id: "cache".to_owned(), spec: Box::new(wanted("zirbana.tools.local.cache")), reasons: nev![Difference::IMAGE] },
-                zirbana_docker::projects::plan::Change::Update { name: "zirbana.tools.local.queue".to_owned(), id: "queue".to_owned(), body: Box::<ContainerUpdateBody>::default() },
-                zirbana_docker::projects::plan::Change::Unchanged { name: "zirbana.tools.local.mail".to_owned() },
-            ],
-            vec![zirbana_docker::projects::plan::Change::Create(Box::new(wanted("zirbana.tools.local.postgres-pgbouncer")))],
-        ],
-        remove: vec![zirbana_docker::projects::plan::Change::RemoveNetwork { name: "zirbana.tools.other".to_owned(), id: "other-network".to_owned() }],
-        ..zirbana_docker::projects::plan::Plan::default()
-    };
+    let created = |name: &str| Member { spec: wanted(name), .. };
+    let replaced = Member { spec: wanted("zirbana.tools.local.cache"), predecessor: Some("cache".to_owned()), reasons: vec![Difference::IMAGE] };
+    let changes = vec![
+        Change::Pull(member_image.clone()),
+        Change::Pull(signed("ghcr.io/bsamiee/app:1", "ghcr.io", app)?),
+        Change::CreateNetwork(Box::new(NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() })),
+        Change::CreateVolume(Box::new(VolumeCreateRequest { name: Some("zirbana.tools.local.postgres".to_owned()), ..VolumeCreateRequest::default() })),
+        Change::Remove { resource: Resource::Container("zirbana.tools.local.old".to_owned()), id: "old".to_owned() },
+        Change::Install(nev![created("zirbana.tools.local.postgres")]),
+        Change::Install(nev![replaced]),
+        Change::Keep { id: "queue".to_owned(), spec: Box::new(wanted("zirbana.tools.local.queue")), update: Some(Box::<ContainerUpdateBody>::default()), run: None },
+        Change::Keep { id: "mail".to_owned(), spec: Box::new(wanted("zirbana.tools.local.mail")), update: None, run: None },
+        Change::Install(nev![created("zirbana.tools.local.postgres-pgbouncer")]),
+        Change::Remove { resource: Resource::Network("zirbana.tools.other".to_owned()), id: "other-network".to_owned() },
+    ];
+    let containers = zirbana_docker::projects::plan::Plan { steps: changes.into_iter().map(|made| Step { change: made, .. }).collect() };
     let home = Path::new("/home/dev");
     let prefix = "zirbana.tools.local.";
     let exporter = resources.daemons.iter().find(|daemon| daemon.id.name().as_ref() == "exporter").ok_or(Failure::Missing("the exporter daemon"))?;
@@ -239,9 +236,9 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         Installation { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())) },
         Installation { version: "2.1.0".to_owned(), differs: false, timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())) },
     ];
-    let guest = zirbana_lima::Change::Edit { running: true, settings: nev![".param.release = \"29.10.1\"".to_owned()] };
+    let guest = zirbana_lima::Change::Edit { running: true, settings: serde_json::Map::from_iter([("param".to_owned(), json!({"release": "29.10.1"}))]) };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];
-    let local = Local { guest: Some(guest), restarted, install, acquisitions, containers: Some(containers), daemons, services: Vec::new(), deferred_services: false };
+    let local = Local { guest: Some(guest), restarted, install, containers: Some(containers), daemons, services: Vec::new(), deferred_services: false };
     let plan = Plan::local(&document, &resources, &local, None);
     let (text, report) = (plan.to_string(), serde_json::to_value(&plan)?);
     let rows = report.to_string();
@@ -419,7 +416,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         ]),
         ..Evidence::default()
     };
-    let placement = candidates.schedule(&document, environment, Change::default(), evidence).solve(microlp::SolveOptions::default())?;
+    let placement = candidates.schedule(&document, environment, zirbana_placement::selection::Change::default(), evidence).solve(microlp::SolveOptions::default())?;
     let (busybox, index) = (format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)), "ghcr.io/bsamiee/index:2");
     let images = vec![signed(index, "ghcr.io", &format!("sha256:{}", "9".repeat(64)))?, PinnedImage::parse(&busybox)?];
     let plan = Plan::named(&document, environment, &placement, &images, Inventory::default());
