@@ -157,8 +157,8 @@ async fn a_stale_or_missing_configured_docker_socket_reports_its_path() -> Resul
 }
 
 #[rstest]
-#[case::basic(Credential::new("Aladdin".to_owned(), "open sesame".into()), [Some("Aladdin"), Some("open sesame"), None])]
-#[case::bearer(Credential::bearer("fixture-bearer-scope:pull".into()), [None, None, Some("fixture-bearer-scope:pull")])]
+#[case::basic(Credential::Password("Aladdin".to_owned(), "open sesame".into()), [Some("Aladdin"), Some("open sesame"), None])]
+#[case::bearer(Credential::Bearer("fixture-bearer-scope:pull".into()), [None, None, Some("fixture-bearer-scope:pull")])]
 #[tokio::test]
 async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_identity(#[case] credential: Credential, #[case] expected: [Option<&str>; 3]) -> Result<(), Box<dyn core::error::Error>> {
     let image = PinnedImage { credential: Some(HostCredential { host: zirbana_registry::Host::DOCKER_HUB, credential }), ..PinnedImage::parse(IMAGE)? };

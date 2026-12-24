@@ -7,7 +7,6 @@ use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
-use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::App;
 use zirbana::app::source::{Base, Crate, Dotnet, Files, Package, Source};
 use zirbana::names::{Key, Name};
@@ -17,7 +16,7 @@ use zirbana_build::{Application, Ecosystem, ImageBuild, ImageContent, ImageDefin
 use zirbana_configuration::{ProjectError, SourceTree};
 use zirbana_docker::images::{Image, ImageReference};
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
-use zirbana_registry::{Client, PinnedImage};
+use zirbana_registry::PinnedImage;
 
 use crate::DeploymentError;
 use crate::host::Host;
@@ -59,8 +58,6 @@ impl From<Image> for Runnable {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn registry_client(config: Option<&SecretString>) -> Result<Client, DeploymentError> { Ok(Client::new(config.map(ExposeSecret::expose_secret))?) }
 
 pub(crate) fn evaluator(home: EngineHome<'_>) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE) }
 
@@ -165,7 +162,7 @@ pub(crate) async fn image(
             let reference = source.reference();
             let image = match planned {
                 Some(images) => images.get(reference).cloned(),
-                None => resolve_images((docker, platform), [reference], host.auth_config.as_ref(), bound).await?.remove(reference),
+                None => resolve_images((docker, platform), [reference], host, bound).await?.remove(reference),
             };
             return Ok(docker.acquire(&image.ok_or_else(|| missing(reference.to_string()))?, Some(platform)).await?.into());
         }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Resolve container images by platform in any OCI registry and read OCI image layouts"
+description = "Resolve, copy, join and serve OCI images by digest between registries, layouts and files"
 keywords = ["oci", "registry", "containers", "docker"]
 categories = ["api-bindings", "asynchronous"]
 
@@ -19,33 +19,39 @@ name = "registry"
 path = "../../../tests/crates/containers/registry/main.rs"
 
 [features]
-default = ["layout"]
-layout = ["dep:fs-err", "dep:hex", "dep:hmac-sha256", "dep:tar", "dep:tempfile", "tokio/fs", "tokio/io-util", "tokio/rt"]
+default = ["layout", "server"]
+layout = ["dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:nonempty-collections", "dep:tar", "dep:tempfile", "tokio/fs", "tokio/io-util"]
+server = ["layout", "dep:axum", "tokio/net"]
 
 [dependencies]
+axum = { workspace = true, features = ["http1", "tokio"], optional = true }
 backon.workspace = true
 base64.workspace = true
+bytes.workspace = true
+docker_credential.workspace = true
 derive_more = { workspace = true, features = ["display"] }
-fs-err = { workspace = true, features = ["tokio"], optional = true }
+flate2 = { workspace = true, optional = true }
+fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hex = { workspace = true, optional = true }
 hmac-sha256 = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_std"] }
-nonempty-collections.workspace = true
+nonempty-collections = { workspace = true, optional = true }
 oci-client.workspace = true
 oci-spec.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-serde_with.workspace = true
 tar = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
 rstest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros"] }
 
 [lints]
 workspace = true

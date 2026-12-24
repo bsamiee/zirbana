@@ -67,7 +67,7 @@ enum Failure {
 // --- [FIXTURES]
 
 fn signed(reference: &str, host: &str, digest: &str) -> Result<PinnedImage, Box<dyn Error>> {
-    let credential = Credential::new("registry-reader".to_owned(), "pull-only-fixture".into());
+    let credential = Credential::Password("registry-reader".to_owned(), "pull-only-fixture".into());
     Ok(PinnedImage { reference: reference.to_owned(), digest: digest.parse()?, credential: Some(HostCredential { host: host.parse()?, credential }) })
 }
 

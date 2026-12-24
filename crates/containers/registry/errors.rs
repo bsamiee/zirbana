@@ -1,12 +1,13 @@
 use std::io;
 use std::path::PathBuf;
 
+use docker_credential::CredentialRetrievalError;
 use itertools::Itertools;
 use oci_client::errors::{OciDistributionError, OciErrorCode};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
 
-use crate::credentials::{CredentialError, Host};
+use crate::credentials::Host;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -20,8 +21,8 @@ pub enum RegistryError {
     Request { reference: String, source: Box<OciDistributionError> },
     #[error("registry `{host}` requires a credential to read `{reference}`")]
     Unauthorized { reference: String, host: Host },
-    #[error("the credential registry `{host}` requires for `{reference}` cannot be read")]
-    Credential { reference: String, host: Host, source: Box<CredentialError> },
+    #[error("the credential for registry `{host}` cannot be read")]
+    Credential { host: Host, source: CredentialRetrievalError },
     #[error("`{subject}` states `{found}` where a digest belongs")]
     Digest { subject: String, found: String, source: oci_spec::OciSpecError },
     #[error("content for `{expected}` has digest `{found}`")]
@@ -51,6 +52,13 @@ impl RegistryError {
 
     #[must_use]
     pub fn is_rate_limited(&self) -> bool { matches!(self, Self::Request { source, .. } if is_rate_limited(source)) }
+
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Request { source, .. } if is_rate_limited(source)
+            || matches!(status(source), Some(408 | 500 | 502..=504))
+            || matches!(source.as_ref(), OciDistributionError::RequestError(_) | OciDistributionError::TransportError(_)))
+    }
 
     #[must_use]
     pub fn is_missing(&self) -> bool { matches!(self, Self::Request { source, .. } if status(source) == Some(404) || matches!(source.as_ref(), OciDistributionError::ImageManifestNotFoundError(_))) }

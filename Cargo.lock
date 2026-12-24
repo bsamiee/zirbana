@@ -2255,6 +2255,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "docker_credential"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29547a1dc60885a552306986316bc9701ba120c1a8db6769fa68691529ad373d"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10352,9 +10363,13 @@ dependencies = [
 name = "zirbana-registry"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "backon",
  "base64 0.23.1",
+ "bytes",
  "derive_more",
+ "docker_credential",
+ "flate2",
  "fs-err",
  "futures",
  "hex",
@@ -10368,7 +10383,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "serde_with",
  "tar",
  "tempfile",
  "thiserror 2.0.21",

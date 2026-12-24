@@ -30,7 +30,9 @@ Replacement can start one candidate beside its predecessor when their ports, sto
 
 Requests wait for the engine to answer. A deadline of the caller ends them, or `Docker::with_request_timeout` where each request has its own.
 
-`Docker::api` returns the Bollard client for any Engine operation this package leaves out. The rest covers bounded commands, interactive exec streams, files, logs, readiness, image transfer between engines and expiring containers.
+`export_image` returns an image as an OCI layout and `import_image` gives it to another engine under its digest and name. An engine reached over SSH pulls the layers it lacks through that connection. Where its server forwards no port, it receives the whole image. `prune_images` removes images with a label once no container uses them, except digests its caller keeps and images tagged since a given time.
+
+`Docker::api` returns the Bollard client for any Engine operation this package leaves out. The rest covers bounded commands, interactive exec streams, files, logs, readiness and expiring containers.
 
 | [INDEX] | [FEATURE]       | [ADDS]                                                 |
 | :-----: | :-------------- | :----------------------------------------------------- |

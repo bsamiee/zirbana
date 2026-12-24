@@ -23,6 +23,7 @@ use zirbana::quantities::Duration;
 use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_placement::resources::Os;
+use zirbana_registry::AuthConfig;
 use zirbana_state::bucket::Store;
 use zirbana_state::environment::Holder;
 use zirbana_state::errors::StateFailure;
@@ -86,6 +87,8 @@ pub struct Host {
 }
 
 impl Host {
+    pub(crate) fn registries(&self, stated: Option<&SecretString>) -> AuthConfig { AuthConfig { document: stated.or(self.auth_config.as_ref()).cloned(), ..AuthConfig::user(&self.home) } }
+
     pub(crate) async fn register(&self, project: &Project) -> Result<Lock, DeploymentError> {
         let home = EngineHome::User(&self.home);
         let guard = Lock::acquire_async(home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await?;

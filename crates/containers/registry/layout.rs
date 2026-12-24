@@ -1,56 +1,57 @@
+use core::future::ready;
 use core::num::NonZero;
-use core::sync::atomic::{AtomicBool, Ordering};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt, stream};
+use bytes::Bytes;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use futures::{StreamExt, stream};
 use hmac_sha256::Hash;
+use itertools::Itertools;
 use nonempty_collections::NEVec;
-use oci_client::secrets::RegistryAuth;
-use oci_spec::distribution::Reference;
-use oci_spec::image::{Descriptor, Digest, MediaType, Platform};
+use oci_spec::image::{Config, Descriptor, Digest, ImageConfiguration, ImageIndexBuilder, ImageManifestBuilder, MediaType, OciLayoutBuilder, Platform, RootFs, SCHEMA_VERSION, Sha256Digest};
+use serde::Serialize;
+use tar::{Archive, Builder, Header, HeaderMode};
 use tempfile::NamedTempFile;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::task;
 
-use crate::errors::{RegistryError, digest};
-use crate::index::{Index, Manifest, Manifests, Variant, decode, embedded, variants};
+use crate::errors::RegistryError;
+use crate::index::{Chunks, Content, Index, Manifest, Root, Variant, decode, embedded, variants};
 use crate::platforms;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const COPY_STEP: u64 = 4 * 1024 * 1024;
-const METADATA_CONCURRENCY: usize = 8;
-const BLOB_CONCURRENCY: usize = 4;
-const BLOB_CHUNK: u64 = 512 * 1024;
+const INDEX: &str = "index.json";
+const CHUNK: usize = 512 * 1024;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+pub type Files = Archive<Box<dyn Read + Send>>;
+
+pub type Layer<'layer> = Builder<&'layer mut dyn Write>;
 
 #[derive(Debug)]
 pub struct Layout {
     file: NamedTempFile,
-    blobs: Blobs,
+    blobs: Arc<Blobs>,
+    digest: Digest,
+    names: Vec<String>,
     variants: NEVec<Variant>,
 }
 
 impl Layout {
     pub async fn open(path: &Path, staging: Option<&Path>) -> Result<Self, RegistryError> {
-        let (path, staging) = (path.to_owned(), staging.map(Path::to_owned));
-        let cancel = Cancel::default();
-        let cancelled = Arc::clone(&cancel.0);
-        let (file, blobs) = task::spawn_blocking(move || {
-            let mut source = fs_err::File::open(&path)?.into_file();
-            let mut file = staging.as_deref().map_or_else(NamedTempFile::new, NamedTempFile::new_in)?;
-            copy_cancellable(&mut source, file.as_file_mut(), &cancelled)?;
-            let blobs = Blobs::list(file.reopen()?, Some(path))?;
-            Ok::<_, RegistryError>((file, blobs))
-        })
-        .await
-        .map_err(io::Error::from)??;
-        drop(cancel);
+        let file = staging.map_or_else(NamedTempFile::new, NamedTempFile::new_in)?;
+        transcribe(fs_err::File::open(path)?.into_file(), file.reopen()?).await?;
+        let (opened, path) = (file.reopen()?, path.to_owned());
+        let blobs = task::spawn_blocking(move || Blobs::list(opened, Some(path))).await.map_err(io::Error::from)??;
         Self::from_blobs(file, blobs).await
     }
 
@@ -61,19 +62,9 @@ impl Layout {
     }
 
     pub async fn save(&self, path: &Path) -> Result<(), RegistryError> {
-        let (destination, mut source) = (path.to_owned(), self.archive()?);
-        let cancel = Cancel::default();
-        let cancelled = Arc::clone(&cancel.0);
-        let staged = task::spawn_blocking(move || {
-            let folder = destination.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-            let mut staged = NamedTempFile::new_in(folder)?;
-            copy_cancellable(&mut source, staged.as_file_mut(), &cancelled)?;
-            staged.as_file().sync_all()?;
-            Ok::<_, io::Error>(staged)
-        })
-        .await
-        .map_err(io::Error::from)??;
-        drop(cancel);
+        let folder = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let staged = NamedTempFile::new_in(folder)?;
+        transcribe(self.archive()?, staged.reopen()?).await?;
         staged.persist_noclobber(path).map(drop).map_err(|error| error.error.into())
     }
 
@@ -93,42 +84,41 @@ impl Layout {
         }
     }
 
+    pub async fn pack<F>(images: impl IntoIterator<Item = (Platform, Config, F)>) -> Result<Self, RegistryError>
+    where F: FnOnce(&mut Layer<'_>) -> io::Result<()> + Send + 'static {
+        let images = images.into_iter().collect::<Vec<_>>();
+        let packed = task::spawn_blocking(move || {
+            let mut archive = Builder::new(NamedTempFile::new()?);
+            let manifests = images.into_iter().map(|(platform, config, write)| image(&mut archive, platform, config, write)).collect::<Result<Vec<_>, RegistryError>>()?;
+            let index = ImageIndexBuilder::default().schema_version(SCHEMA_VERSION).media_type(MediaType::ImageIndex).manifests(manifests).build().map_err(io::Error::other)?;
+            let layout = OciLayoutBuilder::default().image_layout_version("1.0.0").build().map_err(io::Error::other)?;
+            append(&mut archive, Path::new("oci-layout"), &serde_json::to_vec(&layout).map_err(io::Error::from)?)?;
+            append(&mut archive, Path::new(INDEX), &serde_json::to_vec(&index).map_err(io::Error::from)?)?;
+            Ok::<_, RegistryError>(archive.into_inner()?)
+        });
+        Self::read(packed.await.map_err(io::Error::from)??).await
+    }
+
+    #[must_use]
+    pub const fn digest(&self) -> &Digest { &self.digest }
+
+    #[must_use]
+    pub fn names(&self) -> &[String] { &self.names }
+
+    pub(crate) const fn content(&self) -> &Arc<Blobs> { &self.blobs }
+
+    pub(crate) async fn root(&self) -> Result<Root, RegistryError> { self.blobs.root().await.map(|(root, _)| root) }
+
     async fn from_blobs(file: NamedTempFile, blobs: Blobs) -> Result<Self, RegistryError> {
-        let (_, index, root) = blobs.index().await?;
-        let found = variants(&blobs, (Manifest::Index(index), root), None, NonZero::<usize>::MIN).await?;
+        let (Root { digest, manifest, .. }, names) = blobs.root().await?;
+        let found = variants(&blobs, (manifest, digest.clone()), None, NonZero::<usize>::MIN).await?;
         let variants = NEVec::try_from_vec(found).ok_or_else(|| blobs.incomplete())?;
-        Ok(Self { file, blobs, variants })
+        Ok(Self { file, blobs: Arc::new(blobs), digest, names, variants })
     }
-
-    pub(crate) async fn publish(&self, client: &oci_client::Client, reference: &Reference, auth: &RegistryAuth) -> Result<Digest, RegistryError> {
-        let (bytes, index, root) = self.blobs.index().await?;
-        if let Some(expected) = reference.digest().filter(|expected| *expected != root.as_ref()) {
-            return Err(RegistryError::Content { expected: digest(&reference.whole(), expected)?, found: root });
-        }
-        let publishing = Publication { layout: self, client, reference, auth };
-        let Plan { blobs, layers } = publishing.plan(index.manifests).await?;
-        stream::iter(blobs.values()).map(|descriptor| publishing.blob(descriptor)).buffer_unordered(BLOB_CONCURRENCY).try_collect::<()>().await?;
-        for layer in layers {
-            stream::iter(layer).map(|manifest| publishing.put_verified(manifest)).buffer_unordered(METADATA_CONCURRENCY).try_collect::<()>().await?;
-        }
-        let target = match (reference.tag(), reference.digest()) {
-            (Some(tag), Some(_)) => Reference::with_tag(reference.registry().to_owned(), reference.repository().to_owned(), tag.to_owned()),
-            (None, Some(_)) => publishing.by_digest(&root),
-            _ => reference.clone(),
-        };
-        publishing.put(&target, index.media_type.as_ref().unwrap_or(&MediaType::ImageIndex), bytes).await
-    }
-}
-
-#[derive(Default)]
-struct Cancel(Arc<AtomicBool>);
-
-impl Drop for Cancel {
-    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
 }
 
 #[derive(Debug)]
-struct Blobs {
+pub(crate) struct Blobs {
     archive: Arc<File>,
     path: Option<PathBuf>,
     entries: HashMap<PathBuf, (u64, u64)>,
@@ -137,7 +127,7 @@ struct Blobs {
 impl Blobs {
     fn list(mut archive: File, path: Option<PathBuf>) -> Result<Self, RegistryError> {
         let length = archive.metadata()?.len();
-        let entries = tar::Archive::new(&mut archive)
+        let entries = Archive::new(&mut archive)
             .entries_with_seek()?
             .filter_map(|entry| match entry {
                 Ok(entry) if entry.header().entry_type().is_file() => {
@@ -159,14 +149,16 @@ impl Blobs {
 
     fn incomplete(&self) -> RegistryError { RegistryError::Layout { path: self.path.clone() } }
 
-    fn has_local(&self, descriptor: &Descriptor) -> bool { descriptor.data().is_some() || self.entries.contains_key(&blob(descriptor.digest())) }
-
-    async fn index(&self) -> Result<(Vec<u8>, Index, Digest), RegistryError> {
-        let name = "index.json";
-        let bytes = self.read(Path::new(name), None).await?;
-        let index = decode(name, &bytes)?;
-        let root = digest(name, &format!("sha256:{}", hex::encode(Hash::hash(&bytes))))?;
-        Ok((bytes, index, root))
+    async fn root(&self) -> Result<(Root, Vec<String>), RegistryError> {
+        const NAME: &str = "io.containerd.image.name";
+        let listed = self.read(Path::new(INDEX), None).await?;
+        let index = decode::<Index>(INDEX, &listed)?;
+        let named = index.manifests.iter().filter_map(|entry| entry.descriptor.annotations().as_ref()?.get(NAME).filter(|name| !name.contains('@')).cloned()).collect();
+        let root = match index.manifests.iter().map(|entry| &entry.descriptor).unique_by(|descriptor| descriptor.digest()).exactly_one() {
+            Ok(only) => self.manifest(only).await.map(|(bytes, manifest)| Root { digest: only.digest().clone(), bytes, manifest })?,
+            Err(_) => Root { digest: sha256(Hash::hash(&listed)), bytes: listed.into(), manifest: Manifest::Index(index) },
+        };
+        Ok((root, named))
     }
 
     fn locate(&self, name: &Path, size: Option<u64>) -> Result<(u64, u64), RegistryError> {
@@ -176,191 +168,145 @@ impl Blobs {
     async fn read(&self, name: &Path, size: Option<u64>) -> Result<Vec<u8>, RegistryError> {
         let (offset, length) = self.locate(name, size)?;
         let archive = Arc::clone(&self.archive);
-        let read = task::spawn_blocking(move || read_exact_slice(&archive, offset, length));
+        let read = task::spawn_blocking(move || slice(&archive, offset, length));
         Ok(read.await.map_err(io::Error::from)??)
     }
 
-    async fn described(&self, descriptor: &Descriptor) -> Result<Vec<u8>, RegistryError> {
-        match embedded(descriptor)? {
-            Some(bytes) => Ok(bytes),
-            None => self.read(&blob(descriptor.digest()), Some(descriptor.size())).await,
-        }
+    pub(crate) fn chunks(&self, id: &Digest, size: Option<u64>) -> Result<(Chunks, u64), RegistryError> {
+        let (offset, length) = self.locate(&blob(id), size)?;
+        let chunks = stream::try_unfold((Arc::clone(&self.archive), offset, length), async |(archive, position, remaining)| {
+            if remaining == 0 {
+                return Ok(None);
+            }
+            let count = remaining.min(CHUNK as u64);
+            let file = Arc::clone(&archive);
+            let bytes = task::spawn_blocking(move || slice(&file, position, count)).await.map_err(io::Error::from)??;
+            Ok(Some((Bytes::from(bytes), (archive, position + count, remaining - count))))
+        });
+        Ok((chunks.boxed(), length))
+    }
+
+    pub(crate) async fn stored(&self, id: &Digest, size: Option<u64>) -> Result<(Bytes, Manifest), RegistryError> {
+        let bytes = self.read(&blob(id), size).await?;
+        let manifest = decode(id.as_ref(), &bytes)?;
+        Ok((bytes.into(), manifest))
     }
 }
 
-impl Manifests for Blobs {
-    async fn manifest(&self, descriptor: &Descriptor) -> Result<Manifest, RegistryError> {
-        let manifest = decode::<Manifest>(descriptor.digest().as_ref(), &self.described(descriptor).await?)?;
+impl Content for Blobs {
+    async fn manifest(&self, descriptor: &Descriptor) -> Result<(Bytes, Manifest), RegistryError> {
+        let (bytes, manifest) = match embedded(descriptor)? {
+            Some(bytes) => (bytes.clone().into(), decode(descriptor.digest().as_ref(), &bytes)?),
+            None => self.stored(descriptor.digest(), Some(descriptor.size())).await?,
+        };
         if let Manifest::Image(image) = &manifest {
             let stored = image.layers().iter().filter(|layer| layer.urls().as_ref().is_none_or(Vec::is_empty));
             core::iter::once(image.config()).chain(stored).filter(|part| part.data().is_none()).try_for_each(|part| self.locate(&blob(part.digest()), Some(part.size())).map(drop))?;
         }
-        Ok(manifest)
+        Ok((bytes, manifest))
     }
 
-    async fn configuration(&self, descriptor: &Descriptor) -> Result<Vec<u8>, RegistryError> { self.described(descriptor).await }
+    fn blob(&self, descriptor: &Descriptor) -> impl Future<Output = Result<Chunks, RegistryError>> + Send {
+        ready(embedded(descriptor).map_err(RegistryError::from).and_then(|held| match held {
+            Some(bytes) => Ok(stream::once(ready(Ok(bytes.into()))).boxed()),
+            None => self.chunks(descriptor.digest(), Some(descriptor.size())).map(|(chunks, _)| chunks),
+        }))
+    }
 }
 
-struct PendingManifest {
-    id: Digest,
-    media_type: MediaType,
-    bytes: Vec<u8>,
+struct Digesting<W> {
+    inner: W,
+    hash: Hash,
+    length: u64,
 }
 
-struct PendingIndex {
-    manifest: PendingManifest,
-    children: Vec<Digest>,
+impl<W: Write> Digesting<W> {
+    fn new(inner: W) -> Self { Self { inner, hash: Hash::new(), length: 0 } }
 }
 
-struct Plan {
-    blobs: HashMap<Digest, Descriptor>,
-    layers: Vec<Vec<PendingManifest>>,
-}
-
-struct Publication<'client> {
-    layout: &'client Layout,
-    client: &'client oci_client::Client,
-    reference: &'client Reference,
-    auth: &'client RegistryAuth,
-}
-
-impl Publication<'_> {
-    async fn plan(&self, roots: Vec<crate::index::Indexed>) -> Result<Plan, RegistryError> {
-        let mut seen = HashSet::new();
-        let mut frontier = roots.into_iter().filter_map(|entry| seen.insert(entry.descriptor.digest().clone()).then_some(entry.descriptor)).collect::<Vec<_>>();
-        let mut blobs = HashMap::new();
-        let mut images = Vec::new();
-        let mut indexes = Vec::new();
-        let mut pending_indexes = HashSet::new();
-        while !frontier.is_empty() {
-            let inspected = stream::iter(core::mem::take(&mut frontier)).map(|descriptor| self.inspect_missing(descriptor)).buffer_unordered(METADATA_CONCURRENCY).try_collect::<Vec<_>>().await?;
-            for (descriptor, bytes, manifest) in inspected.into_iter().flatten() {
-                let id = descriptor.digest().clone();
-                let pending = PendingManifest { id: id.clone(), media_type: descriptor.media_type().clone(), bytes };
-                match manifest {
-                    Manifest::Image(image) => {
-                        for part in core::iter::once(image.config()).chain(image.layers()) {
-                            blobs
-                                .entry(part.digest().clone())
-                                .and_modify(|stored| {
-                                    if !self.layout.blobs.has_local(stored) && self.layout.blobs.has_local(part) {
-                                        *stored = part.clone();
-                                    }
-                                })
-                                .or_insert_with(|| part.clone());
-                        }
-                        images.push(pending);
-                    }
-                    Manifest::Index(child_index) => {
-                        let mut children = Vec::with_capacity(child_index.manifests.len());
-                        for entry in child_index.manifests {
-                            let child = entry.descriptor.digest().clone();
-                            children.push(child.clone());
-                            if seen.insert(child) {
-                                frontier.push(entry.descriptor);
-                            }
-                        }
-                        pending_indexes.insert(id);
-                        indexes.push(PendingIndex { manifest: pending, children });
-                    }
-                }
-            }
-        }
-        let mut layers = vec![images];
-        let mut remaining = indexes;
-        while !remaining.is_empty() {
-            let (ready, deferred): (Vec<_>, Vec<_>) = remaining.into_iter().partition(|entry| entry.children.iter().all(|child| !pending_indexes.contains(child)));
-            if ready.is_empty() {
-                return Err(self.layout.blobs.incomplete());
-            }
-            let layer = ready
-                .into_iter()
-                .map(|entry| {
-                    pending_indexes.remove(&entry.manifest.id);
-                    entry.manifest
-                })
-                .collect();
-            layers.push(layer);
-            remaining = deferred;
-        }
-        Ok(Plan { blobs, layers })
+impl<W: Write> Write for Digesting<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.hash.update(bytes.get(..written).unwrap_or(bytes));
+        self.length += u64::try_from(written).map_err(io::Error::other)?;
+        Ok(written)
     }
 
-    async fn inspect_missing(&self, descriptor: Descriptor) -> Result<Option<(Descriptor, Vec<u8>, Manifest)>, RegistryError> {
-        let id = descriptor.digest();
-        let target = self.by_digest(id);
-        match self.client.fetch_manifest_digest(&target, self.auth).await.map_err(|source| RegistryError::request(&target, source)) {
-            Ok(_) => return Ok(None),
-            Err(error) if error.is_missing() => (),
-            Err(error) => return Err(error),
-        }
-        let bytes = self.layout.blobs.described(&descriptor).await?;
-        let manifest = decode::<Manifest>(id.as_ref(), &bytes)?;
-        Ok(Some((descriptor, bytes, manifest)))
-    }
-
-    async fn blob(&self, descriptor: &Descriptor) -> Result<(), RegistryError> {
-        let id = descriptor.digest();
-        let failed = |source| RegistryError::request(self.reference, source);
-        if self.client.blob_exists(self.reference, id.as_ref()).await.map_err(failed)? {
-            return Ok(());
-        }
-        let name = blob(id);
-        match embedded(descriptor)? {
-            Some(bytes) => self.client.push_blob(self.reference, bytes, id.as_ref()).await.map(drop).map_err(failed),
-            None if !self.layout.blobs.entries.contains_key(&name) && descriptor.urls().as_ref().is_some_and(|urls| !urls.is_empty()) => Ok(()),
-            None => {
-                let (offset, size) = self.layout.blobs.locate(&name, Some(descriptor.size()))?;
-                let data = stream::try_unfold((Arc::clone(&self.layout.blobs.archive), offset, size), async |(archive, position, remaining)| {
-                    if remaining == 0 {
-                        return Ok(None);
-                    }
-                    let count = remaining.min(BLOB_CHUNK);
-                    let file = Arc::clone(&archive);
-                    let bytes = task::spawn_blocking(move || read_exact_slice(&file, position, count)).await.map_err(io::Error::from)??;
-                    Ok(Some((bytes.into(), (archive, position + count, remaining - count))))
-                });
-                self.client.push_blob_stream(self.reference, data, id.as_ref(), Some(size)).await.map(drop).map_err(failed)
-            }
-        }
-    }
-
-    async fn put_verified(&self, PendingManifest { id, media_type, bytes }: PendingManifest) -> Result<(), RegistryError> {
-        let found = self.put(&self.by_digest(&id), &media_type, bytes).await?;
-        (id == found).then_some(()).ok_or(RegistryError::Content { expected: id, found })
-    }
-
-    fn by_digest(&self, digest: &Digest) -> Reference {
-        let digest = digest.to_string();
-        Reference::with_tag_and_digest(self.reference.registry().to_owned(), self.reference.repository().to_owned(), digest.clone(), digest)
-    }
-
-    async fn put(&self, reference: &Reference, media_type: &MediaType, bytes: Vec<u8>) -> Result<Digest, RegistryError> {
-        let content = media_type.as_ref().parse().map_err(io::Error::other)?;
-        let accepted = self.client.push_manifest_raw(reference, bytes, content).await.map_err(|source| RegistryError::request(reference, source))?;
-        digest(&reference.whole(), &accepted.digest)
-    }
+    fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn blob(digest: &Digest) -> PathBuf { Path::new("blobs").join(digest.algorithm().to_string()).join(digest.digest()) }
+// --- [PACKING]
 
-fn copy_cancellable(source: &mut File, destination: &mut File, cancelled: &AtomicBool) -> io::Result<()> {
-    loop {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
-        }
-        if io::copy(&mut source.by_ref().take(COPY_STEP), destination)? == 0 {
-            return (!cancelled.load(Ordering::Acquire)).then_some(()).ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted));
-        }
-    }
+fn image(archive: &mut Builder<NamedTempFile>, platform: Platform, config: Config, write: impl FnOnce(&mut Layer<'_>) -> io::Result<()>) -> Result<Descriptor, RegistryError> {
+    let mut content = Digesting::new(GzEncoder::new(Digesting::new(tempfile::tempfile()?), Compression::default()));
+    let mut layer = Builder::new(&mut content as &mut dyn Write);
+    layer.mode(HeaderMode::Deterministic);
+    write(&mut layer)?;
+    layer.finish()?;
+    drop(layer);
+    let Digesting { inner: encoder, hash: unpacked, .. } = content;
+    let Digesting { inner: mut compressed, hash, length } = encoder.finish()?;
+    let packed = Descriptor::new(MediaType::ImageLayerGzip, length, sha256(hash.finalize()));
+    compressed.rewind()?;
+    archive.append_data(&mut header(length), blob(packed.digest()), compressed)?;
+    let mut root = RootFs::default();
+    root.set_diff_ids(vec![sha256(unpacked.finalize()).to_string()]);
+    let mut configuration = ImageConfiguration::default();
+    configuration.set_architecture(platform.architecture().clone()).set_os(platform.os().clone()).set_variant(platform.variant().clone()).set_config(Some(config)).set_rootfs(root);
+    let configuration = document(archive, MediaType::ImageConfig, &configuration)?;
+    let manifest = ImageManifestBuilder::default().schema_version(SCHEMA_VERSION).media_type(MediaType::ImageManifest).config(configuration).layers(vec![packed]).build().map_err(io::Error::other)?;
+    let mut manifest = document(archive, MediaType::ImageManifest, &manifest)?;
+    manifest.set_platform(Some(platform));
+    Ok(manifest)
 }
 
-fn read_exact_slice(file: &File, offset: u64, length: u64) -> io::Result<Vec<u8>> {
-    let length = usize::try_from(length).map_err(io::Error::other)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length).map_err(io::Error::other)?;
-    bytes.resize(length, 0);
+fn document(archive: &mut Builder<NamedTempFile>, media_type: MediaType, value: &impl Serialize) -> Result<Descriptor, RegistryError> {
+    let bytes = serde_json::to_vec(value).map_err(io::Error::from)?;
+    let descriptor = Descriptor::new(media_type, u64::try_from(bytes.len()).map_err(io::Error::other)?, sha256(Hash::hash(&bytes)));
+    append(archive, &blob(descriptor.digest()), &bytes)?;
+    Ok(descriptor)
+}
+
+fn append(archive: &mut Builder<NamedTempFile>, path: &Path, bytes: &[u8]) -> io::Result<()> { archive.append_data(&mut header(u64::try_from(bytes.len()).map_err(io::Error::other)?), path, bytes) }
+
+fn header(size: u64) -> Header {
+    let mut header = Header::new_gnu();
+    header.set_size(size);
+    header.set_mode(0o644);
+    header
+}
+
+pub(crate) fn files(layers: Vec<(MediaType, File)>) -> io::Result<Files> {
+    let contents = layers.into_iter().map(|(media_type, mut layer)| {
+        layer.rewind()?;
+        match media_type.as_ref().rsplit(['.', '+']).next() {
+            Some("gzip") => Ok(Box::new(GzDecoder::new(layer)) as Box<dyn Read + Send>),
+            Some("tar") => Ok(Box::new(layer) as Box<dyn Read + Send>),
+            _ => Err(io::Error::new(io::ErrorKind::Unsupported, format!("cannot unpack a layer of type {media_type}"))),
+        }
+    });
+    let mut archive = Archive::new(contents.reduce(|chain, next| Ok(Box::new(chain?.chain(next?)) as Box<dyn Read + Send>)).unwrap_or_else(|| Ok(Box::new(io::empty())))?);
+    archive.set_ignore_zeros(true);
+    Ok(archive)
+}
+
+// --- [ARCHIVES]
+
+#[expect(clippy::expect_used, reason = "`hex::encode` of a SHA-256 writes the 64 lowercase hex digits a `Sha256Digest` holds")]
+fn sha256(hash: [u8; 32]) -> Digest { hex::encode(hash).parse::<Sha256Digest>().expect("a SHA-256 digest").into() }
+
+fn blob(digest: &Digest) -> PathBuf { Path::new("blobs").join(digest.algorithm().to_string()).join(digest.digest()) }
+
+async fn transcribe(source: File, destination: File) -> io::Result<()> {
+    let mut destination = tokio::fs::File::from_std(destination);
+    tokio::io::copy_buf(&mut BufReader::with_capacity(CHUNK, tokio::fs::File::from_std(source)), &mut destination).await?;
+    destination.flush().await?;
+    destination.sync_all().await
+}
+
+fn slice(file: &File, offset: u64, length: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; usize::try_from(length).map_err(io::Error::other)?];
     file.read_exact_at(&mut bytes, offset).map(|()| bytes)
 }
