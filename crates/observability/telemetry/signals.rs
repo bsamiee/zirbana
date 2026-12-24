@@ -158,7 +158,7 @@ macro_rules! metric_points {
     };
 }
 
-#[cfg(feature = "storage")]
+#[cfg(any(feature = "prometheus", feature = "storage"))]
 pub(crate) use metric_points;
 
 impl Batch {

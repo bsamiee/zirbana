@@ -9,9 +9,10 @@ use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common;
 use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
+use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::metrics::v1::{
     AggregationTemporality, DataPointFlags, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics,
-    ScopeMetrics, Sum, Summary, SummaryDataPoint, exemplar, exponential_histogram_data_point, metric, number_data_point, summary_data_point,
+    ScopeMetrics, Sum, Summary, SummaryDataPoint, exemplar, exponential_histogram_data_point, number_data_point, summary_data_point,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::transform::common::tonic::Attributes;
@@ -23,7 +24,7 @@ use tokio::task::{JoinError, spawn_blocking};
 
 use crate::http::read_body;
 use crate::metrics::number;
-use crate::signals::{Batch, instrumentation_scope, unix_nanos};
+use crate::signals::{Batch, instrumentation_scope, metric_points, unix_nanos};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -60,8 +61,7 @@ pub enum FamilyError {
 #[derive(Default)]
 struct Points {
     gauge: Vec<NumberDataPoint>,
-    counter: Vec<NumberDataPoint>,
-    states: Vec<NumberDataPoint>,
+    sum: Vec<NumberDataPoint>,
     histogram: Vec<HistogramDataPoint>,
     exponential_histogram: Vec<ExponentialHistogramDataPoint>,
     summary: Vec<SummaryDataPoint>,
@@ -121,7 +121,11 @@ fn family_metrics(family: owned::MetricFamily, received: u64) -> Result<Vec<(BTr
         metadata: Attributes::from([KeyValue::new("prometheus.type", type_name(r#type))]).0,
         data: None,
     };
-    Ok(groups.into_iter().flat_map(|(scope, points)| points.data().map(move |data| (scope.clone(), data))).map(|(scope, data)| (scope, Metric { data: Some(data), ..described.clone() })).collect())
+    Ok(groups
+        .into_iter()
+        .flat_map(|(scope, points)| points.data(r#type).map(move |data| (scope.clone(), data)))
+        .map(|(scope, data)| (scope, Metric { data: Some(data), ..described.clone() }))
+        .collect())
 }
 
 fn scope_metrics(mut labels: BTreeMap<String, String>, metrics: Vec<Metric>) -> ScopeMetrics {
@@ -144,9 +148,9 @@ impl Points {
         };
         match sample.value {
             MetricValue::Gauge(value) | MetricValue::Untyped(value) => self.gauge.push(point(signed(value), labels)),
-            MetricValue::Info(info) => self.states.push(point(number(1), [labels, attributes(info.labels)].concat())),
+            MetricValue::Info(info) => self.sum.push(point(number(1), [labels, attributes(info.labels)].concat())),
             MetricValue::StateSet(set) => self
-                .states
+                .sum
                 .extend(set.states.into_iter().map(|state| point(number(state.enabled.into()), [labels.clone(), attributes([LabelPair { name: name.to_owned(), value: state.name }])].concat()))),
             MetricValue::Counter(counter) => {
                 let value = match counter.value {
@@ -155,7 +159,7 @@ impl Points {
                     UnsignedNumber::Float(_) => return Err("a counter that is negative or NaN"),
                 };
                 let exemplars = counter.exemplar.into_iter().map(|held| exemplar(held, time)).collect::<Result<_, _>>()?;
-                self.counter.push(NumberDataPoint { start_time_unix_nano: creation(counter.created_timestamp.as_ref(), time)?, exemplars, ..point(value, labels) });
+                self.sum.push(NumberDataPoint { start_time_unix_nano: creation(counter.created_timestamp.as_ref(), time)?, exemplars, ..point(value, labels) });
             }
             MetricValue::Histogram(histogram) => self.histogram.extend(histogram_point(histogram, time, labels)?),
             MetricValue::GaugeHistogram(_) => (),
@@ -184,19 +188,18 @@ impl Points {
         Ok(())
     }
 
-    fn data(self) -> impl Iterator<Item = metric::Data> {
+    fn data(self, kind: MetricType) -> impl Iterator<Item = Data> {
         let aggregation_temporality = AggregationTemporality::Cumulative.into();
-        let Self { gauge, counter, states, histogram, exponential_histogram, summary } = self;
+        let Self { gauge, sum, histogram, exponential_histogram, summary } = self;
         [
-            (!gauge.is_empty()).then_some(metric::Data::Gauge(Gauge { data_points: gauge })),
-            (!counter.is_empty()).then_some(metric::Data::Sum(Sum { data_points: counter, aggregation_temporality, is_monotonic: true })),
-            (!states.is_empty()).then_some(metric::Data::Sum(Sum { data_points: states, aggregation_temporality, is_monotonic: false })),
-            (!histogram.is_empty()).then_some(metric::Data::Histogram(Histogram { data_points: histogram, aggregation_temporality })),
-            (!exponential_histogram.is_empty()).then_some(metric::Data::ExponentialHistogram(ExponentialHistogram { data_points: exponential_histogram, aggregation_temporality })),
-            (!summary.is_empty()).then_some(metric::Data::Summary(Summary { data_points: summary })),
+            Data::Gauge(Gauge { data_points: gauge }),
+            Data::Sum(Sum { data_points: sum, aggregation_temporality, is_monotonic: kind == MetricType::Counter }),
+            Data::Histogram(Histogram { data_points: histogram, aggregation_temporality }),
+            Data::ExponentialHistogram(ExponentialHistogram { data_points: exponential_histogram, aggregation_temporality }),
+            Data::Summary(Summary { data_points: summary }),
         ]
         .into_iter()
-        .flatten()
+        .filter(|data| metric_points!(data, held => !held.data_points.is_empty()))
     }
 }
 
@@ -303,22 +306,14 @@ fn whole(value: f64) -> Result<u64, &'static str> {
     (value >= 0.0 && value < 2.0_f64.powi(u64::BITS.cast_signed()) && value.fract() == 0.0).then_some(value as u64).ok_or("a bucket count that is no whole number")
 }
 
-fn exemplar(sample: owned::Exemplar, time: u64) -> Result<Exemplar, &'static str> {
-    let (mut trace_id, mut span_id) = (Vec::new(), Vec::new());
-    let identifier = |text: &str, bytes| hex::decode(text).ok().filter(|id| id.len() == bytes && id.iter().any(|&byte| byte != 0)).unwrap_or_default();
-    let filtered = sample.label.into_iter().filter(|label| match label.name.as_str() {
-        "trace_id" => {
-            trace_id = identifier(&label.value, 16);
-            false
-        }
-        "span_id" => {
-            span_id = identifier(&label.value, 8);
-            false
-        }
-        _ => true,
-    });
-    let filtered_attributes = attributes(filtered);
-    Ok(Exemplar { trace_id, span_id, filtered_attributes, time_unix_nano: sample.timestamp.as_ref().map(nanos).transpose()?.unwrap_or(time), value: Some(exemplar::Value::AsDouble(sample.value)) })
+fn exemplar(mut sample: owned::Exemplar, time: u64) -> Result<Exemplar, &'static str> {
+    let mut identifier = |name, bytes| {
+        let stated = sample.label.extract_if(.., |label| label.name == name).last();
+        stated.and_then(|label| hex::decode(label.value).ok()).filter(|id| id.len() == bytes && id.iter().any(|&byte| byte != 0)).unwrap_or_default()
+    };
+    let (trace_id, span_id) = (identifier("trace_id", 16), identifier("span_id", 8));
+    let time_unix_nano = sample.timestamp.as_ref().map(nanos).transpose()?.unwrap_or(time);
+    Ok(Exemplar { trace_id, span_id, filtered_attributes: attributes(sample.label), time_unix_nano, value: Some(exemplar::Value::AsDouble(sample.value)) })
 }
 
 fn attributes(labels: impl IntoIterator<Item = LabelPair>) -> Vec<common::v1::KeyValue> { Attributes::from(labels.into_iter().map(|label| KeyValue::new(label.name, label.value))).0 }

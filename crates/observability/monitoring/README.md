@@ -59,7 +59,7 @@ Rule name and subject identify an alert. Subjects are a probe or a metric series
 - `deliver` posts notifications in order with `delivery` as the `Idempotency-Key`. Failed ones stay pending
 - `pending` and `acknowledge` serve any other transport
 - `ThresholdRule` alerts on numbers that stay above or below a bound, or on their absence
-- `evaluate_series` reads a metric series of `zirbana-telemetry`. `evaluate` reads any samples, including days left on a certificate
+- `evaluate_series` reads the value or rate of a `zirbana-telemetry` series. `evaluate` reads any samples, such as days left on a certificate
 
 ## [04]-[FEATURES]
 
