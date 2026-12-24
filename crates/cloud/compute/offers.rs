@@ -5,12 +5,12 @@ use async_trait::async_trait;
 use bytesize::ByteSize;
 use jiff::Timestamp;
 use serde::Serialize;
-use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
+use zirbana_accounts::{Provider, ProviderError, Refusal};
 use zirbana_costs::prices::Price;
 
 use crate::hardware::Hardware;
 use crate::machines::Size;
-use crate::quotas::{Quota, Reservation};
+use crate::quotas::Allowance;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -30,17 +30,13 @@ pub(crate) mod incus;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[async_trait]
-pub trait Catalog: Scope {
+pub trait Catalog: Allowance {
     async fn offers(&self, size: Option<&Size>, at: Timestamp) -> Result<Vec<Offer>, ProviderError>;
 
     async fn offer(&self, size: &Size, at: Timestamp) -> Result<Offer, ProviderError> {
         let found = self.provider().unique(size, self.offers(Some(size), at).await?)?;
         found.ok_or_else(|| self.provider().refuse(size, Refusal::Unsupported("the catalog lists no such size")))
     }
-
-    async fn quotas(&self, size: &Size, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError>;
-
-    async fn reservations(&self, _: &Size, _: Timestamp) -> Result<Vec<Reservation>, ProviderError> { Ok(Vec::new()) }
 
     async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
         Err(self.provider().refuse(kind.unwrap_or("a disk"), Refusal::Unsupported("the provider's catalog has no rate per GiB")))

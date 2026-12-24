@@ -23,11 +23,7 @@ struct Meter {
     name: String,
     #[serde(rename = "meterId")]
     id: String,
-    arm_region_name: String,
     arm_sku_name: String,
-    #[serde(rename = "type")]
-    price_type: String,
-    is_primary_meter_region: Option<bool>,
     effective_start_date: Option<Timestamp>,
     currency_code: String,
     unit_of_measure: String,
@@ -63,14 +59,7 @@ pub async fn hourly(service: &str, region: &str, size: Option<&str>, at: Timesta
     };
     let pages = client.follow(first, |page: &mut Page| page.next_page_link.take());
     let (meters, failure) = gather(pages.map_ok(|page| stream::iter(page.items.into_iter().map(Ok))).try_flatten()).await;
-    let current = meters.into_iter().filter(|meter| {
-        meter.arm_region_name.eq_ignore_ascii_case(region)
-            && meter.price_type == "Consumption"
-            && meter.is_primary_meter_region != Some(false)
-            && meter.unit_of_measure == "1 Hour"
-            && meter.tier_minimum_units.is_zero()
-            && meter.effective_start_date.is_none_or(|date| date <= at)
-    });
+    let current = meters.into_iter().filter(|meter| meter.unit_of_measure == "1 Hour" && meter.tier_minimum_units.is_zero() && meter.effective_start_date.is_none_or(|date| date <= at));
     let latest = current.sorted_by_key(|meter| meter.effective_start_date).map(|meter| ((meter.sku_id.clone(), meter.id.clone(), meter.currency_code.clone()), meter)).collect::<BTreeMap<_, _>>();
     Listing { products: latest.into_values().map(Product::from).collect(), failure }
 }

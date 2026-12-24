@@ -11,14 +11,14 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, serde_as};
 use zirbana_accounts::hostinger::{Client, cents};
-use zirbana_accounts::{ProviderError, Refusal, Scope};
+use zirbana_accounts::{ProviderError, Scope};
 use zirbana_costs::prices::{Charge, Period, Price, PriceScope};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
 use crate::machines::Size;
 use crate::machines::hostinger::{Account, PROVIDER};
-use crate::quotas::Quota;
+use crate::quotas::Allowance;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -70,6 +70,8 @@ impl PlanPrice {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Allowance for Account {}
+
 #[async_trait]
 impl Catalog for Account {
     async fn offers(&self, size: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
@@ -84,10 +86,6 @@ impl Catalog for Account {
         let sold = plans?.into_iter().filter(|plan| plan.id.is_some() && name.is_none_or(|name| plan.id.as_deref() == Some(name)));
         Ok(sold.map(|plan| Offer { locations: locations.clone(), warnings: warnings.clone(), ..plan.offer() }).collect())
     }
-
-    async fn quotas(&self, _: &Size, _: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        Err(PROVIDER.refuse("a VPS", Refusal::Unsupported("Hostinger reports no account quota")))
-    }
 }
 
 impl Plan {
@@ -95,6 +93,7 @@ impl Plan {
         let name = self.id.unwrap_or_default();
         let quoted = self.prices.into_iter().flatten().map(|price| price.price().ok_or_else(|| format!("The billing catalog holds an incomplete price for {name}")));
         let (prices, incomplete): (Vec<_>, Vec<_>) = quoted.partition_result();
+        let unpriced = (prices.is_empty() && incomplete.is_empty()).then(|| format!("The billing catalog names no price for {name}"));
         let stated = |field: &str| self.metadata.as_ref()?.get(field);
         let count = |field: &str| stated(field).and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())).filter(|count| *count > 0);
         Offer {
@@ -104,7 +103,7 @@ impl Plan {
             storage: count("disk_space").and_then(|mib| mib.checked_mul(MIB)).map(Storage::Included),
             locations: BTreeSet::new(),
             prices,
-            price_warnings: incomplete,
+            price_warnings: incomplete.into_iter().chain(unpriced).collect(),
             ..
         }
     }

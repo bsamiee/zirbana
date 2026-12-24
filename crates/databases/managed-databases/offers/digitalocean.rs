@@ -58,20 +58,18 @@ struct Listed {
     version_availability: BTreeMap<String, Option<Vec<Version>>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Options {
-    #[serde(default)]
     regions: Vec<String>,
-    #[serde(default)]
     versions: Vec<String>,
-    #[serde(default)]
     layouts: Vec<Layout>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Layout {
     num_nodes: Option<u32>,
-    #[serde(default)]
     sizes: Vec<String>,
 }
 

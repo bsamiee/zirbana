@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use bytesize::{GB, GIB, MIB};
+use bytesize::{GIB, MIB};
 use futures::future;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
@@ -13,9 +13,8 @@ use zirbana_costs::prices::{Charge, Period, Price, Product};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
+use crate::machines;
 use crate::machines::digitalocean::{Gpus, PROVIDER};
-use crate::quotas::Quota;
-use crate::{machines, quotas};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,35 +36,8 @@ struct Size {
     disk: u64,
     architecture: Option<String>,
     gpu_info: Option<Gpus>,
-    #[serde(default)]
-    disk_info: Vec<Disk>,
     price_hourly: Option<Decimal>,
     price_monthly: Option<Decimal>,
-}
-
-#[derive(Deserialize)]
-struct Disk {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    size: Option<DiskSize>,
-}
-
-impl Disk {
-    fn bytes(&self) -> Option<u64> {
-        let capacity = self.size.as_ref()?;
-        let unit = match capacity.unit.as_deref()? {
-            unit if unit.eq_ignore_ascii_case("gib") => GIB,
-            unit if unit.eq_ignore_ascii_case("gb") => GB,
-            _ => return None,
-        };
-        capacity.amount?.checked_mul(unit)
-    }
-}
-
-#[derive(Deserialize)]
-struct DiskSize {
-    unit: Option<String>,
-    amount: Option<u64>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -86,15 +58,10 @@ impl Catalog for Team {
         let regions = regions.map(|regions| regions.into_iter().map(|region| (region.slug.clone(), region)).collect::<BTreeMap<_, _>>());
         let offers = sizes?.into_iter().filter(|listed| name.is_none_or(|name| listed.slug == name)).map(|listed| {
             let (prices, price_warnings) = listing.quote(&listed.slug, |product| listed.is_priced_by(product));
-            let prices = if prices.is_empty() { listed.prices() } else { prices };
+            let (prices, price_warnings) = if prices.is_empty() { (listed.prices(), listing.failure.iter().map(ToString::to_string).collect()) } else { (prices, price_warnings) };
             Offer { prices, price_warnings, ..listed.offer(regions.as_ref(), self.location().region.as_ref(), is_locked) }
         });
         Ok(offers.collect())
-    }
-
-    async fn quotas(&self, size: &machines::Size, _: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        let (kind, resource) = if is_gpu(size.name(PROVIDER)?) { ("gpus", "droplet_gpu_count") } else { ("droplets", "droplet_count") };
-        Ok(vec![quotas::digitalocean::read(self, kind, resource).await])
     }
 
     async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
@@ -146,7 +113,6 @@ impl Size {
             };
             Location { kind: LocationKind::Region, id: id.clone(), availability }
         });
-        let boot = self.disk_info.iter().find(|disk| matches!(disk.kind.as_deref(), Some("boot" | "local"))).map_or_else(|| self.disk.checked_mul(GIB), Disk::bytes);
         Offer {
             provider: PROVIDER,
             name: self.slug.clone(),
@@ -155,7 +121,7 @@ impl Size {
                 architectures: self.architecture.as_deref().filter(|arch| !arch.is_empty()).map(architecture).into_iter().collect(),
                 ..Hardware::sized(Some(self.vcpus), Some(self.memory))
             },
-            storage: boot.filter(|&bytes| bytes > 0).map(Storage::Included),
+            storage: self.disk.checked_mul(GIB).filter(|&bytes| bytes > 0).map(Storage::Included),
             locations: locations.collect(),
             warnings: catalog.err().map(ToString::to_string).into_iter().collect(),
             ..

@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
+use async_trait::async_trait;
 use futures::{TryStreamExt, future};
 use google_cloud_compute_v1::client::{Projects, Regions, Reservations};
 use google_cloud_compute_v1::model;
-use google_cloud_compute_v1::model::machine_type::Accelerators;
 use google_cloud_compute_v1::model::quota::Metric;
 use google_cloud_compute_v1::model::{MachineType, reservation};
 use google_cloud_monitoring_v3::client::MetricService;
@@ -12,11 +12,13 @@ use google_cloud_monitoring_v3::model::list_time_series_request::TimeSeriesView;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::prelude::ToPrimitive;
-use zirbana_accounts::ProviderError;
 use zirbana_accounts::google::{Project, items};
+use zirbana_accounts::{ProviderError, Refusal, Scope};
 
-use super::{Quota, QuotaScope, Reservation};
-use crate::machines::google::PROVIDER;
+use super::{Allowance, Quota, QuotaScope, Reservation};
+use crate::machines::Size;
+use crate::machines::google::{PROVIDER, zone_of};
+use crate::offers::google::{custom_machine_type, machine_type, region};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,22 +32,51 @@ struct Demand {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn read(project: &Project, region: &str, machine: &MachineType, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-    let (client, account) = (&project.client, &project.id);
-    let everywhere = async { client.open(Projects::builder()).await?.get().set_project(account).send().await.map_err(ProviderError::sdk(PROVIDER, "read project-wide quotas")) };
-    let regional = async { client.open(Regions::builder()).await?.get().set_project(account).set_region(region).send().await.map_err(ProviderError::sdk(PROVIDER, "read regional quotas")) };
-    let (everywhere, regional) = future::join(everywhere, regional).await;
-    let (everywhere, regional) = (everywhere?, regional?);
-    let demands = demands(machine)?;
-    let total = demands.iter().map(|demand| demand.count).sum();
-    let all_regions = if machine.accelerators.is_empty() { "CPUS_ALL_REGIONS" } else { "GPUS_ALL_REGIONS" };
-    let within = |place: Option<&str>| QuotaScope { account: account.clone(), region: place.map(str::to_owned) };
-    let standing = [recorded(&everywhere.quotas, all_regions, within(None), total), recorded(&regional.quotas, "INSTANCES", within(Some(region)), Some(1))];
-    let pooled = future::join_all(demands.into_iter().map(async |demand| match recorded(&regional.quotas, &demand.pool, within(Some(region)), demand.count) {
-        Some(quota) => quota,
-        None => family_quota(project, within(Some(region)), region, demand, at).await,
-    }));
-    Ok(standing.into_iter().flatten().chain(pooled.await).collect())
+#[async_trait]
+impl Allowance for Project {
+    async fn quotas(&self, size: &Size, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
+        let (client, account, name, zone) = (&self.client, &self.id, size.name(PROVIDER)?, zone_of(self, self.location())?);
+        let region = region(zone);
+        let machine = machine_type(self, zone, name).await?.or_else(|| custom_machine_type(name)).ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("the zone lists no such machine type")))?;
+        let everywhere = async { client.open(Projects::builder()).await?.get().set_project(account).send().await.map_err(ProviderError::sdk(PROVIDER, "read project-wide quotas")) };
+        let regional = async { client.open(Regions::builder()).await?.get().set_project(account).set_region(region).send().await.map_err(ProviderError::sdk(PROVIDER, "read regional quotas")) };
+        let (everywhere, regional) = future::join(everywhere, regional).await;
+        let (everywhere, regional) = (everywhere?, regional?);
+        let demands = demands(&machine)?;
+        let total = demands.iter().map(|demand| demand.count).sum();
+        let all_regions = if machine.accelerators.is_empty() { "CPUS_ALL_REGIONS" } else { "GPUS_ALL_REGIONS" };
+        let within = |place: Option<&str>| QuotaScope { account: account.clone(), region: place.map(str::to_owned) };
+        let standing = [recorded(&everywhere.quotas, all_regions, within(None), total), recorded(&regional.quotas, "INSTANCES", within(Some(region)), Some(1))];
+        let pooled = future::join_all(demands.into_iter().map(async |demand| match recorded(&regional.quotas, &demand.pool, within(Some(region)), demand.count) {
+            Some(quota) => quota,
+            None => family_quota(self, within(Some(region)), region, demand, at).await,
+        }));
+        Ok(standing.into_iter().flatten().chain(pooled.await).collect())
+    }
+
+    async fn reservations(&self, size: &Size, observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
+        let (name, zone) = (size.name(PROVIDER)?, zone_of(self, self.location())?);
+        let accelerators = machine_type(self, zone, name).await?.map_or_default(|machine| machine.accelerators);
+        let reservations = self.client.open(Reservations::builder()).await?;
+        let rows = items(reservations.list().set_project(&self.id).set_zone(zone).by_item()).try_collect::<Vec<_>>().await;
+        let rows = rows.map_err(ProviderError::sdk(PROVIDER, "observe available Compute Engine reservation slots"))?;
+        let expected = card_counts(accelerators.iter().map(|unit| (unit.guest_accelerator_type.as_deref(), unit.guest_accelerator_count)));
+        let open = rows.into_iter().filter_map(|row| {
+            let held = row.specific_reservation?;
+            let configuration = held.instance_properties?;
+            let applicable = row.status == Some(reservation::Status::Ready)
+                && row.specific_reservation_required != Some(true)
+                && configuration.machine_type.as_deref() == Some(name)
+                && card_counts(configuration.guest_accelerators.iter().map(|unit| (unit.accelerator_type.as_deref(), unit.accelerator_count))) == expected
+                && configuration.local_ssds.is_empty()
+                && configuration.min_cpu_platform.is_none()
+                && row.resource_policies.is_empty()
+                && matches!(row.confidential_compute_type, None | Some(reservation::ConfidentialComputeType::Unspecified));
+            let available = u32::try_from(held.assured_count?.saturating_sub(held.in_use_count?)).unwrap_or_default();
+            applicable.then_some(Reservation { id: row.name?, account: self.id.clone(), zone: zone.to_owned(), available, observed })
+        });
+        Ok(open.collect())
+    }
 }
 
 fn demands(machine: &MachineType) -> Result<Vec<Demand>, ProviderError> {
@@ -99,28 +130,6 @@ async fn family_quota(project: &Project, scope: QuotaScope, region: &str, demand
             Quota { scope, name: format!("{metric}/{family}/{name}"), used: Some(*used), limit: Some(*limit), required, observed: Some(at) }.complete(PROVIDER),
         (limits, usage) => Err(ProviderError::sdk(PROVIDER, "match the Compute Engine family quota")(format!("{scope} {metric}/{family} has limits {limits:?} and usage {usage:?}"))),
     }
-}
-
-pub(crate) async fn reservations(project: &Project, zone: &str, machine_type: &str, accelerators: &[Accelerators], observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
-    let reservations = project.client.open(Reservations::builder()).await?;
-    let rows = items(reservations.list().set_project(&project.id).set_zone(zone).by_item()).try_collect::<Vec<_>>().await;
-    let rows = rows.map_err(ProviderError::sdk(PROVIDER, "observe available Compute Engine reservation slots"))?;
-    let expected = card_counts(accelerators.iter().map(|unit| (unit.guest_accelerator_type.as_deref(), unit.guest_accelerator_count)));
-    let open = rows.into_iter().filter_map(|row| {
-        let held = row.specific_reservation?;
-        let configuration = held.instance_properties?;
-        let applicable = row.status == Some(reservation::Status::Ready)
-            && row.specific_reservation_required != Some(true)
-            && configuration.machine_type.as_deref() == Some(machine_type)
-            && card_counts(configuration.guest_accelerators.iter().map(|unit| (unit.accelerator_type.as_deref(), unit.accelerator_count))) == expected
-            && configuration.local_ssds.is_empty()
-            && configuration.min_cpu_platform.is_none()
-            && row.resource_policies.is_empty()
-            && matches!(row.confidential_compute_type, None | Some(reservation::ConfidentialComputeType::Unspecified));
-        let available = u32::try_from(held.assured_count?.saturating_sub(held.in_use_count?)).unwrap_or_default();
-        applicable.then_some(Reservation { id: row.name?, account: project.id.clone(), zone: zone.to_owned(), available, observed })
-    });
-    Ok(open.collect())
 }
 
 fn card_counts<'spec>(cards: impl IntoIterator<Item = (Option<&'spec str>, Option<i32>)>) -> BTreeMap<Option<&'spec str>, i32> {

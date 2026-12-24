@@ -18,8 +18,6 @@ use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
 use crate::machines::Size;
 use crate::machines::aws::PROVIDER;
-use crate::quotas;
-use crate::quotas::{Quota, Reservation};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -68,15 +66,6 @@ impl Catalog for Account {
         Ok(offers.collect())
     }
 
-    async fn quotas(&self, size: &Size, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        let size = size.name(PROVIDER)?;
-        let types = instance_types(&Client::new(self.config()), vec![size.into()]).await?;
-        let spec = types.get(size).ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("the region lists no such instance type")))?;
-        Ok(if sells_on_demand(spec) { vec![quotas::aws::read(self, size, hardware(spec).vcpus, at).await] } else { Vec::new() })
-    }
-
-    async fn reservations(&self, size: &Size, at: Timestamp) -> Result<Vec<Reservation>, ProviderError> { quotas::aws::reservations(self, size.name(PROVIDER)?, at).await }
-
     async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
         on_demand(self.config(), "AmazonEC2", [("regionCode", region(self)), ("productFamily", "Storage"), ("volumeApiName", kind.unwrap_or("gp3"))]).await.prices()
     }
@@ -105,7 +94,7 @@ pub(crate) async fn instance_types(client: &Client, names: Vec<InstanceType>) ->
     Ok(answers.into_iter().flat_map(|answer| answer.instance_types.unwrap_or_default()).filter_map(|spec| Some((spec.instance_type()?.as_str().to_owned(), spec))).collect())
 }
 
-fn sells_on_demand(spec: &InstanceTypeInfo) -> bool {
+pub(crate) fn sells_on_demand(spec: &InstanceTypeInfo) -> bool {
     let is_mac = spec.processor_info().is_some_and(|info| info.supported_architectures().iter().any(|arch| matches!(arch, ArchitectureType::Arm64Mac | ArchitectureType::X8664Mac)));
     spec.supported_in_region() != Some(false) && !is_mac && spec.supported_usage_classes().contains(&UsageClassType::OnDemand)
 }

@@ -18,71 +18,60 @@ use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
 use crate::machines::Size;
 use crate::machines::azure::PROVIDER;
-use crate::quotas;
-use crate::quotas::Quota;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct ResourceSku {
     name: Option<String>,
     resource_type: Option<String>,
-    family: Option<String>,
-    #[serde(default)]
+    pub family: Option<String>,
     locations: Vec<String>,
-    #[serde(default)]
     location_info: Vec<SkuLocation>,
-    #[serde(default)]
     restrictions: Vec<Restriction>,
-    #[serde(default)]
     capabilities: Vec<Capability>,
 }
 
 impl ResourceSku {
-    fn regions(&self) -> impl Iterator<Item = &str> { self.locations.iter().map(String::as_str).chain(self.location_info.iter().filter_map(|info| info.location.as_deref())) }
+    fn regions(&self) -> impl Iterator<Item = &str> { self.locations.iter().chain(self.location_info.iter().map(|info| &info.location)).map(String::as_str).filter(|name| !name.is_empty()) }
 
     fn is_listed(&self, region: &str) -> bool { self.regions().any(|name| name.eq_ignore_ascii_case(region)) }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct SkuLocation {
-    location: Option<String>,
-    #[serde(default)]
+    location: String,
     zones: Vec<String>,
-    #[serde(default)]
     zone_details: Vec<Zone>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 struct Zone {
-    #[serde(default)]
     name: Vec<String>,
-    #[serde(default)]
     capabilities: Vec<Capability>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 struct Restriction {
     #[serde(rename = "type")]
-    kind: Option<String>,
-    #[serde(default)]
+    kind: String,
     values: Vec<String>,
     #[serde(rename = "restrictionInfo")]
-    scope: Option<RestrictionScope>,
+    scope: RestrictionScope,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 struct RestrictionScope {
-    #[serde(default)]
     zones: Vec<String>,
-    #[serde(default)]
     locations: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct Capability {
     name: Option<String>,
     pub value: Option<String>,
@@ -110,13 +99,6 @@ impl Catalog for Subscription {
         });
         Ok(offers.collect())
     }
-
-    async fn quotas(&self, size: &Size, _: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        let (size, region) = (size.name(PROVIDER)?, self.region()?);
-        let sku = sku(&self.client, &self.id, region, size).await?;
-        let (_, cores, _) = hardware(&sku, region, self.location().zone.as_deref());
-        quotas::azure::read(self, sku.family.as_deref(), cores).await
-    }
 }
 
 fn is_plain_linux(product: &Product) -> bool {
@@ -143,24 +125,21 @@ pub(crate) async fn sku(client: &Client, subscription: &str, region: &str, size:
     let catalog = skus(client, subscription, region).await?;
     let matching = catalog.iter().filter(|sku| sku.name.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(size)));
     let current = matching.clone().find(|sku| sku.is_listed(region));
-    current.or_else(|| matching.clone().find(|sku| sku.regions().all(str::is_empty))).cloned().ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("the region lists no such VM size")))
+    current.or_else(|| matching.clone().find(|sku| sku.regions().next().is_none())).cloned().ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("the region lists no such VM size")))
 }
 
 fn locations(sku: &ResourceSku, subscription: &Subscription) -> BTreeSet<Location> {
     let place = subscription.location();
     let selected = place.region.as_deref().unwrap_or_default();
     let is_region = |name: &String| name.eq_ignore_ascii_case(selected);
-    let details = sku.location_info.iter().filter(|info| info.location.as_ref().is_some_and(is_region));
+    let details = sku.location_info.iter().filter(|info| is_region(&info.location));
     let zones = details.flat_map(|info| info.zones.iter().chain(info.zone_details.iter().flat_map(|zone| &zone.name))).collect::<BTreeSet<_>>();
-    let restrictions = |kind: &'static str| {
-        let of_kind = sku.restrictions.iter().filter(move |rule| rule.kind.as_deref() == Some(kind));
-        of_kind.filter(|rule| rule.values.iter().chain(rule.scope.iter().flat_map(|scope| &scope.locations)).any(is_region))
-    };
-    let excluded = restrictions("Zone").flat_map(|rule| rule.scope.iter().flat_map(|scope| &scope.zones)).collect::<BTreeSet<_>>();
+    let restrictions = |kind: &'static str| sku.restrictions.iter().filter(move |rule| rule.kind == kind && rule.values.iter().chain(&rule.scope.locations).any(is_region));
+    let excluded = restrictions("Zone").flat_map(|rule| &rule.scope.zones).collect::<BTreeSet<_>>();
     let region = match sku.is_listed(selected) {
         _ if restrictions("Location").next().is_some() => Availability::Unavailable,
         true => Availability::Offered,
-        false if sku.regions().all(str::is_empty) => Availability::Unknown,
+        false if sku.regions().next().is_none() => Availability::Unknown,
         false => Availability::Unavailable,
     };
     let zone = |id: &String| Location {
@@ -181,7 +160,7 @@ pub(crate) fn hardware(sku: &ResourceSku, region: &str, zone: Option<&str>) -> (
     let zonal = sku
         .location_info
         .iter()
-        .filter(|info| info.location.as_deref().is_some_and(|location| location.eq_ignore_ascii_case(region)))
+        .filter(|info| info.location.eq_ignore_ascii_case(region))
         .flat_map(|info| &info.zone_details)
         .filter(|detail| zone.is_some_and(|zone| detail.name.iter().any(|name| name == zone)))
         .flat_map(|detail| &detail.capabilities);

@@ -3,7 +3,9 @@ use bytesize::MIB;
 use futures::future::join;
 use futures::{Stream, TryStreamExt, stream};
 use itertools::Itertools;
+use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use zirbana_accounts::azure::{Page, Subscription, resource_url};
 use zirbana_accounts::http::gather;
 use zirbana_accounts::{Provider, ProviderError, Refusal};
@@ -49,60 +51,54 @@ impl Catalog for Subscription {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Location {
     status: Option<String>,
     reason: Option<String>,
     restricted: Option<String>,
-    #[serde(default)]
-    supported_features: Vec<Feature>,
-    #[serde(default, deserialize_with = "available")]
+    supported_features: Vec<Capability>,
+    #[serde(deserialize_with = "available")]
     supported_server_editions: Vec<Edition>,
-    #[serde(default, deserialize_with = "available")]
-    supported_server_versions: Vec<Named>,
+    #[serde(deserialize_with = "available")]
+    supported_server_versions: Vec<Capability>,
 }
 
-#[derive(Deserialize)]
-struct Feature {
-    name: Option<String>,
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Capability {
+    name: String,
     status: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Named {
-    name: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Edition {
     name: String,
-    #[serde(default, deserialize_with = "available")]
+    #[serde(deserialize_with = "available")]
     supported_server_skus: Vec<Sku>,
-    #[serde(default, deserialize_with = "available")]
-    supported_storage_editions: Vec<Named>,
+    #[serde(deserialize_with = "available")]
+    supported_storage_editions: Vec<Capability>,
 }
 
 impl Edition {
     fn sku(&self, size: &str) -> Option<&Sku> { self.supported_server_skus.iter().find(|sku| sku.name.eq_ignore_ascii_case(size)) }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Sku {
     name: String,
     v_cores: Option<u32>,
     #[serde(rename = "supportedMemoryPerVcoreMb")]
     supported_memory_per_vcore_mb: Option<u64>,
-    #[serde(default)]
     supported_zones: Vec<String>,
     supported_ha_mode: Option<Vec<String>>,
 }
 
 impl Location {
     fn restriction(&self, region: &str) -> Option<String> {
-        let features = self.supported_features.iter().filter(|feature| matches!(feature.name.as_deref(), Some("Restricted" | "OfferRestricted")));
+        let features = self.supported_features.iter().filter(|feature| matches!(feature.name.as_str(), "Restricted" | "OfferRestricted"));
         let statuses = features.map(|feature| feature.status.as_deref()).chain(self.restricted.as_deref().map(Some)).collect::<Vec<_>>();
         match statuses.as_slice() {
             stated if stated.contains(&Some("Enabled")) => Some(self.reason.clone().unwrap_or_else(|| format!("Subscription restricted in {region}"))),
@@ -116,18 +112,9 @@ impl Location {
 
 fn is_available(status: Option<&str>) -> bool { matches!(status, None | Some("Available" | "Default")) }
 
-fn available<'wire, D, T>(listed: D) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'wire>,
-    T: Deserialize<'wire>,
-{
-    #[derive(Deserialize)]
-    struct Offered<T> {
-        status: Option<String>,
-        #[serde(flatten)]
-        item: T,
-    }
-    Ok(Vec::<Offered<T>>::deserialize(listed)?.into_iter().filter(|offered| is_available(offered.status.as_deref())).map(|offered| offered.item).collect())
+fn available<'wire, D: Deserializer<'wire>, T: DeserializeOwned>(listed: D) -> Result<Vec<T>, D::Error> {
+    let offered = Vec::<Value>::deserialize(listed)?.into_iter().filter(|row| is_available(row.get("status").and_then(Value::as_str)));
+    offered.map(|row| T::deserialize(row).map_err(Error::custom)).collect()
 }
 
 fn capabilities(subscription: &Subscription) -> Result<impl Stream<Item = Result<Location, ProviderError>> + Send, ProviderError> {

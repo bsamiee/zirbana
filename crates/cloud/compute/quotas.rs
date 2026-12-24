@@ -1,23 +1,35 @@
 use core::fmt;
 
+use async_trait::async_trait;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
+
+use crate::machines::Size;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "aws")]
-pub(crate) mod aws;
+mod aws;
 #[cfg(feature = "azure")]
-pub(crate) mod azure;
+mod azure;
 #[cfg(feature = "digitalocean")]
-pub(crate) mod digitalocean;
+mod digitalocean;
 #[cfg(feature = "google")]
-pub(crate) mod google;
+mod google;
 #[cfg(feature = "incus")]
 pub(crate) mod incus;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[async_trait]
+pub trait Allowance: Scope {
+    async fn quotas(&self, size: &Size, _: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
+        Err(self.provider().refuse(size, Refusal::Unsupported("the provider reports no account quota")))
+    }
+
+    async fn reservations(&self, _: &Size, _: Timestamp) -> Result<Vec<Reservation>, ProviderError> { Ok(Vec::new()) }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Quota<Count = u64> {
@@ -31,7 +43,7 @@ pub struct Quota<Count = u64> {
 }
 
 impl Quota<Option<u64>> {
-    pub(crate) fn complete(self, provider: Provider) -> Result<Quota, ProviderError> {
+    pub fn complete(self, provider: Provider) -> Result<Quota, ProviderError> {
         let Self { scope, name, used, limit, required, observed } = self;
         match (used, limit, required) {
             (Some(used), Some(limit), Some(required)) => Ok(Quota { scope, name, used, limit, required, observed }),

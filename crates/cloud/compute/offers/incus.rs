@@ -10,8 +10,7 @@ use super::{Availability, Catalog, HostResources, Location, LocationKind, Offer}
 use crate::hardware::{Hardware, architecture};
 use crate::machines::Size;
 use crate::machines::incus::PROVIDER;
-use crate::quotas;
-use crate::quotas::Quota;
+use crate::quotas::incus::usage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,10 +42,6 @@ struct MemoryResources {
 
 #[async_trait]
 impl Catalog for Project {
-    async fn quotas(&self, size: &Size, _: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        Ok(quotas::incus::usage(&self.client).await?.map_or_default(|usage| quotas::incus::read(self.client.project(), &usage, size)))
-    }
-
     async fn offers(&self, size: Option<&Size>, at: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let client = &self.client;
         let (cpus, memory_bytes) = match size {
@@ -54,7 +49,7 @@ impl Catalog for Project {
             Some(Size::Limits { cpus, memory_bytes }) => (*cpus, *memory_bytes),
             Some(Size::Named(name)) => return Err(PROVIDER.refuse(name, Refusal::Unsupported("Incus sizes an instance by its limits"))),
         };
-        let (host, project) = futures::join!(client.read::<Resources>(&["resources"], &[]), quotas::incus::usage(client));
+        let (host, project) = futures::join!(client.read::<Resources>(&["resources"], &[]), usage(client));
         let availability = if matches!(project, Ok(None)) { Availability::Unavailable } else { Availability::Unknown };
         let warnings = host.as_ref().err().into_iter().chain(project.as_ref().err()).map(ToString::to_string).collect();
         let host_resources = host.ok().map(|host| HostResources {

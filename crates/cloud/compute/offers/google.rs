@@ -5,12 +5,12 @@ use bytesize::{GB, GIB};
 use futures::{TryStreamExt, future};
 use google_cloud_billing_v1::model::Sku;
 use google_cloud_compute_v1::client::{MachineTypes, Zones};
+use google_cloud_compute_v1::model::MachineType;
 use google_cloud_compute_v1::model::deprecation_status::State;
+use google_cloud_compute_v1::model::machine_type::Architecture;
 use google_cloud_compute_v1::model::zone::Status;
-use google_cloud_compute_v1::model::{MachineType, machine_type};
 use itertools::Itertools;
 use jiff::Timestamp;
-use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use zirbana_accounts::google::{Project, items, optional};
 use zirbana_accounts::{ProviderError, Refusal, Scope};
@@ -21,8 +21,6 @@ use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
 use crate::machines::Size;
 use crate::machines::google::{PROVIDER, zone_of};
-use crate::quotas;
-use crate::quotas::{Quota, Reservation};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -82,18 +80,6 @@ impl Catalog for Project {
         Ok(offers.collect())
     }
 
-    async fn quotas(&self, size: &Size, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        let (name, zone) = (size.name(PROVIDER)?, zone_of(self, self.location())?);
-        let machine = machine_type(self, zone, name).await?.or_else(|| custom_machine_type(name)).ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("the zone lists no such machine type")))?;
-        quotas::google::read(self, region(zone), &machine, at).await
-    }
-
-    async fn reservations(&self, size: &Size, at: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
-        let (name, zone) = (size.name(PROVIDER)?, zone_of(self, self.location())?);
-        let accelerators = machine_type(self, zone, name).await?.map_or_default(|machine| machine.accelerators);
-        quotas::google::reservations(self, zone, name, &accelerators, at).await
-    }
-
     async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
         let region = region(zone_of(self, self.location())?);
         let group = match kind.unwrap_or("pd-standard") {
@@ -107,7 +93,7 @@ impl Catalog for Project {
     }
 }
 
-fn region(zone: &str) -> &str { zone.rsplit_once('-').map_or(zone, |(region, _)| region) }
+pub(crate) fn region(zone: &str) -> &str { zone.rsplit_once('-').map_or(zone, |(region, _)| region) }
 
 // --- [PRICES]
 
@@ -116,12 +102,12 @@ fn on_demand_group(sku: &Sku) -> Option<&str> { sku.category.as_ref().filter(|ca
 struct Meter<'catalog> {
     subject: &'catalog str,
     group: &'catalog str,
-    sku: &'catalog Sku,
+    price: Result<Price, String>,
 }
 
 impl Meter<'_> {
     fn hourly_cost(&self, quantity: Decimal) -> Result<Decimal, String> {
-        let Price { amount, measure, .. } = price(self.sku).map_err(|error| error.to_string())?;
+        let Price { amount, measure, .. } = self.price.as_ref().map_err(Clone::clone)?;
         let unit = match measure {
             Measure::Item => 1,
             Measure::Gibibyte => GIB,
@@ -133,8 +119,8 @@ impl Meter<'_> {
 
 fn meters<'catalog>(skus: &'catalog [Sku], region: &str) -> Vec<Meter<'catalog>> {
     let compute = skus.iter().filter(|sku| sku.category.as_ref().is_some_and(|category| category.resource_family == "Compute") && covers(sku, region));
-    let hourly = compute.filter(|sku| price(sku).map_or(true, |price| price.period == Period::Hour));
-    hourly.filter_map(|sku| Some(Meter { subject: sku.description.split_once(" running in ")?.0, group: on_demand_group(sku)?, sku })).collect()
+    let priced = compute.filter_map(|sku| Some(Meter { subject: sku.description.split_once(" running in ")?.0, group: on_demand_group(sku)?, price: price(sku).map_err(|error| error.to_string()) }));
+    priced.filter(|meter| meter.price.as_ref().map_or(true, |price| price.period == Period::Hour)).collect()
 }
 
 fn hourly(meters: &[Meter<'_>], machine: &MachineType, hardware: &Hardware) -> Result<Price, String> {
@@ -228,15 +214,9 @@ pub(crate) fn custom_machine_type(name: &str) -> Option<MachineType> {
 }
 
 pub(crate) fn hardware(found: &MachineType) -> Hardware {
-    let architectures = found.architecture.iter().filter_map(|arch| match arch {
-        machine_type::Architecture::Arm64 => Some(Arch::ARM64),
-        machine_type::Architecture::X8664 => Some(Arch::Amd64),
-        machine_type::Architecture::Unspecified => None,
-        other => other.name().map(architecture),
-    });
     Hardware {
         gpus: found.accelerators.iter().try_fold(0_u32, |total, unit| total.checked_add(unit.guest_accelerator_count?.try_into().ok()?)),
-        architectures: architectures.collect(),
+        architectures: found.architecture.iter().filter(|arch| **arch != Architecture::Unspecified).filter_map(Architecture::name).map(architecture).collect(),
         ..Hardware::sized(found.guest_cpus, found.memory_mb)
     }
 }
