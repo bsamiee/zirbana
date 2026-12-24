@@ -38,7 +38,7 @@ use crate::ownership::{WorkloadLabel, checkout, labelled, project};
 use crate::plan::{Target, local_resources};
 use crate::record::{Deployed, Record};
 use crate::requests::{Connect, Logs, Moment, defined};
-use crate::{Cancel, DeploymentError, DriverError, RecordError, inventory, remote};
+use crate::{Cancel, DeploymentError, DriverError, inventory, remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -224,10 +224,8 @@ impl Container {
             Client::Postgres(None) => (["psql", "-X", "-U", "postgres", "-d", "postgres"].map(str::to_owned).into(), None),
             Client::Postgres(Some((login, database))) => (["psql", "-X", "--host=127.0.0.1", "-U", login.user.as_str(), "-d", database].map(str::to_owned).into(), environment("PGPASSWORD", login)?),
             Client::Redis { engine, account: None } => (vec![format!("{engine}-cli")], None),
-            Client::Redis { engine, account: Some(login) } => {
-                let variable = crate::services::valkey::engine(*engine).map(zirbana_valkey::container::Engine::password_variable).ok_or(RecordError::UnsupportedClient { engine: *engine })?;
-                (vec![format!("{engine}-cli"), "--user".to_owned(), login.user.clone()], environment(variable, login)?)
-            }
+            Client::Redis { engine, account: Some(login) } =>
+                (vec![format!("{engine}-cli"), "--user".to_owned(), login.user.clone()], environment(zirbana_valkey::container::Engine::PASSWORD_VARIABLE, login)?),
         };
         Ok(ExecConfig { cmd: Some(command), env: environment, ..ExecConfig::default() })
     }

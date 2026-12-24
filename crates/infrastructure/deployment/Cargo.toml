@@ -93,7 +93,7 @@ zirbana-secret-stores = { workspace = true, features = ["doppler"] }
 zirbana-reverse-proxy.workspace = true
 zirbana-backup.workspace = true
 zirbana-object-storage = { workspace = true, features = ["backblaze", "seaweedfs", "transfers"] }
-zirbana-valkey = { workspace = true, features = ["opentelemetry"] }
+zirbana-valkey = { workspace = true, features = ["docker", "opentelemetry"] }
 zirbana-ssh.workspace = true
 zirbana-state.workspace = true
 zirbana-service-manager.workspace = true

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Administration of Valkey and Redis: users scoped to a key prefix, and server statistics"
+description = "Run Valkey and Redis servers, scope their users to a key prefix, copy their data and read their statistics"
 keywords = ["valkey", "redis", "acl", "administration"]
 categories = ["database", "asynchronous"]
 
@@ -24,7 +24,7 @@ opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:zirbana-te
 
 [dependencies]
 bollard = { workspace = true, optional = true }
-derive_more.workspace = true
+derive_more = { workspace = true, features = ["from"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }

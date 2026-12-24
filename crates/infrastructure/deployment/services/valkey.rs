@@ -5,10 +5,9 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use zirbana::app::process::{Probe, Ready, Stop};
 use zirbana::hosting::ServiceKind;
-use zirbana_docker::containers::files::Upload;
 use zirbana_placement::catalog::{Generated, ServiceEngine, memory_limit};
 use zirbana_valkey::Server;
-use zirbana_valkey::container::{ACCOUNT, DATA, Engine, Installation, PORT, Storage, USERS};
+use zirbana_valkey::container::{DATA, Engine, PORT, ServerConfig, Storage};
 
 use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
@@ -25,15 +24,15 @@ impl Service for Valkey {
             ServiceKind::KeyValue => Storage::Durable,
             _ => Storage::Cache,
         };
-        let installation = Installation { engine: self.0, storage, max_memory: memory_limit(category).map(|limit| limit.0), administrator: password };
+        let server = ServerConfig { engine: self.0, storage, max_memory: memory_limit(category).map(|limit| limit.0), administrator: password };
         NEVec::new(ServiceContainer {
-            command: installation.command(),
-            env: BTreeMap::from([(Generated::Password, (self.0.password_variable(), password.clone()))]),
+            command: server.command(),
+            env: BTreeMap::from([(Generated::Password, (Engine::PASSWORD_VARIABLE, password.clone()))]),
             port: PORT,
             storage: mode.storage(DATA, None),
             ready: self.ready(),
             stop: Stop { .. },
-            uploads: vec![Upload { path: USERS.to_owned(), uid: ACCOUNT, gid: ACCOUNT, bytes: installation.users(), .. }],
+            uploads: vec![server.users()],
             ..
         })
     }
@@ -67,12 +66,11 @@ pub(crate) const fn engine(placed: ServiceEngine) -> Option<Engine> {
 
 async fn reconcile_users(target: ServiceTarget<'_>, wanted: &BTreeSet<&str>) -> Result<Vec<DriverError>, DriverError> {
     let server = Server::connect(target.stored.port(PORT)?, target.stored.secret(Generated::Password)?, Ready::within().into()).await?;
-    let users = server.observe().await?;
-    let planned = target.shares(wanted.iter().copied()).into_iter().map(|user| {
+    let users = target.shares(wanted.iter().copied()).into_iter().map(|user| {
         let password = wanted.contains(user).then(|| target.stored.credential(user, Generated::Password)).transpose()?;
-        Ok::<_, RecordError>(users.plan(user, password.as_slice()))
+        Ok::<_, RecordError>((user, password.into_iter().collect::<Vec<_>>()))
     });
-    let (changes, unrecorded): (Vec<_>, Vec<_>) = planned.partition_result();
-    let refused = server.apply(&changes.into_iter().flatten().collect::<Vec<_>>()).await.err();
+    let (users, unrecorded): (BTreeMap<_, _>, Vec<_>) = users.partition_result();
+    let refused = server.reconcile(&users).await.err();
     Ok(unrecorded.into_iter().map(DriverError::from).chain(refused.into_iter().flatten().map(DriverError::from)).collect())
 }

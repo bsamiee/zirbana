@@ -1,15 +1,14 @@
 #![cfg_attr(feature = "docker", feature(default_field_values))]
 
-pub mod access_control;
-pub mod connection;
-pub mod container;
+mod access_control;
+mod connection;
 #[cfg(feature = "docker")]
-mod docker;
-pub mod errors;
+pub mod container;
 #[cfg(feature = "opentelemetry")]
 mod metrics;
-pub mod snapshot;
-pub mod statistics;
+mod snapshot;
+mod statistics;
 
-pub use connection::Server;
-pub use errors::ValkeyError;
+pub use connection::{Server, ValkeyError};
+pub use snapshot::copy_dataset;
+pub use statistics::ServerSample;

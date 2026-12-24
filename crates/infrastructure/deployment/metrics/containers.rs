@@ -19,7 +19,7 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{POOLER, POOLER_PORT};
 use zirbana_postgres::pgbouncer::{self, PoolerSample};
 use zirbana_postgres::statistics::ServerSample as PostgresSample;
-use zirbana_valkey::statistics::ServerSample as ValkeySample;
+use zirbana_valkey::ServerSample as ValkeySample;
 
 use super::Sampling;
 use crate::containers::with_loopback;

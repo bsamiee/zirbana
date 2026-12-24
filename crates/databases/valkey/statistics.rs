@@ -33,21 +33,20 @@ impl fmt::Display for ServerSample {
 
 impl ServerSample {
     pub async fn observe(connection: &mut impl ConnectionLike) -> Result<Self, RedisError> {
-        let info = cmd("INFO").arg("ALL").query_async::<InfoDict>(connection).await?;
-        Ok(Self::sample(&info, Timestamp::now()))
+        let info = cmd("INFO").arg("ALL").query_async::<String>(connection).await?;
+        Ok(Self::from_info(&info, Timestamp::now()))
     }
 
     #[must_use]
-    pub fn from_info(info: &str, received: Timestamp) -> Self { Self::sample(&InfoDict::new(info), received) }
-
-    #[must_use]
-    pub fn get<T: FromStr>(&self, field: &str) -> Option<T> { self.info.get(field)?.parse().ok() }
-
-    fn sample(fields: &InfoDict, received: Timestamp) -> Self {
+    pub fn from_info(reply: &str, received: Timestamp) -> Self {
+        let fields = InfoDict::new(reply);
         let info = fields.iter().filter_map(|(name, value)| Some((name.clone(), from_redis_value_ref(value).ok()?))).collect::<BTreeMap<String, String>>();
         let counts = |text: &str| text.split(',').filter_map(|field| field.split_once('=')).filter_map(|(name, count)| Some((name.to_owned(), count.parse().ok()?))).collect();
         let databases = info.iter().filter_map(|(name, text)| Some((name.strip_prefix("db")?.parse().ok()?, counts(text)))).collect();
         let time = fields.get("server_time_usec").filter(|&time| time > 0).and_then(|time| Timestamp::from_microsecond(time).ok()).unwrap_or(received);
         Self { time, info, databases }
     }
+
+    #[must_use]
+    pub fn get<T: FromStr>(&self, field: &str) -> Option<T> { self.info.get(field)?.parse().ok() }
 }

@@ -1,7 +1,12 @@
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortBinding};
 use nonempty_collections::NEVec;
-use secrecy::{SecretSlice, SecretString};
+use secrecy::{ExposeSecret, SecretString};
+use zirbana_docker::containers::files::Upload;
+use zirbana_docker::containers::health::{Check, Probe};
+use zirbana_docker::{ContainerSpec, ImageReference, Project};
 
 use crate::access_control::password_hash;
 use crate::connection::ADMINISTRATOR;
@@ -11,9 +16,9 @@ use crate::connection::ADMINISTRATOR;
 pub const PORT: NonZero<u16> = NonZero::new(6379).unwrap();
 pub const DATA: &str = "/data";
 pub const SNAPSHOT: &str = "/data/snapshot.rdb";
-pub const ACCOUNT: u32 = 999;
-pub const USERS: &str = "/tmp/users.acl";
 
+const USERS: &str = "/tmp/users.acl";
+const ACCOUNT: u32 = 999;
 const START: &str = r#"cd "$1"
 [ -e users.acl ] || { cp -p "$2" users.acl.initial && mv users.acl.initial users.acl; }
 [ ! -e snapshot.rdb ] || [ -e appendonlydir ] || {
@@ -33,13 +38,7 @@ pub enum Engine {
 }
 
 impl Engine {
-    #[must_use]
-    pub const fn password_variable(self) -> &'static str {
-        match self {
-            Self::Valkey => "VALKEYCLI_AUTH",
-            Self::Redis => "REDISCLI_AUTH",
-        }
-    }
+    pub const PASSWORD_VARIABLE: &str = "REDISCLI_AUTH";
 
     #[must_use]
     pub fn ready(self) -> NEVec<String> { NEVec::from((format!("{self}-cli"), ["-e", "ping"].map(str::to_owned).into())) }
@@ -52,7 +51,7 @@ pub enum Storage {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Installation<'password> {
+pub struct ServerConfig<'password> {
     pub engine: Engine,
     pub storage: Storage,
     pub max_memory: Option<NonZero<u64>>,
@@ -61,7 +60,7 @@ pub struct Installation<'password> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Installation<'_> {
+impl ServerConfig<'_> {
     #[must_use]
     pub fn command(&self) -> NEVec<String> {
         let storage: &[(&str, &str)] = match self.storage {
@@ -75,5 +74,20 @@ impl Installation<'_> {
     }
 
     #[must_use]
-    pub fn users(&self) -> SecretSlice<u8> { format!("user {ADMINISTRATOR} on #{} ~* &* +@all\n", password_hash(self.administrator)).into_bytes().into() }
+    pub fn users(&self) -> Upload {
+        let administrator = format!("user {ADMINISTRATOR} on #{} ~* &* +@all\n", password_hash(self.administrator));
+        Upload { path: USERS.to_owned(), uid: ACCOUNT, gid: ACCOUNT, bytes: administrator.into_bytes().into(), .. }
+    }
+
+    #[must_use]
+    pub fn container(&self, project: &Project, name: &str, image: ImageReference, published: NonZero<u16>) -> ContainerSpec {
+        let unit = project.container_name(name);
+        let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: Some(published.to_string()) };
+        let volume = (self.storage == Storage::Durable).then(|| Mount { target: Some(DATA.to_owned()), source: Some(unit.clone()), typ: Some(MountType::VOLUME), ..Mount::default() });
+        let host = HostConfig { init: Some(true), port_bindings: Some([(format!("{PORT}/tcp"), Some(vec![binding]))].into()), mounts: Some(volume.into_iter().collect()), ..HostConfig::default() };
+        let env = vec![format!("{}={}", Engine::PASSWORD_VARIABLE, self.administrator.expose_secret())];
+        let body = ContainerCreateBody { cmd: Some(self.command().into()), env: Some(env), host_config: Some(host), ..ContainerCreateBody::default() };
+        let probe = Probe { check: Some(Check::Command(self.engine.ready())), .. };
+        ContainerSpec { project: project.clone(), identity: name.to_owned(), name: unit, image, body, probe, uploads: vec![self.users()], .. }
+    }
 }

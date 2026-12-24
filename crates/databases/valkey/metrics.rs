@@ -1,5 +1,3 @@
-use core::iter;
-
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
@@ -43,17 +41,19 @@ impl ServerSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
         let started = self.get::<i64>("uptime_in_seconds").and_then(|uptime| Timestamp::from_second(self.time.as_second() - uptime).ok());
         let series = |name, unit| Series { time: self.time, start: None, name, unit };
-        let readings = READINGS
-            .into_iter()
-            .filter_map(move |(name, unit, instrument, field)| Series { start: started.filter(|_| instrument == Counter), ..series(name, unit) }.reading(number(self.get::<u64>(field)?), instrument));
-        let flags = FLAGS.into_iter().filter_map(move |(name, field, on)| series(name, "1").reading(number(u64::from(self.info.get(field)? == on)), Gauge));
+        let readings = READINGS.into_iter().map(|(name, unit, instrument, field)| (name, unit, instrument, self.get::<u64>(field).map(number)));
+        let flags = FLAGS.into_iter().map(|(name, field, on)| (name, "1", Gauge, self.info.get(field).map(|state| number(u64::from(state == on)))));
         let fragmentation = self.get::<f64>("mem_fragmentation_ratio").filter(|ratio| ratio.is_finite());
         let saved = self.get("rdb_last_save_time").and_then(|time| Timestamp::from_second(time).ok()).map(|at| self.time.duration_since(at).as_secs_f64());
-        let ratios = [("redis.memory.fragmentation_ratio", "1", fragmentation), ("redis.rdb.last_save.age", "s", saved)];
+        let ratios = [("redis.memory.fragmentation_ratio", "1", fragmentation), ("redis.rdb.last_save.age", "s", saved)].map(|(name, unit, value)| (name, unit, Gauge, value.map(Value::AsDouble)));
+        let server = readings
+            .chain(flags)
+            .chain(ratios)
+            .filter_map(move |(name, unit, instrument, value)| Series { start: started.filter(|_| instrument == Counter), ..series(name, unit) }.reading(value?, instrument));
         let databases = [("redis.db.keys", "{key}", "keys"), ("redis.db.expires", "{key}", "expires"), ("redis.db.avg_ttl", "ms", "avg_ttl")].into_iter().filter_map(move |(name, unit, field)| {
             let points = self.databases.iter().filter_map(|(id, space)| Some(series(name, unit).point(number(*space.get(field)?), [KeyValue::new("db", id.to_string())])));
             series(name, unit).metric(points.collect(), Gauge)
         });
-        iter::chain(readings, flags).chain(ratios.into_iter().filter_map(move |(name, unit, value)| series(name, unit).reading(Value::AsDouble(value?), Gauge))).chain(databases)
+        server.chain(databases)
     }
 }
