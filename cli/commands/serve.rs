@@ -26,7 +26,7 @@ pub(super) fn mcp(project: Project) -> Result<ExitCode, CliError> {
     })
 }
 
-pub(super) fn telemetry(project: Project, Serve { history, bind, request_bytes, in_flight, request_timeout, format }: Serve) -> Result<ExitCode, CliError> {
+pub(crate) fn telemetry(project: Project, Serve { history, bind, request_bytes, in_flight, request_timeout, format }: Serve) -> Result<ExitCode, CliError> {
     let host = project.host()?;
     serving(async {
         let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;

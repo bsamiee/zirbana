@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use zirbana::names::Name;
 
-use super::{Reply, Request, defined};
+use super::{Effect, Reply, Request, defined};
 use crate::host::{Host, Run};
 use crate::{DeploymentError, inspection};
 
@@ -22,6 +22,7 @@ pub struct Inspect {
 impl Request for Inspect {
     const NAME: &'static str = "state inspect";
     const ABOUT: &'static str = "Read stored release identities, claims, assignments and operation receipts";
+    const EFFECT: Effect = Effect::Read;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&inspection::inspect(run, definition.document(), host, &self.environment).await?)).await
@@ -42,6 +43,7 @@ pub struct Revisions {
 impl Request for Revisions {
     const NAME: &'static str = "state history";
     const ABOUT: &'static str = "List retained deployment revisions with the newest first";
+    const EFFECT: Effect = Effect::Read;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&inspection::history(run, definition.document(), host, &self.environment, self.limit).await?)).await
@@ -62,11 +64,12 @@ pub struct Repair {
 impl Request for Repair {
     const NAME: &'static str = "state repair";
     const ABOUT: &'static str = "Settle interrupted operations from their recorded and native evidence";
+    const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let repaired = Box::pin(inspection::repair(run, definition.document(), host, &self.environment, self.machine.as_ref())).await?;
-            reply.send_partial(&repaired, repaired.partial().then_some(DeploymentError::Unresolved("state recovery operations")))
+            reply.send_partial(repaired, |repaired| repaired.partial().then_some(DeploymentError::Unresolved("state recovery operations")))
         })
         .await
     }
@@ -85,6 +88,7 @@ pub struct Adopt {
 impl Request for Adopt {
     const NAME: &'static str = "state adopt";
     const ABOUT: &'static str = "Record the native identity of a declared existing machine";
+    const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&Box::pin(inspection::adopt(run, definition.document(), host, &self.environment, &self.machine)).await?)).await
@@ -102,6 +106,7 @@ pub struct Unlock {
 impl Request for Unlock {
     const NAME: &'static str = "state unlock";
     const ABOUT: &'static str = "Release the claim on an environment's state after the previous holder has stopped";
+    const EFFECT: Effect = Effect::Replace;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| reply.send(&inspection::unlock(run, definition.document(), host, self.environment).await?)).await

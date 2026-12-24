@@ -128,7 +128,7 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 
 For a named environment with published app images (`image(...)`), existing SSH hosts and PostgreSQL on Docker or DigitalOcean, save the plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists what saved plans exclude. The guestbook above builds from local source, so deploy it with `zirbana apply production`.
 
-Rollback and removal have separate plans. A rollback restores a release. Data recovery is a separate operation.
+Rollback and removal have separate plans, which `apply --plan` also runs. A rollback restores a release. Data recovery is a separate operation.
 
 ## [04]-[TARGET_CONTRACT]
 

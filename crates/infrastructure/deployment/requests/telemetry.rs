@@ -22,7 +22,7 @@ use zirbana_monitoring::probes::Check;
 use zirbana_telemetry::TelemetryStore;
 use zirbana_telemetry::storage::{self, QueryKind, Retention};
 
-use super::{AlertArgument, HeaderArgument, Moment, ProbeArguments, Reply, Request, defined};
+use super::{AlertArgument, Effect, HeaderArgument, Moment, ProbeArguments, Reply, Request, defined};
 use crate::host::{Host, Run, processors};
 use crate::observation::{self, Failure, availability, queries};
 use crate::plan::Target;
@@ -81,15 +81,16 @@ pub struct Metrics {
 impl Request for Metrics {
     const NAME: &'static str = "metrics";
     const ABOUT: &'static str = "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
+    const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { environment, otlp, retain, history } = self;
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
             let sampled = metrics::collect(run, document, &environment, host).await?;
-            let sent = reply.send(&sampled).err();
-            let published = observation::publish(run, &sampled, document, &environment, retain.then(|| (history.path(host), history.retention())), otlp).await.err();
-            DeploymentError::all(sent.into_iter().chain(published).chain(sampled.has_failures().then_some(DeploymentError::PartialMetrics)))
+            let sent = reply.send(&sampled);
+            let published = observation::publish(run, &sampled, document, &environment, retain.then(|| (history.path(host), history.retention())), otlp).await;
+            DeploymentError::all([sent, published, sampled.has_failures().then_some(DeploymentError::PartialMetrics).map_or(Ok(()), Err)].into_iter().filter_map(Result::err))
         })
         .await
     }
@@ -119,12 +120,13 @@ pub struct BillingPeriod {
 impl Request for Cost {
     const NAME: &'static str = "cost";
     const ABOUT: &'static str = "Report provider catalog tariffs and optional account billing evidence";
+    const EFFECT: Effect = Effect::Read;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let (target, dates) = (Target::Named(self.environment), self.billed.map(|BillingPeriod { from, until }| from..until));
         defined(lifetime, host, async |run, definition| {
             let costs = run.bounded(async || observation::cost::read(definition.document(), &target, host, processors()?, dates).await).await?;
-            reply.send_partial(&costs, costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
+            reply.send_partial(costs, |costs| costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
         })
         .await
     }
@@ -148,12 +150,13 @@ pub struct ReleaseImport {
 impl Request for ReleaseImport {
     const NAME: &'static str = "telemetry releases";
     const ABOUT: &'static str = "Import recorded release operations from a named environment into observation history";
+    const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let store = self.history.open(host).await?;
             let imported = observation::import_releases(run, &store, self.otlp, definition.document(), &self.environment, host).await?;
-            reply.send_partial(&imported, imported.partial().then(|| Failure::PartialRelease.into()))
+            reply.send_partial(imported, |imported| imported.partial().then(|| Failure::PartialRelease.into()))
         })
         .await
     }
@@ -204,6 +207,7 @@ fn kind_schema(_: &mut SchemaGenerator) -> Schema { json_schema!({ "type": "stri
 impl Request for Query {
     const NAME: &'static str = "telemetry query";
     const ABOUT: &'static str = "Read retained OpenTelemetry evidence or project a service or error report";
+    const EFFECT: Effect = Effect::ReadLocal;
 
     async fn answer(self, run: &mut Run, client: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { kind, history, since, until, namespace, environment, service, host, deployment, trace, before, limit, baseline } = self;
@@ -250,6 +254,7 @@ pub struct Probe {
 impl Request for Probe {
     const NAME: &'static str = "telemetry probe";
     const ABOUT: &'static str = "Probe an HTTP endpoint from this machine and retain the result";
+    const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, identity, endpoint, method, headers, timeout, expect_from, expect_to, watch } = &self;
@@ -320,6 +325,7 @@ impl Objective {
 impl Request for Objective {
     const NAME: &'static str = "telemetry slo";
     const ABOUT: &'static str = "Evaluate a service level objective against stored independent probes";
+    const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, identity, target, window, until, alerts, webhook, webhook_timeout } = self;
@@ -331,17 +337,13 @@ impl Request for Objective {
                 None => observation::open_read_only(&path).await?,
             };
             let evaluated = observation::objective(&store, &identity, target, window, until.map(|moment| moment.0), &rules).await?;
-            let sent = reply.send(&evaluated).err();
-            let notified = match webhook {
-                Some(endpoint) => async {
-                    let notifications = MonitoringStore::open(&path).await.map_err(Failure::from)?;
-                    observation::notify(&notifications, endpoint, webhook_timeout.into(), rules, &evaluated).await
-                }
-                .await
-                .err(),
-                None => None,
+            let sent = reply.send(&evaluated);
+            let notified = async {
+                let Some(endpoint) = webhook else { return Ok(()) };
+                let notifications = MonitoringStore::open(&path).await.map_err(Failure::from)?;
+                observation::notify(&notifications, endpoint, webhook_timeout.into(), rules, &evaluated).await
             };
-            DeploymentError::all(sent.into_iter().chain(notified))
+            DeploymentError::all([sent, notified.await].into_iter().filter_map(Result::err))
         })
         .await
     }

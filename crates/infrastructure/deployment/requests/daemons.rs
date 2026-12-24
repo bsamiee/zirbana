@@ -16,7 +16,7 @@ use zirbana_service_manager::{Control, Manager, ProcessState, Scope, ServiceId, 
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{OperationAction, OperationOutcome, OperationTarget};
 
-use super::{Reply, Request, defined};
+use super::{Effect, Reply, Request, defined};
 use crate::accounts::{Accounts, Secrets};
 use crate::host::{Host, Run, processors, released};
 use crate::machines::connections::Connections;
@@ -100,6 +100,7 @@ pub enum DaemonError {
 impl Request for Daemon {
     const NAME: &'static str = "daemon";
     const ABOUT: &'static str = "Read the state of an installed project daemon or restart it";
+    const EFFECT: Effect = Effect::Run;
 
     async fn answer(self, runtime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(runtime, host, async |run, definition| {
@@ -111,7 +112,7 @@ impl Request for Daemon {
                 Some(named) => self.named(run, (document, named, host), &mut report).await?,
                 None => self.local(run, document, host, &mut report).await?,
             };
-            reply.send_partial(&report, failures)
+            reply.send_partial(report, |_| failures)
         })
         .await
     }
