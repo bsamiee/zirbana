@@ -25,8 +25,6 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement};
 use zirbana_ssh::SshError;
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
 use zirbana_terminal::Operation;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{ExitStatus, Output};
@@ -34,10 +32,12 @@ use zirbana_terminal::process::{ExitStatus, Output};
 use crate::application::container::process_name;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
+use crate::journal::{NativeReceipt, OperationAction, OperationTarget};
 use crate::ownership::{WorkloadLabel, checkout, labelled, project};
 use crate::plan::{Target, local_resources};
-use crate::record::{Deployed, Record};
+use crate::record::Record;
 use crate::requests::{Connect, Logs, Moment, defined};
+use crate::state::{Snapshot, local};
 use crate::{Cancel, DeploymentError, DriverError, RecordError, inventory, remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -257,7 +257,7 @@ impl Address {
                 }
                 let docker = crate::development::guest::reached(EngineHome::User(&host.home)).await?;
                 let project = checkout(&document.backend, &host.root);
-                let state = host.recorded(&document.backend, &project).await?;
+                let state = local(host, &project, &document.backend).await?;
                 (project, vec![(here, Ok(docker))], None, state)
             }
             Some(named) => {
@@ -350,7 +350,7 @@ impl Address {
         }
     }
 
-    fn task_log<'state>(&self, state: &'state Snapshot<Deployed>, machine: &Name, referenced: Option<&ProcessReference>) -> Option<(&'state str, Option<NonZero<usize>>)> {
+    fn task_log<'state>(&self, state: &'state Snapshot, machine: &Name, referenced: Option<&ProcessReference>) -> Option<(&'state str, Option<NonZero<usize>>)> {
         state
             .journal()
             .iter()

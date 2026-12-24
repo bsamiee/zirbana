@@ -25,7 +25,6 @@ use zirbana_placement::connection::{Bindings, Credential, ServiceEndpoint, Servi
 use zirbana_placement::postgres::{EngineRole, Installation, engine_role};
 use zirbana_placement::services::{Instance, Share, ShareKind};
 use zirbana_registry::PinnedImage;
-use zirbana_state::environment::Claim;
 
 use self::containers::{ServiceContainer, ServiceInstance, ServiceLifetime, specs};
 use self::ports::{Operations, Volume};
@@ -35,7 +34,8 @@ use self::postgres::schemas::{SchemaInput, SchemaInputs};
 use crate::containers::{pinned, planned};
 use crate::host::Host;
 use crate::ingress::ContainerScope;
-use crate::record::{CredentialKind, CredentialRequest, Deployed, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
+use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
+use crate::state::Claim;
 use crate::worker::{QueueActivity, queue_activity};
 use crate::{DeploymentError, DriverError, RecordError};
 
@@ -375,7 +375,7 @@ where DriverError: From<E> {
     failures.into_nonempty_iter().map(DriverError::from).collect()
 }
 
-pub(crate) async fn record_services(claim: &mut Claim<'_, Deployed>, record: &Record) -> Result<(), DeploymentError> {
+pub(crate) async fn record_services(claim: &Claim, record: &Record) -> Result<(), DeploymentError> {
     claim
         .update(|state| {
             state.contents.record.clone_from(record);

@@ -10,16 +10,17 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
-use zirbana_state::environment::{DeploymentIdentity, StateBasis};
-use zirbana_state::journal::ReleaseSource;
+use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::application::process::Launch;
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run, processors};
+use crate::journal::ReleaseSource;
 use crate::plan::Target;
 use crate::report::Plan;
 use crate::report::outcomes::ErrorReport;
+use crate::state::DeploymentIdentity;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,7 +54,7 @@ pub struct PublishedService {
 #[derive(Debug, Clone, Copy)]
 pub struct Promotion {
     pub source: ReleaseSource,
-    pub expected: Option<StateBasis>,
+    pub expected: Option<Fingerprint>,
 }
 
 #[derive(Debug, Serialize)]

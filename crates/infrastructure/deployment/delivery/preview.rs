@@ -11,18 +11,18 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::route::Visibility;
 use zirbana_placement::services::Hosting;
-use zirbana_state::environment::{ClaimStore, Snapshot, StateBasis};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource, Revision};
+use zirbana_state::records::{Fingerprint, Revision};
 
 use super::github::{Preview, preview_namespace};
 use crate::DeploymentError;
 use crate::host::{Host, Run, released};
 use crate::inventory::access_inputs;
+use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource};
 use crate::plan::Proposal;
-use crate::record::Deployed;
 use crate::remote::environment_store;
 use crate::retirement::{self, Selection};
 use crate::rollout::{Applied, Promotion};
+use crate::state::{ClaimStore, Snapshot};
 
 // --- [RECORDS] -------------------------------------------------------------------------
 
@@ -36,7 +36,7 @@ pub(crate) struct ActivePreview {
 #[derive(Debug)]
 pub(crate) struct State {
     pub(crate) backend: Name,
-    pub(crate) basis: StateBasis,
+    pub(crate) basis: Fingerprint,
     pub(crate) applied: Option<ReleaseSource>,
     pub(crate) previews: BTreeMap<NonZero<u64>, ActivePreview>,
     pub(crate) generations: BTreeMap<NonZero<u64>, Revision>,
@@ -75,7 +75,7 @@ pub(crate) async fn state(document: &Document, environment: &Name, host: &Host, 
     Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied: applied_source(&release), previews, generations, storage })
 }
 
-fn applied_source(release: &Snapshot<Deployed>) -> Option<ReleaseSource> {
+fn applied_source(release: &Snapshot) -> Option<ReleaseSource> {
     crate::release::lineage(release, release.applied()?.revision).find_map(|revision| {
         release.journal().for_revision(revision).filter(|(id, _)| id.target == OperationTarget::Release).flat_map(|(_, operation)| operation.receipts()).find_map(|receipt| match receipt {
             NativeReceipt::ReleaseSource(source) => Some(*source),
@@ -90,7 +90,7 @@ struct Entry<'state> {
     active: Option<(ActivePreview, Option<&'state Value>)>,
 }
 
-fn preview_index(state: &Snapshot<Deployed>, repository: NonZero<u64>) -> BTreeMap<NonZero<u64>, Entry<'_>> {
+fn preview_index(state: &Snapshot, repository: NonZero<u64>) -> BTreeMap<NonZero<u64>, Entry<'_>> {
     let entries = state.journal().iter().filter_map(|(id, operation)| {
         let OperationTarget::Preview { repository: origin, pull, environment } = &id.target else { return None };
         let active = match (*origin == repository, id.action, operation.outcome(), operation.receipts().first()) {
@@ -119,11 +119,12 @@ pub(crate) async fn apply_preview(
 ) -> Result<Applied, DeploymentError> {
     let expires = preview.expires;
     let index = index(&document, environment, preview.source.repository)?;
-    let mut claim = storage.open(&index, &host.claimant(format_args!("preview {environment}"))?).await?;
+    let claim = storage.open(&index, &host.claimant(format_args!("preview {environment}"))).await?;
     let result = Box::pin(async {
         let now = Timestamp::now();
         (now < expires).ok_or(PreviewError::Expired(expires))?;
-        let entries = preview_index(claim.state(), preview.source.repository);
+        let state = claim.state();
+        let entries = preview_index(&state, preview.source.repository);
         let current = entries.get(&preview.pull);
         (current.map(|entry| entry.revision) == basis).ok_or(PreviewError::Changed(preview.pull))?;
         if let Some((active, _)) = current.and_then(|entry| entry.active.as_ref()).filter(|(active, _)| active.template != *template) {
@@ -138,7 +139,7 @@ pub(crate) async fn apply_preview(
         let receipt = NativeReceipt::Preview { commit: preview.source.commit, expires, declaration: Some(declaration) };
         let (target, operation) = scope(&mut document, environment, template, preview, OperationAction::Apply, now)?;
         let resumed = current.map(|entry| OperationId { revision: entry.revision, ..operation.clone() });
-        let id = resumed.filter(|id| claim.state().journal().get(id).is_some_and(|prior| prior.receipts().contains(&receipt))).unwrap_or(operation);
+        let id = resumed.filter(|id| state.journal().get(id).is_some_and(|prior| prior.receipts().contains(&receipt))).unwrap_or(operation);
         claim.dispatch(&id, now, None, receipt).await?;
         let applied = Box::pin(Proposal::prepare(run, &document, &target, host, None).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
         if applied.failures.is_empty() {
@@ -158,14 +159,15 @@ pub(crate) async fn retire_preview(
     active: &ActivePreview,
 ) -> Result<Option<retirement::Applied>, DeploymentError> {
     let index = index(document, environment, active.preview.source.repository)?;
-    let mut claim = storage.open(&index, &host.claimant(format_args!("retire preview {environment}"))?).await?;
+    let claim = storage.open(&index, &host.claimant(format_args!("retire preview {environment}"))).await?;
     let result = async {
-        let recorded = preview_index(claim.state(), active.preview.source.repository).remove(&active.preview.pull).and_then(|entry| entry.active);
+        let state = claim.state();
+        let recorded = preview_index(&state, active.preview.source.repository).remove(&active.preview.pull).and_then(|entry| entry.active);
         let Some((_, original)) = recorded.filter(|(current, _)| current == active) else { return Ok(None) };
         let mut retained = serde_path_to_error::deserialize::<_, Box<Document>>(original.unwrap_or(declaration)).map_err(PreviewError::from)?;
         let now = Timestamp::now();
         let (target, operation) = scope(&mut retained, environment, &active.template, active.preview, OperationAction::Retire, now)?;
-        let prior = claim.state().journal().unsettled_for(&operation.target, operation.action).filter(|(_, prior)| prior.at() >= active.revision.at);
+        let prior = state.journal().unsettled_for(&operation.target, operation.action).filter(|(_, prior)| prior.at() >= active.revision.at);
         let operation = prior.map_or(operation, |(id, _)| id.clone());
         claim.intend(&operation, now, None).await?;
         let planned = run.bounded(async || retirement::plan(&retained, &target, host, Selection::Workloads).await).await?;

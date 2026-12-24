@@ -20,11 +20,11 @@ use zirbana::provider::{DnsZone, Store};
 use zirbana::reference::{Kind, LOCAL, Origin};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::services::Hosting;
-use zirbana_registry::PinnedImage;
-use zirbana_state::environment::StateBasis;
+use zirbana_registry::{Client, PinnedImage};
+use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
-use crate::application::image::{BuildInput, registry_client};
+use crate::application::image::BuildInput;
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run, SYSTEM, processors};
 use crate::inventory::{inputs, inventory};
@@ -114,7 +114,7 @@ pub(crate) struct Opening<'project> {
     pub bound: NonZero<usize>,
     pub held: crate::accounts::Secrets,
     pub native: bool,
-    pub basis: StateBasis,
+    pub basis: Fingerprint,
 }
 
 pub(crate) struct Deployment<'project> {
@@ -122,11 +122,11 @@ pub(crate) struct Deployment<'project> {
     pub named: &'project Environment,
     pub host: &'project Host,
     pub bound: NonZero<usize>,
-    pub execution: Option<oci_spec::image::Digest>,
+    pub execution: Option<Fingerprint>,
     pub input: Option<BuildInput>,
     pub schemas: SchemaInputs,
     pub native: bool,
-    pub basis: StateBasis,
+    pub basis: Fingerprint,
     pub images: HashMap<Reference, PinnedImage>,
     pub placement: zirbana_placement::placement::Placement,
     pub held: crate::accounts::Secrets,
@@ -219,10 +219,10 @@ async fn observe<'project>(
         })
         .collect::<BTreeMap<_, _>>();
     let references = iter::chain(placement.resources.containers.iter().map(|container| &container.image), apps.values().copied());
-    let registry = registry_client(held.docker_auth_config.as_ref())?;
+    let registry = Client::new(host.registries(held.docker_auth_config.as_ref()))?;
     let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
         inventory(document, named, &placement, &accounts, bound, missing),
-        registry.inspect_all(references, bound),
+        registry.inspect_all(references),
         crate::remote::access(document, named, host, &held, &accounts, &named.machines, bound),
         SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );

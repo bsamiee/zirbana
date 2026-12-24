@@ -28,7 +28,6 @@ pub enum WorkloadLabel {
     ServiceEngine,
     Release,
     Build,
-    Tree,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

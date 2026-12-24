@@ -1,427 +1,424 @@
-use std::io;
-use std::path::{Path, PathBuf};
+use core::any::Any;
+use core::fmt::{self, Display};
+use core::future::ready;
+use core::iter;
+use core::time::Duration;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hmac_sha256::{HMAC, Hash};
-use jiff::Timestamp;
-use oci_spec::image::{Digest, Sha256Digest};
-use rand::TryRng;
-use rand::rngs::SysRng;
-use secrecy::{ExposeSecret, SecretSlice, SecretString};
-use semver::Version;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize, Serializer};
-use serde_with::base64::Base64;
-use serde_with::{SerializeAs, serde_as};
+use bytes::Bytes;
+use futures::future::join_all;
+use futures::{StreamExt, TryStreamExt, stream};
+use jiff::SignedDuration;
+use object_store::UpdateVersion;
+use object_store::path::Path;
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
+use tokio::time::sleep;
 use uuid::Uuid;
-use zirbana::decoding::read;
-use zirbana::names::Name;
-use zirbana::reference::{Id, Kind};
 
-use crate::bucket::{Lock, Store};
-use crate::encryption::StateKey;
-use crate::errors::{StateFailure, StateLocation, released};
-use crate::file::{FileLock, archived, decode, encode, files, observed_holder, read_state};
-use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use crate::claim::{Claim, Holder, Scope};
+use crate::encryption::{Readers, Seal, StateKey, Vault};
+use crate::errors::StateFailure;
+use crate::records::{Address, Change, Snapshot, Value};
+use crate::store::{Store, decode, put};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const UNMATCHED: &str = "requires a matching pending deployment";
+const CLOSED: Bytes = Bytes::from_static(b"closed");
+
+const HELD: &str = "held";
+
+const REQUESTS: usize = 32;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SNAPSHOTS]
+#[derive(Debug, Clone)]
+pub struct Environment {
+    pub store: Arc<dyn Store>,
+    pub root: Path,
+    pub key: Option<Arc<StateKey>> = None,
+    pub lease: Duration = Duration::from_secs(60),
+}
+
+impl Display for Environment {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "`{}` of {}", self.root, self.store) }
+}
+
+#[derive(Debug)]
+pub struct Inspection<A, V> {
+    pub state: Snapshot<A, V>,
+    pub claims: Vec<(Holder, Scope)>,
+    pub readers: Option<Readers>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Head {
+    generation: u64,
+    standing: Standing,
+    transfer: Option<Uuid>,
+    claims: Vec<Claimed>,
+    checkpoint: Uuid,
+    vault: Option<Vault>,
+}
+
+impl Head {
+    pub(crate) fn is_held(&self, claim: Uuid) -> bool { self.claims.iter().any(|held| held.id == claim && !held.ended) }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+enum Standing {
+    Active,
+    Arriving { from: String },
+    Moved { to: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DeploymentIdentity {
-    pub revision: Revision,
-    pub fingerprint: String,
+struct Claimed {
+    id: Uuid,
+    ended: bool,
+    holder: Holder,
+    scope: Scope,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[display("since {started} by {user} on {host}, running `{command}` on engine {engine}")]
-pub struct Holder {
-    pub user: String,
-    pub host: String,
-    pub engine: Version,
-    pub command: String,
-    pub started: Timestamp,
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(transparent)]
-#[display("{}", hex::encode(_0))]
-pub struct StateBasis(#[serde_as(as = "Base64")] [u8; 32]);
-
-fn canonical(value: &impl Serialize) -> Result<SecretSlice<u8>, StateFailure> {
-    let mut contents = serde_json::to_value(value).map_err(io::Error::from)?;
-    contents.sort_all_objects();
-    Ok(serde_json::to_vec(&contents).map_err(io::Error::from)?.into())
-}
-
-pub fn digest(value: &impl Serialize) -> Result<Digest, StateFailure> {
-    let bytes = Hash::hash(canonical(value)?.expose_secret());
-    Ok(hex::encode(bytes).parse::<Sha256Digest>().map_err(io::Error::other)?.into())
-}
-
-#[derive(Debug)]
-pub struct Exposed;
-
-impl SerializeAs<SecretString> for Exposed {
-    fn serialize_as<S>(source: &SecretString, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        serializer.serialize_str(source.expose_secret())
-    }
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Snapshot<Contents> {
-    pub contents: Contents,
-    pending: Option<DeploymentIdentity>,
-    applied: Option<DeploymentIdentity>,
-    #[serde(skip_serializing_if = "Journal::is_empty")]
-    journal: Journal,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    generation: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    execution: Option<Digest>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    history: Vec<Revision>,
-    #[serde_as(serialize_as = "Option<Exposed>")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    release_key: Option<SecretString>,
-}
-
-impl<Contents: Serialize> Snapshot<Contents> {
-    #[must_use]
-    pub const fn journal(&self) -> &Journal { &self.journal }
-
-    pub const fn journal_mut(&mut self) -> &mut Journal { &mut self.journal }
-
-    pub fn basis(&self) -> Result<StateBasis, StateFailure> { Ok(StateBasis(Hash::hash(canonical(self)?.expose_secret()))) }
-
-    #[must_use]
-    pub const fn execution(&self) -> Option<&Digest> { self.execution.as_ref() }
-
-    pub fn release_fingerprint(&mut self, public: &impl Serialize, secret_context: &impl Serialize) -> Result<String, StateFailure> { self.signed(&canonical(&(public, secret_context))?) }
-
-    pub fn release_guard(&mut self, inputs: &SecretSlice<u8>) -> Result<Digest, StateFailure> { Ok(self.signed(inputs)?.parse::<Sha256Digest>().map_err(io::Error::other)?.into()) }
-
-    fn signed(&mut self, inputs: &SecretSlice<u8>) -> Result<String, StateFailure> {
-        let key = match &mut self.release_key {
-            Some(key) => key,
-            unset => {
-                let mut bytes = [0; 32];
-                SysRng.try_fill_bytes(&mut bytes).map_err(io::Error::other)?;
-                unset.insert(hex::encode(bytes).into())
-            }
-        };
-        Ok(hex::encode(HMAC::mac(inputs.expose_secret(), key.expose_secret())))
-    }
-
-    #[must_use]
-    pub const fn pending(&self) -> Option<&DeploymentIdentity> { self.pending.as_ref() }
-
-    #[must_use]
-    pub const fn applied(&self) -> Option<&DeploymentIdentity> { self.applied.as_ref() }
-
-    pub fn releases(&self) -> impl Iterator<Item = &DeploymentIdentity> { self.pending.iter().chain(&self.applied) }
-
-    pub fn abandon_release(&mut self, at: Timestamp) {
-        self.pending = None;
-        self.journal.replace_releases(None, at);
-    }
-
-    pub fn begin_release(&mut self, identity: DeploymentIdentity, action: OperationAction, receipt: Option<NativeReceipt>, at: Timestamp) -> Result<OperationId, StateFailure> {
-        let revision = identity.revision;
-        let id = OperationId { revision, target: OperationTarget::Release, action };
-        let previous = self.journal.for_revision(revision).find(|(prior, _)| prior.target == OperationTarget::Release);
-        let reused = self.releases().any(|held| held.revision.id == revision.id && held != &identity);
-        let replay = previous.is_none_or(|(prior, held)| {
-            prior == &id
-                && match held.outcome() {
-                    None => self.pending.as_ref() == Some(&identity),
-                    Some(OperationOutcome::Applied) => self.applied.as_ref() == Some(&identity),
-                    Some(OperationOutcome::Rejected { .. }) => false,
-                }
-        });
-        (id.is_release() && !reused && replay).ok_or(StateFailure::Release { revision, reason: UNMATCHED })?;
-        (self.applied.as_ref() == Some(&identity) || self.history.iter().all(|prior| prior.id != revision.id)).ok_or_else(|| StateFailure::recorded(revision))?;
-        if let Some(repair @ NativeReceipt::ReleaseRepair { source }) = &receipt
-            && !previous.is_some_and(|(_, held)| held.receipts().contains(repair))
-        {
-            self.releases()
-                .any(|prior| prior.revision == *source && prior.fingerprint == identity.fingerprint && prior.revision.id != revision.id)
-                .ok_or(StateFailure::Release { revision, reason: "requires the matching release being repaired" })?;
-        }
-        self.journal.begin(&id, at, None, receipt)?;
-        self.journal.replace_releases(Some(revision), at);
-        self.pending = Some(identity);
-        Ok(id)
-    }
-
-    pub fn commit_release(&mut self, id: &OperationId, digest: Digest, at: Timestamp) -> Result<DeploymentIdentity, StateFailure> {
-        let identity =
-            self.releases().next().filter(|current| id.is_release() && current.revision == id.revision).cloned().ok_or(StateFailure::Release { revision: id.revision, reason: UNMATCHED })?;
-        self.journal.complete(id, NativeReceipt::ReleaseGuard { digest }, at)?;
-        self.pending = None;
-        self.applied = Some(identity.clone());
-        Ok(identity)
-    }
-
-    fn unarchived(&self) -> Option<Revision> { self.applied.as_ref().map(|applied| applied.revision).filter(|revision| !self.history.contains(revision)) }
-
-    fn revisions(&self) -> impl Iterator<Item = Revision> { self.unarchived().into_iter().chain(self.history.iter().rev().copied()) }
-
-    fn at_revision(self, at: impl FnOnce() -> StateLocation, revision: Revision) -> Result<Self, StateFailure> {
-        let named = self.applied.as_ref().is_some_and(|applied| applied.revision == revision);
-        named.then_some(self).ok_or_else(|| unread(at(), format!("another snapshot is stored as revision {revision}")))
-    }
-}
-
-// --- [STORES]
-
-#[derive(Debug, Clone)]
-pub enum ClaimStore {
-    File { store: PathBuf, backend: Name },
-    Bucket { store: Store, root: Arc<StateKey> },
-}
-
-#[derive(Debug)]
-pub struct Inspection<Contents> {
-    pub state: Option<Snapshot<Contents>>,
-    pub revisions: Vec<Revision>,
-    pub holder: Option<Holder>,
-}
-
-impl ClaimStore {
-    pub async fn read<Contents: DeserializeOwned + Default + Serialize>(&self, environment: &Name) -> Result<Snapshot<Contents>, StateFailure> {
-        match self {
-            Self::File { store, backend } => {
-                let [file, _] = paths(store, backend, environment);
-                read_state(&file).await
-            }
-            Self::Bucket { store, root } => {
-                let bytes = store.read(environment, root).await?;
-                decode(|| store.location(environment), bytes)
-            }
-        }
-        .map(Option::unwrap_or_default)
-    }
-
-    pub async fn inspect<Contents: DeserializeOwned + Default + Serialize>(&self, environment: &Name) -> Result<Inspection<Contents>, StateFailure> {
-        match self {
-            Self::File { store, backend } => {
-                let [file, lock] = paths(store, backend, environment);
-                let holder = observed_holder(lock).await?;
-                let state: Option<Snapshot<Contents>> = read_state(&file).await?;
-                let revisions = state.iter().flat_map(Snapshot::revisions).collect();
-                Ok(Inspection { state, revisions, holder })
-            }
-            Self::Bucket { store, root } => {
-                let (bytes, revisions, holder) = store.inspect(environment, root).await?;
-                let state = decode(|| store.location(environment), bytes)?;
-                Ok(Inspection { state, revisions, holder })
-            }
-        }
-    }
-
-    pub async fn revision<Contents: DeserializeOwned + Default + Serialize>(&self, environment: &Name, revision: Revision) -> Result<Option<Snapshot<Contents>>, StateFailure> {
-        match self {
-            Self::File { store, backend } => {
-                let [file, _] = paths(store, backend, environment);
-                match read_state::<Snapshot<Contents>>(&file).await? {
-                    Some(state) if state.history.contains(&revision) => {
-                        let file = archived(&file, revision);
-                        let at = || StateLocation::File(file.clone());
-                        read_state::<Snapshot<Contents>>(&file).await?.ok_or_else(|| unread(at(), format!("revision {revision} is missing")))?.at_revision(at, revision).map(Some)
-                    }
-                    state => Ok(state.filter(|state| state.unarchived() == Some(revision))),
-                }
-            }
-            Self::Bucket { store, root } => {
-                let bytes = store.revision(environment, revision, root).await?;
-                let at = || store.history_location(environment, revision);
-                decode::<Snapshot<Contents>>(at, bytes)?.map(|state| state.at_revision(at, revision)).transpose()
-            }
-        }
-    }
-
-    pub async fn open<Contents: DeserializeOwned + Default + Serialize>(&self, environment: &Name, holder: &Holder) -> Result<Claim<'_, Contents>, StateFailure> {
-        let mut held = match self {
-            Self::File { store, backend } => Held::File(FileLock::acquire(paths(store, backend, environment), Some(holder)).await?),
-            Self::Bucket { store, root } => Held::Bucket { lock: Box::new(store.lock(environment.clone(), holder).await?), root },
-        };
-        let opened = async {
-            match &mut held {
-                Held::File(_) => (),
-                Held::Bucket { lock, .. } => lock.resume().await?,
-            }
-            held.read().await
-        }
-        .await;
-        match opened {
-            Ok(state) => Ok(Claim { held, state, writing: None, execution: None }),
-            Err(source) => released(Err(source), held.release().await, StateFailure::beside),
-        }
-    }
-}
-
-// --- [CLAIMS]
-
-#[derive(Debug)]
-#[must_use]
-pub struct Claim<'store, Contents> {
-    held: Held<'store>,
-    state: Snapshot<Contents>,
-    writing: Option<StateBasis>,
-    execution: Option<Digest>,
-}
-
-#[derive(Debug)]
-enum Held<'store> {
-    File(FileLock),
-    Bucket { lock: Box<Lock<'store>>, root: &'store StateKey },
-}
-
-impl Held<'_> {
-    async fn read<Contents: DeserializeOwned + Default + Serialize>(&mut self) -> Result<Snapshot<Contents>, StateFailure> {
-        match self {
-            Self::File(lock) => lock.read().await,
-            Self::Bucket { lock, root } => {
-                lock.refresh().await?;
-                decode(|| lock.location(), lock.state(root)?)
-            }
-        }
-        .map(Option::unwrap_or_default)
-    }
-
-    fn location(&self) -> StateLocation {
-        match self {
-            Self::File(lock) => lock.location(),
-            Self::Bucket { lock, .. } => lock.location(),
-        }
-    }
-
-    async fn current(&mut self) -> Result<(), StateFailure> {
-        match self {
-            Self::File(_) => Ok(()),
-            Self::Bucket { lock, .. } => lock.current().await,
-        }
-    }
-
-    async fn release(&mut self) -> Result<(), StateFailure> {
-        match self {
-            Self::File(lock) => lock.release().await,
-            Self::Bucket { lock, .. } => lock.release().await,
-        }
-    }
-}
-
-impl<Contents: Clone + DeserializeOwned + Default + Serialize> Claim<'_, Contents> {
-    #[must_use]
-    pub const fn state(&self) -> &Snapshot<Contents> { &self.state }
-
-    pub fn execute(&mut self, plan: Digest) { self.execution = Some(plan); }
-
-    pub async fn reconcile(&mut self) -> Result<StateBasis, StateFailure> {
-        let expected = self.state.basis()?;
-        match (&self.held, self.writing) {
-            (Held::Bucket { .. }, None) => Ok(expected),
-            (_, attempted) => {
-                let state = self.held.read().await?;
-                let actual = state.basis()?;
-                (actual == expected || Some(actual) == attempted).ok_or_else(|| StateFailure::Changed { at: self.held.location() })?;
-                (self.state, self.writing) = (state, None);
-                Ok(actual)
-            }
-        }
-    }
-
-    pub async fn require_basis(&mut self, expected: StateBasis) -> Result<(), StateFailure> {
-        let actual = self.reconcile().await?;
-        (actual == expected).ok_or_else(|| StateFailure::Changed { at: self.held.location() })?;
-        self.held.current().await
-    }
-
-    pub async fn require_current(&mut self) -> Result<(), StateFailure> {
-        self.reconcile().await?;
-        self.held.current().await
-    }
-
-    pub async fn update<T, E>(&mut self, change: impl FnOnce(&mut Snapshot<Contents>) -> Result<T, E>) -> Result<T, E>
-    where E: From<StateFailure> {
-        let confirmed = self.reconcile().await?;
-        let mut draft = self.state.clone();
-        let output = change(&mut draft)?;
-        if draft.basis()? == confirmed {
-            self.held.current().await?;
-        } else {
-            Box::pin(self.publish(draft)).await?;
-        }
-        Ok(output)
-    }
-
-    async fn publish(&mut self, mut draft: Snapshot<Contents>) -> Result<(), StateFailure> {
-        let applied = draft.applied.as_ref().filter(|&applied| self.state.applied.as_ref() != Some(applied)).map(|applied| applied.revision);
-        applied.map(|revision| self.state.revisions().all(|prior| prior.id != revision.id).ok_or_else(|| StateFailure::recorded(revision))).transpose()?;
-        let archives = match self.held {
-            Held::File(_) => [self.state.unarchived(), applied],
-            Held::Bucket { .. } => [None, None],
-        };
-        draft.history = self.state.history.iter().copied().chain(archives.into_iter().flatten()).collect();
-        draft.generation = Some(Uuid::new_v4());
-        draft.execution.clone_from(&self.execution);
-        let bytes = encode(&draft)?;
-        let state: Snapshot<Contents> = read(bytes.expose_secret()).map_err(io::Error::other)?;
-        self.writing = Some(state.basis()?);
-        match &mut self.held {
-            Held::File(lock) => lock.replace(bytes, archives).await?,
-            Held::Bucket { lock, root } => lock.save(root, bytes.expose_secret(), applied).await?,
-        }
-        (self.state, self.writing) = (state, None);
-        Ok(())
-    }
-
-    pub async fn begin_release(&mut self, identity: DeploymentIdentity, action: OperationAction, receipt: Option<NativeReceipt>, at: Timestamp) -> Result<OperationId, StateFailure> {
-        self.update(|draft| draft.begin_release(identity, action, receipt, at)).await
-    }
-
-    pub async fn intend(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>) -> Result<Uuid, StateFailure> {
-        self.update(|draft| draft.journal.intend(id, at, machine)).await
-    }
-
-    pub async fn dispatch(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>, receipt: NativeReceipt) -> Result<Uuid, StateFailure> {
-        self.update(|draft| draft.journal.begin(id, at, machine, Some(receipt))).await
-    }
-
-    pub async fn receive(&mut self, id: &OperationId, receipt: NativeReceipt) -> Result<(), StateFailure> { self.update(|draft| draft.journal.receive(id, receipt)).await }
-
-    pub async fn finish(&mut self, id: &OperationId, outcome: OperationOutcome, at: Timestamp) -> Result<(), StateFailure> { self.update(|draft| draft.journal.finish(id, outcome, at)).await }
-
-    pub async fn complete(&mut self, id: &OperationId, receipt: NativeReceipt, at: Timestamp) -> Result<(), StateFailure> { self.update(|draft| draft.journal.complete(id, receipt, at)).await }
-
-    pub async fn rekey(&mut self) -> Result<(), StateFailure> {
-        match &mut self.held {
-            Held::File(_) => Ok(()),
-            Held::Bucket { lock, root } => lock.rekey(root).await,
-        }
-    }
-
-    pub async fn release(mut self) -> Result<(), StateFailure> { self.held.release().await }
-
-    pub async fn release_after<T, E>(self, outcome: Result<T, E>, combine: impl FnOnce(E, StateFailure) -> E) -> Result<T, E>
-    where E: From<StateFailure> {
-        released(outcome, self.release().await, combine)
-    }
+struct Loaded<A, V> {
+    version: UpdateVersion,
+    head: Head,
+    seal: Seal,
+    state: Snapshot<A, V>,
+    is_folded: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn unread(at: StateLocation, reason: String) -> StateFailure { StateFailure::Unread { at, source: reason.into() } }
+impl Environment {
+    // --- [READS]
 
-fn paths(store: &Path, backend: &Name, environment: &Name) -> [PathBuf; 2] { files(&store.join(format!("{backend}/{}", Kind::Environment)), environment) }
+    pub async fn inspect<A: Address, V: Value>(&self) -> Result<Inspection<A, V>, StateFailure> {
+        let loaded = self.load(|_| true).await?;
+        Ok(loaded.map_or_else(
+            || Inspection { state: Snapshot::default(), claims: Vec::new(), readers: None },
+            |Loaded { head, state, .. }| {
+                let claims = head.claims.into_iter().filter(|held| !held.ended).map(|held| (held.holder, held.scope)).collect();
+                Inspection { state, claims, readers: head.vault.map(|vault| vault.readers) }
+            },
+        ))
+    }
+
+    async fn load<A: Address, V: Value>(&self, included: impl Fn(&Claimed) -> bool) -> Result<Option<Loaded<A, V>>, StateFailure> {
+        let (mut read, mut missed) = (BTreeMap::new(), None);
+        while let Some((version, head)) = self.open().await? {
+            self.active(&head)?;
+            let seal = Seal::of(head.vault.as_ref(), self.key.as_deref())?;
+            let logs = head.claims.iter().filter(|held| included(held)).map(async |held| Ok::<_, StateFailure>((1..=self.entries(held.id).await?).map(|step| self.entry(held.id, step))));
+            let logs = join_all(logs).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let entries = logs.into_iter().flatten().collect::<Vec<_>>();
+            let unread = entries.iter().filter(|key| !read.contains_key(*key)).cloned().collect::<Vec<_>>();
+            let found = stream::iter(unread).map(|key| self.changes(key, &seal)).buffer_unordered(REQUESTS).try_collect::<Vec<_>>().await?;
+            read.extend(found.into_iter().flatten());
+            let checkpoint = self.changes(self.checkpoint(head.checkpoint), &seal).await?.map(|(_, changes)| changes);
+            if let Some(changes) = iter::once(checkpoint).chain(entries.iter().map(|key| read.remove(key))).collect::<Option<Vec<_>>>() {
+                return Ok(Some(Loaded { version, head, seal, state: Snapshot::replay(changes.into_iter().flatten()), is_folded: entries.is_empty() }));
+            }
+            (missed.as_ref() != Some(&version)).ok_or_else(|| StateFailure::unread(&*self.store, &self.head(), "a record it names is missing"))?;
+            missed = Some(version);
+        }
+        Ok(None)
+    }
+
+    async fn entries(&self, claim: Uuid) -> Result<u64, StateFailure> {
+        let mut steps = self.store.list(&self.log(claim)).await?.iter().filter_map(|key| key.filename()?.parse::<u64>().ok()).collect::<Vec<_>>();
+        steps.sort_unstable();
+        Ok(steps.into_iter().zip(1..).take_while(|(step, expected)| step == expected).map(|(step, _)| step).last().unwrap_or(0))
+    }
+
+    async fn changes<A: Address, V: Value>(&self, key: Path, seal: &Seal) -> Result<Option<(Path, Vec<Change<A, V>>)>, StateFailure> {
+        let Some(found) = self.store.read(&key).await? else { return Ok(None) };
+        let changes = if found.bytes == CLOSED { Vec::new() } else { decode(&*self.store, &key, &seal.open(&key, &found.bytes)?)? };
+        Ok(Some((key, changes)))
+    }
+
+    pub(crate) async fn open(&self) -> Result<Option<(UpdateVersion, Head)>, StateFailure> {
+        let (store, key) = (&*self.store, self.head());
+        store.read(&key).await?.map(|found| Ok((found.version, decode(store, &key, &found.bytes)?))).transpose()
+    }
+
+    // --- [CLAIMS]
+
+    pub async fn claim<A: Address, V: Value>(&self, scope: Scope, holder: &Holder) -> Result<Claim<A, V>, StateFailure> {
+        let id = Uuid::new_v4();
+        self.initialize(self.key.as_deref().map(StateKey::readers)).await?;
+        let presence = self.attend(id).await?;
+        let opened = async {
+            self.admit(id, &scope, holder).await?;
+            self.load::<A, V>(|held| held.ended).await?.ok_or_else(|| self.ended())
+        };
+        match opened.await {
+            Ok(Loaded { state, seal, .. }) => Ok(Claim::new(self.clone(), id, scope, (&state, seal), presence)),
+            Err(refused) => {
+                drop(self.store.remove(&self.mark(id)).await);
+                Err(refused)
+            }
+        }
+    }
+
+    pub async fn take_over(&self, scope: &Scope) -> Result<Vec<Holder>, StateFailure> {
+        let mut ended = BTreeMap::new();
+        while let Some((version, mut head)) = self.open().await? {
+            let contested = head.claims.iter_mut().filter(|held| !held.ended && scope.contested(&held.scope).is_some()).collect::<Vec<_>>();
+            if contested.is_empty() {
+                break;
+            }
+            for held in contested {
+                self.close(held).await?;
+                ended.insert(held.id, held.holder.clone());
+            }
+            if self.replace(Some(&version), &mut head).await? {
+                break;
+            }
+        }
+        Ok(ended.into_values().collect())
+    }
+
+    async fn admit(&self, id: Uuid, scope: &Scope, holder: &Holder) -> Result<(), StateFailure> {
+        loop {
+            let (version, mut head) = self.open().await?.ok_or_else(|| self.ended())?;
+            self.active(&head)?;
+            if head.claims.iter().any(|held| held.id == id) {
+                return Ok(());
+            }
+            for held in head.claims.iter_mut().filter(|held| !held.ended) {
+                if let Some(address) = scope.contested(&held.scope).map(str::to_owned) {
+                    let refused = || StateFailure::Held { environment: self.name(), address, holder: Box::new(held.holder.clone()) };
+                    self.is_abandoned(held.id, id).await?.ok_or_else(refused)?;
+                    self.close(held).await?;
+                }
+            }
+            head.claims.push(Claimed { id, ended: false, holder: holder.clone(), scope: scope.clone() });
+            if self.replace(Some(&version), &mut head).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn close(&self, held: &mut Claimed) -> Result<(), StateFailure> {
+        let mut step = self.entries(held.id).await?.max(1);
+        while put(&*self.store, &self.entry(held.id, step), None, &CLOSED).await?.is_none() {
+            step += 1;
+        }
+        held.ended = true;
+        Ok(())
+    }
+
+    pub(crate) async fn fold<A: Address, V: Value>(&self, claim: Uuid, readers: Option<&Readers>) -> Result<bool, StateFailure> {
+        let is_done = |held: &Claimed| held.ended || held.id == claim;
+        while let Some(Loaded { version, head, seal, state, is_folded }) = self.load::<A, V>(is_done).await? {
+            if !head.is_held(claim) {
+                return Ok(false);
+            }
+            let (vault, seal) = if readers.is_some() { Vault::create(readers.cloned())? } else { (head.vault.clone(), seal) };
+            let listed = self.listed().await?;
+            let checkpoint = if is_folded && readers.is_none() { head.checkpoint } else { self.save(&state, &seal).await? };
+            let claims = head.claims.iter().filter(|held| !is_done(held)).cloned().collect();
+            let mut next = Head { claims, checkpoint, vault, ..head };
+            if self.replace(Some(&version), &mut next).await? {
+                self.sweep(listed, &next, claim).await;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // --- [READERS]
+
+    pub async fn share<A: Address, V: Value>(&self, readers: &Readers, holder: &Holder) -> Result<(), StateFailure> {
+        let claim = self.claim::<A, V>(Scope::everything(), holder).await?;
+        let shared = claim.fold(Some(readers)).await;
+        if shared.is_err() {
+            drop(claim.release().await);
+        }
+        let is_shared = shared? || self.open().await?.is_some_and(|(_, head)| head.vault.is_some_and(|vault| vault.readers == *readers));
+        is_shared.ok_or_else(|| self.ended())
+    }
+
+    // --- [TRANSFERS]
+
+    pub async fn transfer<A: Address, V: Value>(&self, to: &Self, holder: &Holder) -> Result<(), StateFailure> {
+        match self.claim::<A, V>(Scope::everything(), holder).await {
+            Ok(claim) =>
+                if let Err(refused) = self.depart(&claim, to).await {
+                    drop(claim.release().await);
+                    return Err(refused);
+                },
+            Err(StateFailure::Moved { .. }) => (),
+            Err(refused) => return Err(refused),
+        }
+        self.arrive(to).await
+    }
+
+    async fn depart<A: Address, V: Value>(&self, claim: &Claim<A, V>, to: &Self) -> Result<(), StateFailure> {
+        let (from, transfer, state) = (self.to_string(), Some(claim.id), claim.state());
+        let readers = self.open().await?.and_then(|(_, head)| head.vault).map(|vault| vault.readers).or_else(|| to.key.as_deref().map(StateKey::readers).cloned());
+        let (vault, seal) = Vault::create(readers)?;
+        to.initialize(None).await?;
+        loop {
+            let (version, head) = to.open().await?.ok_or_else(|| to.ended())?;
+            let is_free = match &head.standing {
+                Standing::Arriving { from: origin } => *origin == from,
+                Standing::Moved { .. } => true,
+                Standing::Active => to.load::<A, V>(|_| true).await?.is_some_and(|held| held.head.claims.iter().all(|held| held.ended) && held.state.is_empty()),
+            };
+            is_free.ok_or_else(|| StateFailure::conflict(to, "already holds state"))?;
+            let checkpoint = to.save(&state, &seal).await?;
+            claim.require_current().await?;
+            if to.replace(Some(&version), &mut Head { standing: Standing::Arriving { from: from.clone() }, transfer, claims: Vec::new(), checkpoint, vault: vault.clone(), ..head }).await? {
+                break;
+            }
+        }
+        while let Some((version, head)) = self.open().await?.filter(|(_, head)| head.transfer != transfer) {
+            head.is_held(claim.id).ok_or_else(|| self.ended())?;
+            self.replace(Some(&version), &mut Head { standing: Standing::Moved { to: to.to_string() }, transfer, claims: Vec::new(), checkpoint: Uuid::nil(), ..head }).await?;
+        }
+        Ok(())
+    }
+
+    async fn arrive(&self, to: &Self) -> Result<(), StateFailure> {
+        while let Some((version, mut head)) = self.open().await?.filter(|(_, head)| matches!(head.standing, Standing::Moved { .. })) {
+            match to.open().await?.filter(|(_, arrived)| arrived.transfer == head.transfer) {
+                None => return self.active(&head),
+                Some((at, arriving @ Head { standing: Standing::Arriving { .. }, .. })) => _ = to.replace(Some(&at), &mut Head { standing: Standing::Active, ..arriving }).await?,
+                Some(_) => {
+                    let listed = self.listed().await?;
+                    if self.replace(Some(&version), &mut head).await? {
+                        self.discard(listed).await;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // --- [WRITES]
+
+    async fn initialize(&self, readers: Option<&Readers>) -> Result<(), StateFailure> {
+        if self.store.read(&self.head()).await?.is_none() {
+            let (vault, seal) = Vault::create(readers.cloned())?;
+            let checkpoint = Uuid::new_v4();
+            let key = self.checkpoint(checkpoint);
+            let empty = seal.seal(&key, b"[]".to_vec())?;
+            let first = put(&*self.store, &key, None, &CLOSED).await?;
+            let repeated = put(&*self.store, &key, None, &empty).await?;
+            let replaced = put(&*self.store, &key, first.as_ref(), &empty).await?;
+            let stale = put(&*self.store, &key, first.as_ref(), &CLOSED).await?;
+            matches!((repeated, replaced, stale), (None, Some(_), None)).ok_or_else(|| StateFailure::Unconditional { store: self.store.to_string() })?;
+            self.replace(None, &mut Head { generation: 0, standing: Standing::Active, transfer: None, claims: Vec::new(), checkpoint, vault }).await?;
+        }
+        Ok(())
+    }
+
+    async fn replace(&self, at: Option<&UpdateVersion>, next: &mut Head) -> Result<bool, StateFailure> {
+        next.generation += 1;
+        Ok(put(&*self.store, &self.head(), at, &serde_json::to_vec(next)?.into()).await?.is_some())
+    }
+
+    async fn save<A: Address, V: Value>(&self, state: &Snapshot<A, V>, seal: &Seal) -> Result<Uuid, StateFailure> {
+        let id = Uuid::new_v4();
+        let key = self.checkpoint(id);
+        put(&*self.store, &key, None, &seal.seal(&key, serde_json::to_vec(&state.changes())?)?).await?;
+        Ok(id)
+    }
+
+    async fn listed(&self) -> Result<Vec<Path>, StateFailure> {
+        let mut listed = self.store.list(&self.checkpoints()).await?;
+        listed.extend(self.store.list(&self.claims()).await?);
+        Ok(listed)
+    }
+
+    async fn sweep(&self, listed: Vec<Path>, next: &Head, claim: Uuid) {
+        let is_named = |key: &Path| *key == self.checkpoint(next.checkpoint) || next.claims.iter().any(|held| key.prefix_matches(&self.log(held.id)));
+        let owner = |key: &Path| key.parent().filter(|_| key.filename() == Some(HELD))?.filename()?.parse().ok().filter(|owner| *owner != claim);
+        let unused = stream::iter(listed.into_iter().filter(|key| !is_named(key))).filter_map(async |key| match owner(&key) {
+            Some(owner) => self.is_abandoned(owner, claim).await.is_ok_and(|abandoned| abandoned).then_some(key),
+            None => Some(key),
+        });
+        self.discard(unused.collect().await).await;
+    }
+
+    async fn discard(&self, keys: Vec<Path>) {
+        let (checkpoints, logs) = keys.into_iter().partition::<Vec<_>, _>(|key| key.prefix_matches(&self.checkpoints()));
+        let remove =
+            async |batch: Vec<Path>| stream::iter(batch).map(async |key| self.store.remove(&key).await.is_ok()).buffer_unordered(REQUESTS).fold(true, |done, removed| ready(done && removed)).await;
+        if remove(checkpoints).await {
+            remove(logs).await;
+        }
+    }
+
+    // --- [PRESENCE]
+
+    async fn attend(&self, claim: Uuid) -> Result<Box<dyn Any + Send + Sync>, StateFailure> {
+        let mark = self.mark(claim);
+        if let Some(held) = self.store.hold(&mark).await? {
+            return Ok(held);
+        }
+        let (store, lease) = (Arc::clone(&self.store), self.lease);
+        let contents = Bytes::from(serde_json::to_vec(&lease)?);
+        let mut version = put(&*store, &mark, None, &contents).await?.ok_or_else(|| self.ended())?;
+        let mut renewing = JoinSet::new();
+        renewing.spawn(async move {
+            loop {
+                sleep(lease / 3).await;
+                match put(&*store, &mark, Some(&version), &contents).await {
+                    Ok(Some(renewed)) => version = renewed,
+                    Ok(None) => break,
+                    Err(_) => (),
+                }
+            }
+        });
+        Ok(Box::new(renewing))
+    }
+
+    async fn is_abandoned(&self, theirs: Uuid, ours: Uuid) -> Result<bool, StateFailure> {
+        let (theirs, ours) = (self.mark(theirs), self.mark(ours));
+        if let Some(held) = self.store.is_held(&theirs).await? {
+            return Ok(!held);
+        }
+        let (held, now) = tokio::join!(self.store.read(&theirs), self.store.read(&ours));
+        let now = now?.ok_or_else(|| self.ended())?.modified;
+        held?.map_or(Ok(true), |held| {
+            let lease = decode::<Duration>(&*self.store, &theirs, &held.bytes)?;
+            Ok(now.duration_since(held.modified) > SignedDuration::try_from(lease).unwrap_or(SignedDuration::MAX))
+        })
+    }
+
+    // --- [NAMES]
+
+    pub(crate) fn name(&self) -> String { self.root.filename().unwrap_or_default().to_owned() }
+
+    pub(crate) fn ended(&self) -> StateFailure { StateFailure::Ended { environment: self.name() } }
+
+    pub(crate) fn entry(&self, claim: Uuid, step: u64) -> Path { self.log(claim).join(step.to_string()) }
+
+    fn active(&self, head: &Head) -> Result<(), StateFailure> {
+        match &head.standing {
+            Standing::Active => Ok(()),
+            Standing::Arriving { from } => Err(StateFailure::conflict(self, format_args!("is still arriving from {from}"))),
+            Standing::Moved { to } => Err(StateFailure::Moved { environment: self.name(), to: to.clone() }),
+        }
+    }
+
+    fn head(&self) -> Path { self.root.clone().join("head") }
+
+    fn checkpoints(&self) -> Path { self.root.clone().join("checkpoints") }
+
+    fn checkpoint(&self, id: Uuid) -> Path { self.checkpoints().join(id.to_string()) }
+
+    fn claims(&self) -> Path { self.root.clone().join("claims") }
+
+    fn log(&self, claim: Uuid) -> Path { self.claims().join(claim.to_string()) }
+
+    fn mark(&self, claim: Uuid) -> Path { self.log(claim).join(HELD) }
+}

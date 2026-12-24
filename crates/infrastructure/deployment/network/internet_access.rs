@@ -9,16 +9,15 @@ use zirbana::names::Name;
 use zirbana::network::INTERNET;
 use zirbana::route::Ingress;
 use zirbana_accounts::Observation;
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
 use zirbana_virtual_networks::{internet_access, networks};
 
 use super::provider_network::ProviderNetwork;
 use super::{Topology, allocated};
 use crate::DeploymentError;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::provisioning::{Provisioning, Steps, intent, submission};
-use crate::record::Deployed;
+use crate::state::Claim;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,7 +61,7 @@ pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, 
     Ok(Some(InternetAccess { operators, desired, observed }))
 }
 
-pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Network, desired: &BTreeSet<IngressRule>, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
+pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Network, desired: &BTreeSet<IngressRule>, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
     let target = OperationTarget::InternetAccess(vpc.declared.id.name().clone());
     let read = async || {
         let access = vpc.networks.internet_access(Some(instance), &vpc.spec, &vpc.owner).await?;
@@ -82,9 +81,9 @@ pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Ne
     Ok(run.converge(&run.operation(&target, OperationAction::Apply), steps).await?.is_ready())
 }
 
-pub(super) async fn repair(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, network: &Name) -> Result<bool, DeploymentError> {
+pub(super) async fn repair(topology: &Topology<'_>, claim: &Claim, id: &OperationId, network: &Name) -> Result<bool, DeploymentError> {
     let Some(vpc) = topology.open(topology.declared(network)?).await? else { return Ok(false) };
-    let Some(desired) = intent::<BTreeSet<IngressRule>>(claim.state(), id)? else { return Ok(false) };
-    let instance = allocated(claim.state(), network, &vpc.target())?;
-    reconcile(&vpc, &instance, &desired, &mut Provisioning { claim, revision: id.revision, deadline: None }).await
+    let Some(desired) = intent::<BTreeSet<IngressRule>>(&claim.state(), id)? else { return Ok(false) };
+    let instance = allocated(&claim.state(), network, &vpc.target())?;
+    reconcile(&vpc, &instance, &desired, &Provisioning { claim, revision: id.revision, deadline: None }).await
 }

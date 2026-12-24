@@ -35,6 +35,7 @@ use crate::machines::connections::Connections;
 use crate::observation::telemetry::APPLICATION;
 use crate::plan::Target;
 use crate::report::outcomes::Outcome;
+use crate::state::local;
 use crate::{DeploymentError, DriverError, inventory, remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -223,7 +224,7 @@ async fn local_machine(document: &Document, host: &Host, sampling: &Sampling) ->
     let project = crate::ownership::checkout(&document.backend, &host.root);
     let (docker, stored) = tokio::join!(
         sampling.within("reach local Docker", crate::development::guest::reached(EngineHome::User(&host.home))),
-        sampling.within("read local service placements", host.recorded(&document.backend, &project)),
+        sampling.within("read local service placements", local(host, &project, &document.backend)),
     );
     let docker = docker?;
     let mut containers = ContainerSamples::observe(&docker, &project, stored.as_ref().ok().map(|state| &state.contents.record), sampling).await?;

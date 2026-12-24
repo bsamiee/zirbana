@@ -103,6 +103,7 @@ fn pruning_removes_each_abandoned_session_of_this_home_and_leaves_active_and_for
             let named = |id: &str| groups.iter().find_map(|(group, marks)| id.strip_prefix(group)?.starts_with('-').then_some(marks)).filter(|_| !removed.contains(id));
             let (status, body) = match (request.method(), segments.as_slice()) {
                 (Method::Get, ["containers", "json"]) => (200, json!(listed("container").iter().map(|(id, marks)| json!({"Id":id, "Labels":marks, "State":"exited"})).collect::<Vec<_>>())),
+                (Method::Get, ["images", "json"]) => (200, json!([])),
                 (Method::Get, ["networks"]) => (200, json!(listed("network").iter().map(|(id, marks)| json!({"Id":id, "Name":id, "Labels":marks})).collect::<Vec<_>>())),
                 (Method::Get, ["volumes"]) => {
                     let volumes = listed("volume").iter().map(|(id, marks)| json!({"Name":id, "Labels":marks, "Driver":"local", "Mountpoint":"/", "Scope":"local", "Options":{}})).collect::<Vec<_>>();

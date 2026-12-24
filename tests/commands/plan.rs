@@ -298,7 +298,7 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
     );
     let failures = diagnostics("failures")?;
     let state = failures.iter().filter(|failure| failure.starts_with("environment state: ")).collect::<Vec<_>>();
-    assert_matches!(state.as_slice(), [failure] if failure.ends_with("ZIRBANA_ROOT_KEY must contain an age identity to open the state bucket"), "state refusal: {failures:?}");
+    assert_matches!(state.as_slice(), [failure] if failure.ends_with("ZIRBANA_ROOT_KEY must contain a post-quantum age identity to open the state bucket"), "state refusal: {failures:?}");
     project.assert_unchanged()
 }
 

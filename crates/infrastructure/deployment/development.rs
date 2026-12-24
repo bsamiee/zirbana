@@ -24,8 +24,7 @@ use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::resources::Resources;
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::Revision;
+use zirbana_state::records::Revision;
 
 use crate::application::image::capture;
 use crate::application::process::Launch;
@@ -37,12 +36,13 @@ use crate::machines::bootstrap::{Installation, install_local, installations};
 use crate::machines::daemons::{located, manager, refused, service, service_prefix};
 use crate::ownership::{WorkloadLabel, checkout, labelled, session};
 use crate::plan::local_resources;
-use crate::record::{Deployed, Record, assign_ports};
+use crate::record::{Record, assign_ports};
 use crate::report::{Local, Plan};
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, apply_with_ports};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::{Services, record_services};
+use crate::state::{Claim, ClaimStore, local};
 use crate::worker::{Maintenance, routes};
 use crate::{DeploymentError, Exchange};
 
@@ -196,7 +196,7 @@ impl<'run> LocalEnvironment<'run> {
         let (observed, containers) = match guest::observe(home).await? {
             Some((docker, daemon)) => {
                 let observed = docker.observe_project(project, *bound).await?;
-                let record = host.recorded(&document.backend, project).await?.contents.record;
+                let record = local(host, project, &document.backend).await?.contents.record;
                 let (_, _, operations) = self.changes(&services, (&docker, &daemon), observed.clone(), record, &services.reserved_ports()).await?;
                 (Some(observed), Some(operations))
             }
@@ -211,14 +211,14 @@ impl<'run> LocalEnvironment<'run> {
 
     pub(crate) async fn start(&self) -> Result<(Plan, Result<Session, NEVec<DeploymentError>>), DeploymentError> {
         let services = self.services().await?;
-        let store = self.host.state(&self.document.backend, &self.project);
+        let store = ClaimStore::checkout(self.host, &self.project, &self.document.backend);
         let _holding = self.host.register(&self.project).await?;
-        let mut claim = store.open(&literal!(Name, LOCAL), &self.host.claimant("run the local environment")?).await?;
-        let started = Box::pin(self.converge(&services, &mut claim)).await;
+        let claim = store.open(&literal!(Name, LOCAL), &self.host.claimant("run the local environment")).await?;
+        let started = Box::pin(self.converge(&services, &claim)).await;
         released(claim, started).await
     }
 
-    async fn converge(&self, services: &Services<'_>, claim: &mut Claim<'_, Deployed>) -> Result<(Plan, Result<Session, NEVec<DeploymentError>>), DeploymentError> {
+    async fn converge(&self, services: &Services<'_>, claim: &Claim) -> Result<(Plan, Result<Session, NEVec<DeploymentError>>), DeploymentError> {
         let Self { document, host, resources, lifetime, project, bound } = self;
         let (home, prefix, supervisor) = (EngineHome::User(&host.home), service_prefix(project), manager(Machine::Local, &host.home));
         let relay = routes(&resources.instances, &document.backend)?;
@@ -274,13 +274,7 @@ impl<'run> LocalEnvironment<'run> {
         Ok((plan, started))
     }
 
-    async fn serve(
-        &self,
-        services: &Services<'_>,
-        (docker, daemon): (&Docker, &Daemon),
-        claim: &mut Claim<'_, Deployed>,
-        plan: &mut Plan,
-    ) -> Result<BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, DeploymentError> {
+    async fn serve(&self, services: &Services<'_>, (docker, daemon): (&Docker, &Daemon), claim: &Claim, plan: &mut Plan) -> Result<BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, DeploymentError> {
         let Self { document, host, resources, project, bound, .. } = self;
         let (records, id) = (host.records(project), daemon.info.id.as_deref());
         let mut bound_docker = CheckoutDocker::read(&records).await?;

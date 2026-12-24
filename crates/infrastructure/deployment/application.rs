@@ -19,8 +19,7 @@ use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::resources::Resources;
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::Revision;
+use zirbana_state::records::Revision;
 
 use self::configuration::Configuration;
 use self::container::{Mode, ProcessContainer, ProcessSettings, process_name};
@@ -29,7 +28,8 @@ use crate::DeploymentError;
 use crate::host::Host;
 use crate::host::paths::EngineHome;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled, session};
-use crate::record::{Deployed, Record};
+use crate::record::Record;
+use crate::state::Claim;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -74,7 +74,7 @@ pub(crate) async fn launched(
     (document, input): (&Document, Option<&image::BuildInput>),
     host: &Host,
     resources: &Resources,
-    (claim, record): (&mut Claim<'_, Deployed>, &Record),
+    (claim, record): (&Claim, &Record),
     bound: NonZero<usize>,
 ) -> Result<Vec<Launch>, DeploymentError> {
     let (instances, dependencies) = (resources.instances.as_slice(), resources.dependencies(document));

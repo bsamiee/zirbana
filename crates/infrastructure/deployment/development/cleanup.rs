@@ -27,6 +27,7 @@ use zirbana_docker::projects::removal::Scope;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_machine::files::WriteOptions;
+use zirbana_registry::AuthConfig;
 use zirbana_service_manager::{InstalledService, Manager, ServiceError};
 
 use crate::DeploymentError;
@@ -36,7 +37,11 @@ use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSI
 use crate::host::processors;
 use crate::machines::bootstrap::{CLEANUP_INTERVAL, cleanup_name, current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of};
-use crate::ownership::{NAMESPACE, home_identity};
+use crate::ownership::{NAMESPACE, WorkloadLabel, home_identity};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const RETENTION: SignedDuration = SignedDuration::from_hours(30 * 24);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -97,7 +102,7 @@ pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
     let services = Machine::Local.while_locked(&installation, scope_of(home.scope()).into(), pruning, |failed| NEVec::new(ServiceError::from(failed)));
     let caches = async {
         let snapshots = async { WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), now - CLEANUP_INTERVAL).await };
-        let (snapshots, readings) = tokio::join!(snapshots, async { evaluator(home).prune(now - SignedDuration::from_hours(30 * 24)).await });
+        let (snapshots, readings) = tokio::join!(snapshots, async { evaluator(home, AuthConfig::default()).prune(now - RETENTION).await });
         let (snapshots, unread) = snapshots.unwrap_or_else(|failure| (0, vec![failure.into()]));
         tracing::info!(snapshots, readings = readings.as_ref().copied().unwrap_or_default(), "removed expired build inputs");
         DeploymentError::all(unread.into_iter().map(DeploymentError::from).chain(readings.err().map(DeploymentError::from)))
@@ -121,7 +126,9 @@ pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
 
 async fn expire(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let (identity, deadlines) = (home_identity(home)?, home.path(Location::Directory(Directory::Deadlines)));
-    Ok(docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before: now - CLEANUP_INTERVAL, bound }).await?)
+    let expired = docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before: now - CLEANUP_INTERVAL, bound }).await;
+    let images = docker.prune_images(&NAMESPACE.key(WorkloadLabel::Build), &[], now - RETENTION, bound).await;
+    DeploymentError::all(expired.err().into_iter().chain(images.err()).map(DeploymentError::from))
 }
 
 async fn collect_sessions(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {

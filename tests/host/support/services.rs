@@ -16,12 +16,14 @@ use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::plan::Target;
-use zirbana_deployment::record::{Deployed, Instance};
+use zirbana_deployment::record::Instance;
+use zirbana_deployment::state::ClaimStore;
 use zirbana_deployment::{DeploymentError, DriverError, rollout};
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::catalog::{Generated, instance};
 use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_postgres::Endpoints;
+use zirbana_state::Files;
 use zirbana_state::environment::ClaimStore;
 
 use super::cleanup::Cleanup;
@@ -68,11 +70,11 @@ impl LocalServices {
     }
 
     pub(crate) async fn stored(&self, category: ServiceKind) -> io::Result<Instance> {
-        let store = EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name });
+        let store = ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name })), &self.backend, None);
         let store = ClaimStore::File { store, backend: self.backend.clone() };
-        let mut record = store.read::<Deployed>(&literal!(Name, LOCAL)).await.map_err(io::Error::other)?.contents.record;
+        let mut state = store.read(&literal!(Name, LOCAL)).await.map_err(io::Error::other)?;
         let name = instance(category);
-        record.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
+        state.contents.record.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
     }
 
     pub(crate) fn container(&self, category: ServiceKind) -> String { self.project.container_name(instance(category)) }
