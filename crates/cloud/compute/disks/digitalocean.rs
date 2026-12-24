@@ -1,17 +1,19 @@
-use core::num::NonZero;
-
 use async_trait::async_trait;
 use bytesize::ByteSize;
+use futures::{StreamExt, TryStreamExt};
+use jiff::Timestamp;
 use reqwest::Method;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Lookup, Observation, Operation, ProviderError, Submission};
+use zirbana_accounts::digitalocean::Team;
+use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
 
-use super::{Attachment, Disk, DiskProvider, gibibytes};
-use crate::machines::Instance;
-use crate::machines::digitalocean::{PROVIDER, Region, RegionSlug, owner_tag, refused, tagged_owner, unique};
+use super::{Attachment, Change, Disk, Request, Snapshot, gibibytes};
+use crate::machines::digitalocean::{PROVIDER, RegionSlug, mark, marked, numeric, owner_tag};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,6 +21,7 @@ use crate::machines::digitalocean::{PROVIDER, Region, RegionSlug, owner_tag, ref
 #[derive(Deserialize)]
 struct Volume {
     id: String,
+    name: String,
     size_gigabytes: u64,
     region: RegionSlug,
     #[serde(default)]
@@ -29,32 +32,52 @@ struct Volume {
     tags: Vec<String>,
 }
 
+impl From<Volume> for Observation<Disk> {
+    fn from(volume: Volume) -> Self {
+        let attached = volume.droplet_ids.iter().map(|droplet| Attachment { machine: droplet.to_string(), interface: None }).collect();
+        let observed = Disk { bytes: Some(ByteSize::gib(volume.size_gigabytes).as_u64()), kind: None, attached };
+        let location = Location { region: Some(volume.region.slug), zone: None };
+        Self { name: Some(volume.name), location, ..Self::new(volume.id.clone(), volume.id, marked(&volume.tags), true, observed) }
+    }
+}
+
 #[serde_as]
 #[derive(Deserialize)]
-pub(crate) struct Snapshot {
-    id: String,
-    pub name: String,
-    resource_type: String,
+pub(crate) struct Taken {
+    pub id: String,
+    name: String,
+    resource_id: Option<String>,
+    pub resource_type: String,
+    created_at: Option<Timestamp>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    regions: Vec<String>,
+    pub min_disk_size: Option<u64>,
+    size_gigabytes: Option<Decimal>,
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
     tags: Vec<String>,
 }
 
-impl Snapshot {
-    pub(crate) fn describe(self) -> Observation<()> {
-        let owner = tagged_owner(&self.tags, "owner:").or_else(|| self.name.split_once('-')?.1.parse().ok());
-        Observation::new(self.id.clone(), self.id, owner, true, ())
+impl Taken {
+    pub(crate) fn observe<T>(self, team: &Team, describe: impl FnOnce(&Self) -> T) -> Observation<T> {
+        let observed = describe(&self);
+        let selected = team.location().region.as_ref().filter(|region| self.regions.contains(region));
+        let owner = marked(&self.tags).or_else(|| self.name.split_once('-')?.1.parse().ok().map(Owner::Request));
+        let location = Location { region: selected.or(self.regions.first()).cloned(), zone: None };
+        Observation { name: Some(self.name), location, ..Observation::new(self.id.clone(), self.id, owner, true, observed) }
+    }
+
+    pub(crate) const fn created_at(&self) -> Option<Timestamp> { self.created_at }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { bytes: self.size_gigabytes.and_then(|size| (size * Decimal::from(bytesize::GIB)).to_u64()), source: self.resource_id.clone(), created_at: self.created_at }
     }
 }
 
 #[derive(Deserialize)]
-pub(crate) struct Snapshots {
-    pub snapshots: Vec<Snapshot>,
-}
-
-#[derive(Deserialize)]
-struct SnapshotAnswer {
-    snapshot: Snapshot,
+pub(crate) struct SnapshotAnswer {
+    pub snapshot: Taken,
 }
 
 #[derive(Deserialize)]
@@ -62,94 +85,73 @@ struct VolumeAnswer {
     volume: Volume,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [DISKS] ---------------------------------------------------------------------------
 
 #[async_trait]
-impl DiskProvider for Region {
-    async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let mut body = json!({ "name": volume_name(owner), "region": self.slug()?, "tags": [owner_tag(owner)], "size_gigabytes": gibibytes(PROVIDER, bytes)? });
-        if let (Some(snapshot), Some(fields)) = (snapshot, body.as_object_mut()) {
+impl Supplier<Disk> for Team {
+    fn list(&self) -> Discovery<'_, Disk> { self.client.rows::<Volume>(["volumes"], []).map_ok(Observation::from).boxed() }
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> {
+        match lookup {
+            Lookup::Id(id) => Ok(self.client.find::<VolumeAnswer>(["volumes", id]).await?.map(|answer| answer.volume.into())),
+            Lookup::Owner(_) => lookup.select(PROVIDER, Supplier::<Disk>::list(self)).await,
+        }
+    }
+
+    fn replay(&self) -> Replay { Replay::Mark }
+
+    async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let name = Lookup::Owner(owner).name("volume");
+        request.kind.is_none().ok_or_else(|| PROVIDER.refuse(&name, Refusal::Unsupported("DigitalOcean sells one kind of volume")))?;
+        let mut body = json!({ "name": name, "region": self.region()?, "tags": [owner_tag(owner)], "size_gigabytes": gibibytes::<u64>(PROVIDER, request.bytes)? });
+        if let (Some(snapshot), Some(fields)) = (request.snapshot, body.as_object_mut()) {
             fields.insert("snapshot_id".to_owned(), json!(snapshot.id));
         }
         self.client.write::<VolumeAnswer>(Method::POST, ["volumes"], &body).await.map(|answer| Submission::new(answer.volume.id, None))
     }
 
-    async fn adopt(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.tag(&owner_tag(owner), "volume", [disk.identity.id.as_str()]).await.map(|()| None)
+    async fn mark(&self, found: &Observation<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { mark(self, "volume", &found.identity.id, owner).await }
+
+    async fn apply(&self, found: &Observation<Disk>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = &found.identity.id;
+        let body = match change {
+            Change::Grow(bytes) => json!({ "type": "resize", "size_gigabytes": gibibytes::<u64>(PROVIDER, *bytes)? }),
+            Change::Attach(place) if place.interface.is_some() => return Err(PROVIDER.refuse(id, Refusal::Unsupported("DigitalOcean names the volume's device"))),
+            Change::Attach(place) => json!({ "type": "attach", "droplet_id": numeric(&place.machine.identity.id)? }),
+            Change::Detach(place) => json!({ "type": "detach", "droplet_id": numeric(&place.machine.identity.id)? }),
+        };
+        self.client.act(["volumes", id, "actions"], &body).await.map(Some)
     }
 
-    async fn grow(&self, disk: &Observation<Disk>, bytes: NonZero<u64>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.change(disk, &json!({ "type": "resize", "size_gigabytes": gibibytes(PROVIDER, bytes)? })).await
-    }
+    async fn delete(&self, found: &Observation<Disk>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["volumes", &found.identity.id]).await.map(|()| None) }
+}
 
-    async fn attach(&self, disk: &Observation<Disk>, machine: &Observation<Instance>, interface: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        interface.is_none().ok_or_else(|| refused(&disk.identity.id, "DigitalOcean names the volume's device"))?;
-        self.change(disk, &droplet_action("attach", &machine.identity.id)?).await
-    }
+// --- [SNAPSHOTS] -----------------------------------------------------------------------
 
-    async fn detach(&self, disk: &Observation<Disk>, _: &Observation<Instance>, held: &Attachment, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.change(disk, &droplet_action("detach", &held.machine)?).await
-    }
+#[async_trait]
+impl Supplier<Snapshot> for Team {
+    fn list(&self) -> Discovery<'_, Snapshot> { self.client.rows::<Taken>(["snapshots"], [("resource_type", "volume")]).map_ok(|taken| taken.observe(self, Taken::snapshot)).boxed() }
 
-    async fn delete(&self, disk: &Observation<Disk>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["volumes", &disk.identity.id]).await.map(|()| None) }
-
-    async fn snapshot(&self, disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
-        match (lookup, disk) {
-            (Lookup::Id(id), _) => self.find_snapshot(id, "volume").await,
-            (Lookup::Owner(owner), Some(disk)) => {
-                let taken = self.client.list(["volumes", &disk.id, "snapshots"], [], |page: Snapshots| page.snapshots).await?;
-                unique(taken.into_iter().map(Snapshot::describe).filter(|snapshot| snapshot.owner == Some(owner)), lookup)
-            }
-            (Lookup::Owner(_), None) => Ok(None),
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Snapshot>>, ProviderError> {
+        match lookup {
+            Lookup::Id(id) => Ok(taken(self, id, "volume").await?.map(|taken| taken.observe(self, Taken::snapshot))),
+            Lookup::Owner(_) => lookup.select(PROVIDER, Supplier::<Snapshot>::list(self)).await,
         }
     }
 
-    async fn create_snapshot(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let body = json!({ "name": volume_name(owner), "tags": [owner_tag(owner)] });
+    fn replay(&self) -> Replay { Replay::Mark }
+
+    async fn create(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let body = json!({ "name": Lookup::Owner(owner).name("volume"), "tags": [owner_tag(owner)] });
         self.client.write::<SnapshotAnswer>(Method::POST, ["volumes", &disk.identity.id, "snapshots"], &body).await.map(|answer| Submission::new(answer.snapshot.id, None))
     }
 
-    async fn delete_snapshot(&self, snapshot: &Observation<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["snapshots", &snapshot.identity.id]).await.map(|()| None) }
+    async fn mark(&self, found: &Observation<Snapshot>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { mark(self, "volume_snapshot", &found.identity.id, owner).await }
+
+    async fn delete(&self, found: &Observation<Snapshot>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["snapshots", &found.identity.id]).await.map(|()| None) }
 }
 
-impl Region {
-    pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> {
-        #[derive(Deserialize)]
-        struct Volumes {
-            volumes: Vec<Volume>,
-        }
-
-        let found = match lookup {
-            Lookup::Id(id) => self.client.find::<VolumeAnswer>(["volumes", id]).await?.map(|answer| answer.volume),
-            Lookup::Owner(owner) => unique(self.client.list(["volumes"], [("name", volume_name(owner).as_str()), ("region", self.slug()?)], |page: Volumes| page.volumes).await?, lookup)?,
-        };
-        found
-            .map(|volume| {
-                let owner = tagged_owner(&volume.tags, "owner:");
-                (self.slug.as_deref().is_none_or(|region| volume.region.slug == region)
-                    && match lookup {
-                        Lookup::Id(expected) => volume.id == expected,
-                        Lookup::Owner(expected) => owner == Some(expected),
-                    })
-                .ok_or_else(|| refused(lookup, "the volume has another identity, owner or region"))?;
-                let attached = volume.droplet_ids.iter().map(|droplet| Attachment { machine: droplet.to_string(), interface: None }).collect();
-                let disk = Disk { bytes: Some(ByteSize::gib(volume.size_gigabytes).as_u64()), attached };
-                Ok(Observation::new(volume.id.clone(), volume.id, owner, true, disk))
-            })
-            .transpose()
-    }
-
-    pub(crate) async fn find_snapshot(&self, id: &str, kind: &str) -> Result<Option<Observation<()>>, ProviderError> {
-        let found = self.client.find::<SnapshotAnswer>(["snapshots", id]).await?.map(|answer| answer.snapshot);
-        let is_other = found.as_ref().is_some_and(|snapshot| snapshot.resource_type != kind);
-        (!is_other).then(|| found.map(Snapshot::describe)).ok_or_else(|| refused(id, "it is a snapshot of another kind"))
-    }
-
-    async fn change(&self, disk: &Observation<Disk>, body: &Value) -> Result<Option<Operation>, ProviderError> { self.client.act(["volumes", &disk.identity.id, "actions"], body).await.map(Some) }
+pub(crate) async fn taken(team: &Team, id: &str, kind: &str) -> Result<Option<Taken>, ProviderError> {
+    let found = team.client.find::<SnapshotAnswer>(["snapshots", id]).await?.map(|answer| answer.snapshot);
+    found.as_ref().is_none_or(|snapshot| snapshot.resource_type == kind).then_some(found).ok_or_else(|| PROVIDER.refuse(id, "it is a snapshot of another kind"))
 }
-
-fn droplet_action(kind: &str, droplet: &str) -> Result<Value, ProviderError> {
-    droplet.parse::<u64>().map(|droplet| json!({ "type": kind, "droplet_id": droplet })).map_err(ProviderError::sdk(PROVIDER, "decode the Droplet ID"))
-}
-
-fn volume_name(owner: Uuid) -> String { format!("volume-{}", owner.simple()) }

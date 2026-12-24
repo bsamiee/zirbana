@@ -1,28 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use async_trait::async_trait;
 use bytesize::{GB, GIB, MIB};
-use futures::future;
+use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt, TryStreamExt, future, stream};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use zirbana_accounts::digitalocean::{Account, Client};
-use zirbana_accounts::{Provider, ProviderError, http};
+use zirbana_accounts::digitalocean::Team;
+use zirbana_accounts::{ProviderError, Refusal, Scope};
+use zirbana_costs::prices::digitalocean::{Sku, skus};
+use zirbana_costs::prices::{Charge, Period, Price};
 
-use super::{Availability, Charge, Location, LocationKind, Offer, Period, Price, Storage};
+use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
-use crate::machines::digitalocean::{Gpus, Machines};
-use crate::quotas;
+use crate::machines::digitalocean::{Gpus, PROVIDER};
+use crate::quotas::Quota;
+use crate::{machines, quotas};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Sizes {
-    sizes: Vec<Size>,
-}
-
-#[derive(Deserialize)]
-struct Regions {
-    regions: Vec<Region>,
-}
 
 #[derive(Deserialize)]
 struct Region {
@@ -55,154 +51,139 @@ struct Disk {
     size: Option<DiskSize>,
 }
 
+impl Disk {
+    fn bytes(&self) -> Option<u64> {
+        let capacity = self.size.as_ref()?;
+        let unit = match capacity.unit.as_deref()? {
+            unit if unit.eq_ignore_ascii_case("gib") => GIB,
+            unit if unit.eq_ignore_ascii_case("gb") => GB,
+            _ => return None,
+        };
+        capacity.amount?.checked_mul(unit)
+    }
+}
+
 #[derive(Deserialize)]
 struct DiskSize {
     unit: Option<String>,
     amount: Option<u64>,
 }
 
-#[derive(Deserialize)]
-struct CatalogPage {
-    skus: Vec<CatalogSku>,
-    next_page_token: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CatalogSku {
-    sku: String,
-    group: CatalogGroup,
-    prices: Vec<CatalogPrice>,
-}
-
-#[derive(Deserialize)]
-struct CatalogGroup {
-    id: String,
-}
-
-#[derive(Deserialize)]
-struct CatalogPrice {
-    currency: String,
-    rate: Decimal,
-    unit: String,
-    monthly_cap: Option<Decimal>,
+struct Listing {
+    sizes: Vec<Size>,
+    regions: Result<BTreeMap<String, Region>, ProviderError>,
+    is_locked: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn read(machines: &Machines) -> Result<Offer, ProviderError> {
-    let client = &machines.region.client;
-    let provider = Provider::Digitalocean;
-    let sizes = client.list(["sizes"], [], |page: Sizes| page.sizes);
-    let regions = client.list(["regions"], [], |page: Regions| page.regions);
-    let (sizes, regions, identity) = future::join3(sizes, regions, client.account()).await;
-    let size = sizes?.into_iter().find(|size| size.slug == machines.size).ok_or_else(|| ProviderError::configuration(provider, &machines.size, "the Droplet size catalog does not list it"))?;
-    let (kind, resource) = match &size.gpu_info {
-        None => ("droplets", "droplet_count"),
-        Some(_) => ("gpus", "droplet_gpu_count"),
-    };
-    let v5 = match size.slug.split_once('-').map(|(class, _)| class) {
-        Some("s5") => Some("Shared"),
-        Some("g5") => Some("Dedicated"),
-        _ => None,
-    };
-    let ((quota, quota_warnings), prices) = future::join(quotas::digitalocean::read(client, identity.as_ref().ok().and_then(Account::team), kind, resource), prices(client, &size, v5)).await;
-    let locked = identity.as_ref().is_ok_and(|owner| owner.status == "locked");
-    let (mut prices, mut price_warnings) = prices.unwrap_or_else(|error| (Vec::new(), vec![error.to_string()]));
-    if prices.is_empty() && v5.is_none() {
-        let bundled = size.gpu_info.is_none();
-        prices.extend([(size.price_hourly, Charge::Usage, Period::Hour), (size.price_monthly, Charge::Cap, Period::Month)].into_iter().filter_map(|(amount, charge, period)| {
-            let amount = amount?;
-            (amount > Decimal::ZERO && (bundled || charge == Charge::Usage)).then(|| Price::public(size.slug.clone(), "USD".to_owned(), amount, charge, period))
-        }));
+#[async_trait]
+impl Catalog for Team {
+    fn offers(&self, _: Timestamp) -> BoxStream<'_, Result<Offer, ProviderError>> {
+        let listed = async move {
+            let groups = ["droplets", "gpu-droplet-standard", "droplet-v5"].map(|group| skus(&self.client, group, &[]));
+            let (listing, groups) = future::join(listing(self), future::join_all(groups)).await;
+            let listing = listing?;
+            let (rows, failures): (Vec<_>, Vec<_>) = groups.into_iter().unzip();
+            let (rows, failures) = (rows.concat(), failures.into_iter().flatten().map(|error| error.to_string()).collect::<Vec<_>>());
+            let offers = listing.sizes.iter().map(|size| Ok(described(self, &listing, size, (rows.iter().filter(|sku| is_priced_by(size, sku)).cloned().collect(), failures.clone()))));
+            Ok::<_, ProviderError>(stream::iter(offers.collect::<Vec<_>>()))
+        };
+        listed.into_stream().try_flatten().boxed()
     }
-    price_warnings.extend((prices.is_empty() && price_warnings.is_empty()).then(|| "The public DigitalOcean catalog did not report a price for this Droplet size".to_owned()));
-    let warnings = regions.as_ref().err().into_iter().chain(identity.as_ref().err()).map(ToString::to_string).chain(quota_warnings).collect();
-    let regions = regions.as_ref().ok().map(|rows| rows.iter().map(|region| (&region.slug, (region.available, region.sizes.contains(&size.slug)))).collect::<BTreeMap<_, _>>());
-    let available = size.regions.iter().collect::<BTreeSet<_>>();
-    let selected = machines.region.slug.as_ref().map_or_else(
-        || available.iter().copied().chain(regions.iter().flat_map(|regions| regions.iter().filter(|(_, (_, listed))| *listed).map(|(region, _)| *region))).collect(),
-        |region| BTreeSet::from([region]),
-    );
-    let locations = selected
-        .into_iter()
-        .map(|id| {
-            let listed = available.contains(id);
-            let status = match regions.as_ref().map(|regions| regions.get(id)) {
-                _ if locked || !size.available => Availability::Unavailable,
-                Some(Some((false, _))) => Availability::Unavailable,
-                Some(Some((true, true))) if listed => Availability::Offered,
-                Some(None | Some((true, false))) if !listed => Availability::Unavailable,
-                _ => Availability::Unknown,
-            };
-            Location { kind: LocationKind::Region, id: id.clone(), availability: status }
-        })
-        .collect();
-    let gpus = size.gpu_info.map_or(Some(0), |gpu| gpu.count);
-    let memory_bytes = size.memory.checked_mul(MIB).filter(|&bytes| bytes > 0);
-    let storage = size
-        .disk_info
-        .iter()
-        .find(|disk| matches!(disk.kind.as_deref(), Some("boot" | "local")))
-        .map_or_else(
-            || size.disk.checked_mul(GIB),
-            |disk| {
-                let capacity = disk.size.as_ref()?;
-                let unit = match capacity.unit.as_deref()? {
-                    unit if unit.eq_ignore_ascii_case("gib") => GIB,
-                    unit if unit.eq_ignore_ascii_case("gb") => GB,
-                    _ => return None,
-                };
-                capacity.amount?.checked_mul(unit)
-            },
-        )
-        .filter(|&bytes| bytes > 0)
-        .map(Storage::Included);
-    let architectures = size.architecture.as_deref().filter(|arch| !arch.is_empty()).map(architecture).into_iter().collect();
-    Ok(Offer {
-        hardware: Hardware { vcpus: (size.vcpus > 0).then_some(size.vcpus), memory_bytes, gpus, architectures, ..Hardware::default() },
-        quotas: quota.into_iter().collect(),
-        storage,
-        locations,
-        prices,
-        warnings,
-        price_warnings,
-        ..Offer::new(provider, size.slug)
-    })
+
+    async fn offer(&self, size: &machines::Size, _: Timestamp) -> Result<Offer, ProviderError> {
+        let name = size.name(PROVIDER)?;
+        let listing = listing(self).await?;
+        let droplet = listing.sizes.iter().find(|listed| listed.slug == name).ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("the Droplet size catalog does not list it")))?;
+        let (group, filters) = match v5_class(&droplet.slug) {
+            Some(class) => ("droplet-v5", vec![("cpu_type", class.to_owned()), ("vcpu", droplet.vcpus.to_string()), ("memory_gb", gibibytes(droplet)), ("disk_gb", droplet.disk.to_string())]),
+            None => (if droplet.gpu_info.is_some() { "gpu-droplet-standard" } else { "droplets" }, vec![("size_slug", droplet.slug.clone())]),
+        };
+        let filters = filters.iter().map(|(attribute, value)| (*attribute, value.as_str())).collect::<Vec<_>>();
+        let (rows, failure) = skus(&self.client, group, &filters).await;
+        Ok(described(self, &listing, droplet, (rows, failure.map(|error| error.to_string()).into_iter().collect())))
+    }
+
+    async fn quotas(&self, size: &machines::Size, _: Timestamp) -> Result<(Vec<Quota>, Vec<String>), ProviderError> {
+        let kind = if size.name(PROVIDER)?.starts_with("gpu-") { ("gpus", "droplet_gpu_count") } else { ("droplets", "droplet_count") };
+        let account = self.account().await;
+        let (quota, warnings) = quotas::digitalocean::read(&self.client, account.as_ref().ok().and_then(Option::as_deref), kind.0, kind.1).await;
+        Ok((quota.into_iter().collect(), warnings.into_iter().chain(account.err().map(|error| error.to_string())).collect()))
+    }
+
+    async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
+        let group = match kind {
+            None => "volume-volumes",
+            Some("snapshot") => "volume-volume-snapshots",
+            Some(kind) => return Err(PROVIDER.refuse(kind, Refusal::Unsupported("DigitalOcean sells one kind of volume"))),
+        };
+        let (rows, failure) = skus(&self.client, group, &[]).await;
+        failure.map_or_else(|| Ok(rows.into_iter().flat_map(|sku| sku.prices).collect()), Err)
+    }
 }
 
-async fn prices(client: &Client, size: &Size, v5: Option<&str>) -> Result<(Vec<Price>, Vec<String>), ProviderError> {
-    let (path, filters) = match v5 {
-        Some(cpu) => (
-            &["catalog", "product-groups", "droplet-v5", "skus"][..],
-            vec![format!("cpu_type={cpu}"), format!("vcpu={}", size.vcpus), format!("memory_gb={}", Decimal::from(size.memory) / Decimal::from(GIB / MIB)), format!("disk_gb={}", size.disk)],
-        ),
-        None => (&["catalog", "skus"][..], vec![format!("size_slug={}", size.slug)]),
+async fn listing(team: &Team) -> Result<Listing, ProviderError> {
+    let (sizes, regions, account) = future::join3(team.client.list::<Size>(["sizes"], []), team.client.list::<Region>(["regions"], []), team.client.account()).await;
+    let regions = regions.map(|regions| regions.into_iter().map(|region| (region.slug.clone(), region)).collect());
+    Ok(Listing { sizes: sizes?, regions, is_locked: account.is_ok_and(|account| account.status == "locked") })
+}
+
+fn v5_class(slug: &str) -> Option<&'static str> {
+    match slug.split_once('-')?.0 {
+        "s5" => Some("Shared"),
+        "g5" => Some("Dedicated"),
+        _ => None,
+    }
+}
+
+fn gibibytes(size: &Size) -> String { (Decimal::from(size.memory) / Decimal::from(GIB / MIB)).normalize().to_string() }
+
+fn is_priced_by(size: &Size, sku: &Sku) -> bool {
+    let is = |name: &str, value: &str| sku.attributes.get(name).is_some_and(|held| held == value);
+    match v5_class(&size.slug) {
+        Some(class) =>
+            is("cpu_type", class) && is("vcpu", &size.vcpus.to_string()) && is("memory_gb", &gibibytes(size)) && is("disk_gb", &size.disk.to_string()) && !sku.attributes.contains_key("size_slug"),
+        None => is("size_slug", &size.slug),
+    }
+}
+
+fn described(team: &Team, listing: &Listing, size: &Size, (rows, price_warnings): (Vec<Sku>, Vec<String>)) -> Offer {
+    let listed = |amount: Option<Decimal>, charge, period| amount.filter(|amount| *amount > Decimal::ZERO).map(|amount| Price::public(size.slug.clone(), "USD".to_owned(), amount, charge, period));
+    let quoted = rows.into_iter().flat_map(|sku| sku.prices).collect::<Vec<_>>();
+    let prices = match quoted.as_slice() {
+        [] => [listed(size.price_hourly, Charge::Usage, Period::Hour), listed(size.price_monthly, Charge::Cap, Period::Month)].into_iter().flatten().collect(),
+        _ => quoted,
     };
-    let filters = filters.iter().map(|filter| ("filter", filter.as_str())).collect::<Vec<_>>();
-    let provider = Provider::Digitalocean;
-    let pages = http::pages(provider, None, async |token: Option<String>| {
-        let cursor = token.as_deref().map(|token| ("page_token", token));
-        let query = filters.iter().copied().chain(cursor).collect::<Vec<_>>();
-        let page = client.get::<CatalogPage>(path.iter().copied(), &query).await?;
-        let quotes = page
-            .skus
-            .into_iter()
-            .filter(|sku| matches!(sku.group.id.as_str(), "droplet-shared" | "droplet-dedicated" | "droplet-v5") || (sku.group.id.starts_with("gpu-droplet-") && sku.group.id != "gpu-droplet-spot"))
-            .flat_map(|sku| {
-                let capped = matches!(sku.group.id.as_str(), "droplet-shared" | "droplet-dedicated");
-                sku.prices.into_iter().flat_map(move |price| {
-                    let quote = |amount, charge, period| Price::public(sku.sku.clone(), price.currency.clone(), amount, charge, period);
-                    let rate = match price.unit.as_str() {
-                        "ITEM_PER_SECOND" => Ok(quote(price.rate, Charge::Usage, Period::Second)),
-                        "ITEM_PER_HOUR" => Ok(quote(price.rate, Charge::Usage, Period::Hour)),
-                        unit => Err(format!("DigitalOcean did not report a time-based rate for {} ({unit})", sku.sku)),
-                    };
-                    let cap = price.monthly_cap.filter(|amount| capped && *amount > Decimal::ZERO).map(|amount| Ok(quote(amount, Charge::Cap, Period::Month)));
-                    core::iter::once(rate).chain(cap)
-                })
-            })
-            .collect::<Vec<_>>();
-        Ok((quotes, Ok(page.next_page_token.filter(|next| !next.is_empty()).map(Some))))
-    });
-    Ok(http::gather(pages).await)
+    let unpriced = (prices.is_empty() && price_warnings.is_empty()).then(|| "The public DigitalOcean catalog did not report a price for this Droplet size".to_owned());
+    let regions = listing.regions.as_ref().ok();
+    let everywhere = || size.regions.iter().chain(regions.into_iter().flatten().filter(|(_, region)| region.sizes.contains(&size.slug)).map(|(slug, _)| slug)).cloned().collect();
+    let locate = |id: String| {
+        let is_listed = size.regions.contains(&id);
+        let availability = match regions.map(|regions| regions.get(&id)) {
+            _ if listing.is_locked || !size.available => Availability::Unavailable,
+            Some(Some(region)) if !region.available => Availability::Unavailable,
+            Some(Some(region)) if is_listed && region.sizes.contains(&size.slug) => Availability::Offered,
+            Some(None) if !is_listed => Availability::Unavailable,
+            Some(Some(region)) if !is_listed && !region.sizes.contains(&size.slug) => Availability::Unavailable,
+            _ => Availability::Unknown,
+        };
+        Location { kind: LocationKind::Region, id, availability }
+    };
+    let boot = size.disk_info.iter().find(|disk| matches!(disk.kind.as_deref(), Some("boot" | "local"))).map_or_else(|| size.disk.checked_mul(GIB), Disk::bytes);
+    Offer {
+        hardware: Hardware {
+            vcpus: (size.vcpus > 0).then_some(size.vcpus),
+            memory_bytes: size.memory.checked_mul(MIB).filter(|&bytes| bytes > 0),
+            gpus: size.gpu_info.as_ref().map_or(Some(0), |gpu| gpu.count),
+            architectures: size.architecture.as_deref().filter(|arch| !arch.is_empty()).map(architecture).into_iter().collect(),
+            ..Hardware::default()
+        },
+        storage: boot.filter(|&bytes| bytes > 0).map(Storage::Included),
+        locations: team.location().region.clone().map_or_else(everywhere, |region| BTreeSet::from([region])).into_iter().map(locate).collect(),
+        prices,
+        warnings: listing.regions.as_ref().err().map(ToString::to_string).into_iter().collect(),
+        price_warnings: price_warnings.into_iter().chain(unpriced).collect(),
+        ..Offer::new(PROVIDER, size.slug.clone())
+    }
 }

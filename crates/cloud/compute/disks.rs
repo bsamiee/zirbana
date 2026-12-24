@@ -1,13 +1,19 @@
 use core::num::NonZero;
-use std::sync::Arc;
 
-use async_trait::async_trait;
+use bytesize::GIB;
+#[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
+use futures::future::join_all;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
-use zirbana_accounts::{Identity, Lookup, Observation, Operation, Progress, Provider, ProviderError, Submission, is_same};
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
+use zirbana_accounts::ProviderError;
+use zirbana_accounts::{Identity, Observation, Provider, Refusal, Resource, Standing, is_same};
+#[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
+use zirbana_accounts::{Lookup, Supplier};
 
-use crate::machines::{Instance, MachineIdentity};
-use crate::resource::{Scope, claimable, holder, recorded, remove};
+use crate::machines::Machine;
+#[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
+use crate::machines::{DiskDisposition, DiskRetention};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -22,18 +28,25 @@ pub(crate) mod google;
 #[cfg(feature = "incus")]
 pub mod incus;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const GIBIBYTE: NonZero<u64> = NonZero::new(bytesize::GIB).unwrap();
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [OBSERVED]
+// --- [DISKS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disk {
     pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DiskKind>,
     pub attached: Vec<Attachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskKind {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iops: Option<NonZero<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throughput: Option<NonZero<u32>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,126 +55,93 @@ pub struct Attachment {
     pub interface: Option<String>,
 }
 
-// --- [PROVIDERS]
-
-#[async_trait]
-pub trait DiskProvider: Scope {
-    fn size_step(&self) -> NonZero<u64> { GIBIBYTE }
-
-    async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submission, ProviderError>;
-
-    async fn adopt(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError>;
-
-    async fn grow(&self, disk: &Observation<Disk>, bytes: NonZero<u64>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
-
-    async fn attach(&self, disk: &Observation<Disk>, machine: &Observation<Instance>, interface: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
-
-    async fn detach(&self, disk: &Observation<Disk>, machine: &Observation<Instance>, held: &Attachment, request: Uuid) -> Result<Option<Operation>, ProviderError>;
-
-    async fn delete(&self, disk: &Observation<Disk>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
-
-    async fn snapshot(&self, disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError>;
-
-    async fn create_snapshot(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError>;
-
-    async fn delete_snapshot(&self, snapshot: &Observation<()>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'input> {
+    pub bytes: NonZero<u64>,
+    pub kind: Option<&'input DiskKind>,
+    pub snapshot: Option<&'input Identity>,
 }
 
-#[derive(Debug, Clone)]
-pub struct Disks(Arc<dyn DiskProvider>);
-
-impl<P> From<P> for Disks
-where P: DiskProvider + 'static
-{
-    fn from(provider: P) -> Self { Self(Arc::new(provider)) }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Change<'input> {
+    Grow(NonZero<u64>),
+    Attach(Placement<'input>),
+    Detach(Placement<'input>),
 }
 
-impl Disks {
-    #[must_use]
-    pub fn provider(&self) -> Provider { self.0.provider() }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Placement<'input> {
+    pub machine: &'input Observation<Machine>,
+    pub interface: Option<&'input str>,
+}
 
-    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> { self.0.disk(lookup).await }
+impl Resource for Disk {
+    type Request<'input> = Request<'input>;
+    type Change<'input> = Change<'input>;
 
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.0.status(operation).await }
-
-    pub async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submission, ProviderError> { self.0.create(bytes, snapshot, owner).await }
-
-    pub async fn adopt(&self, disk: &Identity, owner: Uuid) -> Result<Submission, ProviderError> {
-        let operation = match claimable(self.provider(), self.read(Lookup::Id(&disk.id)).await?, (&disk.id, &disk.immutable), owner)? {
-            Some(found) => self.0.adopt(&found, owner).await?,
-            None => None,
-        };
-        Ok(Submission::new(&disk.id, operation))
+    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
+        let is_at = |held: &Attachment, place: &Placement<'_>| is_same(provider, &held.machine, &place.machine.identity.id);
+        let fits = |held: &Attachment, place: &Placement<'_>| place.interface.is_none_or(|wanted| held.interface.as_deref().is_some_and(|held| is_same(provider, held, wanted)));
+        let attached = found.observed.attached.as_slice();
+        match change {
+            Change::Grow(bytes) => match found.observed.bytes {
+                Some(held) if held.div_ceil(GIB) > bytes.get().div_ceil(GIB) => Standing::Refused(Refusal::Unsupported("a disk cannot shrink")),
+                Some(held) if held >= bytes.get() => Standing::Settled,
+                _ => Standing::Differs,
+            },
+            Change::Attach(place) => match attached {
+                [] if place.interface.is_some_and(|wanted| place.machine.observed.disks.iter().any(|held| held.interface.as_deref() == Some(wanted))) =>
+                    Standing::Refused(Refusal::State("the machine holds another disk at the requested interface")),
+                [] => Standing::Differs,
+                [held] if is_at(held, place) && fits(held, place) => Standing::Settled,
+                _ => Standing::Refused(Refusal::State("it is attached to another machine or interface")),
+            },
+            Change::Detach(place) => match attached.iter().find(|held| is_at(held, place)) {
+                None => Standing::Settled,
+                Some(held) if !fits(held, place) => Standing::Refused(Refusal::State("it is attached at another interface")),
+                Some(_) if place.machine.observed.disks.iter().any(|held| held.boot && held.id.as_deref().is_some_and(|id| is_same(provider, id, &found.identity.id))) =>
+                    Standing::Refused(Refusal::Unsupported("the machine boots from it")),
+                Some(_) => Standing::Differs,
+            },
+        }
     }
 
-    pub async fn grow(&self, disk: &Identity, bytes: NonZero<u64>, owner: Option<Uuid>, request: Uuid) -> Result<Submission, ProviderError> {
-        let found = self.recorded(disk, owner).await?;
-        let steps = |size: u64| size.div_ceil(self.0.size_step().get());
-        let operation = match found.observed.bytes.map(|held| steps(held).cmp(&steps(bytes.get()))) {
-            Some(core::cmp::Ordering::Equal) => None,
-            Some(core::cmp::Ordering::Greater) => return Err(self.refused(disk, "a disk cannot shrink")),
-            Some(core::cmp::Ordering::Less) | None => self.0.grow(&found, bytes, request).await?,
-        };
-        Ok(Submission::new(&disk.id, operation))
-    }
+    fn removal(found: &Observation<Self>) -> Standing { if found.observed.attached.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is attached to a machine")) } }
+}
 
-    pub async fn attach(&self, disk: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, owner: Option<Uuid>, request: Uuid) -> Result<Submission, ProviderError> {
-        let (found, target) = futures::join!(self.recorded(disk, owner), holder(&*self.0, machine));
-        let (found, target) = (found?, target?);
-        let operation = match found.observed.attached.as_slice() {
-            [] if interface.is_some_and(|wanted| target.observed.disks.iter().any(|held| held.interface.as_deref() == Some(wanted))) =>
-                return Err(self.refused(disk, "the machine holds another disk at the requested interface")),
-            [] => self.0.attach(&found, &target, interface, request).await?,
-            [held] if is_same(self.provider(), &held.machine, machine.id) && interface.is_none_or(|wanted| held.interface.as_deref() == Some(wanted)) => None,
-            _ => return Err(self.refused(disk, "it is attached to another machine or interface")),
-        };
-        Ok(Submission::new(&disk.id, operation))
-    }
+// --- [SNAPSHOTS]
 
-    pub async fn detach(&self, disk: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, owner: Option<Uuid>, request: Uuid) -> Result<Submission, ProviderError> {
-        let (found, source) = futures::join!(self.recorded(disk, owner), holder(&*self.0, machine));
-        let (found, source) = (found?, source?);
-        let operation = match found.observed.attached.iter().find(|held| is_same(self.provider(), &held.machine, machine.id)) {
-            None => None,
-            Some(held) if interface.is_some_and(|expected| held.interface.as_deref() != Some(expected)) => return Err(self.refused(disk, "it is attached at another interface")),
-            Some(_) if source.observed.disks.iter().any(|held| held.boot && held.id.as_deref().is_some_and(|id| is_same(self.provider(), id, &disk.id))) =>
-                return Err(self.refused(disk, "the machine boots from it")),
-            Some(held) => self.0.detach(&found, &source, held, request).await?,
-        };
-        Ok(Submission::new(&disk.id, operation))
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub bytes: Option<u64>,
+    pub source: Option<String>,
+    pub created_at: Option<Timestamp>,
+}
 
-    pub async fn delete(&self, disk: &Observation<Disk>, request: Uuid) -> Result<Submission, ProviderError> {
-        let current = self.read(Lookup::Id(&disk.identity.id)).await?;
-        remove(disk, self.provider(), current, async |found| {
-            found.observed.attached.is_empty().ok_or_else(|| self.refused(&disk.identity, "it is attached to a machine"))?;
-            self.0.delete(&found, request).await
-        })
-        .await
-    }
+impl Resource for Snapshot {
+    type Request<'input> = &'input Observation<Disk>;
+    type Change<'input> = !;
 
-    pub async fn read_snapshot(&self, disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> { self.0.snapshot(disk, lookup).await }
-
-    pub async fn create_snapshot(&self, disk: &Identity, disk_owner: Option<Uuid>, owner: Uuid) -> Result<Submission, ProviderError> {
-        self.0.create_snapshot(&self.recorded(disk, disk_owner).await?, owner).await
-    }
-
-    pub async fn delete_snapshot(&self, disk: Option<&Identity>, snapshot: &Observation<()>, request: Uuid) -> Result<Submission, ProviderError> {
-        let current = self.read_snapshot(disk, Lookup::Id(&snapshot.identity.id)).await?;
-        remove(snapshot, self.provider(), current, async |found| self.0.delete_snapshot(&found, request).await).await
-    }
-
-    async fn recorded(&self, disk: &Identity, owner: Option<Uuid>) -> Result<Observation<Disk>, ProviderError> {
-        recorded(self.provider(), self.read(Lookup::Id(&disk.id)).await?, (&disk.id, &disk.immutable), owner)
-    }
-
-    fn refused(&self, disk: &Identity, reason: &'static str) -> ProviderError { ProviderError::configuration(self.provider(), &disk.id, reason) }
+    fn compare(_: &Observation<Self>, _: &!, _: Provider) -> Standing { Standing::Settled }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-fn gibibytes(provider: Provider, bytes: NonZero<u64>) -> Result<NonZero<u32>, ProviderError> {
-    let size = bytes.get().div_ceil(GIBIBYTE.get());
-    u32::try_from(size).ok().and_then(NonZero::new).ok_or_else(|| ProviderError::sdk(provider, "represent the disk size in GiB")(size.to_string()))
+pub(crate) fn gibibytes<Count>(provider: Provider, bytes: NonZero<u64>) -> Result<Count, ProviderError>
+where Count: TryFrom<u64, Error: Into<Box<dyn core::error::Error + Send + Sync>>> {
+    bytes.get().div_ceil(GIB).try_into().map_err(ProviderError::sdk(provider, "represent the disk size in GiB"))
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
+pub(crate) async fn check_exclusive(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>, disposition: Option<DiskDisposition>) -> Result<(), ProviderError> {
+    let deleted = machine.observed.disks.iter().filter(|disk| disposition.map_or(disk.retention, |disposition| disposition.for_disk(disk)) == DiskRetention::Delete);
+    let checks = deleted.filter_map(|disk| Some((disk.id.as_deref()?, disk.boot))).map(async |(id, boot)| {
+        let is_exclusive = disks.read(Lookup::Id(id)).await?.is_some_and(|disk| {
+            (disk.owner == machine.owner || boot && disk.owner.is_none()) && disk.observed.attached.iter().all(|held| is_same(disks.provider(), &held.machine, &machine.identity.id))
+        });
+        is_exclusive.ok_or_else(|| disks.provider().refuse(id, Refusal::Foreign))
+    });
+    join_all(checks).await.into_iter().collect()
 }

@@ -1,42 +1,68 @@
+use core::future::ready;
+
 use async_trait::async_trait;
 use azure_core::http::Method;
 use azure_core::http::poller::PollerStatus;
+use bytesize::ByteSize;
+use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission};
+use zirbana_accounts::azure::{Resource, Subscription};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, ProviderError, Refusal, Replay, Submission, Supplier};
 
-use super::ImageProvider;
-use crate::machines::Instance;
-use crate::machines::azure::{InstanceView, ResourceGroup, ResourceType, refused, tagged_owner};
+use super::Image;
+use crate::machines::Machine;
+use crate::machines::azure::{IMAGES, InstanceView, PROVIDER, instance_view};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Image {
+struct ManagedImage {
     provisioning_state: Option<PollerStatus>,
+    storage_profile: Option<StorageProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageProfile {
+    os_disk: Option<BootDisk>,
+}
+
+#[derive(Deserialize)]
+struct BootDisk {
+    #[serde(rename = "diskSizeGB")]
+    size: Option<u64>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl ImageProvider for ResourceGroup {
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
-        let found = self.find::<Image>(ResourceType::IMAGES, lookup).await?;
-        Ok(found.map(|(id, native)| {
-            let ready = native.properties.as_ref().is_some_and(|image| image.provisioning_state == Some(PollerStatus::Succeeded));
-            let owner = tagged_owner(&native);
-            Observation { revision: native.etag, ..Observation::new(id.clone(), id, owner, ready, ()) }
-        }))
-    }
+impl Supplier<Image> for Subscription {
+    fn list(&self) -> Discovery<'_, Image> { self.list::<ManagedImage>(IMAGES).and_then(|native| ready(observe(native))).boxed() }
 
-    async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Image>>, ProviderError> { self.find::<ManagedImage>(IMAGES, lookup, None).await?.map(observe).transpose() }
+
+    fn replay(&self) -> Replay { Replay::Name }
+
+    async fn create(&self, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = &machine.identity.id;
-        let view = self.virtual_machine(Lookup::Id(id)).await?.and_then(|found| found.observed.1.properties?.instance_view).filter(InstanceView::is_generalized);
-        let view = view.ok_or_else(|| refused(id, "an image is captured from a stopped and generalized virtual machine"))?;
-        self.create_resource(ResourceType::IMAGES, owner, &json!({ "properties": { "sourceVirtualMachine": { "id": id }, "hyperVGeneration": view.hyper_v_generation } })).await
+        let view = instance_view(self, id).await?.filter(InstanceView::is_generalized);
+        let view = view.ok_or_else(|| PROVIDER.refuse(id, Refusal::State("an image is captured from a stopped and generalized virtual machine")))?;
+        let body = json!({ "properties": { "sourceVirtualMachine": { "id": id }, "hyperVGeneration": view.hyper_v_generation } });
+        self.create(IMAGES, &Lookup::Owner(owner).name("resource"), owner, body).await
     }
 
-    async fn delete(&self, image: &Observation<()>, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.change(ResourceType::IMAGES, Method::Delete, image, request, None).await }
+    async fn mark(&self, found: &Observation<Image>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.mark(IMAGES, &found.identity.id, owner).await }
+
+    async fn delete(&self, found: &Observation<Image>, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.change(IMAGES, Method::Delete, found, request, None).await }
+}
+
+fn observe(native: Resource<ManagedImage>) -> Result<Observation<Image>, ProviderError> {
+    native.observe(|native, image| {
+        let size = image.storage_profile.as_ref().and_then(|storage| storage.os_disk.as_ref()?.size);
+        let observed = Image { architecture: None, minimum_disk_bytes: size.map(|size| ByteSize::gib(size).as_u64()), created_at: None };
+        Some((native.id.clone()?, image.provisioning_state.clone(), observed))
+    })
 }

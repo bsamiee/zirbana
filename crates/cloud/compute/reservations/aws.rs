@@ -1,20 +1,19 @@
+use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{CapacityReservationInstancePlatform, CapacityReservationState, CapacityReservationTenancy, CapacityReservationType, Filter, InstanceMatchCriteria};
 use jiff::Timestamp;
-use zirbana_accounts::ProviderError;
-use zirbana_accounts::aws::read_error;
+use zirbana_accounts::aws::{Account, read_error};
+use zirbana_accounts::{ProviderError, Scope};
 
 use super::Reservation;
-use crate::machines::aws::Machines;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn read(machines: &Machines, observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
-    let rows = machines
-        .region
-        .client
+pub(crate) async fn read(account: &Account, size: &str, observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
+    let selected = account.location().zone.as_deref();
+    let rows = Client::new(account.config())
         .describe_capacity_reservations()
         .filters(Filter::builder().name("state").values(CapacityReservationState::Active.as_str()).build())
-        .filters(Filter::builder().name("instance-type").values(&machines.instance_type).build())
+        .filters(Filter::builder().name("instance-type").values(size).build())
         .into_paginator()
         .items()
         .send()
@@ -33,8 +32,8 @@ pub(crate) async fn read(machines: &Machines, observed: Timestamp) -> Result<Vec
                 && row.instance_match_criteria() == Some(&InstanceMatchCriteria::Open)
                 && row.placement_group_arn().is_none()
                 && row.outpost_arn().is_none()
-                && machines.region.zone.as_deref().is_none_or(|wanted| row.availability_zone() == Some(wanted) || row.availability_zone_id() == Some(wanted))
-                && row.instance_type() == Some(machines.instance_type.as_str());
+                && selected.is_none_or(|wanted| row.availability_zone() == Some(wanted) || row.availability_zone_id() == Some(wanted))
+                && row.instance_type() == Some(size);
             applicable.then_some(())?;
             Some(Reservation {
                 id: row.capacity_reservation_id()?.to_owned(),

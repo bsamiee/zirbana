@@ -2,6 +2,7 @@ use core::iter;
 use core::ops::Range;
 
 use async_trait::async_trait;
+use futures::future::{join_all, join3};
 use jiff::civil::Date;
 use jiff::{Timestamp, ToSpan};
 use rust_decimal::Decimal;
@@ -11,40 +12,13 @@ use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts::http::{gather, pages, parse};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Balance, BillingProvider, Charge, Statement};
+use super::{Balance, Billing, Charge, Statement};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct BillingAccount {
-    pub client: Client,
-}
-
-#[async_trait]
-impl BillingProvider for BillingAccount {
-    fn provider(&self) -> Provider { PROVIDER }
-
-    async fn read(&self, period: Range<Date>) -> Result<Statement, ProviderError> {
-        let client = &self.client;
-        let (account, balance, (charges, warnings)) = futures::future::join3(client.account(), balances(client), usage(client, &period)).await;
-        let team = account.map(|account| account.team().map(str::to_owned));
-        let unknown = match &team {
-            Ok(Some(_)) => None,
-            Ok(None) => Some("DigitalOcean did not report the billing team".to_owned()),
-            Err(error) => Some(error.to_string()),
-        };
-        let warnings = warnings.into_iter().chain(unknown).chain(balance.as_ref().err().map(ToString::to_string)).collect();
-        let balances = balance.map_or_default(|held| {
-            let amounts = [("account", held.account_balance), ("month to date", held.month_to_date_balance), ("usage", held.month_to_date_usage)];
-            amounts.into_iter().filter_map(|(name, amount)| Some(Balance { name, amount: amount?, reported: held.generated_at })).collect()
-        });
-        Ok(Statement { balances, ..Statement::new(PROVIDER, team.ok().flatten(), period, (charges, warnings)) })
-    }
-}
 
 #[derive(Deserialize)]
 struct Balances {
@@ -75,44 +49,49 @@ struct Insight {
 impl Insight {
     fn charge(self) -> Result<Charge, String> {
         let period_start = self.start_date.ok_or_else(|| "A billing insight omitted the usage date".to_owned())?;
+        let billed_cost = self.total_amount.ok_or_else(|| format!("The {period_start} billing insight omitted the amount"))?;
         Ok(Charge {
-            period_start,
-            billed_cost: self.total_amount.ok_or_else(|| format!("The {period_start} billing insight omitted the amount"))?,
-            billing_currency: "USD".to_owned(),
-            service_name: None,
             region_id: self.region,
             sku_id: self.sku,
-            resource_id: None,
             resource_group: self.group_description.filter(|group| !group.is_empty()),
             sub_account_id: self.usage_team_urn,
             description: self.description,
             estimated: true,
+            ..Charge::new(period_start, billed_cost, "USD".to_owned())
         })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn balances(client: &Client) -> Result<Balances, ProviderError> { client.get(["customers", "my", "balance"], &[]).await }
-
-async fn usage(client: &Client, period: &Range<Date>) -> (Vec<Charge>, Vec<String>) {
-    let window = |start: Date| start..start.saturating_add(31.days()).min(period.end);
-    let windows = iter::successors((!period.is_empty()).then(|| window(period.start)), |dates| (dates.end < period.end).then(|| window(dates.end)));
-    let (mut charges, mut warnings) = (Vec::new(), Vec::new());
-    for dates in windows {
-        let (rows, failures) = insights(client, dates).await;
-        charges.extend(rows);
-        warnings.extend(failures);
+#[async_trait]
+impl Billing for Client {
+    async fn statement(&self, period: Range<Date>, _: Timestamp) -> Result<Statement, ProviderError> {
+        let window = |start: Date| start..start.saturating_add(31.days()).min(period.end);
+        let windows = iter::successors((!period.is_empty()).then(|| window(period.start)), |dates| (dates.end < period.end).then(|| window(dates.end)));
+        let usage = join_all(windows.map(|dates| insights(self, dates)));
+        let (account, balance, usage) = join3(self.account(), self.get::<Balances>(["customers", "my", "balance"], &[]), usage).await;
+        let team = account.map(|account| account.team().map(str::to_owned));
+        let unknown = match &team {
+            Ok(Some(_)) => None,
+            Ok(None) => Some("DigitalOcean did not report the billing team".to_owned()),
+            Err(error) => Some(error.to_string()),
+        };
+        let warnings = unknown.into_iter().chain(balance.as_ref().err().map(ToString::to_string)).map(Err);
+        let balances = balance.map_or_default(|held| {
+            let amounts = [("account", held.account_balance), ("month to date", held.month_to_date_balance), ("usage", held.month_to_date_usage)];
+            amounts.into_iter().filter_map(|(name, amount)| Some(Balance { name, amount: amount?, reported: held.generated_at })).collect()
+        });
+        Ok(Statement { balances, ..Statement::new(PROVIDER, team.ok().flatten(), period, usage.into_iter().flatten().chain(warnings)) })
     }
-    (charges, warnings)
 }
 
-async fn insights(client: &Client, window: Range<Date>) -> (Vec<Charge>, Vec<String>) {
+async fn insights(client: &Client, window: Range<Date>) -> Vec<Result<Charge, String>> {
     let start = window.start.to_string();
     let last = window.end.yesterday().unwrap_or(window.start).to_string();
-    let listing = pages(PROVIDER, 1_u64, |page| read_page(client, &start, &last, page));
-    let (charges, warnings) = gather(listing).await;
-    (charges.into_iter().filter(move |charge| window.contains(&charge.period_start)).collect(), warnings)
+    let (read, failure) = gather(pages(PROVIDER, 1_u64, |page| read_page(client, &start, &last, page))).await;
+    let within = |row: &Result<Charge, String>| row.as_ref().map_or(true, |charge| window.contains(&charge.period_start));
+    read.into_iter().flatten().filter(within).chain(failure.map(|error| Err(error.to_string()))).collect()
 }
 
 async fn read_page(client: &Client, start: &str, last: &str, page: u64) -> Result<(Vec<Result<Charge, String>>, Result<Option<u64>, ProviderError>), ProviderError> {

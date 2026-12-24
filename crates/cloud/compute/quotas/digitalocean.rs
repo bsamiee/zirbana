@@ -7,12 +7,6 @@ use super::{Quota, QuotaScope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct Limits {
-    #[serde(rename = "resource_limits")]
-    resources: Vec<Limit>,
-}
-
 #[serde_as]
 #[derive(Deserialize)]
 struct Limit {
@@ -35,7 +29,7 @@ struct Total {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn read(client: &Client, team: Option<&str>, kind: &str, resource: &str) -> (Option<Quota>, Vec<String>) {
-    let limits = client.list(["account", "resource_limits"], [("resources", resource)], |page: Limits| page.resources);
+    let limits = client.list::<Limit>(["account", "resource_limits"], [("resources", resource)]);
     let query = [("type", kind), ("per_page", "1")];
     let (limits, droplets) = future::join(limits, client.get::<Count>(["droplets"], &query)).await;
     let limit = limits.as_ref().ok().into_iter().flatten().find(|row| row.resource == resource).map(|row| row.maximum);
@@ -47,6 +41,13 @@ pub(crate) async fn read(client: &Client, team: Option<&str>, kind: &str, resour
         (Some(_), Some(_)) => None,
     };
     let unknown = team.is_none().then(|| format!("DigitalOcean did not identify the account that owns {resource}"));
-    let quota = team.zip(limit).zip(used).map(|((team, limit), used)| Quota { scope: QuotaScope { account: team.to_owned(), region: None }, name: resource.to_owned(), used, limit, required: 1 });
+    let quota = team.zip(limit).zip(used).map(|((team, limit), used)| Quota {
+        scope: QuotaScope { account: team.to_owned(), region: None },
+        name: resource.to_owned(),
+        used,
+        limit,
+        required: 1,
+        observed: None,
+    });
     (quota, [limits.err(), droplets.err()].into_iter().flatten().map(|error| error.to_string()).chain(partial).chain(unknown).collect())
 }

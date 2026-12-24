@@ -5,28 +5,27 @@ use google_cloud_compute_v1::client::Reservations;
 use google_cloud_compute_v1::model::machine_type::Accelerators;
 use google_cloud_compute_v1::model::reservation;
 use jiff::Timestamp;
-use zirbana_accounts::google::items;
+use zirbana_accounts::google::{Project, items};
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::Reservation;
-use crate::machines::google::Zone;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn read(zone: &Zone, machine_type: &str, expected_accelerators: &[Accelerators], observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
+pub(crate) async fn read(project: &Project, zone: &str, machine_type: &str, expected_accelerators: &[Accelerators], observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
     let Some(expected) = accelerator_counts(expected_accelerators.iter().map(|unit| (unit.guest_accelerator_type.as_deref(), unit.guest_accelerator_count))) else {
         return Ok(Vec::new());
     };
     let provider = Provider::Google;
-    let reservations = zone.client.open(async |credentials| Reservations::builder().with_credentials(credentials).build().await).await?;
-    let rows = items(reservations.list().set_project(&zone.project).set_zone(&zone.name).by_item())
+    let reservations = project.client.open(Reservations::builder()).await?;
+    let rows = items(reservations.list().set_project(&project.id).set_zone(zone).by_item())
         .try_collect::<Vec<_>>()
         .await
         .map_err(ProviderError::sdk(provider, "observe available Compute Engine reservation slots"))?;
     Ok(rows
         .into_iter()
         .filter_map(|row| {
-            let matched_zone = row.zone.as_deref()?.rsplit('/').next()? == zone.name;
+            let matched_zone = row.zone.as_deref()?.rsplit('/').next()? == zone;
             let held = row.specific_reservation?;
             let configuration = held.instance_properties?;
             let applicable = row.status == Some(reservation::Status::Ready)
@@ -41,8 +40,8 @@ pub(crate) async fn read(zone: &Zone, machine_type: &str, expected_accelerators:
             applicable.then_some(())?;
             Some(Reservation {
                 id: row.name?,
-                account: zone.project.clone(),
-                zone: zone.name.clone(),
+                account: project.id.clone(),
+                zone: zone.to_owned(),
                 available: u32::try_from(held.assured_count?).ok()?.saturating_sub(u32::try_from(held.in_use_count?).ok()?),
                 observed,
             })

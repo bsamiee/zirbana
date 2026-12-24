@@ -20,9 +20,10 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use zirbana_accounts::google::{Client, Credential};
 use zirbana_accounts::{Provider, ProviderError};
-use zirbana_compute::machines::{Machines, google};
-use zirbana_compute::offers::{Availability, Charge, Location, LocationKind, Offer, Period, Price, PriceScope};
+use zirbana_compute::machines::Size;
+use zirbana_compute::offers::{Availability, Catalog, Location, LocationKind, Offer};
 use zirbana_costs::prices::google::Skus;
+use zirbana_costs::prices::{Charge, Period, Price, PriceScope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -158,18 +159,18 @@ async fn client(shapes: impl IntoIterator<Item = Shape>, skus: ListSkusResponse)
     let cloud = Arc::new(Cloud { machines, skus });
     let key = json!({ "client_email": "", "private_key_id": "", "private_key": "", "project_id": PROJECT });
     let client = Client::connect(Credential::ServiceAccount(&key.to_string()))?;
-    drop(client.open(async |_| Ok(MachineTypes::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
-    drop(client.open(async |_| Ok(Zones::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
-    drop(client.open(async |_| Ok(Projects::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
-    drop(client.open(async |_| Ok(Regions::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
-    drop(client.open(async |_| Ok(Reservations::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
-    drop(client.open(async |_| Ok(CloudCatalog::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
+    drop(client.cached("", async || Ok(MachineTypes::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
+    drop(client.cached("", async || Ok(Zones::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
+    drop(client.cached("", async || Ok(Projects::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
+    drop(client.cached("", async || Ok(Regions::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
+    drop(client.cached("", async || Ok(Reservations::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
+    drop(client.cached("", async || Ok(CloudCatalog::from_stub::<Cloud>(Arc::clone(&cloud)))).await?);
     Ok(client)
 }
 
 async fn quote(client: &Client, shape: Shape, zone: &str) -> Result<Offer, Box<dyn Error>> {
-    let zone = google::Zone { client: client.clone(), project: PROJECT.to_owned(), name: zone.to_owned() };
-    Ok(Machines::from(google::Machines { zone, machine_type: shape.name.to_owned(), launch: None }).offer("2026-12-23T00:00:00Z".parse::<Timestamp>()?).await?)
+    let project = zirbana_accounts::google::Project { client: client.clone(), id: PROJECT.to_owned(), location: zirbana_accounts::Location { region: None, zone: Some(zone.to_owned()) } };
+    Ok(project.offer(&Size::Named(shape.name.to_owned()), "2026-12-23T00:00:00Z".parse::<Timestamp>()?).await?)
 }
 
 async fn quote_in_both_orders(shape: Shape, meters: impl IntoIterator<Item = Meter>) -> Result<Offer, Box<dyn Error>> {
@@ -262,7 +263,7 @@ async fn regional_catalogs_keep_every_tier_and_report_decode_errors_in_scope() -
     let catalog = Skus { client: client([], catalog([regional, UNPRICED_M2_RAM])?).await? };
     let listed = catalog.list(COMPUTE_ENGINE, Some(TURIN.1), "USD").await?;
     assert_matches!(listed.as_slice(), [sku] if sku.regions.iter().map(String::as_str).collect::<BTreeSet<_>>() == BTreeSet::from([BELGIUM.1, TURIN.1]), "{regional:?}");
-    let rates = listed.iter().flat_map(|sku| &sku.prices).flat_map(|price| &price.tiers).map(|tier| (tier.usage_start, tier.unit_price, tier.currency.as_str()));
+    let rates = listed.iter().flat_map(|sku| &sku.rates).flat_map(|rate| &rate.tiers).map(|tier| (tier.usage_start, tier.unit_price, tier.currency.as_str()));
     assert_eq!(rates.collect::<Vec<_>>(), [(20.into(), Decimal::new(4, 2), "USD"), (100.into(), Decimal::new(2, 2), "USD")], "{regional:?}");
     let strict = catalog.list(COMPUTE_ENGINE, Some(BELGIUM.1), "USD").await;
     assert_matches!(strict, Err(ProviderError::Sdk { provider: Provider::Google, source, .. }) if source.to_string().contains(UNPRICED), "{UNPRICED_M2_RAM:?}");

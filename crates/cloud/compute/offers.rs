@@ -1,13 +1,16 @@
 use core::fmt;
-use core::time::Duration;
 use std::collections::BTreeSet;
 
+use async_trait::async_trait;
 use bytesize::ByteSize;
-use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use zirbana_accounts::Provider;
+use futures::stream::BoxStream;
+use jiff::Timestamp;
+use serde::Serialize;
+use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
+use zirbana_costs::prices::Price;
 
 use crate::hardware::Hardware;
+use crate::machines::Size;
 use crate::quotas::Quota;
 use crate::reservations::Reservation;
 
@@ -28,6 +31,21 @@ pub(crate) mod incus;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[async_trait]
+pub trait Catalog: Scope {
+    fn offers(&self, at: Timestamp) -> BoxStream<'_, Result<Offer, ProviderError>>;
+
+    async fn offer(&self, size: &Size, at: Timestamp) -> Result<Offer, ProviderError>;
+
+    async fn quotas(&self, size: &Size, at: Timestamp) -> Result<(Vec<Quota>, Vec<String>), ProviderError>;
+
+    async fn reservations(&self, _: &Size, _: Timestamp) -> Result<Vec<Reservation>, ProviderError> { Ok(Vec::new()) }
+
+    async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
+        Err(self.provider().refuse(kind.unwrap_or("a disk"), Refusal::Unsupported("the provider's catalog has no rate per GiB")))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
@@ -37,9 +55,6 @@ pub struct Offer {
     pub hardware: Hardware,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_tier_eligible: Option<bool>,
-    pub quotas: Vec<Quota>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub reservations: Vec<Reservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_resources: Option<HostResources>,
     pub storage: Option<Storage>,
@@ -58,8 +73,6 @@ impl Offer {
             name,
             hardware: Hardware::default(),
             free_tier_eligible: None,
-            quotas: Vec::new(),
-            reservations: Vec::new(),
             host_resources: None,
             storage: None,
             locations: BTreeSet::new(),
@@ -79,8 +92,6 @@ impl fmt::Display for Offer {
         if self.free_tier_eligible == Some(true) {
             formatter.write_str(", eligible SKU for the free tier")?;
         }
-        self.quotas.iter().try_for_each(|quota| write!(formatter, ", {} ({}) {}/{} in use, {} required", quota.name, quota.scope, quota.used, quota.limit, quota.required))?;
-        self.reservations.iter().try_for_each(|held| write!(formatter, ", reservation {} ({}) has {} available in {} at {}", held.id, held.account, held.available, held.zone, held.observed))?;
         self.host_resources.iter().try_for_each(|host| {
             write!(formatter, ", responding host {} has {} CPU threads", host.architecture, host.cpu_threads)?;
             host.gpus.iter().try_for_each(|gpus| write!(formatter, ", {gpus} GPUs"))?;
@@ -162,86 +173,5 @@ pub struct HostResources {
     pub gpus: Option<u32>,
     pub memory_bytes: u64,
     pub used_memory_bytes: u64,
-    pub observed: jiff::Timestamp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Price {
-    pub product: String,
-    pub scope: PriceScope,
-    pub currency: String,
-    pub amount: Decimal,
-    pub charge: Charge,
-    pub period: Period,
-    pub count: u32,
-    pub first_amount: Option<Decimal>,
-}
-
-impl Price {
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    const fn public(product: String, currency: String, amount: Decimal, charge: Charge, period: Period) -> Self {
-        Self { product, scope: PriceScope::Public, currency, amount, charge, period, count: 1, first_amount: None }
-    }
-
-    #[must_use]
-    pub fn unit_rate(&self) -> Option<Decimal> {
-        let seconds = match (self.charge, self.period) {
-            (Charge::Usage, Period::Second) => Duration::from_secs(1),
-            (Charge::Usage, Period::Hour) => Duration::from_hours(1),
-            (Charge::Usage, Period::Day) => Duration::from_hours(24),
-            (Charge::Usage, Period::Week) => Duration::from_hours(7 * 24),
-            _ => return None,
-        };
-        self.amount.checked_div(Decimal::from(self.count) * Decimal::from(seconds.as_secs()))
-    }
-}
-
-impl fmt::Display for Price {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { product, scope, currency, amount, charge, period, count, first_amount } = self;
-        write!(f, "{product} {scope} {amount} {currency} {charge}")?;
-        match (period, count) {
-            (Period::Once, _) => write!(f, " {period}"),
-            (_, 1) => write!(f, " per {period}"),
-            _ => write!(f, " per {count} {period}s"),
-        }?;
-        first_amount.iter().try_for_each(|first_amount| write!(f, " ({first_amount} {currency} for the first term)"))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
-pub enum Period {
-    Second,
-    Hour,
-    Day,
-    Week,
-    Month,
-    Year,
-    #[serde(rename = "none")]
-    #[display("one-time")]
-    Once,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
-pub enum Charge {
-    #[display("usage rate")]
-    Usage,
-    #[display("cap")]
-    Cap,
-    #[display("prepaid")]
-    Prepaid,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-pub enum PriceScope {
-    #[serde(rename = "public-catalog")]
-    #[display("public catalog")]
-    Public,
-    #[serde(rename = "account-catalog")]
-    #[display("account catalog")]
-    Account,
+    pub observed: Timestamp,
 }

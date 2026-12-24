@@ -7,16 +7,46 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
+use serde::Serialize;
 use zirbana_accounts::google::{Client, items};
 use zirbana_accounts::{Provider, ProviderError};
-
-use super::{Price, Sku, Tier};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const GLOBAL: &str = "global";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sku {
+    pub name: String,
+    pub id: String,
+    pub description: String,
+    pub family: Option<String>,
+    pub group: Option<String>,
+    pub usage: Option<String>,
+    pub regions: Vec<String>,
+    pub rates: Vec<Rate>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rate {
+    pub effective: Timestamp,
+    pub unit: String,
+    pub base_unit: String,
+    pub base_units_per_unit: Option<Decimal>,
+    pub tiers: Vec<Tier>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tier {
+    pub usage_start: Decimal,
+    pub unit_price: Decimal,
+    pub currency: String,
+}
 
 #[derive(Debug)]
 pub struct CatalogEntry {
@@ -45,7 +75,7 @@ impl Skus {
         region: Option<&'region str>,
         currency: &str,
     ) -> Result<impl Stream<Item = Result<CatalogEntry, ProviderError>> + Send + use<'region>, ProviderError> {
-        let catalog = self.client.open(async |credentials| CloudCatalog::builder().with_credentials(credentials).build().await).await?;
+        let catalog = self.client.open(CloudCatalog::builder()).await?;
         let parent = if service.starts_with("services/") { service.to_owned() } else { format!("services/{service}") };
         Ok(items(catalog.list_skus().set_parent(parent).set_currency_code(currency).by_item())
             .map_err(ProviderError::sdk(Provider::Google, "read the Cloud Billing catalog"))
@@ -64,15 +94,15 @@ fn decode(sku: google_cloud_billing_v1::model::Sku) -> CatalogEntry {
         Some(geo) => sku.service_regions.into_iter().chain(geo.regions).unique().collect(),
         None => sku.service_regions,
     };
-    let prices = sku.pricing_info.into_iter().map(|item| price(item, &sku.description, &sku.sku_id)).collect::<Result<_, _>>();
-    let (prices, price_error) = match prices {
-        Ok(prices) => (prices, None),
+    let rates = sku.pricing_info.into_iter().map(|item| rate(item, &sku.description, &sku.sku_id)).collect::<Result<_, _>>();
+    let (rates, price_error) = match rates {
+        Ok(rates) => (rates, None),
         Err(error) => (Vec::new(), Some(Box::new(error))),
     };
-    CatalogEntry { sku: Sku { name: sku.name, id: sku.sku_id, description: sku.description, family, group, usage, regions, prices }, price_error }
+    CatalogEntry { sku: Sku { name: sku.name, id: sku.sku_id, description: sku.description, family, group, usage, regions, rates }, price_error }
 }
 
-fn price(item: PricingInfo, description: &str, id: &str) -> Result<Price, ProviderError> {
+fn rate(item: PricingInfo, description: &str, id: &str) -> Result<Rate, ProviderError> {
     let invalid = |reason: &str| ProviderError::sdk(Provider::Google, "decode the Cloud Billing price")(format!("{description} ({id}): {reason}"));
     let time = item.effective_time.ok_or_else(|| invalid("missing effective time"))?;
     let effective = Timestamp::new(time.seconds(), time.nanos()).map_err(|error| invalid(&error.to_string()))?;
@@ -88,7 +118,7 @@ fn price(item: PricingInfo, description: &str, id: &str) -> Result<Price, Provid
             Ok(Tier { usage_start, unit_price, currency: money.currency_code })
         })
         .collect::<Result<_, ProviderError>>()?;
-    Ok(Price {
+    Ok(Rate {
         effective,
         unit: expression.usage_unit,
         base_unit: expression.base_unit,

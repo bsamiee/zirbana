@@ -11,7 +11,7 @@ use google_cloud_monitoring_v3::model::list_time_series_request::TimeSeriesView;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::prelude::ToPrimitive;
-use zirbana_accounts::google::{Client, items};
+use zirbana_accounts::google::{Client, Project, items};
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Quota, QuotaScope};
@@ -28,15 +28,16 @@ struct Demand {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn read(client: &Client, project: &model::Project, account: &str, region: &str, machine: &MachineType, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-    let regions = client.open(async |credentials| Regions::builder().with_credentials(credentials).build().await).await?;
+pub(crate) async fn read(scope: &Project, project: &model::Project, region: &str, machine: &MachineType, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
+    let (client, account) = (&scope.client, scope.id.as_str());
+    let regions = client.open(Regions::builder()).await?;
     let response = regions.get().set_project(account).set_region(region).send().await.map_err(ProviderError::sdk(Provider::Google, "read regional quotas"))?;
-    let (everywhere, scope) = (QuotaScope { account: account.to_owned(), region: None }, QuotaScope { account: account.to_owned(), region: Some(region.to_owned()) });
+    let (everywhere, regional) = (QuotaScope { account: account.to_owned(), region: None }, QuotaScope { account: account.to_owned(), region: Some(region.to_owned()) });
     let demands = demands(machine)?;
     let total = demands.iter().map(|demand| demand.count).sum();
     let all_regions = if machine.accelerators.is_empty() { "CPUS_ALL_REGIONS" } else { "GPUS_ALL_REGIONS" };
-    let standing = recorded(&project.quotas, all_regions, &everywhere, total).into_iter().chain(recorded(&response.quotas, "INSTANCES", &scope, 1));
-    let pooled = future::join_all(demands.into_iter().map(async |demand| match recorded(&response.quotas, &demand.pool, &scope, demand.count) {
+    let standing = recorded(&project.quotas, all_regions, &everywhere, total).into_iter().chain(recorded(&response.quotas, "INSTANCES", &regional, 1));
+    let pooled = future::join_all(demands.into_iter().map(async |demand| match recorded(&response.quotas, &demand.pool, &regional, demand.count) {
         Some(quota) => quota,
         None => family_quota(client, account, region, demand, at).await,
     }))
@@ -74,7 +75,7 @@ fn recorded(rows: &[model::Quota], name: &str, scope: &QuotaScope, required: u64
     let used = row.usage.and_then(|usage| usage.ceil().to_u64());
     let limit = row.limit.and_then(|limit| limit.to_u64());
     Some(match (used, limit) {
-        (Some(used), Some(limit)) => Ok(Quota { scope: scope.clone(), name: name.to_owned(), used, limit, required }),
+        (Some(used), Some(limit)) => Ok(Quota { scope: scope.clone(), name: name.to_owned(), used, limit, required, observed: None }),
         (used, limit) => {
             let evidence = match (used, limit) {
                 (Some(used), _) => format!("usage is {used}, limit unreported"),
@@ -89,7 +90,7 @@ fn recorded(rows: &[model::Quota], name: &str, scope: &QuotaScope, required: u64
 async fn family_quota(client: &Client, project: &str, region: &str, demand: Demand, at: Timestamp) -> Result<Quota, ProviderError> {
     let Demand { metric, dimension, family: name, count: required, .. } = demand;
     let provider = Provider::Google;
-    let metrics = client.open(async |credentials| MetricService::builder().with_credentials(credentials).build().await).await?;
+    let metrics = client.open(MetricService::builder()).await?;
     let start = at - SignedDuration::from_secs(60 * 20);
     let timestamp = |time: Timestamp| google_cloud_wkt::Timestamp::new(time.as_second(), time.subsec_nanosecond()).map_err(ProviderError::sdk(provider, "convert the quota sample time"));
     let interval = TimeInterval::new().set_start_time(timestamp(start)?).set_end_time(timestamp(at)?);
@@ -133,7 +134,7 @@ async fn family_quota(client: &Client, project: &str, region: &str, demand: Dema
         (limit_name == usage_name).then_some((limit_name, *limit, *used))
     });
     if let Some((limit_name, limit, used)) = matched {
-        return Ok(Quota { scope, name: format!("{metric}/{name}/{limit_name}"), used, limit, required });
+        return Ok(Quota { scope, name: format!("{metric}/{name}/{limit_name}"), used, limit, required, observed: Some(at) });
     }
     let describe = |values: Result<BTreeMap<String, u64>, ProviderError>| match values {
         Ok(values) if values.is_empty() => "no recent observation".to_owned(),

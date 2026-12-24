@@ -1,3 +1,5 @@
+use core::fmt;
+
 use serde::Serialize;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -16,4 +18,10 @@ pub struct Reservation {
     pub zone: String,
     pub available: u32,
     pub observed: jiff::Timestamp,
+}
+
+impl fmt::Display for Reservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "reservation {} ({}) has {} available in {} at {}", self.id, self.account, self.available, self.zone, self.observed)
+    }
 }

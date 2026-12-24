@@ -1,17 +1,20 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use itertools::Itertools;
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
+use jiff::Timestamp;
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Lookup, Observation, Operation, ProviderError, Submission};
+use zirbana_accounts::incus::Project;
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission, Supplier};
 
-use super::ImageProvider;
-use crate::machines::incus::{OWNER_KEY, PROVIDER, Project, name_of, owner, refused};
-use crate::machines::{Instance, MachineIdentity, PowerState};
+use super::Image;
+use crate::hardware::architecture;
+use crate::machines::incus::{InstanceSnapshot, PROVIDER};
+use crate::machines::{Machine, PowerState};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,88 +27,104 @@ pub enum ImageSource<'image> {
 
 #[serde_as]
 #[derive(Deserialize)]
-struct Image {
+struct LocalImage {
     fingerprint: String,
     #[serde(rename = "type")]
     kind: String,
+    architecture: Option<String>,
+    created_at: Option<Timestamp>,
     #[serde_as(as = "DefaultOnNull")]
     #[serde(default)]
     properties: BTreeMap<String, String>,
+    #[serde_as(as = "DefaultOnNull")]
+    #[serde(default)]
+    aliases: Vec<Alias>,
     profiles: Option<Vec<String>>,
 }
 
-impl Image {
-    fn describe(self) -> Result<Observation<()>, ProviderError> { Ok(Observation::new(self.fingerprint.clone(), self.fingerprint, owner(&self.properties)?, true, ())) }
+#[derive(Deserialize)]
+struct Alias {
+    name: String,
+}
+
+impl From<LocalImage> for Observation<Image> {
+    fn from(image: LocalImage) -> Self {
+        let owner = Owner::among(image.properties.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+        let name = image.aliases.into_iter().next().map(|alias| alias.name).or_else(|| image.properties.get("description").cloned());
+        let observed = Image { architecture: image.architecture.as_deref().map(architecture), minimum_disk_bytes: None, created_at: image.created_at };
+        Self { name, ..Self::new(image.fingerprint.clone(), image.fingerprint, owner, true, observed) }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl ImageProvider for Project {
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
+impl Supplier<Image> for Project {
+    fn list(&self) -> Discovery<'_, Image> {
+        let listed = async move { self.client.read::<Vec<LocalImage>>(&["images"], &[("recursion", "1")]).await };
+        listed.into_stream().map_ok(|rows| stream::iter(rows.into_iter().map(|image| Ok(image.into())))).try_flatten().boxed()
+    }
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Image>>, ProviderError> {
         match lookup {
-            Lookup::Id(fingerprint) => self.image(fingerprint).await?.map(Image::describe).transpose(),
-            Lookup::Owner(allocation) => {
-                let held = self
-                    .client
-                    .read::<Vec<Image>>(&["images"], &[("recursion", "1")])
-                    .await?
-                    .into_iter()
-                    .filter_map(|image| (owner(&image.properties).ok().flatten() == Some(allocation)).then_some(image));
-                held.at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, allocation))?.map(Image::describe).transpose()
-            }
+            Lookup::Id(fingerprint) => Ok(image(self, fingerprint).await?.map(Observation::from)),
+            Lookup::Owner(_) => lookup.select(PROVIDER, Supplier::<Image>::list(self)).await,
         }
     }
 
-    async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError> {
+    fn replay(&self) -> Replay { Replay::Mark }
+
+    async fn create(&self, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = &machine.identity.id;
-        (machine.observed.power == PowerState::Stopped).ok_or_else(|| refused(id, "an image is captured from a stopped instance"))?;
-        self.publish_image("instance", id, owner).await
+        (machine.observed.power == PowerState::Stopped).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("an image is captured from a stopped instance")))?;
+        publish(self, "instance", id, owner).await
     }
 
-    async fn delete(&self, image: &Observation<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.submit(Method::DELETE, &["images", &image.identity.id], None, None::<&Value>).await
+    async fn mark(&self, found: &Observation<Image>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let body = json!({ "properties": { (Owner::KEY): owner } });
+        self.client.submit(Method::PATCH, &["images", &found.identity.id], None, Some(&body)).await
+    }
+
+    async fn delete(&self, found: &Observation<Image>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.submit(Method::DELETE, &["images", &found.identity.id], None, None::<&Value>).await
     }
 }
 
-impl Project {
-    pub async fn capture_snapshot_image(&self, machine: MachineIdentity<'_>, snapshot: &Identity, allocation: Uuid) -> Result<Submission, ProviderError> {
-        machine.owner.ok_or_else(|| refused(machine.id, "publishing a snapshot requires the machine's recorded owner"))?;
-        self.identified(machine).await?;
-        self.recorded_snapshot(machine, snapshot).await?;
-        self.publish_image("snapshot", &format!("{}/{}", machine.id, snapshot.id), allocation).await
+pub async fn capture_snapshot(project: &Project, snapshot: &Observation<InstanceSnapshot>, owner: Uuid) -> Result<Submission, ProviderError> {
+    let snapshots: &dyn Supplier<InstanceSnapshot> = project;
+    let current = snapshots.read(Lookup::Id(&snapshot.identity.id)).await?.ok_or_else(|| PROVIDER.refuse(&snapshot.identity.id, Refusal::Absent))?;
+    (current.identity == snapshot.identity).ok_or_else(|| PROVIDER.refuse(&snapshot.identity.id, Refusal::Replaced))?;
+    publish(project, "snapshot", &snapshot.identity.id, owner).await
+}
+
+async fn publish(project: &Project, kind: &str, name: &str, owner: Uuid) -> Result<Submission, ProviderError> {
+    let alias = Lookup::Owner(owner).name("image");
+    let body = json!({ "source": { "type": kind, "name": name }, "aliases": [{ "name": alias }], "properties": { (Owner::KEY): owner } });
+    let operation = project.client.submit(Method::POST, &["images"], None, Some(&body)).await?;
+    Ok(Submission { id: None, operation })
+}
+
+pub(crate) async fn launch_source(project: &Project, source: ImageSource<'_>) -> Result<(Value, Option<Vec<String>>), ProviderError> {
+    #[derive(Deserialize)]
+    struct Target {
+        target: String,
     }
 
-    async fn publish_image(&self, kind: &str, name: &str, allocation: Uuid) -> Result<Submission, ProviderError> {
-        let alias = name_of("image", Lookup::Owner(allocation));
-        let body = json!({ "source": { "type": kind, "name": name }, "aliases": [{ "name": alias }], "properties": { (OWNER_KEY): allocation } });
-        let operation = self.client.submit(Method::POST, &["images"], None, Some(&body)).await?;
-        Ok(Submission { id: None, operation })
-    }
-
-    pub(crate) async fn launch_source(&self, source: ImageSource<'_>) -> Result<(Value, Option<Vec<String>>), ProviderError> {
-        #[derive(Deserialize)]
-        struct Alias {
-            target: String,
+    match source {
+        ImageSource::SimpleStreams { server, alias } => Ok((json!({ "type": "image", "alias": alias, "server": server.as_str(), "protocol": "simplestreams", "mode": "pull" }), None)),
+        ImageSource::Local(reference) => {
+            let alias = project.client.find::<Target>(&["images", "aliases", reference], &[]).await?;
+            local(project, alias.as_ref().map_or(reference, |alias| &alias.value.target)).await
         }
-
-        match source {
-            ImageSource::SimpleStreams { server, alias } => Ok((json!({ "type": "image", "alias": alias, "server": server.as_str(), "protocol": "simplestreams", "mode": "pull" }), None)),
-            ImageSource::Local(reference) => {
-                let alias = self.client.find::<Alias>(&["images", "aliases", reference]).await?;
-                self.local_image(alias.as_ref().map_or(reference, |alias| &alias.value.target)).await
-            }
-            ImageSource::Fingerprint(fingerprint) => self.local_image(fingerprint).await,
-        }
+        ImageSource::Fingerprint(fingerprint) => local(project, fingerprint).await,
     }
+}
 
-    async fn local_image(&self, fingerprint: &str) -> Result<(Value, Option<Vec<String>>), ProviderError> {
-        let image = self.image(fingerprint).await?.filter(|image| image.kind == "virtual-machine").ok_or_else(|| refused(fingerprint, "it names no local virtual machine image"))?;
-        Ok((json!({ "type": "image", "fingerprint": image.fingerprint }), image.profiles))
-    }
+async fn local(project: &Project, fingerprint: &str) -> Result<(Value, Option<Vec<String>>), ProviderError> {
+    let image = image(project, fingerprint).await?.filter(|image| image.kind == "virtual-machine").ok_or_else(|| PROVIDER.refuse(fingerprint, "it names no local virtual machine image"))?;
+    Ok((json!({ "type": "image", "fingerprint": image.fingerprint }), image.profiles))
+}
 
-    async fn image(&self, fingerprint: &str) -> Result<Option<Image>, ProviderError> {
-        let found = self.client.find::<Image>(&["images", fingerprint]).await?.map(|found| found.value);
-        found.as_ref().is_none_or(|image| image.fingerprint.starts_with(fingerprint)).then_some(found).ok_or_else(|| refused(fingerprint, "Incus returned another image"))
-    }
+async fn image(project: &Project, fingerprint: &str) -> Result<Option<LocalImage>, ProviderError> {
+    Ok(project.client.find::<LocalImage>(&["images", fingerprint], &[]).await?.map(|found| found.value))
 }

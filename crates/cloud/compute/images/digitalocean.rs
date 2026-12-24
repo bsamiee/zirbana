@@ -1,33 +1,39 @@
 use async_trait::async_trait;
+use bytesize::ByteSize;
+use futures::{StreamExt, TryStreamExt};
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission};
+use zirbana_accounts::digitalocean::Team;
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, ProviderError, Replay, Submission, Supplier};
 
-use super::ImageProvider;
-use crate::disks::digitalocean::{Snapshot, Snapshots};
-use crate::machines::Instance;
-use crate::machines::digitalocean::{Region, unique};
+use super::Image;
+use crate::disks::digitalocean::{Taken, taken};
+use crate::machines::Machine;
+use crate::machines::digitalocean::{PROVIDER, mark};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl ImageProvider for Region {
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
+impl Supplier<Image> for Team {
+    fn list(&self) -> Discovery<'_, Image> { self.client.rows::<Taken>(["snapshots"], [("resource_type", "droplet")]).map_ok(|taken| taken.observe(self, image)).boxed() }
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Image>>, ProviderError> {
         match lookup {
-            Lookup::Id(id) => self.find_snapshot(id, "droplet").await,
-            Lookup::Owner(owner) => {
-                let taken = self.client.list(["snapshots"], [("resource_type", "droplet")], |page: Snapshots| page.snapshots).await?;
-                unique(taken.into_iter().filter(|image| image.name == image_name(owner)), lookup).map(|image| image.map(Snapshot::describe))
-            }
+            Lookup::Id(id) => Ok(taken(self, id, "droplet").await?.map(|taken| taken.observe(self, image))),
+            Lookup::Owner(_) => lookup.select(PROVIDER, self.list()).await,
         }
     }
 
-    async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let operation = self.client.act(["droplets", &machine.identity.id, "actions"], &json!({ "type": "snapshot", "name": image_name(owner) })).await?;
-        Ok(Submission { id: None, operation: Some(operation) })
+    fn replay(&self) -> Replay { Replay::Mark }
+
+    async fn create(&self, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let body = json!({ "type": "snapshot", "name": Lookup::Owner(owner).name("image") });
+        self.client.act(["droplets", &machine.identity.id, "actions"], &body).await.map(|operation| Submission { id: None, operation: Some(operation) })
     }
 
-    async fn delete(&self, image: &Observation<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["snapshots", &image.identity.id]).await.map(|()| None) }
+    async fn mark(&self, found: &Observation<Image>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { mark(self, "image", &found.identity.id, owner).await }
+
+    async fn delete(&self, found: &Observation<Image>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["snapshots", &found.identity.id]).await.map(|()| None) }
 }
 
-fn image_name(owner: Uuid) -> String { format!("image-{}", owner.simple()) }
+fn image(taken: &Taken) -> Image { Image { architecture: None, minimum_disk_bytes: taken.min_disk_size.map(|size| ByteSize::gib(size).as_u64()), created_at: taken.created_at() } }
