@@ -466,12 +466,12 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
             (
                 "/routes",
                 json!([
-                    {"address":{"zone":"zone:example.com","subdomain":"prod-search","fqdn":"prod-search.example.com"},"target":"container:search","subdomain":"search","path":null,
-                     "timeout":null,"zone":null,"visibility":"public","edge":null},
+                    {"address":{"zone":"zone:example.com","subdomain":"prod-search","fqdn":"prod-search.example.com"},"target":"container:search","subdomain":"search",
+                     "visibility":"public"},
                     {"address":{"zone":"zone:example.com","subdomain":"prod-api","fqdn":"prod-api.example.com"},"target":"app:portfolio/process:web","subdomain":"api","path":"/v1",
-                     "timeout":null,"zone":null,"visibility":"public","edge":null},
-                    {"address":{"zone":"zone:example.com","subdomain":"prod","fqdn":"prod.example.com"},"target":"app:portfolio/process:web","subdomain":null,"path":null,
-                     "timeout":null,"zone":null,"visibility":"public","edge":null},
+                     "visibility":"public"},
+                    {"address":{"zone":"zone:example.com","subdomain":"prod","fqdn":"prod.example.com"},"target":"app:portfolio/process:web",
+                     "visibility":"public"},
                 ]),
             ),
             ("/images", json!([busybox, format!("{index}@sha256:{} with the credential of ghcr.io", "9".repeat(64))])),

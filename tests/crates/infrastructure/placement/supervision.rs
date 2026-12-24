@@ -105,7 +105,9 @@ fn container_policy_keeps_start_restart_and_the_resolved_probe(
     #[case] signal: Option<&str>,
 ) -> Result<(), Failure> {
     let Resources { containers, daemons: _, instances: _ } = resolved(&search(fields)?, Os::Linux).map_err(Failure::Resolved)?;
-    let expected = json!({"start":start,"restart":restart,"attempts":attempts.map_or_else(|| json!("unlimited"), |count| json!(count)),"ready":ready,"stop":{"signal":signal,"within":"10s"}});
+    let mut expected = json!({"start":start,"restart":restart,"attempts":attempts.map_or_else(|| json!("unlimited"), |count| json!(count)),"stop":{"within":"10s"}});
+    expected.as_object_mut().into_iter().for_each(|keep| keep.extend((!ready.is_null()).then(|| ("ready".to_owned(), ready.clone()))));
+    expected.pointer_mut("/stop").and_then(Value::as_object_mut).into_iter().for_each(|stop| stop.extend(signal.map(|signal| ("signal".to_owned(), json!(signal)))));
     let got = containers.iter().map(|container| serde_json::to_value(&container.keep)).collect::<Result<Vec<_>, _>>()?;
     assert_eq!(got, [expected], "container fields {fields}");
     Ok(())
