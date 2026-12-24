@@ -102,7 +102,7 @@ impl Docker {
 
     async fn wait_probe(&self, project: &Project, name: &str, container: &str, probe: &Probe) -> Result<(), NEVec<DockerError>> {
         self.acquire_probe(probe).await?;
-        let mut waiting = Waiting { docker: self, project, name, probe, ends: Instant::now() + probe.within, helper: None, last: NotReady::Unprobed };
+        let mut waiting = Waiting { docker: self, project, name, probe, ends: Instant::now() + probe.within, helper: None, last: NotReady::Unprobed, stale: None };
         let outcome = Box::pin(waiting.run(container)).await;
         Validated::from(outcome).map2(Validated::from(waiting.close_helper().await), |(), ()| ()).ok()
     }
@@ -121,6 +121,7 @@ struct Waiting<'spec> {
     ends: Instant,
     helper: Option<Temporary>,
     last: NotReady,
+    stale: Option<String>,
 }
 
 impl Waiting<'_> {
@@ -130,6 +131,7 @@ impl Waiting<'_> {
         let since = Timestamp::now().to_string();
         let first = self.inspect(container).await?;
         let id = id_of(&first)?.to_owned();
+        self.stale = last_check(&first);
         let mut events = pin!(self.events(&id, since).map(StreamExt::fuse));
         let mut restarted = None;
         let ends = self.ends;
@@ -203,22 +205,32 @@ impl Waiting<'_> {
     }
 
     async fn passes(&mut self, id: &str, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
-        let left = self.ends.saturating_duration_since(Instant::now());
-        let within = left.min((self.probe.within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5)));
-        let limit = seconds(within);
-        let Some(Check::Http { port, .. } | Check::Tcp(port)) = &self.probe.check else { return Ok(self.is_healthy(held)) };
-        let Some(address) = self.address(held).await? else { return Ok(false) };
-        let words = match &self.probe.check {
-            Some(Check::Http { path, .. }) => {
-                let url = format!("http://{}{path}", SocketAddr::new(address, port.get()));
-                ["curl", "--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", &limit, &url].map(str::to_owned).to_vec()
-            }
-            _ => ["nc", "-z", "-w", &limit, &address.to_string(), &port.to_string()].map(str::to_owned).to_vec(),
-        };
         let docker = self.docker;
-        let Some(helper) = self.helper(id, left).await? else { return Ok(false) };
+        let left = self.ends.saturating_duration_since(Instant::now());
+        let attempt = left.min((self.probe.within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5)));
+        let limit = seconds(attempt);
+        let (target, words, within) = match &self.probe.check {
+            None => return Ok(self.is_healthy(held)),
+            Some(Check::Command(command)) => {
+                let starting = held.state.as_ref().and_then(|state| state.health.as_ref()?.status) == Some(HealthStatusEnum::STARTING);
+                if starting || last_check(held) != self.stale {
+                    return Ok(self.is_healthy(held));
+                }
+                (Some(id), command.iter().cloned().collect::<Vec<_>>(), left)
+            }
+            Some(Check::Http { port, path }) => {
+                let Some(address) = self.address(held).await? else { return Ok(false) };
+                let url = format!("http://{}{path}", SocketAddr::new(address, port.get()));
+                (self.helper(id, left).await?, ["curl", "--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", &limit, &url].map(str::to_owned).into(), attempt)
+            }
+            Some(Check::Tcp(port)) => {
+                let Some(address) = self.address(held).await? else { return Ok(false) };
+                (self.helper(id, left).await?, ["nc", "-z", "-w", &limit, &address.to_string(), &port.to_string()].map(str::to_owned).into(), attempt)
+            }
+        };
+        let Some(target) = target else { return Ok(false) };
         let config = ExecConfig { cmd: Some(words.clone()), ..ExecConfig::default() };
-        match docker.capture(helper, config, None, Limits { within, bytes: 64 * 1024 }).await {
+        match docker.capture(target, config, None, Limits { within, bytes: 64 * 1024 }).await {
             Ok(answer) if answer.status == 0 => Ok(true),
             Ok(answer) => {
                 let output = String::from_utf8_lossy(&[answer.stderr, answer.stdout].concat()).trim_end().to_owned();
@@ -284,6 +296,8 @@ impl Waiting<'_> {
         }
     }
 }
+
+fn last_check(held: &ContainerInspectResponse) -> Option<String> { held.state.as_ref()?.health.as_ref()?.log.as_ref()?.last()?.start.clone() }
 
 fn process(held: &ContainerInspectResponse) -> String { held.path.as_deref().into_iter().chain(held.args.iter().flatten().map(String::as_str)).join(" ") }
 

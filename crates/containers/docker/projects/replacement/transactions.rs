@@ -118,7 +118,7 @@ impl<'held> Transaction<'held> {
 
     pub(crate) fn addresses(&self) -> impl Iterator<Item = &'held str> { self.records.iter().map(|record| record.address) }
 
-    pub(crate) fn name(&self) -> Option<&'held str> { self.records.first().map(|record| record.name) }
+    pub(crate) fn name(&self) -> Option<&'held str> { self.records.iter().min_by_key(|record| !record.is_candidate()).map(|record| record.name) }
 
     pub(crate) fn superseded(&self, serving: &BTreeSet<String>, retention: Retention, serves: bool) -> Result<Handover, DockerError> {
         let [current, previous] = [true, false].map(|candidate| self.records.iter().any(|record| record.is_candidate() == candidate && record.id.is_some_and(|id| serving.contains(id))));

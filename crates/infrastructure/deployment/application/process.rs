@@ -92,7 +92,7 @@ impl Launcher<'_> {
         process.spec.replaces = self.port_holder(&process.spec, process.reference.app.name());
         let (project, name) = (&process.spec.project, process.spec.name.as_str());
         let plan = Plan::new(project, slice::from_ref(&*process.spec), &[], &self.observed)?;
-        let installs = plan.changes().any(|change| matches!(change, Change::Create(_) | Change::Replace(_)));
+        let installs = plan.changes().any(Change::installs);
         let settled = async {
             let applied = docker.apply_plan(project, plan, BOUND).await?;
             let id = applied.get(&Resource::Container(name.to_owned())).cloned().ok_or_else(|| missing(name))?;
