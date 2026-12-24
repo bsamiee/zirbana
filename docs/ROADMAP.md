@@ -38,7 +38,7 @@ Issue and renew certificates. In `networking/dns` and `networking/certificates`,
 
 Apply network access grants. Derive cloud firewalls and host nftables rules in `networking/virtual-networks` and `hosts/machine`. Preserve operator access during changes. Make ingress, private links, fixed egress and provider charges visible.
 
-Change a busy database safely. In `databases/postgres/schema`, add explicit renames, per-change hazards, resumable backfills and hosted execution. Carry the current `structure.lockTimeout` into the final schema API. Reobserve interrupted DDL and explain incompatible application versions.
+Change a busy database safely. In `databases/postgres/schema`, add explicit renames, hazards approved per object, resumable backfills and a scratch database for hosted servers. Explain incompatible application versions.
 
 Put a recovered database into service. Expose the recovery and name exchange of `databases/postgres` through `deployment/continuity`, `cli/` and `infrastructure/mcp`. Archive key-value stores through the `databases/valkey` snapshot. Add physical backup and WAL archiving to recover to a selected time, and verify recovery against declared targets. Schedule rehearsals and retention locks in `storage/backup`.
 

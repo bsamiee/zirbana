@@ -128,6 +128,7 @@ auth_dbname = postgres
 admin_users = postgres
 pool_mode = transaction
 ignore_startup_parameters = extra_float_digits
+server_login_retry = 1
 %include {LIMITS}
 "
     );

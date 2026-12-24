@@ -51,7 +51,8 @@ impl Server<'_> {
         let Container { docker, .. } = self.container()?;
         let id = self.container()?.image().await?;
         let digests = docker.api().inspect_image(&id, None::<InspectImageOptions>).await.map_err(DockerError::from)?.repo_digests;
-        let captured = self.endpoints.with_session(database, async |connection| {
+        let options = self.endpoints.options(database)?.options([("event_triggers", "off")]);
+        let captured = self.endpoints.opened((self.endpoints.server, options), (self.endpoints.administrator, database), async |connection| {
             let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
             let held = sqlx::query_scalar::<_, Json<Held>>(
                 "SELECT jsonb_build_object('identity', pg_export_snapshot(), 'captured', transaction_timestamp(), 'system', (pg_control_system()).system_identifier, 'bytes', pg_database_size(current_database()))",
@@ -91,7 +92,7 @@ impl Server<'_> {
     pub async fn recover(&self, archive: impl AsyncRead + Unpin + Send + 'static, target: &str) -> Result<VerifiedRestore, PostgresError> {
         let recovering = async |helper: Helper<'_>| {
             let manifest = helper.receive(archive).await?;
-            let provisional = if manifest.inventory.extensions.contains_key("pg_cron") { "contrib_regression".to_owned() } else { format!("recovering {target}") };
+            let provisional = manifest.provisional(target);
             let free = self.container()?.free_bytes().await?;
             let recovered = self.endpoints.with_session(self.endpoints.database, async |connection| {
                 let held = manifest.admit(&mut *connection, (target, &provisional), free).await?;
@@ -111,32 +112,31 @@ impl Server<'_> {
             databases: BTreeSet<String>,
             followers: Vec<String>,
         }
-        let subject = format!("database `{serving}`");
+        let refused = |reason: String| PostgresError::refused(format_args!("database `{serving}`"), reason);
         let maintenance = self.endpoints.database;
-        let exchange = async |connection: &mut sqlx::PgConnection| {
+        let observed = self.endpoints.with_session(maintenance, async |connection| {
             let held = sqlx::query_scalar::<_, Json<Held>>(
                 "SELECT jsonb_build_object('databases', ARRAY(SELECT datname FROM pg_database WHERE datname = ANY($1)), 'followers', ARRAY(
                     SELECT 'replication slot ' || slot_name FROM pg_replication_slots WHERE database = $2
                     UNION ALL SELECT 'subscription ' || subname FROM pg_subscription WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = $2) ORDER BY 1))",
             );
-            let Json(Held { databases, followers }) = held.bind([recovered, serving, retained]).bind(serving).fetch_one(&mut *connection).await?;
-            if databases == BTreeSet::from([serving, retained].map(str::to_owned)) {
-                return Ok(());
-            }
-            followers.is_empty().ok_or_else(|| PostgresError::refused(&subject, format_args!("still has {}, which would follow the retired database", followers.iter().format(", "))))?;
-            let rename = "SELECT format('ALTER DATABASE %1$I RENAME TO %2$I; ALTER DATABASE %3$I RENAME TO %1$I', $1::text, $2::text, $3::text)";
-            Ok(execute_formatted(connection, sqlx::query_scalar(rename).bind(serving).bind(retained).bind(recovered)).await?)
-        };
-        let vacate = self.endpoints.with_session(maintenance, async |connection| {
+            Ok(held.bind([recovered, serving, retained]).bind(serving).fetch_one(connection).await?.0)
+        });
+        let Held { databases, followers } = observed.await?;
+        (databases == BTreeSet::from([recovered, serving].map(str::to_owned))).ok_or_else(|| refused(format!("needs `{recovered}` to exist and `{retained}` to be free, where the server holds {}", databases.iter().format(", "))))?;
+        followers.is_empty().ok_or_else(|| refused(format!("still has {}, which would follow the retired database", followers.iter().format(", "))))?;
+        let rename = "SELECT format('ALTER DATABASE %1$I RENAME TO %2$I; ALTER DATABASE %3$I RENAME TO %1$I', $1::text, $2::text, $3::text)";
+        let exchanged = self.endpoints.with_session(maintenance, async |connection| Ok(execute_formatted(connection, sqlx::query_scalar(rename).bind(serving).bind(retained).bind(recovered)).await?));
+        let vacated = self.endpoints.with_session(maintenance, async |connection| {
             loop {
-                sqlx::query("SELECT pg_terminate_backend(pid), pg_sleep(0.05) FROM pg_stat_activity WHERE datname = ANY($1)").bind([serving, recovered]).execute(&mut *connection).await?;
+                sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($1)").bind([serving, recovered]).execute(&mut *connection).await?;
                 sqlx::query("SELECT pg_sleep(0.05)").execute(&mut *connection).await?;
             }
         });
         tokio::select! {
             biased;
-            exchanged = self.endpoints.with_session(maintenance, exchange) => exchanged,
-            vacated = vacate => vacated,
+            outcome = exchanged => outcome,
+            outcome = vacated => outcome,
         }
     }
 }
@@ -163,6 +163,8 @@ impl Helper<'_> {
 }
 
 impl Manifest {
+    fn provisional(&self, target: &str) -> String { if self.inventory.extensions.contains_key("pg_cron") { "contrib_regression".to_owned() } else { format!("recovering {target}") } }
+
     async fn admit(&self, connection: &mut sqlx::PgConnection, (target, provisional): (&str, &str), free: Option<u64>) -> Result<BTreeSet<String>, PostgresError> {
         #[derive(Deserialize)]
         struct Held {
@@ -183,6 +185,7 @@ impl Manifest {
         let refusals = [
             (!is_locked).then(|| "is being recovered by another session".to_owned()),
             databases.contains(target).then(|| "already exists".to_owned()),
+            (provisional == "contrib_regression" && databases.contains(provisional)).then(|| format!("needs the name `{provisional}`, which exists. Drop it if an interrupted recovery left it")),
             (!foreign.is_empty()).then(|| format!("would give its data to {foreign}, which another owner manages here")),
             free.filter(|&free| free < needed).map(|free| format!("needs {needed} bytes free, where the server has {free}")),
         ];
@@ -193,8 +196,9 @@ impl Manifest {
     }
 
     async fn restore(&self, administrator: Session<'_>, target: &str, (held, jobs): (&BTreeSet<String>, usize)) -> Result<VerifiedRestore, PostgresError> {
+        let restored = self.replica.create(administrator, target, held).await?;
         let loading = async {
-            let restored = self.replica.install(administrator, target, held).await?;
+            restored.psql(self.replica.prepare.iter().join(";\n").as_bytes(), &[]).await?;
             let listed = String::from_utf8_lossy_owned(restored.run("pg_restore", &["--list", DATA]).await?);
             let is_created = |entry: &&str| self.replica.schemas.iter().any(|oid| entry.contains(&format!("; 2615 {oid} ")));
             let (views, objects): (Vec<_>, Vec<_>) = listed.lines().filter(|entry| !is_created(entry)).partition(|entry| entry.contains(" MATERIALIZED VIEW DATA "));
@@ -204,12 +208,12 @@ impl Manifest {
             };
             load(objects, &["--exit-on-error", &format!("--jobs={jobs}")]).await?;
             match load(views, &[]).await {
-                Err(PostgresError::Docker(failure)) if matches!(*failure, DockerError::Exited { .. }) => Ok(restored),
-                refreshed => refreshed.map(|_| restored),
+                Err(PostgresError::Docker(failure)) if matches!(*failure, DockerError::Exited { .. }) => Ok(()),
+                refreshed => refreshed.map(drop),
             }
         };
         match loading.await {
-            Ok(restored) => self.inventory.verify(&restored.inventory("").await?),
+            Ok(()) => self.inventory.verify(&restored.inventory("").await?),
             Err(source) => {
                 let dropped = administrator.psql(br#"DROP DATABASE IF EXISTS :"target" WITH (FORCE)"#, &["-v", &format!("target={target}")]).await;
                 PostgresError::cleaned(Err(source), dropped.map(drop))

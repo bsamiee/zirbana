@@ -37,6 +37,7 @@ pub struct Endpoints<'record> {
     pub server: NonZero<u16>,
     pub pooler: Option<NonZero<u16>> = None,
     pub ssl_mode: PgSslMode = PgSslMode::Disable,
+    pub authority: Option<&'record str> = None,
     pub administrator: &'record str = ADMINISTRATOR,
     pub superuser: bool = true,
     pub password: &'record SecretString,
@@ -60,13 +61,17 @@ impl Endpoints<'_> {
     }
 
     pub(crate) fn login(self, role: &str, password: &SecretString, database: &str) -> Result<PgConnectOptions, PostgresError> {
-        let options = PgConnectOptions::new_without_pgpass().host(self.host).port(self.server.get()).ssl_mode(self.ssl_mode);
+        let options = PgConnectOptions::new_without_pgpass().host(self.host).port(self.server.get());
+        let options = match self.authority {
+            Some(authority) => options.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert_from_pem(authority.into()),
+            None => options.ssl_mode(self.ssl_mode),
+        };
         let options = options.username(role).password(password.expose_secret()).database(database).application_name(env!("CARGO_PKG_NAME"));
         let options = match self.host.parse::<IpAddr>() {
             Ok(address) => options.hostaddr(address),
             Err(_) => options,
         };
-        options.get_options().is_none().then_some(options).ok_or(PostgresError::SessionOptions)
+        options.get_options().is_none().then_some(options).ok_or_else(|| PostgresError::refused("client", "has `PGOPTIONS` set, whose settings would reach every administration session"))
     }
 
     pub(crate) async fn opened<T>(

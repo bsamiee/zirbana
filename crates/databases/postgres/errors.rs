@@ -1,5 +1,4 @@
 use core::fmt::Display;
-use core::time::Duration;
 use std::error::Report;
 use std::io;
 
@@ -21,8 +20,6 @@ use crate::statements::DescribeError;
 pub enum PostgresError {
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Independent(NEVec<Self>),
-    #[error("`PGOPTIONS` is set, and its settings would reach every administration session")]
-    SessionOptions,
     #[error("PostgreSQL {subject} {reason}")]
     Refused { subject: String, reason: String },
     #[error("PostgreSQL runs cluster {found} in place of the recorded cluster {expected}")]
@@ -43,8 +40,6 @@ pub enum PostgresError {
     Session { role: String, database: String, source: Box<sqlx::Error> },
     #[error(transparent)]
     Query(Box<sqlx::Error>),
-    #[error("PostgreSQL did not load its configuration file within {0:?}")]
-    NotLoaded(Duration),
     #[error("could not decode the answer of {tool}")]
     Decode { tool: &'static str, source: serde_path_to_error::Error<serde_json::Error> },
     #[error(transparent)]

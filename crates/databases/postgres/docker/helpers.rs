@@ -106,7 +106,7 @@ fn options(settings: &[(&str, &str)]) -> impl core::fmt::Display { settings.iter
 
 pub(super) async fn query(docker: &Docker, container: &str, database: &str, sql: &str) -> Result<Vec<u8>, PostgresError> {
     let command = ["psql", "-XqAt", "-U", ADMINISTRATOR, "-d", database, "-v", "ON_ERROR_STOP=1"].map(str::to_owned).into();
-    let environment = vec![format!("PGOPTIONS={} -c session_preload_libraries=", options(MAINTENANCE_SETTINGS))];
+    let environment = vec![format!("PGOPTIONS={} -c session_preload_libraries=", options(&PROGRAM_SETTINGS))];
     let config = ExecConfig { cmd: Some(command), env: Some(environment), ..ExecConfig::default() };
     Ok(docker.capture(container, config, Some(sql.as_bytes()), Limits { .. }).await?.success(container, "psql".to_owned())?)
 }
@@ -129,7 +129,8 @@ impl Server<'_> {
         let (replica, settings) = self.endpoints.with_session(database, async |connection| Ok((Replica::read(&mut *connection).await?, SETTINGS_FILE.stated(connection).await?))).await?;
         let shadow = Disposable { image: container.image().await?, network: container.project.network().name, password: &password, settings: &settings, in_memory: true };
         let declare = async |helper: Helper<'_>| {
-            let scratch = replica.install(helper.administrator("127.0.0.1", ADMINISTRATOR, &password), database, &BTreeSet::new()).await?;
+            let scratch = replica.create(helper.administrator("127.0.0.1", ADMINISTRATOR, &password), database, &BTreeSet::new()).await?;
+            scratch.psql(replica.prepare.iter().join(";\n").as_bytes(), &[]).await?;
             let login = b"\\getenv password PGPASSWORD\nALTER ROLE :\"owner\" LOGIN PASSWORD :'password' CONNECTION LIMIT -1;";
             scratch.psql(login, &["-v", &format!("owner={owner}")]).await?;
             let limits = MAINTENANCE_SETTINGS.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect::<Vec<_>>();
@@ -144,14 +145,12 @@ impl Server<'_> {
 }
 
 impl Replica {
-    pub(super) async fn install<'session>(&self, administrator: Session<'session>, target: &'session str, held: &BTreeSet<String>) -> Result<Session<'session>, PostgresError> {
+    pub(super) async fn create<'session>(&self, administrator: Session<'session>, target: &'session str, held: &BTreeSet<String>) -> Result<Session<'session>, PostgresError> {
         let missing = || self.roles.iter().filter(|(name, _)| !held.contains(*name)).map(|(_, role)| role);
         let roles = missing().map(|role| &role.create).chain(missing().flat_map(|role| &role.finish)).format_with("", |statement, out| out(&format_args!("{statement};\n")));
         let created = format!("{roles}SELECT format({}, :'target') \\gexec\n", literal(&self.create));
         administrator.psql(created.as_bytes(), &["-v", &format!("target={target}")]).await?;
-        let restored = Session { database: target, ..administrator };
-        restored.psql(self.prepare.iter().format_with("", |statement, out| out(&format_args!("{statement};\n"))).to_string().as_bytes(), &[]).await?;
-        Ok(restored)
+        Ok(Session { database: target, ..administrator })
     }
 }
 

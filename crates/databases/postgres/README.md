@@ -1,6 +1,6 @@
 # [POSTGRESQL]
 
-`zirbana-postgres` runs PostgreSQL 19 with PgBouncer on Docker and reconciles its databases, roles, extensions, settings and schemas with a declaration. It captures a database, rehearses its recovery and puts a recovered copy into service. Without the `docker` feature, the same administration works against any server you can reach.
+`zirbana-postgres` runs PostgreSQL 19 with PgBouncer on Docker and reconciles its databases, roles, extensions, settings and schemas with a declaration. It captures a database, rehearses its recovery and puts a recovered copy into service. One `Server` covers a server you reach directly and one in a container. Running a server, archives and declared schemas need the `docker` feature.
 
 ```toml
 [dependencies]
@@ -49,11 +49,10 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 `logins` holds a password for `orders`, `orders_read` and, with a declared schema, `orders_owner`. `run` reloads settings PostgreSQL can change in place and restarts the server for the rest.
 
 - `Configuration::memory` sizes shared buffers, the cache estimate and maintenance memory where `settings` states none
-- `Configuration::settings` holds server parameters. Name extensions that start with the server in `shared_preload_libraries`
+- `Installation` derives preloaded libraries, background worker databases and replication settings from the extensions each database requests
 - `Server::containers` returns container definitions for a caller with its own Docker plan
-- `Server::needs_restart` names the container a change restarts. `Server::reload` applies the rest in place
-- `Server::observe`, `plan` and `apply` are the steps of `reconcile`
-- `Server::apply` runs a callback once roles and databases are ready, before schemas change
+- `Server::needs_restart` names the container a change restarts. `Server::reload` applies the rest in place and restores the former file on failure
+- `Server::observe`, `plan` and `apply` are the steps of `reconcile`. `apply` runs a callback between database and schema changes
 - Sessions use a forwarded port when Docker is reached over SSH
 
 ## [02]-[RECOVERY]
@@ -61,11 +60,16 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 `dump` writes a tar archive and returns the `Snapshot` that describes it. Keep both. The archive holds the data, planner statistics, extension versions, database settings and grants, and the roles the database uses without their passwords.
 
 - `rehearse` restores into an isolated server started with the captured settings, compares the inventory and runs `pg_amcheck`
-- `recover` restores beside the original under a new name. Existing roles keep their attributes, and missing roles are created without a password
-- `recover` drops an incomplete copy. When the restored inventory differs, it returns `PostgresError::Restore` and keeps the copy
-- `switch` ends the sessions of both databases and exchanges their names in one transaction
-- After a `switch`, the former database stays under the third name
-- PostgreSQL creates `pg_cron` in the database `cron.database_name` states. Recover such a database on another server under its original name
+- `recover` restores beside the original. The copy takes its name after its rows, large objects, sequences and locale match
+- Interrupted recoveries never leave a database under that name. Repeating `recover` starts over
+- `recover` refuses a name that exists, a server without room for the copy and a role that another owner manages
+- `recover` creates missing roles without a password. Existing roles keep their attributes and memberships
+- `VerifiedRestore::changed` lists differing extensions, materialized views whose refresh failed and subscriptions, which `recover` leaves out
+- `switch` ends the sessions of both databases and exchanges their names in one transaction. A session opening at that moment can be refused once, and the pooler tries again within a second
+- Repeating a finished `switch` is refused, and the refusal lists the databases the server holds
+- `switch` refuses while the serving database has a replication slot or a subscription, as either would follow the retired database
+- After a `switch`, the former database stays under the third name. It holds each write the archive lacks
+- `pg_cron` accepts one name beside its own, so a database holding it recovers through `contrib_regression`
 
 ## [03]-[DISPOSABLE_DATABASES]
 
@@ -75,28 +79,30 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 
 ## [04]-[ADMINISTRATION]
 
-`Endpoints` states a server's host, TLS, database and administrator. Set `superuser` to false and omit `pooler` for a server a provider runs. `zirbana_postgres::Server` marks each role and database with the owner you pass and refuses unmarked ones.
+`Endpoints` states a server's host, TLS, database and administrator. Set `superuser` to false and omit `pooler` for a server a provider runs. `authority` takes the provider's certificate authority as PEM text and verifies the server's certificate and host name. `zirbana_postgres::Server` marks each role and database with the owner you pass and refuses unmarked ones.
 
 - `DatabaseSpec::extensions` map a name to a version, or to none for the server's default. Plans list their dependencies
 - `DatabaseChange::RefreshCollation` rebuilds text indexes after an operating system change alters their sort order
 - `ServerSpec::pooled_connections` returns how many connections each database leaves to a provider's pool
 - `Endpoints::reconnect_pooler` retires server connections and returns whether they drained in time
-- `schema::comparison` reconciles a schema given as statements, with no other program
+- `schema::installation` installs and repairs the schema of a library from its statements
 - `Server::repack` rewrites a table while it serves traffic. `Server::vacuum_priorities` lists the tables autovacuum will visit first
-- `roles::privileges::SchemaGrant` grants, revokes and reads a role's privileges in one schema
+- `roles::privileges::grant_schema` gives roles their stated privileges in one schema and revokes the rest
 - `statistics` samples the server and `pgbouncer::PoolerSample` its pools. The `opentelemetry` feature maps both to metrics
 
 Writers read, change and maintain tables, so they can refresh a materialized view. Readers select and call functions that neither write nor run with their owner's rights.
 
 ## [05]-[DECLARED_SCHEMAS]
 
-`DeclaredSchema` holds a folder of SQL. On Docker, planning applies the folder to a temporary server and compares both catalogs with pgschema.
+`Declaration` holds a folder of SQL. Planning runs the folder on a temporary server that matches the live database, reads both catalogs and compares every object.
 
-- Plans order changes across schemas and refuse each data loss that is not allowed
-- Storage parameters, column storage, compression and statistics targets, replica identity, clustering and function cost follow the declaration
-- Rules and `NOT ENFORCED` checks are refused by name
-- `DeclaredSchema::lock_timeout` bounds each lock wait, including during concurrent index builds. It defaults to 3 seconds
-- After an interrupted concurrent build, the next plan reads the catalog and includes any required index repair
+- Changes that need no scan run in one transaction. Indexes build concurrently, and constraints on existing tables validate after it
+- After an interruption, the next plan reads the catalog and finishes the rest, including an invalid index
+- Dependent views, policies, triggers and functions are replaced with the object they need. Changes that would take data along are refused by name
+- `allowed_hazards` permits dropped tables, columns, sequences, types and schemas, changed column types and restarted sequences
+- Apply reads the catalog again and fails while any object still differs
+- Collations, operators, text search, casts, languages, foreign tables, publications, subscriptions and event triggers are refused by name
+- `Declaration::lock_timeout` bounds each lock wait, including during concurrent index builds. It defaults to 3 seconds
 
 ## [06]-[STATEMENT_DESCRIPTION]
 

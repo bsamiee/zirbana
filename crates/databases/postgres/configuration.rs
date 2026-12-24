@@ -91,7 +91,7 @@ impl SettingsFile<'_> {
             }
             Ok(())
         };
-        tokio::time::timeout(within, loading).await.unwrap_or(Err(PostgresError::NotLoaded(within)))
+        tokio::time::timeout(within, loading).await.unwrap_or_else(|_| Err(PostgresError::refused("server", format_args!("did not load its configuration file within {within:?}"))))
     }
 }
 

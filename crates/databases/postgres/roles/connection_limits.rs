@@ -11,6 +11,8 @@ use crate::server::LiveState;
 
 const POOLER_DESCRIPTORS: u64 = 10;
 
+const PROBES: u64 = 1;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -37,7 +39,7 @@ impl<'spec> ConnectionLimits<'spec> {
         let weight = |database: &DatabaseSpec<'_>| replicas(database) + 1;
         let weights = || databases.iter().map(weight);
         let total = weights().sum::<u64>();
-        let sockets = open_files.unwrap_or(u64::MAX).min(u64::from(i32::MAX.cast_unsigned())).saturating_sub(POOLER_DESCRIPTORS);
+        let sockets = open_files.unwrap_or(u64::MAX).min(u64::from(i32::MAX.cast_unsigned())).saturating_sub(POOLER_DESCRIPTORS + PROBES);
         let administrators = concurrency.get().min(databases.len().max(observed.databases.len()).max(1)) as u64;
         let own = databases.iter().flat_map(|database| {
             let reader = (database.roles.reader.as_str(), replicas(database) + reserve(database));
@@ -88,11 +90,11 @@ impl<'spec> ConnectionLimits<'spec> {
         Self {
             roles: held.iter().filter(|(role, ..)| *role != administrator).map(|(role, direct, limits)| (*role, backends(limits.connections + direct))).collect(),
             pooler: PoolerLimits {
-                clients,
+                clients: clients + pooled_each * PROBES,
                 users: held
                     .into_iter()
                     .map(|(role, _, limits)| (role.to_owned(), limits))
-                    .chain([(administrator.to_owned(), UserLimits { pool_size: pooled_each, connections: pooled_each, clients: pooled_each })])
+                    .chain([(administrator.to_owned(), UserLimits { pool_size: pooled_each, connections: pooled_each, clients: pooled_each * (1 + PROBES) })])
                     .collect(),
             },
             temp_files: free_bytes.into_iter().flat_map(|bytes| writers.iter().map(move |writer| (writer.0.name, temp_file_limit(bytes, writer)))).collect(),
