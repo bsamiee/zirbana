@@ -1,12 +1,14 @@
 use core::ops::Range;
 
+use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Serialize;
 use zirbana::machine::Capacity;
 use zirbana::names::VariableName;
-use zirbana_accounts::Provider;
 use zirbana_accounts::aws::home_region;
-use zirbana_costs::charges::{BillingAccount, Statement, aws, azure, digitalocean, google, hostinger};
+use zirbana_accounts::{Location, Provider, aws, azure, google};
+use zirbana_costs::charges::google::Export;
+use zirbana_costs::charges::{Billing, Statement};
 
 use super::{AccountError, Accounts};
 
@@ -40,14 +42,22 @@ impl<'account> BillingScope<'account> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub async fn statement(&self, scope: BillingScope<'_>, period: Range<Date>) -> Result<Statement, AccountError> {
-        let account = match scope {
-            BillingScope::Aws { credential, region } => aws::BillingAccount { config: self.scope(credential).aws(region, Provider::Aws).await? }.into(),
-            BillingScope::Azure { credential, subscription } => azure::BillingAccount { client: self.scope(credential).azure(Provider::Azure)?, subscription: subscription.to_owned() }.into(),
-            BillingScope::Digitalocean { credential } => digitalocean::BillingAccount { client: self.scope(credential).digitalocean(Provider::Digitalocean)? }.into(),
-            BillingScope::Google { credential, project } => google::BillingAccount { client: self.scope(credential).google(Provider::Google)?, project: project.to_owned() }.into(),
-            BillingScope::Hostinger { credential } => hostinger::BillingAccount { client: self.scope(credential).hostinger(Provider::Hostinger)? }.into(),
+    pub async fn statement(&self, scope: BillingScope<'_>, period: Range<Date>, at: Timestamp) -> Result<Statement, AccountError> {
+        let anywhere = Location::default();
+        let account: Box<dyn Billing> = match scope {
+            BillingScope::Aws { credential, region } => {
+                let config = self.scope(credential).aws(region, Provider::Aws).await?;
+                Box::new(aws::Account::new(&config, anywhere))
+            }
+            BillingScope::Azure { credential, subscription } =>
+                Box::new(azure::Subscription { client: self.scope(credential).azure(Provider::Azure)?, id: subscription.to_owned(), group: None, location: anywhere }),
+            BillingScope::Digitalocean { credential } => Box::new(self.scope(credential).digitalocean(Provider::Digitalocean)?),
+            BillingScope::Google { credential, project } => {
+                let project = google::Project { client: self.scope(credential).google(Provider::Google)?, id: project.to_owned(), location: anywhere };
+                Box::new(Export { project, table: None })
+            }
+            BillingScope::Hostinger { credential } => Box::new(self.scope(credential).hostinger(Provider::Hostinger)?),
         };
-        Ok(BillingAccount::read(&account, period).await?)
+        Ok(account.statement(period, at).await?)
     }
 }

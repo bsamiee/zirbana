@@ -201,7 +201,7 @@ pub(crate) async fn applied_services(
         seeds::claimed((document, project), host, async |claim| {
             let revision = Revision::new(host.started);
             let recording = async |instance: &Name, created: &BTreeSet<String>| seeds::intend(document, instances, instance, created, revision, None, claim).await;
-            let (created, failures) = services.reconcile(docker, &record, &BTreeSet::new(), recording).await?;
+            let (created, failures) = services.reconcile(docker, &record, recording).await?;
             let acknowledged = seeds::acknowledge((docker, project), document, instances, (&created, failures.is_none()), None, claim).await;
             DeploymentError::all(failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()))
         })
@@ -225,7 +225,7 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
         if reached.is_none() && !(resources.containers.is_empty() && resources.instances.is_empty()) {
             return Err(guest::stopped(EngineHome::User(&host.home)).into());
         }
-        let mut plan = Plan::local(document, &resources, &report, None);
+        let mut plan = Plan::local(document, &resources, &report, None)?;
         let Local { install, daemons, .. } = report;
         install_local(host, install).await?;
         let services = async {

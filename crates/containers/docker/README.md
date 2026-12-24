@@ -1,6 +1,6 @@
 # [DOCKER]
 
-`zirbana-docker` plans and applies the containers, networks and volumes of a project on one Docker Engine, reached over a Unix socket, a Linux virtual machine's socket or SSH.
+`zirbana-docker` brings the containers, networks and volumes of a project on one Docker Engine to the state you describe. It reaches the engine over a Unix socket, a Linux virtual machine's socket or SSH.
 
 ```rust,no_run
 use core::num::NonZero;
@@ -15,18 +15,37 @@ async fn converge(containers: Vec<ContainerSpec>) -> Result<(), NEVec<DockerErro
     let bound = const { NonZero::new(4).unwrap() };
     let docker = Docker::connect(Host::socket(Path::new("/var/run/docker.sock")))?;
     let project = Project::new(Namespace::new("example"), "shop");
-    docker.recover_replacements(&project, None).await?;
     let observed = docker.observe_project(&project, bound).await?;
     let plan = Plan::new(&project, &containers, &[], &observed)?;
-    docker.apply_plan(&project, plan, Vec::new(), &Default::default(), bound).await
+    docker.apply_plan(&project, plan, bound).await.map(drop)
 }
 ```
 
-`ContainerSpec` holds a native Engine request, image, readiness probe and uploaded files. The plan compares the requested configuration with the container's recorded fields and live settings. Creation uses the daemon's image ID and the network IDs from the plan.
+`Docker::converge` does the same for a single container and leaves the rest of the project alone.
 
-`UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement.
+## [01]-[PLANS]
 
-Replacement can start one candidate beside its predecessor when their ports, storage, devices and addresses allow it. `Docker::replace` also accepts a set that changes together. `Retention` keeps predecessors for `complete_handover`, `archive_handover` or `roll_back_handover`. Container names record each step so `recover_replacements` can resume after interruption.
+`Plan` holds steps in dependency order. Each step names its change and the resources it needs. A container waits for its image, its new networks and volumes, the member before it in a set, and any departing container that holds a port, volume, device or address it takes. Containers that wait on each other, as when they exchange ports, become one replacement. `Plan::execute` runs ready steps within a bound and returns the native ID of each resource. After a failure, independent steps still finish.
+
+`ContainerSpec` holds a native Engine request with an image pinned by digest. The plan compares it with the container's recorded fields and live settings, and updates resource limits and the restart policy in place. `Provenance` records labels and variables that never replace a container.
+
+## [02]-[REPLACEMENT]
+
+Candidates start beside their predecessor when their ports, storage, devices and addresses allow it. Once ready, a candidate takes over the container's name. Give clients that name, or `<container>.<network>`, as Docker DNS moves it to the new container within milliseconds. Between the renames the name resolves to neither, so a client retries a failed lookup. An alias resolves to both containers until the predecessor exits.
+
+Predecessors keep the connections they accepted for up to `ContainerSpec::drain`, and then receive their stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Container names record each step, so the next plan or `recover_replacements` settles an interrupted replacement. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise.
+
+## [03]-[HEALTH]
+
+| [INDEX] | [PROBE]         | [READY_WHEN]                                 | [AFTERWARDS]                     |
+| :-----: | :-------------- | :------------------------------------------- | :------------------------------- |
+|  [01]   | None            | Running, and healthy if the image has checks | Engine repeats the image's check |
+|  [02]   | `Command`       | Command exits with status 0                  | Engine repeats the command       |
+|  [03]   | `Http` or `Tcp` | Helper container in its network reaches it   | No further checks, unless stated |
+
+Set `healthcheck` in the request to change the interval, timeout or retries, or to add a command beside an HTTP probe.
+
+## [04]-[OTHER_OPERATIONS]
 
 Requests wait for the engine to answer. A deadline of the caller ends them, or `Docker::with_request_timeout` where each request has its own.
 
@@ -34,7 +53,10 @@ Images live in the containerd store. `Docker::daemon` refuses an engine that sti
 
 `export_image` returns an image as an OCI layout and `import_image` gives it to another engine under its digest and name. An engine reached over SSH pulls the layers it lacks through that connection. Where its server forwards no port, it receives the whole image. `prune_images` removes images with a label once no container uses them, except digests its caller keeps and images tagged since a given time.
 
-`Docker::api` returns the Bollard client for any Engine operation this package leaves out. The rest covers bounded commands, interactive exec streams, files, logs, readiness and expiring containers.
+- `usage` streams a container's measurements. `statistics` takes one sample, in milliseconds when given the previous one
+- `UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement
+- Bounded commands, exec streams, files, logs and expiring containers have operations of their own
+- `Docker::api` returns the Bollard client for any other Engine operation
 
 | [INDEX] | [FEATURE]       | [ADDS]                                                 |
 | :-----: | :-------------- | :----------------------------------------------------- |

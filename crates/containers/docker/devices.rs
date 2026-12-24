@@ -8,6 +8,7 @@ use uuid::Uuid;
 use zirbana_machine::{Machine, MachineError};
 
 use crate::client::Docker;
+use crate::containers::name_of;
 use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -70,7 +71,7 @@ done"#;
         let gpus = specified(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?)?;
         let devices = distinct(&offered, &gpus);
         (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: machine.host().into_owned() })?;
-        let named = |container: &ContainerInspectResponse| container.name.as_deref().unwrap_or_default().trim_start_matches('/').to_owned();
+        let named = |container: &ContainerInspectResponse| name_of(container).unwrap_or_default().to_owned();
         let owner = |container: &ContainerInspectResponse| workload(container).map_or_else(|| Holder::Container(named(container)), |name| Holder::Workload(name.to_owned()));
         let declared = containers
             .values()
@@ -82,19 +83,18 @@ done"#;
                 requested.chain(mapped).map(|nodes| Ok((owner(container), nodes?)))
             })
             .collect::<Result<Vec<_>, DeviceError>>()?;
-        let field = "GPU compute processes";
-        let computing = str::from_utf8(&machine.require_success(processes, || field.to_owned())?)
-            .map_err(|source| machine.malformed(field, Some(source.into())))?
+        let listed = machine.require_success(processes, || "nvidia-smi --query-compute-apps".to_owned())?;
+        let computing = String::from_utf8_lossy(&listed)
             .lines()
             .map(|line| {
-                let (entry, ids) = line.rsplit_once('\t').ok_or_else(|| machine.malformed(field, None))?;
-                let (uuid, process) = entry.split_once(", ").ok_or_else(|| machine.malformed(field, None))?;
+                let unknown = || machine.malformed(format!("GPU compute process `{line}`"), None);
+                let (entry, ids) = line.rsplit_once('\t').ok_or_else(unknown)?;
+                let (uuid, process) = entry.split_once(", ").ok_or_else(unknown)?;
                 let holder = match ids.split_ascii_whitespace().find_map(|id| containers.get(id)) {
                     Some(container) => owner(container),
-                    None => Holder::Process(process.parse::<u32>().map_err(|source| machine.malformed(field, Some(source.into())))?),
+                    None => Holder::Process(process.parse().map_err(|_| unknown())?),
                 };
-                let nodes = gpu(uuid).and_then(|name| gpus.get(&name));
-                Ok((holder, nodes.ok_or_else(|| machine.malformed(format!("CDI device for process {process} on `{uuid}`"), None))?))
+                Ok((holder, gpu(uuid).and_then(|name| gpus.get(&name)).ok_or_else(unknown)?))
             })
             .collect::<Result<Vec<_>, DeviceError>>()?;
         let holders = |nodes: &BTreeSet<String>| declared.iter().chain(&computing).filter(|(_, held)| nodes.is_subset(held)).map(|(holder, _)| holder.clone()).collect();
@@ -113,7 +113,7 @@ fn gpu(name: &str) -> Option<String> {
 
 fn distinct<'gpu>(offered: &BTreeSet<&'gpu str>, gpus: &'gpu BTreeMap<String, BTreeSet<String>>) -> BTreeMap<&'gpu BTreeSet<String>, &'gpu str> {
     let mut names = offered.iter().copied().filter(|&name| name != "nvidia.com/gpu=all").collect::<Vec<_>>();
-    names.sort_by_key(|&name| (uuid(name), core::cmp::Reverse(name)));
+    names.sort_by_key(|&name| (identity(name).is_some(), core::cmp::Reverse(name)));
     names
         .into_iter()
         .filter_map(|name| {
@@ -123,8 +123,9 @@ fn distinct<'gpu>(offered: &BTreeSet<&'gpu str>, gpus: &'gpu BTreeMap<String, BT
         .collect()
 }
 
-fn uuid(name: &str) -> bool {
-    name.split_once('=').and_then(|(_, identity)| identity.split_once('-')).is_some_and(|(kind, identity)| matches!(kind, "GPU" | "MIG") && Uuid::try_parse(identity).is_ok())
+pub(crate) fn identity(name: &str) -> Option<(&str, Uuid)> {
+    let (kind, identity) = name.split_once('=').map_or(name, |(_, identity)| identity).split_once('-')?;
+    matches!(kind, "GPU" | "MIG").then_some((kind, Uuid::try_parse(identity).ok()?))
 }
 
 fn active(container: &ContainerInspectResponse) -> bool {

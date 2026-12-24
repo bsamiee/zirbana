@@ -1,18 +1,13 @@
 use core::fmt;
 use core::net::IpAddr;
-use std::sync::Arc;
+use core::num::NonZero;
 
-use async_trait::async_trait;
-use futures::future::join_all;
 use itertools::Itertools;
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
-use zirbana_accounts::{Lookup, Observation, Operation, Progress, Provider, ProviderError, Submission, is_same};
+use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, is_same};
 
+use crate::disks::DiskKind;
 use crate::hardware::Hardware;
-use crate::offers::Offer;
-use crate::resource::{Scope, claimable, recorded};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -33,31 +28,54 @@ pub mod incus;
 
 // --- [OBSERVED]
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Machine {
-    pub id: String,
     pub state: String,
     pub power: PowerState,
-    pub region: String,
-    pub zone: Option<String>,
     pub size: String,
     #[serde(flatten)]
     pub hardware: Hardware,
+    pub disks: Vec<MachineDisk>,
+    pub interfaces: Vec<NetworkInterface>,
     pub public: Vec<IpAddr>,
     pub private: Vec<IpAddr>,
 }
 
-impl Machine {
-    #[must_use]
-    pub const fn is_running(&self) -> bool { matches!(self.power, PowerState::Running) }
+impl Resource for Machine {
+    type Request<'input> = Request<'input>;
+    type Change<'input> = Change<'input>;
 
-    #[must_use]
-    pub const fn is_stopped(&self) -> bool { matches!(self.power, PowerState::Stopped) }
+    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
+        let (power, disks) = (found.observed.power, &found.observed.disks);
+        match (change, power) {
+            (Change::Retain(_), PowerState::Deleting | PowerState::Deleted) | (Change::Power(Power::On), PowerState::Running) | (Change::Power(Power::Off | Power::Cut), PowerState::Stopped) =>
+                Standing::Settled,
+            (Change::Retain(disposition), _) if disks.iter().all(|disk| disk.retention == disposition.for_disk(disk)) => Standing::Settled,
+            (Change::Resize(size), _) if size.matches(&found.observed, provider) => Standing::Settled,
+            (Change::Power(Power::On), PowerState::Starting) | (Change::Power(Power::Off), PowerState::Stopping) => Standing::Underway,
+            (Change::Retain(_), _)
+            | (Change::Resize(_), PowerState::Stopped)
+            | (Change::Power(Power::On), PowerState::Stopped | PowerState::Halted)
+            | (Change::Power(Power::Off), PowerState::Running | PowerState::Halted)
+            | (Change::Power(Power::Cut), PowerState::Running | PowerState::Starting | PowerState::Stopping | PowerState::Halted) => Standing::Differs,
+            (Change::Resize(_), _) => Standing::Refused(Refusal::State("it changes size while stopped")),
+            (Change::Power(_), _) => Standing::Refused(Refusal::State("it is changing state, suspended or being deleted")),
+        }
+    }
+
+    fn removal(found: &Observation<Self>) -> Standing {
+        match found.observed.power {
+            PowerState::Deleted => Standing::Settled,
+            PowerState::Deleting => Standing::Underway,
+            PowerState::Stopped => Standing::Differs,
+            _ => Standing::Refused(Refusal::State("it must be stopped first")),
+        }
+    }
 }
 
 impl fmt::Display for Machine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} ({}), {} in {}, {}", self.id, self.state, self.size, self.zone.as_ref().unwrap_or(&self.region), self.hardware)?;
+        write!(formatter, "{}, {}, {}", self.state, self.size, self.hardware)?;
         [("public", &self.public), ("private", &self.private)]
             .into_iter()
             .filter(|(_, addresses)| !addresses.is_empty())
@@ -76,19 +94,16 @@ pub enum PowerState {
     Stopped,
     Suspended,
     Deleting,
+    Deleted,
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Instance {
-    pub size: String,
-    pub hardware: Hardware,
-    pub power: PowerState,
-    pub disks: Vec<MachineDisk>,
-    pub interfaces: Vec<NetworkInterface>,
+impl PowerState {
+    #[must_use]
+    pub const fn is_settled(self) -> bool { matches!(self, Self::Running | Self::Halted | Self::Stopped | Self::Suspended) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MachineDisk {
     pub id: Option<String>,
     pub interface: Option<String>,
@@ -96,31 +111,99 @@ pub struct MachineDisk {
     pub boot: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl MachineDisk {
+    #[cfg(any(feature = "aws", feature = "digitalocean", feature = "hostinger"))]
+    pub(crate) const fn ephemeral() -> Self { Self { id: None, interface: None, retention: DiskRetention::Delete, boot: true } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NetworkInterface {
     pub id: String,
     pub primary: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct MachineIdentity<'machine> {
-    pub id: &'machine str,
-    pub immutable: &'machine str,
-    pub owner: Option<Uuid>,
-}
-
-impl<'machine> From<&'machine Observation<Instance>> for MachineIdentity<'machine> {
-    fn from(machine: &'machine Observation<Instance>) -> Self { Self { id: &machine.identity.id, immutable: &machine.identity.immutable, owner: machine.owner } }
-}
-
 // --- [REQUESTS]
 
 #[derive(Debug, Clone, Copy)]
-pub struct CreateRequest<'request> {
-    pub name: &'request str,
-    pub owner: Uuid,
-    pub network: Option<&'request NetworkAttachment>,
-    pub public_key: &'request str,
+pub struct Request<'input> {
+    pub name: &'input str,
+    pub size: &'input Size,
+    pub boot: BootDisk<'input>,
+    pub network: Option<&'input NetworkAttachment>,
+    pub public_key: &'input str,
+    pub launch: &'input Launch,
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "hostinger", feature = "incus"))]
+impl<'input> Request<'input> {
+    pub(crate) fn launch<Settings>(&self, provider: Provider) -> Result<&'input Settings, ProviderError>
+    where &'input Settings: TryFrom<&'input Launch> {
+        self.network.is_none_or(|network| network.provider == provider).ok_or_else(|| provider.refuse(self.name, "the network attachment belongs to another provider"))?;
+        self.launch.try_into().map_err(|_| provider.refuse(self.name, "its launch settings belong to another provider"))
+    }
+
+    #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "incus"))]
+    pub(crate) fn joins(&self, provider: Provider, declared: Option<&'input str>, attached: fn(&NetworkAttachment) -> &str) -> Result<Option<&'input str>, ProviderError> {
+        let names = |path: &str, other: &str| {
+            let (start, end) = path.len().checked_sub(other.len()).and_then(|middle| path.split_at_checked(middle)).unwrap_or(("", ""));
+            end.eq_ignore_ascii_case(other) && (start.is_empty() || start.ends_with('/'))
+        };
+        match (declared, self.network.map(attached)) {
+            (Some(declared), Some(prepared)) if !names(declared, prepared) && !names(prepared, declared) => Err(provider.refuse(declared, "the declared network differs from the prepared one")),
+            (declared, prepared) => Ok(prepared.or(declared)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, derive_more::From, derive_more::TryInto)]
+#[try_into(ref)]
+#[non_exhaustive]
+pub enum Launch {
+    #[cfg(feature = "aws")]
+    Aws(aws::Launch),
+    #[cfg(feature = "azure")]
+    Azure(azure::Launch),
+    #[cfg(feature = "digitalocean")]
+    Digitalocean(digitalocean::Launch),
+    #[cfg(feature = "google")]
+    Google(google::Launch),
+    #[cfg(feature = "hostinger")]
+    Hostinger(hostinger::Launch),
+    #[cfg(feature = "incus")]
+    Incus(incus::Launch),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "kebab-case")]
+pub enum Size {
+    #[display("{_0}")]
+    Named(String),
+    #[display("{} vCPUs, {} bytes", cpus.map_or(0, NonZero::get), memory_bytes.map_or(0, NonZero::get))]
+    Limits { cpus: Option<NonZero<u32>>, memory_bytes: Option<NonZero<u64>> },
+}
+
+impl Size {
+    #[must_use]
+    pub fn matches(&self, machine: &Machine, provider: Provider) -> bool {
+        match self {
+            Self::Named(name) => is_same(provider, name, &machine.size),
+            Self::Limits { cpus, memory_bytes } =>
+                cpus.is_none_or(|limit| machine.hardware.vcpus == Some(limit.get())) && memory_bytes.is_none_or(|limit| machine.hardware.memory_bytes == Some(limit.get())),
+        }
+    }
+
+    pub fn name(&self, provider: Provider) -> Result<&str, ProviderError> {
+        match self {
+            Self::Named(name) => Ok(name),
+            Self::Limits { .. } => Err(provider.refuse(self, Refusal::Unsupported("the provider sells machines by a named size"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BootDisk<'input> {
+    pub bytes: Option<NonZero<u64>>,
+    pub kind: Option<&'input DiskKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -131,11 +214,20 @@ pub struct NetworkAttachment {
     pub ip_forwarding: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    Power(bool),
-    Resize,
-    DiskRetention(DiskDisposition),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Change<'input> {
+    Power(Power),
+    Resize(&'input Size),
+    Retain(DiskDisposition),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Power {
+    On,
+    Off,
+    Cut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -156,223 +248,22 @@ impl DiskDisposition {
     #[must_use]
     pub const fn uniform(retention: DiskRetention) -> Self { Self { boot: retention, data: retention } }
 
-    pub(crate) const fn for_disk(self, disk: &MachineDisk) -> DiskRetention { if disk.boot { self.boot } else { self.data } }
-
-    fn is_settled(self, disks: &[MachineDisk]) -> bool { disks.iter().all(|disk| disk.retention == self.for_disk(disk)) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Receipt {
-    pub id: Option<String>,
-    pub immutable: Option<String>,
-    pub owner: Uuid,
-    pub operation: Option<Operation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub awaiting: Option<String>,
-}
-
-impl Receipt {
     #[must_use]
-    pub fn new(id: impl Into<String>, immutable: Option<String>, owner: Uuid, operation: impl Into<Option<Operation>>) -> Self {
-        Self { id: Some(id.into()), immutable, owner, operation: operation.into(), awaiting: None }
-    }
-}
-
-// --- [PROVIDERS]
-
-#[async_trait]
-pub trait MachineProvider: fmt::Debug + Send + Sync {
-    fn scope(&self) -> &dyn Scope;
-
-    fn matches_size(&self, size: &str, hardware: &Hardware) -> bool;
-
-    async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError>;
-
-    async fn offer(&self, at: Timestamp) -> Result<Offer, ProviderError>;
-
-    async fn create(&self, request: &CreateRequest<'_>) -> Result<Receipt, ProviderError>;
-
-    fn create_is_idempotent(&self) -> bool { false }
-
-    async fn creation_account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
-
-    async fn resume(&self, _: &CreateRequest<'_>, held: &Receipt) -> Result<Receipt, ProviderError> { Ok(held.clone()) }
-
-    async fn find_creation(&self, _: Uuid, _: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> { Ok(None) }
-
-    async fn adopt(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Err(unsupported(self.scope(), machine, "a machine of this provider carries no owner"))
-    }
-
-    async fn set_power(&self, machine: &Observation<Instance>, running: bool, request: Uuid) -> Result<Option<Operation>, ProviderError>;
-
-    async fn resize(&self, machine: &Observation<Instance>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Err(unsupported(self.scope(), machine, "changing its size is an order at this provider"))
-    }
-
-    async fn retain_disks(&self, machine: &Observation<Instance>, _: DiskDisposition, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Err(unsupported(self.scope(), machine, "the provider fixes the disks' disposition on deletion"))
-    }
-
-    async fn delete(&self, machine: &Observation<Instance>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
-}
-
-#[derive(Debug, Clone)]
-pub struct Machines(Arc<dyn MachineProvider>);
-
-impl<P> From<P> for Machines
-where P: MachineProvider + 'static
-{
-    fn from(provider: P) -> Self { Self(Arc::new(provider)) }
-}
-
-impl Machines {
-    #[must_use]
-    pub fn provider(&self) -> Provider { self.0.scope().provider() }
-
-    #[must_use]
-    pub fn matches_size(&self, machine: &Machine) -> bool { self.0.matches_size(&machine.size, &machine.hardware) }
-
-    pub async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> { self.0.read(id).await }
-
-    pub async fn observe(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Instance>>, ProviderError> { self.0.scope().instance(lookup).await }
-
-    pub async fn offer(&self, at: Timestamp) -> Result<Offer, ProviderError> { self.0.offer(at).await }
-
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.0.scope().status(operation).await }
-
-    // --- [CREATION]
-
-    pub async fn create(&self, request: &CreateRequest<'_>) -> Result<Receipt, ProviderError> { self.0.create(self.checked(request)?).await }
-
-    #[must_use]
-    pub fn create_is_idempotent(&self) -> bool { self.0.create_is_idempotent() }
-
-    pub async fn creation_account(&self) -> Result<Option<String>, ProviderError> { self.0.creation_account().await }
-
-    pub async fn recover(&self, owner: Uuid, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
-        self.check_receipt(owner, held)?;
-        match held {
-            Some(Receipt { operation, immutable, awaiting: None, .. }) if operation.is_some() || immutable.is_some() => Ok(held.cloned()),
-            _ => match self.observe(Lookup::Owner(owner)).await? {
-                Some(Observation { identity, .. }) if held.is_none_or(|held| held.awaiting.is_none()) => Ok(Some(Receipt::new(identity.id, Some(identity.immutable), owner, None))),
-                _ => self.0.find_creation(owner, held).await.map(|found| found.or_else(|| held.cloned())),
-            },
-        }
-    }
-
-    pub async fn resume(&self, request: &CreateRequest<'_>, held: &Receipt) -> Result<Receipt, ProviderError> {
-        self.check_receipt(request.owner, Some(held))?;
-        self.0.resume(self.checked(request)?, held).await
-    }
-
-    pub async fn created(&self, receipt: &Receipt) -> Result<Option<Machine>, ProviderError> {
-        let status = match &receipt.operation {
-            Some(operation) => self.status(operation).await?,
-            None => Progress::Finished,
-        };
-        let Some(id) = receipt.id.as_deref().filter(|_| status != Progress::Pending && receipt.awaiting.is_none()) else { return Ok(None) };
-        let refused = |reason| ProviderError::configuration(self.provider(), id, reason);
-        match self.observe(Lookup::Id(id)).await? {
-            Some(found) if found.owner.is_some_and(|owner| owner != receipt.owner) => Err(refused("it has another owner")),
-            Some(found) if receipt.immutable.as_deref().is_some_and(|immutable| !is_same(self.provider(), immutable, &found.identity.immutable)) =>
-                Err(refused("it no longer has its recorded identity")),
-            Some(found) if found.ready && found.owner.is_some() => self
-                .read(id)
-                .await?
-                .map(|machine| is_same(self.provider(), &machine.id, &found.identity.immutable).then_some(machine).ok_or_else(|| refused("the machine changed while reading its connection details")))
-                .transpose(),
-            _ => Ok(None),
-        }
-    }
-
-    fn check_receipt(&self, owner: Uuid, held: Option<&Receipt>) -> Result<(), ProviderError> {
-        held.is_none_or(|receipt| receipt.owner == owner).ok_or_else(|| ProviderError::configuration(self.provider(), owner, "the creation receipt belongs to another owner"))
-    }
-
-    fn checked<'request>(&self, request: &'request CreateRequest<'request>) -> Result<&'request CreateRequest<'request>, ProviderError> {
-        let is_foreign = request.network.is_some_and(|network| network.provider != self.provider());
-        (!is_foreign).then_some(request).ok_or_else(|| ProviderError::configuration(self.provider(), request.name, "the network attachment belongs to another provider"))
-    }
-
-    // --- [CHANGES]
-
-    pub async fn adopt(&self, machine: MachineIdentity<'_>) -> Result<Submission, ProviderError> {
-        let owner = self.owner(machine)?;
-        let operation = match claimable(self.provider(), self.observe(Lookup::Id(machine.id)).await?, (machine.id, machine.immutable), owner)? {
-            Some(found) => self.0.adopt(&found, owner).await?,
-            None => None,
-        };
-        Ok(Submission::new(machine.id, operation))
-    }
-
-    pub async fn is_adopted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
-        let owner = self.owner(machine)?;
-        claimable(self.provider(), self.observe(Lookup::Id(machine.id)).await?, (machine.id, machine.immutable), owner).map(|unclaimed| unclaimed.is_none())
-    }
-
-    pub async fn update(&self, machine: MachineIdentity<'_>, change: Change, request: Uuid) -> Result<Submission, ProviderError> {
-        let found = self.owned(machine).await?;
-        let refused = |reason| ProviderError::configuration(self.provider(), machine.id, reason);
-        let operation = match (change, found) {
-            (Change::DiskRetention(_), None) => None,
-            (_, None) => return Err(refused("it does not exist")),
-            (Change::DiskRetention(_), Some(found)) if found.observed.power == PowerState::Deleting => None,
-            (Change::DiskRetention(retention), Some(found)) => {
-                self.check_disks(&found, machine, retention).await?;
-                if retention.is_settled(&found.observed.disks) { None } else { self.0.retain_disks(&found, retention, request).await? }
-            }
-            (Change::Resize, Some(found)) if self.0.matches_size(&found.observed.size, &found.observed.hardware) => None,
-            (Change::Resize, Some(found)) if found.observed.power == PowerState::Stopped => self.0.resize(&found, request).await?,
-            (Change::Resize, Some(_)) => return Err(refused("it changes size while stopped")),
-            (Change::Power(running), Some(found)) => match (found.observed.power, running) {
-                (PowerState::Running | PowerState::Starting, true) | (PowerState::Stopped | PowerState::Stopping, false) => None,
-                (PowerState::Stopped | PowerState::Halted, true) | (PowerState::Running | PowerState::Halted, false) => self.0.set_power(&found, running, request).await?,
-                _ => return Err(refused("it is suspended, being deleted or in an unknown state")),
-            },
-        };
-        Ok(Submission::new(machine.id, operation))
-    }
-
-    pub async fn delete(&self, machine: MachineIdentity<'_>, retention: DiskDisposition, request: Uuid) -> Result<Submission, ProviderError> {
-        let operation = match self.owned(machine).await? {
-            None => None,
-            Some(found) if found.observed.power == PowerState::Deleting => None,
-            Some(found) => {
-                self.check_disks(&found, machine, retention).await?;
-                (found.observed.power == PowerState::Stopped && retention.is_settled(&found.observed.disks))
-                    .ok_or_else(|| ProviderError::configuration(self.provider(), machine.id, "it must be stopped, with every disk kept or deleted as requested"))?;
-                self.0.delete(&found, request).await?
-            }
-        };
-        Ok(Submission::new(machine.id, operation))
-    }
-
-    pub async fn is_deleted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> { self.owned(machine).await.map(|found| found.is_none()) }
-
-    fn owner(&self, machine: MachineIdentity<'_>) -> Result<Uuid, ProviderError> {
-        machine.owner.ok_or_else(|| ProviderError::configuration(self.provider(), machine.id, "changing a machine requires its recorded owner"))
-    }
-
-    async fn owned(&self, machine: MachineIdentity<'_>) -> Result<Option<Observation<Instance>>, ProviderError> {
-        self.owner(machine)?;
-        self.observe(Lookup::Id(machine.id)).await?.map(|found| recorded(self.provider(), Some(found), (machine.id, machine.immutable), machine.owner)).transpose()
-    }
-
-    async fn check_disks(&self, found: &Observation<Instance>, machine: MachineIdentity<'_>, retention: DiskDisposition) -> Result<(), ProviderError> {
-        let deleted = found.observed.disks.iter().filter(|disk| retention.for_disk(disk) == DiskRetention::Delete).filter_map(|disk| Some((disk.id.as_deref()?, disk.boot)));
-        join_all(deleted.map(async |(id, boot)| {
-            let disk = self.0.scope().disk(Lookup::Id(id)).await?;
-            let is_exclusive =
-                disk.is_some_and(|disk| (disk.owner == machine.owner || boot && disk.owner.is_none()) && disk.observed.attached.iter().all(|held| is_same(self.provider(), &held.machine, machine.id)));
-            is_exclusive.ok_or_else(|| ProviderError::configuration(self.provider(), id, "deleting it with the machine would delete a disk of another owner or machine"))
-        }))
-        .await
-        .into_iter()
-        .collect()
-    }
+    pub const fn for_disk(self, disk: &MachineDisk) -> DiskRetention { if disk.boot { self.boot } else { self.data } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn unsupported(scope: &dyn Scope, machine: &Observation<Instance>, reason: &'static str) -> ProviderError { ProviderError::configuration(scope.provider(), &machine.identity.id, reason) }
+#[cfg(any(feature = "aws", feature = "digitalocean", feature = "incus"))]
+pub(crate) fn user_data(user: &str, public_key: &str) -> String {
+    let settings = serde_json::json!({
+        "disable_root": user != "root",
+        "users": [{
+            "name": user,
+            "lock_passwd": true,
+            "sudo": "ALL=(ALL) NOPASSWD:ALL",
+            "ssh_authorized_keys": [public_key]
+        }]
+    });
+    format!("#cloud-config\n{settings}\n")
+}

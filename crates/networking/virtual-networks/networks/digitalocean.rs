@@ -62,15 +62,10 @@ impl NetworkProvider for Networks {
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.firewall_progress(operation).await }
 
     async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
-        #[derive(Deserialize)]
-        struct Listing {
-            vpcs: Vec<Vpc>,
-        }
-
         let found = match lookup {
             Lookup::Id(id) => self.client.find::<Single>(["vpcs", id]).await?.map(|answer| answer.vpc),
             Lookup::Owner(owner) => {
-                let found = unique(owner, self.client.list(["vpcs"], [], |page: Listing| page.vpcs).await?.into_iter().filter(|vpc| vpc.name == owner))?;
+                let found = unique(owner, self.client.list::<Vpc>(["vpcs"], []).await?.into_iter().filter(|vpc| vpc.name == owner))?;
                 let is_foreign = found.as_ref().is_some_and(|vpc| vpc.description.as_deref().and_then(|text| text.lines().next()) != Some(owner));
                 (!is_foreign).then_some(found).ok_or_else(|| refused(owner, "the network with the matching name has another owner"))?
             }
@@ -89,11 +84,6 @@ impl NetworkProvider for Networks {
     fn is_default_subnet(&self, spec: &SubnetSpec<'_>) -> bool { spec.parent.prefixes.contains(&spec.prefix) }
 
     async fn read_subnet(&self, spec: &SubnetSpec<'_>, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
-        #[derive(Deserialize)]
-        struct Listing {
-            vpc_subnets: Vec<Vpc>,
-        }
-
         let path = ["vpcs", spec.parent.id.as_str(), "subnets"];
         let found = match lookup {
             Lookup::Id(id) => self.client.find::<SingleSubnet>(path.into_iter().chain([id])).await?.map(|answer| answer.vpc_subnet),
@@ -106,7 +96,7 @@ impl NetworkProvider for Networks {
                         subnet.name.strip_prefix(owner).and_then(|name| name.strip_prefix('-')).is_some_and(is_request)
                     }
                 };
-                unique(owner, self.client.list(path, [], |page: Listing| page.vpc_subnets).await?.into_iter().filter(is_owned))?
+                unique(owner, self.client.list::<Vpc>(path, []).await?.into_iter().filter(is_owned))?
             }
         };
         found.map(|subnet| self.network(subnet)).transpose()
@@ -167,14 +157,10 @@ impl NatGatewayProvider for Networks {
     fn provider(&self) -> Provider { PROVIDER }
 
     async fn read(&self, lookup: Lookup<'_>) -> Result<Option<NatGateway>, ProviderError> {
-        #[derive(Deserialize)]
-        struct NatListing {
-            vpc_nat_gateways: Vec<NatResource>,
-        }
         let found = match lookup {
             Lookup::Id(id) => self.client.find::<NatAnswer>([NAT_PATH, id]).await?.map(|answer| answer.vpc_nat_gateway),
             Lookup::Owner(owner) => {
-                let listed = self.client.list([NAT_PATH], [], |page: NatListing| page.vpc_nat_gateways).await?;
+                let listed = self.client.list::<NatResource>([NAT_PATH], []).await?;
                 unique(owner, listed.into_iter().filter(|gateway| gateway.name == owner))?
             }
         };
@@ -331,4 +317,4 @@ fn is_request(suffix: &str) -> bool { suffix.len() == 20 && suffix.bytes().all(|
 
 fn unique<T>(resource: impl fmt::Display, found: impl Iterator<Item = T>) -> Result<Option<T>, ProviderError> { found.at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, resource)) }
 
-fn refused(resource: impl fmt::Display, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+fn refused(resource: impl fmt::Display, reason: &'static str) -> ProviderError { PROVIDER.refuse(resource, reason) }

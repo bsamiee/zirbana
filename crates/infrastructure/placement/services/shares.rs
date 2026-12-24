@@ -1,8 +1,9 @@
-use core::iter;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
+use serde::Serialize;
 use zirbana::app::process::Trigger;
 use zirbana::app::source::Source;
 use zirbana::app::{App, check_sharing};
@@ -22,10 +23,12 @@ use crate::postgres::{Installation, MAX_IDENTIFIER_LENGTH};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Share {
     pub owner: Address,
+    #[serde(flatten)]
     pub kind: ShareKind,
+    #[serde(rename = "name")]
     pub native_name: String,
     pub replicas: usize,
 }
@@ -39,7 +42,8 @@ impl Share {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ShareKind {
     Database {
         extensions: BTreeSet<Extension>,
@@ -76,22 +80,60 @@ impl ShareKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+impl fmt::Display for ShareKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database { extensions, settings, structure, limits: Limits { reserved_connections, temp_file_percent }, queues, streams } => {
+                if !extensions.is_empty() {
+                    let releases =
+                        extensions.iter().format_with(", ", |extension, write| write(&extension.version().into_iter().fold(extension.name().to_owned(), |name, version| format!("{name} {version}"))));
+                    writeln!(f, "    extensions {releases}")?;
+                }
+                settings.iter().try_for_each(|(name, value)| writeln!(f, "    PostgreSQL {name} = {value}"))?;
+                write!(f, "    direct connections reserved {reserved_connections}")?;
+                temp_file_percent.iter().try_for_each(|percent| write!(f, ", temporary files up to {percent}% of the free disk"))?;
+                writeln!(f)?;
+                structure.iter().try_for_each(|structure| {
+                    write!(f, "    structure at {}", structure.folder.display())?;
+                    if !structure.allow.is_empty() {
+                        write!(f, ", permits {}", structure.allow.iter().format(", "))?;
+                    }
+                    writeln!(f)
+                })?;
+                queues.iter().try_for_each(|queue| writeln!(f, "    queue {queue}"))?;
+                streams.iter().try_for_each(|stream| writeln!(f, "    stream {stream}"))
+            }
+            Self::Bucket(BucketPolicy { public, expire, lock }) => {
+                write!(f, "    bucket {}, {}", if *public { "public" } else { "private" }, if *lock { "locked" } else { "unlocked" })?;
+                expire.iter().try_for_each(|expire| write!(f, ", expires after {expire}"))?;
+                writeln!(f)
+            }
+            Self::Prefix | Self::Identity(_) => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct BucketPolicy {
     pub public: bool,
     pub expire: Option<Days>,
     pub lock: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[display("{name} {delivery}")]
 pub struct MessageBinding {
     pub name: Address,
+    #[serde(flatten)]
     pub delivery: DeliveryMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
 pub enum DeliveryMode {
+    #[display("stays here for {retention}, senders [{}]", senders.keys().format(", "))]
     Stored { retention: Duration, partition: Option<NonZero<u32>>, size: Option<Size>, senders: BTreeMap<Address, usize> },
+    #[display("lives with {_0}")]
     Forwarded(Id<{ Kind::App }>),
 }
 

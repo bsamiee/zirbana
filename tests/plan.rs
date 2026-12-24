@@ -17,25 +17,28 @@ use zirbana_deployment::accounts::requirements::unheld;
 use zirbana_deployment::development::cleanup::{Installation, timer};
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::host::paths::EngineHome;
-use zirbana_deployment::inventory::Inventory;
+use zirbana_deployment::inventory::{self, Inventory};
 use zirbana_deployment::machines::daemons::{manager, service};
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_deployment::report::local::Action;
 use zirbana_deployment::report::{Local, Plan, Scope};
+use zirbana_deployment::{DeploymentError, Recovery};
 use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::{ContainerSpec, ImageReference, Project};
+use zirbana_docker::projects::plan::{Change, Resource, Step};
+use zirbana_docker::projects::replacement::Member;
+use zirbana_docker::{ContainerSpec, Project};
 use zirbana_machine::Machine;
 use zirbana_machine::files::Entry;
 use zirbana_placement::PlanError;
 use zirbana_placement::placement::placed;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::scheduling::{Evidence, Limits};
-use zirbana_placement::selection::Change;
 use zirbana_project_tests::decode;
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
 use zirbana_service_manager::{ActiveState, FileKind, Manager, ProcessState, ServiceError, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_state::StateFailure;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -67,7 +70,7 @@ enum Failure {
 
 fn signed(reference: &str, host: &str, digest: &str) -> Result<PinnedImage, Box<dyn Error>> {
     let credential = Credential::Password("registry-reader".to_owned(), "pull-only-fixture".into());
-    Ok(PinnedImage { reference: reference.to_owned(), digest: digest.parse()?, credential: Some(HostCredential { host: host.parse()?, credential }) })
+    Ok(PinnedImage::new(&reference.parse()?, digest.parse()?, Some(HostCredential { host: host.parse()?, credential })))
 }
 
 #[track_caller]
@@ -143,7 +146,7 @@ fn timer_effect_depends_on_native_state_and_both_unit_files(
 
     let document = decode(r#"{"schema":"<version>","backend":"tools"}"#)?;
     let resources = resolved(&document, Os::Linux).map_err(Failure::Refused)?;
-    let report = Plan::local(&document, &resources, &Local { install: vec![install], ..Local::default() }, None);
+    let report = Plan::local(&document, &resources, &Local { install: vec![install], ..Local::default() }, None)?;
     let apply = match report.scope {
         Scope::Local { apply, .. } => Ok(apply),
         Scope::Named { .. } => Err(Failure::Missing("local effects")),
@@ -175,35 +178,31 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     let member = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
     let member_ref = format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}");
     let member_image = PinnedImage::parse(&member_ref)?;
-    let image = ImageReference::from(&member_image);
     let wanted = |name: &str| ContainerSpec {
         project: Project::new(NAMESPACE, "tools.local"),
         name: name.to_owned(),
         identity: name.to_owned(),
-        image: Clone::clone(&image),
+        image: member_image.clone(),
         body: ContainerCreateBody::default(),
         ..
     };
     let app = "sha256:9a8b7c6d5e4f30211f2e3d4c5b6a79880f1e2d3c4b5a69788796a5b4c3d2e1f0";
-    let acquisitions = vec![member_image, signed("ghcr.io/bsamiee/app:1", "ghcr.io", app)?];
-    let containers = zirbana_docker::projects::plan::Plan {
-        create: vec![
-            zirbana_docker::projects::plan::Change::CreateNetwork(Box::new(NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() })),
-            zirbana_docker::projects::plan::Change::CreateVolume { name: "zirbana.tools.local.postgres".to_owned(), body: Box::<VolumeCreateRequest>::default() },
-            zirbana_docker::projects::plan::Change::Remove { name: "zirbana.tools.local.old".to_owned(), id: "old".to_owned() },
-        ],
-        levels: vec![
-            vec![
-                zirbana_docker::projects::plan::Change::Create(Box::new(wanted("zirbana.tools.local.postgres"))),
-                zirbana_docker::projects::plan::Change::Recreate { id: "cache".to_owned(), spec: Box::new(wanted("zirbana.tools.local.cache")), reasons: nev![Difference::IMAGE] },
-                zirbana_docker::projects::plan::Change::Update { name: "zirbana.tools.local.queue".to_owned(), id: "queue".to_owned(), body: Box::<ContainerUpdateBody>::default() },
-                zirbana_docker::projects::plan::Change::Unchanged { name: "zirbana.tools.local.mail".to_owned() },
-            ],
-            vec![zirbana_docker::projects::plan::Change::Create(Box::new(wanted("zirbana.tools.local.postgres-pgbouncer")))],
-        ],
-        remove: vec![zirbana_docker::projects::plan::Change::RemoveNetwork { name: "zirbana.tools.other".to_owned(), id: "other-network".to_owned() }],
-        ..zirbana_docker::projects::plan::Plan::default()
-    };
+    let created = |name: &str| Member { spec: wanted(name), .. };
+    let replaced = Member { spec: wanted("zirbana.tools.local.cache"), predecessor: Some("cache".to_owned()), reasons: vec![Difference::IMAGE] };
+    let changes = vec![
+        Change::Pull(member_image.clone()),
+        Change::Pull(signed("ghcr.io/bsamiee/app:1", "ghcr.io", app)?),
+        Change::CreateNetwork(Box::new(NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() })),
+        Change::CreateVolume(Box::new(VolumeCreateRequest { name: Some("zirbana.tools.local.postgres".to_owned()), ..VolumeCreateRequest::default() })),
+        Change::Remove { resource: Resource::Container("zirbana.tools.local.old".to_owned()), id: "old".to_owned() },
+        Change::Install(nev![created("zirbana.tools.local.postgres")]),
+        Change::Install(nev![replaced]),
+        Change::Keep { id: "queue".to_owned(), spec: Box::new(wanted("zirbana.tools.local.queue")), update: Some(Box::<ContainerUpdateBody>::default()), run: None },
+        Change::Keep { id: "mail".to_owned(), spec: Box::new(wanted("zirbana.tools.local.mail")), update: None, run: None },
+        Change::Install(nev![created("zirbana.tools.local.postgres-pgbouncer")]),
+        Change::Remove { resource: Resource::Network("zirbana.tools.other".to_owned()), id: "other-network".to_owned() },
+    ];
+    let containers = zirbana_docker::projects::plan::Plan { steps: changes.into_iter().map(|made| Step { change: made, .. }).collect() };
     let home = Path::new("/home/dev");
     let prefix = "zirbana.tools.local.";
     let exporter = resources.daemons.iter().find(|daemon| daemon.id.name().as_ref() == "exporter").ok_or(Failure::Missing("the exporter daemon"))?;
@@ -223,22 +222,33 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     let requested = resources.daemons.iter().map(|daemon| service(prefix, daemon, home, home)).collect::<Vec<_>>();
     let daemons = services.plan(prefix, &requested, &observed).map_err(Failure::Daemons)?;
     let install = vec![
-        Installation { version: "1.4.2".to_owned(), scope: zirbana::daemon::Scope::User, differs: true, timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())) },
-        Installation { version: "2.1.0".to_owned(), scope: zirbana::daemon::Scope::System, differs: false, timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())) },
+        Installation {
+            version: "1.4.2".to_owned(),
+            scope: zirbana::daemon::Scope::User,
+            differs: true,
+            timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())),
+        },
+        Installation {
+            version: "2.1.0".to_owned(),
+            scope: zirbana::daemon::Scope::System,
+            differs: false,
+            timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())),
+        },
     ];
-    let guest = zirbana_lima::Change::Edit { running: true, settings: nev![".param.release = \"29.10.1\"".to_owned()] };
+    let guest = zirbana_lima::Change::Edit { running: true, settings: serde_json::Map::from_iter([("param".to_owned(), json!({"release": "29.10.1"}))]) };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];
-    let local = Local { guest: Some(guest), restarted, install, acquisitions, containers: Some(containers), daemons, services: Vec::new(), deferred_services: false };
-    let plan = Plan::local(&document, &resources, &local, None);
+    let local = Local { guest: Some(guest), restarted, install, containers: Some(containers), daemons, services: Vec::new(), deferred_services: false };
+    let plan = Plan::local(&document, &resources, &local, None)?;
     let (text, report) = (plan.to_string(), serde_json::to_value(&plan)?);
     let rows = report.to_string();
     let exposed = [&text, &rows].iter().any(|printed| printed.contains("registry-reader") || printed.contains("pull-only-fixture"));
     assert!(!exposed, "the pull reports its registry without exposing its credentials: {text}{rows}");
     let restarted_actions = [("container", "zirbana.tools.local.cache", "restart"), ("container", "builder", "restart")];
     let engine = [("engine", "1.4.2 user", "write"), ("timer", "zirbana.prune", "reload"), ("engine", "2.1.0 system", "unchanged"), ("timer", "zirbana.prune.system", "load")];
+    let signed_app = format!("ghcr.io/bsamiee/app:1@{app} with the credential of ghcr.io");
     let docker = [
         ("image", member_ref.as_str(), "pull"),
-        ("image", "ghcr.io/bsamiee/app:1 with the credential of ghcr.io", "pull"),
+        ("image", signed_app.as_str(), "pull"),
         ("network", "zirbana.tools.local", "create"),
         ("volume", "zirbana.tools.local.postgres", "create"),
         ("container", "zirbana.tools.local.old", "remove"),
@@ -281,7 +291,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     let resources = resolved(&document, SYSTEM).map_err(Failure::Refused)?;
     let services = vec![literal!(Name, "main-app-jobs-db"), literal!(Name, "main-app-web-db")];
     let local = Local { services, deferred_services: true, ..Local::default() };
-    let plan = Plan::local(&document, &resources, &local, None);
+    let plan = Plan::local(&document, &resources, &local, None)?;
     let rows = serde_json::to_value(&plan)?;
     assert_fields(
         &rows,
@@ -295,27 +305,27 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
                     {"kind":"service","name":"main-app-web-db","change":"deferred"},
                 ]),
             ),
-            ("/up", json!(["jobs", "web"])),
             ("/exec/web", json!(["main-app-jobs-db", "main-app-web-db"])),
             ("/applications/web/resources/db/instance", json!("main-app-web-db")),
             ("/applications/web/resources/messages/role", json!("sender")),
             ("/applications/jobs/resources/messages/role", json!("receiver")),
             ("/applications/web/settings/ZIRBANA_PRIVATE/input", json!("ZIRBANA_APP_WEB__PRIVATE")),
-            ("/applications/web/processes/web/policy/ready/http", json!(":4000/ready")),
+            ("/applications/web/processes/web/keep/ready/http", json!(":4000/ready")),
             ("/applications/jobs/processes/web/unavailable", json!("`app:jobs/process:web` needs an `entry`")),
         ],
     );
-    let instances = rows.get("instances").and_then(Value::as_array).ok_or(Failure::Missing("service instances"))?;
-    let instance = |name| instances.iter().find(|instance| instance.get("name").and_then(Value::as_str) == Some(name));
-    let home = instance("main-app-jobs-db").ok_or(Failure::Missing("the receiver's database"))?;
-    let forwarding = instance("main-app-web-db").ok_or(Failure::Missing("the sender's database"))?;
-    assert_fields(home, &[("/shares/0/owner", json!("app:jobs/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","retention":"168h","senders":[]}]))]);
+    let home = rows.pointer("/instances/main-app-jobs-db").ok_or(Failure::Missing("the receiver's database"))?;
+    let forwarding = rows.pointer("/instances/main-app-web-db").ok_or(Failure::Missing("the sender's database"))?;
+    assert_fields(
+        home,
+        &[("/shares/0/owner", json!("app:jobs/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","stored":{"retention":"168h","partition":null,"size":null,"senders":{}}}]))],
+    );
     assert_fields(
         forwarding,
-        &[("/shares/0/owner", json!("app:web/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","receiver":"jobs"}])), ("/shares/0/roles/mover", json!(["web_db_mover"]))],
+        &[("/shares/0/owner", json!("app:web/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","forwarded":"app:jobs"}])), ("/roles/web_db/mover", json!(["web_db_mover"]))],
     );
     let text = plan.to_string();
-    assert!(text.contains("once Docker answers") && text.contains("main-app-web-db:5432"));
+    assert!(text.contains("Up selects [jobs, web]") && text.contains("once Docker answers") && text.contains("main-app-web-db:5432"));
     assert!(!text.contains("value withheld") && !rows.to_string().contains("value withheld"));
 
     let observed = Observation {
@@ -333,7 +343,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
         ..Observation::default()
     };
     let available = Local { containers: Some(zirbana_docker::projects::plan::Plan::default()), deferred_services: false, ..local };
-    let answer = Plan::local(&document, &resources, &available, Some(&observed));
+    let answer = Plan::local(&document, &resources, &available, Some(&observed))?;
     let answer_text = answer.to_string();
     let observed_lines = answer_text.lines().skip_while(|line| *line != "Observed Docker containers").skip(1).take_while(|line| *line != "Desired topology");
     assert_eq!(observed_lines.collect::<Vec<_>>(), ["  previous-task exited, exit 17", "  web.web running, health healthy", "    4000/tcp at 127.0.0.1:42001, [::1]:42002"]);
@@ -369,7 +379,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         "apps":[{{"id":"app:portfolio","source":{{"node":{{"path":"./apps/portfolio"}}}},
             "resources":{{"db":{{"postgres":{{"extensions":[{{"name":"vector","version":"0.8.7"}}],"settings":{{"statement_timeout":"2s","jit":false}}}}}},"files":{{"bucket":{{}}}}}},
             "settings":{{"banner":"base banner"}},
-            "processes":{{"web":{{"port":3000,"memory":"512MiB","cpus":2}},"work":{{"entry":["node","dist/work.js","--queue","mail jobs"],"run": "release","gpus":1}}}}}}],
+            "processes":{{"web":{{"port":3000,"memory":"512MiB","cpus":2}},"work":{{"entry":["node","dist/work.js","--queue","mail jobs"],"run":"release","gpus":1}}}}}}],
         "environments":[{{"id":"environment:production","label":"prod","zone":{{"cloudflare.zone":{{"id":"zone:example.com"}}}},"hosted":[{{"cloudflare.objectStorage":{{}}}}],
             "overrides":[{{"app":"app:portfolio","settings":{{"banner":"environment banner"}}}}],
             "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}},{{"id":"machine:box","capacity":{{"ssh":{{"host":"203.0.113.8"}}}}}}],
@@ -406,7 +416,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         ]),
         ..Evidence::default()
     };
-    let placement = candidates.schedule(&document, environment, Change::default(), evidence).solve(microlp::SolveOptions::default())?;
+    let placement = candidates.schedule(&document, environment, zirbana_placement::selection::Change::default(), evidence).solve(microlp::SolveOptions::default())?;
     let (busybox, index) = (format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)), "ghcr.io/bsamiee/index:2");
     let images = vec![signed(index, "ghcr.io", &format!("sha256:{}", "9".repeat(64)))?, PinnedImage::parse(&busybox)?];
     let plan = Plan::named(&document, environment, &placement, &images, Inventory::default());
@@ -415,12 +425,17 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     for output in [&text, &rendered.to_string()] {
         assert!(!["registry-reader", "pull-only-fixture", "base banner", "environment banner"].into_iter().any(|value| output.contains(value)), "{output}");
     }
-    let main = plan.instances.iter().find(|service| service.name.as_ref() == "main").ok_or(Failure::Missing("the declared PostgreSQL instance"))?;
+    let held = StateFailure::Changed { environment: "production".to_owned(), address: "app:portfolio".to_owned() };
+    let mut unread = Inventory::default();
+    unread.failures.push(inventory::Failure::Unread { subject: Subject::from(&environment.id), source: held.into() });
+    let partial = DeploymentError::PartialPlan(Box::new(Plan::named(&document, environment, &placement, &images, unread)));
+    assert_eq!(partial.recovery(), Some(Recovery::Replan), "a failed observation keeps the recovery its error advises");
+    let main = plan.instances.get("main").ok_or(Failure::Missing("the declared PostgreSQL instance"))?;
     assert_fields(
         &serde_json::to_value(main)?,
         &[
-            ("/id", json!("instance:main")),
-            ("/on", json!("box")),
+            ("/declared", json!("instance:main")),
+            ("/placed/machine/on", json!("machine:box")),
             ("/ready/6432/exec/0", json!("psql")),
             ("/shares/0/extensions", json!([{"name":"vector","version":"0.8.7"}])),
             ("/shares/0/settings", json!({"statement_timeout":"2s","jit":false})),
@@ -432,11 +447,11 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
             ("/scope", json!("named")),
             ("/applications/portfolio/resources/db/instance", json!("main")),
             ("/applications/portfolio/resources/db/owner", json!("app:portfolio/database:db")),
-            ("/applications/portfolio/settings/ZIRBANA_BANNER/source", json!("environment")),
-            ("/applications/portfolio/processes/web/on", json!({"box":2,"web":1})),
+            ("/applications/portfolio/settings/ZIRBANA_BANNER", json!("environment")),
+            ("/applications/portfolio/processes/web/on", json!({"machine:box":2,"machine:web":1})),
             ("/applications/portfolio/processes/web/port", json!(3000)),
             ("/applications/portfolio/processes/web/unavailable", Value::Null),
-            ("/applications/portfolio/processes/work/on", json!({"box":1})),
+            ("/applications/portfolio/processes/work/on", json!({"machine:box":1})),
             ("/applications/portfolio/processes/work/gpus", json!(1)),
             ("/applications/portfolio/processes/work/run", json!("release")),
             ("/applications/portfolio/processes/work/entry", json!(["node", "dist/work.js", "--queue", "mail jobs"])),
@@ -450,20 +465,28 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
             (
                 "/routes",
                 json!([
-                    {"name":"prod-api.example.com/v1","to":"app:portfolio/process:web","visibility":"public"},
-                    {"name":"prod-search.example.com","to":"container:search","visibility":"public"},
-                    {"name":"prod.example.com","to":"app:portfolio/process:web","visibility":"public"},
+                    {"address":{"zone":"zone:example.com","subdomain":"prod-search","fqdn":"prod-search.example.com"},"target":"container:search","subdomain":"search","path":null,
+                     "timeout":null,"zone":null,"visibility":"public","edge":null},
+                    {"address":{"zone":"zone:example.com","subdomain":"prod-api","fqdn":"prod-api.example.com"},"target":"app:portfolio/process:web","subdomain":"api","path":"/v1",
+                     "timeout":null,"zone":null,"visibility":"public","edge":null},
+                    {"address":{"zone":"zone:example.com","subdomain":"prod","fqdn":"prod.example.com"},"target":"app:portfolio/process:web","subdomain":null,"path":null,
+                     "timeout":null,"zone":null,"visibility":"public","edge":null},
                 ]),
             ),
-            ("/images/0", json!({"reference":format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)),"registry":null,"digest":format!("sha256:{}", "8".repeat(64))})),
-            ("/images/1", json!({"reference":index,"registry":"ghcr.io","digest":format!("sha256:{}", "9".repeat(64))})),
-            ("/daemons/0/on", json!("web")),
+            ("/images", json!([busybox, format!("{index}@sha256:{} with the credential of ghcr.io", "9".repeat(64))])),
+            ("/daemons/0/on", json!("machine:web")),
         ],
     );
     assert_eq!(
-        plan.containers.iter().map(|container| (container.name.as_ref(), container.on.as_ref().map(Name::as_ref))).collect::<BTreeMap<_, _>>(),
+        plan.containers.iter().map(|container| (container.id.name().as_ref(), container.on.as_ref().map(|on| on.name().as_ref()))).collect::<BTreeMap<_, _>>(),
         BTreeMap::from([("index", Some("web")), ("search", Some("box")),])
     );
-    assert!(text.contains("once per release on box (1)") && text.contains("continuously on box (2), web (1)") && text.contains("extensions vector 0.8.7"), "{text}");
+    assert!(
+        text.contains("once per release on box (1)")
+            && text.contains("continuously on box (2), web (1)")
+            && text.contains("extensions vector 0.8.7")
+            && text.contains("public route prod-api.example.com/v1 to `app:portfolio/process:web`"),
+        "{text}"
+    );
     Ok(())
 }

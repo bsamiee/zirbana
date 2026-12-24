@@ -1,79 +1,65 @@
 use core::num::NonZero;
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use aws_sdk_rds::Client;
 use aws_sdk_rds::types::OrderableDbInstanceOption;
-use aws_types::SdkConfig;
+use aws_smithy_types_convert::stream::PaginationStreamExt;
 use bytesize::ByteSize;
-use futures::{future, stream};
+use futures::TryStreamExt;
+use futures::future::join3;
 use itertools::Itertools;
-use serde_json::Value;
-use zirbana_accounts::aws::{products, read_error};
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::aws::{Account, read_error};
+use zirbana_accounts::http::gather;
+use zirbana_accounts::{ProviderError, Scope};
+use zirbana_costs::prices::aws::on_demand;
 
-use super::{Offer, OfferProvider, collect_until_failure, major_version, not_offered};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct Offers {
-    pub config: SdkConfig,
-}
-
-#[async_trait]
-impl OfferProvider for Offers {
-    async fn list(&self, class: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
-        let config = &self.config;
-        let region = config.region().ok_or_else(|| not_offered(Provider::Aws, class, "an unset region"))?.as_ref();
-        let client = Client::new(config);
-        let options = async {
-            let pages = client.describe_orderable_db_instance_options().engine("postgres").db_instance_class(class).vpc(true).into_paginator().items().send();
-            let rows = stream::unfold(pages, async |mut items| items.next().await.map(|row| (row, items)));
-            let (rows, failure) = collect_until_failure(rows).await;
-            let offered = rows.into_iter().filter(|row: &OrderableDbInstanceOption| row.engine() == Some("postgres") && row.db_instance_class() == Some(class)).collect::<Vec<_>>();
-            (offered, failure.map(read_error("list orderable PostgreSQL instances")))
-        };
-        let ((options, incomplete), hardware) = future::join(options, hardware(config, region, class)).await;
-        let [_, ..] = options.as_slice() else {
-            return Err(incomplete.unwrap_or_else(|| not_offered(Provider::Aws, class, region)));
-        };
-        let versions = options.iter().filter_map(|row| row.engine_version().filter(|version| !version.is_empty()).map(str::to_owned)).collect();
-        let options = options.iter().filter(|row| major.is_none() || row.engine_version().and_then(major_version) == major).collect::<Vec<_>>();
-        let supported = |feature: fn(&OrderableDbInstanceOption) -> Option<bool>| options.iter().copied().map(feature).all_equal_value().ok().flatten();
-        let high_availability = supported(OrderableDbInstanceOption::multi_az_capable);
-        let replicas = supported(OrderableDbInstanceOption::read_replica_capable);
-        let zones = options.iter().flat_map(|row| row.availability_zones()).filter_map(|zone| zone.name().map(str::to_owned)).collect();
-        let storage = options.iter().filter_map(|row| row.storage_type().map(str::to_owned)).collect();
-        let (vcpus, memory_bytes) = hardware.as_ref().copied().unwrap_or_default();
-        let warnings = hardware
-            .as_ref()
-            .err()
-            .into_iter()
-            .chain(incomplete.as_ref())
-            .map(ToString::to_string)
-            .chain(
-                [
-                    (hardware.is_ok() && vcpus.is_none()).then_some("The RDS price catalog omits or disagrees on the vCPU count"),
-                    (hardware.is_ok() && memory_bytes.is_none()).then_some("The RDS price catalog omits or disagrees on the memory size"),
-                    (!options.is_empty() && high_availability.is_none()).then_some("Multi-AZ instance support differs or is unreported across orderable options"),
-                    (!options.is_empty() && replicas.is_none()).then_some("Read replica support differs or is unreported across orderable options"),
-                ]
-                .into_iter()
-                .flatten()
-                .map(str::to_owned),
-            )
-            .collect();
-        Ok(Offer { versions, zones, storage, high_availability, replicas, memory_bytes, vcpus, warnings, ..Offer::default() })
-    }
-}
+use super::{Catalog, Offer, Terms, major_version};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn hardware(config: &SdkConfig, region: &str, class: &str) -> Result<(Option<u32>, Option<u64>), ProviderError> {
-    let terms = [("regionCode", region), ("instanceType", class), ("databaseEngine", "PostgreSQL"), ("productFamily", "Database Instance")];
-    let rows = products::<Value>(config, "AmazonRDS", terms).await?;
-    let attribute = |name: &'static str| rows.iter().map(move |row| row.pointer("/product/attributes")?.get(name)?.as_str());
-    let vcpus = attribute("vcpu").map(|count| count?.parse::<NonZero<u32>>().ok().map(NonZero::get)).all_equal_value().ok().flatten();
-    let memory = attribute("memory").map(|size| size?.replace(',', "").parse::<ByteSize>().ok().map(|size| size.as_u64()).filter(|&bytes| bytes > 0)).all_equal_value().ok().flatten();
-    Ok((vcpus, memory))
+#[async_trait]
+impl Catalog for Account {
+    async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
+        let client = Client::new(self.config());
+        let rows = client.describe_orderable_db_instance_options().engine("postgres").db_instance_class(terms.size).vpc(true).into_paginator().items().send().into_stream_03x();
+        let region = self.location().region.as_deref().unwrap_or_default();
+        let products = [("regionCode", region), ("instanceType", terms.size), ("databaseEngine", "PostgreSQL"), ("productFamily", "Database Instance")];
+        let ((options, incomplete), listing, extensions) =
+            join3(gather(rows.map_err(read_error("list orderable PostgreSQL instances"))), on_demand(self.config(), "AmazonRDS", products), extensions(&client, terms.major)).await;
+        if options.is_empty() {
+            return incomplete.map_or(Ok(None), Err);
+        }
+        let versions = options.iter().filter_map(|row| row.engine_version().map(str::to_owned)).collect();
+        let options = options.iter().filter(|row| terms.major.is_none() || row.engine_version().and_then(major_version) == terms.major).collect::<Vec<_>>();
+        let supported = |feature: fn(&OrderableDbInstanceOption) -> Option<bool>| options.iter().copied().map(feature).all_equal_value().ok().flatten();
+        let replicas = supported(OrderableDbInstanceOption::read_replica_capable);
+        let attribute = |name: &str| listing.products.iter().map(|product| product.attributes.get(name)).all_equal_value().ok().flatten();
+        let (prices, unpriced) = listing.quote(terms.size, |product| !product.attributes.contains_key("licenseModel") || product.has("licenseModel", "No license required"));
+        let failures = [incomplete.as_ref(), extensions.as_ref().err()].into_iter().flatten().map(ToString::to_string);
+        let unreported = replicas.is_none().then(|| format!("Read replica support differs or is unreported for {}", terms.size));
+        let warnings = failures.chain(unpriced).chain(unreported).collect();
+        Ok(Some(Offer {
+            engine: terms.engine,
+            versions,
+            zones: options.iter().flat_map(|row| row.availability_zones()).filter_map(|zone| zone.name().map(str::to_owned)).collect(),
+            storage: options.iter().filter_map(|row| row.storage_type().map(str::to_owned)).collect(),
+            high_availability: supported(OrderableDbInstanceOption::multi_az_capable),
+            replicas,
+            memory_bytes: attribute("memory").and_then(|size| size.replace(',', "").parse::<ByteSize>().ok()).map(|size| size.as_u64()),
+            vcpus: attribute("vcpu").and_then(|count| count.parse().ok()),
+            extensions: extensions.ok().flatten(),
+            prices,
+            warnings,
+            ..
+        }))
+    }
+}
+
+async fn extensions(client: &Client, major: Option<NonZero<u16>>) -> Result<Option<BTreeSet<String>>, ProviderError> {
+    let Some(major) = major else { return Ok(None) };
+    let parameters = client.describe_engine_default_parameters().db_parameter_group_family(format!("postgres{major}")).into_paginator().items().send();
+    let parameters = parameters.try_collect().await.map_err(read_error("list the PostgreSQL extensions of RDS"))?;
+    let listed = parameters.iter().find(|parameter| parameter.parameter_name() == Some("rds.extensions")).and_then(|parameter| parameter.parameter_value().or(parameter.allowed_values()));
+    Ok(listed.map(|names| names.split(',').map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()).collect()))
 }

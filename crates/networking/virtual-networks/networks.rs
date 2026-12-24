@@ -143,7 +143,7 @@ impl Networks {
     pub async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
         match self.read(Lookup::Owner(owner)).await? {
             Some(held) if self.matches(spec, &held) => Ok(Outcome::Ready(held)),
-            Some(_) => Err(ProviderError::configuration(self.provider(), owner, "its owner holds a network of other address ranges")),
+            Some(_) => Err(self.provider().refuse(owner, "its owner holds a network of other address ranges")),
             None => self.0.create(spec, owner, request).await,
         }
     }
@@ -168,13 +168,13 @@ impl Networks {
     pub async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
         match self.read_subnet(spec, Lookup::Owner(owner)).await? {
             Some(held) if held.prefixes.contains(&spec.prefix.trunc()) => Ok(Outcome::Ready(held)),
-            Some(_) => Err(ProviderError::configuration(self.provider(), owner, "its owner holds a subnet of another address range")),
+            Some(_) => Err(self.provider().refuse(owner, "its owner holds a subnet of another address range")),
             None => self.0.create_subnet(spec, owner, request).await,
         }
     }
 
     pub async fn delete_subnet(&self, spec: &SubnetSpec<'_>, expected: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        (!self.is_default_subnet(spec)).ok_or_else(|| ProviderError::configuration(self.provider(), owner, "the network's default subnet is deleted with it"))?;
+        (!self.is_default_subnet(spec)).ok_or_else(|| self.provider().refuse(owner, "the network's default subnet is deleted with it"))?;
         let operation = match self.unchanged(self.read_subnet(spec, Lookup::Owner(owner)).await?, expected, owner)? {
             Some(current) => self.0.delete_subnet(spec, &current, request).await?,
             None => None,
@@ -197,7 +197,7 @@ impl Networks {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn unchanged<T>(provider: Provider, resource: &str, current: Option<T>, is_same: impl FnOnce(&T) -> bool) -> Result<Option<T>, ProviderError> {
-    current.as_ref().is_none_or(is_same).then_some(current).ok_or_else(|| ProviderError::configuration(provider, resource, "it changed after it was read"))
+    current.as_ref().is_none_or(is_same).then_some(current).ok_or_else(|| provider.refuse(resource, "it changed after it was read"))
 }
 
 #[must_use]

@@ -2,8 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::names::VariableName;
-use crate::reference::{Origin, ResourceOptions, ZoneId};
-use crate::schema::Annotation;
+use crate::reference::{Origin, ResourceOptions};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,16 +22,8 @@ pub struct Tunnel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "CloudflareZone")]
+#[schemars(rename = "Cloudflare")]
 pub struct Zone {
-    #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
-    pub id: ZoneId,
     #[schemars(description = "The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.")]
     pub account: Option<String>,
-    pub credential: Option<VariableName>,
-    #[serde(flatten)]
-    pub origin: Origin,
-    #[serde(flatten)]
-    pub options: ResourceOptions,
 }

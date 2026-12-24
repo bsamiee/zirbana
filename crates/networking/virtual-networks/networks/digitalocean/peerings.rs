@@ -24,13 +24,8 @@ struct VpcPeering {
 #[async_trait]
 impl PeeringProvider for Pair<Networks> {
     async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError> {
-        #[derive(Deserialize)]
-        struct Listing {
-            vpc_peerings: Vec<VpcPeering>,
-        }
-
         let [(networks, local), (_, remote)] = &self.sides;
-        let listed = networks.client.list(["vpc_peerings"], [], |page: Listing| page.vpc_peerings).await?;
+        let listed = networks.client.list::<VpcPeering>(["vpc_peerings"], []).await?;
         let found = unique(&self.name, listed.into_iter().filter(|peering| [local, remote].into_iter().all(|network| peering.vpc_ids.contains(&network.id))))?;
         Ok(vec![found.map(|native| self.link(native))])
     }

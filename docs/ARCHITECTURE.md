@@ -33,7 +33,7 @@ Direct `apply` plans from current inputs. A [saved deployment](../crates/infrast
 
 [State](../crates/infrastructure/state/) claims addresses and keeps one value per address over any store with conditional writes. Holders of unrelated addresses write at the same time. It does not interpret values, so requests and their receipts belong to its callers. Deployment claims the whole environment and stores its own operation journal in those values. A saved plan compares its basis to the snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
 
-[Provisioning](../crates/infrastructure/deployment/provisioning.rs) records a request before dispatch. Its private `Resource` trait identifies an observed object. The caller supplies the read, completion predicate, submission and status operations. Each implementation determines which identifiers survive replacement, which requests can be retried and how a lost reply can be recovered.
+[Provisioning](../crates/infrastructure/deployment/provisioning.rs) records a request before dispatch. Its private `Resource` trait identifies an observed object. The caller supplies the read, completion predicate, submission and status operations. Machines, disks, snapshots, images, addresses and managed servers take those operations from the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
 
 - Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
 - Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible

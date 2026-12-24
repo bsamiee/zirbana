@@ -19,7 +19,7 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{POOLER, POOLER_PORT};
 use zirbana_postgres::pgbouncer::{self, PoolerSample};
 use zirbana_postgres::statistics::ServerSample as PostgresSample;
-use zirbana_valkey::statistics::ServerSample as ValkeySample;
+use zirbana_valkey::ServerSample as ValkeySample;
 
 use super::Sampling;
 use crate::containers::with_loopback;
@@ -140,7 +140,7 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     let pooler = OptionFuture::from(
         pool.filter(|_| running).map(async |(_, stored)| sampling.within("sample PgBouncer", pool_sample(docker, stored)).await.map(Box::new).map_err(|error| failure("PgBouncer", error))),
     );
-    let (status, server, pooler) = tokio::join!(docker.statistics(id, sampling.deadline()), server, pooler);
+    let (status, server, pooler) = tokio::join!(docker.statistics(id, None, sampling.deadline()), server, pooler);
     let (server, pooler) = (server.transpose(), pooler.transpose());
     let mut failures = Vec::new();
     let mut answered = |failed| failures.push(failed);

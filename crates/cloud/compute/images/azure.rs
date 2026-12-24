@@ -1,42 +1,60 @@
 use async_trait::async_trait;
-use azure_core::http::Method;
 use azure_core::http::poller::PollerStatus;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission};
+use zirbana_accounts::azure::{COMPUTE_API, Resource, ResourceType, Subscription};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Lookup, Observation, Owner, ProviderError, Refusal, Submission};
 
-use super::ImageProvider;
-use crate::machines::Instance;
-use crate::machines::azure::{InstanceView, ResourceGroup, ResourceType, refused, tagged_owner};
+use super::Image;
+use crate::disks::bytes;
+use crate::machines::Machine;
+use crate::machines::azure::{InstanceView, PROVIDER, instance_view};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Image {
+struct ManagedImage {
     provisioning_state: Option<PollerStatus>,
+    storage_profile: Option<StorageProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageProfile {
+    os_disk: Option<BootDisk>,
+}
+
+#[derive(Deserialize)]
+struct BootDisk {
+    #[serde(rename = "diskSizeGB")]
+    size: Option<u64>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl ImageProvider for ResourceGroup {
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
-        let found = self.find::<Image>(ResourceType::IMAGES, lookup).await?;
-        Ok(found.map(|(id, native)| {
-            let ready = native.properties.as_ref().is_some_and(|image| image.provisioning_state == Some(PollerStatus::Succeeded));
-            let owner = tagged_owner(&native);
-            Observation { revision: native.etag, ..Observation::new(id.clone(), id, owner, ready, ()) }
-        }))
+impl Kind<Subscription> for Image {
+    const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "images", version: COMPUTE_API };
+
+    async fn observe(_: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
+        let image = native.decode::<ManagedImage>()?;
+        let size = image.storage_profile.and_then(|storage| storage.os_disk?.size);
+        let observed = Self { architecture: None, minimum_disk_bytes: bytes(size), created_at: None };
+        native.observe(Some(id), image.provisioning_state.as_ref(), observed)
     }
 
-    async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(subscription: &Subscription, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = &machine.identity.id;
-        let view = self.virtual_machine(Lookup::Id(id)).await?.and_then(|found| found.observed.1.properties?.instance_view).filter(InstanceView::is_generalized);
-        let view = view.ok_or_else(|| refused(id, "an image is captured from a stopped and generalized virtual machine"))?;
-        self.create_resource(ResourceType::IMAGES, owner, &json!({ "properties": { "sourceVirtualMachine": { "id": id }, "hyperVGeneration": view.hyper_v_generation } })).await
+        let view = instance_view(subscription, id).await?.filter(InstanceView::is_generalized);
+        let view = view.ok_or_else(|| PROVIDER.refuse(id, Refusal::State("an image is captured from a stopped and generalized virtual machine")))?;
+        let body = json!({
+            "location": subscription.region()?,
+            "tags": { (Owner::KEY): owner },
+            "properties": { "sourceVirtualMachine": { "id": id }, "hyperVGeneration": view.hyper_v_generation }
+        });
+        subscription.put::<Self>(&Lookup::Owner(owner).name("resource"), owner, body).await
     }
-
-    async fn delete(&self, image: &Observation<()>, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.change(ResourceType::IMAGES, Method::Delete, image, request, None).await }
 }

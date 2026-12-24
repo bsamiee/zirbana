@@ -48,7 +48,7 @@ const CREATED: Timestamp = Timestamp::constant(1_795_592_607, 0);
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Config {
-    #[serde(rename = "user.owner")]
+    #[serde(rename = "user.owning-request")]
     owner: Uuid,
     size: String,
 }
@@ -111,6 +111,10 @@ impl Incus {
                 self.volume.answer()
             }
             (Method::GET, ["storage-pools", "fast", "volumes", "custom", _, "snapshots", _]) => Reply::Absent.answer(),
+            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=2") => match &self.volume {
+                Reply::Found(volume) => incus::found(&json!([volume])),
+                held => held.answer(),
+            },
             (Method::GET, _) => incus::refused(StatusCode::NOT_IMPLEMENTED, "Unexpected read"),
             (change, _) => {
                 let receipt = self.operation.filter(|_| self.writes.is_empty());

@@ -246,7 +246,11 @@ async fn replacing_a_route_waits_for_a_send_and_requires_an_empty_queue(#[case] 
         let next = schema.send(publisher, QUEUE, &NewJob::new(&31)?).await?;
         let expected = retained.into_iter().chain([(31, next, store.to_owned())]).collect::<Vec<_>>();
         let work = schema.relay_work(pool).await?;
-        assert_eq!((publications(pool).await?, work.outbound.get(QUEUE)), (expected, remote), "publishing on {definition:?} after {ending:?}");
+        assert_eq!(
+            (publications(pool).await?, work.queues.get(QUEUE).filter(|queued| queued.retained).and_then(|queued| queued.destination.as_ref())),
+            (expected, remote),
+            "publishing on {definition:?} after {ending:?}"
+        );
         Ok(())
     })
     .await
@@ -271,7 +275,7 @@ async fn an_earlier_outbox_entry_allows_new_senders_but_prevents_a_move_after_ro
                 })
             };
             let delivered = OptionFuture::from(receiver.map(deliver)).await.transpose()?;
-            assert_eq!(delivered, receiver.map(|_| vec!["job".to_owned()]), "relay {earlier}");
+            assert_eq!(delivered, receiver.map(|_| vec!["accepted".to_owned()]), "relay {earlier}");
             let mut publisher = studio(pool).await?;
             assert_refused(schema.send(&mut publisher, QUEUE, &NewJob::new(&13)?).await, ErrorCode::Refused, "42501");
             let policy = forwarded("media", None);
@@ -288,7 +292,7 @@ async fn an_earlier_outbox_entry_allows_new_senders_but_prevents_a_move_after_ro
                 .fetch_all(pool)
                 .await?;
             assert_eq!(messages, [(earlier, 11, receiver.is_some()), (next, 31, false)], "outbox after rollback of {aborted}");
-            assert_eq!(schema.relay_work(pool).await?.outbound.get(QUEUE), Some(&destination), "deliver to the original app");
+            assert_eq!(schema.relay_work(pool).await?.queues.get(QUEUE).and_then(|held| held.destination.as_ref()), Some(&destination), "deliver to the original app");
             Ok(())
         })
         .await

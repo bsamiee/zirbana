@@ -20,8 +20,12 @@ impl CredentialSets {
     pub(super) fn iter(self) -> impl Iterator<Item = &'static [&'static str]> { self.0.iter().copied() }
 }
 
-pub const AWS: CredentialSets = CredentialSets(&[&["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]]);
+pub const AWS_ACCESS_KEY_ID: &str = "AWS_ACCESS_KEY_ID";
+pub const AWS_ROLE_ARN: &str = "AWS_ROLE_ARN";
+pub const AWS_SECRET_ACCESS_KEY: &str = "AWS_SECRET_ACCESS_KEY";
 pub const AWS_SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
+pub const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
+pub const AWS: CredentialSets = CredentialSets(&[&[AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY], &[AWS_ROLE_ARN, AWS_WEB_IDENTITY_TOKEN_FILE]]);
 
 pub const AZURE_AUTHORITY_HOST: &str = "AZURE_AUTHORITY_HOST";
 pub const AZURE_ACCESS_TOKEN: &str = "AZURE_ACCESS_TOKEN";

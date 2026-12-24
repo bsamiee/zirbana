@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Administration of Valkey and Redis: users scoped to a key prefix, and server statistics"
+description = "Run Valkey and Redis servers, scope their users to a key prefix, copy their data and read their statistics"
 keywords = ["valkey", "redis", "acl", "administration"]
 categories = ["database", "asynchronous"]
 
@@ -19,9 +19,12 @@ name = "valkey"
 path = "../../../tests/crates/databases/valkey/main.rs"
 
 [features]
+docker = ["dep:bollard", "dep:zirbana-docker", "dep:zirbana-registry"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:zirbana-telemetry"]
 
 [dependencies]
+bollard = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["from"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
@@ -32,6 +35,9 @@ redis.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+zirbana-docker = { workspace = true, optional = true }
+zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]

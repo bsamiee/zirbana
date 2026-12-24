@@ -16,7 +16,8 @@ use zirbana::environment::Environment;
 use zirbana::machine::{Algorithms, Capacity, Connection, HostIdentity, Identity, Machine, ServerConnection, Ssh};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
-use zirbana_compute::machines;
+use zirbana_accounts::Observation;
+use zirbana_compute::machines::{self, PowerState};
 use zirbana_docker::Project;
 use zirbana_ssh::authentication::{Auth, private_key};
 use zirbana_ssh::host_keys::HostKeyPolicy;
@@ -64,11 +65,12 @@ impl<'environment> Connections<'environment> {
         }
     }
 
-    pub(crate) async fn open_instance(&self, machine: &Machine, instance: &machines::Machine, state: &Snapshot) -> Result<Client, DeploymentError> {
-        instance.is_running().ok_or_else(|| unsupported(machine, format!("server {} is {}", instance.id, instance.state)))?;
+    pub(crate) async fn open_instance(&self, machine: &Machine, instance: &Observation<machines::Machine>, state: &Snapshot) -> Result<Client, DeploymentError> {
+        let (reference, observed) = (&instance.identity.id, &instance.observed);
+        (observed.power == PowerState::Running).ok_or_else(|| unsupported(machine, format!("server {reference} is {}", observed.state)))?;
         let policy = machine.server_connection().ok_or_else(|| unsupported(machine, "the provider server has no SSH connection policy"))?;
         let family = if policy.private { "private" } else { "public" };
-        let host = address(&policy, instance).ok_or_else(|| unsupported(machine, format!("server {} has no {family} address", instance.id)))?;
+        let host = address(&policy, observed).ok_or_else(|| unsupported(machine, format!("server {reference} has no {family} address")))?;
         self.dial(machine, (host.to_string().into(), policy.port, policy.user.as_ref()), state).await
     }
 

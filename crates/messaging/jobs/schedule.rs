@@ -6,28 +6,47 @@ use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
 use jiff::fmt::temporal::{DateTimeParser, DateTimePrinter};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(with = "Expression<String>"))]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    pub cron: Cron,
+    #[serde(default)]
+    pub name: String = String::new(),
+    #[serde(default)]
+    pub missed: MissedTimes = MissedTimes::Newest,
+}
+
+impl From<Cron> for Schedule {
+    fn from(cron: Cron) -> Self { Self { cron, .. } }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum MissedTimes {
+    #[default]
+    Newest,
+    All,
+    Skip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SerializeDisplay, DeserializeFromStr)]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(with = "String"))]
 pub struct Cron {
     expression: Box<croner::Cron>,
     zone: TimeZone,
     dst: DstRule,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum Schedule {
-    Unnamed(Cron),
-    Named { name: String, cron: Cron },
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, derive_more::Display, derive_more::FromStr)]
+#[display(rename_all = "kebab-case")]
+#[from_str(rename_all = "kebab-case")]
 pub enum DstRule {
     #[default]
     SingleValue,
@@ -45,78 +64,24 @@ impl DstRule {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
-pub enum MissedTimes {
-    #[default]
-    Newest,
-    All,
-    Skip,
-}
-
-#[derive(Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(inline))]
-#[serde(deny_unknown_fields)]
-struct Zoned<Text> {
-    expression: Text,
-    #[serde(with = "jiff::fmt::serde::tz::required")]
-    #[cfg_attr(feature = "bindings", schemars(with = "String"))]
-    zone: TimeZone,
-    #[serde(default, skip_serializing_if = "is_default")]
-    dst: DstRule,
-}
-
-#[derive(Serialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-#[serde(untagged)]
-enum Expression<Text> {
-    Utc(Text),
-    Zoned(Zoned<Text>),
-}
-
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ScheduleError {
     #[error("cron expression `{expression}` is refused")]
     Expression { expression: String, source: CronError },
     #[error("time zone `{name}` is refused")]
     TimeZone { name: String, source: jiff::Error },
+    #[error("daylight saving rule `{0}` is not one of single-value, no-wildcard and all")]
+    DaylightSaving(String),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [OCCURRENCES]
-
-impl Schedule {
-    pub(crate) const fn cron(&self) -> &Cron {
-        match self {
-            Self::Unnamed(cron) | Self::Named { cron, .. } => cron,
-        }
-    }
-
-    pub(crate) fn name(&self) -> Option<&str> {
-        match self {
-            Self::Unnamed(_) => None,
-            Self::Named { name, .. } => Some(name),
-        }
-    }
-}
-
-impl From<Cron> for Schedule {
-    fn from(cron: Cron) -> Self { Self::Unnamed(cron) }
-}
-
-impl FromStr for Schedule {
-    type Err = ScheduleError;
-
-    fn from_str(expression: &str) -> Result<Self, Self::Err> { expression.parse::<Cron>().map(Self::Unnamed) }
-}
 
 impl Cron {
     pub fn new(expression: &str, zone: TimeZone, dst: DstRule) -> Result<Self, ScheduleError> {
         let refused = |source| ScheduleError::Expression { expression: expression.to_owned(), source };
         let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(dst.native()).build().parse(expression).map_err(refused)?;
         parsed.find_next_occurrence(&Timestamp::UNIX_EPOCH.to_zoned_datetime(zone.clone()), true).map_err(refused)?;
+        DateTimePrinter::new().time_zone_to_string(&zone).map_err(|source| ScheduleError::TimeZone { name: format!("{zone:?}"), source })?;
         Ok(Self { expression: Box::new(parsed), zone, dst })
     }
 
@@ -131,49 +96,16 @@ impl Cron {
     }
 }
 
-// --- [TEXT]
-
-impl Serialize for Cron {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let expression = self.expression.as_str();
-        match (self.zone == TimeZone::UTC, self.dst) {
-            (true, DstRule::SingleValue) => Expression::Utc(expression),
-            _ => Expression::Zoned(Zoned { expression, zone: self.zone.clone(), dst: self.dst }),
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Cron {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-
-        impl<'de> de::Visitor<'de> for Visitor {
-            type Value = Cron;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("a cron expression string or an object with expression and zone") }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> { value.parse().map_err(de::Error::custom) }
-
-            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                let Zoned { expression, zone, dst } = Zoned::<String>::deserialize(de::value::MapAccessDeserializer::new(map))?;
-                Cron::new(&expression, zone, dst).map_err(de::Error::custom)
-            }
-        }
-
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
 impl fmt::Display for Cron {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.expression.as_str())?;
-        if self.zone == TimeZone::UTC {
-            return Ok(());
-        }
-        match DateTimePrinter::new().time_zone_to_string(&self.zone) {
-            Ok(zone) => write!(formatter, " [{zone}]"),
-            Err(_) => formatter.write_str(" [unnamed time zone]"),
+        let Self { expression, zone, dst } = self;
+        formatter.write_str(expression.as_str())?;
+        match (*zone == TimeZone::UTC, dst) {
+            (true, DstRule::SingleValue) => Ok(()),
+            (_, dst) => {
+                write!(formatter, " [{}]", DateTimePrinter::new().time_zone_to_string(zone).map_err(|_unnamed| fmt::Error)?)?;
+                (*dst != DstRule::default()).then(|| write!(formatter, " {dst}")).transpose().map(drop)
+            }
         }
     }
 }
@@ -181,15 +113,20 @@ impl fmt::Display for Cron {
 impl FromStr for Cron {
     type Err = ScheduleError;
 
-    fn from_str(expression: &str) -> Result<Self, Self::Err> {
-        match expression.strip_suffix(']').and_then(|base| base.rsplit_once(" [")) {
-            Some((expression, name)) => {
-                let zone = DateTimeParser::new().parse_time_zone(name).map_err(|source| ScheduleError::TimeZone { name: name.to_owned(), source })?;
-                Self::new(expression, zone, DstRule::default())
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.rsplit_once(" [").and_then(|(expression, zoned)| Some((expression, zoned.split_once(']')?))) {
+            Some((expression, (name, rule))) => {
+                let zone = match name {
+                    "UTC" => TimeZone::UTC,
+                    name => DateTimeParser::new().parse_time_zone(name).map_err(|source| ScheduleError::TimeZone { name: name.to_owned(), source })?,
+                };
+                let dst = match rule.trim() {
+                    "" => DstRule::default(),
+                    rule => rule.parse().map_err(|_unknown| ScheduleError::DaylightSaving(rule.to_owned()))?,
+                };
+                Self::new(expression, zone, dst)
             }
-            None => Self::new(expression, TimeZone::UTC, DstRule::default()),
+            None => Self::new(text, TimeZone::UTC, DstRule::default()),
         }
     }
 }
-
-fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }

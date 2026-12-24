@@ -29,7 +29,7 @@ use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective}
 use zirbana_telemetry::storage::{self, QueryKind, Severity};
 use zirbana_telemetry::{Signal, TelemetryStore};
 
-use super::{HeaderArgument, Moment, ProbeArguments, Reply, Request, defined};
+use super::{Effect, HeaderArgument, Moment, ProbeArguments, Reply, Request, defined};
 use crate::host::{Host, Run, processors};
 use crate::observation::{self, Failure, queries};
 use crate::{DeploymentError, metrics, plan};
@@ -43,15 +43,12 @@ pub struct Metrics {
     #[serde(default)]
     pub environment: plan::Target,
     #[arg(long, help = "Send this sample, after any a collector has yet to accept, using its OTLP environment settings")]
-    #[schemars(description = "Send this sample, after any a collector has yet to accept, using its OTLP environment settings")]
     #[serde(default)]
     pub otlp: bool,
     #[arg(long, help = "Store the sample in the local observation history")]
-    #[schemars(description = "Store the sample in the local observation history")]
     #[serde(default)]
     pub retain: bool,
     #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    #[schemars(description = "SQLite observation database. Defaults to the engine's user store")]
     pub history: Option<PathBuf>,
 }
 
@@ -59,16 +56,17 @@ pub struct Metrics {
 impl Request for Metrics {
     const NAME: &'static str = "metrics";
     const ABOUT: &'static str = "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
+    const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { environment, otlp, retain, history } = self;
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
             let sampled = metrics::collect(run, document, &environment, host).await?;
-            let sent = reply.send(&sampled).err();
+            let sent = reply.send(&sampled);
             let publishing = (retain || otlp).then(|| observation::publish(run, &sampled, document, &environment, observation::history_path(host, history), otlp));
-            let published = OptionFuture::from(publishing).await.and_then(Result::err);
-            DeploymentError::all(sent.into_iter().chain(published).chain(sampled.has_failures().then_some(DeploymentError::PartialMetrics)))
+            let published = OptionFuture::from(publishing).await.unwrap_or(Ok(()));
+            DeploymentError::all([sent, published].into_iter().filter_map(Result::err).chain(sampled.has_failures().then_some(DeploymentError::PartialMetrics)))
         })
         .await
     }
@@ -87,10 +85,10 @@ pub struct Cost {
 #[serde(deny_unknown_fields)]
 pub struct BillingPeriod {
     #[arg(long = "billed-from", required = false, requires = "until", help = "Read account billing for a date range starting on this UTC date")]
-    #[schemars(with = "String", extend("format" = "date"), description = "First UTC date of the account billing to read")]
+    #[schemars(with = "String", extend("format" = "date"))]
     pub from: Date,
     #[arg(long = "billed-until", required = false, requires = "from", help = "End date excluded from account billing reads")]
-    #[schemars(with = "String", extend("format" = "date"), description = "End date excluded from account billing reads")]
+    #[schemars(with = "String", extend("format" = "date"))]
     pub until: Date,
 }
 
@@ -98,12 +96,13 @@ pub struct BillingPeriod {
 impl Request for Cost {
     const NAME: &'static str = "cost";
     const ABOUT: &'static str = "Report provider catalog tariffs and optional account billing evidence";
+    const EFFECT: Effect = Effect::Read;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let (target, dates) = (plan::Target::Named(self.environment), self.billed.map(|BillingPeriod { from, until }| from..until));
         defined(lifetime, host, async |run, definition| {
             let costs = run.bounded(async || observation::cost::read(definition.document(), &target, host, processors()?, dates).await).await?;
-            reply.send_partial(&costs, costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
+            reply.send_partial(costs, |costs| costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
         })
         .await
     }
@@ -115,10 +114,8 @@ pub struct ReleaseImport {
     #[arg(help = "The named environment")]
     pub environment: Name,
     #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    #[schemars(description = "SQLite observation database. Defaults to the engine's user store")]
     pub history: Option<PathBuf>,
     #[arg(long, help = "Also export release signals using OpenTelemetry collector settings")]
-    #[schemars(description = "Also export release signals using OpenTelemetry collector settings")]
     #[serde(default)]
     pub otlp: bool,
 }
@@ -127,13 +124,14 @@ pub struct ReleaseImport {
 impl Request for ReleaseImport {
     const NAME: &'static str = "telemetry releases";
     const ABOUT: &'static str = "Import recorded release operations from a named environment into observation history";
+    const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let store = TelemetryStore::new(&observation::history_path(host, self.history));
             let imported = observation::import_releases(run, &store, self.otlp, definition.document(), &self.environment, host).await?;
             let partial = imported.exported.as_ref().is_some_and(|export| !export.is_complete());
-            reply.send_partial(&imported, partial.then(|| Failure::PartialExport.into()))
+            reply.send_partial(imported, |_| partial.then(|| Failure::PartialExport.into()))
         })
         .await
     }
@@ -148,10 +146,9 @@ pub struct Query {
     pub kind: QueryKind,
     #[arg(long, value_parser = words::<Signal>(), help = "Signal of the batches")]
     #[serde(default)]
-    #[schemars(schema_with = "word_schema::<Signal>", description = "Signal of the batches")]
+    #[schemars(schema_with = "word_schema::<Signal>")]
     pub signal: Option<Signal>,
     #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    #[schemars(description = "SQLite observation database. Defaults to the engine's user store")]
     pub history: Option<PathBuf>,
     #[arg(long, allow_negative_numbers = true, help = "First timestamp to include in RFC 3339 or Unix seconds. Defaults to one hour before --until")]
     pub since: Option<Moment>,
@@ -171,25 +168,19 @@ pub struct Query {
     pub trace: Option<String>,
     #[arg(long, value_parser = words::<Severity>(), help = "Lowest severity of a log record")]
     #[serde(default)]
-    #[schemars(schema_with = "word_schema::<Severity>", description = "Lowest severity of a log record")]
+    #[schemars(schema_with = "word_schema::<Severity>")]
     pub severity: Option<Severity>,
     #[arg(long, help = "Words in the body of a log record, the last one matched from its start")]
-    #[schemars(description = "Words in the body of a log record, the last one matched from its start")]
     pub contains: Option<String>,
     #[arg(long, help = "Name of a metric")]
-    #[schemars(description = "Name of a metric")]
     pub metric: Option<String>,
     #[arg(long, help = "Period each sample of a series covers. Defaults to the latest value alone")]
-    #[schemars(description = "Period each sample of a series covers. Defaults to the latest value alone")]
     pub step: Option<Duration>,
     #[arg(long, help = "Continue at the returned cursor for an earlier batch")]
-    #[schemars(description = "Continue at the returned cursor for an earlier batch")]
     pub before: Option<i64>,
     #[arg(long, help = "Maximum records per report. Defaults to 100")]
-    #[schemars(description = "Maximum records per report. Defaults to 100")]
     pub limit: Option<NonZero<u32>>,
     #[arg(long, requires = "deployment", conflicts_with = "before", help = "Compare route timings with this deployment ID")]
-    #[schemars(description = "Compare route timings of `deployment` with this deployment ID")]
     pub baseline: Option<String>,
 }
 
@@ -205,6 +196,7 @@ fn word_schema<Word: VariantArray + Copy + Into<&'static str>>(_: &mut SchemaGen
 impl Request for Query {
     const NAME: &'static str = "telemetry query";
     const ABOUT: &'static str = "Read retained OpenTelemetry evidence or project a service or error report";
+    const EFFECT: Effect = Effect::ReadLocal;
 
     async fn answer(self, run: &mut Run, client: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { kind, signal, history, since, until, namespace, environment, service, host, deployment, trace, severity, contains, metric, step, before, limit, baseline } = self;
@@ -236,30 +228,27 @@ impl Request for Query {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Probe {
     #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    #[schemars(description = "SQLite observation database. Defaults to the engine's user store")]
     pub history: Option<PathBuf>,
     #[command(flatten)]
     pub identity: ProbeArguments,
     #[arg(help = "Address to probe, as http://, https://, tcp://host:port or tls://host:port")]
-    #[schemars(description = "Address to probe, as http://, https://, tcp://host:port or tls://host:port")]
     pub endpoint: Url,
     #[arg(long, help = "HTTP method. Defaults to GET")]
     #[serde_as(as = "Option<DisplayFromStr>")]
-    #[schemars(with = "Option<String>", description = "HTTP method. Defaults to GET")]
+    #[schemars(with = "Option<String>")]
     pub method: Option<Method>,
     #[arg(long = "header", value_name = "NAME:VALUE", help = "Send an HTTP request header. Repeat for multiple headers")]
     #[serde(default)]
     pub headers: Vec<HeaderArgument>,
     #[arg(long = "check-timeout", help = "Maximum time for one check. Defaults to the cadence")]
-    #[schemars(description = "Maximum time for one check. Defaults to the cadence")]
     pub timeout: Option<Duration>,
     #[arg(long, help = "First accepted status")]
     #[serde_as(as = "Option<DisplayFromStr>")]
-    #[schemars(with = "Option<String>", description = "First accepted status")]
+    #[schemars(with = "Option<String>")]
     pub expect_from: Option<StatusCode>,
     #[arg(long, help = "Last accepted status")]
     #[serde_as(as = "Option<DisplayFromStr>")]
-    #[schemars(with = "Option<String>", description = "Last accepted status")]
+    #[schemars(with = "Option<String>")]
     pub expect_to: Option<StatusCode>,
     #[arg(long, help = "Continue probing on the stated cadence")]
     #[serde(skip)]
@@ -270,6 +259,7 @@ pub struct Probe {
 impl Request for Probe {
     const NAME: &'static str = "telemetry probe";
     const ABOUT: &'static str = "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result";
+    const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, identity, endpoint, method, headers, timeout, expect_from, expect_to, watch } = self;
@@ -312,12 +302,10 @@ impl Request for Probe {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Objective {
     #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    #[schemars(description = "SQLite observation database. Defaults to the engine's user store")]
     pub history: Option<PathBuf>,
     #[command(flatten)]
     pub identity: ProbeArguments,
     #[arg(long, help = "Target availability as a fraction between zero and one")]
-    #[schemars(description = "Target availability as a fraction between zero and one")]
     pub target: f64,
     #[arg(long, default_value_t = Objective::week())]
     #[serde(default = "Objective::week")]
@@ -327,10 +315,9 @@ pub struct Objective {
     #[arg(long = "alert", help = "Alert rule as name=budget:short-window:long-window. The name identifies the alert when its settings change")]
     #[serde(default)]
     #[serde_as(as = "Vec<DisplayFromStr>")]
-    #[schemars(with = "Vec<String>", description = "Alert rules as name=budget:short-window:long-window. The name identifies an alert when its settings change")]
+    #[schemars(with = "Vec<String>")]
     pub alerts: Vec<AlertRule>,
     #[arg(long, requires = "alerts", help = "POST firing and recovery transitions to this URL")]
-    #[schemars(description = "POST firing and recovery transitions of the alerts to this URL")]
     pub webhook: Option<Url>,
     #[arg(long, default_value_t = Objective::webhook_limit())]
     #[serde(default = "Objective::webhook_limit")]
@@ -347,6 +334,7 @@ impl Objective {
 impl Request for Objective {
     const NAME: &'static str = "telemetry slo";
     const ABOUT: &'static str = "Evaluate a service level objective against stored independent probes";
+    const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, identity, target, window, until, alerts, webhook, webhook_timeout } = self;
@@ -374,17 +362,14 @@ impl Request for Objective {
 #[serde(deny_unknown_fields)]
 pub struct Retention {
     #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    #[schemars(description = "SQLite observation database. Defaults to the engine's user store")]
     pub history: Option<PathBuf>,
     #[arg(value_parser = words::<Signal>(), help = "Signal whose limits change")]
     #[serde(default)]
-    #[schemars(schema_with = "word_schema::<Signal>", description = "Signal whose limits change")]
+    #[schemars(schema_with = "word_schema::<Signal>")]
     pub signal: Option<Signal>,
     #[arg(long, requires = "signal", help = "Keep batches of the signal received within this period, and longer while a delivery or a recurring exception needs them")]
-    #[schemars(description = "Keep batches of the signal received within this period")]
     pub age: Option<Duration>,
     #[arg(long, help = "Keep probe checks started within this period, which bounds the window of an objective")]
-    #[schemars(description = "Keep probe checks started within this period, which bounds the window of an objective")]
     pub checks: Option<Duration>,
 }
 
@@ -400,6 +385,7 @@ impl fmt::Display for RetentionReport {
 impl Request for Retention {
     const NAME: &'static str = "telemetry retention";
     const ABOUT: &'static str = "Show or change how long the observation history keeps each signal and probe checks";
+    const EFFECT: Effect = Effect::Replace;
 
     async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, signal, age, checks } = self;

@@ -206,7 +206,7 @@ pub(super) async fn run(
                 let operation = operation.clone();
                 let prepare = async {
                     let image = image(app).await?;
-                    let configuration = super::configuration::local(document, app, instances, &values, proxy)?;
+                    let configuration = super::configuration::local((document, project), app, instances, &values, proxy)?;
                     Ok((image, configuration))
                 };
                 Box::pin(task::run(target, app, (&name, process), prepare, (None, None), &operation, claim)).await

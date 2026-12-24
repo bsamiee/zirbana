@@ -163,7 +163,7 @@ async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Proj
     let inspection = async {
         let observed = docker.observe_project(project, bound).await?;
         let plan = zirbana_docker::projects::plan::Plan::new(project, &[], &[], &observed).map_err(DriverError::from)?;
-        docker.apply_plan(project, plan, Vec::new(), &BTreeSet::new(), bound).await?;
+        docker.apply_plan(project, plan, bound).await?;
         Ok::<_, DeploymentError>(observed)
     };
     let observed = inspection.await.map_err(incomplete)?;

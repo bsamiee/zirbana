@@ -84,8 +84,6 @@ pub enum Cancel {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
-    #[error("{engine} has no supported client for this account")]
-    UnsupportedClient { engine: ServiceEngine },
     #[error("the store's record of `{instance}` holds no {field}")]
     Missing { instance: Name, field: String },
     #[error("cannot transfer data implicitly. {}", _0.iter().format("\n"))]
@@ -321,6 +319,7 @@ impl DeploymentError {
             Self::Machines(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
             Self::Provisioning(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
             Self::Observations(errors) => errors.iter().find_map(Self::recovery),
+            Self::PartialPlan(plan) => plan.inventory()?.unread().find_map(Self::recovery),
             Self::Cleanup { source, cleanup } => source.recovery().or_else(|| cleanup.recovery()),
             _ => None,
         }

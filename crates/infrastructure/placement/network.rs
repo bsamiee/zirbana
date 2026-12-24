@@ -1,3 +1,4 @@
+use core::fmt;
 use core::net::IpAddr;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,11 +16,14 @@ use crate::scheduling::Evidence;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum PathKind {
+    #[display("peered with {destination_network}")]
     Peering { destination_network: Name },
+    #[display("through {machine}")]
     Gateway { machine: Id<{ Kind::Machine }> },
+    #[display("via overlay")]
     Overlay,
 }
 
@@ -34,6 +38,15 @@ pub struct PrivatePath {
     pub kind: Option<PathKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed: Option<IpAddr>,
+}
+
+impl fmt::Display for PrivatePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} to {}", self.source, self.destination)?;
+        self.network.iter().try_for_each(|network| write!(f, " via {network}"))?;
+        self.kind.iter().try_for_each(|kind| write!(f, " {kind}"))?;
+        self.observed.iter().try_for_each(|address| write!(f, " at {address}"))
+    }
 }
 
 impl PrivatePath {

@@ -5,6 +5,7 @@ use core::str::FromStr;
 use async_trait::async_trait;
 use jiff::Timestamp;
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
 use uuid::Uuid;
@@ -28,19 +29,35 @@ pub use access::{Connect, Exec, Logs};
 pub use backups::{BackupCreate, BackupList, BackupTest};
 pub use daemons::{Daemon, DaemonAction, DaemonError, DaemonInstance, DaemonReport};
 pub use failures::FailureClass;
-pub use releases::{Apply, ApplyPlan, Delivery, Destroy, Generate, Plan, Proposal, Review, Rollback};
+pub(crate) use releases::deployed;
+pub use releases::{Apply, Delivery, Destroy, Generate, Plan, Review, Rollback};
 pub use state::{Adopt, Inspect, Repair, Revisions, Unlock};
 pub use telemetry::{BillingPeriod, Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[async_trait(?Send)]
-pub trait Request: Sized {
+pub trait Request: clap::Args + DeserializeOwned + JsonSchema + 'static {
     const NAME: &'static str;
     const ABOUT: &'static str;
+    const EFFECT: Effect;
     const REPEATS: bool = false;
 
     async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Read,
+    ReadLocal,
+    Create,
+    Change,
+    Replace,
+    Run,
+}
+
+pub trait Visitor {
+    fn visit<R: Request>(&mut self);
 }
 
 pub trait Answer: erased_serde::Serialize + Display {}
@@ -54,8 +71,9 @@ pub trait Reply {
 }
 
 impl dyn Reply + '_ {
-    pub(crate) fn send_partial(&mut self, value: &dyn Answer, failures: impl IntoIterator<Item = DeploymentError>) -> Result<(), DeploymentError> {
-        DeploymentError::all(self.send(value).err().into_iter().chain(failures))
+    pub(crate) fn send_partial<T: Answer, F: IntoIterator<Item = DeploymentError>>(&mut self, value: T, failures: impl FnOnce(T) -> F) -> Result<(), DeploymentError> {
+        let sent = self.send(&value).err();
+        DeploymentError::all(sent.into_iter().chain(failures(value)))
     }
 }
 
@@ -129,6 +147,32 @@ impl ProbeArguments {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn each(visitor: &mut impl Visitor) {
+    visitor.visit::<Generate>();
+    visitor.visit::<Plan>();
+    visitor.visit::<Apply>();
+    visitor.visit::<Rollback>();
+    visitor.visit::<Destroy>();
+    visitor.visit::<Daemon<{ DaemonAction::Status }>>();
+    visitor.visit::<Daemon<{ DaemonAction::Restart }>>();
+    visitor.visit::<Inspect>();
+    visitor.visit::<Revisions>();
+    visitor.visit::<Repair>();
+    visitor.visit::<Adopt>();
+    visitor.visit::<Unlock>();
+    visitor.visit::<BackupCreate>();
+    visitor.visit::<BackupList>();
+    visitor.visit::<BackupTest>();
+    visitor.visit::<Delivery>();
+    visitor.visit::<Metrics>();
+    visitor.visit::<Query>();
+    visitor.visit::<Probe>();
+    visitor.visit::<Objective>();
+    visitor.visit::<ReleaseImport>();
+    visitor.visit::<Retention>();
+    visitor.visit::<Cost>();
+}
 
 pub async fn defined<T>(run: &mut Run, host: &Host, work: impl AsyncFnOnce(&mut Run, &Definition) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let within = run.limit();

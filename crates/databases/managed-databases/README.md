@@ -1,49 +1,74 @@
 # [MANAGED_DATABASES]
 
-`zirbana-managed-databases` works with database servers a cloud runs: which sizes and versions it offers, how a server is doing, and on DigitalOcean its creation, resize, connection pools and deletion. PostgreSQL and Valkey share one server model.
+`zirbana-managed-databases` manages database servers a cloud runs, from the offer to the final backup. PostgreSQL and Valkey share one server model.
 
-Each provider is a feature: `aws` (RDS), `azure` (Database for PostgreSQL Flexible Server), `digitalocean` (Managed Databases) and `google` (Cloud SQL). No feature is on by default.
+Each server and connection pool follows the `Supplier` contract of [`zirbana-accounts`](../../cloud/accounts/README.md), so finding, adopting, creating, changing and removing one works as it does for a machine or a disk.
 
-| [INDEX] | [OPERATION]                                             | [AWS] | [AZURE] | [DIGITALOCEAN] | [GOOGLE] |
-| :-----: | :------------------------------------------------------ | :---: | :-----: | :------------: | :------: |
-|  [01]   | Read an offer                                           |   ●   |    ●    |       ●        |    ●     |
-|  [02]   | Read a server                                           |   ●   |    ●    |       ●        |    ●     |
-|  [03]   | List, find, create, update, delete, read its connection |       |         |       ●        |          |
-|  [04]   | Apply and remove a connection pool                      |       |         |       ●        |          |
+## [01]-[PROVIDERS]
 
-## [01]-[CREATE_A_SERVER]
+Each provider is a feature. No feature is on by default.
+
+| [INDEX] | [FEATURE]      | [ACCOUNT]             | [SERVICE]                               | [POOLS] | [RESTORES_FROM]       |
+| :-----: | :------------- | :-------------------- | :-------------------------------------- | :-----: | :-------------------- |
+|  [01]   | `aws`          | `aws::Account`        | RDS                                     |   No    | Backup, point in time |
+|  [02]   | `azure`        | `azure::Subscription` | Database for PostgreSQL Flexible Server |   No    | Backup, point in time |
+|  [03]   | `digitalocean` | `digitalocean::Team`  | Managed Databases                       |   Yes   | Backup, point in time |
+|  [04]   | `google`       | `google::Project`     | Cloud SQL                               |   No    | Backup                |
+
+## [02]-[CREATE_A_SERVER]
 
 ```toml
 [dependencies]
+tokio = { version = "1", features = ["time"] }
 uuid = "1"
 zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
 zirbana-managed-databases = { version = "0.0.0", features = ["digitalocean"] }
 ```
 
 ```rust
+use std::collections::BTreeSet;
 use std::num::NonZero;
 
+use tokio::time::{Duration, sleep};
 use uuid::Uuid;
-use zirbana_accounts::ProviderError;
-use zirbana_accounts::digitalocean::Client;
-use zirbana_managed_databases::servers::digitalocean::Servers;
-use zirbana_managed_databases::servers::{Engine, Server, ServerSpec};
+use zirbana_accounts::digitalocean::{Client, Team};
+use zirbana_accounts::{Lookup, ProviderError, Supplier};
+use zirbana_managed_databases::servers::{Access, Capacity, Connection, Engine, Request, Server, Source};
 
-pub async fn orders(token: &str, request: Uuid) -> Result<Server, ProviderError> {
-    let servers = Servers { client: Client::connect(token)?, region: "fra1".to_owned() };
-    let spec = ServerSpec {
+pub async fn orders(token: &str, droplet: &str, owner: Uuid) -> Result<Connection, ProviderError> {
+    let team = Team::new(Client::connect(token)?, Some("fra1".to_owned()));
+    let servers: &dyn Supplier<Server> = &team;
+    let capacity = Capacity { size: "db-s-2vcpu-4gb".to_owned(), nodes: NonZero::<u32>::MIN, storage_bytes: None };
+    let sources = BTreeSet::from([Source::Machine(droplet.to_owned())]);
+    let request = Request {
         name: "orders",
         engine: Engine::Postgres,
         version: Some("18"),
-        size: "db-s-2vcpu-4gb",
-        nodes: NonZero::<u32>::MIN,
+        capacity: &capacity,
         network: None,
-        storage_bytes: None,
+        sources: &sources,
+        administrator: None,
+        restore: None,
     };
-    servers.create(&spec, request).await
+    servers.create(request, owner).await?;
+    loop {
+        match servers.read(Lookup::Owner(owner)).await? {
+            Some(server) if server.ready => break team.connection(&server, true).await,
+            _ => sleep(Duration::from_secs(15)).await,
+        }
+    }
 }
 ```
 
-Store `request` before the call. It marks the server's owner, so repeating the call after a lost reply returns the same server, and `update`, `delete` and `connection` refuse a server another request created. Creation finishes when `Server::ready` is true.
+`Connection` holds the endpoint, the administrator and maintenance database where the provider issues them, and the certificate authority that verifies the server.
 
-Each provider implements `servers::ServerProvider` and `offers::OfferProvider`, so one call reads any of them.
+## [03]-[OPERATIONS]
+
+- `Request::network` places the server on a private network, and `sources` lists what can reach it
+- `Request::administrator` sets the login. Azure requires it for a new server, and DigitalOcean issues its own and refuses one
+- Without an administrator, RDS keeps a generated password in Secrets Manager, and Cloud SQL leaves `postgres` without a password
+- `Change::Resize` sets size, nodes and storage. `Change::Admit` replaces the allowed sources
+- `Access::backups` lists what `Restore::Backup` accepts
+- Removal on RDS and Cloud SQL takes a final backup first
+- `Pool` takes the server, database and user it serves. Its change is its size
+- `offers::Catalog::offer` reads versions, zones, storage, extensions, parameters and prices of one size. `warnings` lists what the provider left out

@@ -35,7 +35,7 @@ interface Reply {
 }
 
 const queue = { store: 'postgres', name: 'uploads', url: 'postgres://media@db/media', poolUrl: 'postgres://media@pool/media', role: 'receiver' } as const;
-const opening = { source: { queue: { store: 'postgres', name: 'uploads', url: 'postgres://media@db/media', pool_url: 'postgres://media@pool/media' } } };
+const opening = { source: { url: 'postgres://media@db/media', pool_url: 'postgres://media@pool/media', name: 'uploads' }, worker: {} };
 const lease = { id: '01a2a627-4d94-7283-95b4-592502eb3324', delivery: '01a2127a-5c3e-7c01-9d6f-2f1b3c4d5e6f', attempt: 2 };
 const enqueued = '2026-11-24T03:00:00.123456789Z';
 const delivered = (payload: string, { id, delivery, attempt } = lease, headers = '{}') =>
@@ -149,7 +149,7 @@ await test('only the live delivery can cancel a handler and a cancelled attempt 
         reasons.push(signal.reason);
     });
     await finished;
-    assert.deepEqual(await requests(), [opening, { shutdown: {} }, settlement(retry)]);
+    assert.deepEqual(await requests(), [opening, 'shutdown', settlement(retry)]);
     assert.deepEqual(reasons, ['timeout']);
 });
 

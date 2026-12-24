@@ -14,7 +14,7 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_backup::{ArchiveFormat, Repository, RepositoryError, Subject};
 use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
@@ -414,7 +414,7 @@ fn unrecorded(database: &Database) -> DriverError { DriverError::from(PlanError:
 
 // --- [RECOVERY]
 
-pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: &Host, request: &str) -> Result<Recovery, DeploymentError> {
+pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: &Host, request: &Address) -> Result<Recovery, DeploymentError> {
     let deadline = run.deadline();
     run.bounded(async || {
         let home = EngineHome::User(&host.home);
@@ -449,12 +449,11 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
     .await
 }
 
-fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>], subject: &str) -> Result<Database, DeploymentError> {
-    let missing = || DeploymentError::Destination { name: subject.to_owned(), reason: "choose a deployed PostgreSQL resource by app and key".to_owned() };
-    let (app, key) = subject.split_once('.').ok_or_else(missing)?;
-    let app = document.apps.iter().find(|declared| declared.id.name().as_ref() == app).ok_or_else(missing)?;
-    let key = key.parse().map_err(|_| missing())?;
-    match Bindings::new(instances).get(app, &key).map_err(DriverError::from)?.ok_or_else(missing)? {
+fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>], request: &Address) -> Result<Database, DeploymentError> {
+    let missing = || DeploymentError::Destination { name: request.to_string(), reason: "choose a deployed PostgreSQL resource of an app".to_owned() };
+    let [Segment::App(app), Segment::Database(key)] = request.segments() else { return Err(missing()) };
+    let app = document.apps.iter().find(|declared| declared.id.name() == app).ok_or_else(missing)?;
+    match Bindings::new(instances).get(app, key).map_err(DriverError::from)?.ok_or_else(missing)? {
         Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) =>
             database(binding.instance, binding.share).ok_or_else(|| BackupError::Database(Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() }).into()),
         _ => Err(missing()),

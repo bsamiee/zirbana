@@ -1,12 +1,15 @@
 use core::fmt;
+use core::future::ready;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
 
-use bollard::models::{ContainerBlkioStatEntry, ContainerInspectResponse, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData, HealthStatusEnum};
+use bollard::models::{
+    ContainerBlkioStatEntry, ContainerCpuUsage, ContainerInspectResponse, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData, HealthStatusEnum,
+};
 use bollard::query_parameters::StatsOptions;
-use futures::TryStreamExt;
-use futures::future::OptionFuture;
+use futures::future::{self, OptionFuture};
+use futures::{Stream, TryFutureExt, TryStreamExt};
 use jiff::Timestamp;
 use serde::{Serialize, Serializer};
 use tokio::time::{Instant, timeout_at};
@@ -44,13 +47,8 @@ pub struct ContainerState {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Measurements {
     pub time: Timestamp,
-    pub cpu_total_ns: Option<u64>,
-    pub cpu_user_ns: Option<u64>,
-    pub cpu_system_ns: Option<u64>,
-    pub cores_since: Option<Timestamp>,
-    pub total_cores: Option<f64>,
-    pub user_cores: Option<f64>,
-    pub system_cores: Option<f64>,
+    pub cpu: ContainerCpuUsage,
+    pub cores: Option<Cores>,
     pub online_cpus: Option<u32>,
     pub throttling: Option<ContainerThrottlingData>,
     pub memory_bytes: Option<u64>,
@@ -62,17 +60,22 @@ pub struct Measurements {
     pub tasks: Option<u64>,
     pub networks: Option<BTreeMap<String, ContainerNetworkStats>>,
     pub disk_bytes: Option<Vec<ContainerBlkioStatEntry>>,
-    pub disk_operations: Option<Vec<ContainerBlkioStatEntry>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct Cores {
+    pub since: Timestamp,
+    pub total: f64,
+    pub user: Option<f64>,
+    pub system: Option<f64>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SampleError {
     #[error("Docker returned no current container sample")]
     NoSample,
-    #[error("Docker container sampling exceeded its deadline")]
-    SampleDeadline(#[source] tokio::time::error::Elapsed),
-    #[error("Docker container inspection exceeded its deadline")]
-    InspectionDeadline(#[source] tokio::time::error::Elapsed),
+    #[error("Docker did not answer before the deadline")]
+    Deadline(#[from] tokio::time::error::Elapsed),
     #[error("Docker omitted the container state")]
     NoState,
     #[error("Docker returned an invalid time")]
@@ -88,22 +91,24 @@ pub enum SampleError {
 // --- [SAMPLING]
 
 impl Docker {
-    pub async fn statistics(&self, id: &str, deadline: Instant) -> ContainerUsage {
+    pub fn usage(&self, id: &str) -> impl Stream<Item = Result<Measurements, SampleError>> {
+        let frames = async move {
+            let container = ContainerState::new(self.api().inspect_container(id, None).await?, Timestamp::now())?;
+            let frames = self.api().stats(id, Some(StatsOptions { stream: true, one_shot: false })).map_err(SampleError::from);
+            Ok(frames.try_filter_map(move |frame| ready(Measurements::new(frame, Some(&container), None))))
+        };
+        frames.try_flatten_stream()
+    }
+
+    pub async fn statistics(&self, id: &str, previous: Option<&Measurements>, deadline: Instant) -> ContainerUsage {
         let now = Instant::now();
         let sampling = now + deadline.saturating_duration_since(now) / 2;
-        let read = async |one_shot, limit| {
-            timeout_at(limit, self.api().stats(id, Some(StatsOptions { stream: false, one_shot })).try_next())
-                .await
-                .map_err(SampleError::SampleDeadline)?
-                .map(Option::unwrap_or_default)
-                .map_err(SampleError::from)
-        };
-        let frame = read(false, sampling).await;
-        let container =
-            timeout_at(deadline, self.api().inspect_container(id, None)).await.map_err(SampleError::InspectionDeadline).and_then(|inspection| ContainerState::new(inspection?, Timestamp::now()));
+        let read = async |one_shot, limit| Ok::<_, SampleError>(timeout_at(limit, self.api().stats(id, Some(StatsOptions { stream: false, one_shot })).try_next()).await??.unwrap_or_default());
+        let inspecting = async { ContainerState::new(timeout_at(deadline, self.api().inspect_container(id, None)).await??, Timestamp::now()) };
+        let (frame, container) = future::join(read(previous.is_some(), sampling), inspecting).await;
         let blank = matches!(&frame, Ok(frame) if instant(frame.read.as_deref()).is_ok_and(|time| time.is_none()));
         let direct = OptionFuture::from((blank && !stopped(container.as_ref().ok()) && Instant::now() < deadline).then(|| read(true, deadline))).await;
-        let build = |sample| Measurements::new(sample, container.as_ref().ok());
+        let build = |sample| Measurements::new(sample, container.as_ref().ok(), previous);
         let sample = match (direct, frame.and_then(build)) {
             (Some(Ok(one_shot)), _) => build(one_shot),
             (Some(Err(error)), Err(SampleError::NoSample)) => Err(error),
@@ -151,56 +156,46 @@ impl ContainerState {
 }
 
 impl Measurements {
-    pub fn new(frame: ContainerStatsResponse, container: Option<&ContainerState>) -> Result<Option<Self>, SampleError> {
-        let (time, previous) = (instant(frame.read.as_deref())?, instant(frame.preread.as_deref())?);
+    pub fn new(frame: ContainerStatsResponse, container: Option<&ContainerState>, previous: Option<&Self>) -> Result<Option<Self>, SampleError> {
+        let time = instant(frame.read.as_deref())?;
         frame.os_type.filter(|platform| !platform.is_empty() && platform != "linux").map_or(Ok(()), |platform| Err(SampleError::Platform(platform)))?;
         (time.is_some() || stopped(container)).then_some(()).ok_or(SampleError::NoSample)?;
-        Ok(time.map(|time| {
-            let cpu = frame.cpu_stats.unwrap_or_default();
-            let (spent, before) = (cpu.cpu_usage.unwrap_or_default(), frame.precpu_stats.and_then(|stats| stats.cpu_usage).unwrap_or_default());
-            let started = container.and_then(|held| held.started);
-            let reset = spent.total_usage.zip(before.total_usage).is_some_and(|(now, old)| now < old);
-            let window = previous.zip(started).and_then(|(since, started)| (!reset && started <= since && since < time).then_some(since));
-            let cores = |current: Option<u64>, prior: Option<u64>| Some(Duration::from_nanos(current?.checked_sub(prior?)?).div_duration_f64(time.duration_since(window?).unsigned_abs()));
-            let (total_cores, user_cores, system_cores) =
-                (cores(spent.total_usage, before.total_usage), cores(spent.usage_in_usermode, before.usage_in_usermode), cores(spent.usage_in_kernelmode, before.usage_in_kernelmode));
-            let cores_since = window.filter(|_| total_cores.is_some() || user_cores.is_some() || system_cores.is_some());
-            let memory = frame.memory_stats.unwrap_or_default();
-            let stats = memory.stats.as_ref();
-            let count = |names: [&str; 2]| names.into_iter().find_map(|name| stats?.get(name).copied());
-            let major_faults = count(["total_pgmajfault", "pgmajfault"]);
-            let minor_faults = [("total_pgfault", "total_pgmajfault"), ("pgfault", "pgmajfault")]
-                .into_iter()
-                .find_map(|(all, major)| stats?.get(all).copied().zip(stats?.get(major).copied()))
-                .and_then(|(faults, major)| faults.checked_sub(major));
-            let owned = container.and_then(|held| held.network_mode.as_deref()).is_some_and(|mode| !mode.starts_with("container:") && !matches!(mode, "host" | "none"));
-            let disks = frame.blkio_stats.unwrap_or_default();
-            let transfers = |rows: Vec<ContainerBlkioStatEntry>| {
-                let rows = rows.into_iter().map(|row| ContainerBlkioStatEntry { op: row.op.map(|op| op.to_ascii_lowercase()), ..row });
-                rows.filter(|row| matches!(row.op.as_deref(), Some("read" | "write"))).collect()
-            };
-            Self {
-                time,
-                cpu_total_ns: spent.total_usage,
-                cpu_user_ns: spent.usage_in_usermode,
-                cpu_system_ns: spent.usage_in_kernelmode,
-                cores_since,
-                total_cores,
-                user_cores,
-                system_cores,
-                online_cpus: cpu.online_cpus,
-                throttling: cpu.throttling_data.filter(|data| data.periods > Some(0)),
-                memory_bytes: memory.usage,
-                working_set_bytes: memory.usage.zip(count(["total_inactive_file", "inactive_file"])).map(|(usage, inactive)| usage.saturating_sub(inactive)),
-                rss_bytes: count(["total_rss", "anon"]),
-                memory_limit_hits: memory.failcnt,
-                minor_faults,
-                major_faults,
-                tasks: frame.pids_stats.and_then(|counts| counts.current),
-                networks: frame.networks.filter(|_| owned).map(|networks| networks.into_iter().map(|(name, io)| (name, ContainerNetworkStats { rx_errors: None, tx_errors: None, ..io })).collect()),
-                disk_bytes: disks.io_service_bytes_recursive.map(transfers),
-                disk_operations: disks.io_serviced_recursive.map(transfers),
-            }
+        let Some(time) = time else { return Ok(None) };
+        let cpu = frame.cpu_stats.unwrap_or_default();
+        let spent = cpu.cpu_usage.unwrap_or_default();
+        let (since, before) = match previous {
+            Some(earlier) => (Some(earlier.time), earlier.cpu.clone()),
+            None => (instant(frame.preread.as_deref())?, frame.precpu_stats.and_then(|stats| stats.cpu_usage).unwrap_or_default()),
+        };
+        let started = container.and_then(|held| held.started);
+        let cores = since.filter(|&since| started.is_some_and(|started| started <= since) && since < time).and_then(|since| {
+            let window = time.duration_since(since).unsigned_abs();
+            let used = |counter: fn(&ContainerCpuUsage) -> Option<u64>| Some(Duration::from_nanos(counter(&spent)?.checked_sub(counter(&before)?)?).div_duration_f64(window));
+            Some(Cores { since, total: used(|usage| usage.total_usage)?, user: used(|usage| usage.usage_in_usermode), system: used(|usage| usage.usage_in_kernelmode) })
+        });
+        let memory = frame.memory_stats.unwrap_or_default();
+        let count = |name: &str| memory.stats.as_ref()?.get(name).copied();
+        let major_faults = count("pgmajfault");
+        let owned = container.and_then(|held| held.network_mode.as_deref()).is_some_and(|mode| !mode.starts_with("container:") && !matches!(mode, "host" | "none"));
+        let transfers = |rows: Vec<ContainerBlkioStatEntry>| {
+            let rows = rows.into_iter().map(|row| ContainerBlkioStatEntry { op: row.op.map(|op| op.to_ascii_lowercase()), ..row });
+            rows.filter(|row| matches!(row.op.as_deref(), Some("read" | "write"))).collect()
+        };
+        Ok(Some(Self {
+            time,
+            cpu: spent,
+            cores,
+            online_cpus: cpu.online_cpus,
+            throttling: cpu.throttling_data.filter(|data| data.periods > Some(0)),
+            memory_bytes: memory.usage,
+            working_set_bytes: memory.usage.zip(count("inactive_file")).map(|(usage, inactive)| usage.saturating_sub(inactive)),
+            rss_bytes: count("anon"),
+            memory_limit_hits: memory.failcnt,
+            minor_faults: count("pgfault").zip(major_faults).and_then(|(faults, major)| faults.checked_sub(major)),
+            major_faults,
+            tasks: frame.pids_stats.and_then(|counts| counts.current),
+            networks: frame.networks.filter(|_| owned).map(|networks| networks.into_iter().map(|(name, io)| (name, ContainerNetworkStats { rx_errors: None, tx_errors: None, ..io })).collect()),
+            disk_bytes: frame.blkio_stats.and_then(|disks| disks.io_service_bytes_recursive).map(transfers),
         }))
     }
 }
@@ -226,17 +221,15 @@ impl fmt::Display for ContainerUsage {
         match &self.sample {
             Ok(Some(sample)) => {
                 let seconds = |nanos: Option<u64>| nanos.map(|nanos| format!("{:.1?}", Duration::from_nanos(nanos)));
-                let cores = sample.total_cores.map(|cores| format!("{cores:.2}"));
+                let cores = sample.cores.map(|cores| format!("{:.2}", cores.total));
                 let throttled = sample.throttling.as_ref().and_then(|data| Some(format!("{} of {} periods for {}", data.throttled_periods?, data.periods?, seconds(data.throttled_time)?)));
                 writeln!(f, "  Sample {}{}", sample.time, fact(" · tasks ", sample.tasks, ""))?;
-                write!(f, "  CPU{}{}{}", fact(" ", cores, " cores"), fact(" · user ", seconds(sample.cpu_user_ns), ""), fact(" · system ", seconds(sample.cpu_system_ns), ""))?;
+                write!(f, "  CPU{}{}{}", fact(" ", cores, " cores"), fact(" · user ", seconds(sample.cpu.usage_in_usermode), ""), fact(" · system ", seconds(sample.cpu.usage_in_kernelmode), ""))?;
                 writeln!(f, "{}{}", fact(" · online CPUs ", sample.online_cpus, ""), fact(" · throttled ", throttled, ""))?;
                 write!(f, "  Memory{}{}", fact(" ", sample.memory_bytes, " B"), fact(" · working set ", sample.working_set_bytes, " B"))?;
                 writeln!(f, "{}", fact(" · limit hits ", sample.memory_limit_hits, ""))?;
                 sample.networks.iter().flatten().try_for_each(|(name, io)| writeln!(f, "  Network {name}{}{}", fact(" received ", io.rx_bytes, " B"), fact(" · transmitted ", io.tx_bytes, " B")))?;
-                [(" B", &sample.disk_bytes), (" operations", &sample.disk_operations)].into_iter().try_for_each(|(unit, rows)| {
-                    rows.iter().flatten().try_for_each(|row| writeln!(f, "  Disk{}{}{}", fact(" ", device(row), ""), fact(" ", row.op.as_ref(), ""), fact(" ", row.value, unit)))
-                })
+                sample.disk_bytes.iter().flatten().try_for_each(|row| writeln!(f, "  Disk{}{}{}", fact(" ", device(row), ""), fact(" ", row.op.as_ref(), ""), fact(" ", row.value, " B")))
             }
             Ok(None) => Ok(()),
             Err(error) => writeln!(f, "  Container sample failed: {}", Report::new(error)),

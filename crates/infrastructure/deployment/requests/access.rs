@@ -3,11 +3,9 @@ use std::ffi::OsString;
 use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
-use zirbana::names::Name;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{Address, Id, Kind, LOCAL};
 
 use super::Moment;
-use crate::access::Address;
 use crate::plan::Target;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -15,7 +13,7 @@ use crate::plan::Target;
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Connect {
-    #[arg(help = "Machine, app.process, app.request, or container name. Prefix a replica with machine/ to select its host")]
+    #[arg(help = "Address of a machine, process, resource or container, such as app:shop/database:db. Prefix it with machine:<name>/ to select a host")]
     pub name: Address,
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
@@ -37,8 +35,8 @@ impl Connect {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Exec {
-    #[arg(help = "The app whose values the command receives")]
-    pub app: Name,
+    #[arg(help = "The app whose values the command receives, such as app:shop")]
+    pub app: Id<{ Kind::App }>,
     #[arg(last = true, required = true, help = "The command and its arguments, after `--`")]
     #[schemars(with = "Vec<String>", length(min = 1), description = "The command and its arguments")]
     #[serde(deserialize_with = "command")]
@@ -56,7 +54,7 @@ impl Exec {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Logs {
-    #[arg(help = "App.process, app.request, or container name, optionally prefixed with machine/")]
+    #[arg(help = "Address of an app, process, resource or container, such as app:shop/process:web. Prefix it with machine:<name>/ to select a host")]
     pub name: Address,
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
@@ -64,11 +62,9 @@ pub struct Logs {
     #[arg(long, short, help = "Continue until the container stops or you interrupt the command")]
     #[serde(skip)]
     pub follow: bool,
-    #[arg(long, help = "Show only the last N lines before following")]
-    #[schemars(description = "Read only the last lines")]
+    #[arg(long, help = "Show only the last N lines of each container before following")]
     pub tail: Option<usize>,
     #[arg(long, help = "Include the recorded timestamp of each line")]
-    #[schemars(description = "Include the recorded timestamp of each line")]
     #[serde(default)]
     pub timestamps: bool,
     #[arg(long, allow_negative_numbers = true, help = "First timestamp to include, in RFC 3339 or Unix seconds")]
@@ -79,7 +75,7 @@ pub struct Logs {
 
 impl Logs {
     pub const NAME: &'static str = "logs";
-    pub const ABOUT: &'static str = "Read a deployed app or service's standard output and errors";
+    pub const ABOUT: &'static str = "Read the standard output and errors of every container of an app, process or service";
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

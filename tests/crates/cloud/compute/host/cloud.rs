@@ -7,16 +7,17 @@ use std::{io, thread};
 
 use aws_sdk_ec2::types::Placement;
 use uuid::Uuid;
-use zirbana_accounts::aws::{AccessKey, connect};
-use zirbana_accounts::{Operation, Progress, ProviderError};
-use zirbana_compute::disks::Disks;
-use zirbana_compute::machines::{Machine, MachineIdentity, Machines, aws};
+use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::{Location, Lookup, Observation, Recorded, Resource, Supplier};
+use zirbana_compute::disks::{Disk, Snapshot};
+use zirbana_compute::machines::Machine;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(crate) type Outcome<T> = Result<T, Box<dyn Error>>;
 
 const IMAGE: &str = "motoserver/moto@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219";
+const REGION: &str = "us-west-2";
 const ZONE: &str = "us-west-2a";
 const PAUSE: Duration = Duration::from_millis(100);
 const ATTEMPTS: usize = 300;
@@ -33,7 +34,7 @@ impl Drop for Container {
 pub(crate) struct Cloud {
     _container: Container,
     image: String,
-    region: aws::Region,
+    account: Account,
     client: aws_sdk_ec2::Client,
 }
 
@@ -49,30 +50,36 @@ impl Cloud {
         });
         attempts.any(|ready| ready).ok_or("the cloud did not start")?;
         let address = docker(&["port", &container.0, "5000/tcp"])?;
-        let config = connect(Some(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("us-west-2")).await;
+        let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some(REGION)).await;
         let config = config.into_builder().endpoint_url(format!("http://{address}")).build();
         let client = aws_sdk_ec2::Client::new(&config);
         let images = client.describe_images().send().await?;
         let image = images.images().iter().filter(|image| image.root_device_type().is_some_and(|kind| kind.as_str() == "ebs")).find_map(|image| image.image_id());
-        Ok(Self { _container: container, image: image.ok_or("the cloud has no image")?.to_owned(), region: aws::Region::new(config, Some(ZONE.to_owned())), client })
+        Ok(Self {
+            _container: container,
+            image: image.ok_or("the cloud has no image")?.to_owned(),
+            account: Account::new(&config, Location { region: Some(REGION.to_owned()), zone: Some(ZONE.to_owned()) }),
+            client,
+        })
     }
 
-    pub(crate) fn machines(&self, size: &str) -> Machines { aws::Machines { region: self.region.clone(), instance_type: size.to_owned(), launch: None }.into() }
+    pub(crate) fn machines(&self) -> &dyn Supplier<Machine> { &self.account }
 
-    pub(crate) fn disks(&self) -> Disks { self.region.clone().into() }
+    pub(crate) fn disks(&self) -> &dyn Supplier<Disk> { &self.account }
 
-    pub(crate) async fn launched(&self) -> Outcome<Machine> {
+    pub(crate) fn snapshots(&self) -> &dyn Supplier<Snapshot> { &self.account }
+
+    pub(crate) async fn launched(&self) -> Outcome<Observation<Machine>> {
         let launch = self.client.run_instances().image_id(&self.image).instance_type(SIZE.into()).placement(Placement::builder().availability_zone(ZONE).build()).min_count(1).max_count(1);
         let launch = launch.send().await?;
         let id = launch.instances().first().and_then(|instance| instance.instance_id()).ok_or("the cloud launched nothing")?;
-        Ok(self.machines(SIZE).read(id).await?.ok_or("the launched machine is gone")?)
+        settled(self.machines(), id, |machine| machine.ready).await
     }
 
-    pub(crate) async fn adopted(&self, owner: Uuid) -> Outcome<Machine> {
-        let (machine, machines) = (self.launched().await?, self.machines(SIZE));
-        let adoption = machines.adopt(MachineIdentity { id: &machine.id, immutable: &machine.id, owner: Some(owner) }).await?;
-        finished(adoption.operation, async |operation| machines.status(operation).await).await?;
-        Ok(machine)
+    pub(crate) async fn adopted(&self, owner: Uuid) -> Outcome<Recorded> {
+        let held = Recorded { identity: self.launched().await?.identity, owner: Some(owner) };
+        self.machines().adopt(&held).await?;
+        Ok(held)
     }
 }
 
@@ -81,13 +88,12 @@ fn docker(arguments: &[&str]) -> io::Result<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()).ok_or_else(|| io::Error::other(String::from_utf8_lossy(&output.stderr).into_owned()))
 }
 
-pub(crate) async fn finished(operation: Option<Operation>, status: impl AsyncFn(&Operation) -> Result<Progress, ProviderError>) -> Outcome<()> {
-    let Some(operation) = operation else { return Ok(()) };
+pub(crate) async fn settled<T: Resource>(supplier: &dyn Supplier<T>, id: &str, is_settled: impl Fn(&Observation<T>) -> bool) -> Outcome<Observation<T>> {
     for _ in 0..ATTEMPTS {
-        if status(&operation).await? != Progress::Pending {
-            return Ok(());
+        if let Some(found) = supplier.read(Lookup::Id(id)).await?.filter(&is_settled) {
+            return Ok(found);
         }
         tokio::time::sleep(PAUSE).await;
     }
-    Err(format!("{operation} did not finish").into())
+    Err(format!("{id} did not settle").into())
 }
