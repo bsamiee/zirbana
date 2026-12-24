@@ -15,10 +15,12 @@ use crate::ecosystems::{BuildInputs, DEBIAN, EcosystemError, IMAGES, Images, Inp
 
 const MANIFEST: &str = "Cargo.toml";
 const LOCK: &str = "Cargo.lock";
-pub(super) const FILES: [&str; 2] = [MANIFEST, LOCK];
-pub(super) const ABOVE: [&str; 4] = ["rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", ".cargo/config"];
+const FILES: [&str; 2] = [MANIFEST, LOCK];
+const ABOVE: [&str; 4] = ["rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", ".cargo/config"];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn is_manifest(path: &Path) -> bool { path.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(|name| FILES.contains(&name)) || ABOVE.iter().any(|file| path.ends_with(file)) }
 
 fn pick<'lock>(releases: &BTreeSet<&'lock str>, stated: Option<&str>) -> Option<&'lock str> {
     match stated {

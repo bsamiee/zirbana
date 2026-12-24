@@ -169,7 +169,7 @@ impl WorkingTree {
         self.manifests
             .get_or_try_init(async || {
                 let (storage, project) = (Arc::clone(&self.storage), self.project);
-                task::spawn_blocking(move || read_manifests(storage.path(), project)).await.map_err(io::Error::from)?
+                task::spawn_blocking(move || read_manifests(&gix::open(storage.path())?, project, |_, _| Ok(()))).await.map_err(io::Error::from)?
             })
             .await
     }
@@ -204,8 +204,10 @@ impl WorkingTree {
         NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(SourceError::Refused { paths: refused }))?;
         let whole = matches!(paths.as_slice(), [path] if path.as_os_str().is_empty());
         let (storage, submodules, prefix, tree) = (Arc::clone(&self.storage), Arc::clone(&self.submodules), self.prefix.clone(), self.tree);
+        let project = self.project;
         let selecting = task::spawn_blocking(move || {
             let repository = gix::open(storage.path())?;
+            let mut manifests = None;
             let selected = if whole {
                 tree
             } else {
@@ -218,46 +220,38 @@ impl WorkingTree {
                         None => return Err(SourceError::Missing { path: path.clone() }),
                     };
                 }
-                if !projects.is_empty() {
-                    let mut error = None;
-                    let include = |path: &BStr, entry: &EntryRef<'_>| {
-                        let relative = Path::new(OsStr::from_bytes(path));
-                        if !relative.starts_with(&prefix) {
-                            return ControlFlow::Continue(prefix.starts_with(relative));
+                if !projects.is_empty() && !inputs.contains(Path::new("")) {
+                    manifests = Some(read_manifests(&repository, project, |relative, entry| {
+                        if !relative.ancestors().any(|path| inputs.contains(path)) && (entry.mode.is_link() || projects.iter().any(|ecosystem| ecosystem.compiler_input(relative))) {
+                            let path = prefix.join(relative);
+                            selected.upsert(path.as_os_str().as_bytes().as_bstr(), entry.mode.kind(), entry.oid.to_owned())?;
                         }
-                        if paths.iter().any(|project| relative.starts_with(project)) {
-                            return ControlFlow::Continue(false);
-                        }
-                        if entry.mode.is_tree() {
-                            return ControlFlow::Continue(true);
-                        }
-                        let adjacent = relative.parent().is_some_and(|parent| paths.iter().any(|project| project.starts_with(parent)));
-                        let compiler = projects.iter().any(|project| project.compiler_input(relative));
-                        if (adjacent || compiler || is_manifest(relative, false) || entry.mode.is_link())
-                            && !entry.mode.is_commit()
-                            && let Err(cause) = selected.upsert(path, entry.mode.kind(), entry.oid.to_owned())
-                        {
-                            error = Some(cause);
-                            return ControlFlow::Break(());
-                        }
-                        ControlFlow::Continue(false)
-                    };
-                    let walked = source.traverse().depthfirst(&mut TreeWalk::new(include));
-                    error.map_or(walked.map_err(SourceError::from), |cause| Err(cause.into()))?;
+                        Ok(())
+                    })?);
                 }
                 selected.write()?.detach()
             };
-            Ok(Snapshot { tree: selected, prefix, submodules, storage })
+            Ok((Snapshot { tree: selected, prefix, submodules, storage }, manifests))
         });
-        selecting.await.map_err(io::Error::from)?
+        let (snapshot, manifests) = selecting.await.map_err(io::Error::from)??;
+        if let Some(files) = manifests {
+            self.manifests.get_or_init(async || files).await;
+        }
+        Ok(snapshot)
     }
 }
 
-fn read_manifests(repository: &Path, project: ObjectId) -> Result<BTreeMap<String, Vec<u8>>, SourceError> {
-    let repository = gix::open(repository)?;
+fn read_manifests(repository: &gix::Repository, project: ObjectId, mut include: impl FnMut(&Path, &EntryRef<'_>) -> Result<(), SourceError>) -> Result<BTreeMap<String, Vec<u8>>, SourceError> {
     let (mut manifests, mut failed) = (BTreeMap::new(), None);
     let observe = |path: &BStr, entry: &EntryRef<'_>| {
         let folder = entry.mode.is_tree();
+        if !folder
+            && !entry.mode.is_commit()
+            && let Err(error) = include(Path::new(OsStr::from_bytes(path)), entry)
+        {
+            failed = Some(error);
+            return ControlFlow::Break(());
+        }
         let Some(text) = path.to_str().ok().filter(|text| (folder || entry.mode.is_blob()) && is_manifest(Path::new(text), folder)) else { return ControlFlow::Continue(true) };
         match (!folder).then(|| repository.find_blob(entry.oid.to_owned()).map(|mut contents| contents.take_data())).transpose() {
             Ok(bytes) => {

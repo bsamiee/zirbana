@@ -50,8 +50,8 @@ impl Ecosystem {
         let extension = path.extension().and_then(OsStr::to_str);
         match self {
             Self::Node { .. } => matches!(extension, Some("json" | "jsonc" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx")),
-            Self::Rust { .. } => extension == Some("rs"),
-            Self::Dotnet { .. } => path.to_str().is_some_and(dotnet::is_msbuild),
+            Self::Rust { .. } => extension == Some("rs") || rust::is_manifest(path),
+            Self::Dotnet { project } => path.parent().is_some_and(|parent| project.starts_with(parent)) || path.to_str().is_some_and(dotnet::is_msbuild),
             Self::Python { .. } => false,
         }
     }
@@ -171,13 +171,7 @@ impl EcosystemError {
 
 pub(crate) fn is_manifest(path: &Path, folder: bool) -> bool {
     path.file_name().and_then(OsStr::to_str).is_some_and(|name| {
-        name == node::pnpm::PATCHES
-            || !folder
-                && (node::pnpm::FILES.contains(&name)
-                    || python::uv::FILES.contains(&name)
-                    || rust::FILES.contains(&name)
-                    || rust::ABOVE.iter().any(|file| path.ends_with(file))
-                    || path.to_str().is_some_and(dotnet::is_msbuild))
+        name == node::pnpm::PATCHES || !folder && (node::pnpm::FILES.contains(&name) || python::uv::FILES.contains(&name) || rust::is_manifest(path) || path.to_str().is_some_and(dotnet::is_msbuild))
     })
 }
 
