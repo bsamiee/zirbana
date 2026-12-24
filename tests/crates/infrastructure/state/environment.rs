@@ -5,28 +5,32 @@ use std::collections::BTreeSet;
 use std::env;
 use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
 use std::process::Stdio;
 
 use jiff::Timestamp;
 use oci_spec::image::Digest;
+use rstest::rstest;
 use rustix::process::Signal;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use serde_with::{Map, serde_as};
+use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
+use zirbana::decoding::read;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder, Snapshot};
+use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder, Snapshot, StateBasis};
 use zirbana_state::errors::{StateFailure, StateLocation};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use super::bucket::ann;
 
-// --- [TESTS] ---------------------------------------------------------------------------
-
-// --- [RECOVERY]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
@@ -37,12 +41,140 @@ enum Failure {
     #[error(transparent)]
     Store(#[from] StateFailure),
     #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
     Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("controller never reported a recorded provider request")]
     Deadline(#[from] tokio::time::error::Elapsed),
 }
+
+#[serde_as]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Stages(#[serde_as(as = "Vec<Map<_, Map<_, _>>>")] Vec<Vec<(String, Vec<(String, u32)>)>>);
+
+#[derive(Debug, Deserialize)]
+struct Recorded {
+    contents: Value,
+}
+
+struct Review {
+    directory: TempDir,
+    store: ClaimStore,
+    environment: Name,
+    holder: Holder,
+    basis: StateBasis,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Claimant {
+    Writer,
+    Reviewer,
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn allocation() -> Result<OperationId, Failure> {
+    let revision = Revision { at: ann()?.started, id: Uuid::from_u128(0x3C0E_61F4_52D8_4B7E_9A15_08C2_7DE4_B963) };
+    Ok(OperationId { revision, target: OperationTarget::Machine("machine:web-1".parse()?), action: OperationAction::Create })
+}
+
+fn polled(status: &str) -> NativeReceipt { NativeReceipt::ProviderOperation { locator: "droplet-actions/20748".into(), operation: json!({"id": 20748, "status": status}) } }
+
+fn plan(digest: &str) -> io::Result<Digest> { format!("sha256:{digest}").parse().map_err(io::Error::other) }
+
+fn reordered(state: &mut Snapshot<Stages>) {
+    state.contents.0.iter_mut().for_each(|stage| {
+        stage.reverse();
+        stage.iter_mut().for_each(|(_, limits)| limits.reverse());
+    });
+}
+
+fn extended(state: &mut Snapshot<Stages>) { state.contents.0.push(vec![("report".into(), vec![("cpu".into(), 3)])]); }
+
+impl Review {
+    async fn new(executed: Digest) -> Result<Self, Failure> {
+        let (holder, directory, environment) = (ann()?, tempfile::tempdir()?, Name::try_new("production")?);
+        let store = ClaimStore::File { store: directory.path().to_owned(), backend: Name::try_new("tools")? };
+        let request = allocation()?;
+        let mut claim = store.open::<Stages>(&environment, &holder).await?;
+        claim.execute(executed);
+        claim
+            .update(|draft| {
+                draft.contents.0 =
+                    [[("web", [("memory", 512), ("cpu", 2)]), ("migrate", [("memory", 256), ("cpu", 1)])], [("worker", [("memory", 1024), ("cpu", 4)]), ("mail", [("memory", 128), ("cpu", 6)])]]
+                        .map(|stage| stage.map(|(process, limits)| (process.to_owned(), limits.map(|(limit, value)| (limit.to_owned(), value)).into())).into())
+                        .into();
+                draft.journal_mut().intend(&request, holder.started, None)?;
+                draft.journal_mut().receive(&request, polled("in-progress"))?;
+                Ok::<_, Failure>(())
+            })
+            .await?;
+        claim.release().await?;
+        let basis = store.read::<Stages>(&environment).await?.basis()?;
+        Ok(Self { directory, store, environment, holder, basis })
+    }
+
+    fn file(&self) -> PathBuf { self.directory.path().join("tools/environment/production.json") }
+
+    async fn edited(&self, edit: fn(&mut Snapshot<Stages>) -> Result<(), Failure>) -> Result<Vec<u8>, Failure> {
+        let mut state = self.store.read::<Stages>(&self.environment).await?;
+        let previous = serde_json::to_vec(&state)?;
+        edit(&mut state)?;
+        let next = serde_json::to_vec(&state)?;
+        assert_ne!(String::from_utf8_lossy(&next), String::from_utf8_lossy(&previous), "the external edit changes the encoded snapshot");
+        fs_err::write(self.file(), &next)?;
+        Ok(next)
+    }
+
+    async fn extend(&self, claimant: Claimant, edit: fn(&mut Snapshot<Stages>) -> Result<(), Failure>) -> Result<(Vec<u8>, Result<(), StateFailure>), Failure> {
+        let open = || self.store.open::<Stages>(&self.environment, &self.holder);
+        let (edited, mut claim, reviewed) = match claimant {
+            Claimant::Writer => {
+                let claim = open().await?;
+                (self.edited(edit).await?, claim, Ok(()))
+            }
+            Claimant::Reviewer => {
+                let edited = self.edited(edit).await?;
+                let mut claim = open().await?;
+                let reviewed = claim.require_basis(self.basis).await;
+                (edited, claim, reviewed)
+            }
+        };
+        let outcome = match reviewed {
+            Ok(()) =>
+                claim
+                    .update(|draft| {
+                        extended(draft);
+                        Ok(())
+                    })
+                    .await,
+            refused => refused,
+        };
+        claim.release().await?;
+        Ok((edited, outcome))
+    }
+
+    async fn update(&self, executing: Option<Digest>, change: fn(&mut Snapshot<Stages>)) -> Result<(Option<Digest>, StateBasis), Failure> {
+        let mut claim = self.store.open::<Stages>(&self.environment, &self.holder).await?;
+        executing.into_iter().for_each(|plan| claim.execute(plan));
+        claim
+            .update(|draft| {
+                change(draft);
+                Ok::<_, StateFailure>(())
+            })
+            .await?;
+        claim.release().await?;
+        let state = self.store.read::<Stages>(&self.environment).await?;
+        Ok((state.execution().cloned(), state.basis()?))
+    }
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [RECOVERY]
 
 #[tokio::test]
 async fn reopening_after_controller_death_recovers_the_request_and_keeps_both_releases() -> Result<(), Failure> {
@@ -207,5 +339,65 @@ fn a_new_release_settles_the_work_of_the_one_it_replaces_and_keeps_provider_requ
     let open = state.journal().unsettled().map(|(id, _)| id.to_string()).collect::<BTreeSet<_>>();
     assert_eq!(open, [&network, &created, &begun].map(ToString::to_string).into());
     assert_eq!((state.pending(), state.journal().require(&release)?.completed_at()), (Some(&current), Some(second)));
+    Ok(())
+}
+
+// --- [REVIEW]
+
+#[rstest]
+#[case::stage_order(|state: &mut Snapshot<Stages>| {
+    state.contents.0.reverse();
+    Ok(())
+})]
+#[case::limit_value(|state: &mut Snapshot<Stages>| {
+    state.contents.0.iter_mut().flatten().flat_map(|(_, limits)| limits).take(1).for_each(|(_, value)| *value += 1);
+    Ok(())
+})]
+#[case::provider_receipt(|state: &mut Snapshot<Stages>| Ok(state.journal_mut().receive(&allocation()?, polled("completed"))?))]
+#[tokio::test]
+async fn an_external_change_is_refused_and_kept(
+    #[case] edit: fn(&mut Snapshot<Stages>) -> Result<(), Failure>,
+    #[values(Claimant::Writer, Claimant::Reviewer)] claimant: Claimant,
+) -> Result<(), Failure> {
+    let review = Review::new(plan("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")?).await?;
+    let (edited, outcome) = review.extend(claimant, edit).await?;
+    assert_matches!(outcome, Err(StateFailure::Changed { at: StateLocation::File(file) }) if file == review.file(), "{claimant:?}");
+    assert_eq!(String::from_utf8_lossy(&fs_err::read(review.file())?), String::from_utf8_lossy(&edited), "{claimant:?}");
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn reordered_keys_keep_the_review_and_accept_the_next_change(#[values(Claimant::Writer, Claimant::Reviewer)] claimant: Claimant) -> Result<(), Failure> {
+    let review = Review::new(plan("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")?).await?;
+    let (_, outcome) = review
+        .extend(claimant, |state| {
+            reordered(state);
+            Ok(())
+        })
+        .await?;
+    assert_matches!(outcome, Ok(()), "{claimant:?}");
+    let recorded = read::<Recorded>(&fs_err::read(review.file())?)?;
+    let want = json!([
+        {"migrate": {"cpu": 1, "memory": 256}, "web": {"cpu": 2, "memory": 512}},
+        {"mail": {"cpu": 6, "memory": 128}, "worker": {"cpu": 4, "memory": 1024}},
+        {"report": {"cpu": 3}},
+    ]);
+    assert_eq!(recorded.contents, want, "{claimant:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_execution_owns_the_state_until_another_claim_changes_it() -> Result<(), Failure> {
+    let first = plan("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")?;
+    let second = plan("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?;
+    let review = Review::new(first.clone()).await?;
+    assert_eq!(review.update(Some(second.clone()), reordered).await?, (Some(first), review.basis), "a reorder leaves the completed execution and its basis");
+    let changed = review.update(Some(second.clone()), extended).await?;
+    assert_eq!(changed.0, Some(second), "a change belongs to the plan that made it");
+    assert_ne!(changed.1, review.basis, "a change under a plan replaces the reviewed basis");
+    let unrelated = review.update(None, extended).await?;
+    assert_eq!(unrelated.0, None, "a change outside any plan ends the recorded execution");
+    assert_ne!(unrelated.1, changed.1, "a change outside any plan replaces the basis");
     Ok(())
 }

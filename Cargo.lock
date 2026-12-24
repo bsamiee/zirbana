@@ -10465,6 +10465,7 @@ dependencies = [
  "nonempty-collections",
  "oci-spec",
  "rand 0.10.5",
+ "rstest",
  "rustix",
  "secrecy",
  "semver",

@@ -48,10 +48,11 @@ zirbana-filesystem.workspace = true
 [dev-dependencies]
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 base64.workspace = true
+rstest.workspace = true
 rustix = { workspace = true, features = ["process"] }
 tempfile.workspace = true
 tiny_http.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["io-util", "process", "time"] }
 
 [lints]
 workspace = true
