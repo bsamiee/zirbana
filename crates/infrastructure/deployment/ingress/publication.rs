@@ -58,8 +58,9 @@ pub(super) enum Expected<'routes> {
 }
 
 impl Release {
-    pub(super) fn dns<'state>(&self, state: &'state Snapshot, revision: Revision) -> impl Iterator<Item = Option<&'state Operation>> {
-        self.domains.iter().map(move |domain| state.journal().get(&OperationId { revision, target: OperationTarget::Route(domain.clone()), action: OperationAction::Publish }))
+    pub(super) fn is_announced(&self, state: &Snapshot) -> bool {
+        let record = |domain: &Domain| state.record(&Segment::Route(domain.clone()).into());
+        self.domains.iter().all(|domain| record(domain).is_some_and(|record| record.standing.is_some() && record.open().is_none()))
     }
 }
 

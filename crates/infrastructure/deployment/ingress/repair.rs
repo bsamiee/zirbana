@@ -29,7 +29,7 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &Claim, op
     let proxy = serving(docker, &held.proxy);
     let installed = proxy.installed(&file(owner)).await?.unwrap_or_default();
     let is_served = installed == held.release.configuration && held.release.configuration.are_loaded(&proxy.loaded().await?);
-    let is_announced = held.release.dns(&state, operation.revision).all(|entry| entry.and_then(|entry| entry.outcome()) == Some(&OperationOutcome::Applied));
+    let is_announced = held.release.is_announced(&state);
     match installed == held.change.previous {
         true if !is_served => reject("the proxy serves the routes from before this release").await,
         _ if is_served && is_announced => gateway.commit(owner, (claim, operation.revision)).await.map(|()| true),

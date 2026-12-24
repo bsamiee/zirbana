@@ -102,13 +102,13 @@ impl Retirement {
                 let recorded = recorded(&claim.state(), inputs.named);
                 let accounts = resources::accounts(document, inputs.named, &recorded, &claim.state(), host).await?;
                 let removal = Resources { project: &inputs.operator.project, backend: &self.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
-                let live = inputs.discover(&removal, &claim.state(), &self.selection, self.revision, run.parallel).await?;
+                let live = inputs.discover(&removal, &claim.state(), &self.selection, run.parallel).await?;
                 self.execute(&inputs, &removal, live, claim).await
             })
             .await
     }
 
-    async fn execute(&self, inputs: &Inputs<'_>, removal: &Resources<'_>, Discovery { machines, actions, mut outcomes, mut proposals }: Discovery, claim: &Claim) -> Result<Applied, DeploymentError> {
+    async fn execute(&self, inputs: &Inputs<'_>, removal: &Resources<'_>, Discovery { machines, actions, mut outcomes }: Discovery, claim: &Claim) -> Result<Applied, DeploymentError> {
         let Resources { project, accounts, recorded, .. } = *removal;
         let excluded = inputs.named.retire_machines.iter().map(|request| request.machine.name()).collect::<BTreeSet<_>>();
         outcomes.extend(machines.iter().filter_map(|(machine, live)| match self.engines.get(machine) {
@@ -138,12 +138,11 @@ impl Retirement {
             let current = actions.iter().find_map(|(found, effect)| (found == target).then_some(effect));
             let retired = async {
                 match (target, expected) {
-                    (OperationTarget::Route(domain), Effect::Dns { publication, records }) => {
-                        let Some(Effect::Dns { publication: approved, records: observed }) = current else { return Err(RemovalError::Drift.into()) };
-                        (publication == approved && observed.is_subset(records)).then_some(()).ok_or(RemovalError::Drift)?;
-                        let proposal = proposals.remove(domain).ok_or(RemovalError::Drift)?;
-                        publication.remove((recorded, project), proposal, accounts, claim, crate::suppliers::expected(Kind::Route).unwrap_or_default()).await?;
-                        Ok::<_, DeploymentError>(Outcome::Removed(publication.operation.clone()))
+                    (OperationTarget::Resource(address), Effect::Dns { records }) => {
+                        let is_reviewed = matches!(current, Some(Effect::Dns { records: observed }) if observed.is_subset(records));
+                        is_reviewed.ok_or(RemovalError::Drift)?;
+                        removal.remove(address.clone(), serde_json::Value::Null, claim, &connections, &dockers).await?;
+                        Ok::<_, DeploymentError>(Outcome::Removed(OperationId { revision: self.revision, target: target.clone(), action: OperationAction::Retire }))
                     }
                     (OperationTarget::Machine(machine), Effect::Supervisor) => {
                         let view = machines.get(machine).ok_or(RemovalError::Drift)?;
@@ -290,7 +289,7 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let recorded = recorded(&state, inputs.named);
     let accounts = resources::accounts(document, inputs.named, &recorded, &state, host).await?;
     let removal = Resources { project: &inputs.operator.project, backend: &document.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
-    let Discovery { machines, actions, outcomes, .. } = inputs.discover(&removal, &state, &selection, revision, run.parallel).await?;
+    let Discovery { machines, actions, outcomes } = inputs.discover(&removal, &state, &selection, run.parallel).await?;
     let engines = machines.into_iter().map(|(machine, runtime)| (machine, runtime.engine)).collect();
     Ok(Retirement { backend: document.backend.clone(), environment: environment.clone(), selection, revision, basis: state.basis()?, engines, actions, outcomes })
 }

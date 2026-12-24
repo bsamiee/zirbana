@@ -59,7 +59,7 @@ impl<'environment> Connections<'environment> {
             capacity => {
                 let recorded = state.held(&(&machine.id).into())?;
                 let reference = recorded.as_ref().map(|held| held.identity.id.as_str()).or(machine.origin.id());
-                let instance = located(self.accounts, capacity, reference.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?).await?;
+                let instance = located(self.accounts, capacity, (reference.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?, recorded.as_ref())).await?;
                 self.open_instance(machine, &instance, state).await
             }
         }

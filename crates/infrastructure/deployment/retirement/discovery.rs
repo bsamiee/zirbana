@@ -6,11 +6,10 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use validated::Validated;
 use zirbana::environment::Environment;
-use zirbana::names::{Domain, Name};
+use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Visibility;
-use zirbana_dns::changes::{RecordChange, RecordPlan};
 use zirbana_docker::Docker;
 use zirbana_docker::projects::Observation;
 use zirbana_placement::services::Hosting;
@@ -72,11 +71,12 @@ pub(super) struct Discovery {
     pub(super) machines: BTreeMap<Id<{ Kind::Machine }>, Runtime>,
     pub(super) actions: Vec<(OperationTarget, Effect)>,
     pub(super) outcomes: Vec<Outcome>,
-    pub(super) proposals: BTreeMap<Domain, RecordPlan>,
 }
 
 impl Inputs<'_> {
-    pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot, selection: &Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
+    fn is_obsolete_route(&self, address: &Address) -> bool { matches!(address.segments(), [Segment::Route(host)] if !self.desired.public_domains.contains(host)) }
+
+    pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot, selection: &Selection, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
         let (named, Resources { project, accounts, recorded, .. }) = (self.named, *removal);
         let connections = Connections::new(&self.operator.host.home, project, named, accounts, &self.operator.held.names);
         let reached = stream::iter(&named.machines)
@@ -122,24 +122,10 @@ impl Inputs<'_> {
             }
         });
         let (dns, providers) = tokio::join!(
-            stream::iter(dns::obsolete(state, &self.desired.public_domains, revision))
-                .map(async |(domain, retirement)| {
-                    let proposal = async {
-                        let Some(publication) = retirement? else { return Ok(None) };
-                        let docker = &machines.get(&publication.owner).ok_or_else(|| RemovalError::refused("the ingress machine is unavailable for DNS retirement"))?.docker;
-                        let proposal = publication.proposal(recorded, docker, project, accounts, state).await?;
-                        let records = proposal
-                            .changes()
-                            .iter()
-                            .filter_map(|change| match change {
-                                RecordChange::Delete(record) => Some(record.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        Ok::<_, DeploymentError>(Some((Effect::Dns { publication: Box::new(publication), records }, proposal)))
-                    }
-                    .await;
-                    (domain.clone(), proposal)
+            stream::iter(state.records.iter().filter(|(address, record)| !record.is_vacant() && self.is_obsolete_route(address)))
+                .map(async |(address, _)| {
+                    let docker = |machine: &Id<{ Kind::Machine }>| machines.get(machine).map(|runtime| &runtime.docker);
+                    (address.clone(), dns::withdrawn(recorded, project, accounts, docker, (address, state)).await)
                 })
                 .buffered(bound.get())
                 .collect::<Vec<_>>(),
@@ -155,15 +141,12 @@ impl Inputs<'_> {
                 .buffered(bound.get())
                 .collect::<Vec<_>>(),
         );
-        let (mut actions, mut proposals) = (Vec::new(), BTreeMap::new());
-        for (domain, proposal) in dns {
-            match proposal {
-                Ok(Some((effect, proposal))) => {
-                    proposals.insert(domain.clone(), proposal);
-                    actions.push((OperationTarget::Route(domain), effect));
-                }
+        let mut actions = Vec::new();
+        for (address, withdrawn) in dns {
+            match withdrawn {
+                Ok(Some(records)) => actions.push((OperationTarget::Resource(address), Effect::Dns { records })),
                 Ok(None) => (),
-                Err(error) => outcomes.push(unavailable(Location::Native(OperationTarget::Route(domain)), error)),
+                Err(error) => outcomes.push(unavailable(Location::Native(OperationTarget::Resource(address)), error)),
             }
         }
         let history = protected(state);
@@ -211,7 +194,7 @@ impl Inputs<'_> {
                 .map(|machine| unavailable(Location::Machine((*machine).clone()), RemovalError::refused("the prior allocation needs a machine declaration or a transfer before retirement"))),
         );
         outcomes.extend(declared.union(&prior).filter(|machine| !retiring.contains(**machine)).map(|machine| Outcome::Retained { machine: (*machine).clone(), resource: Retained::Machine }));
-        Ok(Discovery { machines, actions, outcomes, proposals })
+        Ok(Discovery { machines, actions, outcomes })
     }
 }
 

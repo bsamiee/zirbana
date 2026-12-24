@@ -1,6 +1,5 @@
 use core::net::IpAddr;
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -14,6 +13,7 @@ use zirbana::app::process::Trigger;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::Docker;
+use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_state::StateFailure;
 
 use super::Deploying;
@@ -213,10 +213,10 @@ impl<'run> Deploying<'run> {
         ingress.publish((owner, &routes), engine, &backends, (self.claim, revision)).await
     }
 
-    pub(super) async fn announce(&self, host: &Domain, within: Duration) -> Result<(), DeploymentError> {
+    pub(super) async fn announce(&self, host: &Domain, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let ingress = self.entrance()?;
         let connected = self.host(ingress.gateway.owner.name())?.ready()?.connection.host();
-        ingress.announce(host, connected, self.claim, self.release.identity.revision, &self.operator.accounts, within).await
+        ingress.announce(host, connected, &self.operator.accounts, (step, &self.claim.state()), expected(Kind::Route).unwrap_or_default()).await
     }
 
     // --- [COMMITS]

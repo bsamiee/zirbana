@@ -62,7 +62,7 @@ fn a_seed_settles_only_from_its_own_container_and_database() -> Result<(), Box<d
 #[test]
 fn returning_to_an_earlier_route_records_the_last_observed_state_once() -> Result<(), Box<dyn core::error::Error>> {
     let at = Timestamp::constant(1_795_592_607, 0);
-    let id = OperationId { revision: Revision::new(at), target: OperationTarget::Route("app.example.org".parse()?), action: OperationAction::Publish };
+    let id = OperationId { revision: Revision::new(at), target: OperationTarget::Ingress { machine: "machine:edge".parse()?, owner: "app:web".parse()? }, action: OperationAction::Publish };
     let mut journal = Journal::default();
     let published = NativeReceipt::Route { state: serde_json::json!({"published": {"desired": ["192.0.2.1"]}}) };
     let partial = NativeReceipt::Route { state: serde_json::json!({"partial": ["a"]}) };

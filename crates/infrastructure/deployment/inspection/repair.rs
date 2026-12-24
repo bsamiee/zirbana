@@ -1,5 +1,4 @@
 use core::fmt;
-use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
 
@@ -18,7 +17,6 @@ use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::Request;
 
 use super::receipts;
-use crate::accounts::Accounts;
 use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
 use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
@@ -29,10 +27,6 @@ use crate::operator::Operator;
 use crate::state::{Claim, DeploymentIdentity};
 use crate::suppliers::{Suppliers, change};
 use crate::{DeploymentError, application, ingress};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const OBSERVES_WITHIN: Duration = Duration::from_mins(1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -100,12 +94,6 @@ impl fmt::Display for Adoption {
     }
 }
 
-struct Recovery<'context> {
-    named: &'context Environment,
-    accounts: &'context Accounts,
-    project: &'context Project,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [REPAIR]
@@ -120,7 +108,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
     let operator = Operator::open(run, document, Some(named), host, Scope::Repair).await?;
     operator
         .claimed(run, format_args!("state repair {environment}"), async |claim| {
-            let (accounts, project, connections) = (&operator.accounts, &operator.project, &operator.connections(named));
+            let (project, connections) = (&operator.project, &operator.connections(named));
             let resources = settle(run, &operator, named, claim, selected).await?;
             let mut queued = claim
                 .state()
@@ -133,7 +121,6 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
             let mut pending = Vec::new();
             let mut deferred = Vec::new();
             let mut operations = Vec::with_capacity(queued.len());
-            let context = Recovery { named, accounts, project };
             for (id, entry) in queued {
                 let result = match claim.state().journal().get(&id).and_then(Operation::outcome).cloned() {
                     Some(outcome) => Ok(outcome),
@@ -146,7 +133,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
                             deferred.push((id, entry));
                             continue;
                         }
-                        None if independent(&id) => context.operation(claim, None, &id, &entry).await?,
+                        None if independent(&id) => settled((project, claim), None, &id, &entry).await?,
                         None => {
                             pending.push((id, entry));
                             continue;
@@ -180,7 +167,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
             }
             for (id, entry) in pending {
                 let docker = responsible(&id, &entry).and_then(|name| engines.get(name));
-                let result = context.operation(claim, docker, &id, &entry).await?;
+                let result = settled((project, claim), docker, &id, &entry).await?;
                 operations.push((id, result));
             }
             let committed = match selected {
@@ -191,7 +178,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
                 let result = match claim.state().journal().get(&id).and_then(Operation::outcome).cloned() {
                     Some(outcome) => Ok(outcome),
                     None if matches!(entry.receipts().last(), Some(NativeReceipt::ReleaseGuard { .. })) => Err("the release has unfinished operations".to_owned()),
-                    None => context.operation(claim, None, &id, &entry).await?,
+                    None => settled((project, claim), None, &id, &entry).await?,
                 };
                 operations.push((id, result));
             }
@@ -243,7 +230,7 @@ async fn commit(claim: &Claim, machines: &BTreeMap<Name, Result<bool, String>>) 
     let state = claim.state();
     let Some(pending) = state.pending() else { return Ok(None) };
     let blocked = machines.values().any(Result::is_err)
-        || claim.state().journal().unsettled().any(|(id, _)| matches!(id.target, OperationTarget::Ingress { .. } | OperationTarget::Route(_)))
+        || claim.state().journal().unsettled().any(|(id, _)| matches!(id.target, OperationTarget::Ingress { .. }))
         || claim.state().records.values().any(|record| record.open().is_some());
     if blocked {
         return Ok(None);
@@ -265,30 +252,27 @@ async fn commit(claim: &Claim, machines: &BTreeMap<Name, Result<bool, String>>) 
     Ok(Some(claim.update(|draft| draft.commit_release(&id, digest, Timestamp::now())).await?))
 }
 
-impl Recovery<'_> {
-    async fn operation(&self, claim: &Claim, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Result<OperationOutcome, String>, DeploymentError> {
-        if let Some(outcome) = claim.state().journal().get(id).and_then(Operation::outcome) {
-            return Ok(Ok(outcome.clone()));
-        }
-        let recovered = match (&id.target, id.action) {
-            (OperationTarget::DatabaseSeed { .. }, OperationAction::Create) => match docker {
-                Some(docker) => application::seeds::repair(docker, self.project, claim, id).await,
-                None => return Ok(Err("the database machine is unavailable".to_owned())),
-            },
-            (OperationTarget::Route(_), _) => ingress::dns::repair((self.named, self.project), self.accounts, claim, id, OBSERVES_WITHIN).await,
-            (OperationTarget::Ingress { .. }, _) => match docker {
-                Some(docker) => ingress::repair(self.project, docker, claim, id).await,
-                None => return Ok(Err("the recorded ingress Docker daemon is unavailable".to_owned())),
-            },
-            _ => return receipts::settle(self.project, claim, docker, id, entry).await,
-        };
-        Ok(isolated(recovered)?.and_then(|proved| {
-            proved.then(|| claim.state().journal().get(id).and_then(Operation::outcome).cloned()).flatten().ok_or_else(|| match id.action {
-                OperationAction::Retire => "removal is unconfirmed. Run `destroy` again to review what remains".to_owned(),
-                _ => "the operation has no confirmed outcome".to_owned(),
-            })
-        }))
+async fn settled((project, claim): (&Project, &Claim), docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Result<OperationOutcome, String>, DeploymentError> {
+    if let Some(outcome) = claim.state().journal().get(id).and_then(Operation::outcome) {
+        return Ok(Ok(outcome.clone()));
     }
+    let recovered = match (&id.target, id.action) {
+        (OperationTarget::DatabaseSeed { .. }, OperationAction::Create) => match docker {
+            Some(docker) => application::seeds::repair(docker, project, claim, id).await,
+            None => return Ok(Err("the database machine is unavailable".to_owned())),
+        },
+        (OperationTarget::Ingress { .. }, _) => match docker {
+            Some(docker) => ingress::repair(project, docker, claim, id).await,
+            None => return Ok(Err("the recorded ingress Docker daemon is unavailable".to_owned())),
+        },
+        _ => return receipts::settle(project, claim, docker, id, entry).await,
+    };
+    Ok(isolated(recovered)?.and_then(|proved| {
+        proved.then(|| claim.state().journal().get(id).and_then(Operation::outcome).cloned()).flatten().ok_or_else(|| match id.action {
+            OperationAction::Retire => "removal is unconfirmed. Run `destroy` again to review what remains".to_owned(),
+            _ => "the operation has no confirmed outcome".to_owned(),
+        })
+    }))
 }
 
 fn isolated<T>(result: Result<T, DeploymentError>) -> Result<Result<T, String>, DeploymentError> { Ok(DeploymentError::contained(result)?.map_err(|error| Report::new(error).to_string())) }

@@ -103,7 +103,7 @@ pub(super) async fn prepare(
         return Err(RestoreError::UnresolvedEffects(Box::new(id.clone())).into());
     }
     if let Some((id, _)) = state.journal().iter().find(|(id, entry)| match (&id.target, id.action, entry.outcome()) {
-        (OperationTarget::Ingress { .. } | OperationTarget::Route(_), _, None) => id.revision != revision,
+        (OperationTarget::Ingress { .. }, _, None) => id.revision != revision,
         (OperationTarget::Ingress { .. }, OperationAction::Publish, Some(OperationOutcome::Rejected { .. })) => id.revision == revision,
         _ => false,
     }) {
@@ -113,6 +113,9 @@ pub(super) async fn prepare(
         };
         let reason = if id.revision == revision { format!("{} was rejected and cannot complete rollback", id.target) } else { format!("{} requires repair before rollback", id.target) };
         return Err(DeploymentError::Unsupported { target: machine.clone(), reason });
+    }
+    if let Some(address) = state.records.iter().find(|(address, record)| matches!(address.segments(), [Segment::Route(_)]) && record.open().is_some()).map(|(address, _)| address) {
+        return Err(crate::storage::refused(address, "has an unfinished change that requires repair before rollback"));
     }
     let ingress = crate::ingress::rollback_source(environment, &state, current, active)?;
     let ingress_hosts = crate::ingress::rollback_machines(&state, ingress, target)?;

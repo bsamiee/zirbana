@@ -120,7 +120,9 @@ Requests answer a change when their action, basis, scope, work and inputs are eq
 |  [04]   | Another one, while the basis changed | `Fault::Stale`                               |
 |  [05]   | Another one, while the basis stands  | Send a new request, which also repairs drift |
 
+- Requests are recorded before they are sent, and with their reason when they fail. Changes that leave everything as recorded write nothing
 - Requests that sent nothing to a supplier give way to a corrected plan. Work without supplier calls must read the live state before it acts
+- Such work can also record what it is about to do with `Step::submit`, and read it back after an interruption with `Step::receipt`
 - `Change::observed` holds the live state a plan was reviewed with. A different one at the first submission is `Fault::Stale`
 - Pass `Graph::carries` to `Claim::require_basis` to run a saved plan again, as it accepts what the plan has already changed or tried
 - Removals leave a settled record, which shows an interrupted plan that they are done

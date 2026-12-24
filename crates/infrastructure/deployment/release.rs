@@ -93,7 +93,6 @@ impl<'definition> Release<'definition> {
                     let is_unknown = matches!(entry.receipts().first(), Some(NativeReceipt::Task { .. })) && !reusable_seed(state, runs, held.is_some(), (id, entry), (app, process));
                     is_unknown.then(|| Address::from(app).child(Segment::Process(process.clone())))
                 }
-                (OperationTarget::Route(domain), OperationAction::Retire) => Some(Segment::Route(domain.clone()).into()),
                 _ => None,
             };
             Some((subject?, format!("{} for release {} still needs its native outcome recovered for request {}", id.target, id.revision, entry.request())))

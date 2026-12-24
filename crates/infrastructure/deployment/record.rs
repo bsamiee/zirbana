@@ -27,7 +27,7 @@ use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::record::Record as Requests;
 
 use crate::RecordError;
-use crate::journal::{Journal, OperationTarget};
+use crate::journal::OperationTarget;
 use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -74,7 +74,7 @@ impl Deployed {
         self.declared = declared.or_else(|| self.declared.take());
     }
 
-    pub(crate) fn declaration(&self, (records, journal): (&BTreeMap<Address, Requests<Address>>, &Journal), current: &Environment) -> Environment {
+    pub(crate) fn declaration(&self, records: &BTreeMap<Address, Requests<Address>>, current: &Environment) -> Environment {
         let live = |address: &Address| records.get(address).is_some_and(|record| !record.is_vacant());
         let prior = self.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(current.id.clone()));
         let sources = prior.assets().filter(|asset| live(&asset.address())).filter_map(Asset::dependency).collect::<Vec<_>>();
@@ -84,7 +84,7 @@ impl Deployed {
         let machines = prior.machines.iter().filter(|machine| needed(&machine.id) && current.machines.iter().all(|stated| stated.id != machine.id));
         let networks = prior.networks.iter().filter(|network| live(&(&network.id).into()) && current.networks.iter().all(|stated| stated.id != network.id));
         let zoned = current.routes.iter().map(|route| Route { zone: route.zone.clone().or_else(|| current.zone.clone()), ..route.clone() }).collect::<Vec<_>>();
-        let published = live(&Segment::Tunnel.into()) || journal.iter().any(|(id, _)| matches!(id.target, OperationTarget::Route(_)) && journal.current(&id.target).is_some());
+        let published = records.iter().any(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Route(_)] | [Segment::Zone(_), Segment::Tunnel]));
         let routes = prior.routes.iter().filter(|route| published && zoned.iter().all(|stated| (&stated.zone, &stated.edge) != (&route.zone, &route.edge))).cloned().collect::<Vec<_>>();
         Environment {
             networks: current.networks.iter().chain(networks).cloned().collect(),

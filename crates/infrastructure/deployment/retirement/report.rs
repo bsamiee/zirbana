@@ -9,7 +9,6 @@ use zirbana_accounts::Provider;
 use zirbana_compute::machines::PowerState;
 use zirbana_dns::records::RecordSet;
 
-pub use crate::ingress::dns::DnsRetirement;
 use crate::journal::{OperationId, OperationTarget};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,7 +83,7 @@ pub enum Effect {
     Docker(Removal),
     Machine(ProviderImpact),
     Supervisor,
-    Dns { publication: Box<DnsRetirement>, records: BTreeSet<RecordSet> },
+    Dns { records: BTreeSet<RecordSet> },
     Recover(OperationId),
     Resource { resource: Option<String> },
 }
@@ -164,7 +163,7 @@ impl fmt::Display for Effect {
                 let power = impact.power.map_or_else(|| "absent".to_owned(), |power| power.to_string());
                 write!(out, "retire {} instance {} ({power}) and {storage}", impact.provider, impact.id)
             }
-            Self::Dns { records, .. } => write!(out, "withdraw {} DNS record sets", records.len()),
+            Self::Dns { records } => write!(out, "withdraw {} DNS record sets", records.len()),
             Self::Supervisor => out.write_str("stop and remove the project's daemons"),
             Self::Recover(_) => out.write_str("confirm prior retirement"),
             Self::Resource { resource: Some(resource) } => write!(out, "delete {resource}"),

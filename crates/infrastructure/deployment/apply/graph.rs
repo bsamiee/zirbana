@@ -318,7 +318,10 @@ impl Deploying<'_> {
             for route in routes.iter().filter(|route| route.route.visibility == Visibility::Public) {
                 let host = Address::from(Segment::Route(route.address.fqdn.clone()));
                 let zone = Address::from(&route.address.zone);
-                changes.add(host.clone(), Action::Update, [publication.clone()]).dependencies.insert(publication.clone());
+                if !changes.ordered.contains_key(&host) {
+                    changes.supply(host.clone(), Action::Create, [], Value::Null);
+                }
+                changes.need(&host, [publication.clone()]);
                 let tunnel = route.route.edge.is_some().then(|| zone.child(Segment::Tunnel).child(Segment::Runtime));
                 changes.need(&host, iter::once(zone).chain(tunnel));
             }

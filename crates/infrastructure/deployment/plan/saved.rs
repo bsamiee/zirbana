@@ -99,7 +99,7 @@ impl Executable {
             || placement.resources.instances.iter().flat_map(|instance| &instance.shares).any(|share| share.kind.messages().next().is_some())
             || !placement.routes.is_empty()
             || placement.ingress.is_some()
-            || state.journal().unsettled().any(|(id, _)| matches!(id.target, OperationTarget::Route(_) | OperationTarget::Ingress { .. }))
+            || state.journal().unsettled().any(|(id, _)| matches!(id.target, OperationTarget::Ingress { .. }))
             || !crate::ingress::retained_backends(state)?.is_empty()
             || !plan.containers.is_empty()
             || !plan.daemons.is_empty()

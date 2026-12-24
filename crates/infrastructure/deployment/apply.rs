@@ -52,7 +52,7 @@ use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, DeploymentIdentity, Snapshot};
-use crate::suppliers::{Suppliers, change, expected, failed};
+use crate::suppliers::{Suppliers, change, failed};
 use crate::{Cancel, DeploymentError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -263,6 +263,9 @@ impl Deploying<'_> {
             return Err(DeploymentError::Reported(reason.clone()));
         }
         let address = &step.change.address.clone();
+        if let [Segment::Route(host)] = address.segments() {
+            return Box::pin(self.announce(host, step)).await;
+        }
         let performed = match address.segments() {
             [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name))).await?,
             [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
@@ -276,7 +279,6 @@ impl Deploying<'_> {
             [Segment::App(_), Segment::Process(_)] => step.bounded(self.run_process(&ProcessReference::try_from(address)?)).await?,
             [Segment::App(_) | Segment::Container(_), Segment::Ingress] => step.bounded(self.publish(&address.parent().unwrap_or_else(|| address.clone()))).await?,
             [Segment::App(name), Segment::Release] => self.release_app(name, step.incomplete().into_iter().cloned().collect()).await,
-            [Segment::Route(host)] => step.bounded(self.announce(host, expected(Kind::Route).unwrap_or_default())).await?,
             _ if step.change.recorded || matches!(address.segments(), [Segment::Network(_), ..]) => return self.supply(step).await,
             _ => Ok(()),
         };
@@ -443,7 +445,7 @@ impl<'run> Intended<'run> {
         });
         claim
             .update(|state| {
-                state.contents.declared = Some(Box::new(state.contents.declaration((&state.records, state.journal()), named)));
+                state.contents.declared = Some(Box::new(state.contents.declaration(&state.records, named)));
                 let release = Release::new((document, named), host, &placement.processes, &intent, names, state, built)?;
                 state.contents.record = core::mem::take(&mut state.contents.record).place(owned).0;
                 let operation = release.begin(state, source, Timestamp::now())?;

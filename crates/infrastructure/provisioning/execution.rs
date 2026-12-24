@@ -111,10 +111,6 @@ pub trait Ledger<Address>: Send + Sync {
     fn write<'write>(&'write self, address: &'write Address, record: Record<Address>) -> BoxFuture<'write, Result<(), Box<dyn Error + Send + Sync>>>;
 }
 
-#[derive(derive_more::Debug)]
-#[debug("Records")]
-pub struct Records<'run, Address, E>(Option<(&'run dyn Ledger<Address>, fn(&E) -> String)>);
-
 #[cfg(feature = "state")]
 impl<Address: zirbana_state::Address> Ledger<Address> for zirbana_state::Claim<Address, Record<Address>> {
     fn read(&self, address: &Address) -> Option<Record<Address>> { self.state().get(address).cloned() }
@@ -123,6 +119,10 @@ impl<Address: zirbana_state::Address> Ledger<Address> for zirbana_state::Claim<A
         Box::pin(async move { self.set(address.clone(), Some(record)).await.map_err(Into::into) })
     }
 }
+
+#[derive(derive_more::Debug)]
+#[debug("Records")]
+pub struct Records<'run, Address, E>(Option<(&'run dyn Ledger<Address>, fn(&E) -> String)>);
 
 impl<'run, Address, E: Error, L: Ledger<Address>> From<&'run L> for Records<'run, Address, E> {
     fn from(ledger: &'run L) -> Self { Self(Some((ledger, |error| std::error::Report::new(error).to_string()))) }
@@ -235,7 +235,25 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         }
     }
 
-    pub(crate) async fn proceed(&self) -> Result<(), ChangeError<Address>> { self.save(Record { standing: self.standing.clone(), latest: Some(self.request.clone()) }).await }
+    pub fn receipt<T: DeserializeOwned>(&self) -> Result<Option<T>, ChangeError<Address>> {
+        let held = self.request.receipt.as_ref().map(serde_path_to_error::deserialize);
+        held.transpose().map_err(|source| self.refused(Fault::unusable("receipt", source)))
+    }
+
+    pub async fn submit(&mut self, receipt: &impl Serialize) -> Result<(), ChangeError<Address>> {
+        self.request.receipt = Some(serde_json::to_value(receipt).map_err(|source| self.refused(Fault::unusable("receipt", source)))?);
+        self.proceed().await
+    }
+
+    fn is_unchanged(&self, outputs: &Outputs) -> bool {
+        let Request { action, work, dependencies, scope, protected, receipt, .. } = &self.request;
+        let is_same = |held: &Request<Address>| {
+            (&held.work, &held.dependencies, &held.scope, held.protected) == (work, dependencies, scope, *protected) && matches!(&held.outcome, Some(Ok(standing)) if standing == outputs)
+        };
+        receipt.is_none() && !matches!(action, Action::Remove | Action::Run) && self.standing.as_ref().is_some_and(is_same)
+    }
+
+    async fn proceed(&self) -> Result<(), ChangeError<Address>> { self.save(Record { standing: self.standing.clone(), latest: Some(self.request.clone()) }).await }
 
     pub(crate) async fn settle(&mut self, outcome: Result<Outputs, String>, stands: bool) -> Result<(), ChangeError<Address>> {
         let is_removed = outcome.is_ok() && !stands;
@@ -358,7 +376,6 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
             #[cfg(feature = "suppliers")]
             calls: crate::supplier::Calls::default(),
         };
-        step.proceed().await?;
         Ok(ControlFlow::Continue((step, resumed)))
     }
 
@@ -374,7 +391,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
             None => Ok(outputs),
         });
         match (&result, &self.request) {
-            (Ok(outputs), Request { outcome: None, action, .. }) => {
+            (Ok(outputs), Request { outcome: None, action, .. }) if !self.is_unchanged(outputs) => {
                 let stands = *action != Action::Remove;
                 self.settle(Ok(outputs.clone()), stands).await?;
             }

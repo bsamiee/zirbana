@@ -23,6 +23,7 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::placement::{AddressedRoute, Placement};
+use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_reverse_proxy::traefik::Routes;
 use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::{Listener, Route};
@@ -236,24 +237,29 @@ impl<'deployment> Ingress<'deployment> {
         self.gateway.commit(owner, (claim, revision)).await
     }
 
-    pub(crate) async fn announce(&self, host: &Domain, connected: &str, claim: &Claim, revision: Revision, accounts: &Accounts, within: Duration) -> Result<(), DeploymentError> {
+    pub(crate) async fn announce(
+        &self,
+        host: &Domain,
+        connected: &str,
+        accounts: &Accounts,
+        (step, state): (&mut Step<'_, Address, DeploymentError>, &Snapshot),
+        within: Duration,
+    ) -> Result<Outputs, DeploymentError> {
         let Gateway { project, owner, .. } = self.gateway;
-        let Some((zone, edge)) = self.destinations()?.remove(host) else { return Ok(()) };
+        let Some((zone, edge)) = self.destinations()?.remove(host) else { return Ok(Outputs::default()) };
         if edge.is_some() {
             let entrance = self.tunnels.lock().unwrap_or_else(PoisonError::into_inner).get(host).cloned();
             let entrance = entrance.ok_or_else(|| refused(owner.name(), format!("the tunnel of {host} is not connected")))?;
             entrance.cache(host, ownership::owner(project)).await?;
-            return dns::published((project, owner), (host, zone), dns::Destination::Records(vec![entrance.record(host)?]), claim, revision, accounts, within).await;
+            return dns::publish((project, owner), (host, zone), dns::Destination::Records(vec![entrance.record(host)?]), accounts, (step, state), within).await;
         }
         let (origins, ttl) = (self.addresses(connected)?, self.environment.ingress.as_ref().and_then(|entry| entry.ttl));
-        dns::published((project, owner), (host, zone), dns::Destination::Direct { origins: &origins, ttl }, claim, revision, accounts, within).await?;
-        match self.certificates() {
-            None => Ok(()),
-            Some(_) => {
-                let held = serving(self.gateway.docker, &self.opened()?.0).certificates(&BTreeSet::from([host.to_string()]), within).await?;
-                held.map(drop).ok_or_else(|| refused(owner.name(), format!("the proxy holds no certificate for {host} yet")))
-            }
+        let published = dns::publish((project, owner), (host, zone), dns::Destination::Direct { origins: &origins, ttl }, accounts, (step, state), within).await?;
+        if self.certificates().is_some() {
+            let held = serving(self.gateway.docker, &self.opened()?.0).certificates(&BTreeSet::from([host.to_string()]), within).await?;
+            held.map(drop).ok_or_else(|| refused(owner.name(), format!("the proxy holds no certificate for {host} yet")))?;
         }
+        Ok(published)
     }
 
     fn opened(&self) -> Result<&(String, LoadedConfiguration), DeploymentError> { self.proxy.get().ok_or_else(|| refused(self.gateway.owner.name(), "the ingress proxy is not running")) }

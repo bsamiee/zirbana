@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
 use uuid::Uuid;
 use zirbana::errors::grouped;
-use zirbana::names::{Domain, Name};
+use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana_state::StateFailure;
 use zirbana_state::records::{Fingerprint, Revision};
@@ -66,8 +66,6 @@ pub enum OperationTarget {
     Seed { app: Id<{ Kind::App }>, process: Name, database: DatabaseIdentity },
     #[display("preview of {repository}#{pull} for {environment}")]
     Preview { repository: NonZero<u64>, pull: NonZero<u64>, environment: Id<{ Kind::Environment }> },
-    #[display("route {_0}")]
-    Route(#[serde_as(as = "DisplayFromStr")] Domain),
     #[display("routes of {owner} on {machine}")]
     Ingress { machine: Id<{ Kind::Machine }>, owner: Address },
     #[display("{_0}")]

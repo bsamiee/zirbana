@@ -13,7 +13,7 @@ use zirbana_provisioning::execution::{Execution, Failure, Outputs, Run, Step};
 use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
 use zirbana_provisioning::record::Record;
 
-use crate::ingress::edge;
+use crate::ingress::{dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
@@ -99,6 +99,11 @@ impl Suppliers<'_> {
             ([Segment::Instance(_), Segment::Runtime], _) => Box::pin(hosted::acquire(accounts, step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, self.project), accounts, self.dockers.values(), step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], _) => Box::pin(edge::create(environment, accounts, step, state)).await,
+            ([Segment::Route(_)], Action::Remove) => {
+                let within = expected(Kind::Route).unwrap_or_default();
+                Box::pin(dns::withdraw(environment, self.project, accounts, |machine| self.dockers.get(machine), (step, state), within)).await
+            }
+            ([Segment::Route(_)], _) => Box::pin(dns::confirm(environment, accounts, step)).await,
             _ => Err(refused(address, "names nothing a supplier holds")),
         }
     }

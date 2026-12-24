@@ -254,11 +254,9 @@ impl<'definition> AssetWork<'definition> {
     fn target_machine(&self) -> &'definition Machine { self.asset.attachment().and_then(|wanted| self.environment.machines.iter().find(|machine| machine.id == *wanted)).unwrap_or(self.scope) }
 
     async fn machine(&self, machine: &Machine, holder: &Recorded) -> Result<Observation<machines::Machine>, DeploymentError> {
-        let observed = located(&self.accounts, &machine.capacity, &holder.identity.id).await?;
+        let observed = located(&self.accounts, &machine.capacity, (&holder.identity.id, Some(holder))).await?;
         let marked = self.provider.machines();
-        (self.is_same(&observed.identity.immutable, &holder.identity.immutable) && holder.owner.is_none_or(|owner| marked.owns(&observed, Some(owner))))
-            .then_some(observed)
-            .ok_or_else(|| self.refuse("the machine differs from its recorded allocation"))
+        holder.owner.is_none_or(|owner| marked.owns(&observed, Some(owner))).then_some(observed).ok_or_else(|| self.refuse("the machine belongs to another owner than its record states"))
     }
 
     async fn stopped(&self, machine: &Machine, holder: &Recorded, reason: &str) -> Result<Observation<machines::Machine>, DeploymentError> {
