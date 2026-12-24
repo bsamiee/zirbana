@@ -10,7 +10,7 @@ use zirbana::hosting::{SelfHostedService, ServiceKind};
 use zirbana::names::{Folder, Name};
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Address, Id};
+use zirbana::reference::{Address, Id, Origin};
 use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Os, Resources, resolved};
@@ -64,7 +64,7 @@ fn share(app: &str, request: &str, kind: ShareKind) -> Result<Share, InvalidValu
         ShareKind::Database { .. } | ShareKind::Prefix | ShareKind::Identity(_) => '_',
     };
     let key = request.split_once(':').map_or(request, |(_, key)| key);
-    Ok(Share { owner: at(&format!("app:{app}/{request}"))?, kind, native_name: format!("{app}{dot}{key}").to_lowercase(), replicas: 1 })
+    Ok(Share { owner: at(&format!("app:{app}/{request}"))?, kind, native_name: format!("{app}{dot}{key}").to_lowercase(), origin: Origin::Create, replicas: 1 })
 }
 
 fn database(app: &str, request: &str, extensions: &[Extension]) -> Result<Share, InvalidValue> {
@@ -72,14 +72,14 @@ fn database(app: &str, request: &str, extensions: &[Extension]) -> Result<Share,
 }
 
 fn holding(held: Result<Share, InvalidValue>, rows: impl IntoIterator<Item = Result<(bool, MessageBinding), InvalidValue>>) -> Result<Share, InvalidValue> {
-    let (Share { owner, kind, native_name, replicas }, rows) = (held?, rows.into_iter().collect::<Result<Vec<_>, _>>()?);
+    let (held, rows) = (held?, rows.into_iter().collect::<Result<Vec<_>, _>>()?);
     let (streams, queues) = rows.into_iter().partition::<Vec<_>, _>(|(stream, _)| *stream);
     let set = |split: Vec<(bool, MessageBinding)>| split.into_iter().map(|(_, work)| work).collect::<BTreeSet<_>>();
-    let kind = match kind {
+    let kind = match held.kind {
         ShareKind::Database { extensions, settings, structure, .. } => ShareKind::Database { extensions, settings, structure, queues: set(queues), streams: set(streams), .. },
         other @ (ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_)) => other,
     };
-    Ok(Share { owner, kind, native_name, replicas })
+    Ok(Share { kind, ..held })
 }
 
 fn homed(name: Result<Address, InvalidValue>, stream: bool) -> Result<(bool, MessageBinding), InvalidValue> {

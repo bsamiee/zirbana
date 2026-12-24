@@ -6,7 +6,7 @@ use rstest::rstest;
 use zirbana::errors::InvalidValue;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Folder, Name};
-use zirbana::reference::{Address, Id};
+use zirbana::reference::{Address, Id, Origin};
 use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
@@ -41,7 +41,7 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
         streams: [Result<MessageBinding, InvalidValue>; T],
     ) -> Result<Share, InvalidValue> {
         let (queues, streams) = (queues.into_iter().collect::<Result<_, _>>()?, streams.into_iter().collect::<Result<_, _>>()?);
-        Ok(Share { owner, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams, .. }, native_name: native_name.to_owned(), replicas: 1 })
+        Ok(Share { owner, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams, .. }, native_name: native_name.to_owned(), origin: Origin::Create, replicas: 1 })
     }
     let text = document([
         app(
@@ -229,7 +229,7 @@ fn database_structure_resolves_from_its_app_or_definition_and_keeps_settings(
     let structure = structure.transpose()?;
     let settings = BTreeMap::from([("statement_timeout".to_owned(), Setting::Text("3s".to_owned())), ("jit".to_owned(), Setting::Boolean(false))]);
     let kind = ShareKind::Database { extensions: extensions.into_iter().collect(), settings, structure, .. };
-    let want = Share { owner: at("app:portfolio/database:db")?, kind, native_name: "portfolio_db".to_owned(), replicas: 1 };
+    let want = Share { owner: at("app:portfolio/database:db")?, kind, native_name: "portfolio_db".to_owned(), origin: Origin::Create, replicas: 1 };
     let definition = decode(&text)?;
     let Resources { instances, .. } = resolved(&definition, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
     assert_eq!(instances.into_iter().flat_map(|instance| instance.shares).collect::<Vec<_>>(), vec![want], "{text}");
