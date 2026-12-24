@@ -31,7 +31,7 @@ azure = ["dep:azure_core", "zirbana-accounts/azure", "zirbana-costs/azure"]
 digitalocean = ["dep:serde_with", "zirbana-accounts/digitalocean", "zirbana-costs/digitalocean"]
 google = ["dep:google-cloud-compute-v1", "dep:google-cloud-gax", "dep:google-cloud-monitoring-v3", "dep:google-cloud-wkt", "uuid/v5", "zirbana-accounts/google-compute", "zirbana-costs/google"]
 hostinger = ["dep:serde_with", "zirbana-accounts/hostinger"]
-incus = ["dep:serde_with", "zirbana-accounts/incus"]
+incus = ["zirbana-accounts/incus"]
 
 [dependencies]
 aws-sdk-cloudwatch = { workspace = true, optional = true }

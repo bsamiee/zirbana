@@ -18,14 +18,14 @@ use azure_identity::{
     ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions,
     WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
-use futures::{Stream, TryStreamExt, stream};
+use futures::{FutureExt, Stream, TryStreamExt, stream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::cache::Cache;
 use crate::errors::{Answer, ProviderError};
-use crate::http::{continuation, pages, parse, retry_after};
+use crate::http::{linked, parse, retry_after};
 use crate::provider::{Operation, Provider};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -35,8 +35,9 @@ mod resources;
 mod subscription;
 
 pub use operations::is_pending;
-pub use resources::{COMPUTE_API, DISK_API, InterfaceAddress, NETWORK_API, NetworkInterface, Page, Reference, Resource, ResourceId, Revision, Sku, identified_url, resource_url};
-pub use subscription::{ResourceType, Subscription};
+use resources::Page;
+pub use resources::{COMPUTE_API, DISK_API, InterfaceAddress, NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, Revision, Sku, identified_url, resource_url};
+pub use subscription::{Collection, ResourceType, Subscription};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -132,15 +133,9 @@ impl Client {
         }
     }
 
-    pub fn list<T: DeserializeOwned + Send + 'static>(&self, first: Url, next: fn(&mut T) -> Option<String>) -> impl Stream<Item = Result<T, ProviderError>> {
-        stream::iter([self.resolve_url(first)]).map_ok(move |first| pages(PROVIDER, first, move |url| self.read_page(url, next))).try_flatten()
-    }
-
-    async fn read_page<T: DeserializeOwned>(&self, url: Url, next: fn(&mut T) -> Option<String>) -> Result<(T, Result<Option<Url>, ProviderError>), ProviderError> {
-        let address = url.clone();
-        let mut page = self.get(url).await?;
-        let next = next(&mut page).map(|link| continuation(PROVIDER, &address, &link, str::eq_ignore_ascii_case)).transpose().map(Option::flatten);
-        Ok((page, next))
+    pub fn list<T: DeserializeOwned + Send + 'static>(&self, first: Url) -> impl Stream<Item = Result<T, ProviderError>> {
+        let pages = linked(PROVIDER, self.resolve_url(first), str::eq_ignore_ascii_case, |page: &mut Page<T>| page.next_link.take(), |url| self.get(url).boxed());
+        pages.map_ok(|page| stream::iter(page.value.into_iter().map(Ok))).try_flatten()
     }
 
     pub async fn cached<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>

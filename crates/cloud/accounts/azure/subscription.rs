@@ -1,16 +1,23 @@
+use core::future::ready;
+
 use async_trait::async_trait;
 use azure_core::http::poller::PollerStatus;
 use azure_core::http::{Method, Url};
-use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Client, PROVIDER, Page, Resource, Revision, identified_url, resource_url};
-use crate::errors::ProviderError;
-use crate::provider::{Operation, Progress, Provider};
-use crate::resource::{Location, Lookup, Observation, Owner, Scope, Submission};
+use super::{Client, PROVIDER, Resource, Revision, identified_url, resource_url};
+use crate::errors::{ProviderError, Refusal};
+use crate::http::stated;
+use crate::provider::{Operation, Progress, Provider, Replay, Submission};
+use crate::resource::{Discovery, Location, Lookup, Observation, Owner};
+use crate::supplier::{self, Scope, Supplier};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const CONCURRENT_READS: usize = 16;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,43 +42,28 @@ impl Subscription {
     pub fn region(&self) -> Result<&str, ProviderError> { self.location.region.as_deref().ok_or_else(|| PROVIDER.refuse("an Azure resource", "creating it needs a region")) }
 
     #[must_use]
-    pub fn zones(&self) -> Vec<&str> { self.location.zone.iter().map(String::as_str).collect() }
+    pub fn zones(&self) -> Option<[&str; 1]> { self.location.zone.as_deref().map(|zone| [zone]) }
 
-    pub fn list<P>(&self, kind: ResourceType) -> BoxStream<'_, Result<Resource<P>, ProviderError>>
-    where P: DeserializeOwned + Send + 'static {
-        let first = resource_url(&self.id, &["providers", kind.namespace, kind.name], kind.version);
-        let pages = stream::iter([first]).map_ok(|first| self.client.list(first, |page: &mut Page<Resource<P>>| page.next_link.take())).try_flatten();
-        pages.map_ok(|page| stream::iter(page.value.into_iter().map(Ok))).try_flatten().boxed()
-    }
-
-    pub async fn find<P>(&self, kind: ResourceType, lookup: Lookup<'_>, query: Option<(&str, &str)>) -> Result<Option<Resource<P>>, ProviderError>
+    pub async fn native<P>(&self, kind: ResourceType, id: &str, expand: Option<&str>) -> Result<Option<Resource<P>>, ProviderError>
     where P: DeserializeOwned {
-        let mut url = match lookup {
-            Lookup::Id(id) => self.url(kind, id),
-            Lookup::Owner(_) => self.named_url(kind, &lookup.name("resource")),
-        }?;
-        let id = url.path().to_owned();
-        url.query_pairs_mut().extend_pairs(query);
-        Ok(self.client.resource::<P>(&url).await?.map(|found| Resource { id: Some(id), ..found }))
+        let mut url = self.url(kind, id)?;
+        url.query_pairs_mut().extend_pairs(expand.map(|part| ("$expand", part)));
+        Ok(self.client.resource(&url).await?.map(|found| Resource { id: Some(url.path().to_owned()), ..found }))
     }
 
-    pub async fn create(&self, kind: ResourceType, name: &str, owner: Uuid, settings: Value) -> Result<Submission, ProviderError> {
-        let url = self.named_url(kind, name)?;
-        let mut body = json!({ "location": self.region()?, "tags": { (Owner::KEY): owner } });
-        if let (Some(fields), Value::Object(stated)) = (body.as_object_mut(), stated(settings)) {
-            fields.extend(stated);
-        }
-        let operation = self.client.change("create the Azure resource", Method::Put, &url, Some(Revision::New), owner, Some(&body)).await?;
+    pub async fn put<T: Collection>(&self, name: &str, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
+        let url = self.named_url(T::TYPE, name)?;
+        let operation = self.client.change("create the Azure resource", Method::Put, &url, Some(Revision::New), owner, Some(&stated(body))).await?;
         Ok(Submission::new(url.path(), operation))
     }
 
-    pub async fn change<T>(&self, kind: ResourceType, method: Method, found: &Observation<T>, request: Uuid, body: Option<&Value>) -> Result<Option<Operation>, ProviderError> {
-        let url = self.url(kind, &found.identity.id)?;
-        self.client.change("change the Azure resource", method, &url, found.revision.as_deref().map(Revision::Match), request, body).await
+    pub async fn patch<T: Collection>(&self, found: &Observation<T>, request: Uuid, body: Value) -> Result<Option<Operation>, ProviderError> {
+        self.change(found, Method::Patch, request, Some(stated(body))).await
     }
 
-    pub async fn mark(&self, kind: ResourceType, id: &str, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.tag(&self.url(kind, id)?, "Merge", &json!({ (Owner::KEY): owner }), owner).await.map(|()| None)
+    async fn change<T: Collection>(&self, found: &Observation<T>, method: Method, request: Uuid, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
+        let url = self.url(T::TYPE, &found.identity.id)?;
+        self.client.change("change the Azure resource", method, &url, found.revision.as_deref().map(Revision::Match), request, body.as_ref()).await
     }
 
     fn named_url(&self, kind: ResourceType, name: &str) -> Result<Url, ProviderError> {
@@ -91,32 +83,74 @@ impl Scope for Subscription {
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
-impl<P> Resource<P> {
-    #[must_use]
-    pub fn owner(&self) -> Option<Owner> { self.tag(Owner::KEY).map(Owner::from) }
+impl Resource<Value> {
+    pub fn decode<P: DeserializeOwned>(&self) -> Result<P, ProviderError> { PROVIDER.decode(self.properties.as_ref().ok_or_else(|| self.incomplete())?) }
 
-    pub fn observe<T>(self, describe: impl FnOnce(&Self, &P) -> Option<(String, Option<PollerStatus>, T)>) -> Result<Observation<T>, ProviderError> {
-        let missing = || ProviderError::incomplete(PROVIDER, self.id.as_deref().or(self.name.as_deref()).unwrap_or("an Azure resource"));
-        let (immutable, state, observed) = self.properties.as_ref().and_then(|properties| describe(&self, properties)).ok_or_else(missing)?;
-        let id = self.id.clone().ok_or_else(missing)?;
+    pub fn observe<T>(self, immutable: Option<String>, state: Option<&PollerStatus>, observed: T) -> Result<Observation<T>, ProviderError> {
+        let (id, immutable) = self.id.clone().zip(immutable).ok_or_else(|| self.incomplete())?;
+        let owner = self.tag(Owner::KEY).map(|mark| mark.to_owned().into());
         let failure = matches!(state, Some(PollerStatus::Failed | PollerStatus::Canceled)).then(|| format!("its provisioning ended as {state:?}"));
-        Ok(Observation {
-            name: self.name.clone(),
-            location: Location { region: self.location.clone(), zone: self.zones.first().cloned() },
-            revision: self.etag.clone(),
-            failure,
-            ..Observation::new(id, immutable, self.owner(), state == Some(PollerStatus::Succeeded), observed)
-        })
+        let location = Location { region: self.location, zone: self.zones.into_iter().flatten().next() };
+        Ok(Observation { name: self.name, location, revision: self.etag, failure, ..Observation::new(id, immutable, owner, state == Some(&PollerStatus::Succeeded), observed) })
     }
+
+    #[must_use]
+    pub fn incomplete(&self) -> ProviderError { ProviderError::incomplete(PROVIDER, self.id.as_deref().or(self.name.as_deref()).unwrap_or("an Azure resource")) }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[async_trait]
+pub trait Collection: supplier::Resource {
+    const TYPE: ResourceType;
+    const EXPAND: Option<&'static str> = None;
+    const IS_NAMED_BY_OWNER: bool = true;
 
-fn stated(settings: Value) -> Value {
-    let is_absent = |value: &Value| value.is_null() || value.as_array().is_some_and(Vec::is_empty);
-    match settings {
-        Value::Object(fields) => fields.into_iter().filter(|(_, value)| !is_absent(value)).map(|(field, value)| (field, stated(value))).collect(),
-        Value::Array(items) => items.into_iter().map(stated).collect(),
-        value => value,
+    async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError>;
+
+    async fn create(subscription: &Subscription, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError>;
+
+    async fn apply(_: &Subscription, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        Err(PROVIDER.refuse(&found.identity.id, Refusal::Unsupported("Azure has no change for it")))
+    }
+
+    async fn check_removal(_: &Subscription, _: &Observation<Self>) -> Result<(), ProviderError> { Ok(()) }
+}
+
+#[async_trait]
+impl<T: Collection> Supplier<T> for Subscription {
+    fn list(&self) -> Discovery<'_, T> {
+        let first = resource_url(&self.id, &["providers", T::TYPE.namespace, T::TYPE.name], T::TYPE.version);
+        let observe = async move |native: Resource<Value>| match &native.id {
+            Some(id) if T::EXPAND.is_some() => self.find(Lookup::Id(id)).await,
+            _ => T::observe(self, native).await.map(Some),
+        };
+        let rows = stream::iter([first]).map_ok(|first| self.client.list(first)).try_flatten();
+        rows.map_ok(observe).try_buffered(CONCURRENT_READS).try_filter_map(|found| ready(Ok(found))).boxed()
+    }
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
+        let native = match lookup {
+            Lookup::Owner(_) if !T::IS_NAMED_BY_OWNER => return lookup.select(PROVIDER, self.list()).await,
+            Lookup::Owner(_) => self.native(T::TYPE, self.named_url(T::TYPE, &lookup.name("resource"))?.path(), T::EXPAND).await?,
+            Lookup::Id(id) => self.native(T::TYPE, id, T::EXPAND).await?,
+        };
+        match native {
+            Some(native) => T::observe(self, native).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn replay(&self) -> Replay { Replay::Name }
+
+    async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { T::create(self, request, owner).await }
+
+    async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.tag(&self.url(T::TYPE, &found.identity.id)?, "Merge", &json!({ (Owner::KEY): owner }), owner).await.map(|()| None)
+    }
+
+    async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> { T::apply(self, found, change, request).await }
+
+    async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        T::check_removal(self, found).await?;
+        self.change(found, Method::Delete, request, None).await
     }
 }

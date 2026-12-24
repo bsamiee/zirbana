@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use azure_core::http::Url;
-use serde::Deserialize;
+use itertools::Itertools;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::ENDPOINT;
 use crate::errors::ProviderError;
@@ -36,7 +38,7 @@ impl<'path> ResourceId<'path> {
 
 // --- [ENVELOPES]
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resource<P> {
     pub id: Option<String>,
@@ -48,31 +50,31 @@ pub struct Resource<P> {
     pub tags: Option<BTreeMap<String, String>>,
     pub properties: Option<P>,
     pub sku: Option<Sku>,
-    #[serde(default)]
-    pub zones: Vec<String>,
+    pub zones: Option<Vec<String>>,
     pub managed_by: Option<String>,
-    #[serde(default)]
-    pub managed_by_extended: Vec<String>,
+    pub managed_by_extended: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
 }
 
 impl<P> Resource<P> {
     pub fn tag(&self, tag: &str) -> Option<&str> { self.tags.as_ref()?.iter().find_map(|(key, value)| key.eq_ignore_ascii_case(tag).then_some(value.as_str())) }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Reference {
     pub id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Sku {
     pub name: Option<String>,
     pub tier: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Page<T> {
+pub(super) struct Page<T> {
     pub value: Vec<T>,
     pub next_link: Option<String>,
 }
@@ -85,7 +87,7 @@ pub enum Revision<'revision> {
 
 // --- [NETWORK_INTERFACES]
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkInterface {
     #[serde(rename = "enableIPForwarding")]
@@ -93,9 +95,11 @@ pub struct NetworkInterface {
     pub virtual_machine: Option<Reference>,
     #[serde(default)]
     pub ip_configurations: Vec<Resource<InterfaceAddress>>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InterfaceAddress {
     pub subnet: Option<Reference>,
@@ -106,6 +110,8 @@ pub struct InterfaceAddress {
     pub private_ip_address: Option<String>,
     #[serde(rename = "privateIPAddressVersion")]
     pub private_ip_address_version: Option<String>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -126,17 +132,9 @@ pub fn resource_url(subscription: &str, segments: &[&str], version: &str) -> Res
 }
 
 pub fn identified_url(subscription: &str, identifier: &str, namespace: &str, kind: &str, version: &str) -> Result<Url, ProviderError> {
+    let expected = [Some(""), Some("subscriptions"), Some(subscription), Some("resourceGroups"), None, Some("providers"), Some(namespace), Some(kind), None];
+    let parts = identifier.split('/').collect_array::<9>().filter(|parts| expected.iter().zip(parts).all(|(expected, part)| expected.is_none_or(|expected| part.eq_ignore_ascii_case(expected))));
     let invalid = || ProviderError::sdk(Provider::Azure, "resolve the ARM resource ID")(format!("{identifier} does not identify a {namespace}/{kind} resource in subscription {subscription}"));
-    let id = ResourceId::parse(identifier).filter(|id| id.kind.eq_ignore_ascii_case(kind)).ok_or_else(invalid)?;
-    let mut parts = id.parent.split('/');
-    let (Ok(["", subscriptions, actual, groups, group, providers, provider]), None) = (parts.next_chunk(), parts.next()) else { return Err(invalid()) };
-    (subscriptions.eq_ignore_ascii_case("subscriptions")
-        && groups.eq_ignore_ascii_case("resourceGroups")
-        && providers.eq_ignore_ascii_case("providers")
-        && actual.eq_ignore_ascii_case(subscription)
-        && provider.eq_ignore_ascii_case(namespace)
-        && !matches!(group, "" | "." | ".."))
-    .then_some(())
-    .ok_or_else(invalid)?;
-    resource_url(actual, &[groups, group, providers, provider, id.kind, id.name], version)
+    let [_, _, actual, segments @ ..] = parts.ok_or_else(invalid)?;
+    resource_url(actual, &segments, version)
 }

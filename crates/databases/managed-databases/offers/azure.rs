@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use bytesize::MIB;
 use futures::future::join;
-use futures::{Stream, TryStreamExt, stream};
+use futures::{Stream, TryStreamExt};
 use itertools::Itertools;
 use serde::Deserialize;
-use zirbana_accounts::azure::{Page, Subscription, resource_url};
+use zirbana_accounts::azure::{Subscription, resource_url};
 use zirbana_accounts::http::gather;
 use zirbana_accounts::{Provider, ProviderError, Refusal};
 use zirbana_costs::prices::azure::hourly;
@@ -143,8 +143,7 @@ impl Location {
 
 fn capabilities(subscription: &Subscription) -> Result<impl Stream<Item = Result<Location, ProviderError>> + Send, ProviderError> {
     let url = resource_url(&subscription.id, &["providers", "Microsoft.DBforPostgreSQL", "locations", subscription.region()?, "capabilities"], API_VERSION)?;
-    let pages = subscription.client.list(url, |page: &mut Page<Location>| page.next_link.take());
-    Ok(pages.map_ok(|page| stream::iter(page.value.into_iter().map(Ok))).try_flatten())
+    Ok(subscription.client.list(url))
 }
 
 pub(crate) async fn tier_of(subscription: &Subscription, size: &str) -> Result<String, ProviderError> {

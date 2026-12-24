@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use zirbana_accounts::azure::{Client, Page, Subscription, resource_url};
+use zirbana_accounts::azure::{Client, Subscription, resource_url};
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_costs::prices::Price;
 use zirbana_costs::prices::azure::{Meter, hourly};
@@ -139,8 +139,7 @@ async fn skus(client: &Client, subscription: &str, region: &str) -> Result<Arc<[
     let read = async || {
         let mut url = resource_url(&subscription, &["providers", "Microsoft.Compute", "skus"], "2021-07-01")?;
         url.query_pairs_mut().append_pair("$filter", &format!("location eq '{}'", region.replace('\'', "''")));
-        let pages = client.list(url, |page: &mut Page<ResourceSku>| page.next_link.take());
-        pages.map_ok(|page| stream::iter(page.value.into_iter().map(Ok::<_, ProviderError>))).try_flatten().try_collect::<Vec<_>>().await.map(Arc::<[_]>::from)
+        client.list(url).try_collect::<Vec<ResourceSku>>().await.map(Arc::<[_]>::from)
     };
     client.cached(&format!("{subscription}/{region}"), read).await
 }

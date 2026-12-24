@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
 
-use futures::{TryStreamExt, stream};
 use itertools::Itertools;
 use serde::Deserialize;
 use zirbana_accounts::ProviderError;
-use zirbana_accounts::azure::{COMPUTE_API, Client, Page, resource_url};
+use zirbana_accounts::azure::{COMPUTE_API, Client, resource_url};
 use zirbana_accounts::http::gather;
 
 use super::{Quota, QuotaScope};
@@ -25,8 +24,7 @@ pub(crate) struct Metric {
 pub(crate) async fn read(client: &Client, subscription: &str, region: &str) -> (BTreeMap<String, Metric>, Option<ProviderError>) {
     match resource_url(subscription, &["providers", "Microsoft.Compute", "locations", &region.to_ascii_lowercase(), "usages"], COMPUTE_API) {
         Ok(url) => {
-            let pages = client.list(url, |page: &mut Page<Metric>| page.next_link.take());
-            let (metrics, failure) = gather(pages.map_ok(|page| stream::iter(page.value.into_iter().map(Ok))).try_flatten()).await;
+            let (metrics, failure) = gather(client.list::<Metric>(url)).await;
             (metrics.into_iter().filter_map(|metric| Some((metric.name.as_ref()?.value.as_ref()?.to_ascii_lowercase(), metric))).collect(), failure)
         }
         Err(error) => (BTreeMap::new(), Some(error)),
