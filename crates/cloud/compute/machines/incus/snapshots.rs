@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, snapshots};
-use zirbana_accounts::{Collection, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission};
 
 use super::{Instance, PROVIDER, Properties};
 use crate::machines::{Machine, PowerState};
@@ -52,7 +53,7 @@ struct Taken {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Project> for InstanceSnapshot {
+impl Kind<Project> for InstanceSnapshot {
     const ENDPOINT: Endpoint = Endpoint { names: &["instances", "snapshots"], query: &[] };
     const MARKS: bool = false;
 

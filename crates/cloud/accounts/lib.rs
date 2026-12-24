@@ -1,4 +1,5 @@
 #![feature(once_cell_try)]
+#![cfg_attr(feature = "google-compute", feature(macro_metavar_expr, macro_metavar_expr_concat))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -16,6 +17,8 @@ pub mod cloudflare;
 pub mod compute_engine;
 #[cfg(feature = "digitalocean")]
 pub mod digitalocean;
+#[cfg(feature = "aws-compute")]
+pub mod ec2;
 mod errors;
 #[cfg(feature = "google")]
 pub mod google;
@@ -26,11 +29,10 @@ pub mod http;
 pub mod incus;
 mod provider;
 mod resource;
-mod rest;
+pub mod rest;
 mod supplier;
 
 pub use errors::{Call, ProviderError, Refusal};
 pub use provider::{Operation, Progress, Provider, Replay, Submission};
 pub use resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, is_same};
-pub use rest::{Collection, Rest};
 pub use supplier::{Resource, Scope, Standing, Supplier};

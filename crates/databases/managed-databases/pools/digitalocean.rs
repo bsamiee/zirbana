@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{Collection, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Resource, Submission};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Resource, Submission};
 
 use super::{Pool, Request};
 use crate::servers::digitalocean::{Cluster, Credentials, PROVIDER};
@@ -32,7 +33,7 @@ struct Native {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Team> for Pool {
+impl Kind<Team> for Pool {
     const ENDPOINT: Endpoint = Endpoint { names: |_| &["databases", "pools"], listings: &[], tagged_as: None };
     const MARKS: bool = false;
 

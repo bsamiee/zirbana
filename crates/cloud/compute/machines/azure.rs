@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Resource, ResourceType, Subscription};
-use zirbana_accounts::{Collection, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission};
 
 use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Request};
 use crate::addresses::azure::{PUBLIC_ADDRESSES, PublicIp};
@@ -148,7 +149,7 @@ struct InstanceStatus {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Subscription> for Machine {
+impl Kind<Subscription> for Machine {
     const ENDPOINT: ResourceType = VIRTUAL_MACHINES;
 
     async fn observe(subscription: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
@@ -242,7 +243,7 @@ impl Collection<Subscription> for Machine {
         }
     }
 
-    async fn check_removal(subscription: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
+    async fn release(subscription: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
         check_exclusive(subscription, found, None).await?;
         let attached = virtual_machine(subscription, &found.identity.id).await?.network_profile.network_interfaces.into_iter();
         let deleted = attached.filter(|held| held.properties.as_ref().is_some_and(|settings| settings.delete_option == Some(DeleteOption::Delete))).filter_map(|held| held.id);

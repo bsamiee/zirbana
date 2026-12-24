@@ -2,7 +2,7 @@
 
 `zirbana-accounts` opens authenticated clients of cloud and hosting providers, and states one contract for every resource they hold. A capability package supplies the native calls of a machine, a disk or a database server. A caller then discovers, reads, adopts, changes and removes each of them in the same way.
 
-Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list, `aws-regions` covers every enabled region of an AWS account, `google-compute` follows Compute Engine operations and `google-sql` follows Cloud SQL operations. No feature is on by default.
+Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list, `aws-compute` supplies EC2 resources in every enabled region of an AWS account, `google-compute` supplies Compute Engine resources and follows their operations, and `google-sql` follows Cloud SQL operations. No feature is on by default.
 
 ## [01]-[USE]
 
@@ -68,17 +68,11 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `Observation::owner` is empty on an unmarked resource. It is `Owner::Request` for a UUID and `Owner::Other` for other text under the same key
 - `Resource::compare` states how a resource you read stands against one change. Compare each field you intend to manage before adopting it
 - `Supplier::marks` is false where the provider records no owner. An empty `Observation::revision` means that it reports no version
+- Implement `Kind` for a type to supply it from every account of a provider. It states the calls and fields that differ. Listing, lookup, marks and submission are shared
+- `ec2::Kind` covers AWS accounts and `compute_engine::Kind` Google Cloud projects. `rest::Kind<Account>` covers DigitalOcean, Azure, Hostinger, Incus and any account that implements `rest::Rest`
 - Marks are stored as the tag, label or key `owning-request`. A team's own `owner` tag stays as it is
 
-## [04]-[REST_APIS]
-
-DigitalOcean, Azure, Hostinger and Incus are plain REST APIs, and one implementation of `Supplier` serves them all.
-
-- `Rest` belongs to the account. It lists, reads, marks and deletes at an address of its own type
-- `Collection` belongs to the resource. It states the address, decodes one answer into an `Observation`, and submits its creation and changes
-- Implement `Collection<digitalocean::Team>` for a type of your own to manage another kind of DigitalOcean resource through every operation above
-
-## [05]-[OUTCOMES]
+## [04]-[OUTCOMES]
 
 - `ProviderError::rejected` is true when the provider refused a change or never received it. Otherwise read the resource before sending it again
 - `ProviderError::refusal` separates an absent resource, a replaced one, another owner, a state to change first and an unsupported request

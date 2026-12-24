@@ -18,7 +18,8 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::hostinger::{Client, cents};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{Collection, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Rest, Scope, Submission};
+use zirbana_accounts::rest::{Kind, Rest};
+use zirbana_accounts::{Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, Machine, MachineDisk, Power, PowerState, Request};
 use crate::hardware::Hardware;
@@ -252,7 +253,7 @@ impl Rest for Account {
 }
 
 #[async_trait]
-impl Collection<Account> for Machine {
+impl Kind<Account> for Machine {
     const ENDPOINT: () = ();
     const REPLAY: Replay = Replay::Mark;
     const MARKS: bool = false;

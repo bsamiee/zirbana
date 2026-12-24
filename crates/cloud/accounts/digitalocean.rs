@@ -15,7 +15,7 @@ use crate::errors::{ProviderError, Refusal};
 use crate::http::{self, path_of, stated};
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Owner};
-use crate::rest::{Collection, Rest};
+use crate::rest::{Kind, Rest};
 use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -144,15 +144,15 @@ impl Team {
 
     pub fn region(&self) -> Result<&str, ProviderError> { self.location.region.as_deref().ok_or_else(|| PROVIDER.refuse("a DigitalOcean resource", "creating it needs a region")) }
 
-    pub fn path<T: Collection<Self>>(id: &str) -> Result<Vec<&str>, ProviderError> { T::ENDPOINT.of(id) }
+    pub fn path<T: Kind<Self>>(id: &str) -> Result<Vec<&str>, ProviderError> { T::ENDPOINT.of(id) }
 
-    pub async fn post<T: Collection<Self>>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
+    pub async fn post<T: Kind<Self>>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
         let Answer { links, item } = self.client.write(Method::POST, path.iter().copied(), &stated(body)).await?;
         let made = T::observe(self, String::new(), item).await.and_then(|made| made.ok_or_else(|| ProviderError::incomplete(PROVIDER, "the created resource")));
         Ok(Submission::new(made.map_err(ProviderError::unconfirmed)?.identity.id, links.actions.into_iter().next().map(Operation::from)))
     }
 
-    pub async fn act<T: Collection<Self>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
+    pub async fn act<T: Kind<Self>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
         let path = Self::path::<T>(id)?.into_iter().chain(["actions"]);
         self.client.write::<Answer<Action>>(Method::POST, path, &stated(body)).await.map(|started| started.item.into())
     }

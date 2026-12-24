@@ -19,9 +19,9 @@ name = "accounts"
 path = "../../../tests/crates/cloud/accounts/main.rs"
 
 [features]
-aws = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sdk-sts", "dep:aws-types"]
+aws = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types"]
+aws-compute = ["aws", "dep:aws-sdk-ec2"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
-aws-regions = ["aws", "dep:aws-sdk-ec2"]
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "dep:tokio"]
 cloudflare = []
 digitalocean = ["derive_more/deref"]
@@ -37,11 +37,13 @@ aws-credential-types = { workspace = true, optional = true }
 aws-sdk-ec2 = { workspace = true, optional = true }
 aws-sdk-pricing = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }
+aws-smithy-async = { workspace = true, optional = true }
+aws-smithy-types-convert = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 azure_identity = { workspace = true, optional = true }
 google-cloud-auth = { workspace = true, optional = true }
-google-cloud-compute-v1 = { workspace = true, features = ["global-operations", "region-operations", "zone-operations"], optional = true }
+google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "global-operations", "images", "instances", "region-operations", "snapshots", "zone-operations"], optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 google-cloud-sql-v1 = { workspace = true, optional = true }
 

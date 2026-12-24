@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{DISK_API, Resource, ResourceType, Subscription};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{Collection, Lookup, Observation, Operation, Owner, ProviderError, Submission, Supplier, is_same};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Submission, Supplier, is_same};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, gibibytes};
 use crate::machines::Machine;
@@ -47,7 +48,7 @@ struct CreationData {
 // --- [DISKS] ---------------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Subscription> for Disk {
+impl Kind<Subscription> for Disk {
     const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "disks", version: DISK_API };
 
     async fn observe(subscription: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
@@ -103,7 +104,7 @@ impl Collection<Subscription> for Disk {
 // --- [SNAPSHOTS] -----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Subscription> for Snapshot {
+impl Kind<Subscription> for Snapshot {
     const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "snapshots", version: DISK_API };
 
     async fn observe(_: &Subscription, _: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {

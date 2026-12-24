@@ -35,7 +35,7 @@ pub trait Rest: Scope {
 }
 
 #[async_trait]
-pub trait Collection<Account: Rest>: Resource {
+pub trait Kind<Account: Rest>: Resource {
     const ENDPOINT: Account::Endpoint;
     const REPLAY: Replay = Replay::Name;
     const MARKS: bool = true;
@@ -54,11 +54,11 @@ pub trait Collection<Account: Rest>: Resource {
         Err(account.provider().refuse(&found.identity.id, Refusal::Unsupported("the provider has no change for it")))
     }
 
-    async fn check_removal(_: &Account, _: &Observation<Self>) -> Result<(), ProviderError> { Ok(()) }
+    async fn release(_: &Account, _: &Observation<Self>) -> Result<(), ProviderError> { Ok(()) }
 }
 
 #[async_trait]
-impl<Account: Rest, T: Collection<Account>> Supplier<T> for Account {
+impl<Account: Rest, T: Kind<Account>> Supplier<T> for Account {
     fn list(&self) -> Discovery<'_, T> {
         let observed = T::rows(self).map_ok(|(id, native)| T::observe(self, id, native)).try_buffered(CONCURRENT_READS);
         observed.try_filter_map(|found| ready(Ok(found))).boxed()
@@ -85,7 +85,7 @@ impl<Account: Rest, T: Collection<Account>> Supplier<T> for Account {
     async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> { T::apply(self, found, change, request).await }
 
     async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        T::check_removal(self, found).await?;
+        T::release(self, found).await?;
         self.erase(T::ENDPOINT, &found.identity.id, found.revision.as_deref(), request).await
     }
 }

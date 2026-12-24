@@ -15,7 +15,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{Resource, ResourceType, Subscription};
-use zirbana_accounts::{Collection, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
 
 use super::{Access, Backup, Capacity, Change, Connection, Engine, Request, Restore, Role, Server, Source, is_standby, networks, postgres_endpoint, reachable};
 use crate::offers::azure::{API_VERSION, tier_of};
@@ -82,7 +83,7 @@ struct ServerBackup {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Subscription> for Server {
+impl Kind<Subscription> for Server {
     const ENDPOINT: ResourceType = SERVERS;
 
     fn id(_: &Subscription, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }

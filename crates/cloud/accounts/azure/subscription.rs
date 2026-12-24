@@ -12,7 +12,7 @@ use crate::errors::ProviderError;
 use crate::http::stated;
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Lookup, Observation, Owner};
-use crate::rest::{Collection, Rest};
+use crate::rest::{Kind, Rest};
 use crate::supplier::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -46,13 +46,13 @@ impl Subscription {
         stream::iter([first]).map_ok(|first| self.client.list(first)).try_flatten().boxed()
     }
 
-    pub async fn put<T: Collection<Self>>(&self, name: &str, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
+    pub async fn put<T: Kind<Self>>(&self, name: &str, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
         let url = self.named_url(T::ENDPOINT, name)?;
         let operation = self.client.change(Method::Put, &url, Some(Revision::New), owner, Some(&stated(body))).await?;
         Ok(Submission::new(url.path(), operation))
     }
 
-    pub async fn patch<T: Collection<Self>>(&self, found: &Observation<T>, request: Uuid, body: Value) -> Result<Option<Operation>, ProviderError> {
+    pub async fn patch<T: Kind<Self>>(&self, found: &Observation<T>, request: Uuid, body: Value) -> Result<Option<Operation>, ProviderError> {
         let url = self.url(T::ENDPOINT, &found.identity.id)?;
         self.client.change(Method::Patch, &url, found.revision.as_deref().map(Revision::Match), request, Some(&stated(body))).await
     }

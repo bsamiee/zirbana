@@ -5,7 +5,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::{Collection, Location, Observation, Operation, ProviderError, Replay, Submission};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Location, Observation, Operation, ProviderError, Replay, Submission};
 
 use super::{Address, AddressFamily, Change, Request};
 use crate::disks::Attachment;
@@ -33,7 +34,7 @@ struct Assignee {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Team> for Address {
+impl Kind<Team> for Address {
     const ENDPOINT: Endpoint =
         Endpoint { names: |id| if id.contains(':') { &["reserved_ipv6"] } else { &["reserved_ips"] }, listings: &[("reserved_ips", &[]), ("reserved_ipv6", &[])], tagged_as: None };
     const REPLAY: Replay = Replay::Never;

@@ -12,7 +12,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, snapshots};
-use zirbana_accounts::{Collection, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot};
 use crate::machines::Machine;
@@ -56,7 +57,7 @@ impl Volume {
 // --- [DISKS] ---------------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Project> for Disk {
+impl Kind<Project> for Disk {
     const ENDPOINT: Endpoint = Endpoint { names: &["storage-pools", "volumes/custom"], query: &[] };
 
     fn id(project: &Project, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(project.pool.as_ref().map(|pool| format!("{pool}/{}", Lookup::Owner(owner).name("volume")))) }
@@ -132,7 +133,7 @@ impl Collection<Project> for Disk {
         }
     }
 
-    async fn check_removal(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> {
+    async fn release(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> {
         let path = Project::path::<Self>(&found.identity.id)?.into_iter().chain(["snapshots"]).collect::<Vec<_>>();
         let snapshots = project.client.read::<Vec<String>>(&path, &[]).await?;
         snapshots.is_empty().ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::State("the volume still has snapshots")))
@@ -181,7 +182,7 @@ async fn attachments(project: &Project, user: &str, volume: &str) -> Result<Vec<
 // --- [SNAPSHOTS] -----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Project> for Snapshot {
+impl Kind<Project> for Snapshot {
     const ENDPOINT: Endpoint = Endpoint { names: &["storage-pools", "volumes/custom", "snapshots"], query: &[] };
     const MARKS: bool = false;
 

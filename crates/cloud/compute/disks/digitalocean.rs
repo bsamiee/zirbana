@@ -7,7 +7,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, owner_tag};
-use zirbana_accounts::{Collection, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission};
 
 use super::{Attachment, Change, Disk, Request, Snapshot, gibibytes};
 use crate::machines::digitalocean::{PROVIDER, RegionSlug, numeric};
@@ -50,7 +51,7 @@ impl Taken {
 // --- [DISKS] ---------------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Team> for Disk {
+impl Kind<Team> for Disk {
     const ENDPOINT: Endpoint = Endpoint { names: |_| &["volumes"], listings: &[("volumes", &[])], tagged_as: Some("volume") };
     const REPLAY: Replay = Replay::Mark;
 
@@ -90,7 +91,7 @@ impl Collection<Team> for Disk {
 // --- [SNAPSHOTS] -----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection<Team> for Snapshot {
+impl Kind<Team> for Snapshot {
     const ENDPOINT: Endpoint = Endpoint { names: |_| &["snapshots"], listings: &[("snapshots", &[("resource_type", "volume")])], tagged_as: Some("volume_snapshot") };
     const REPLAY: Replay = Replay::Mark;
 

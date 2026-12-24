@@ -14,7 +14,7 @@ use crate::errors::{ProviderError, Refusal};
 use crate::http::{self, path_of};
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Observation};
-use crate::rest::{Collection, Rest};
+use crate::rest::{Kind, Rest};
 use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -145,9 +145,9 @@ impl Project {
     #[must_use]
     pub const fn new(client: Client, pool: Option<String>) -> Self { Self { client, pool, location: Location { region: None, zone: None } } }
 
-    pub fn path<T: Collection<Self>>(id: &str) -> Result<Vec<&str>, ProviderError> { path_of(PROVIDER, T::ENDPOINT.names, id) }
+    pub fn path<T: Kind<Self>>(id: &str) -> Result<Vec<&str>, ProviderError> { path_of(PROVIDER, T::ENDPOINT.names, id) }
 
-    pub async fn unchanged<T: Collection<Self>, Native>(&self, found: &Observation<T>, immutable: impl FnOnce(&Native) -> Option<String>) -> Result<(Native, HeaderValue), ProviderError>
+    pub async fn unchanged<T: Kind<Self>, Native>(&self, found: &Observation<T>, immutable: impl FnOnce(&Native) -> Option<String>) -> Result<(Native, HeaderValue), ProviderError>
     where Native: DeserializeOwned {
         let id = &found.identity.id;
         let (native, etag) = self.client.versioned::<Native>(&Self::path::<T>(id)?, &[]).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
@@ -155,7 +155,7 @@ impl Project {
         Ok((native, etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?))
     }
 
-    pub async fn post<T: Collection<Self>>(&self, id: String, body: Value) -> Result<Submission, ProviderError> {
+    pub async fn post<T: Kind<Self>>(&self, id: String, body: Value) -> Result<Submission, ProviderError> {
         let path = Self::path::<T>(&id)?;
         let collection = path.split_last().map_or(&[][..], |(_, collection)| collection);
         let operation = self.client.submit(Method::POST, collection, None, Some(body)).await?;
