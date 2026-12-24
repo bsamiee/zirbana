@@ -44,7 +44,7 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
     );
 
     let (began, recovered) = ("2001-03-27T19:49:00Z", "2001-03-27T19:50:00Z");
-    let store = MonitoringStore::open(&path).await?;
+    let store = MonitoringStore::new(&path);
     for (at, location, failure) in [(began, "external", Some("503")), (recovered, "external", None), ("2001-03-27T19:51:00Z", "internal", Some("timeout"))] {
         let identity = ProbeIdentity { namespace: "shop", environment: "production", name: "health", location };
         let failure = failure.map(|kind| Failure { kind: kind.to_owned(), message: String::new() });

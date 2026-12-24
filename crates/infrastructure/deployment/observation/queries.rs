@@ -75,8 +75,7 @@ pub async fn search(file: &Path, kind: QueryKind, query: &Query, now: Timestamp)
         (QueryKind::Batches, Some(_)) => QueryKind::Services,
         _ => kind,
     };
-    let store = TelemetryStore::open_read_only(file).await?;
-    Ok(QueryReport(store.search(kind, query, now).await?))
+    Ok(QueryReport(TelemetryStore::new(file).search(kind, query, now).await?))
 }
 
 fn number(value: Option<f64>) -> impl fmt::Display {

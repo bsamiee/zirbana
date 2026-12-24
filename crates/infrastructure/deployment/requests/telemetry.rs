@@ -130,7 +130,7 @@ impl Request for ReleaseImport {
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let store = TelemetryStore::open(&observation::history_path(host, self.history)).await?;
+            let store = TelemetryStore::new(&observation::history_path(host, self.history));
             let imported = observation::import_releases(run, &store, self.otlp, definition.document(), &self.environment, host).await?;
             let partial = imported.exported.as_ref().is_some_and(|export| !export.is_complete());
             reply.send_partial(&imported, partial.then(|| Failure::PartialExport.into()))
@@ -286,8 +286,7 @@ impl Request for Probe {
         };
         let probe = zirbana_monitoring::Probe::new(identity.identity(), target, &[], identity.every.into())?;
         let probe = timeout.into_iter().fold(probe, |probe, limit| probe.timeout(limit.into()));
-        let path = observation::history_path(host, history);
-        let store = run.bounded(async || Ok::<_, DeploymentError>(MonitoringStore::open(&path).await?)).await?;
+        let store = MonitoringStore::new(&observation::history_path(host, history));
         let mut record = async |check: Check<'_>| {
             store.record_check(&check).await?;
             reply.send(&check)?;
@@ -355,11 +354,7 @@ impl Request for Objective {
         let webhook = webhook.map(|endpoint| Webhook::new(endpoint, webhook_timeout.into())).transpose()?;
         let (path, receiver) = (observation::history_path(host, history), identity.identity().to_string());
         run.bounded(async || {
-            let store = match &webhook {
-                Some(_) => MonitoringStore::open(&path).await,
-                None => MonitoringStore::open_read_only(&path).await,
-            };
-            let (store, now) = (store?, Timestamp::now());
+            let (store, now) = (MonitoringStore::new(&path), Timestamp::now());
             let report = store.evaluate(identity.identity(), &objective, until.map_or(now, |moment| moment.0), now).await?;
             let sent = reply.send(&report).err();
             let undelivered = match &webhook {
@@ -411,12 +406,12 @@ impl Request for Retention {
         (signal.is_some() == age.is_some()).ok_or_else(|| InvalidSetting { setting: "signal", reason: "and its age are stated together".to_owned() })?;
         let path = observation::history_path(host, history);
         run.bounded(async || {
-            let telemetry = TelemetryStore::open(&path).await?;
+            let telemetry = TelemetryStore::new(&path);
             if let (Some(signal), Some(age)) = (signal, age) {
                 telemetry.retain(signal, age.into(), Timestamp::now()).await?;
             }
             if let Some(period) = checks {
-                MonitoringStore::open(&path).await?.retain(period.into()).await?;
+                MonitoringStore::new(&path).retain(period.into()).await?;
             }
             reply.send(&RetentionReport(telemetry.retention().await?))
         })

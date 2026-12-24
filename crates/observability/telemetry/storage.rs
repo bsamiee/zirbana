@@ -143,8 +143,6 @@ pub struct ServiceIdentity {
 pub enum StoreError {
     #[error("open observation store `{}`", path.display())]
     Open { path: PathBuf, source: sqlx::Error },
-    #[error("the observation store is open for reading only")]
-    ReadOnly,
     #[error("observation query: {0}")]
     Query(String),
     #[error("query the observation store")]
@@ -154,9 +152,8 @@ pub enum StoreError {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl TelemetryStore {
-    pub async fn open(path: &Path) -> Result<Self, StoreError> { Ok(Self { database: Database::open(path, include_str!("storage.sql")).await? }) }
-
-    pub async fn open_read_only(path: &Path) -> Result<Self, StoreError> { Ok(Self { database: Database::open_read_only(path, include_str!("storage.sql")).await? }) }
+    #[must_use]
+    pub fn new(path: &Path) -> Self { Self { database: Database::new(path, include_str!("storage.sql")) } }
 }
 
 // --- [RETENTION]
@@ -166,8 +163,10 @@ impl TelemetryStore {
 
     pub async fn retain(&self, signal: Signal, age: Duration, now: Timestamp) -> Result<(), StoreError> {
         self.database.retain(signal.into(), age).await?;
-        evict(&mut *self.database.writer()?.acquire().await?, now).await
+        self.expire(now).await
     }
+
+    pub async fn expire(&self, now: Timestamp) -> Result<(), StoreError> { evict(&mut *self.database.writer().await?.acquire().await?, now).await }
 }
 
 async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> Result<(), StoreError> {
@@ -198,7 +197,7 @@ async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> Result<(), 
 
 impl TelemetryStore {
     pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>, destinations: &[&str]) -> Result<Option<i64>, StoreError> {
-        let writer = self.database.writer()?;
+        let writer = self.database.writer().await?;
         if batch.is_empty() {
             return Ok(None);
         }
@@ -275,7 +274,7 @@ impl TelemetryStore {
 
     async fn payloads(&self, sequences: impl IntoIterator<Item = i64>) -> Result<BTreeMap<i64, Batch>, StoreError> {
         let held = sqlx::query("SELECT sequence, signal, payload FROM telemetry_batch WHERE sequence IN (SELECT value FROM json_each(?))").bind(Json(sequences.into_iter().collect::<Vec<_>>()));
-        Ok(held.fetch_all(&self.database.readers).await?.iter().map(|row| Ok((row.try_get("sequence")?, stored_batch(row)?))).collect::<sqlx::Result<_>>()?)
+        Ok(held.fetch_all(&self.database.reader().await?).await?.iter().map(|row| Ok((row.try_get("sequence")?, stored_batch(row)?))).collect::<sqlx::Result<_>>()?)
     }
 
     async fn page<Answer: for<'row> FromRow<'row, SqliteRow>>(
@@ -317,7 +316,7 @@ impl TelemetryStore {
              ), {answer} LIMIT ?1 ->> 'limit'"
         );
         let severity = query.severity.map(|severity| severity as i32);
-        let rows = sqlx::query(AssertSqlSafe(sql)).bind(Json(query)).bind(UnixNanos::from(now)).bind(severity).fetch_all(&self.database.readers).await?;
+        let rows = sqlx::query(AssertSqlSafe(sql)).bind(Json(query)).bind(UnixNanos::from(now)).bind(severity).fetch_all(&self.database.reader().await?).await?;
         let total = rows.first().map_or(Ok(0), |row| row.try_get::<u64, _>("total"))?;
         let records = rows.iter().map(Answer::from_row).collect::<Result<Vec<_>, _>>()?;
         Ok(Page { since, until, before: None, omitted: NonZero::new(total - records.len() as u64), records })
