@@ -1,11 +1,13 @@
 use core::fmt;
 use core::net::IpAddr;
+use core::str::FromStr;
 use std::collections::BTreeSet;
 
 use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NS, PTR, SRV, SVCB, TXT};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::errors::DnsError;
 
@@ -16,11 +18,10 @@ pub(crate) mod fields;
 #[cfg(any(feature = "aws", feature = "google"))]
 pub(crate) mod native;
 pub(crate) mod presentation;
-mod storage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ttl {
     Automatic,
     Seconds(u32),
@@ -36,39 +37,63 @@ impl Ttl {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr)]
 pub struct RecordKey {
-    #[serde(serialize_with = "storage::name")]
     pub name: Name,
     pub kind: RecordType,
 }
 
 impl fmt::Display for RecordKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{} {}", self.name, self.kind) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{} {}", self.name.to_ascii(), self.kind) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+impl FromStr for RecordKey {
+    type Err = DnsError;
+
+    fn from_str(text: &str) -> Result<Self, DnsError> {
+        let (name, kind) = text.rsplit_once(' ').ok_or_else(|| DnsError::refused(text, "a record key has a name and a type"))?;
+        Ok(Self { name: absolute(name)?, kind: kind.parse().map_err(DnsError::protocol("read the record type"))? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "Text", into = "Text")]
 pub struct RecordSet {
     key: RecordKey,
     ttl: Ttl,
     proxied: bool,
-    #[serde(serialize_with = "storage::values")]
     values: BTreeSet<RData>,
 }
 
-impl<'de> Deserialize<'de> for RecordSet {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Fields {
-            key: RecordKey,
-            ttl: Ttl,
-            proxied: bool,
-            values: Vec<RData>,
-        }
+#[derive(Serialize, Deserialize)]
+struct Text {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ttl: Option<u32>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    proxied: bool,
+    values: Vec<String>,
+}
 
-        let Fields { key, ttl, proxied, values } = Fields::deserialize(decoder)?;
-        let records = Self::new(key.name.clone(), ttl, values).and_then(|set| if proxied { set.proxied() } else { Ok(set) }).map_err(serde::de::Error::custom)?;
-        (records.key == key && records.ttl == ttl).then_some(records).ok_or_else(|| serde::de::Error::custom("record type or TTL disagrees with its values"))
+impl From<RecordSet> for Text {
+    fn from(RecordSet { key, ttl, proxied, values }: RecordSet) -> Self {
+        let ttl = match ttl {
+            Ttl::Automatic => None,
+            Ttl::Seconds(seconds) => Some(seconds),
+        };
+        Self { name: key.name.to_ascii(), kind: key.kind.to_string(), ttl, proxied, values: values.iter().map(presentation::presentation).collect() }
+    }
+}
+
+impl TryFrom<Text> for RecordSet {
+    type Error = DnsError;
+
+    fn try_from(Text { name, kind, ttl, proxied, values }: Text) -> Result<Self, DnsError> {
+        let ttl = ttl.map_or(Ttl::Automatic, Ttl::Seconds);
+        let set = Self::parse(&name, &kind, ttl, values.iter().map(String::as_str))?;
+        if proxied { set.proxied()?.with_ttl(ttl) } else { Ok(set) }
     }
 }
 
@@ -81,13 +106,14 @@ impl RecordSet {
 
     pub fn parse<'text>(name: &str, kind: &str, ttl: Ttl, values: impl IntoIterator<Item = &'text str>) -> Result<Self, DnsError> {
         let key = RecordKey { name: absolute(name)?, kind: kind.parse().map_err(DnsError::protocol("read the record type"))? };
-        presentation::parse_set(&key, ttl, values)
+        let values = values.into_iter().map(|value| presentation::parse_value(&key, value, false)).collect::<Result<Vec<_>, _>>()?;
+        Self::new(key.name, ttl, values)
     }
 
     pub fn new(name: Name, ttl: Ttl, values: impl IntoIterator<Item = RData>) -> Result<Self, DnsError> {
         let name = rooted(name)?;
         let mut values = values.into_iter().peekable();
-        let kind = values.peek().ok_or_else(|| DnsError::refused(&name, "a record set needs a value"))?.record_type();
+        let kind = values.peek().ok_or_else(|| DnsError::refused(name.to_ascii(), "a record set needs a value"))?.record_type();
         let key = RecordKey { name, kind };
         is_supported(kind).ok_or_else(|| DnsError::unsupported(&key))?;
         let conflict = || DnsError::refused(&key, "its values conflict");
@@ -134,7 +160,7 @@ impl RecordSet {
 
 pub(crate) fn absolute(name: &str) -> Result<Name, DnsError> {
     (!name.is_empty()).ok_or_else(|| DnsError::refused("a DNS name", "it is empty"))?;
-    Name::from_ascii(name).map_err(DnsError::protocol("read a DNS name")).and_then(rooted)
+    Name::from_str_relaxed(name).map_err(DnsError::protocol("read a DNS name")).and_then(rooted)
 }
 
 fn rooted(name: Name) -> Result<Name, DnsError> { name.append_domain(&Name::root()).map(|name| name.to_lowercase()).map_err(DnsError::protocol("make a DNS name absolute")) }

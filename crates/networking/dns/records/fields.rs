@@ -1,4 +1,4 @@
-use hickory_resolver::proto::rr::rdata::{CNAME, MX, NS, PTR, SRV};
+use hickory_resolver::proto::rr::rdata::{MX, NS, PTR, SRV};
 use hickory_resolver::proto::rr::{RData, RecordType};
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
@@ -47,7 +47,6 @@ impl Fields {
                 let text = str::from_utf8(&record.value).map_err(DnsError::protocol("encode the CAA record value"))?;
                 Ok(Self { flags: Some(record.flags()), tag: Some(record.tag.clone()), ..named(text.to_owned()) })
             }
-            RData::CNAME(CNAME(target)) | RData::NS(NS(target)) | RData::PTR(PTR(target)) => Ok(named(target.to_ascii())),
             value => Ok(named(presentation(value))),
         }
     }

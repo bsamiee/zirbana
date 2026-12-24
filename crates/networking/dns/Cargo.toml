@@ -25,29 +25,27 @@ name = "records"
 path = "../../../tests/crates/networking/dns/records.rs"
 
 [features]
-aws = ["dep:aws-sdk-route53", "dep:aws-types", "dep:backon", "zirbana-accounts/aws"]
-azure = ["dep:azure_core", "dep:serde_with", "uuid/v4", "zirbana-accounts/azure"]
-cloudflare = ["dep:serde_with", "zirbana-accounts/cloudflare"]
-digitalocean = ["dep:serde_with", "zirbana-accounts/digitalocean"]
-google = ["dep:google-cloud-dns-v1", "dep:google-cloud-gax", "zirbana-accounts/google"]
+aws = ["dep:aws-sdk-route53", "uuid/v4", "zirbana-accounts/aws"]
+azure = ["dep:azure_core", "uuid/v4", "zirbana-accounts/azure"]
+cloudflare = ["zirbana-accounts/cloudflare"]
+digitalocean = ["zirbana-accounts/digitalocean"]
+google = ["dep:google-cloud-dns-v1", "zirbana-accounts/google"]
 
 [dependencies]
 aws-sdk-route53 = { workspace = true, optional = true }
-aws-types = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
-backon = { workspace = true, optional = true }
 google-cloud-dns-v1 = { workspace = true, optional = true }
-google-cloud-gax = { workspace = true, optional = true }
 
 async-trait.workspace = true
-derive_more = { workspace = true, features = ["display"] }
+backon.workspace = true
+derive_more = { workspace = true, features = ["display", "from"] }
 futures = { workspace = true, features = ["async-await", "std"] }
 hickory-resolver = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 reqwest = { workspace = true, features = ["json", "query"] }
 serde.workspace = true
 serde_json.workspace = true
-serde_with = { workspace = true, optional = true }
+serde_with.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 uuid = { workspace = true, features = ["serde"] }

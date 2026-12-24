@@ -4,10 +4,9 @@ use core::time::Duration;
 use std::process::Command;
 use std::{io, thread};
 
-use aws_types::SdkConfig;
 use uuid::Uuid;
-use zirbana_accounts::Progress;
-use zirbana_accounts::aws::{Credential, connect};
+use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::{Location, Progress};
 use zirbana_dns::DnsError;
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Zones, route53};
@@ -16,7 +15,7 @@ use zirbana_dns::zones::{Zones, route53};
 
 const IMAGE: &str = "motoserver/moto@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219";
 const DOMAIN: &str = "example.com";
-const OWNER: &str = "shop";
+const OWNER: Uuid = Uuid::from_u128(4);
 const TTL: Ttl = Ttl::Seconds(300);
 const PAUSE: Duration = Duration::from_millis(100);
 const ATTEMPTS: usize = 300;
@@ -28,7 +27,7 @@ impl Drop for Cloud {
 }
 
 impl Cloud {
-    async fn start() -> Result<(Self, SdkConfig), Box<dyn Error>> {
+    async fn start() -> Result<(Self, Zones), Box<dyn Error>> {
         let cloud = Self(format!("zirbana-dns-{}", Uuid::new_v4().simple()));
         docker(&["run", "--detach", "--name", &cloud.0, "--publish", "127.0.0.1::5000", IMAGE])?;
         let answers = || docker(&["exec", &cloud.0, "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/moto-api/')"]).is_ok();
@@ -40,7 +39,8 @@ impl Cloud {
         attempts.any(|ready| ready).ok_or("the cloud did not start")?;
         let address = docker(&["port", &cloud.0, "5000/tcp"])?;
         let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
-        Ok((cloud, config.into_builder().endpoint_url(format!("http://{address}")).build()))
+        let account = Account::new(&config.into_builder().endpoint_url(format!("http://{address}")).build(), Location { region: Some("us-east-1".to_owned()), zone: None });
+        Ok((cloud, route53::Zones::new(account).into()))
     }
 }
 
@@ -57,22 +57,21 @@ fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
 
 #[tokio::test]
 async fn a_zone_is_made_once_for_its_request() -> Result<(), Box<dyn Error>> {
-    let (_cloud, config) = Cloud::start().await?;
-    let (zones, request) = (Zones::from(route53::Zones::new(&config, None)), Uuid::new_v4());
-    assert!(zones.open(DOMAIN).await.is_err_and(|error| error.rejected()), "no zone serves the domain yet");
-    let (zone, _) = zones.create(DOMAIN, request).await?;
-    let (repeated, change) = zones.create(DOMAIN, request).await?;
-    assert_eq!((repeated.is_same(&zone), change), (true, None), "a repeated request finds the zone it made");
+    let (_cloud, zones) = Cloud::start().await?;
+    let request = Uuid::new_v4();
+    assert!(zones.open(DOMAIN, None).await.is_err_and(|error| error.rejected()), "no zone serves the domain yet");
+    let created = zones.create(DOMAIN, request).await?;
+    let repeated = zones.create(DOMAIN, request).await?;
+    assert_eq!((repeated.id, repeated.operation), (created.id, None), "a repeated request finds the zone it made");
     assert!(zones.create(DOMAIN, Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "another request makes no second zone");
     Ok(())
 }
 
 #[tokio::test]
 async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() -> Result<(), Box<dyn Error>> {
-    let (_cloud, config) = Cloud::start().await?;
-    let zones = Zones::from(route53::Zones::new(&config, None));
+    let (_cloud, zones) = Cloud::start().await?;
     zones.create(DOMAIN, Uuid::new_v4()).await?;
-    let zone = zones.open(DOMAIN).await?;
+    let zone = zones.open(DOMAIN, None).await?;
     let parts = format!("\"{}\" \"{}\"", "k".repeat(255), "k".repeat(45));
     let first = sets(&[
         ("www", "A", &["203.0.113.7", "203.0.113.8"]),
@@ -88,7 +87,7 @@ async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() 
         assert_ne!(zone.status(change).await?, Progress::Expired);
     }
     assert!(zone.plan(OWNER, &first, &first, false).await?.changes().is_empty(), "what was written reads back as itself");
-    assert!(zone.plan("another", &[], &first, false).await.is_err_and(|error| error.rejected()), "records nobody recorded belong to someone else");
+    assert!(zone.plan(Uuid::new_v4(), &[], &first, false).await.is_err_and(|error| error.rejected()), "records nobody recorded belong to someone else");
 
     let second = sets(&[("www", "A", &["203.0.113.9"]), ("shop", "A", &["203.0.113.9"])])?;
     let (moved, late) = (zone.plan(OWNER, &first, &second, false).await?, zone.plan(OWNER, &first, &[], false).await?);
@@ -102,10 +101,9 @@ async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() 
 
 #[tokio::test]
 async fn a_challenge_keeps_the_proofs_of_other_orders_at_its_name() -> Result<(), Box<dyn Error>> {
-    let (_cloud, config) = Cloud::start().await?;
-    let zones = Zones::from(route53::Zones::new(&config, None));
+    let (_cloud, zones) = Cloud::start().await?;
     zones.create(DOMAIN, Uuid::new_v4()).await?;
-    let zone = zones.open(DOMAIN).await?;
+    let zone = zones.open(DOMAIN, None).await?;
     let [first, second, both] =
         [&["\"first\""][..], &["\"second\""], &["\"first\"", "\"second\""]].map(|values| RecordSet::parse(&format!("_acme-challenge.{DOMAIN}"), "TXT", TTL, values.iter().copied()));
     let (first, second, both) = (first?, second?, both?);
