@@ -189,11 +189,11 @@ impl<'definition> Release<'definition> {
             let state = claim.state();
             let replicas = targets
                 .iter()
-                .map(|&(machine, docker, daemon)| {
+                .map(|&(machine, docker, _)| {
                     let target = OperationTarget::ArtifactReplica { app: app.id.clone(), platform: platform.clone(), at: machine.name().clone() };
                     let operation = self.operation(target, OperationAction::Adopt);
                     let saved = self.artifact_digest(&state, &operation);
-                    (machine, docker, daemon, operation, saved)
+                    (machine, docker, operation, saved)
                 })
                 .collect::<Vec<_>>();
             let recorded_digest = self.artifact_digest(&state, &build);
@@ -202,7 +202,7 @@ impl<'definition> Release<'definition> {
         };
         let (machine, builder, platform_host) = *targets.first();
         let assembled = Box::pin(async {
-            let evidence = replicas.iter().filter_map(|(_, docker, _, _, native)| native.as_ref().or(recorded_digest.as_ref()).map(|digest| (*docker, digest)));
+            let evidence = replicas.iter().filter_map(|(_, docker, _, native)| native.as_ref().or(recorded_digest.as_ref()).map(|digest| (*docker, digest)));
             match resident(platform, evidence).await? {
                 Some(artifact) => Ok(artifact),
                 None => {
@@ -224,13 +224,13 @@ impl<'definition> Release<'definition> {
         let digest = &image.reference.digest;
         {
             claim.complete(&build, NativeReceipt::Artifact { digest: recorded_digest.unwrap_or_else(|| digest.clone()) }, Timestamp::now()).await?;
-            for (replica, _, _, operation, _) in &replicas {
+            for (replica, _, operation, _) in &replicas {
                 claim.intend(operation, Timestamp::now(), Some((*replica).clone())).await?;
             }
         }
         let (layout, platforms) = (OnceCell::new(), nev![platform.clone()]);
         stream::iter(replicas)
-            .map(async |(replica, destination, daemon, operation, saved)| {
+            .map(async |(replica, destination, operation, saved)| {
                 let resident: Result<_, DockerError> = try {
                     let known = OptionFuture::from(saved.as_ref().map(|expected| image::resident(destination, expected, platform))).await.transpose()?.flatten();
                     let runnable = match (known, &app.source) {
@@ -243,7 +243,7 @@ impl<'definition> Release<'definition> {
                         }
                         (None, _) => {
                             let layout = layout.get_or_try_init(|| source.export_image(digest, &platforms)).await?;
-                            destination.import_image(layout, daemon).await?.into()
+                            destination.import_image(layout, platform).await?.into()
                         }
                     };
                     match saved {

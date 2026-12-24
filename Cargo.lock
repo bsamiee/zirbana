@@ -2264,6 +2264,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "docker_credential"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29547a1dc60885a552306986316bc9701ba120c1a8db6769fa68691529ad373d"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8320,6 +8331,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic-health"
+version = "0.14.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb7cd9356cb8f56ea35c60dcb8d09e9a2e33c19b886aa2d591a5ed9fb029e124"
+dependencies = [
+ "prost",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "tonic-prost"
 version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9572,7 +9596,6 @@ dependencies = [
  "fs-err",
  "futures",
  "gix",
- "glob",
  "hex",
  "hmac-sha256",
  "hyper",
@@ -9584,9 +9607,9 @@ dependencies = [
  "nonempty-collections",
  "oci-spec",
  "prost",
- "rand 0.10.5",
  "rawzip",
  "rstest",
+ "secrecy",
  "semver",
  "serde",
  "serde-saphyr",
@@ -9596,14 +9619,17 @@ dependencies = [
  "serde_with",
  "shlex",
  "static-toml",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "tonic",
+ "tonic-health",
  "tower-service",
  "tracing",
+ "uuid",
  "validated",
  "zirbana-docker",
  "zirbana-filesystem",
@@ -10331,15 +10357,18 @@ dependencies = [
 name = "zirbana-registry"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "backon",
  "base64 0.23.1",
+ "bytes",
  "derive_more",
+ "docker_credential",
+ "flate2",
  "fs-err",
  "futures",
  "hex",
  "hmac-sha256",
  "itertools 0.16.0",
- "nonempty-collections",
  "oci-client",
  "oci-spec",
  "rstest",
@@ -10347,11 +10376,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "serde_with",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

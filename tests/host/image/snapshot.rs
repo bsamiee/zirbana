@@ -16,6 +16,8 @@ use crate::image::{commit, git, git_command, git_output, git_tree};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
+const SUBMODULE_OBJECTS: &str = ".git/modules/apps/sub/objects";
+
 async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
     let file = folder.join(path);
     fs_err::tokio::create_dir_all(file.parent().unwrap_or(folder)).await?;
@@ -48,7 +50,7 @@ async fn selected(folder: &Path, tree: &str, paths: &[&str]) -> io::Result<Strin
     let scratch = TempDir::new()?;
     let command = || {
         let mut git = git_command(folder);
-        git.env("GIT_INDEX_FILE", scratch.path().join("index"));
+        git.env("GIT_INDEX_FILE", scratch.path().join("index")).env("GIT_ALTERNATE_OBJECT_DIRECTORIES", folder.join(SUBMODULE_OBJECTS));
         git
     };
     stream::iter(paths).then(async |path| git_output(command().args(["read-tree", &format!("--prefix={path}/"), &format!("{tree}:{path}")])).await.map(drop)).try_collect::<()>().await?;
@@ -60,15 +62,33 @@ async fn oracle(folder: &Path, paths: &[&str]) -> io::Result<String> {
     let index = copy.path().join("index");
     fs_err::tokio::copy(folder.join(".git/index"), &index).await?;
     let whole = git_tree(folder, &index, ["."]).await?;
+    let whole = embedded(folder, whole).await?;
     match paths {
         [] => Ok(whole),
         paths => selected(folder, &whole, paths).await,
     }
 }
 
+async fn embedded(folder: &Path, tree: String) -> io::Result<String> {
+    let (scratch, checkout) = (TempDir::new()?, folder.join("apps/sub"));
+    if !fs_err::tokio::try_exists(checkout.join(".git")).await? {
+        return Ok(tree);
+    }
+    let command = || {
+        let mut git = git_command(folder);
+        git.env("GIT_INDEX_FILE", scratch.path().join("index")).env("GIT_ALTERNATE_OBJECT_DIRECTORIES", folder.join(SUBMODULE_OBJECTS));
+        git
+    };
+    let commit = git_output(command().args(["rev-parse", &format!("{tree}:apps/sub")])).await?;
+    git_output(command().args(["read-tree", &tree])).await?;
+    git_output(command().args(["rm", "-q", "--cached", "apps/sub"])).await?;
+    git_output(command().args(["read-tree", "--prefix=apps/sub/", &commit])).await?;
+    git_output(command().arg("write-tree")).await
+}
+
 fn scope(paths: &[&str]) -> Vec<PathBuf> { if paths.is_empty() { vec![PathBuf::new()] } else { paths.iter().map(PathBuf::from).collect() } }
 
-async fn taken(cache: &Path, folder: &Path, paths: &[&str]) -> Result<Snapshot, SourceError> { WorkingTree::capture(cache, folder).await?.scope(scope(paths).into_iter().collect()).await }
+async fn taken(cache: &Path, folder: &Path, paths: &[&str]) -> Result<Snapshot, SourceError> { WorkingTree::read(cache, folder).await?.scope(scope(paths).into_iter().collect()).await }
 
 async fn index(folder: &Path) -> io::Result<Vec<u8>> { fs_err::tokio::read(folder.join(".git/index")).await }
 
@@ -245,8 +265,9 @@ async fn a_snapshot_takes_a_moved_submodule_at_its_checked_out_commit(#[case] mo
     let original = git(&folder, &["rev-parse", "HEAD:apps/sub"]).await?;
     let checked_out = git(&folder.join("apps/sub"), &["rev-parse", "HEAD"]).await?;
     assert_ne!(checked_out, original, "the submodule fixture moves the gitlink");
-    assert_eq!(git(&folder, &["rev-parse", &format!("{expected}:apps/sub")]).await?, checked_out, "Git writes the checked out commit");
-    assert_eq!(taken(&home.path().join("snapshots"), &folder, &["apps"]).await?.tree().to_string(), expected, "the snapshot takes the same gitlink as native Git");
+    let content = git(&folder.join("apps/sub"), &["rev-parse", "HEAD:"]).await?;
+    assert_eq!(git(&folder, &["rev-parse", &format!("{expected}:apps/sub")]).await?, content, "Git holds the files of the checked out commit");
+    assert_eq!(taken(&home.path().join("snapshots"), &folder, &["apps"]).await?.tree().to_string(), expected, "the snapshot holds the submodule's files as Git writes them");
     assert_eq!(index(&folder).await?, before, "taking a moved gitlink preserves the checkout index");
     Ok(())
 }
@@ -336,13 +357,14 @@ async fn a_folder_below_a_repository_s_root_takes_its_paths_inside_that_reposito
     let project = folder.join("apps");
     let refs = async || git(&folder, &["for-each-ref", "--format=%(objectname) %(refname)"]).await;
     let (want, before, held) = (oracle(&folder, inside).await?, index(&folder).await?, refs().await?);
-    let working = WorkingTree::capture(&home.path().join("snapshots"), &project).await?;
+    let working = WorkingTree::read(&home.path().join("snapshots"), &project).await?;
     wrote(&project, "web/index.js", b"console.log('edit after capture')\n").await?;
     wrote(&project, "web/package.json", b"{\"name\":\"edit-after-capture\"}\n").await?;
     let manifest = working.manifests().await?.get("web/package.json").map(Vec::as_slice);
     assert_eq!(manifest, Some(b"{\"name\":\"web\",\"staged\":false}\n".as_slice()), "manifests are those captured, relative to the project");
     let source = working.scope(scope(paths).into_iter().collect()).await?;
-    assert_eq!((source.tree().to_string(), source.prefix()), (want, Path::new("apps")), "the folder `apps` of a repository takes {paths:?} as {inside:?} of that repository's tree");
+    let want = git(&folder, &["rev-parse", &format!("{want}:apps")]).await?;
+    assert_eq!(source.tree().to_string(), want, "the folder `apps` of a repository takes {paths:?} as {inside:?} of that repository's tree");
     let storage = source.repository().to_owned();
     drop((working, source));
     assert_eq!((index(&folder).await?, refs().await?), (before, held), "the capture leaves the checkout's index and refs alone");

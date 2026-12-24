@@ -302,7 +302,7 @@ pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host
                 Docker::connect(zirbana_docker::Host::from(&connection))?
             }
         };
-        postgres::restore(&docker, database, &metadata, &file, deadline, held.docker_auth_config.as_ref().or(host.auth_config.as_ref())).await.map(|restored| Recovery {
+        Box::pin(postgres::restore(&docker, database, &metadata, &file, deadline, host.registries(held.docker_auth_config.as_ref()))).await.map(|restored| Recovery {
             archive: Some(id),
             machine: machine.cloned(),
             ..restored
@@ -416,13 +416,13 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
     let deadline = run.deadline();
     run.bounded(async || {
         let home = EngineHome::User(&host.home);
-        let (docker, project, database, record, auth, machine) = match target.environment(document)? {
+        let (docker, project, database, record, credentials, machine) = match target.environment(document)? {
             None => {
                 let resources = crate::plan::local_resources(document)?;
                 let database = selected(document, &resources.instances, request)?;
                 let project = checkout(&document.backend, &host.root);
                 let record = local_services(host, &project, &document.backend).await?;
-                (guest::connect(home).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?, project, database, record, host.auth_config.clone(), None)
+                (guest::connect(home).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?, project, database, record, host.registries(None), None)
             }
             Some(named) => {
                 let placement = placement(document, named)?;
@@ -436,13 +436,13 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 let declared = named.machines.iter().find(|item| item.id.name() == machine).ok_or_else(|| unreached(machine))?;
                 let project = project(&document.backend, named.id.name());
                 let connection = remote::server::observe(&Connections::new(&project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
-                let auth = held.docker_auth_config.or_else(|| host.auth_config.clone());
-                (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, auth, Some(machine.clone()))
+                let credentials = host.registries(held.docker_auth_config.as_ref());
+                (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, credentials, Some(machine.clone()))
             }
         };
         let service = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: processors()? };
         let (captured, file) = Box::pin(postgres::capture(service, &database.name, deadline)).await?;
-        postgres::restore(&docker, &database, &captured, &file, deadline, auth.as_ref()).await.map(|restored| Recovery { machine, ..restored })
+        Box::pin(postgres::restore(&docker, &database, &captured, &file, deadline, credentials)).await.map(|restored| Recovery { machine, ..restored })
     })
     .await
 }
