@@ -40,6 +40,7 @@ nonempty-collections = { workspace = true, features = ["serde"] }
 oci-spec.workspace = true
 prost.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
+rawzip.workspace = true
 semver.workspace = true
 serde-saphyr.workspace = true
 serde.workspace = true
@@ -52,7 +53,7 @@ static-toml.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
-tokio-util = { workspace = true, features = ["io"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
 toml.workspace = true
 tonic.workspace = true
 tower-service.workspace = true

@@ -87,6 +87,7 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
     let index = repository.index_or_empty()?;
     let mut pathspec = repository.pathspec(false, &patterns, true, &index, Source::WorktreeThenIdMapping)?;
     let mut attributes = repository.attributes_only(&index, Source::WorktreeThenIdMapping)?;
+    let filter_cache = (*attributes).clone();
     let mut filter = attributes.selected_attribute_matches(["filter"]);
     let mut is_lfs = |path: &BStr| {
         let lfs = |matched: gix::attrs::search::Match<'_>| matched.assignment.state == gix::attrs::StateRef::Value("lfs".into());
@@ -123,7 +124,7 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
     };
     let modules = submodules::declared(repository)?;
     let ignored = modules.iter().filter_map(|(path, module)| module.ignore().map(|ignore| matches!(ignore, Some(Ignore::All)).then_some(path)).transpose()).collect::<Result<BTreeSet<_>, _>>()?;
-    let mut pipeline = gix::filter::Pipeline::new(repository, repository.attributes_only(&index, Source::WorktreeThenIdMapping)?.detach())?;
+    let mut pipeline = gix::filter::Pipeline::new(repository, filter_cache)?;
     let scan = if large_files.is_empty() {
         IndexPersistedOrInMemory::Persisted(index.clone())
     } else {

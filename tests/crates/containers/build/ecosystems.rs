@@ -9,6 +9,7 @@ use futures::FutureExt;
 use nodejs_semver::{Range, Version};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Platform};
+use rawzip::ZipArchiveWriter;
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_build::ecosystems::dotnet::RollForward;
@@ -42,37 +43,54 @@ fn snapshot<'text>(files: impl IntoIterator<Item = (&'text str, &'text str)>) ->
 
 fn set(paths: &[&str]) -> BTreeSet<String> { paths.iter().map(|&path| path.to_owned()).collect() }
 
-fn read(ecosystem: Ecosystem, snapshot: &BTreeMap<String, Vec<u8>>, answer: fn(&[String]) -> Option<&'static str>) -> Result<(BuildInputs, Vec<(String, BTreeSet<String>)>), Read> {
+fn paired(first: &str, second: &[u8]) -> Vec<u8> { [first.as_bytes(), &[0], second].concat() }
+
+fn read(ecosystem: Ecosystem, snapshot: &BTreeMap<String, Vec<u8>>, answer: fn(&[String]) -> Option<Vec<u8>>) -> Result<(BuildInputs, Vec<(String, BTreeSet<String>)>), Read> {
     let offered = RefCell::new(Vec::new());
     let run = async |Evaluation { image, files, folder, command }: Evaluation<'_>| {
         let printed = answer(&command).ok_or_else(|| Read::Ran { command: format!("{command:?} in {image}") })?;
         offered.borrow_mut().push((folder, files.keys().map(|&path| path.to_owned()).collect()));
-        Ok::<_, Read>(printed.as_bytes().to_vec())
+        Ok::<_, Read>(printed)
     };
     let inputs = Application { project: String::new(), ecosystem, .. }.inputs(snapshot, run).now_or_never().ok_or(Read::Waited)??;
     Ok((inputs, offered.into_inner()))
 }
 
-const fn ran(_: &[String]) -> Option<&'static str> { None }
+const fn ran(_: &[String]) -> Option<Vec<u8>> { None }
 
-fn uv(command: &[String]) -> Option<&'static str> {
+fn uv(command: &[String]) -> Option<Vec<u8>> {
     const MEMBERS: &str = "/repo/services\n/repo/services/apps/ingest\n/repo/services/apps/web\n/repo/services/packages/lib\n/repo/services/packages/other\n";
     match command.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["uv", "workspace", "list", "--paths"] => Some(MEMBERS),
-        ["uv", "export", "--package", package, "--frozen", "--no-dev", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"] => match *package {
-            "ingest" => Some(include_str!("fixtures/uv-ingest.pylock.toml")),
-            "web" => Some(include_str!("fixtures/uv-web.pylock.toml")),
-            _ => None,
-        },
+        ["sh", "-ec", script, "sh", folder, package] if script.contains("uv workspace list --paths") && script.contains("uv export --package") => {
+            if !MEMBERS.lines().any(|line| line == *folder) {
+                return Some(MEMBERS.as_bytes().to_vec());
+            }
+            let exported = match *package {
+                "ingest" => include_str!("fixtures/uv-ingest.pylock.toml"),
+                "web" => include_str!("fixtures/uv-web.pylock.toml"),
+                _ => return None,
+            };
+            Some(paired(MEMBERS, exported.as_bytes()))
+        }
         _ => None,
     }
 }
 
-fn sdk(command: &[String]) -> Option<&'static str> {
-    match command.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["sh", "-c", restore, "sh", "/repo/apps/api/Api.csproj"] if restore.contains("-target:GenerateRestoreGraphFile") => Some(include_str!("fixtures/dotnet-graph.json")),
-        ["sh", "-c", preprocess, "sh", "/repo/apps/api/Api.csproj", "/repo/libs/Shared/Shared.csproj"] if preprocess.contains("-preprocess") => Some(include_str!("fixtures/dotnet-preprocessed.xml")),
-        _ => None,
+fn sdk(command: &[String]) -> Option<Vec<u8>> {
+    let invocation = command.iter().map(String::as_str).collect::<Vec<_>>();
+    let ["sh", "-ec", script, "sh", "/repo/apps/api/Api.csproj"] = invocation.as_slice() else { return None };
+    script.contains("-target:GenerateRestoreGraphFile").then_some(())?;
+    let graph = include_str!("fixtures/dotnet-graph.json");
+    if script.contains("ProjectImports=ZipFile") {
+        let mut archive = ZipArchiveWriter::new(Vec::new());
+        for path in [r"\repo\Directory.Build.props", r"\repo\build\common.targets"] {
+            let (entry, config) = archive.new_file(path).start().ok()?;
+            let (entry, descriptor) = config.wrap(entry).finish().ok()?;
+            entry.finish(descriptor).ok()?;
+        }
+        Some(paired(graph, &archive.finish().ok()?))
+    } else {
+        Some(graph.as_bytes().to_vec())
     }
 }
 
@@ -385,7 +403,7 @@ importers:
         "services/packages/other/pyproject.toml",
         "services/pyproject.toml",
         "services/uv.lock",
-    ][..], &[][..]))
+    ][..]))
 )]
 #[case::dotnet_restore_graph_excludes_paths_in_property_values(
     project("./apps/api/Api.csproj"),
@@ -395,23 +413,22 @@ importers:
     [set(&["Directory.Build.props", "build/common.targets", "global.json"]), set(&["apps/api/Api.csproj", "libs/Shared/Shared.csproj"]), set(&["apps/api", "libs/Shared"]), set(&[])],
     Some((
         "/repo",
-        &["Directory.Build.props", "apps/api/Api.csproj", "build/common.targets", "build/unrelated.targets", "global.json", "libs/Shared/Shared.csproj"][..],
-        &["libs/Other/Other.csproj"][..],
+        &["Directory.Build.props", "apps/api/Api.csproj", "build/common.targets", "build/unrelated.targets", "global.json", "libs/Other/Other.csproj", "libs/Shared/Shared.csproj"][..],
     ))
 )]
 fn closure_of_an_app_is_its_root_files_every_manifest_and_the_source_it_reaches(
     #[case] ecosystem: Ecosystem,
     #[case] snapshot: BTreeMap<String, Vec<u8>>,
-    #[case] answer: fn(&[String]) -> Option<&'static str>,
+    #[case] answer: fn(&[String]) -> Option<Vec<u8>>,
     #[case] root: &str,
     #[case] paths: [BTreeSet<String>; 4],
-    #[case] container: Option<(&str, &[&str], &[&str])>,
+    #[case] container: Option<(&str, &[&str])>,
 ) -> Result<(), Read> {
     let (read, offered) = read(ecosystem, &snapshot, answer)?;
     let expected = (root.to_owned(), paths);
     assert_eq!((read.root.clone(), [read.files, read.manifests, read.sources, read.placeholders]), expected, "root, root files, manifests, sources, and stubs");
-    let wanted = container.into_iter().flat_map(|(workdir, held, initial)| [(workdir.to_owned(), &set(held) | &set(initial)), (workdir.to_owned(), set(held))]).collect::<Vec<_>>();
-    assert_eq!(offered, wanted, "native evaluation sees only restore inputs, once for each tool operation");
+    let wanted = container.into_iter().map(|(workdir, held)| (workdir.to_owned(), set(held))).collect::<Vec<_>>();
+    assert_eq!(offered, wanted, "native evaluation sees only restore inputs in one container lifecycle");
     Ok(())
 }
 
@@ -552,7 +569,7 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
 fn closure_no_workspace_reads_is_refused_naming_its_cause(
     #[case] ecosystem: Ecosystem,
     #[case] snapshot: BTreeMap<String, Vec<u8>>,
-    #[case] answer: fn(&[String]) -> Option<&'static str>,
+    #[case] answer: fn(&[String]) -> Option<Vec<u8>>,
     #[case] refused: fn(&EcosystemError) -> bool,
 ) {
     let read = read(ecosystem, &snapshot, answer);

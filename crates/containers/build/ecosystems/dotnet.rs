@@ -8,14 +8,15 @@ use std::sync::LazyLock;
 
 use jsonc_parser::ParseOptions;
 use oci_spec::distribution::Reference;
+use rawzip::ZipArchive;
 use semver::Version;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_with::{BorrowCow, DisplayFromStr, Map, serde_as};
 
 use crate::definition::{Steps, Workspace, packaged};
-use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{BuildInputs, EcosystemError, IMAGES, Images, Input, decode, in_repository, join, join_within, normalize};
+use crate::ecosystems::evaluation::{self, Evaluation};
+use crate::ecosystems::{BuildInputs, EcosystemError, IMAGES, Images, Input, REPOSITORY, decode, in_repository, join, join_within, normalize};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -71,17 +72,6 @@ struct Graph<'graph> {
 fn is_host(path: &str) -> bool { matches!(Path::new(path).file_name().and_then(OsStr::to_str), Some("global.json" | "NuGet.Config" | "NuGet.config" | "nuget.config" | "Directory.Build.rsp")) }
 
 fn is_import(path: &str) -> bool { matches!(Path::new(path).extension().and_then(OsStr::to_str), Some("props" | "targets" | "projitems")) }
-
-fn imports(preprocessed: &str) -> impl Iterator<Item = &str> {
-    preprocessed.split("<!--").skip(1).filter_map(|opened| {
-        let (record, _) = opened.split_once("-->")?;
-        let mut fields = record.lines().map(str::trim).filter(|line| !line.is_empty());
-        let divider = fields.next().filter(|line| line.len() > 1 && line.bytes().all(|byte| byte == b'='))?;
-        fields.next()?.strip_prefix("<Import")?.chars().next().filter(|next| next.is_ascii_whitespace() || *next == '>')?;
-        (fields.next_back()? == divider).then_some(())?;
-        fields.next_back()
-    })
-}
 
 pub(super) fn is_msbuild(path: &str) -> bool {
     let [file, extension] = [Path::new(path).file_name(), Path::new(path).extension()].map(|part| part.and_then(OsStr::to_str).unwrap_or_default());
@@ -151,18 +141,9 @@ fn select(path: &str, Sdk { version, roll_forward, allow_prerelease }: Sdk) -> R
 pub(super) async fn build_inputs<E>(project: &Path, package_files: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
 where E: From<EcosystemError> {
     const ENVIRONMENT: &str = "export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1 MSBUILDDISABLENODEREUSE=1";
-    const RESTORE: &str = "dotnet msbuild \"$1\" -target:GenerateRestoreGraphFile -property:RestoreGraphOutputPath=/tmp/graph.json -m -nr:false -nologo -verbosity:quiet >&2 && cat /tmp/graph.json";
-    const PREPROCESS: &str = r#"tmp=$(mktemp -d) || exit
-trap 'rm -rf "$tmp"' EXIT
-jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
-printf '%s\0' "$@" | xargs -0 -n 1 -P "$jobs" sh -c 'output=$(mktemp "$1/XXXXXXXX.xml") && dotnet msbuild "$2" -preprocess:"$output" -nologo -nr:false' sh "$tmp" >&2 &&
-sed -n '/^[[:space:]]*<!--[[:space:]]*$/,/^[[:space:]]*-->[[:space:]]*$/p' "$tmp"/*.xml"#;
     fn held(repo: &str, text: &str) -> Option<String> {
         let within = Path::new(text).strip_prefix(repo).ok().and_then(Path::to_str)?;
         join_within("", within).ok().filter(|path| !path.is_empty())
-    }
-    fn evaluation<'snap>(image: &'static str, files: BTreeMap<&'snap str, &'snap [u8]>, root: &str, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'snap> {
-        Evaluation { image, files, folder: in_repository(root), command: iter::chain(["sh".to_owned(), "-c".to_owned(), format!("{ENVIRONMENT}\n{script}"), "sh".to_owned()], arguments).collect() }
     }
     let project = normalize(project);
     let stated = stated_sdk(&project, package_files)?;
@@ -175,19 +156,25 @@ sed -n '/^[[:space:]]*<!--[[:space:]]*$/,/^[[:space:]]*-->[[:space:]]*$/p' "$tmp
     };
     let evaluated = package_files.iter().filter(|(path, _)| is_msbuild(path)).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
     let repo = in_repository("");
-    let projects = {
-        let printed = run(evaluation(images.builder, evaluated.clone(), root, RESTORE, [in_repository(&project)])).await?;
-        let Graph { restore } = decode(&printed).map_err(|source| EcosystemError::malformed(Input::Graph(PathBuf::from(&project)), source))?;
-        restore
-            .into_iter()
-            .map(|(key, IgnoredAny)| held(&repo, &key).ok_or_else(|| EcosystemError::Unlisted { folder: PathBuf::from(key.into_owned()), root: PathBuf::from(root) }))
-            .collect::<Result<BTreeSet<_>, _>>()?
-    };
+    let has_imports = evaluated.keys().any(|path| is_import(path));
+    let (logger, archive) = if has_imports { (r#" "-bl:$tmp/restore.binlog;ProjectImports=ZipFile""#, r#"emit "$tmp/restore.ProjectImports.zip""#) } else { ("", "") };
+    let script = format!(
+        r#"{ENVIRONMENT}
+dotnet msbuild "$1" -target:GenerateRestoreGraphFile -property:RestoreGraphOutputPath="$tmp/graph.json" -m -nr:false -nologo -verbosity:quiet{logger} >&2
+cat "$tmp/graph.json"
+{archive}"#
+    );
+    let printed = run(evaluation::paired(images.builder, evaluated, in_repository(root), &script, [in_repository(&project)])).await?;
+    let (graph, imports) = evaluation::decode_pair(&printed);
+    let Graph { restore } = decode(graph).map_err(|source| EcosystemError::malformed(Input::Graph(PathBuf::from(&project)), source))?;
+    let projects = restore
+        .into_iter()
+        .map(|(key, IgnoredAny)| held(&repo, &key).ok_or_else(|| EcosystemError::Unlisted { folder: PathBuf::from(key.into_owned()), root: PathBuf::from(root) }))
+        .collect::<Result<BTreeSet<_>, _>>()?;
     projects.contains(&project).then_some(()).ok_or_else(|| EcosystemError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(root) })?;
     let sources = projects.iter().map(|member| folder(member).to_owned()).collect::<BTreeSet<_>>();
     let ancestors = sources.iter().flat_map(|path| Path::new(path).ancestors()).collect::<BTreeSet<_>>();
-    let hosted = evaluated.keys().copied().filter(|&path| is_host(path) && ancestors.contains(Path::new(folder(path)))).collect::<BTreeSet<_>>();
-    let candidates = evaluated.keys().copied().filter(|&path| !projects.contains(path) && is_import(path)).collect::<BTreeSet<_>>();
+    let hosted = package_files.keys().map(String::as_str).filter(|&path| is_host(path) && ancestors.contains(Path::new(folder(path)))).collect::<BTreeSet<_>>();
     let locks = projects
         .iter()
         .flat_map(|member| {
@@ -196,13 +183,17 @@ sed -n '/^[[:space:]]*<!--[[:space:]]*$/,/^[[:space:]]*-->[[:space:]]*$/p' "$tmp
         })
         .filter(|path| package_files.contains_key(path))
         .collect::<BTreeSet<_>>();
-    let imported = if candidates.is_empty() {
-        BTreeSet::new()
+    let imported = if has_imports {
+        let malformed = |source| EcosystemError::malformed(Input::Imports(PathBuf::from(&project)), source);
+        ZipArchive::from_slice(imports.unwrap_or_default())
+            .map_err(malformed)?
+            .entries()
+            .map(|entry| entry?.file_path().try_normalize())
+            .filter_map(|entry| entry.map(|path| held(REPOSITORY, path.as_str()).filter(|name| is_import(name) && package_files.contains_key(name))).transpose())
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(malformed)?
     } else {
-        let inputs = evaluated.into_iter().filter(|&(path, _)| projects.contains(path) || hosted.contains(path) || candidates.contains(path) || locks.contains(path)).collect();
-        let printed = run(evaluation(images.builder, inputs, root, PREPROCESS, projects.iter().map(|member| in_repository(member)))).await?;
-        let text = str::from_utf8(&printed).map_err(|source| EcosystemError::malformed(Input::Preprocessed(PathBuf::from(root)), source))?;
-        imports(text).filter_map(|line| held(&repo, line)).filter(|path| candidates.contains(path.as_str())).collect()
+        BTreeSet::new()
     };
     let files = hosted.into_iter().map(str::to_owned).chain(imported).chain(locks).collect();
     Ok(BuildInputs { root: root.to_owned(), files, manifests: projects, sources, placeholders: BTreeSet::new(), installed: true, images })

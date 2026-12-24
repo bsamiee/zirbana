@@ -1,3 +1,4 @@
+use core::iter;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -82,4 +83,19 @@ struct Failures(NEVec<BuildError>);
 
 impl From<std::io::Error> for Failures {
     fn from(source: std::io::Error) -> Self { Self(BuildError::from(source).into()) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn paired<'held>(image: &'static str, files: BTreeMap<&'held str, &'held [u8]>, folder: String, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'held> {
+    const PRELUDE: &str = r#"tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+emit() { printf '\0'; cat "$1"; }"#;
+    let command = iter::chain(["sh".to_owned(), "-ec".to_owned(), format!("{PRELUDE}\n{script}"), "sh".to_owned()], arguments).collect();
+    Evaluation { image, files, folder, command }
+}
+
+pub(super) fn decode_pair(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut outputs = bytes.splitn(2, |&byte| byte == 0);
+    (outputs.next().unwrap_or_default(), outputs.next())
 }

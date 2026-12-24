@@ -129,8 +129,8 @@ pub enum Input {
     Export { package: String, root: PathBuf },
     #[display("the restore graph of `{}`", _0.display())]
     Graph(PathBuf),
-    #[display("`msbuild -preprocess` of the projects under `{}`", _0.display())]
-    Preprocessed(PathBuf),
+    #[display("MSBuild imports of `{}`", _0.display())]
+    Imports(PathBuf),
 }
 
 #[derive(Debug, thiserror::Error)]
