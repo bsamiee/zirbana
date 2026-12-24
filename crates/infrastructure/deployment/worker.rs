@@ -19,6 +19,7 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::Docker;
+use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::schema::{QueueWork, RelayWork, RemoteQueue, Schema};
 use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
 use zirbana_placement::PlanError;
@@ -126,11 +127,8 @@ async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<St
     let mut observed = Vec::new();
     for name in databases {
         let found = Box::pin(endpoints.with_session(&name, async |connection| {
-            Ok(match schema.is_installed(&mut *connection).await {
-                Ok(true) => schema.relay_work(connection).await.map(Some),
-                Ok(false) => Ok(None),
-                Err(source) => Err(source),
-            })
+            let working = async { Ok::<_, JobsError>(if schema.is_installed(&mut *connection).await? { Some(schema.relay_work(connection).await?) } else { None }) };
+            Ok(working.await)
         }))
         .await;
         match found {

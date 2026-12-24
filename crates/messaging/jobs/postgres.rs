@@ -102,8 +102,7 @@ impl Postgres {
             AbortOnDropHandle::new(tokio::spawn(async move {
                 let listening = async {
                     loop {
-                        let dedicated = PgPoolOptions::new().max_connections(1).connect_lazy_with(direct.clone());
-                        let Err(error) = subscriptions.listen(&dedicated, &schema).await;
+                        let Err(error) = subscriptions.listen(&direct, &schema).await;
                         subscriptions.heard.send_replace(BTreeSet::new());
                         subscriptions.queues.borrow().values().for_each(|workers| workers.send_replace(()));
                         tracing::warn!(%error, "PostgreSQL job notifications interrupted");
@@ -170,19 +169,16 @@ impl Subscriptions {
         self.queues.borrow().get(queue).map_or_else(|| watch::Sender::default().subscribe(), watch::Sender::subscribe)
     }
 
-    async fn listen(&self, direct: &PgPool, schema: &Schema) -> Result<!, JobsError> {
-        let mut listener = bounded(PgListener::connect_with(direct)).await?;
-        listener.eager_reconnect(false);
+    async fn listen(&self, direct: &PgConnectOptions, schema: &Schema) -> Result<!, JobsError> {
+        let mut listener = listener(direct).await?;
         let mut subscribed = self.queues.subscribe();
         loop {
             let names = subscribed.borrow_and_update().keys().cloned().collect::<BTreeSet<_>>();
-            let added = names.difference(&self.heard.borrow()).cloned().collect::<Vec<_>>();
-            let channels = sqlx::query_scalar::<_, String>(schema.sql("SELECT jobs.channel(queue) FROM unnest($1::text[]) queue")).bind(&added);
-            let channels = bounded(channels.fetch_all(&mut listener)).await?;
-            bounded(listener.listen_all(channels.iter().map(String::as_str))).await?;
+            let added = names.difference(&self.heard.borrow()).cloned().map(Some).collect::<Vec<_>>();
+            schema.listen(&mut listener, &added).await?;
             self.heard.send_replace(names);
             let wake = |queue: &str| self.queues.borrow().get(queue).into_iter().for_each(|workers| workers.send_replace(()));
-            added.iter().for_each(|queue| wake(queue));
+            added.iter().flatten().for_each(|queue| wake(queue));
             loop {
                 tokio::select! {
                     _ = subscribed.changed() => break,
@@ -193,6 +189,21 @@ impl Subscriptions {
                 }
             }
         }
+    }
+}
+
+async fn listener(options: &PgConnectOptions) -> Result<PgListener, JobsError> {
+    let dedicated = PgPoolOptions::new().max_connections(1).acquire_timeout(REQUEST_LIMIT).connect_lazy_with(options.clone());
+    let mut listener = bounded(PgListener::connect_with(&dedicated)).await?;
+    listener.eager_reconnect(false);
+    Ok(listener)
+}
+
+impl Schema {
+    async fn listen(&self, listener: &mut PgListener, queues: &[Option<String>]) -> Result<(), JobsError> {
+        let channels = sqlx::query_scalar::<_, String>(self.sql("SELECT jobs.channel(queue) FROM unnest($1::text[]) queue")).bind(queues);
+        let channels = bounded(channels.fetch_all(&mut *listener)).await?;
+        bounded(listener.listen_all(channels.iter().map(String::as_str))).await
     }
 }
 

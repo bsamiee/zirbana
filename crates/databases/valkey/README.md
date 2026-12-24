@@ -49,7 +49,7 @@ async fn run_carts(administrator: &SecretString, former: &SecretString, next: &S
 - `Server::reconcile` sets the passwords of each user it is given and leaves every other user alone. An empty list removes the user
 - Users reach keys and channels under their own name and a colon. Commands that read or write without naming a key are refused to them
 - Rotate a password by passing the former and the next one, restarting the clients, then passing the next one alone. Open connections stay signed in
-- The `default` user keeps every command. To rotate it, start the container again with the next password between the two calls
+- Rotate `default`, which keeps every command, the same way. Start the container again with the next password before dropping the former
 - Changes the server accepts stay. Each refused one names its user and command, `ACL SAVE` included
 
 ## [03]-[COPIES]

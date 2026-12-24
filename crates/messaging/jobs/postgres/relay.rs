@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use serde_json::value::RawValue;
 use sqlx::error::DatabaseError;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
-use sqlx::{FromRow, PgPool};
+use sqlx::{ConnectOptions, FromRow, PgConnection};
 use tokio::sync::watch;
 use tokio::time::error::Elapsed;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
@@ -17,13 +17,12 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use super::schema::Schema;
-use super::{REQUEST_LIMIT, ask, bounded, received};
+use super::{REQUEST_LIMIT, bounded, listener, received};
 use crate::errors::JobsError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
-const REFUSED_LIMIT: Duration = Duration::from_hours(1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -138,15 +137,13 @@ impl OutboxRelay {
     }
 
     async fn serve(&self, record: Record<'_>, database: &str) -> Result<!, JobsError> {
-        let mut listener = bounded(PgListener::connect_with(&pool(&self.options, 1))).await?;
-        listener.eager_reconnect(false);
+        let mut listener = listener(&self.options).await?;
         self.elect(&mut listener).await?;
-        let channel = bounded(sqlx::query_scalar::<_, String>(self.schema.sql("SELECT jobs.channel(NULL)")).fetch_one(&mut listener)).await?;
-        bounded(listener.listen(&channel)).await?;
+        self.schema.listen(&mut listener, &[None]).await?;
         record(database, None);
-        let source = pool(&self.options, self.destinations.len() + 1);
+        let maintained = PgPoolOptions::new().max_connections(1).connect_lazy_with(self.options.clone());
         let routes = self.destinations.iter().map(|destination| (address(&destination.options), destination, watch::Sender::<()>::default())).collect::<Vec<_>>();
-        let deliveries = routes.iter().map(|(target, destination, sent)| retried(target, record, || self.follow(&source, destination, sent, || record(target, None)).boxed()).boxed());
+        let deliveries = routes.iter().map(|(target, destination, sent)| retried(target, record, || self.follow(destination, sent, || record(target, None)).boxed()).boxed());
         let waking = async {
             loop {
                 match timeout(REQUEST_LIMIT, received(&mut listener)).await {
@@ -160,7 +157,7 @@ impl OutboxRelay {
         };
         tokio::select! {
             interrupted = waking => interrupted,
-            (never, _) = join(self.schema.keep_maintained(&source), join_all(deliveries)) => never,
+            (never, _) = join(self.schema.keep_maintained(&maintained), join_all(deliveries)) => never,
         }
     }
 
@@ -174,26 +171,23 @@ impl OutboxRelay {
         }
     }
 
-    async fn follow(&self, source: &PgPool, Destination { options, schema, queues }: &Destination, sent: &watch::Sender<()>, connected: impl Fn() + Send) -> Result<!, JobsError> {
+    async fn follow(&self, Destination { options, schema, queues }: &Destination, sent: &watch::Sender<()>, connected: impl Fn() + Send) -> Result<!, JobsError> {
         let selected = queues.iter().map(String::as_str).collect::<Vec<_>>();
-        let mut target = bounded(PgListener::connect_with(&pool(options, 1))).await?;
-        target.eager_reconnect(false);
-        let defined = bounded(sqlx::query_scalar::<_, String>(schema.sql("SELECT jobs.channel('')")).fetch_one(&mut target)).await?;
-        bounded(target.listen(&defined)).await?;
+        let (mut source, mut target) = (bounded(self.options.connect()).await?, listener(options).await?);
+        schema.listen(&mut target, &[Some(String::new())]).await?;
         let mut sends = sent.subscribe();
         let local = async |receiver: &mut PgListener| {
             let stored = sqlx::query_scalar::<_, Box<RawValue>>(schema.sql("SELECT jobs.local_queues($1)")).bind(selected.as_slice());
             bounded(stored.fetch_one(receiver)).await
         };
         let mut held = local(&mut target).await?;
-        let requeue = sqlx::query(self.schema.sql("SELECT jobs.requeue_after_restore($1::json, $2)")).bind(held.get()).bind(selected.as_slice());
-        ask(source, REQUEST_LIMIT, async |connection| requeue.execute(connection).await).await?;
+        bounded(sqlx::query(self.schema.sql("SELECT jobs.requeue_after_restore($1::json, $2)")).bind(held.get()).bind(selected.as_slice()).execute(&mut source)).await?;
         connected();
         let mut upkeep = Instant::now();
         loop {
-            let progressed = self.transfer(source, schema, &mut target, &held).await?;
+            let progressed = self.transfer(&mut source, schema, &mut target, &held).await?;
             if Instant::now() >= upkeep {
-                upkeep = Instant::now() + self.prune_receipts(source, schema, &mut target, &held).await?;
+                upkeep = Instant::now() + self.prune_receipts(&mut source, schema, &mut target, &held).await?;
             }
             tokio::select! {
                 biased;
@@ -207,29 +201,26 @@ impl OutboxRelay {
         }
     }
 
-    async fn transfer(&self, source: &PgPool, schema: &Schema, target: &mut PgListener, local: &RawValue) -> Result<bool, JobsError> {
+    async fn transfer(&self, source: &mut PgConnection, schema: &Schema, target: &mut PgListener, local: &RawValue) -> Result<bool, JobsError> {
         let read = sqlx::query_scalar::<_, Option<Box<RawValue>>>(
             self.schema.sql("WITH batch AS MATERIALIZED (SELECT jobs.read_outbox($1::json) AS message) SELECT CASE WHEN json_array_length(message->'rows') > 0 THEN message END FROM batch"),
         );
-        let read = read.bind(local.get());
-        let Some(batch) = ask(source, REQUEST_LIMIT, async |connection| read.fetch_one(connection).await).await? else { return Ok(false) };
+        let Some(batch) = bounded(read.bind(local.get()).fetch_one(&mut *source)).await? else { return Ok(false) };
         let accept = sqlx::query_scalar::<_, Box<RawValue>>(schema.sql("SELECT jobs.accept_messages($1::json)")).bind(batch.get());
         let receipts = bounded(accept.fetch_one(target)).await?;
         let acknowledge = sqlx::query_as::<_, (i64, i64)>(self.schema.sql("SELECT delivered, conflicts FROM jobs.acknowledge($1::json)")).bind(receipts.get());
-        let (delivered, conflicts) = ask(source, REQUEST_LIMIT, async |connection| acknowledge.fetch_one(connection).await).await?;
+        let (delivered, conflicts) = bounded(acknowledge.fetch_one(source)).await?;
         (conflicts > 0).then(|| tracing::error!(database = self.options.get_database(), conflicts, "Outbox messages conflict with earlier receipts"));
         Ok(delivered + conflicts > 0)
     }
 
-    async fn prune_receipts(&self, source: &PgPool, schema: &Schema, target: &mut PgListener, local: &RawValue) -> Result<Duration, JobsError> {
+    async fn prune_receipts(&self, source: &mut PgConnection, schema: &Schema, target: &mut PgListener, local: &RawValue) -> Result<Duration, JobsError> {
         let relayed = sqlx::query_as::<_, (Uuid, Box<RawValue>)>(self.schema.sql("SELECT origin, jobs.relayed_positions($1::json) FROM jobs.installation"));
-        let relayed = relayed.bind(local.get());
-        let (origin, relayed) = ask(source, REQUEST_LIMIT, async |connection| relayed.fetch_one(connection).await).await?;
+        let (origin, relayed) = bounded(relayed.bind(local.get()).fetch_one(&mut *source)).await?;
         let delete = sqlx::query_scalar::<_, i32>(schema.sql("SELECT jobs.delete_receipts($1, $2::json)")).bind(origin).bind(relayed.get());
         match bounded(delete.fetch_one(target)).await? {
             0 => {
-                let pruned = sqlx::query(self.schema.sql("SELECT jobs.receipts_pruned($1::json)")).bind(relayed.get());
-                ask(source, REQUEST_LIMIT, async |connection| pruned.execute(connection).await).await?;
+                bounded(sqlx::query(self.schema.sql("SELECT jobs.receipts_pruned($1::json)")).bind(relayed.get()).execute(source)).await?;
                 Ok(REQUEST_LIMIT)
             }
             _ => Ok(RETRY_INTERVAL),
@@ -239,20 +230,21 @@ impl OutboxRelay {
 
 fn address(options: &PgConnectOptions) -> String { format!("{}:{}/{}", options.get_host(), options.get_port(), options.get_database().unwrap_or_default()) }
 
-fn pool(options: &PgConnectOptions, connections: usize) -> PgPool {
-    PgPoolOptions::new().max_connections(u32::try_from(connections).unwrap_or(u32::MAX)).acquire_timeout(REQUEST_LIMIT).connect_lazy_with(options.clone())
-}
-
 async fn retried<'attempt>(database: &str, record: Record<'_>, attempt: impl Fn() -> BoxFuture<'attempt, Result<!, JobsError>>) -> ! {
-    let delays = |most| ExponentialBuilder::new().with_min_delay(RETRY_INTERVAL).with_max_delay(most).with_jitter().without_max_times().build();
-    let mut waits = delays(REFUSED_LIMIT);
+    let delays = || [REQUEST_LIMIT, Duration::from_hours(1)].map(|most| ExponentialBuilder::new().with_min_delay(RETRY_INTERVAL).with_max_delay(most).with_jitter().without_max_times().build());
+    let [mut interrupted, mut refused] = delays();
     loop {
         let started = Instant::now();
         let Err(error) = attempt().await;
-        (started.elapsed() > REQUEST_LIMIT).then(|| waits = delays(REFUSED_LIMIT));
-        let wait = waits.next().unwrap_or(REFUSED_LIMIT).min(if error.is_transient() { REQUEST_LIMIT } else { REFUSED_LIMIT });
-        tracing::warn!(database, %error, ?wait, "Outbox relay interrupted");
+        (started.elapsed() > REQUEST_LIMIT).then(|| [interrupted, refused] = delays());
+        let wait = if error.is_transient() {
+            tracing::warn!(database, %error, "Outbox relay interrupted");
+            interrupted.next()
+        } else {
+            tracing::error!(database, %error, "Outbox relay refused");
+            refused.next()
+        };
         record(database, Some(error));
-        sleep(wait).await;
+        sleep(wait.unwrap_or(REQUEST_LIMIT)).await;
     }
 }
