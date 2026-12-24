@@ -64,7 +64,8 @@ async fn intend(
     claim
         .update(|state| {
             requested.into_iter().try_for_each(|(address, attempt)| {
-                state.records.entry(address).or_default().intend(Action::Run, serde_json::Value::Null, serde_json::to_value(attempt)?);
+                let attempt = serde_json::to_value(attempt)?;
+                state.records.entry(address).or_default().intend(Action::Run, serde_json::Value::Null, attempt);
                 Ok(())
             })
         })

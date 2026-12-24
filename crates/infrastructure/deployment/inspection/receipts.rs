@@ -40,7 +40,6 @@ pub(super) const fn recorded(id: &OperationId, entry: &Operation) -> Option<Oper
         | (OperationTarget::ArtifactReplica { .. }, OperationAction::Adopt, Some(NativeReceipt::Artifact { .. }))
         | (OperationTarget::Process { .. }, OperationAction::Apply | OperationAction::Retain, Some(NativeReceipt::Process { .. }))
         | (OperationTarget::App(_), OperationAction::Apply, Some(NativeReceipt::Workloads { .. }))
-        | (OperationTarget::Backup { .. }, OperationAction::Backup, Some(NativeReceipt::Backup { .. }))
         | (OperationTarget::Machine(_), OperationAction::Apply, Some(NativeReceipt::Machine { .. })) => Some(OperationOutcome::Applied),
         _ => None,
     }
@@ -54,8 +53,6 @@ async fn evidence(docker: Option<&Docker>, id: &OperationId) -> Result<Evidence,
         (OperationTarget::Release, _) => Ok(Evidence::Pending("the release has no recorded completion receipt")),
         (OperationTarget::App(_), _) => Ok(Evidence::Pending("run `apply` to finish the release of this app")),
         (OperationTarget::Process { .. }, _) => Ok(Evidence::Pending("resume process reconciliation for this release to record the selected native container")),
-        (OperationTarget::Backup { .. }, _) => Ok(Evidence::Pending("resume backup from its recorded request to confirm or complete the archive")),
-        (OperationTarget::Preview { .. }, _) => Ok(Evidence::Pending("resume the named preview operation to establish its result")),
         _ => Ok(Evidence::Pending("resume the recorded action through the operation that owns it")),
     }
 }

@@ -1,27 +1,35 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zirbana::environment::Scheduling;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::reference::{Address, Segment};
 use zirbana::route::Visibility;
 use zirbana_placement::services::Hosting;
-use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::Record;
+use zirbana_state::StateFailure;
+use zirbana_state::records::Fingerprint;
 
 use super::github::{Preview, preview_namespace};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run, released};
-use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource};
+use crate::journal::{NativeReceipt, OperationTarget, ReleaseSource};
 use crate::operator::Operator;
 use crate::plan::Proposal;
 use crate::retirement::{self, Selection};
 use crate::rollout::{Applied, Promotion};
 use crate::state::{ClaimStore, Snapshot};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ACTIVE: &str = "active";
 
 // --- [RECORDS] -------------------------------------------------------------------------
 
@@ -29,7 +37,7 @@ use crate::state::{ClaimStore, Snapshot};
 pub(crate) struct ActivePreview {
     pub(crate) template: Name,
     pub(crate) preview: Preview,
-    pub(crate) revision: Revision,
+    declaration: Value,
 }
 
 #[derive(Debug)]
@@ -38,7 +46,6 @@ pub(crate) struct State {
     pub(crate) basis: Fingerprint,
     pub(crate) applied: Option<ReleaseSource>,
     pub(crate) previews: BTreeMap<NonZero<u64>, ActivePreview>,
-    pub(crate) generations: BTreeMap<NonZero<u64>, Revision>,
     pub(crate) storage: ClaimStore,
 }
 
@@ -65,10 +72,7 @@ pub(crate) async fn state(run: &Run, document: &Document, environment: &Name, ho
     let storage = Operator::open(run, document, Some(crate::plan::environment(document, environment)?), host, Scope::Access).await?.store().await?;
     let (release, recorded) = tokio::join!(storage.read(environment), storage.read(&index));
     let (release, recorded) = (release?, recorded?);
-    let entries = preview_index(&recorded, repository);
-    let generations = entries.iter().map(|(&pull, entry)| (pull, entry.revision)).collect();
-    let previews = entries.into_iter().filter_map(|(pull, entry)| entry.active.map(|(active, _)| (pull, active))).collect();
-    Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied: applied_source(&release), previews, generations, storage })
+    Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied: applied_source(&release), previews: active(&recorded)?, storage })
 }
 
 fn applied_source(release: &Snapshot) -> Option<ReleaseSource> {
@@ -80,26 +84,9 @@ fn applied_source(release: &Snapshot) -> Option<ReleaseSource> {
     })
 }
 
-struct Entry<'state> {
-    revision: Revision,
-    at: Timestamp,
-    active: Option<(ActivePreview, Option<&'state Value>)>,
-}
-
-fn preview_index(state: &Snapshot, repository: NonZero<u64>) -> BTreeMap<NonZero<u64>, Entry<'_>> {
-    let entries = state.journal().iter().filter_map(|(id, operation)| {
-        let OperationTarget::Preview { repository: origin, pull, environment } = &id.target else { return None };
-        let active = match (*origin == repository, id.action, operation.outcome(), operation.receipts().first()) {
-            (true, OperationAction::Retire, Some(OperationOutcome::Applied), _) => None,
-            (true, OperationAction::Apply, _, Some(NativeReceipt::Preview { commit, expires, declaration })) => {
-                let preview = Preview { source: ReleaseSource { repository, commit: *commit }, pull: *pull, expires: *expires };
-                Some((ActivePreview { template: environment.name().clone(), preview, revision: id.revision }, declaration.as_ref()))
-            }
-            _ => return None,
-        };
-        Some((*pull, Entry { revision: id.revision, at: operation.at(), active }))
-    });
-    entries.into_grouping_map().max_by_key(|_, entry| (entry.at, entry.revision.id)).into_iter().collect()
+fn active(state: &Snapshot) -> Result<BTreeMap<NonZero<u64>, ActivePreview>, DeploymentError> {
+    let held = state.records.values().filter_map(|record| record.open().and_then(|request| request.receipt.as_ref()).or_else(|| record.outputs()?.values.get(ACTIVE)));
+    held.map(|held| serde_path_to_error::deserialize::<_, ActivePreview>(held).map(|active| (active.preview.pull, active)).map_err(DeploymentError::from)).collect()
 }
 
 // --- [DEPLOYMENT] ----------------------------------------------------------------------
@@ -111,7 +98,7 @@ pub(crate) async fn apply_preview(
     host: &Host,
     template: &Name,
     preview: Preview,
-    basis: Option<Revision>,
+    basis: Option<&ActivePreview>,
 ) -> Result<Applied, DeploymentError> {
     let expires = preview.expires;
     let index = index(&document, environment, preview.source.repository)?;
@@ -120,26 +107,29 @@ pub(crate) async fn apply_preview(
         let now = Timestamp::now();
         (now < expires).ok_or(PreviewError::Expired(expires))?;
         let state = claim.state();
-        let entries = preview_index(&state, preview.source.repository);
-        let current = entries.get(&preview.pull);
-        (current.map(|entry| entry.revision) == basis).ok_or(PreviewError::Changed(preview.pull))?;
-        if let Some((active, _)) = current.and_then(|entry| entry.active.as_ref()).filter(|(active, _)| active.template != *template) {
+        let previews = active(&state)?;
+        let current = previews.get(&preview.pull);
+        (current == basis).ok_or(PreviewError::Changed(preview.pull))?;
+        if let Some(active) = current.filter(|active| active.template != *template) {
             let reason = format!("pull request {} has an active preview from template {}; retire it before switching templates", preview.pull, active.template);
             return Err(DeploymentError::Unsupported { target: template.clone(), reason });
         }
         if crate::plan::environment(&document, template)?.routes.iter().any(|route| route.visibility == Visibility::Public)
-            && let Some((active, _)) = entries.values().filter_map(|entry| entry.active.as_ref()).find(|(active, _)| active.template == *template && active.preview.pull != preview.pull)
+            && let Some(active) = previews.values().find(|active| active.template == *template && active.preview.pull != preview.pull)
         {
             return Err(PreviewError::Gateway { template: template.clone(), pull: active.preview.pull }.into());
         }
-        let receipt = NativeReceipt::Preview { commit: preview.source.commit, expires, declaration: Some(declaration) };
-        let (target, operation) = scope(&mut document, environment, template, preview, OperationAction::Apply, now)?;
-        let resumed = current.map(|entry| OperationId { revision: entry.revision, ..operation.clone() });
-        let id = resumed.filter(|id| state.journal().get(id).is_some_and(|prior| prior.receipts().contains(&receipt))).unwrap_or(operation);
-        claim.dispatch(&id, now, None, receipt).await?;
+        let staged = serde_json::to_value(ActivePreview { template: template.clone(), preview, declaration })?;
+        let target = scope(&mut document, environment, template, preview)?;
+        let address = Address::from(Segment::Environment(target.clone()));
+        let is_staged = state.record(&address).and_then(Record::open).is_some_and(|request| request.receipt.as_ref() == Some(&staged));
+        if !is_staged {
+            claim.record(&address, |record| record.intend(Action::Create, Value::Null, staged.clone())).await?;
+        }
         let applied = Box::pin(Proposal::prepare(run, &document, &target, host).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
         if applied.outcome.failures.is_empty() {
-            claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await?;
+            let outputs = Outputs { values: BTreeMap::from([(ACTIVE.to_owned(), staged)]), ..Outputs::default() };
+            claim.record(&address, |record| record.complete(outputs)).await?;
         }
         Ok(applied)
     })
@@ -149,27 +139,25 @@ pub(crate) async fn apply_preview(
 
 pub(crate) async fn retire_preview(
     run: &Run,
-    (document, declaration): (&Document, &Value),
+    document: &Document,
     (environment, storage): (&Name, &ClaimStore),
     host: &Host,
-    active: &ActivePreview,
+    retiring: &ActivePreview,
 ) -> Result<Option<retirement::Applied>, DeploymentError> {
-    let index = index(document, environment, active.preview.source.repository)?;
+    let index = index(document, environment, retiring.preview.source.repository)?;
     let claim = storage.open(&index, &host.claimant(format_args!("retire preview {environment}"))).await?;
     let result = async {
-        let state = claim.state();
-        let recorded = preview_index(&state, active.preview.source.repository).remove(&active.preview.pull).and_then(|entry| entry.active);
-        let Some((_, original)) = recorded.filter(|(current, _)| current == active) else { return Ok(None) };
-        let mut retained = serde_path_to_error::deserialize::<_, Box<Document>>(original.unwrap_or(declaration)).map_err(PreviewError::from)?;
-        let now = Timestamp::now();
-        let (target, operation) = scope(&mut retained, environment, &active.template, active.preview, OperationAction::Retire, now)?;
-        let prior = state.journal().unsettled_for(&operation.target, operation.action).filter(|(_, prior)| prior.at() >= active.revision.at);
-        let operation = prior.map_or(operation, |(id, _)| id.clone());
-        claim.intend(&operation, now, None).await?;
+        if active(&claim.state())?.get(&retiring.preview.pull) != Some(retiring) {
+            return Ok(None);
+        }
+        let mut retained = Box::new(Document::decode(&serde_json::to_vec(&retiring.declaration)?).map_err(PreviewError::from)?);
+        let target = scope(&mut retained, environment, &retiring.template, retiring.preview)?;
         let planned = run.bounded(async || retirement::plan(run, &retained, &target, host, Selection::Workloads).await).await?;
         let applied = Box::pin(planned.apply(run, &retained, host)).await?;
         if !applied.partial() {
-            claim.complete(&operation, NativeReceipt::Removed, Timestamp::now()).await?;
+            let address = Segment::Environment(target).into();
+            let removed = claim.update(|draft| Ok::<_, StateFailure>(draft.records.remove(&address)));
+            removed.await?;
         }
         Ok(Some(applied))
     }
@@ -177,8 +165,7 @@ pub(crate) async fn retire_preview(
     released(claim, result).await
 }
 
-fn scope(document: &mut Document, production: &Name, template: &Name, preview: Preview, action: OperationAction, at: Timestamp) -> Result<(Name, OperationId), DeploymentError> {
-    let (repository, pull) = (preview.source.repository, preview.pull);
+fn scope(document: &mut Document, production: &Name, template: &Name, preview: Preview) -> Result<Name, DeploymentError> {
     let original = crate::plan::environment(document, template)?;
     let placement = crate::plan::placement(document, original)?;
     let feasible = original.scheduling == Scheduling::Machine
@@ -191,7 +178,6 @@ fn scope(document: &mut Document, production: &Name, template: &Name, preview: P
         && placement.resources.daemons.is_empty()
         && placement.resources.instances.iter().all(|instance| matches!(instance.placed.hosting, Hosting::Machine { .. }));
     feasible.ok_or_else(|| PreviewError::Template(template.clone()))?;
-    let environment = original.id.clone();
     let secrets = original.secret_configuration().clone();
     let target = preview.environment(production)?;
     document.environment(target.name()).is_none().ok_or_else(|| PreviewError::Conflict(target.name().clone()))?;
@@ -200,7 +186,7 @@ fn scope(document: &mut Document, production: &Name, template: &Name, preview: P
     declared.id = target;
     declared.label = Some(name.clone());
     declared.secret_config = Some(secrets);
-    Ok((name, OperationId { revision: Revision::new(at), target: OperationTarget::Preview { repository, pull, environment }, action }))
+    Ok(name)
 }
 
 fn index(document: &Document, environment: &Name, repository: NonZero<u64>) -> Result<Name, DeploymentError> {

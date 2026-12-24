@@ -203,7 +203,7 @@ async fn reconcile_preview(
             let current = checkout.pull(reviewed, branch, number, lifetime, Timestamp::now()).await?;
             let same = matches!(current, Pull::Stage(current) if current == preview) && checkout.head(reviewed, branch).await? == production;
             same.ok_or(DeliveryError::RevisionAdvanced)?;
-            let basis = observed.generations.get(&preview.pull).copied();
+            let basis = observed.previews.get(&preview.pull);
             let host = Host { root: source.path().to_owned(), ..trusted.host };
             let applied = Box::pin(apply_preview(reviewed, (trusted.definition.into_document(), trusted.document), (environment, &observed.storage), &host, template, preview, basis)).await?;
             deployed(Ok(applied), reply)
@@ -239,7 +239,7 @@ async fn reconcile_preview(
 }
 
 async fn retire(trusted: &Prepared, (environment, storage): (&Name, &ClaimStore), active: &ActivePreview, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    match Box::pin(retire_preview(&trusted.run, (trusted.definition.document(), &trusted.document), (environment, storage), &trusted.host, active)).await? {
+    match Box::pin(retire_preview(&trusted.run, trusted.definition.document(), (environment, storage), &trusted.host, active)).await? {
         Some(applied) => reply.send_partial(applied, |applied| applied.partial().then_some(DeploymentError::Unresolved("preview removals"))),
         None => Ok(()),
     }

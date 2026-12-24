@@ -40,7 +40,6 @@ pub enum OperationAction {
     Retire,
     Retain,
     Publish,
-    Backup,
     Rollback,
 }
 
@@ -58,8 +57,6 @@ pub enum OperationTarget {
     ArtifactReplica { app: Id<{ Kind::App }>, platform: Platform, at: Name },
     #[display("{app}.{process}{} on {machine}", suffix(" replica ", *replica))]
     Process { machine: Id<{ Kind::Machine }>, app: Id<{ Kind::App }>, process: Name, replica: Option<NonZero<usize>> },
-    #[display("preview of {repository}#{pull} for {environment}")]
-    Preview { repository: NonZero<u64>, pull: NonZero<u64>, environment: Id<{ Kind::Environment }> },
     #[display("routes of {owner} on {machine}")]
     Ingress { machine: Id<{ Kind::Machine }>, owner: Address },
     #[display("{_0}")]
@@ -70,8 +67,6 @@ pub enum OperationTarget {
     Network { machine: Id<{ Kind::Machine }>, engine: String, identity: String },
     #[display("{_0}")]
     Resource(Address),
-    #[display("backup of {instance}/{database}")]
-    Backup { instance: Name, database: String },
     #[display("service {_0}")]
     Service(Name),
 }
@@ -95,7 +90,7 @@ impl OperationId {
         )
     }
 
-    const fn is_exclusive(&self) -> bool { !self.belongs_to_release() && !matches!(self.target, OperationTarget::Preview { .. }) }
+    const fn is_exclusive(&self) -> bool { !self.belongs_to_release() }
 }
 
 // --- [EVIDENCE]
@@ -113,43 +108,15 @@ pub struct ReleaseSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum NativeReceipt {
-    Artifact {
-        digest: Digest,
-    },
-    Machine {
-        identity: String,
-    },
-    Process {
-        id: String,
-        predecessor: Option<String>,
-    },
-    Workloads {
-        containers: Vec<String>,
-    },
-    Preview {
-        #[serde_as(as = "DisplayFromStr")]
-        commit: ObjectId,
-        expires: Timestamp,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        declaration: Option<serde_json::Value>,
-    },
+    Artifact { digest: Digest },
+    Machine { identity: String },
+    Process { id: String, predecessor: Option<String> },
+    Workloads { containers: Vec<String> },
     ReleaseSource(ReleaseSource),
-    ReleaseRepair {
-        source: Revision,
-    },
-    ReleaseGuard {
-        digest: Fingerprint,
-    },
-    Rollback {
-        from: Revision,
-        to: Revision,
-    },
-    Route {
-        state: serde_json::Value,
-    },
-    Backup {
-        key: String,
-    },
+    ReleaseRepair { source: Revision },
+    ReleaseGuard { digest: Fingerprint },
+    Rollback { from: Revision, to: Revision },
+    Route { state: serde_json::Value },
     Removed,
 }
 

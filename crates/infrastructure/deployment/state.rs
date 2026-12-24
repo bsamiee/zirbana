@@ -266,6 +266,10 @@ impl Claim {
             .await
     }
 
+    pub(crate) async fn record<T>(&self, address: &Address, change: impl FnOnce(&mut Record<Address>) -> T) -> Result<T, StateFailure> {
+        self.update(|state| Ok(change(state.records.entry(address.clone()).or_default()))).await
+    }
+
     pub async fn require_basis(&self, expected: Fingerprint) -> Result<(), StateFailure> {
         self.held.require_current().await?;
         let unchanged = self.state().basis()? == expected;
