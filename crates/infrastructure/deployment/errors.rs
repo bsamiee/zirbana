@@ -84,8 +84,6 @@ pub enum Cancel {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
-    #[error("{engine} has no supported client for this account")]
-    UnsupportedClient { engine: ServiceEngine },
     #[error("the store's record of `{instance}` holds no {field}")]
     Missing { instance: Name, field: String },
     #[error("cannot transfer data implicitly. {}", _0.iter().format("\n"))]

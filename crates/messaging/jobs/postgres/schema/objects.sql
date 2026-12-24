@@ -1,36 +1,32 @@
 with declarations (position, kind, entries) as (
     values
         (1, 'type', array[
-            ['job_state', $ddl$create type jobs.job_state as enum ('waiting', 'done', 'dead');$ddl$],
-            ['dead_letter_cause', $ddl$create type jobs.dead_letter_cause as enum ('failed', 'attempts', 'diverged');$ddl$],
+            ['job_outcome', $ddl$create type jobs.job_outcome as enum ('done', 'cancelled', 'failed', 'attempts', 'diverged');$ddl$],
             ['lease_status', $ddl$create type jobs.lease_status as enum ('applied', 'busy', 'lost');$ddl$],
             ['operation_kind', $ddl$create type jobs.operation_kind as enum ('step', 'sleep', 'wait');$ddl$],
-            ['step_status', $ddl$create type jobs.step_status as enum ('pending', 'completed');$ddl$],
-            ['relay_outcome', $ddl$create type jobs.relay_outcome as enum ('job', 'merged', 'signal');$ddl$],
             ['headers', $ddl$create domain jobs.headers as jsonb check (jsonb_typeof(value) = 'object' and not value @? '$.* ? (@.type() != "string")');$ddl$]
         ]),
         (2, 'table', array[
             ['installation', $ddl$create table jobs.installation (
                 one              boolean primary key default true check (one),
                 origin           uuid not null default uuidv7(),
-                restore_window   interval not null default '0',
+                clock_offset     interval not null default '0',
+                clock_read_at    timestamptz not null default clock_timestamp(),
                 floor_sampled_at timestamptz,
                 floor_writers    text[]
             );$ddl$],
             ['queue', $ddl$create table jobs.queue (
-                name                  text primary key,
-                stream                boolean not null default false,
-                remote_app            text,
-                remote_database       jsonb,
-                retention             interval not null default '7 days',
-                remote_restore_window interval not null default '0',
-                visible_from          timestamptz not null default '-infinity',
-                senders               text[] not null default '{}',
-                pruned_through        bigint not null default 0,
+                name                    text primary key,
+                stream                  boolean not null default false,
+                remote_app              text,
+                remote_database         jsonb,
+                retention               interval not null default '7 days',
+                visible_from            timestamptz not null default '-infinity',
+                senders                 text[] not null default '{}',
+                pruned_through          bigint not null default 0,
                 receipts_pruned_through bigint not null default 0,
-                last_scheduled_at     timestamptz,
-                paused                boolean not null default false,
-                retired               boolean not null default false
+                paused                  boolean not null default false,
+                retired                 boolean not null default false
             );$ddl$],
             ['schedule', $ddl$create table jobs.schedule (
                 queue             text not null references jobs.queue(name),
@@ -44,34 +40,22 @@ with declarations (position, kind, entries) as (
                 message         json not null,
                 headers         jobs.headers not null default '{}',
                 key             text,
-                state           jobs.job_state not null default 'waiting',
                 attempt         int not null default 0 check (attempt >= 0),
                 delivery        uuid,
-                lease_until     timestamptz,
+                settled         uuid,
                 lease_version   text,
                 run_version     text,
                 replayed        int not null default 0,
                 visible_at      timestamptz not null,
                 enqueued_at     timestamptz not null,
                 finished_at     timestamptz,
-                dead_cause      jobs.dead_letter_cause,
-                cancelled       boolean not null default false,
+                outcome         jobs.job_outcome,
                 stream_group    text not null default '',
                 stream_position bigint,
                 ordering_key    text,
                 check ((stream_group = '') = (stream_position is null)),
-                check ((delivery is null) = (lease_until is null)),
-                check (state = 'waiting' or delivery is null),
-                check ((state = 'waiting') = (finished_at is null)),
-                check ((state = 'dead') = (dead_cause is not null))
-            );$ddl$],
-            ['attempt_result', $ddl$create table jobs.attempt_result (
-                job         uuid not null,
-                delivery    uuid not null,
-                disposition text not null,
-                delay       interval,
-                recorded_at timestamptz not null default statement_timestamp(),
-                primary key (job, delivery)
+                check (finished_at is null or delivery is null),
+                check ((finished_at is null) = (outcome is null))
             );$ddl$],
             ['worker_version', $ddl$create table jobs.worker_version (
                 queue           text not null,
@@ -84,18 +68,17 @@ with declarations (position, kind, entries) as (
                 position int not null,
                 kind     jobs.operation_kind not null,
                 name     text not null,
-                status   jobs.step_status not null,
                 deadline timestamptz,
                 result   jsonb,
                 primary key (job, position),
-                check ((status = 'completed') = (result is not null)),
                 check (kind = 'step' or deadline is not null)
             );$ddl$],
             ['signal', $ddl$create table jobs.signal (
-                queue   text not null,
-                name    text not null,
-                payload jsonb not null,
-                sent_at timestamptz not null default clock_timestamp(),
+                queue      text not null,
+                name       text not null,
+                payload    jsonb not null,
+                sent_at    timestamptz not null,
+                expires_at timestamptz not null,
                 primary key (queue, name)
             );$ddl$],
             ['outbox', $ddl$create table jobs.outbox (
@@ -124,18 +107,14 @@ with declarations (position, kind, entries) as (
                 queue           text not null,
                 outbox_position bigint not null,
                 digest          bytea not null,
-                job             uuid,
-                outcome         jobs.relay_outcome not null,
-                position        bigint not null,
                 primary key (id, origin)
             );$ddl$],
             ['stream', $ddl$create table jobs.stream (
-                name            text primary key,
-                number          int generated always as identity unique,
-                next_position   bigint not null default 0,
-                partition_size  bigint not null check (partition_size > 0),
-                max_bytes       bigint,
-                dropped_records bigint not null default 0
+                name           text primary key,
+                number         int generated always as identity unique,
+                next_position  bigint not null default 0,
+                partition_size bigint not null check (partition_size > 0),
+                max_bytes      bigint
             );$ddl$],
             ['stream_buffer', $ddl$create table jobs.stream_buffer (
                 id      uuid primary key,

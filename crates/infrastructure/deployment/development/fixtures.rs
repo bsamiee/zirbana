@@ -102,7 +102,7 @@ impl Lease {
             let mut record = draw_credentials(Record { instances: BTreeMap::from([(instance.clone(), server)]) }, &instance, logins, UnwrapErr(SysRng));
             let request = DatabaseRequest { schema: schema.as_ref(), ..DatabaseRequest::new((&backend, &database), (&postgres.extensions, &postgres.settings), postgres.limits, 1) };
             let target = ServiceTarget { docker, project: &project, stored: record.stored(&instance)?, bound };
-            let (_, failures) = postgres::reconcile(target, &[request], &BTreeMap::new(), async |_| Ok(())).await?;
+            let (_, failures) = postgres::reconcile(target, &[request], &BTreeSet::new(), async |_| Ok(())).await?;
             NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))?;
             record.instances.remove(&instance).ok_or_else(|| DeploymentError::from(PlanError::unrecorded(&instance)))
         };

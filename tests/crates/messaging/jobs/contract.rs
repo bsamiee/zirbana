@@ -7,11 +7,11 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::value::{RawValue, to_raw_value};
 use tokio::time::timeout;
 use zirbana_jobs::{
-    CancellationReason, Completion, Cron, DeadLetterCause, ErrorCode, HandlerRequest, HandlerResponse, JobsError, Lease, MissedTimes, NewJob, Operation, OperationKind, Outcome, Poll,
-    PositiveDuration, Replay, RetryPolicy, Shutdown, SignalResult, Worker, WorkerConfig, WorkerEvent,
+    CancellationReason, Completion, Cron, DeadLetterCause, ErrorCode, JobsError, Lease, MissedTimes, NewJob, Operation, OperationKind, Outcome, PositiveDuration, Replay, RetryPolicy, Schedule,
+    SignalResult, WorkerConfig, WorkerEvent,
 };
 
-use crate::{Failed, ONE, Store, answer, completed, decoded, work};
+use crate::{Failed, Store, answer, completed, decoded, work};
 
 macro_rules! cases {
     ($($variant:ident, $name:literal, $run:ident $(, $argument:expr)*;)*) => {
@@ -170,25 +170,18 @@ async fn retry_budget(store: &impl Store) -> Result<(), Failed> {
 
 // --- [WORKFLOWS]
 
-async fn step(worker: &Worker, lease: &Lease, name: &str, result: Option<Box<RawValue>>) -> Result<Option<Box<RawValue>>, Failed> {
-    match worker.handle(HandlerRequest::Step { id: lease.id.clone(), delivery: lease.delivery.clone(), name: name.to_owned(), result }).await? {
-        HandlerResponse::Step { result } => Ok(result),
-        other @ (HandlerResponse::Sleep(_) | HandlerResponse::Wait(_) | HandlerResponse::Signal(_) | HandlerResponse::Key(_)) => Err(Failed::UnexpectedReply(Box::new(other))),
-    }
-}
-
 async fn journal_divergence(store: &impl Store) -> Result<(), Failed> {
     let worker = store.worker(WorkerConfig::default());
     let id = store.send(NewJob::new(&73)?).await?;
     let first = work(&worker).await?;
-    assert_matches!(step(&worker, &first.lease, "charge", None).await?, None, "an unread step has no result");
-    let initial_result = step(&worker, &first.lease, "charge", Some(to_raw_value(&"ch_1")?)).await?;
-    step(&worker, &first.lease, "archive", Some(to_raw_value(&"archive-73")?)).await?;
+    assert_matches!(worker.step(&first.lease, "charge", None).await?, None, "an unread step has no result");
+    let initial_result = worker.step(&first.lease, "charge", Some(to_raw_value(&"ch_1")?)).await?;
+    worker.step(&first.lease, "archive", Some(to_raw_value(&"archive-73")?)).await?;
     let duration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() };
-    assert_matches!(worker.handle(HandlerRequest::Sleep { id: id.clone(), delivery: first.lease.delivery.clone(), duration }).await?, HandlerResponse::Sleep(false), "sleep suspends the attempt",);
+    assert!(!worker.sleep(&first.lease, duration).await?, "sleep suspends the attempt");
 
     let replay = work(&worker).await?;
-    let replayed = step(&worker, &replay.lease, "charge", Some(to_raw_value(&"ch_2")?)).await?;
+    let replayed = worker.step(&replay.lease, "charge", Some(to_raw_value(&"ch_2")?)).await?;
     let value = |raw: &RawValue| decoded::<String>(raw.get());
     assert_eq!(
         (initial_result.as_deref().map(value).transpose()?, replayed.as_deref().map(value).transpose()?),
@@ -197,17 +190,17 @@ async fn journal_divergence(store: &impl Store) -> Result<(), Failed> {
     );
     assert_eq!((&replay.lease.id, replay.lease.attempt.get()), (&id, 1), "sleep resumes the same attempt");
     assert_ne!(first.lease.delivery, replay.lease.delivery, "suspension releases the original delivery");
-    let refusal = step(&worker, &replay.lease, "refund", None).await;
+    let refusal = worker.step(&replay.lease, "refund", None).await;
     let archive = Operation { kind: OperationKind::Step, name: "archive".to_owned() };
     let refund = Operation { kind: OperationKind::Step, name: "refund".to_owned() };
     match refusal {
-        Err(Failed::Worker(JobsError::NonDeterministic { id: refused, recorded, met })) => {
+        Err(JobsError::NonDeterministic { id: refused, recorded, met }) => {
             assert_eq!((refused.as_str(), recorded, met), (id.as_str(), archive, refund), "the diagnostic includes each step and the matching job");
         }
-        other => assert_matches!(other, Err(Failed::Worker(error)) if error.code() == Some(ErrorCode::NonDeterministic), "a renamed step refuses with the journal divergence code"),
+        other => assert_matches!(other, Err(error) if error.code() == Some(ErrorCode::NonDeterministic), "a renamed step refuses with the journal divergence code"),
     }
     assert_matches!(
-        answer(&worker, Poll { slots: 0 }, "cancel a divergent delivery").await?,
+        answer(&worker, 0, "cancel a divergent delivery").await?,
         WorkerEvent::Cancel(cancel) if cancel.lease == replay.lease && cancel.reason == CancellationReason::Lost,
         "divergence cancels the current delivery",
     );
@@ -227,10 +220,10 @@ async fn null_journal(store: &impl Store) -> Result<(), Failed> {
     let worker = store.worker(WorkerConfig::default());
     let id = store.send(NewJob::new(&73)?).await?;
     let first = work(&worker).await?;
-    let saved = step(&worker, &first.lease, "notify", Some(to_raw_value(&())?)).await?;
+    let saved = worker.step(&first.lease, "notify", Some(to_raw_value(&())?)).await?;
     completed(&worker, &first, Outcome::Retry { delay: None }).await?;
     let replay = work(&worker).await?;
-    let read = step(&worker, &replay.lease, "notify", None).await?;
+    let read = worker.step(&replay.lease, "notify", None).await?;
     assert_eq!((saved.as_deref().map(RawValue::get), read.as_deref().map(RawValue::get)), (Some("null"), Some("null")), "a recorded JSON null is present on replay");
     assert_eq!((&replay.lease.id, replay.lease.attempt.get()), (&id, 2), "an explicit retry spends an attempt");
     completed(&worker, &replay, Outcome::Completed).await?;
@@ -242,13 +235,8 @@ async fn wait_event(store: &impl Store) -> Result<(), Failed> {
     let worker = store.worker(WorkerConfig::default());
     let id = store.send(NewJob::new(&73)?).await?;
     let first = work(&worker).await?;
-    let wait = |lease: &Lease| HandlerRequest::Wait {
-        id: lease.id.clone(),
-        delivery: lease.delivery.clone(),
-        name: "approved:73".to_owned(),
-        timeout: const { PositiveDuration::new(Duration::from_hours(1)).unwrap() },
-    };
-    assert_matches!(worker.handle(wait(&first.lease)).await?, HandlerResponse::Wait(None), "a missing event suspends the job");
+    let wait = async |lease: &Lease| worker.wait(lease, "approved:73", const { PositiveDuration::new(Duration::from_hours(1)).unwrap() }).await;
+    assert_matches!(wait(&first.lease).await?, None, "a missing event suspends the job");
     assert_matches!(
         completed(&worker, &first, Outcome::Failed).await,
         Err(JobsError::LeaseLost { id: rejected, delivery }) if rejected == id && delivery == first.lease.delivery,
@@ -260,8 +248,8 @@ async fn wait_event(store: &impl Store) -> Result<(), Failed> {
         "only the first matching event wakes the delivery",
     );
     let replay = work(&worker).await?;
-    let observed = worker.handle(wait(&replay.lease)).await?;
-    assert_matches!(observed, HandlerResponse::Wait(Some(SignalResult::Signal(payload))) if payload.get() == r#""ana""#, "the matching result belongs to the first author");
+    let observed = wait(&replay.lease).await?;
+    assert_matches!(observed, Some(SignalResult::Signal(payload)) if payload.get() == r#""ana""#, "the matching result belongs to the first author");
     assert_eq!((&replay.lease.id, replay.lease.attempt.get()), (&id, 1), "the original attempt resumed");
     completed(&worker, &replay, Outcome::Completed).await?;
     Ok(())
@@ -274,12 +262,12 @@ async fn graceful_shutdown(store: &impl Store) -> Result<(), Failed> {
     let active_id = store.send(NewJob::new(&73)?).await?;
     let active = work(&worker).await?;
     let queued = store.send(NewJob::new(&74)?).await?;
-    worker.shutdown(Shutdown::default());
-    let saved = step(&worker, &active.lease, "finished", Some(to_raw_value(&73)?)).await?;
+    worker.shutdown();
+    let saved = worker.step(&active.lease, "finished", Some(to_raw_value(&73)?)).await?;
     assert_eq!((&active.lease.id, saved.as_deref().map(RawValue::get)), (&active_id, Some("73")), "an active delivery records its result during grace");
     completed(&worker, &active, Outcome::Completed).await?;
     assert_matches!(
-        (answer(&worker, ONE, "finish shutdown").await?, answer(&worker, ONE, "poll a stopped worker").await?),
+        (answer(&worker, 1, "finish shutdown").await?, answer(&worker, 1, "poll a stopped worker").await?),
         (WorkerEvent::Shutdown, WorkerEvent::Shutdown),
         "stopping ends current and subsequent polls",
     );
@@ -295,7 +283,7 @@ async fn dead_letter_replay(store: &impl Store) -> Result<(), Failed> {
     let key = "invoice:73";
     let id = store.send(NewJob::new(&"invoice 73")?.with_key(key.to_owned()).with_header("tenant".to_owned(), "media".to_owned())).await?;
     let first = work(&worker).await?;
-    let saved = step(&worker, &first.lease, "reserve", Some(to_raw_value(&"R3")?)).await?;
+    let saved = worker.step(&first.lease, "reserve", Some(to_raw_value(&"R3")?)).await?;
     assert_eq!(saved.as_deref().map(RawValue::get), Some(r#""R3""#), "reserve records its original result");
     completed(&worker, &first, Outcome::Retry { delay: None }).await?;
 
@@ -323,7 +311,7 @@ async fn dead_letter_replay(store: &impl Store) -> Result<(), Failed> {
         "replay preserves the original job and starts a fresh attempt budget",
     );
     assert_ne!(restored.lease.delivery, first.lease.delivery, "the failed delivery is no longer usable");
-    let replayed = step(&worker, &restored.lease, "reserve", None).await?;
+    let replayed = worker.step(&restored.lease, "reserve", None).await?;
     assert_eq!(replayed.as_deref().map(RawValue::get), Some(r#""R3""#), "replay preserves the committed step");
     completed(&worker, &restored, Outcome::Completed).await?;
     assert_matches!(
@@ -348,11 +336,11 @@ async fn missed_times(store: &impl Store, missed: MissedTimes, sent: &[i64]) -> 
     let first = work(&former).await?;
     assert_eq!(first.decode::<Timestamp>()?, ago(3), "opening a schedule sends its newest time");
     completed(&former, &first, Outcome::Completed).await?;
-    former.close(Shutdown::default()).await?;
+    former.close().await?;
 
-    let worker = store.worker(WorkerConfig { schedule: Some(schedule(&[2, 1])?.into()), missed, ..WorkerConfig::default() });
+    let worker = store.worker(WorkerConfig { schedule: Some(Schedule { missed, ..schedule(&[2, 1])?.into() }), ..WorkerConfig::default() });
     let mut times = Vec::new();
-    while let Ok(event) = timeout(Duration::from_secs(1), worker.poll(ONE)).await {
+    while let Ok(event) = timeout(Duration::from_secs(1), worker.poll(1)).await {
         let WorkerEvent::Work(due) = event? else { break };
         times.push(due.decode::<Timestamp>()?);
         completed(&worker, &due, Outcome::Completed).await?;

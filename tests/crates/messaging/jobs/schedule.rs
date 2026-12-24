@@ -123,3 +123,14 @@ fn zoned_occurrences_follow_fixed_and_interval_rules(#[case] expression: &str, #
     assert_eq!((cron.following(after), cron.following(first), cron.newest(first)), (Some(first), Some(second), Some(first)), "schedule `{expression}` crosses the offset change");
     Ok(())
 }
+
+#[rstest]
+#[case::utc("0 3 * * *", Ok(TimeZone::UTC), DstRule::SingleValue, "0 3 * * *")]
+#[case::utc_with_a_rule("0 3 * * *", Ok(TimeZone::UTC), DstRule::All, "0 3 * * * [UTC] all")]
+#[case::offset("*/30 * * * *", Ok(TimeZone::fixed(Offset::constant(-5))), DstRule::SingleValue, "*/30 * * * * [-05:00]")]
+#[case::zone_with_a_rule("30 1 * * 1-5", TimeZone::posix("EST5EDT,M3.2.0/2,M11.1.0/2"), DstRule::NoWildcard, "30 1 * * 1-5 [EST5EDT,M3.2.0,M11.1.0] no-wildcard")]
+fn the_text_of_a_schedule_reads_back_as_the_same_schedule(#[case] expression: &str, #[case] zone: Result<TimeZone, jiff::Error>, #[case] dst: DstRule, #[case] text: &str) -> Result<(), Failed> {
+    let cron = Cron::new(expression, zone.map_err(std::io::Error::other)?, dst)?;
+    assert_eq!((cron.to_string().as_str(), text.parse::<Cron>()?), (text, cron));
+    Ok(())
+}

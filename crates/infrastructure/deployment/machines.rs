@@ -259,11 +259,8 @@ impl Target {
                 }
                 managed.instances.insert(name.clone(), stored);
             }
-            let state = claim.state();
-            let omitted_receivers =
-                crate::worker::unobserved_receivers(&state.contents.record, |instance, _| state.contents.volumes.get(instance) == Some(id.name()) && !managed.instances.contains_key(instance));
             let (created, failures) = services
-                .reconcile(&docker, &managed, &omitted_receivers, async |instance, created| {
+                .reconcile(&docker, &managed, async |instance, created| {
                     crate::application::seeds::intend(rollout.document, &self.instances, instance, created, revision, Some((&hosted, id)), claim).await
                 })
                 .await?;

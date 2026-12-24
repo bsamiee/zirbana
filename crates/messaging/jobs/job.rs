@@ -1,6 +1,4 @@
 use core::num::NonZero;
-#[cfg(feature = "postgres")]
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use jiff::Timestamp;
@@ -10,31 +8,31 @@ use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::TraceContextExt;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
-use serde_with::{MapPreventDuplicates, serde_as};
 use tracing::Span;
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 
 use crate::duration::PositiveDuration;
+use crate::errors::JobsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [SENDS]
 
-#[serde_as]
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct NewJob {
     pub payload: Box<RawValue>,
     pub key: Option<String>,
     pub delay: Option<PositiveDuration>,
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
-    #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
 
 impl NewJob {
-    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> { Ok(Self { payload: to_raw_value(payload)?, key: None, delay: None, headers: sender_context() }) }
+    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> {
+        let mut headers = HashMap::new();
+        let context = Some(Span::current().context()).filter(TraceContextExt::has_active_span).unwrap_or_else(Context::current);
+        get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut headers));
+        Ok(Self { payload: to_raw_value(payload)?, key: None, delay: None, headers: headers.into_iter().collect() })
+    }
 
     #[must_use]
     pub fn with_key(self, key: String) -> Self { Self { key: Some(key), ..self } }
@@ -47,32 +45,6 @@ impl NewJob {
         self.headers.insert(name, value);
         self
     }
-
-    pub(crate) fn with_sender_context(mut self) -> Self {
-        let sender = sender_context();
-        (!self.holds_context(&sender)).then(|| self.headers.extend(sender));
-        self
-    }
-
-    #[cfg(feature = "postgres")]
-    pub(crate) fn sender_headers(&self, sender: &BTreeMap<String, String>) -> Cow<'_, BTreeMap<String, String>> {
-        if sender.is_empty() || self.holds_context(sender) {
-            Cow::Borrowed(&self.headers)
-        } else {
-            Cow::Owned(self.headers.iter().chain(sender).map(|(name, value)| (name.clone(), value.clone())).collect())
-        }
-    }
-
-    fn holds_context(&self, sender: &BTreeMap<String, String>) -> bool {
-        self.headers.keys().any(|header| header.eq_ignore_ascii_case("traceparent") || sender.keys().any(|name| header.eq_ignore_ascii_case(name)))
-    }
-}
-
-pub(crate) fn sender_context() -> BTreeMap<String, String> {
-    let mut headers = HashMap::new();
-    let context = Some(Span::current().context()).filter(TraceContextExt::has_active_span).unwrap_or_else(Context::current);
-    get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut headers));
-    headers.into_iter().collect()
 }
 
 struct HeaderValues<'job>(&'job BTreeMap<String, String>);
@@ -97,41 +69,41 @@ pub enum InitialPosition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
 pub struct Lease {
     pub id: String,
     pub delivery: String,
+    #[cfg_attr(feature = "postgres", sqlx(try_from = "NonZero<i32>"))]
     pub attempt: NonZero<u32>,
 }
 
 impl Lease {
     #[must_use]
     pub fn completion(&self, outcome: Outcome) -> Completion { Completion { id: self.id.clone(), delivery: self.delivery.clone(), outcome } }
+
+    pub(crate) fn lost(&self) -> JobsError { JobsError::LeaseLost { id: self.id.clone(), delivery: self.delivery.clone() } }
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-pub struct Envelope<T = Box<RawValue>> {
+#[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
+pub struct Envelope {
     #[serde(flatten)]
+    #[cfg_attr(feature = "postgres", sqlx(flatten))]
     pub lease: Lease,
     #[cfg_attr(feature = "bindings", schemars(with = "String"))]
+    #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
     pub enqueued: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
+    #[cfg_attr(feature = "postgres", sqlx(json))]
     pub headers: BTreeMap<String, String>,
-    pub payload: T,
+    pub payload: Box<RawValue>,
 }
 
 impl Envelope {
     pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 
-    pub(crate) fn into_decoded<T: serde::de::DeserializeOwned>(self) -> Envelope<Result<T, serde_path_to_error::Error<serde_json::Error>>> {
-        let payload = self.decode();
-        let Self { lease, enqueued, position, headers, payload: _ } = self;
-        Envelope { lease, enqueued, position, headers, payload }
-    }
-}
-
-impl<T> Envelope<T> {
     pub fn continue_trace(&self, span: &Span) -> Result<(), SetParentError> {
         let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), &HeaderValues(&self.headers)));
         sender.has_active_span().then(|| span.set_parent(sender)).transpose().map(drop)
@@ -186,18 +158,21 @@ pub enum JobStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
 pub struct DeadLetter {
     pub id: String,
+    #[cfg_attr(feature = "postgres", sqlx(try_from = "NonZero<i32>"))]
     pub attempt: NonZero<u32>,
     pub cause: DeadLetterCause,
-    #[cfg_attr(feature = "bindings", schemars(with = "String"))]
+    #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
     pub enqueued: Timestamp,
-    #[cfg_attr(feature = "bindings", schemars(with = "String"))]
+    #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
     pub finished: Timestamp,
+    #[cfg_attr(feature = "postgres", sqlx(json))]
     pub headers: BTreeMap<String, String>,
     pub payload: Box<RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "postgres", sqlx(json(nullable)))]
     pub stream: Option<StreamOrigin>,
 }
 
@@ -207,7 +182,6 @@ impl DeadLetter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "lowercase"))]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum DeadLetterCause {
@@ -216,8 +190,7 @@ pub enum DeadLetterCause {
     Diverged,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamOrigin {
     pub group: String,
     pub position: i64,
@@ -236,7 +209,6 @@ impl From<NonZero<u16>> for DeadLetterFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Replay {
     Queued,
