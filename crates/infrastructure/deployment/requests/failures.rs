@@ -154,12 +154,12 @@ fn most(classes: impl Iterator<Item = FailureClass>) -> FailureClass { classes.m
 
 fn account(error: &AccountError) -> FailureClass {
     match error {
-        AccountError::MissingCredential { .. } => FailureClass::Forbidden,
+        AccountError::MissingCredential { .. } | AccountError::Unissued { .. } => FailureClass::Forbidden,
         AccountError::Provider(source) if let Some(refusal) = source.refusal() => match refusal {
             Refusal::State(_) => FailureClass::Retry,
             Refusal::Absent | Refusal::Replaced | Refusal::Foreign | Refusal::Unsupported(_) | Refusal::Invalid(_) => FailureClass::Refused,
         },
-        AccountError::Unavailable { .. } => FailureClass::Refused,
+        AccountError::Unavailable { .. } | AccountError::Unusable { .. } => FailureClass::Refused,
         _ => error.status().into(),
     }
 }

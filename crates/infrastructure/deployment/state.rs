@@ -1,4 +1,6 @@
+use core::fmt::Display;
 use std::collections::BTreeMap;
+use std::env;
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -9,12 +11,17 @@ use serde_with::{SerializeAs, serde_as};
 use uuid::Uuid;
 use zirbana::literal;
 use zirbana::names::Name;
+use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, LOCAL};
 use zirbana_docker::Project;
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Environment, Files, Holder, Scope, StateFailure, StateKey, Store};
 
+use crate::DeploymentError;
+use crate::accounts::credentials::{ROOT_KEY, Secret};
+use crate::accounts::{AccountError, Accounts, Secrets};
 use crate::host::Host;
+use crate::host::paths::{Directory, EngineHome, Location};
 use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::record::Deployed;
 
@@ -148,9 +155,16 @@ impl Snapshot {
 pub struct ClaimStore(Environment);
 
 impl ClaimStore {
-    pub fn new(store: impl Store + 'static, backend: &Name, key: Option<StateKey>) -> Self {
-        Self(Environment { store: Arc::new(store), root: Path::from(backend.as_ref()), key: key.map(Arc::new), .. })
+    pub fn new(store: impl Store + 'static, backend: &Name, key: Option<StateKey>) -> Self { Self::over(Arc::new(store), backend, key) }
+
+    fn over(store: Arc<dyn Store>, backend: &Name, key: Option<StateKey>) -> Self { Self(Environment { store, root: Path::from(backend.as_ref()), key: key.map(Arc::new), .. }) }
+
+    pub(crate) async fn declared(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> {
+        let key = document.state.as_ref().map(|store| state_key(held, store)).transpose()?;
+        Ok(Self::over(declared(document, host, held).await?, &document.backend, key))
     }
+
+    pub(crate) async fn unread(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> { Ok(Self::over(declared(document, host, held).await?, &document.backend, None)) }
 
     pub(crate) fn checkout(host: &Host, project: &Project, backend: &Name) -> Self { Self::new(Files::new(host.records(project)), backend, None) }
 
@@ -235,6 +249,25 @@ impl Claim {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn declared(document: &Document, host: &Host, held: &Secrets) -> Result<Arc<dyn Store>, DeploymentError> {
+    let Some(store) = &document.state else { return Ok(Arc::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))))) };
+    let secret = Secret::from(store);
+    let credentials = secret.variables().chain(secret.ancillary_variables()).filter_map(|name| Some((name.to_string(), named(held, &name)?))).collect();
+    let opened = Accounts::new(&credentials, true).open(store).await?;
+    opened.state.ok_or_else(|| StateFailure::Unconditional { store: store.to_string() }.into())
+}
+
+fn state_key(held: &Secrets, reads: impl Display) -> Result<StateKey, DeploymentError> {
+    let missing = || AccountError::MissingCredential { target: reads.to_string(), credential: Secret::Named(literal!(VariableName, ROOT_KEY)) };
+    let unusable = |source: StateFailure| AccountError::Unusable { target: format!("`{ROOT_KEY}`, which holds an identity `age-keygen -pq` printed,"), source: source.into() };
+    Ok(named(held, ROOT_KEY).ok_or_else(missing)?.expose_secret().parse::<StateKey>().map_err(unusable)?)
+}
+
+fn named(held: &Secrets, name: &str) -> Option<SecretString> {
+    let stated = |value: &SecretString| !value.expose_secret().trim().is_empty();
+    held.names.get(name).cloned().filter(stated).or_else(|| env::var(name).ok().map(SecretString::from).filter(stated))
+}
 
 pub(crate) async fn local(host: &Host, project: &Project, backend: &Name) -> Result<Snapshot, StateFailure> { ClaimStore::checkout(host, project, backend).read(&literal!(Name, LOCAL)).await }
 

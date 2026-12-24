@@ -87,15 +87,20 @@ Supplier errors retain their request identity. Unknown observations block conclu
 
 `state` on the backend and `backups(store)` in an environment take the same store builders. `registry` names the repository that receives [built images](builds.md#04-delivery), such as `ghcr.io/acme/shop`, and an environment can state its own. Sign in with `docker login`, or state its credential in `DOCKER_AUTH_CONFIG`. Credentials come from the environment, under a prefix the store's `credential` can change.
 
+- Amazon S3, Google Cloud and Azure fall back to the login of the computer when no credential variable is set
+- `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`. The other Azure credentials request that token themselves
+- `postgresStore` takes its password from `PGPASSWORD` and creates the table `state_records` on first use
+- Without `region`, `aws.s3` takes the region of the AWS configuration, then of the bucket
+
 | [INDEX] | [STORE]          | [STATE]                              | [BACKUPS]         |
 | :-----: | :--------------- | :----------------------------------- | :---------------- |
 |  [01]   | `aws.s3`         | Available                            | Available         |
 |  [02]   | `cloudflare.r2`  | Available                            | Available         |
 |  [03]   | `s3Compatible`   | With conditional writes              | Available         |
 |  [04]   | `backblaze.b2`   | Refused, it lacks conditional writes | Available         |
-|  [05]   | `google.storage` | Unavailable                          | Unavailable       |
-|  [06]   | `azure.blob`     | Unavailable                          | Unavailable       |
-|  [07]   | `postgresStore`  | Unavailable                          | Refused, no files |
+|  [05]   | `google.storage` | Available                            | Available         |
+|  [06]   | `azure.blob`     | Available                            | Available         |
+|  [07]   | `postgresStore`  | Available                            | Refused, no files |
 
 ## [06]-[APP_ACCESS]
 

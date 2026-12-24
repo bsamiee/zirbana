@@ -1601,7 +1601,7 @@ export function s3Compatible(...stated: unknown[]): unknown {
     return build({"builder":"s3Compatible","kind":"Store","tag":"s3Compatible","arguments":["bucket"]}, stated);
 }
 
-/** Existing PostgreSQL database for remote state. State on it is unavailable. */
+/** Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`. */
 export function postgresStore(url: DatabaseUrl, options?: Omit<PostgresStore, "url">): {
     readonly postgresStore: PostgresStore;
 };

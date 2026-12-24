@@ -8,14 +8,14 @@ use std::path::PathBuf;
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_postgres::databases::{Database, DatabaseRefusal, SchemaState};
+use zirbana_postgres::databases::{ChangeTarget, Database, DatabaseRefusal, SchemaState};
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::changes::{Catalog, Changes, Hazard, HazardKind};
 use zirbana_postgres::schema::{Declaration, read};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError};
 
-use super::fixtures::{files, requested, roles, server, spec};
+use super::fixtures::{accepted, files, requested, roles, server, spec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -69,7 +69,7 @@ async fn a_schema_directory_supplies_only_sql_to_the_database_and_keeps_its_rece
         lock_timeout: Duration::from_millis(250),
         desired: None,
     };
-    let got = spec(&[desired]).plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
+    let got = accepted(spec(&[desired]).plan(&observed, NonZero::<usize>::MIN))?;
     assert_eq!(got.changes.last(), Some(&expected), "{entries:?}");
     Ok(())
 }
@@ -147,6 +147,8 @@ async fn schema_refusals_preserve_each_databases_cause_and_relative_path() -> Re
         misplaced("extension_case_db", "indexes.SQL"),
         misplaced("both_db", "hidden/relations.sQl"),
     ];
-    assert_matches!(spec(&wanted).plan(&observed, NonZero::<usize>::MIN), Err(errors) if errors.iter().eq(&expected));
+    let (plan, refusals) = spec(&wanted).plan(&observed, NonZero::<usize>::MIN);
+    let changed = plan.changes.iter().filter_map(|change| if let ChangeTarget::Database(database) = change.target() { Some(database) } else { None }).collect::<BTreeSet<_>>();
+    assert_eq!((refusals.as_slice(), changed), (expected.as_slice(), BTreeSet::from(["ready_db"])), "the database beside the refused ones is still planned");
     Ok(())
 }

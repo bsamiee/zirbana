@@ -83,7 +83,7 @@ impl<T: Native> Wanted<'_, T> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl<Address: Clone + Ord> Step<'_, Address> {
+impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     pub async fn create<T: Native>(&mut self, supplier: &dyn Supplier<T>, request: T::Request<'_>) -> Result<Observation<T>, Failure<Address, ProviderError>> {
         self.found(supplier, Wanted::Created(request)).await
     }

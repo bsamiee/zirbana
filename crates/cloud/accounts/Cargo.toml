@@ -26,7 +26,7 @@ aws-sdk = ["dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:aws-sm
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "dep:tokio"]
 cloudflare = ["derive_more/deref"]
 digitalocean = ["derive_more/deref"]
-google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:tokio"]
+google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:http", "dep:tokio"]
 google-compute = ["dep:google-cloud-compute-v1", "google"]
 google-sql = ["dep:google-cloud-sql-v1", "google"]
 hostinger = ["derive_more/deref", "dep:rust_decimal"]
@@ -55,6 +55,7 @@ backon.workspace = true
 bytes.workspace = true
 derive_more = { workspace = true, features = ["display", "from"] }
 futures = { workspace = true, features = ["async-await", "std"] }
+http = { workspace = true, optional = true }
 httpdate.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }

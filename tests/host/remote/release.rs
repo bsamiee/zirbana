@@ -337,17 +337,19 @@ fn succeeded(output: Output) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    let source = json!({ "image": { "reference": ServiceEngine::Traefik.image().to_string() } });
-    let app = json!({ "id": "app:web", "source": source, "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } });
-    staged_app(case, (&app, None), async |_| Ok(()), run).await
+    Box::pin(prepared(case, (json!([web()]), json!([]), None), async |trial| {
+        trial.review().await?;
+        run(trial).await
+    }))
+    .await
 }
 
-async fn staged_app(
-    case: &str,
-    (app, registry): (&Value, Option<&Reference>),
-    fill: impl AsyncFnOnce([&Path; 2]) -> Result<(), Box<dyn Error>>,
-    run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
+fn web() -> Value {
+    let source = json!({ "image": { "reference": ServiceEngine::Traefik.image().to_string() } });
+    json!({ "id": "app:web", "source": source, "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } })
+}
+
+async fn prepared(case: &str, (apps, instances, registry): (Value, Value, Option<&Reference>), run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let (docker, folder) = (local_docker().await?, home()?);
     let (author, runner) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
     let (backend, environment) = (Name::try_new(unique(case))?, Name::try_new("production")?);
@@ -361,9 +363,10 @@ async fn staged_app(
         "schema": env!("CARGO_PKG_VERSION"),
         "backend": backend,
         "registry": registry.map(|repository| format!("{}/{}", repository.registry(), repository.repository())),
-        "apps": [app],
+        "apps": apps,
         "environments": [{
             "id": format!("environment:{environment}"),
+            "instances": instances,
             "machines": [{
                 "id": "machine:web",
                 "capacity": { "ssh": { "host": "127.0.0.1", "port": machine.port } },
@@ -373,12 +376,11 @@ async fn staged_app(
         }]
     });
     [&author, &runner].into_iter().try_for_each(|checkout| fs_err::write(checkout.path().join("backend.ts"), format!("export default {definition};\n")))?;
-    fill([author.path(), runner.path()]).await?;
     let store = ClaimStore::new(Files::new(EngineHome::User(&folder.path().join("home")).path(Location::Directory(Directory::Store))), &backend, None);
     let key = login.to_openssh(LineEnding::LF)?.to_string();
     let mut trial = Trial { docker, machine, project, environment, store, folder, author, runner, key };
     tokio::select! {
-        result = async { trial.review().await?; Box::pin(run(&mut trial)).await } => result,
+        result = Box::pin(run(&mut trial)) => result,
         ended = serve => ended.map_err(Into::into),
     }
 }
@@ -463,15 +465,13 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
     let page = unique("page");
     let repository = if is_published { Some(started().await?) } else { None };
     let app = json!({ "id": "app:web", "source": { "files": { "folder": "public" } }, "processes": { "serve": {} } });
-    let fill = async |[author, runner]: [&Path; 2]| {
-        for checkout in iter::once(author).chain((!is_published).then_some(runner)) {
-            Command::new("git").args(["init", "--quiet"]).arg(checkout).status().await?.exit_ok()?;
-            fs_err::create_dir(checkout.join("public"))?;
-            fs_err::write(checkout.join("public/index.html"), &page)?;
+    Box::pin(prepared("release-build", (json!([app]), json!([]), repository.as_ref()), async |trial| {
+        for checkout in iter::once(&trial.author).chain((!is_published).then_some(&trial.runner)) {
+            Command::new("git").args(["init", "--quiet"]).arg(checkout.path()).status().await?.exit_ok()?;
+            fs_err::create_dir(checkout.path().join("public"))?;
+            fs_err::write(checkout.path().join("public/index.html"), &page)?;
         }
-        Ok(())
-    };
-    staged_app("release-build", (&app, repository.as_ref()), fill, async |trial| {
+        trial.review().await?;
         let saved: Value = read(&fs_err::read(trial.path("release.json"))?)?;
         let digest = saved.pointer("/deployment/applications/web/capture").and_then(Value::as_str).ok_or_else(|| format!("the saved plan names no capture: {saved}"))?.parse()?;
         let backend = saved.pointer("/deployment/backend").and_then(Value::as_str).unwrap_or_default();
@@ -507,7 +507,7 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
             running(&place).await?;
         }
         Ok(())
-    })
+    }))
     .await
 }
 
@@ -565,5 +565,47 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
         assert_eq!(trial.pooled_rows().await?, [(cluster, trial.project.name.clone())], "resumption kept the cluster and row through PgBouncer");
         Ok(())
     })
+    .await
+}
+
+// --- [NEIGHBORS]
+
+#[derive(Debug, Deserialize)]
+struct Partial {
+    released: BTreeSet<String>,
+    withheld: BTreeMap<String, BTreeSet<String>>,
+    failures: Vec<String>,
+}
+
+#[tokio::test]
+async fn an_app_whose_schema_is_refused_leaves_its_neighbor_on_the_same_server_released() -> Result<(), Box<dyn Error>> {
+    let blog = json!({
+        "id": "app:blog",
+        "source": { "image": { "reference": ServiceEngine::Traefik.image().to_string() } },
+        "resources": { "db": { "postgres": { "structure": "./sql" } } },
+        "processes": { "serve": { "entry": ENTRY } }
+    });
+    let shared = json!([{ "service": "postgres", "id": "instance:shared", "serves": ["app:web", "app:blog"] }]);
+    Box::pin(prepared("release-neighbor", (json!([blog, web()]), shared, None), async |trial| {
+        let schema = trial.author.path().join("sql");
+        fs_err::create_dir(&schema)?;
+        fs_err::write(schema.join("posts.sql"), "create table posts (id missing_type);")?;
+        let environment = trial.environment.to_string();
+        let applying = async || -> Result<Partial, Box<dyn Error>> { Ok(read(&timeout(WITHIN, trial.command(&trial.author, &["apply", "--json", &environment]).output()).await??.stdout)?) };
+        let first = applying().await?;
+        assert_eq!(first.released, BTreeSet::from(["web".to_owned()]), "{first:?}");
+        assert!(first.withheld.contains_key("app:blog/process:serve") && !first.withheld.contains_key("app:web/process:serve"), "{first:?}");
+        assert!(first.failures.iter().any(|failure| failure.contains("app:blog/database:db")), "{first:?}");
+        let web = [1, 2].map(|replica| trial.project.container_name(format_args!("app.web.serve.{replica}")));
+        let serving = trial.workloads().await?;
+        assert!(web.iter().all(|name| serving.get(name).is_some_and(|held| held.state == RUNNING)), "{serving:?}");
+
+        fs_err::write(schema.join("posts.sql"), "create table posts (id int);")?;
+        let second = applying().await?;
+        assert_eq!((second.released, second.failures), (BTreeSet::from(["blog".to_owned(), "web".to_owned()]), Vec::new()));
+        let kept = trial.workloads().await?;
+        assert!(web.iter().all(|name| kept.get(name) == serving.get(name)), "the released neighbor keeps its containers");
+        Ok(())
+    }))
     .await
 }

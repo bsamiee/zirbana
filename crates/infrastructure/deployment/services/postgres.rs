@@ -1,22 +1,20 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::{StreamExt, stream};
-use nonempty_collections::{NEVec, NonEmptyIterator};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::SecretString;
 use strum::VariantArray;
 use zirbana::errors::Site;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::postgres::{Extension, Limits, Setting};
-use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, POOLER_PORT, PORT, engine_role, image, parameters};
-use zirbana_postgres::databases::{ChangeTarget, DatabaseRefusal, ServerSpec};
+use zirbana_postgres::databases::{DatabaseRefusal, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::{DatabaseSpec, Endpoints, Server};
+use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError, Server};
 use zirbana_registry::PinnedImage;
 
 use self::queues::{QueueRequest, SCHEMA};
@@ -130,17 +128,20 @@ pub(crate) fn passwords(record: &Instance) -> BTreeMap<String, &SecretString> {
     record.shares.keys().filter_map(|role| Some((role.clone(), record.share_secret(role, Generated::Password)?))).collect()
 }
 
-pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desired: &[DatabaseRequest<'_>]) -> PlanError {
-    let refusals = refusals.nonempty_iter().map(|refusal| {
-        let (database, field, reason) = match refusal {
-            DatabaseRefusal::Connections { database, available } => (database, "limits", format!("`{instance}` leaves {available} connections to every replica of it")),
-            DatabaseRefusal::SchemaManagement { database } => (database, "structure", "the database already took another folder".to_owned()),
-            DatabaseRefusal::SchemaFile { database, path } => (database, "structure", format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())),
-        };
-        let owner = desired.iter().find(|request| request.native_name == database).map(|request| request.owner.clone());
-        Site::from(owner.unwrap_or_else(|| Segment::Instance(instance.clone()).into())).keys(&["postgres", field]).refuse(reason)
-    });
-    PlanError::Refused(refusals.collect())
+pub(crate) fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> DeploymentError {
+    let at = |field: &str| Site::from(owner.cloned().unwrap_or_else(|| Segment::Instance(instance.clone()).into())).keys(&["postgres", field]);
+    match failure {
+        PostgresError::Independent(failures) => failures.into_nonempty_iter().map(|cause| refused(cause, instance, owner)).collect::<NEVec<_>>().into(),
+        PostgresError::Database(DatabaseRefusal::Connections { available, .. }) => at("limits").refuse(format!("`{instance}` leaves {available} connections to every replica of it")).into(),
+        PostgresError::Database(DatabaseRefusal::SchemaManagement { .. }) => at("structure").refuse("the database already took another folder").into(),
+        PostgresError::Database(DatabaseRefusal::SchemaFile { path, .. }) =>
+            at("structure").refuse(format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())).into(),
+        failure => failure.into(),
+    }
+}
+
+pub(crate) fn owner<'request>(desired: &[DatabaseRequest<'request>], database: &str) -> Option<&'request Address> {
+    desired.iter().find(|request| request.native_name == database).map(|request| request.owner)
 }
 
 // --- [RECONCILIATION]
@@ -150,32 +151,29 @@ pub(super) async fn reconcile(
     desired: &[DatabaseRequest<'_>],
     draining: &BTreeSet<String>,
     before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-) -> Result<(BTreeSet<String>, Vec<(Option<String>, DeploymentError)>), DeploymentError> {
+    settled: impl AsyncFn(&str, Result<(), DeploymentError>),
+) -> Result<Vec<DeploymentError>, DeploymentError> {
     let ServiceTarget { stored, .. } = target;
     let server = target.postgres()?;
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let (recorded, logins) = (recorded_roles(desired, stored.instance), queues::logins(desired));
     let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &recorded };
-    let observed = match server.observe(&spec, &passwords(stored.instance)).await {
-        Ok(observed) => observed,
-        Err(failures) => return Ok((BTreeSet::new(), vec![(None, failures.into())])),
-    };
-    let (work, unread) = queues::review(&server, (desired, &recorded), stored.instance, &observed, draining).await;
+    let (observed, unread) = server.observe(&spec, &passwords(stored.instance)).await?;
+    let (work, unreviewed) = queues::review(&server, (desired, &recorded), stored.instance, &observed, draining).await;
     let logins = logins.iter().cloned().chain(queues::retained_logins(&work, &observed)).collect::<Vec<_>>();
     let spec = ServerSpec { logins: &logins, ..spec };
-    let (plan, failed) = match server.plan(&spec, &observed).await {
-        Ok(planned) => planned,
-        Err(refusals) => return Ok((BTreeSet::new(), vec![(None, refused(&refusals, stored.name, desired).into())])),
-    };
-    let plan = plan.without(&spec, |database| unread.contains_key(database));
+    let (plan, failed) = server.plan(&spec, &observed, unread).await;
+    let failed = failed.into_iter().map(|(database, failure)| (refused(failure, stored.name, owner(desired, &database)), database)).map(|(failure, database)| (database, failure));
+    let failed = unreviewed.into_iter().map(|(database, failure)| (database.to_owned(), failure)).chain(failed).collect::<BTreeMap<_, _>>();
+    let plan = plan.without(&spec, |database| failed.contains_key(database));
     before(&plan.created()).await?;
-    let queues = async |is_ready: &(dyn Fn(ChangeTarget<'_>) -> bool + Sync)| {
-        let ready = work.iter().filter(|(database, _)| !failed.contains_key(**database) && is_ready(ChangeTarget::Database(database)));
-        let applying = stream::iter(ready).map(async |(&database, queued)| Some((Some(database.to_owned()), queues::apply(&server, database, queued, is_ready).await.err()?)));
-        applying.buffered(server.concurrency.get()).filter_map(core::future::ready).collect::<Vec<_>>().await
+    let ready = desired.iter().map(|request| request.native_name).chain(work.keys().copied()).filter(|database| !failed.contains_key(*database)).collect::<BTreeSet<_>>();
+    for (database, failure) in failed {
+        settled(&database, Err(failure)).await;
+    }
+    let queues = async |database: &str, is_ready: &(dyn Fn(&str) -> bool + Sync)| match work.get(database) {
+        Some(queued) => queues::apply(&server, database, queued, is_ready).await,
+        None => Ok(()),
     };
-    let (created, unapplied) = server.apply(&plan, &|role| stored.instance.share_secret(role, Generated::Password), queues).await;
-    let failed = failed.into_iter().map(|(database, error)| (Some(database), error.into()));
-    let unread = unread.into_iter().map(|(database, error)| (Some(database.to_owned()), error));
-    Ok((created, failed.chain(unread).chain(unapplied).collect()))
+    Ok(server.apply(&plan, &ready, &|role| stored.instance.share_secret(role, Generated::Password), queues, settled).await)
 }

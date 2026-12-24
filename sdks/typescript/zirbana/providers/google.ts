@@ -75,7 +75,7 @@ function vpc(...stated: unknown[]): unknown {
 }
 
 /**
- * Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable.
+ * Existing Google Cloud Storage bucket.
  *
  * @param bucket Provider-assigned bucket name.
  */

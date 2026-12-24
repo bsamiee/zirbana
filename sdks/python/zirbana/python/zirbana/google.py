@@ -77,7 +77,7 @@ def vpc(project: str, /, *, credential: str | None = None) -> zirbana.NetworkPro
     return cast(zirbana.NetworkProviderGoogleVpc, zirbana._values.build({"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc","arguments":["project"]}, {"project": project, "credential": credential}))
 
 def storage(bucket: str, /, *, credential: str | None = None) -> zirbana.StoreGoogleStorage:
-    """Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable.
+    """Existing Google Cloud Storage bucket.
 
     Args:
         bucket: Provider-assigned bucket name.

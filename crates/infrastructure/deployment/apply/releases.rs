@@ -190,7 +190,9 @@ impl<'run> Deploying<'run> {
 
     pub(super) async fn publish(&self, owner: &Address) -> Result<(), DeploymentError> {
         let (ingress, revision) = (self.entrance()?, self.release.identity.revision);
-        self.reconciled(&owner.child(Segment::Ingress))?;
+        let unrestored =
+            self.host(ingress.gateway.owner.name())?.unrestored.lock().unwrap_or_else(PoisonError::into_inner).extract_if(.., |(held, _)| held.parent().as_ref() == Some(owner)).collect::<Vec<_>>();
+        DeploymentError::all(unrestored.into_iter().map(|(_, error)| error))?;
         let Some(routes) = routed(self.placement).remove(owner) else { return ingress.withdraw(owner, (self.claim, revision)).await };
         let backends = match owner.segments() {
             [Segment::App(name)] => {
@@ -223,6 +225,7 @@ impl<'run> Deploying<'run> {
     }
 
     async fn commit_app(&self, id: &Id<{ Kind::App }>, launched: &[(Name, Launch)]) -> Result<(), DeploymentError> {
+        self.claim.require_current().await?;
         let revision = self.release.identity.revision;
         if let Some(ingress) = self.ingress.get() {
             ingress.gateway.commit(&id.into(), (self.claim, revision)).await?;

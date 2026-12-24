@@ -1119,11 +1119,11 @@ StoreBackblazeB2 = TypedDict("StoreBackblazeB2", {"backblaze.b2": _StoreBackblaz
 
 type _StoreGoogleStorageGoogleStorage = AccountBucket
 StoreGoogleStorage = TypedDict("StoreGoogleStorage", {"google.storage": _StoreGoogleStorageGoogleStorage})
-"""Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable."""
+"""Existing Google Cloud Storage bucket."""
 
 type _StoreAzureBlobAzureBlob = azure.Blob
 StoreAzureBlob = TypedDict("StoreAzureBlob", {"azure.blob": _StoreAzureBlobAzureBlob})
-"""Existing Azure Blob Storage container for remote state. State and backups on it are unavailable."""
+"""Existing Azure Blob Storage container."""
 
 class StoreS3Compatible(TypedDict):
     """Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`."""
@@ -1131,7 +1131,7 @@ class StoreS3Compatible(TypedDict):
     s3Compatible: S3Compatible
 
 class StorePostgresStore(TypedDict):
-    """Existing PostgreSQL database for remote state. State on it is unavailable."""
+    """Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`."""
 
     postgresStore: PostgresStore
 
@@ -1743,7 +1743,7 @@ def s3_compatible(bucket: str, /, *, credential: str | None = None, endpoint: st
     return cast(StoreS3Compatible, zirbana._values.build({"builder":"s3Compatible","kind":"Store","tag":"s3Compatible","arguments":["bucket"]}, {"bucket": bucket, "credential": credential, "endpoint": endpoint, "region": region}))
 
 def postgres_store(url: DatabaseUrl, /, *, credential: str | None = None) -> StorePostgresStore:
-    """Existing PostgreSQL database for remote state. State on it is unavailable.
+    """Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.
 
     Args:
         credential: Credential variable prefix for the login's password.

@@ -1,14 +1,14 @@
 use core::fmt;
-use std::collections::HashMap;
 
-use aws_sdk_s3::primitives::DateTime;
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_path_to_error::Track;
 use uuid::Uuid;
+use zirbana_object_storage::transfers::DownloadedObject;
 
 use crate::errors::RepositoryError;
+use crate::stores::Object;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -56,20 +56,12 @@ impl Subject {
 }
 
 impl Archive {
-    pub(crate) fn new(subject: &Subject, id: Uuid, modified: Option<&DateTime>, bytes: Option<i64>) -> Result<Self, RepositoryError> {
-        modified
-            .and_then(timestamp)
-            .zip(bytes.and_then(|bytes| u64::try_from(bytes).ok()))
-            .map(|(stored, bytes)| Self { subject: subject.clone(), id, stored, bytes })
-            .ok_or_else(|| RepositoryError::Missing { subject: subject.clone(), id })
-    }
+    pub(crate) const fn new(subject: Subject, id: Uuid, object: &Object) -> Self { Self { subject, id, stored: object.stored, bytes: object.bytes } }
 }
 
-pub(crate) fn timestamp(date: &DateTime) -> Option<Timestamp> { Timestamp::new(date.secs(), date.subsec_nanos().cast_signed()).ok() }
-
 impl ArchiveFormat {
-    pub(crate) fn decode<M: DeserializeOwned>(&self, key: &str, content_type: Option<&str>, fields: Option<&HashMap<String, String>>) -> Result<Option<(M, String)>, RepositoryError> {
-        let stated = fields.filter(|_| content_type == Some(self.content_type)).and_then(|fields| fields.get(self.metadata_name).zip(fields.get(DIGEST)));
+    pub(crate) fn decode<M: DeserializeOwned>(&self, key: &str, DownloadedObject { content_type, metadata }: &DownloadedObject) -> Result<Option<(M, String)>, RepositoryError> {
+        let stated = metadata.get(self.metadata_name).zip(metadata.get(DIGEST)).filter(|_| content_type.as_deref() == Some(self.content_type));
         let Some((text, digest)) = stated else { return Ok(None) };
         let failed = |source| RepositoryError::Metadata { key: key.to_owned(), source };
         let mut json = serde_json::Deserializer::from_str(text);
