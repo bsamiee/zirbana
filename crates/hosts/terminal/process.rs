@@ -1,4 +1,3 @@
-use core::fmt;
 use core::future::poll_fn;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, ready};
@@ -74,6 +73,8 @@ pub struct CommandError {
 // --- [PROCESSES]
 
 #[must_use]
+#[derive(derive_more::Debug)]
+#[debug("Process({command})")]
 pub struct Process<Error> {
     command: Arc<str>,
     input: Option<Pin<Box<dyn AsyncWrite + Send + Sync>>>,
@@ -82,10 +83,6 @@ pub struct Process<Error> {
     ended: Option<Result<(ExitStatus, Capture), Error>>,
     refused: Arc<dyn Fn(CommandError) -> Error + Send + Sync>,
     checked: bool,
-}
-
-impl<Error> fmt::Debug for Process<Error> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Process").field("command", &self.command).finish_non_exhaustive() }
 }
 
 impl<Error> Unpin for Process<Error> {}

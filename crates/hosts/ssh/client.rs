@@ -1,4 +1,3 @@
-use core::fmt;
 use core::future::ready;
 use core::mem::DropGuard;
 use core::num::NonZero;
@@ -45,15 +44,9 @@ impl ClientConfig {
     pub const fn new(host: Arc<str>, port: NonZero<u16>, user: Arc<str>, auth: Auth, host_keys: HostKeyPolicy) -> Self { Self { host, port, user, auth, host_keys, .. } }
 }
 
-#[derive(Clone)]
+#[derive(Clone, derive_more::Debug)]
+#[debug("Client({}@{}:{})", _0.options.user, _0.options.host, _0.options.port)]
 pub struct Client(pub(crate) Arc<Inner>);
-
-impl fmt::Debug for Client {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ClientConfig { host, port, user, .. } = &self.0.options;
-        f.debug_struct("Client").field("host", host).field("port", port).field("user", user).finish_non_exhaustive()
-    }
-}
 
 impl Client {
     pub async fn open(options: ClientConfig) -> Result<Self, SshError> { Self::establish(options, None::<TcpStream>).await }
