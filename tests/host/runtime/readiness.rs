@@ -229,6 +229,11 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     Fixture::Listener { after_failure: false, command: r"exec nc -lk -p 9005 -e printf 'HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'" },
     Expected::Refused { command: "curl", argument: ":9005/health", status: 22 }
 )]
+#[case::http_holds(
+    "ready-http-holds", r#"{"http":":9007/health","within":"4s"}"#,
+    Fixture::Listener { after_failure: false, command: "exec nc -lk -p 9007 -e sleep 60" },
+    Expected::Refused { command: "curl", argument: ":9007/health", status: 28 }
+)]
 #[case::probed_stopped_first("ready-probed-stopped", r#"{"tcp":80,"within":"10s"}"#, Fixture::Exits, Expected::Exited { command: "/whoami", status: 2 })]
 #[case::probed_restarts("ready-probed-restarts", r#"{"tcp":9010,"within":"20s"}"#, Fixture::RestartsOnProbe, Expected::Ready)]
 #[case::probed_exits("ready-probed-exits", r#"{"tcp":9009,"within":"10s"}"#, Fixture::StopsOnProbe, Expected::Exited { command: "sh", status: 37 })]
