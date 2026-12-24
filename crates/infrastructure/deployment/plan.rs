@@ -37,6 +37,7 @@ use crate::application::image::Builds;
 use crate::apply::graph::{Planning, Proposed};
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run, SYSTEM};
+use crate::inventory::holdings::Surveying;
 use crate::inventory::{Reached, Stays, inventory, unread};
 use crate::network::Topology;
 use crate::operator::Operator;
@@ -314,6 +315,13 @@ async fn observe<'project>(
     inventory.standing.extend(named.machines.iter().filter(held).map(|machine| Address::from(&machine.id)));
     inventory.standing.extend(crate::ingress::edge::tunnels(named).into_keys());
     if let Some(state) = &state {
+        let managed = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
+            Hosting::Provider(zirbana::hosting::HostedService::DigitaloceanPostgres(provider)) => Some((instance.address(), provider)),
+            _ => None,
+        });
+        let (holdings, conflicts) = Box::pin(Surveying { named, accounts, topology, state, databases: managed.collect() }.read(bound)).await;
+        inventory.holdings = holdings;
+        inventory.failures.extend(conflicts);
         let is_held = |found: &Observation<Zone>, zone: &Recorded| found.identity == zone.identity && found.owning_request().is_none_or(|owner| Some(owner) == zone.owner);
         for (address, _, origin) in crate::ingress::dns::adopted(named) {
             let recorded = inventory.settle(address.clone(), state.acquired(&address, origin)).flatten();

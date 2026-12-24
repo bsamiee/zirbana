@@ -39,6 +39,9 @@ Named apply runs on that graph. Every order to a supplier is recorded at the add
 
 `up`, `exec` and local apply use the same [change builder](../crates/infrastructure/deployment/changes.rs), service, database, task and process steps, and executor as named apply. This computer is `machine:local`. One claimed store per checkout holds its folder, Docker daemon, ports, credentials and records. The claim ends with its process. A second session of a checkout waits for the first to finish starting and then shares what runs.
 
+- Record an object the definition only reads without an owner. No path changes or removes it
+- List what an account holds in the plan before a first adoption there, and refuse an object with another owner
+- Keep a protected object and the data of an app that is gone until the team releases or names it
 - Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
 - Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible
 - Recheck the claim before another mutation. A claim cannot cancel a request already accepted by a supplier

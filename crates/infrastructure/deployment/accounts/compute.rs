@@ -9,6 +9,7 @@ use zirbana_accounts::{Location, Provider, Resource, Supplier, aws, azure, digit
 use zirbana_compute::addresses::Address;
 use zirbana_compute::disks::{Attachment, Disk, Snapshot};
 use zirbana_compute::images;
+use zirbana_compute::inventory::Compute;
 use zirbana_compute::machines::{self, DiskDisposition, DiskRetention, Launch, Machine, Size, hostinger};
 use zirbana_compute::offers::{Catalog, Offer};
 use zirbana_compute::quotas::{Quota, Reservation};
@@ -105,7 +106,7 @@ impl ComputeAccount {
         }
     }
 
-    const fn catalog(&self) -> &dyn Catalog {
+    pub(crate) const fn stock(&self) -> &dyn Compute {
         match self {
             Self::Aws(scope) => &**scope,
             Self::Azure(scope) => scope,
@@ -149,7 +150,7 @@ impl Accounts {
     pub(crate) async fn offering(&self, capacity: &Capacity, at: Timestamp) -> Result<Option<Offering>, AccountError> {
         let Some(size) = size(capacity) else { return Ok(None) };
         let account = self.compute(capacity, None).await?;
-        let catalog = account.catalog();
+        let catalog: &dyn Catalog = account.stock();
         let (offer, quotas, reservations) = tokio::join!(catalog.offer(&size, at), catalog.quotas(&size, at), catalog.reservations(&size, at));
         let unread = |subject: &str, error: &zirbana_accounts::ProviderError| format!("{subject} could not be read: {error}");
         let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.unwrap_or_else(|error| vec![Err(error)]).into_iter().partition_result();

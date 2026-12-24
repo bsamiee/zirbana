@@ -12,8 +12,6 @@ Compare what a plan can only assume today. A review states a schema by its diges
 
 State and concurrency. Previews, backups, daemon restarts and `state repair` without a machine still claim a whole environment. Claim what they write and read, as `apply` does.
 
-Ownership. Call `survey` of `cloud/compute` and `databases/managed-databases` from `deployment/inventory`, so the plan shows what an account holds, with owners, managed fields and conflicts, before adoption.
-
 ## [02]-[OPERABLE_RELEASES]
 
 These changes use the operation and recovery contracts above. Work on isolated client libraries and native operations can proceed in parallel.

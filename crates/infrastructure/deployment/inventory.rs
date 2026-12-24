@@ -56,6 +56,8 @@ pub struct Inventory {
     pub connectivity: BTreeMap<Name, crate::network::Network>,
     pub platforms: BTreeMap<String, Vec<Arch>>,
     pub zones: Vec<Observation<zirbana_dns::zones::Zone>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub holdings: Vec<holdings::Holdings>,
     pub overlay: Option<String>,
     pub peers: Vec<Observation<Peer>>,
     #[serde_as(as = "Option<ErrorReport>")]
@@ -202,6 +204,7 @@ impl fmt::Display for Inventory {
             observed.and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.id.name()))
         })?;
         self.zones.iter().try_for_each(|zone| writeln!(f, "zone {}", zone.observed))?;
+        self.holdings.iter().try_for_each(|held| write!(f, "{held}"))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
         self.peers.iter().try_for_each(|peer| {
             let connected = peer.observed.connected.map_or("unknown", |value| if value { "connected" } else { "disconnected" });
@@ -450,5 +453,6 @@ impl Inventory {
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 pub(crate) mod demand;
+pub mod holdings;
 pub mod rollout;
 pub mod ssh;

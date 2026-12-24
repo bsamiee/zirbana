@@ -14,7 +14,7 @@ use uuid::Uuid;
 use zirbana_accounts::Refusal;
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 use zirbana_accounts::Submission;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Resource, Standing, Supplier};
+use zirbana_accounts::{Discovery, Fixed, Lookup, Observation, Operation, Provider, ProviderError, Resource, Standing, Supplier};
 
 use crate::changes::{Capabilities, Record, RecordChange};
 use crate::delegation::{delegation, name_servers, resolver};
@@ -59,10 +59,10 @@ pub struct Zone {
 }
 
 impl Resource for Zone {
-    type Change<'input> = ();
+    type Change<'input> = Fixed;
     type Request<'input> = &'input str;
 
-    fn compare(_: &Observation<Self>, (): &(), _: Provider) -> Standing { Standing::Settled }
+    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider) -> Standing { Standing::Settled }
 }
 
 impl Zone {

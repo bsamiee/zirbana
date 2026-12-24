@@ -17,8 +17,9 @@ use zirbana_placement::placement::Placement;
 use zirbana_placement::postgres::installation;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
 use zirbana_postgres::configuration::SettingChanges;
+use zirbana_postgres::databases::{Acquisition, DatabaseRefusal};
 use zirbana_postgres::extensions::ExtensionChange;
-use zirbana_postgres::{Endpoints, Server, ServerSpec};
+use zirbana_postgres::{Endpoints, PostgresError, Server, ServerSpec};
 
 use super::{Inventory, Reached};
 use crate::containers::pinned;
@@ -155,6 +156,9 @@ impl Machine<'_> {
         let proposed = answer(proposed.transpose(), &mut failures).flatten();
         let (extensions, outdated) = proposed
             .map(|(live, unread)| {
+                let stated =
+                    databases.iter().filter(|request| request.acquisition != Acquisition::Create && !(live.databases.contains_key(request.native_name) || unread.contains_key(request.native_name)));
+                failures.extend(stated.map(|request| DeploymentError::from(PostgresError::from(DatabaseRefusal::Absent { database: request.native_name.to_owned() })).at(request.owner.clone())));
                 failures.extend(unread.into_values().map(DeploymentError::from));
                 (live.extension_changes, live.databases.into_iter().filter_map(|(name, held)| Some((name, held.outdated_collation?))).collect())
             })

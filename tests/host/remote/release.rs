@@ -830,13 +830,17 @@ async fn a_rename_keeps_the_database_the_routes_and_the_releases_of_an_app(#[cas
 
         let returned = run(&["rollback", "--apply", "--json", &environment]).await;
         let word = match returned {
-            Ok(report) => read::<Partial>(&report)?.failures.is_empty().then_some("first"),
-            Err(refused) => refused.to_string().contains("app:shop/database:db was renamed or removed after that release").then_some("other"),
+            Ok(report) => {
+                assert_eq!(read::<Partial>(&report)?.failures, Vec::<String>::new(), "a rollback finishes or is refused");
+                "first"
+            }
+            Err(refused) if refused.to_string().contains("app:shop/database:db was renamed or removed after that release") => "other",
+            Err(refused) => return Err(refused),
         };
         let expected = if key == "db" { "first" } else { "other" };
         assert_eq!(
             (word, served().await.as_deref(), services(&running().await?)),
-            (Some(expected), Some(expected), services(&first)),
+            (expected, Some(expected), services(&first)),
             "a release from before the rename returns with its database, or not at all"
         );
         Ok(())

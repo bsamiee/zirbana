@@ -408,25 +408,29 @@ async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decisio
 async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() -> Result<(), Box<dyn Error>> {
     let studio = Studio::new()?;
     let declaring = |disk: Option<Value>| Studio::declaring(&studio.host.home, disk.as_ref());
-    let held = |owner: Option<Uuid>| {
+    let shown = |owner: Option<Uuid>| {
         let config = owner.map_or_else(|| json!({"size": "20GiB"}), |owner| json!({"size": "20GiB", "user.owning-request": owner}));
         Reply::Found(json!({"name": "ledger", "content_type": "block", "config": config, "created_at": CREATED, "description": ""}))
     };
     let owner = async || -> Result<Option<Uuid>, Box<dyn Error>> { Ok(studio.state().await?.held(&studio.disk)?.ok_or("the disk is not recorded")?.owner) };
     let elsewhere = Uuid::from_u128(7);
-    studio.peer().volume = held(Some(elsewhere));
+    studio.peer().volume = shown(Some(elsewhere));
 
-    let refused = studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await;
-    assert_matches!(refusal(refused, &studio.disk)?, DeploymentError::Account(AccountError::Provider(_)), "a disk another project owns is not taken over");
+    let refused = studio.apply(&declaring(Some(json!({"adopt": "fast/ledger", "size": "30GiB"})))?).await?;
+    let plan = refused.plan.to_string();
+    let held = format!("disk fast/ledger (ledger) belongs to another project through request {elsewhere}, owner conflicts: it has another owner, bytes changes");
+    assert!(plan.contains(&held) && plan.contains("disk fields an owner manages: attached, bytes"), "the plan shows what the account holds before adoption: {plan}");
+    assert_matches!(refusal(Ok(refused), &studio.disk)?, DeploymentError::Reported(_), "a disk another project owns is not taken over");
+    assert_eq!(studio.peer().writes, [], "a refused adoption sends nothing");
     let read = declaring(Some(json!({"existing": "fast/ledger"})))?;
     drop(studio.apply(&read).await?);
     assert_eq!((owner().await?, studio.peer().writes.len()), (None, 0), "reading records the disk of another owner and changes nothing");
 
-    studio.peer().volume = held(None);
+    studio.peer().volume = shown(None);
     unconfirmed(studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await, &studio.disk)?;
     let request = studio.recorded().await?;
     assert_matches!(studio.peer().writes.as_slice(), [(Method::PUT, at, _)] if at == format!("{VOLUMES}/ledger?project=studio").as_str());
-    studio.peer().volume = held(Some(request.id));
+    studio.peer().volume = shown(Some(request.id));
     drop(studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await?);
     assert_eq!((owner().await?, studio.peer().writes.len()), (Some(request.id), 1), "adoption marks the disk once");
 

@@ -50,4 +50,4 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 
 ## [04]-[SEAWEEDFS]
 
-Feature `seaweedfs` declares buckets with a user and access key each on a SeaweedFS server. `Server::observe` reads them, `Tenant::plan` compares one with its `BucketSpec` and `Server::apply` runs the changes. `append_only` also removes delete access from the user.
+Feature `seaweedfs` declares buckets with a user and access key each on a SeaweedFS server. `Server::observe` reads them, `Tenant::plan` compares one with its `BucketSpec` and `Server::apply` runs the changes. A `Tenancy` names the user and the bucket, which can differ. A `Grant` with `is_read` gives the user its key and policy, and leaves the settings of the bucket alone. `append_only` also removes delete access from the user.

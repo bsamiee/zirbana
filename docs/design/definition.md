@@ -68,6 +68,8 @@ Data outlasts the last app that uses it. Removing a database, key-value store or
 
 `adopt` marks the object with its request where the supplier has a mark, then applies the declaration. An object another project marked is refused. `destroy` keeps an adopted object until `--delete` names it. A declaration that moves to another native ID is refused while the first object is recorded.
 
+Before a first `existing` or `adopt` in an account, the plan lists what that account holds in the location. Each object is printed with its owner, the fields an owner manages and each field of the declaration that would change or conflict. Machines, disks, snapshots, images, addresses, networks, subnets, DNS zones and managed servers are listed. A later plan reads the declared objects alone.
+
 In an `override`, the native ID is the name of a database or bucket on the server that serves the app. `existing` gives the app its own login with access to the tables that exist at each apply. Its schema, extensions and settings stay as they are, and queues need `adopt`. `adopt` takes over a database with its tables, applies the declared schema to it and gives the login of the same name a new password.
 
 Names follow the shared model's DNS label grammar. App keys follow the environment variable rules of every generated language, and readers spell a key that a language reserves as `class_`, `r#type` or `self_`. Checks include keys that become the same variable or property.

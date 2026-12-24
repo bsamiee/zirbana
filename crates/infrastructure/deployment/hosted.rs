@@ -20,7 +20,7 @@ use zirbana::names::Name;
 use zirbana::provider::digitalocean::Postgres;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{Lookup, Observation, Recorded, Scope, Supplier};
+use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
 use zirbana_managed_databases::offers::Offer;
 use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
@@ -57,7 +57,7 @@ pub(crate) struct Configuration {
 }
 
 impl Configuration {
-    fn capacity(&self) -> Capacity { Capacity { size: self.provider.size.clone(), nodes: NonZero::<u32>::MIN, storage_bytes: None } }
+    fn capacity(&self) -> Capacity { capacity(&self.provider) }
 
     fn runs(&self, server: &Observation<Server>) -> bool { server.observed.runs(&Engine::Postgres, Some(&self.major.to_string())) }
 
@@ -308,6 +308,13 @@ pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed:
 pub(crate) fn origin<'named>(named: &'named Environment, declared: Option<&Id<{ Kind::Instance }>>) -> &'named Origin {
     named.instances.iter().find(|instance| Some(&instance.id) == declared).map_or(const { &Origin::Create }, |instance| &instance.origin)
 }
+
+pub(crate) async fn survey(accounts: &Accounts, name: &Name, (provider, id): (&Postgres, &str), records: &Records) -> Result<Survey<Server>, DeploymentError> {
+    let (team, capacity) = (accounts.database_account(name.as_ref(), provider)?, capacity(provider));
+    Ok((&team as &dyn Supplier<Server>).survey(records, &[Declaration { id, changes: vec![servers::Change::Resize(&capacity)] }]).await)
+}
+
+fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.clone(), nodes: NonZero::<u32>::MIN, storage_bytes: None } }
 
 pub(crate) async fn stated_major(instance: &Instance<InstancePlacement<impl Sized>>, origin: &Origin, accounts: &Accounts) -> Result<Option<NonZero<u16>>, DeploymentError> {
     let Some((Hosting::Provider(HostedService::DigitaloceanPostgres(provider)), id)) = Some(&instance.placed.hosting).zip(origin.id()).filter(|_| instance.placed.major.is_none()) else {
