@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{Client, PROVIDER};
 use crate::errors::ProviderError;
-use crate::http::parse;
+use crate::http::{parse, retry_after};
 use crate::provider::{Operation, Progress};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -37,7 +37,7 @@ pub(super) fn started(method: Method, request: &Url, response: &RawResponse) -> 
         let mut url = request.join(link).map_err(ProviderError::sdk(PROVIDER, "address the Azure operation"))?;
         (url.origin() == request.origin() && url.username().is_empty() && url.password().is_none())
             .then_some(())
-            .ok_or_else(|| ProviderError::configuration(PROVIDER, &url, "the monitor URL is outside the Resource Manager endpoint"))?;
+            .ok_or_else(|| PROVIDER.refuse(&url, "the monitor URL is outside the Resource Manager endpoint"))?;
         let version = |address: &Url| address.query_pairs().find_map(|(name, version)| name.eq_ignore_ascii_case("api-version").then(|| version.into_owned()));
         if let (None, Some(version)) = (version(&url), version(request)) {
             url.query_pairs_mut().append_pair("api-version", &version);
@@ -47,7 +47,7 @@ pub(super) fn started(method: Method, request: &Url, response: &RawResponse) -> 
     match method {
         Method::Put | Method::Patch => {
             let state = state(response, Monitor::Resource, request)?;
-            Ok((state.as_ref().is_some_and(is_pending) || response.status() == StatusCode::Accepted).then(|| followed(Monitor::Resource, request.clone())))
+            Ok((state.is_some_and(|(state, _)| is_pending(&state)) || response.status() == StatusCode::Accepted).then(|| followed(Monitor::Resource, request.clone())))
         }
         _ if response.status() == StatusCode::Accepted => Err(ProviderError::sdk(PROVIDER, "read the Azure operation")(format!("{request} named no operation to follow"))),
         _ => Ok(None),
@@ -66,10 +66,12 @@ impl Client {
         let (monitor, link) = operation.receipt::<(Monitor, String)>(PROVIDER)?;
         let url = Url::parse(&link).map_err(ProviderError::sdk(PROVIDER, "address the Azure operation"))?;
         let response = self.send(Request::new(url.clone(), Method::Get)).await?;
+        let pending = Progress::Pending { after: retry_after(|name| response.headers().get_optional_str(&HeaderName::from_static(name))) };
         match (state(&response, monitor, &url)?, response.status(), monitor) {
-            (Some(PollerStatus::Succeeded), ..) | (_, StatusCode::NoContent, _) => Ok(Progress::Finished),
-            (Some(state), ..) if is_pending(&state) => Ok(Progress::Pending),
-            (None, StatusCode::Accepted, _) => Ok(Progress::Pending),
+            (Some((PollerStatus::Succeeded, _)), ..) | (_, StatusCode::NoContent, _) => Ok(Progress::Finished),
+            (Some((PollerStatus::Failed | PollerStatus::Canceled, reason)), ..) => Ok(Progress::Failed { reason }),
+            (Some((state, _)), ..) if is_pending(&state) => Ok(pending),
+            (None, StatusCode::Accepted, _) => Ok(pending),
             (None, _, Monitor::Location) => Ok(Progress::Finished),
             (None, _, Monitor::Resource) if !response.body().is_empty() => Ok(Progress::Finished),
             (state, ..) => Err(ProviderError::sdk(PROVIDER, "read the Azure operation")(format!("the state of {url} is {state:?}"))),
@@ -77,17 +79,12 @@ impl Client {
     }
 }
 
-fn state(response: &RawResponse, monitor: Monitor, url: &Url) -> Result<Option<PollerStatus>, ProviderError> {
+fn state(response: &RawResponse, monitor: Monitor, url: &Url) -> Result<Option<(PollerStatus, String)>, ProviderError> {
     let body = response.body().as_ref();
-    let failed = ProviderError::sdk(PROVIDER, "read the Azure operation");
     let report = (!body.is_empty()).then(|| parse::<Value>(body)).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the Azure operation"))?.unwrap_or_default();
-    let status = report.pointer(monitor.state()).filter(|status| !status.is_null());
-    let status = status.map(|status| status.as_str().ok_or_else(|| failed(format!("{url} returned an unreadable status: {status}")))).transpose()?;
-    match status.filter(|status| !status.is_empty()).map(PollerStatus::from) {
-        Some(status @ (PollerStatus::Failed | PollerStatus::Canceled)) =>
-            Err(ProviderError::sdk(PROVIDER, "complete the Azure operation")(format!("{url} ended with {status:?}: {}", report.get("error").unwrap_or(&Value::Null)))),
-        status => Ok(status),
-    }
+    let unreadable = |stated: &Value| ProviderError::sdk(PROVIDER, "read the Azure operation")(format!("{url} returned an unreadable status: {stated}"));
+    let stated = report.pointer(monitor.state()).filter(|stated| !stated.is_null()).map(|stated| stated.as_str().ok_or_else(|| unreadable(stated))).transpose()?;
+    Ok(stated.filter(|stated| !stated.is_empty()).map(|stated| (PollerStatus::from(stated), format!("it ended as {stated}: {}", report.get("error").unwrap_or(&Value::Null)))))
 }
 
 #[must_use]

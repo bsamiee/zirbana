@@ -1,40 +1,78 @@
 # [PROVIDER_ACCOUNTS]
 
-`zirbana-accounts` opens authenticated clients of cloud and hosting providers from credentials given as values. It reads no configuration file of its own, reports each failure with its request, status and provider code, and tells a rejected change from one whose outcome is unknown.
+`zirbana-accounts` opens authenticated clients of cloud and hosting providers, and states one contract for every resource they hold. A capability package supplies the native calls of a machine, a disk or a database server. A caller then discovers, reads, adopts, changes and removes each of them in the same way.
 
-Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list and `google-compute` follows Compute Engine operations. No feature is on by default.
+Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list, `aws-regions` covers every enabled region of an AWS account, `google-compute` follows Compute Engine operations and `google-sql` follows Cloud SQL operations. No feature is on by default.
 
 ## [01]-[USE]
 
 ```toml
 [dependencies]
+futures = "0.3"
+uuid = { version = "1", features = ["v4"] }
 zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
+zirbana-compute = { version = "0.0.0", features = ["digitalocean"] }
 ```
 
-```rust
-use zirbana_accounts::ProviderError;
-use zirbana_accounts::digitalocean::Client;
+List the disks of a team and take over one of them.
 
-pub async fn team(token: &str) -> Result<Option<String>, ProviderError> {
-    let account = Client::connect(token)?.account().await?;
-    Ok(account.team().map(str::to_owned))
+```rust
+use futures::TryStreamExt;
+use uuid::Uuid;
+use zirbana_accounts::digitalocean::{Client, Team};
+use zirbana_accounts::{ProviderError, Recorded, Submission, Supplier};
+use zirbana_compute::disks::Disk;
+
+pub async fn adopt(token: &str, name: &str, owner: Uuid) -> Result<Option<Submission>, ProviderError> {
+    let team = Team::new(Client::connect(token)?, None);
+    let disks: &dyn Supplier<Disk> = &team;
+    let found = disks.discover().try_filter(|disk| std::future::ready(disk.name.as_deref() == Some(name))).try_next().await?;
+    match found {
+        Some(disk) => disks.adopt(&Recorded { identity: disk.identity, owner: Some(owner) }).await.map(Some),
+        None => Ok(None),
+    }
 }
 ```
 
 ## [02]-[ACCOUNTS]
 
-- `aws::connect` takes an access key and region, or uses the SDK's credential chain. It returns the configuration every AWS SDK client accepts
-- `azure::Client` accepts an access token, a client secret, a workload identity or an ambient credential
-- `azure::Credential::WorkloadIdentity` takes the tenant ID, client ID and projected token file path
+Each scope joins an account to the region and zone a caller selected. Without a region it covers the whole account.
+
+| [INDEX] | [SCOPE]               | [CREDENTIAL]                                                                               |
+| :-----: | :-------------------- | :----------------------------------------------------------------------------------------- |
+|  [01]   | `aws::Account`        | `aws::Credential`: access key, web identity, assumed role or the SDK's own chain           |
+|  [02]   | `azure::Subscription` | `azure::Credential`: access token, client secret, workload identity or an ambient one      |
+|  [03]   | `google::Project`     | `google::Credential`: service account, external account or application default credentials |
+|  [04]   | `digitalocean::Team`  | API token                                                                                  |
+|  [05]   | `incus::Project`      | Unix socket or client certificate                                                          |
+
 - `azure::Client::connect` takes an authority host or reads `AZURE_AUTHORITY_HOST` and uses its Resource Manager endpoint and token scope
-- `google::Client` takes a service account, an external account or application default credentials
 - `google::Client::open` builds a Google Cloud SDK client once and shares it, and `cached` shares any other value
-- `cloudflare::Client`, `digitalocean::Client` and `hostinger::Client` take an API token
-- `incus::Client` connects over a Unix socket or over HTTPS with a client certificate
+- `cloudflare::Client` and `hostinger::Client` take an API token
 - `http::Client` sends JSON requests to any other API with the same retries and errors. `http::pages` follows its pages and refuses a repeated one
 
-## [03]-[OUTCOMES]
+## [03]-[RESOURCES]
 
-`ProviderError::rejected` is true when the provider refused a change or never received it. It is false when a change may have taken effect, and the resource should be read before the change is sent again.
+`Supplier<T>` is what a provider implements for one kind of resource. The operations below are methods of `dyn Supplier<T>`, so their rules hold for every provider.
 
-`Operation` holds the receipt of a change a provider finished later. Store it as JSON and pass it to the client that returned it. `Progress` reports it as pending, finished or expired.
+| [INDEX] | [OPERATION] | [RESULT]                                                                                                      |
+| :-----: | :---------- | :------------------------------------------------------------------------------------------------------------ |
+|  [01]   | `discover`  | Every resource in the scope, foreign ones included. A region that cannot be read is a failure beside the rest |
+|  [02]   | `read`      | One resource by native ID, or by the request that owns it                                                     |
+|  [03]   | `adoption`  | How each field a caller wants to manage compares, and what the provider cannot record                         |
+|  [04]   | `adopt`     | Writes the owner mark. Another owner's mark is refused                                                        |
+|  [05]   | `create`    | Submits one request under its owner. `replay` states how it can be sent again                                 |
+|  [06]   | `change`    | Compares the live resource with the change and submits it only when they differ                               |
+|  [07]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                               |
+
+- `Recorded` holds the native identity and owner a caller stored. A change is refused when either no longer matches
+- `Observation::owner` is empty on an unmarked resource. It is `Owner::Request` for a UUID and `Owner::Other` for other text under the same key
+- Marks are stored as the tag, label or key `owning-request`. A team's own `owner` tag stays as it is
+
+## [04]-[OUTCOMES]
+
+- `ProviderError::rejected` is true when the provider refused a change or never received it. Otherwise read the resource before sending it again
+- `ProviderError::refusal` separates an absent resource, a replaced one, another owner, a state to change first and an unsupported request
+- `Submission` holds the resource ID and the operation to follow. Without an operation, read the resource until it has the requested state
+- `Scope::status` reports an operation as pending with the provider's delay, awaiting a person, failed with its reason, finished or expired
+- Store an operation as JSON and follow it from any process

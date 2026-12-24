@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use async_trait::async_trait;
 use reqwest::header::{ETAG, HeaderValue, IF_MATCH};
 use reqwest::{Certificate, Identity, Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -9,6 +10,7 @@ use uuid::Uuid;
 use crate::errors::ProviderError;
 use crate::http;
 use crate::provider::{Operation, Progress, Provider};
+use crate::resource::{Location, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -50,9 +52,9 @@ impl Client {
         self.api.get::<Envelope<T>>(path.iter().copied(), query).await.map(|answer| answer.metadata)
     }
 
-    pub async fn find<T>(&self, path: &[&str]) -> Result<Option<VersionedResource<T>>, ProviderError>
+    pub async fn find<T>(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Option<VersionedResource<T>>, ProviderError>
     where T: DeserializeOwned {
-        match self.api.send(self.api.request(Method::GET, path.iter().copied())?).await? {
+        match self.api.send(self.api.request(Method::GET, path.iter().copied())?.query(query)).await? {
             response
                 if response.status == StatusCode::NOT_FOUND
                     && matches!(http::parse::<Failure>(&response.body), Ok(Failure { kind, error_code: 404, error }) if kind == "error" && !error.is_empty()) =>
@@ -85,14 +87,37 @@ impl Client {
 
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let id = operation.receipt::<Uuid>(PROVIDER)?;
-        match self.find::<Background>(&["operations", &id.to_string()]).await?.map(|found| found.value) {
+        match self.find::<Background>(&["operations", &id.to_string()], &[]).await?.map(|found| found.value) {
             None => Ok(Progress::Expired),
             Some(found) if found.id != id => Err(ProviderError::sdk(PROVIDER, "identify the operation")(format!("requested {id}, received {}", found.id))),
-            Some(Background { status_code: 100..=111 | 113..=199, .. }) => Ok(Progress::Pending),
+            Some(Background { status_code: 100..=111 | 113..=199, .. }) => Ok(Progress::Pending { after: None }),
             Some(Background { status_code: 200, .. }) => Ok(Progress::Finished),
-            Some(Background { status_code, err, .. }) => Err(ProviderError::sdk(PROVIDER, "complete the operation")(format!("{id} returned {status_code}: {err}"))),
+            Some(Background { status_code, err, .. }) => Ok(Progress::Failed { reason: format!("{id} returned {status_code}: {err}") }),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub client: Client,
+    pub pool: Option<String>,
+    pub location: Location,
+}
+
+impl Project {
+    #[must_use]
+    pub const fn new(client: Client, pool: Option<String>) -> Self { Self { client, pool, location: Location { region: None, zone: None } } }
+}
+
+#[async_trait]
+impl Scope for Project {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    fn location(&self) -> &Location { &self.location }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.client.project().to_owned())) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 #[derive(Debug, Clone)]
