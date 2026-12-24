@@ -22,7 +22,7 @@ path = "../../../tests/crates/cloud/accounts/main.rs"
 aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
 aws-compute = ["aws", "dep:aws-sdk-ec2"]
-aws-sdk = ["dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
+aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "dep:tokio"]
 cloudflare = ["derive_more/deref"]
 digitalocean = ["derive_more/deref"]
@@ -35,6 +35,7 @@ incus = []
 [dependencies]
 aws-config = { workspace = true, features = ["default-https-client"], optional = true }
 aws-credential-types = { workspace = true, optional = true }
+aws-runtime = { workspace = true, optional = true }
 aws-sdk-ec2 = { workspace = true, optional = true }
 aws-sdk-pricing = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }

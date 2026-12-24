@@ -55,7 +55,7 @@ pub(crate) struct Configuration {
 impl Configuration {
     fn capacity(&self) -> Capacity { Capacity { size: self.provider.size.clone(), nodes: NonZero::<u32>::MIN, storage_bytes: None } }
 
-    fn runs(&self, server: &Observation<Server>) -> bool { server.observed.runs(Engine::Postgres, Some(&self.major.to_string())) }
+    fn runs(&self, server: &Observation<Server>) -> bool { server.observed.runs(&Engine::Postgres, Some(&self.major.to_string())) }
 
     fn is_sized(&self, server: &Observation<Server>) -> bool { server.observed.capacity.as_ref().is_some_and(|held| held.holds(&self.capacity())) }
 
@@ -381,7 +381,7 @@ fn is_unchanged(expected: &Observation<Server>, current: &Observation<Server>) -
         && expected.location.region == current.location.region
         && expected.ready == current.ready
         && expected.observed.capacity == current.observed.capacity
-        && current.observed.runs(expected.observed.engine, line)
+        && current.observed.runs(&expected.observed.engine, line)
 }
 
 fn endpoint(name: &Name, Endpoint { host, port, .. }: &Endpoint) -> Result<(Host<String>, NonZero<u16>), DeploymentError> {

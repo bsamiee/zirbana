@@ -10,7 +10,7 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Revision, Subscription};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
+use zirbana_accounts::{Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
 
 use super::{Address, AddressFamily, Change, Request, selected};
 use crate::disks::Attachment;
@@ -38,7 +38,7 @@ pub(crate) struct PublicIp {
 impl Kind<Subscription> for Address {
     const ENDPOINT: ResourceType = PUBLIC_ADDRESSES;
 
-    async fn observe(subscription: &Subscription, _: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let address = native.decode::<PublicIp>()?;
         let interface = match address.ip_configuration.and_then(|configuration| configuration.id) {
             Some(configuration) => Some(attachment(subscription, configuration).await?),
@@ -54,12 +54,10 @@ impl Kind<Subscription> for Address {
             AddressFamily::Ipv6 => "IPv6",
         };
         let body = json!({
-            "location": subscription.region()?,
-            "tags": { (Owner::KEY): owner },
             "sku": { "name": "Standard", "tier": "Regional" },
             "properties": { "publicIPAllocationMethod": "Static", "publicIPAddressVersion": version, "deleteOption": "Detach" }
         });
-        subscription.put::<Self>(&Lookup::Owner(owner).name("resource"), owner, body).await
+        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
     }
 
     async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {

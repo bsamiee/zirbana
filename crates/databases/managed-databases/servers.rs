@@ -43,9 +43,9 @@ pub struct Server {
 
 impl Server {
     #[must_use]
-    pub fn runs(&self, engine: Engine, version: Option<&str>) -> bool {
+    pub fn runs(&self, engine: &Engine, version: Option<&str>) -> bool {
         let is_within = |actual: &str, line: &str| actual == line || actual.strip_prefix(line).is_some_and(|rest| rest.starts_with(['.', '_']));
-        self.engine == engine && version.is_none_or(|version| self.version.as_deref().is_some_and(|actual| is_within(actual, version)))
+        self.engine == *engine && version.is_none_or(|version| self.version.as_deref().is_some_and(|actual| is_within(actual, version)))
     }
 }
 
@@ -67,13 +67,14 @@ impl Resource for Server {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
-#[non_exhaustive]
 pub enum Engine {
     #[display("PostgreSQL")]
     Postgres,
     Valkey,
+    #[serde(untagged)]
+    Other(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,7 +148,7 @@ impl Source {
 
 // --- [REQUESTS]
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Request<'input> {
     pub name: &'input str,
     pub engine: Engine,
@@ -214,13 +215,9 @@ pub struct Backup {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[cfg(any(feature = "azure", feature = "google"))]
-const fn postgres_endpoint(host: String, role: Role, private: Option<bool>) -> Endpoint { Endpoint { host, port: 5432, role, private, tls: None } }
-
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-fn gibibytes<Count>(provider: Provider, bytes: Option<NonZero<u64>>) -> Result<Option<Count>, ProviderError>
-where Count: TryFrom<u64, Error: Into<Box<dyn core::error::Error + Send + Sync>>> {
-    bytes.map(|bytes| bytes.get().div_ceil(bytesize::GIB).try_into()).transpose().map_err(ProviderError::sdk(provider, "represent the storage size in GiB"))
+fn check_engine(request: &Request<'_>, provider: Provider) -> Result<(), ProviderError> {
+    (request.engine == Engine::Postgres).ok_or_else(|| provider.refuse(&request.engine, Refusal::Unsupported("the server it creates there runs PostgreSQL alone")))
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]

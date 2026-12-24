@@ -131,10 +131,11 @@ impl Resource for Snapshot {
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 pub(crate) fn bytes(gibibytes: Option<impl TryInto<u64>>) -> Option<u64> { gibibytes?.try_into().ok()?.checked_mul(GIB) }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-pub(crate) fn gibibytes<Count>(provider: Provider, bytes: NonZero<u64>) -> Result<Count, ProviderError>
-where Count: TryFrom<u64, Error: Into<Box<dyn core::error::Error + Send + Sync>>> {
-    bytes.get().div_ceil(GIB).try_into().map_err(ProviderError::sdk(provider, "represent the disk size in GiB"))
+#[cfg(any(feature = "azure", feature = "google"))]
+async fn check_source(snapshots: &dyn Supplier<Snapshot>, source: Option<&Identity>) -> Result<(), ProviderError> {
+    let Some(source) = source else { return Ok(()) };
+    let (provider, found) = (snapshots.provider(), snapshots.find(Lookup::Id(&source.id)).await?);
+    found.is_some_and(|found| found.ready && found.is(provider, source)).ok_or_else(|| provider.refuse(&source.id, "the source snapshot changed or is still being created"))
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]

@@ -1,5 +1,4 @@
 use core::future::ready;
-use std::borrow::Cow;
 
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
@@ -40,6 +39,9 @@ impl Owner {
     pub fn among<'mark>(marks: impl IntoIterator<Item = (&'mark str, &'mark str)>) -> Option<Self> { marks.into_iter().find(|(key, _)| *key == Self::KEY).map(|(_, value)| value.to_owned().into()) }
 
     #[must_use]
+    pub fn name(kind: &str, request: Uuid) -> String { format!("{kind}-{}", request.simple()) }
+
+    #[must_use]
     pub fn named(kind: &str, name: &str) -> Option<Self> { name.strip_prefix(kind)?.strip_prefix('-')?.parse().ok().map(Self::Request) }
 
     #[must_use]
@@ -56,15 +58,7 @@ pub enum Lookup<'resource> {
     Owner(Uuid),
 }
 
-impl<'resource> Lookup<'resource> {
-    #[must_use]
-    pub fn name(self, kind: &str) -> Cow<'resource, str> {
-        match self {
-            Self::Id(name) => Cow::Borrowed(name),
-            Self::Owner(owner) => Cow::Owned(format!("{kind}-{}", owner.simple())),
-        }
-    }
-
+impl Lookup<'_> {
     pub async fn select<T>(self, provider: Provider, rows: Discovery<'_, T>) -> Result<Option<Observation<T>>, ProviderError> {
         let matching = rows.try_filter(|found| {
             ready(match self {
@@ -87,8 +81,16 @@ pub struct Location {
 
 impl Location {
     #[must_use]
+    pub fn region(&self, provider: Provider) -> Option<&str> {
+        let of_zone = || self.zone.as_deref().filter(|_| provider == Provider::Google)?.rsplit_once('-').map(|(region, _)| region);
+        self.region.as_deref().or_else(of_zone)
+    }
+
+    #[must_use]
     pub fn contains(&self, provider: Provider, other: &Self) -> bool {
-        [(&self.region, &other.region), (&self.zone, &other.zone)].into_iter().all(|pair| !matches!(pair, (Some(selected), Some(observed)) if !is_same(provider, selected, observed)))
+        [(self.region(provider), other.region(provider)), (self.zone.as_deref(), other.zone.as_deref())]
+            .into_iter()
+            .all(|pair| !matches!(pair, (Some(selected), Some(observed)) if !is_same(provider, selected, observed)))
     }
 }
 

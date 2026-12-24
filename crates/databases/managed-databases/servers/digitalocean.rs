@@ -47,7 +47,13 @@ pub(crate) struct Cluster {
 }
 
 impl Cluster {
-    pub(crate) fn engine(&self) -> Option<Engine> { [Engine::Postgres, Engine::Valkey].into_iter().find(|engine| slug(*engine) == self.engine) }
+    pub(crate) fn engine(&self) -> Engine {
+        match self.engine.as_str() {
+            "pg" => Engine::Postgres,
+            "valkey" => Engine::Valkey,
+            engine => Engine::Other(engine.to_owned()),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -101,9 +107,9 @@ struct Certificate {
 
 #[async_trait]
 impl Kind<Team> for Server {
-    const ENDPOINT: digitalocean::Endpoint = digitalocean::Endpoint { names: |_| &["databases"], listings: &[("databases", &[])], tagged_as: Some("database") };
+    const ENDPOINT: digitalocean::Endpoint = digitalocean::Endpoint { collection: |_| "databases", listings: &[("databases", &[])], tagged_as: Some("database") };
 
-    async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let cluster = PROVIDER.decode::<Cluster>(native)?;
         let connections = [
             (&cluster.connection, Role::Primary, false),
@@ -113,21 +119,19 @@ impl Kind<Team> for Server {
         ];
         let endpoints = connections.into_iter().filter_map(|(access, role, private)| access.as_ref()?.endpoint(role, private)).collect();
         let storage_bytes = cluster.storage_size_mib.and_then(|mib| mib.checked_mul(MIB)).and_then(NonZero::new);
-        Ok(cluster.engine().map(|engine| {
-            let observed = Self {
-                engine,
-                version: cluster.version,
-                capacity: cluster.size.zip(cluster.num_nodes).map(|(size, nodes)| Capacity { size, nodes, storage_bytes }),
-                state: cluster.status.clone(),
-                role: Role::Primary,
-                network: cluster.private_network_uuid,
-                sources: cluster.rules.map(|rules| rules.into_iter().map(Source::from).collect()),
-                endpoints,
-                connection_name: None,
-            };
-            let (owner, location) = (marked(cluster.tags.iter().flatten()), Location { region: Some(cluster.region), zone: None });
-            Observation { name: Some(cluster.name), location, ..Observation::new(cluster.id.to_string(), cluster.id.to_string(), owner, cluster.status.as_deref() == Some("online"), observed) }
-        }))
+        let observed = Self {
+            engine: cluster.engine(),
+            version: cluster.version,
+            capacity: cluster.size.zip(cluster.num_nodes).map(|(size, nodes)| Capacity { size, nodes, storage_bytes }),
+            state: cluster.status.clone(),
+            role: Role::Primary,
+            network: cluster.private_network_uuid,
+            sources: cluster.rules.map(|rules| rules.into_iter().map(Source::from).collect()),
+            endpoints,
+            connection_name: None,
+        };
+        let (owner, location) = (marked(cluster.tags.iter().flatten()), Location { region: Some(cluster.region), zone: None });
+        Ok(Observation { name: Some(cluster.name), location, ..Observation::new(cluster.id.to_string(), cluster.id.to_string(), owner, cluster.status.as_deref() == Some("online"), observed) })
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -135,7 +139,7 @@ impl Kind<Team> for Server {
         request.administrator.is_none().ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("DigitalOcean issues the administrator")))?;
         let body = json!({
             "name": request.name,
-            "engine": slug(request.engine),
+            "engine": slug(&request.engine),
             "version": request.version,
             "size": size,
             "num_nodes": nodes,
@@ -202,9 +206,10 @@ fn rules(sources: &BTreeSet<Source>) -> Result<Value, ProviderError> {
     sources.iter().map(rule).collect()
 }
 
-const fn slug(engine: Engine) -> &'static str {
+pub(crate) fn slug(engine: &Engine) -> &str {
     match engine {
         Engine::Postgres => "pg",
         Engine::Valkey => "valkey",
+        Engine::Other(engine) => engine,
     }
 }

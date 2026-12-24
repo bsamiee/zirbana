@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, Resource, ResourceType, Subscription};
 use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Lookup, Observation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Observation, Owner, ProviderError, Refusal, Submission};
 
 use super::Image;
 use crate::disks::bytes;
@@ -39,11 +39,12 @@ struct BootDisk {
 impl Kind<Subscription> for Image {
     const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "images", version: COMPUTE_API };
 
-    async fn observe(_: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let image = native.decode::<ManagedImage>()?;
         let size = image.storage_profile.and_then(|storage| storage.os_disk?.size);
         let observed = Self { architecture: None, minimum_disk_bytes: bytes(size), created_at: None };
-        native.observe(Some(id), image.provisioning_state.as_ref(), observed)
+        let id = native.id.clone();
+        native.observe(id, image.provisioning_state.as_ref(), observed)
     }
 
     async fn create(subscription: &Subscription, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -51,10 +52,8 @@ impl Kind<Subscription> for Image {
         let view = instance_view(subscription, id).await?.filter(InstanceView::is_generalized);
         let view = view.ok_or_else(|| PROVIDER.refuse(id, Refusal::State("an image is captured from a stopped and generalized virtual machine")))?;
         let body = json!({
-            "location": subscription.region()?,
-            "tags": { (Owner::KEY): owner },
             "properties": { "sourceVirtualMachine": { "id": id }, "hyperVGeneration": view.hyper_v_generation }
         });
-        subscription.put::<Self>(&Lookup::Owner(owner).name("resource"), owner, body).await
+        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
     }
 }
