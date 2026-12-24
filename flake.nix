@@ -48,7 +48,7 @@
             engine = {
               python.sync = false;
               rust = rust // {
-                components = [ ];
+                components = [ "rust-src" ];
               };
               packages = lib.optional isLinux pkgs.zig;
             };
