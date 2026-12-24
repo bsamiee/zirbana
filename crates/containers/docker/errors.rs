@@ -38,8 +38,9 @@ pub enum ConflictOwner {
 impl fmt::Display for Conflict {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { name, owner } = self;
-        let mut outside =
-            |kind: &str, id: Option<&String>| write!(out, "the name `{name}` belongs to a {kind}{} outside this project: remove or rename it", id.map_or_default(|id| format!(" `{id}`")));
+        let mut outside = |kind: &str, id: Option<&String>| {
+            write!(out, "the name `{name}` belongs to a {kind}{} outside this project: remove or rename it", id.map_or_default(|id| format!(" `{}`", id.get(..12).unwrap_or(id))))
+        };
         match owner {
             ConflictOwner::Container(id) => outside("container", id.as_ref()),
             ConflictOwner::Network(id) => outside("network", id.as_ref()),

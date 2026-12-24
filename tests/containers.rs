@@ -28,7 +28,7 @@ use zirbana_deployment::ownership::project;
 use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{Change, Plan, Resource};
+use zirbana_docker::projects::plan::{Change, Plan, Resource, Run};
 use zirbana_docker::projects::replacement::Member;
 use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, DockerError, Gateway, Project};
 use zirbana_placement::PlanError;
@@ -164,9 +164,13 @@ fn relabelled(held: ContainerInspectResponse, key: &str, value: &str) -> Contain
 
 fn recreated(spec: ContainerSpec, reason: Difference) -> Change { replaced(spec, vec![reason]) }
 
-fn replaced(spec: ContainerSpec, reasons: Vec<Difference>) -> Change { Change::Replace(nev![Member { predecessor: Some(format!("id-{}", spec.name)), spec, reasons }]) }
+fn replaced(spec: ContainerSpec, reasons: Vec<Difference>) -> Change { Change::Install(nev![Member { predecessor: Some(format!("id-{}", spec.name)), spec, reasons }]) }
 
-fn unchanged(spec: ContainerSpec) -> Change { Change::Unchanged { id: format!("id-{}", spec.name), name: spec.name } }
+fn kept(spec: ContainerSpec, update: Option<ContainerUpdateBody>, run: Option<Run>) -> Change {
+    Change::Keep { id: format!("id-{}", spec.name), spec: Box::new(spec), update: update.map(Box::new), run }
+}
+
+fn unchanged(spec: ContainerSpec) -> Change { kept(spec, None, None) }
 
 fn settled(plan: Plan) -> Vec<Change> { plan.steps.into_iter().map(|step| step.change).filter(|change| !matches!(change, Change::Pull(_))).collect() }
 
@@ -230,12 +234,12 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
     let id = format!("id-{SEARCH}");
     let changes = settled(plan);
     match (in_place, changes.as_slice()) {
-        (true, [Change::Update { id: held, name, body }]) => {
+        (true, [Change::Keep { id: held, spec, update: Some(body), run: None }]) => {
             let updated = serde_json::to_value(body)?;
             let applied = patch.keys().filter_map(|field| Some((field.clone(), updated.get(field)?.clone()))).collect::<serde_json::Map<_, _>>();
-            assert_eq!((held, name.as_str(), &applied), (&id, SEARCH, patch), "live update for {stated}");
+            assert_eq!((held, spec.name.as_str(), &applied), (&id, SEARCH, patch), "live update for {stated}");
         }
-        (false, [Change::Replace(members)]) => {
+        (false, [Change::Install(members)]) => {
             let Member { predecessor, reasons, .. } = members.first();
             assert_eq!((predecessor.as_ref(), reasons.last()), (Some(&id), Some(&difference("HostConfig.Ulimits"))), "creation settings for {stated}");
         }
@@ -251,7 +255,7 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
 #[case::config_hash_differs(identity, |held| relabelled(held, "zirbana.config-hash", &"0".repeat(64)), |spec| recreated(spec, difference("Config")))]
 #[case::uploads_held_where_none_are_wanted(identity, |held| relabelled(held, "zirbana.uploads", &"0".repeat(64)), |spec| recreated(spec, difference("Config.Labels.zirbana.uploads")))]
 #[case::deadline_alone_differs(identity, |held| relabelled(held, "zirbana.deadline", "2026-11-30T00:00:00Z"), unchanged)]
-#[case::made_and_never_started(identity, created, |spec: ContainerSpec| Change::Start { id: format!("id-{}", spec.name), spec: Box::new(spec), update: None })]
+#[case::made_and_never_started(identity, created, |spec| kept(spec, None, Some(Run::Start)))]
 #[case::made_and_never_started_where_a_supervisor_starts_it(|spec: ContainerSpec| ContainerSpec { started: false, ..spec }, created, unchanged)]
 #[case::dead_even_with_current_revision(
     identity,
@@ -275,10 +279,7 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
         host_config: held.host_config.map(|host| HostConfig { restart_policy: Some(restarting(RestartPolicyNameEnum::ALWAYS, 0)), ..host }),
         ..held
     },
-    |spec: ContainerSpec| Change::Update {
-        id: format!("id-{}", spec.name), name: spec.name,
-        body: Box::new(ContainerUpdateBody { restart_policy: Some(restarting(RestartPolicyNameEnum::UNLESS_STOPPED, 0)), ..ContainerUpdateBody::default() })
-    }
+    |spec| kept(spec, Some(ContainerUpdateBody { restart_policy: Some(restarting(RestartPolicyNameEnum::UNLESS_STOPPED, 0)), ..ContainerUpdateBody::default() }), None)
 )]
 #[case::resource_held_that_the_row_leaves_unset(
     identity,
@@ -288,15 +289,7 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
 #[case::memory_rising_with_its_swap(
     |spec| limited(spec, |host| HostConfig { memory: Some(268_435_456), memory_swap: Some(268_435_456), ..host }),
     |held: ContainerInspectResponse| ContainerInspectResponse { host_config: held.host_config.map(|host| HostConfig { memory: Some(134_217_728), memory_swap: Some(268_435_456), ..host }), ..held },
-    |spec: ContainerSpec| Change::Update {
-        id: format!("id-{}", spec.name),
-        name: spec.name,
-        body: Box::new(ContainerUpdateBody {
-            memory: Some(268_435_456),
-            memory_swap: Some(268_435_456),
-            ..ContainerUpdateBody::default()
-        }),
-    }
+    |spec| kept(spec, Some(ContainerUpdateBody { memory: Some(268_435_456), memory_swap: Some(268_435_456), ..ContainerUpdateBody::default() }), None)
 )]
 fn held_container_is_planned_from_its_labels_and_the_settings_docker_changes_in_place(
     #[case] stated: fn(ContainerSpec) -> ContainerSpec,
@@ -345,7 +338,7 @@ fn first_container_of_a_project_waits_for_its_image_and_its_network() -> Result<
     let plan = Plan::new(&tools()?, slice::from_ref(&search), &[], &Observation::default())?;
     let needs = |change: &Change| plan.steps.iter().find(|step| step.change == *change).map(|step| step.needs.clone());
     let products = BTreeSet::from([Resource::Image(IMAGE.to_owned()), Resource::Network("zirbana.tools.local".to_owned())]);
-    assert_eq!(needs(&Change::Create(Box::new(search))), Some(products));
+    assert_eq!(needs(&Change::Install(nev![Member { spec: search, .. }])), Some(products));
     assert_eq!([Change::Pull(pinned(IMAGE)?), Change::CreateNetwork(Box::new(tools()?.network()))].each_ref().map(needs), [Some(BTreeSet::new()), Some(BTreeSet::new())]);
     assert_eq!(plan.steps.len(), 3, "{plan:?}");
     Ok(())
@@ -367,7 +360,7 @@ fn containers_that_exchange_ports_are_replaced_together() -> Result<(), Failure>
     let wanted = [published(search("", Os::Linux)?, "8002"), published(cache, "8001")];
     let observed = Observation { containers, networks: vec![owned()], ..Observation::default() };
     let changes = settled(Plan::new(&tools()?, &wanted, &[], &observed)?);
-    let [Change::Replace(members)] = changes.as_slice() else { return Err(io::Error::other(format!("one joined replacement, got {changes:?}")).into()) };
+    let [Change::Install(members)] = changes.as_slice() else { return Err(io::Error::other(format!("one joined replacement, got {changes:?}")).into()) };
     assert_eq!(members.iter().map(|member| &member.spec).collect::<Vec<_>>(), wanted.iter().collect::<Vec<_>>());
     Ok(())
 }
@@ -393,9 +386,9 @@ fn objects_of_its_project_no_row_wants_are_removed_and_every_other_is_left() -> 
     let networks = [owned(), network("zirbana.tools.local.old", "old-network"), network("zirbana.tools.local.foreign-connection", "occupied")];
     let network_members = BTreeMap::from([("occupied".to_owned(), BTreeSet::from(["outside-the-project".to_owned()]))]);
     let plan = Plan::new(&tools()?, slice::from_ref(&search), &[], &Observation { containers: observed.clone(), networks: networks.to_vec(), network_members, ..Observation::default() })?;
-    let removed = |name: String| Change::Remove { id: format!("id-{name}"), name };
+    let removed = |name: String| Change::Remove { id: format!("id-{name}"), resource: Resource::Container(name) };
     let retired = [format!("a1b2c3d4e5f6_{SEARCH}"), "zirbana.tools.local.old".to_owned()].map(removed);
-    let want = retired.into_iter().chain([unchanged(search), Change::RemoveNetwork { name: "zirbana.tools.local.old".to_owned(), id: "old-network".to_owned() }]);
+    let want = retired.into_iter().chain([unchanged(search), Change::Remove { resource: Resource::Network("zirbana.tools.local.old".to_owned()), id: "old-network".to_owned() }]);
     assert_eq!(settled(plan), want.collect::<Vec<_>>(), "observed {observed:?}");
     Ok(())
 }
@@ -416,9 +409,9 @@ fn name_held_outside_its_project_fails_the_plan_naming_each_holder() -> Result<(
     ];
     let networks = [Network { labels: Some(labels([("zirbana.project", "tools.local.extra")])), ..owned() }];
     let want = nev![
-        Conflict { name: "zirbana.tools.local.cache".to_owned(), owner: ConflictOwner::Container(Some("bc3456789abc".to_owned())) },
-        Conflict { name: SEARCH.to_owned(), owner: ConflictOwner::Container(Some("ab23456789ab".to_owned())) },
-        Conflict { name: "zirbana.tools.local".to_owned(), owner: ConflictOwner::Network(Some("project-brid".to_owned())) }
+        Conflict { name: "zirbana.tools.local.cache".to_owned(), owner: ConflictOwner::Container(Some("bc3456789abcdef0".to_owned())) },
+        Conflict { name: SEARCH.to_owned(), owner: ConflictOwner::Container(Some("ab23456789abcdef".to_owned())) },
+        Conflict { name: "zirbana.tools.local".to_owned(), owner: ConflictOwner::Network(Some("project-bridge".to_owned())) }
     ];
     let observed = Observation { networks: networks.to_vec(), listed: listed.to_vec(), ..Observation::default() };
     assert_matches!(Plan::new(&tools()?, &rows, &[], &observed), Err(DockerError::Conflict(held)) if held == want, "`search`, `cache`, and the network held, `indexer` listed");

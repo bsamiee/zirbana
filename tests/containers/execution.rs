@@ -34,12 +34,12 @@ proptest! {
         });
         let named = |position: usize| position.to_string();
         let steps = needs.iter().enumerate().rev().map(|(position, needs)| Step {
-            change: Change::Remove { name: named(position), id: named(position) },
+            change: Change::Remove { resource: Resource::Container(named(position)), id: named(position) },
             needs: needs.iter().map(|&need| Resource::Container(named(need))).collect(),
         });
         let (ended, running) = (RefCell::new(Vec::new()), RefCell::new(0_usize));
         let applied = Plan { steps: steps.collect() }.execute(bound, async |change: Change| {
-            let Change::Remove { name, .. } = &change else { return Err(NEVec::new(String::new())) };
+            let Change::Remove { id: name, .. } = &change else { return Err(NEVec::new(String::new())) };
             *running.borrow_mut() += 1;
             let busy = *running.borrow();
             tokio::task::yield_now().await;
@@ -91,9 +91,9 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(#[case] r
     let outcome = plan.execute(NonZero::<usize>::MIN, async |change: Change| {
         let label = match &change {
             Change::Pull(_) => "pull".to_owned(),
+            Change::Remove { resource: Resource::Network(_), id } => format!("remove bridge {id}"),
             Change::Remove { id, .. } => format!("remove {id}"),
-            Change::Create(spec) => format!("create {}", spec.name.rsplit('.').next().unwrap_or_default()),
-            Change::RemoveNetwork { id, .. } => format!("remove bridge {id}"),
+            Change::Install(members) => format!("create {}", members.first().spec.name.rsplit('.').next().unwrap_or_default()),
             unexpected => return Err(NEVec::new(format!("{unexpected:?}"))),
         };
         let fails = label == refused && !matches!(&change, Change::Pull(image) if image.reference != IMAGE);

@@ -7,7 +7,8 @@ use serde::Serialize;
 use zirbana::errors::grouped;
 use zirbana_docker::Label;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{Change, Plan};
+use zirbana_docker::projects::plan::{self, Change, Plan, Run};
+use zirbana_docker::projects::replacement::Member;
 
 use super::{Local, ObservedContainer};
 use crate::development::cleanup::Installation;
@@ -161,25 +162,37 @@ where for<'any> &'any C: Into<Option<&'any Plan>> {
 }
 
 fn actions(plan: &Plan) -> Vec<Effect> {
-    let changes = plan.changes().map(|change| {
-        let (kind, name, act) = match change {
-            Change::Replace(members) if let [_, _, ..] = members.as_ref().as_slice() => (Resource::Service, members.first().spec.name.clone(), Action::Replace),
-            Change::Replace(members) => (Resource::Container, members.first().spec.name.clone(), Action::Recreate),
+    let effects = plan.steps.iter().map(|step| {
+        let (kind, name, act) = match &step.change {
             Change::Pull(image) => (Resource::Image, image.to_string(), Action::Pull),
             Change::CreateNetwork(network) => (Resource::Network, network.name.clone(), Action::Create),
-            Change::RemoveNetwork { name, .. } => (Resource::Network, name.clone(), Action::Remove),
-            Change::CreateVolume { name, .. } => (Resource::Volume, name.clone(), Action::Create),
+            Change::CreateVolume(volume) => (Resource::Volume, volume.name.clone().unwrap_or_default(), Action::Create),
+            Change::Install(members) => {
+                let Member { spec, predecessor, .. } = members.first();
+                let (kind, act) = match predecessor {
+                    _ if members.len().get() > 1 => (Resource::Service, Action::Replace),
+                    Some(_) => (Resource::Container, Action::Recreate),
+                    None => (Resource::Container, Action::Create),
+                };
+                (kind, spec.name.clone(), act)
+            }
+            Change::Keep { spec, update, run, .. } => {
+                let act = match (run, update) {
+                    (Some(Run::Start), _) => Action::Start,
+                    (_, Some(_)) => Action::Update,
+                    (Some(Run::Probe), None) => Action::Probe,
+                    (None, None) => Action::Unchanged,
+                };
+                (Resource::Container, spec.name.clone(), act)
+            }
             Change::Settle { name, .. } => (Resource::Container, name.clone(), Action::Settle),
-            Change::Create(made) => (Resource::Container, made.name.clone(), Action::Create),
-            Change::Start { spec, .. } => (Resource::Container, spec.name.clone(), Action::Start),
-            Change::Update { name, .. } => (Resource::Container, name.clone(), Action::Update),
-            Change::Unchanged { name, .. } => (Resource::Container, name.clone(), Action::Unchanged),
-            Change::Probe { spec, .. } => (Resource::Container, spec.name.clone(), Action::Probe),
-            Change::Remove { name, .. } => (Resource::Container, name.clone(), Action::Remove),
+            Change::Remove { resource: plan::Resource::Network(name), .. } => (Resource::Network, name.clone(), Action::Remove),
+            Change::Remove { resource: plan::Resource::Container(name) | plan::Resource::Image(name) | plan::Resource::Replacement(name) | plan::Resource::Volume(name), .. } =>
+                (Resource::Container, name.clone(), Action::Remove),
         };
         Effect { kind, name, change: act }
     });
-    changes.collect()
+    effects.collect()
 }
 
 // --- [DISPLAY] -------------------------------------------------------------------------

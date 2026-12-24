@@ -70,7 +70,7 @@ impl Trial {
     pub(super) async fn apply(&self, rows: Value) -> Result<(), Box<dyn Error>> { self.execute(self.plan(rows).await?).await.map_err(|errors| format!("apply local containers: {errors:?}").into()) }
 }
 
-pub(super) fn changes(plan: &Plan) -> Vec<&Change> { plan.changes().collect() }
+pub(super) fn changes(plan: &Plan) -> Vec<&Change> { plan.steps.iter().map(|step| &step.change).collect() }
 
 pub(super) async fn trial(purpose: &str, run: impl AsyncFnOnce(&Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let backend = unique(purpose);

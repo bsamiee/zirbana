@@ -26,7 +26,7 @@ use zirbana_deployment::report::local::Action;
 use zirbana_deployment::report::{Local, Plan, Scope};
 use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{Change, Step};
+use zirbana_docker::projects::plan::{Change, Resource, Step};
 use zirbana_docker::projects::replacement::Member;
 use zirbana_docker::{ContainerSpec, Project};
 use zirbana_machine::Machine;
@@ -198,21 +198,22 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         ..
     };
     let app = "sha256:9a8b7c6d5e4f30211f2e3d4c5b6a79880f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    let created = |name: &str| Member { spec: wanted(name), .. };
     let replaced = Member { spec: wanted("zirbana.tools.local.cache"), predecessor: Some("cache".to_owned()), reasons: vec![Difference::IMAGE] };
     let changes = vec![
         Change::Pull(member_image.clone()),
         Change::Pull(signed("ghcr.io/bsamiee/app:1", "ghcr.io", app)?),
         Change::CreateNetwork(Box::new(NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() })),
-        Change::CreateVolume { name: "zirbana.tools.local.postgres".to_owned(), body: Box::<VolumeCreateRequest>::default() },
-        Change::Remove { name: "zirbana.tools.local.old".to_owned(), id: "old".to_owned() },
-        Change::Create(Box::new(wanted("zirbana.tools.local.postgres"))),
-        Change::Replace(nev![replaced]),
-        Change::Update { name: "zirbana.tools.local.queue".to_owned(), id: "queue".to_owned(), body: Box::<ContainerUpdateBody>::default() },
-        Change::Unchanged { name: "zirbana.tools.local.mail".to_owned(), id: "mail".to_owned() },
-        Change::Create(Box::new(wanted("zirbana.tools.local.postgres-pgbouncer"))),
-        Change::RemoveNetwork { name: "zirbana.tools.other".to_owned(), id: "other-network".to_owned() },
+        Change::CreateVolume(Box::new(VolumeCreateRequest { name: Some("zirbana.tools.local.postgres".to_owned()), ..VolumeCreateRequest::default() })),
+        Change::Remove { resource: Resource::Container("zirbana.tools.local.old".to_owned()), id: "old".to_owned() },
+        Change::Install(nev![created("zirbana.tools.local.postgres")]),
+        Change::Install(nev![replaced]),
+        Change::Keep { id: "queue".to_owned(), spec: Box::new(wanted("zirbana.tools.local.queue")), update: Some(Box::<ContainerUpdateBody>::default()), run: None },
+        Change::Keep { id: "mail".to_owned(), spec: Box::new(wanted("zirbana.tools.local.mail")), update: None, run: None },
+        Change::Install(nev![created("zirbana.tools.local.postgres-pgbouncer")]),
+        Change::Remove { resource: Resource::Network("zirbana.tools.other".to_owned()), id: "other-network".to_owned() },
     ];
-    let containers = zirbana_docker::projects::plan::Plan { steps: changes.into_iter().map(|made| Step { change: made, needs: BTreeSet::new() }).collect() };
+    let containers = zirbana_docker::projects::plan::Plan { steps: changes.into_iter().map(|made| Step { change: made, .. }).collect() };
     let home = Path::new("/home/dev");
     let prefix = "zirbana.tools.local.";
     let exporter = resources.daemons.iter().find(|daemon| daemon.id.name().as_ref() == "exporter").ok_or(Failure::Missing("the exporter daemon"))?;

@@ -13,12 +13,12 @@ use crate::support::cleanup::Cleanup;
 fn declaration() -> Value { json!([{"id":"container:search","image":BASE,"command":["sleep","3600"]}]) }
 
 fn unchanged(plan: &Plan, target: &str) {
-    assert!(matches!(changes(plan).as_slice(), [Change::Unchanged { name, .. }] if name == target), "{plan:?}");
+    assert!(matches!(changes(plan).as_slice(), [Change::Keep { spec, update: None, run: None, .. }] if spec.name == target), "{plan:?}");
 }
 
 fn recreates(plan: &Plan, target: &str, predecessor: &str) {
     assert!(
-        matches!(changes(plan).as_slice(), [Change::Pull(_), Change::Replace(members)] if members.len().get() == 1 && members.first().predecessor.as_deref() == Some(predecessor) && members.first().spec.name == target),
+        matches!(changes(plan).as_slice(), [Change::Pull(_), Change::Install(members)] if members.len().get() == 1 && members.first().predecessor.as_deref() == Some(predecessor) && members.first().spec.name == target),
         "{plan:?}"
     );
 }
@@ -101,8 +101,7 @@ async fn a_foreign_container_keeps_its_name_and_network_attachment_when_a_plan_r
             DockerError::Conflict(holders) => Ok(holders),
             other => Err(format!("expected both foreign owners, got {other:?}")),
         }?;
-        let ids = native(&["ps", "--all", "--filter", &format!("id={foreign}"), "--format", "{{.ID}}"]).await?;
-        let name = Conflict { name: target, owner: ConflictOwner::Container(Some(ids)) };
+        let name = Conflict { name: target, owner: ConflictOwner::Container(Some(foreign.to_owned())) };
         let member = Conflict { name: bridge.clone(), owner: ConflictOwner::ForeignEndpoint(foreign.to_owned()) };
         assert_eq!(holders.len().get(), 2, "{holders:?}");
         assert!(holders.iter().any(|held| held == &name) && holders.iter().any(|held| held == &member), "{holders:?}");

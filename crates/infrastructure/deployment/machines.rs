@@ -251,7 +251,7 @@ impl Target {
             }
             .await;
             let (record, changes) = after_close(prepared, reservations, bound).await?;
-            replaced |= changes.plan.changes().any(has_replacement);
+            replaced |= changes.plan.steps.iter().any(|step| matches!(step.change, Change::Install(_)));
             Ok((record, changes))
         };
         let (record, failed) = apply_with_ports((&docker, &daemon, project), &parts, bound, services.reserved_ports(), preserved, drawing).await?;
@@ -298,14 +298,6 @@ impl Target {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn has_replacement(change: &Change) -> bool {
-    match change {
-        Change::Replace(_) => true,
-        Change::Create(spec) => !spec.uploads.is_empty(),
-        _ => false,
-    }
-}
 
 pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_ssh::Client, Docker, Daemon), DeploymentError> {
     let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;

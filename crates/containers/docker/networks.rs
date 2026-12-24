@@ -1,6 +1,6 @@
 use core::net::Ipv6Addr;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerInspectResponse, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect};
 use futures::{StreamExt, stream};
@@ -41,10 +41,19 @@ pub(crate) fn requested<'spec>(project: &Project, specs: impl IntoIterator<Item 
         .collect()
 }
 
-pub(crate) fn conflicting(request: &NetworkCreateRequest, observed: &impl Serialize) -> Result<Vec<String>, DockerError> {
+pub(crate) fn conflict(
+    namespace: &Namespace,
+    request: &NetworkCreateRequest,
+    (id, labels): (Option<&String>, Option<&HashMap<String, String>>),
+    observed: &impl Serialize,
+) -> Result<Option<ConflictOwner>, DockerError> {
+    if !namespace.admits(request.labels.as_ref(), labels) {
+        return Ok(Some(ConflictOwner::Network(id.cloned())));
+    }
     let (wanted, held) = (serde_json::to_value(NetworkCreateRequest { labels: None, ..request.clone() })?, serde_json::to_value(observed)?);
     let fields = wanted.as_object().into_iter().flatten();
-    Ok(fields.filter(|(field, value)| held.get(field).is_some_and(|held| !agrees(value, held))).map(|(field, _)| field.clone()).collect())
+    let differing = fields.filter(|(field, value)| held.get(field).is_some_and(|held| !agrees(value, held))).map(|(field, _)| field.clone()).collect();
+    Ok(NEVec::try_from_vec(differing).map(ConflictOwner::NetworkSettings))
 }
 
 pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectResponse, network_id: impl Fn(&str) -> Option<&'id str>) -> bool {
@@ -78,10 +87,9 @@ impl Docker {
         let name = &request.name;
         let checked = |observed: NetworkInspect| {
             let id = observed.id.clone().filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(name))?;
-            let settings = conflicting(&request, &observed)?;
-            let owned = namespace.admits(request.labels.as_ref(), observed.labels.as_ref()) && observed.name.as_ref().is_none_or(|actual| actual == name);
-            owned.ok_or_else(|| Conflict { name: name.clone(), owner: ConflictOwner::Network(Some(id.clone())) })?;
-            NEVec::try_from_vec(settings).map_or(Ok(id), |settings| Err(Conflict { name: name.clone(), owner: ConflictOwner::NetworkSettings(settings) }.into()))
+            let renamed = observed.name.as_ref().is_some_and(|actual| actual != name).then(|| ConflictOwner::Network(Some(id.clone())));
+            let owner = renamed.map_or_else(|| conflict(namespace, &request, (Some(&id), observed.labels.as_ref()), &observed), |owner| Ok(Some(owner)))?;
+            owner.map_or(Ok(id), |owner| Err(Conflict { name: name.clone(), owner }.into()))
         };
         if let Some(observed) = self.network(name).await? {
             return checked(observed);
