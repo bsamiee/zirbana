@@ -18,7 +18,6 @@ use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
 use zirbana_reverse_proxy::traefik::{Host, Proxy};
 
-use super::publication::BackendLocation;
 use super::{LOADS_WITHIN, observation_deadline, observe_until, refused};
 use crate::DeploymentError;
 use crate::containers::{pinned, read_file, write_file};
@@ -182,9 +181,9 @@ impl<'deployment> Gateway<'deployment> {
 
     // --- [BACKENDS]
 
-    pub(super) async fn endpoint(&self, (docker, origin): (&Docker, Option<IpAddr>), machine: &Name, id: &str, port: NonZero<u16>) -> Result<(SocketAddr, BackendLocation), DeploymentError> {
+    pub(super) async fn endpoint(&self, (docker, origin): (&Docker, Option<IpAddr>), machine: &Name, id: &str, port: NonZero<u16>) -> Result<(SocketAddr, (Name, String)), DeploymentError> {
         let held = docker.container(id).await?;
-        let located = held.and_then(|held| Some((self.address(&held, origin, port)?, BackendLocation { machine: machine.clone(), container: held.id?, port, origin })));
+        let located = held.and_then(|held| Some((self.address(&held, origin, port)?, (machine.clone(), held.id?))));
         located.ok_or_else(|| refused(self.owner.name(), format!("backend {id} has no running ingress socket on {}", origin.map_or_else(|| self.bridge.clone(), |ip| ip.to_string()))))
     }
 

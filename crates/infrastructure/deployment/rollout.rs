@@ -15,11 +15,10 @@ use crate::DeploymentError;
 use crate::application::process::Launch;
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run};
-use crate::journal::ReleaseSource;
 use crate::plan::{Apps, Target};
 use crate::report::Plan;
 use crate::report::outcomes::ErrorReport;
-use crate::state::DeploymentIdentity;
+use crate::state::{DeploymentIdentity, ReleaseSource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -64,7 +63,7 @@ pub struct PublishedService {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Promotion {
-    pub source: ReleaseSource,
+    pub source: Option<ReleaseSource>,
     pub expected: Option<Fingerprint>,
 }
 

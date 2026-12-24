@@ -2,7 +2,7 @@
 
 Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes named releases, previews and promotion, and is the target for local apply, rollback and removal.
 
-Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub. [Named apply](../../crates/infrastructure/deployment/README.md#01-named_apply) runs one graph of changes. Local apply, rollback and removal through that graph, claims below the environment, weighted and blue-green rollout, artifact promotion and other code hosts define the target.
+Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub. [Named apply](../../crates/infrastructure/deployment/README.md#01-named_apply) runs one graph of changes. Local apply and removal through that graph, weighted and blue-green rollout, artifact promotion and other code hosts define the target.
 
 ## [01]-[PLANS]
 
@@ -33,7 +33,7 @@ Stores support create-if-absent and compare-and-swap. The first claim on an envi
 
 ## [03]-[CLAIMS_AND_RECOVERY]
 
-Claims protect changed addresses exclusively and their dependencies against incompatible changes. One conditional write claims every address of a change. A holder renews its claim while it runs. The store's clock decides when an abandoned claim gives way, and a takeover closes the log of the previous holder, so its next write is refused. A holder reads the head after each write, so a program that slept past a takeover learns of it before acting on the write. A controller stops dispatching when the claim is lost. Agents reject a stale generation. Provider operations use native preconditions where supported. Outstanding requests remain unresolved across generations until their receipts or the provider's repeat guarantees settle them.
+Claims protect changed addresses exclusively and their dependencies against incompatible changes. One conditional write claims every address of a change. A shared server is read by each run that uses it, and written by one that gives it a new database, sender or extension. A holder renews its claim while it runs. The store's clock decides when an abandoned claim gives way, and a takeover closes the log of the previous holder, so its next write is refused. A holder reads the head after each write, so a program that slept past a takeover learns of it before acting on the write. A controller stops dispatching when the claim is lost. Agents reject a stale generation. Provider operations use native preconditions where supported. Outstanding requests remain unresolved across generations until their receipts or the provider's repeat guarantees settle them.
 
 | [INDEX] | [INTERRUPTION]        | [RECOVERY_EVIDENCE]                          |
 | :-----: | :-------------------- | :------------------------------------------- |

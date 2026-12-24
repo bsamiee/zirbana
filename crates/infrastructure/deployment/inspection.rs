@@ -3,7 +3,6 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
-use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::SecretSlice;
 use serde::Serialize;
@@ -11,25 +10,23 @@ use zirbana::environment::Environment;
 use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::project::{Document, DocumentError};
+use zirbana::project::Document;
 use zirbana::provider::Store;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_placement::services::hosted_service;
 use zirbana_provisioning::record::Record;
-use zirbana_state::records::{Fingerprint, Revision};
-use zirbana_state::{Holder, Readers, StateFailure};
+use zirbana_state::records::Fingerprint;
+use zirbana_state::{Holder, Readers, Scope, StateFailure};
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
 use crate::host::{Host, Run};
-use crate::journal::{Journal, OperationOutcome};
 use crate::record::{Deployed, Ownership};
-use crate::state::{ClaimStore, DeploymentIdentity, OBJECT, Snapshot, state_key};
+use crate::state::{ClaimStore, Committed, DeploymentIdentity, OBJECT, Snapshot, state_key};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod receipts;
 mod repair;
 
 pub use repair::{Adoption, RepairReport, adopt, repair};
@@ -49,21 +46,20 @@ pub struct Inspection {
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum State {
     Recorded(Box<StateRecord>),
-    Absent { holder: Option<Holder> },
+    Absent { holders: Vec<Holder> },
 }
 
 #[derive(Debug, Serialize)]
 pub struct StateRecord {
     pub basis: Fingerprint,
-    pub holder: Option<Holder>,
-    pub revisions: Vec<Revision>,
+    pub holders: Vec<Holder>,
+    pub revisions: Vec<Committed>,
     pub pending: Option<DeploymentIdentity>,
     pub applied: Option<DeploymentIdentity>,
     pub resources: BTreeMap<Address, Record<Address>>,
     pub hosts: BTreeMap<Name, String>,
     pub volumes: BTreeMap<Name, Name>,
     pub instances: BTreeMap<Name, Instance>,
-    pub journal: Journal,
 }
 
 #[derive(Debug, Serialize)]
@@ -76,10 +72,9 @@ pub struct Instance {
 }
 
 impl StateRecord {
-    fn from_state(state: Snapshot, holder: Option<Holder>) -> Result<Self, StateFailure> {
+    fn from_state(state: Snapshot, holders: Vec<Holder>) -> Result<Self, StateFailure> {
         let basis = state.basis()?;
-        let revisions = state.history().map(|release| release.revision).collect();
-        let journal = state.journal().clone();
+        let revisions = state.history().collect();
         let (pending, applied) = (state.pending().cloned(), state.applied().cloned());
         let resources = state.records;
         let Deployed { hosts, volumes, record, .. } = state.contents;
@@ -91,7 +86,7 @@ impl StateRecord {
                 (name, Instance { ports, system_identifier, volume_created_at, ownership })
             })
             .collect();
-        Ok(Self { basis, holder, revisions, pending, applied, resources, hosts, volumes, instances, journal })
+        Ok(Self { basis, holders, revisions, pending, applied, resources, hosts, volumes, instances })
     }
 }
 
@@ -101,18 +96,19 @@ impl fmt::Display for Inspection {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "State of {}.{}", self.backend, self.environment)?;
         self.readers.iter().try_for_each(|readers| write!(out, "{}", recipients(readers)))?;
-        let (recorded, holder) = match &self.state {
-            State::Absent { holder } => (None, holder),
-            State::Recorded(recorded) => (Some(recorded.as_ref()), &recorded.holder),
+        let (recorded, holders) = match &self.state {
+            State::Absent { holders } => (None, holders),
+            State::Recorded(recorded) => (Some(recorded.as_ref()), &recorded.holders),
         };
-        holder.iter().try_for_each(|held| writeln!(out, "Held by {} on {} since {} for `{}`", held.user, held.host, held.started, held.command))?;
+        holders.iter().try_for_each(|held| writeln!(out, "Held by {} on {} since {} for `{}`", held.user, held.host, held.started, held.command))?;
         let Some(recorded) = recorded else { return writeln!(out, "No recorded state") };
         writeln!(out, "State basis {}", recorded.basis)?;
         for (label, identity) in [("Pending", &recorded.pending), ("Applied", &recorded.applied)] {
             identity.iter().try_for_each(|value| writeln!(out, "{label} release {} ({})", value.revision, value.fingerprint))?;
         }
-        recorded.revisions.iter().try_for_each(|revision| writeln!(out, "Committed revision {revision}"))?;
+        recorded.revisions.iter().try_for_each(|committed| writeln!(out, "Committed revision {committed}"))?;
         for (address, record) in &recorded.resources {
+            record.standing.iter().filter(|_| address.kind() == Kind::Release).try_for_each(|request| writeln!(out, "{address} is {} since {}", request.id, request.at))?;
             object(record).iter().try_for_each(|id| writeln!(out, "{address} is {id}"))?;
             record.open().iter().try_for_each(|request| {
                 let state = if request.receipt.is_some() { "sent" } else { "not sent" };
@@ -121,15 +117,6 @@ impl fmt::Display for Inspection {
         }
         recorded.hosts.keys().try_for_each(|name| writeln!(out, "Machine {name} has a recorded SSH identity"))?;
         recorded.volumes.iter().try_for_each(|(instance, machine)| writeln!(out, "Instance {instance} on {machine}"))?;
-        for (id, operation) in recorded.journal.iter().sorted_by_key(|(_, operation)| operation.at()) {
-            write!(out, "{} {id} · {} · ", operation.at(), operation.request())?;
-            match operation.outcome() {
-                Some(OperationOutcome::Applied) => write!(out, "applied")?,
-                Some(OperationOutcome::Rejected { reason }) => write!(out, "rejected ({reason})")?,
-                None => write!(out, "pending")?,
-            }
-            writeln!(out, " · {} native receipts", operation.receipts().len())?;
-        }
         Ok(())
     }
 }
@@ -137,30 +124,31 @@ impl fmt::Display for Inspection {
 #[derive(Debug, Serialize)]
 pub struct History {
     pub environment: Name,
-    pub revisions: Vec<Revision>,
+    pub revisions: Vec<Committed>,
 }
 
 impl fmt::Display for History {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "Revision history for {}", self.environment)?;
-        self.revisions.iter().try_for_each(|revision| writeln!(out, "  {revision}"))
+        self.revisions.iter().try_for_each(|committed| writeln!(out, "  {committed}"))
     }
 }
 
 #[derive(Debug, Serialize)]
 pub struct ClaimRemoval {
     pub environment: Name,
-    pub removed: Option<Holder>,
+    pub removed: Vec<Holder>,
 }
 
 impl fmt::Display for ClaimRemoval {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { environment, removed } = self;
-        match removed {
-            Some(Holder { user, host, program, command, started }) =>
-                writeln!(out, "claim on {environment}: removed\n  user: {user}\n  host: {host}\n  program: {program}\n  command: {command}\n  started: {started}"),
-            None => writeln!(out, "claim on {environment}: absent"),
+        if removed.is_empty() {
+            return writeln!(out, "claim on {environment}: absent");
         }
+        removed.iter().try_for_each(|Holder { user, host, program, command, started }| {
+            writeln!(out, "claim on {environment}: removed\n  user: {user}\n  host: {host}\n  program: {program}\n  command: {command}\n  started: {started}")
+        })
     }
 }
 
@@ -215,8 +203,8 @@ pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &
         let storage = stored(document, host, environment).await?;
         let readers = OptionFuture::from(document.state.as_ref().map(|_| storage.readers(environment))).await.transpose()?.flatten();
         let state = match storage.inspect(environment).await? {
-            (Some(state), holder) => State::Recorded(Box::new(StateRecord::from_state(state, holder)?)),
-            (None, holder) => State::Absent { holder },
+            (Some(state), holders) => State::Recorded(Box::new(StateRecord::from_state(state, holders)?)),
+            (None, holders) => State::Absent { holders },
         };
         Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), readers, state })
     })
@@ -226,7 +214,7 @@ pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &
 pub async fn history(run: &Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
     run.bounded(async || {
         let retained = stored(document, host, environment).await?.read(environment).await?;
-        let revisions = retained.history().map(|release| release.revision).sorted_unstable_by(|left, right| right.cmp(left)).take(limit.map_or(usize::MAX, NonZero::get)).collect();
+        let revisions = retained.history().take(limit.map_or(usize::MAX, NonZero::get)).collect();
         Ok(History { environment: environment.clone(), revisions })
     })
     .await
@@ -260,10 +248,10 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
     }
 }
 
-pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name) -> Result<ClaimRemoval, DeploymentError> {
+pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name, addresses: &[Address]) -> Result<ClaimRemoval, DeploymentError> {
     run.bounded(async || {
         let storage = ClaimStore::unread(document, host, &state_inputs(document, host, &environment).await?).await?;
-        let removed = storage.unlock(&environment).await?;
+        let removed = storage.unlock(&environment, &if addresses.is_empty() { Scope::everything() } else { Scope::write(addresses) }).await?;
         Ok(ClaimRemoval { environment, removed })
     })
     .await
@@ -274,11 +262,7 @@ pub async fn transfer(run: &Run, document: &Document, host: &Host, to: Option<St
         let reason = "the definition already keeps its state there. Move with the definition that names the previous store".to_owned();
         return Err(DeploymentError::Destination { name: placed(to.as_ref()), reason });
     }
-    let target = Document { state: to, ..document.clone() }.compile().map_err(|error| match error {
-        DocumentError::Rules { refusals, .. } => DeploymentError::Refused { refusals, environment: None },
-        DocumentError::Shape(source) => source.into(),
-    })?;
-    let target = target.into_document();
+    let target = Document { state: to, ..document.clone() }.compile()?.into_document();
     run.bounded(async || ClaimStore::declared(&target, host, &state_inputs(document, host, leading(document)).await?).await).await?;
     let (environments, failure) = each(run, document, host, async |origin, environment, held| {
         let destination = ClaimStore::declared(&target, host, held).await?;

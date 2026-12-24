@@ -570,6 +570,62 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
     .await
 }
 
+// --- [TASKS]
+
+#[tokio::test]
+async fn a_task_runs_once_for_its_release_and_a_seed_once_for_its_database() -> Result<(), Box<dyn Error>> {
+    let app = |migration: &str| {
+        let processes = json!({
+            "serve": { "entry": ENTRY },
+            "migrate": { "entry": ["sh", "-c", migration], "run": "release" },
+            "fill": { "entry": ["sh", "-c", "exit 0"], "run": { "seed": "db" } }
+        });
+        json!({ "id": "app:web", "source": web()["source"], "resources": web()["resources"], "processes": processes })
+    };
+    let (slow, quick, failing) = ("sleep 6", "exit 0", "echo refused; exit 3");
+    Box::pin(prepared("release-task", (json!([app(slow)]), json!([]), None), async |trial| {
+        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
+        let command = trial.command(&trial.author, &["apply", "--json", &environment]);
+        let mut controller = { command }.spawn()?;
+        let migration = trial.project.container_name("app.web.migrate");
+        let running = async || trial.workloads().await.map(|held| held.iter().any(|(name, held)| name.starts_with(&migration) && held.state == RUNNING));
+        timeout(WITHIN, async {
+            while !running().await? {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+        controller.kill().await?;
+
+        let released = async |trial: &mut Trial| -> Result<(BTreeSet<String>, [usize; 2], String), Box<dyn Error>> {
+            let applied = timeout(WITHIN, trial.command(&trial.author, &["apply", "--json", &environment]).output()).await??;
+            let report: Partial = read(&applied.stdout)?;
+            let writes = trial.machine.written();
+            let created = ["migrate", "fill"].map(|task| writes.iter().filter(|write| creates_application(write) && write.contains(&format!(".app.web.{task}"))).count());
+            Ok((report.released, created, report.failures.join("\n")))
+        };
+        let web = BTreeSet::from(["web".to_owned()]);
+        assert_eq!(released(trial).await?, (web.clone(), [1, 1], String::new()), "the killed run's migration finishes, and the seed runs on the new database");
+        assert_eq!(released(trial).await?, (web.clone(), [0, 0], String::new()), "the same release runs neither again");
+
+        let stated = |from: &str, to: &str| -> io::Result<()> { fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(from, to)) };
+        stated(slow, quick)?;
+        assert_eq!(released(trial).await?, (web.clone(), [1, 0], String::new()), "a new release migrates again, on the seeded database");
+
+        stated(quick, failing)?;
+        let (refused, created, reason) = released(trial).await?;
+        assert_eq!((refused, created, reason.contains("refused")), (BTreeSet::new(), [1, 0], true), "{reason}");
+        let (repeated, created, reason) = released(trial).await?;
+        assert_eq!((repeated, created, reason.contains("refused")), (BTreeSet::new(), [0, 0], true), "a failed migration keeps its result: {reason}");
+        let serving = trial.workloads().await?;
+        let replicas = [1, 2].map(|replica| serving.get(&trial.project.container_name(format_args!("app.web.serve.{replica}"))).map(|held| held.state));
+        assert_eq!(replicas, [Some(RUNNING); 2], "the released version keeps serving");
+        Ok(())
+    }))
+    .await
+}
+
 // --- [NEIGHBORS]
 
 #[derive(Debug, Deserialize)]

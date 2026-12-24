@@ -1,3 +1,4 @@
+use core::iter;
 use core::num::NonZero;
 use std::error::Report;
 use std::io;
@@ -184,7 +185,10 @@ impl Failure {
         let next = error.recovery().map(|(recovery, environment)| {
             let request = CallToolRequestParams::new(tool_name(recovery.request()));
             match environment {
-                Some(environment) => request.with_arguments(JsonObject::from_iter([("environment".to_owned(), json!(environment))])),
+                Some(environment) => {
+                    let contested = error.contested().map(|address| ("addresses".to_owned(), json!([address])));
+                    request.with_arguments(iter::once(("environment".to_owned(), json!(environment))).chain(contested).collect())
+                }
                 None => request,
             }
         });

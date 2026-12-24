@@ -91,7 +91,8 @@ pub enum Scope {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Schema {
     pub instance: Name,
     pub owner: Address,
@@ -220,11 +221,16 @@ impl Plan {
             *basis = state;
             *schemas = definitions.digests().collect();
         }
+        for (app, (_, images)) in &builds.restored {
+            self.applications.get_mut(app).into_iter().for_each(|report| report.image = images.values().next().cloned().or_else(|| report.image.take()));
+        }
         for (app, planned) in &builds.planned {
             let Some((report, planned)) = self.applications.get_mut(app).zip(planned.as_ref()) else { continue };
             (report.capture, report.image) = (Some(planned.capture.clone()), planned.image().cloned());
         }
     }
+
+    pub(crate) fn schemas(&self) -> &[Schema] { if let Scope::Named { schemas, .. } = &self.scope { schemas } else { &[] } }
 
     pub(crate) fn propose(&mut self, selected: Selection, proposed: Graph<Address, Value>) {
         if let Scope::Named { selection, changes, .. } = &mut self.scope {

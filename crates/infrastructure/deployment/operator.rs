@@ -65,7 +65,7 @@ impl<'project> Operator<'project> {
 
     pub(crate) async fn claimed<T>(&self, run: &Run, command: impl Display, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let store = run.bounded(async || self.store().await).await?;
-        let claim = store.open(&self.name(), &self.host.claimant(command)).await?;
+        let claim = store.open(&self.name(), zirbana_state::Scope::everything(), &self.host.claimant(command)).await?;
         let outcome = run.bounded(async || work(&claim).await).await;
         released(claim, outcome).await
     }

@@ -23,19 +23,17 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::placement::{AddressedRoute, Placement};
+use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_reverse_proxy::traefik::Routes;
 use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::{Listener, Route};
-use zirbana_state::records::Revision;
 
 use self::gateway::{Entry, RESOLVER, retained_proxy, serving};
-use self::publication::{BackendLocation, Expected, Release, backend_locations};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
-use crate::journal::OperationTarget;
 use crate::network::connectivity::Paths;
 use crate::ownership::{self, WorkloadLabel, labelled};
-use crate::state::{Claim, Snapshot};
+use crate::state::Snapshot;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -43,13 +41,9 @@ pub(crate) mod dns;
 pub(crate) mod edge;
 mod gateway;
 mod publication;
-mod repair;
-mod rollback;
 
 pub(crate) use gateway::{Gateway, ProxyContainer};
-pub(crate) use publication::{detach, live_backends, occupied, published, recreated, retained_backends};
-pub(crate) use repair::repair;
-pub(crate) use rollback::{rollback, rollback_machines, rollback_source};
+pub(crate) use publication::{Publication, Published, ROUTES, detach, live_backends, occupied, publications, published, retained_backends};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -101,7 +95,7 @@ impl ContainerScope<'_> {
 struct Upstreams<'route> {
     route: &'route AddressedRoute,
     endpoints: NEBTreeSet<SocketAddr>,
-    sources: Vec<(SocketAddr, BackendLocation)>,
+    containers: Vec<(Name, String)>,
 }
 
 pub(crate) struct Ingress<'deployment> {
@@ -152,12 +146,12 @@ pub(crate) fn origin(paths: &Paths<'_>, machine: &Id<{ Kind::Machine }>) -> Resu
 }
 
 pub(crate) fn owner(environment: &Environment, placement: &Placement, state: &Snapshot) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
-    let held = state.journal().iter().rev().find_map(|(id, _)| if let OperationTarget::Ingress { machine, .. } = &id.target { Some(machine) } else { None });
+    let held = publications(state)?.into_iter().find(|(_, held)| !held.is_empty()).map(|(_, held)| held.gateway);
     match (placement.ingress.as_ref(), held) {
-        (Some(assigned), Some(held)) if assigned != held =>
+        (Some(assigned), Some(held)) if *assigned != held =>
             Err(refused(assigned.name(), format!("ingress is owned by {}; its listener and certificate state must move before changing the owner", held.name()))),
         (None, _) if !placement.routes.is_empty() => Err(refused(environment.id.name(), "no ingress gateway has been assigned")),
-        (assigned, held) => Ok(assigned.or(held).cloned()),
+        (assigned, held) => Ok(assigned.cloned().or(held)),
     }
 }
 
@@ -213,47 +207,40 @@ impl<'deployment> Ingress<'deployment> {
         (owner, routes): (&Address, &[&'deployment AddressedRoute]),
         engines: impl Fn(&Name) -> Result<(&'deployment Docker, Option<IpAddr>), DeploymentError>,
         backends: &[(Name, Backend)],
-        (claim, revision): (&Claim, Revision),
-    ) -> Result<(), DeploymentError> {
+        (held, record): (Published, impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>),
+    ) -> Result<Publication, DeploymentError> {
         let upstreams = stream::iter(routes).map(async |route| self.upstream(route, &engines, backends).await).buffered(self.bound.get()).try_collect::<Vec<_>>().await?;
         let direct = self.direct()?.collect::<BTreeSet<_>>();
         let certificates = self.certificates().filter(|_| !direct.is_empty());
-        let hosts = routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| &route.address.fqdn).collect::<BTreeSet<_>>();
-        let release = Release {
-            configuration: configured(&upstreams, certificates)?,
-            backends: backend_locations(self.gateway.owner.name(), upstreams.iter().flat_map(|upstream| &upstream.sources))?,
-            names: hosts.iter().filter(|host| certificates.is_some() && direct.contains(**host)).map(|&host| host.clone()).collect(),
-            domains: hosts.into_iter().cloned().collect(),
-        };
-        let drain_for = routes.iter().filter_map(|route| self.drains(route)).max().unwrap_or_default();
+        let wanted = (owner, configured(&upstreams, certificates)?, grouped(upstreams.into_iter().flat_map(|upstream| upstream.containers).map(|(machine, id)| (machine, [id]))));
+        let drain_for = routes.iter().filter_map(|route| self.drains(route)).max().unwrap_or(LEAVES_WITHIN);
         let (proxy, loaded) = self.opened()?;
-        self.gateway.switch(proxy, (owner, release), Expected::Loaded(loaded), (claim, revision), (drain_for, self.bound)).await
+        self.gateway.switch((proxy, Some(loaded)), wanted, held, record, (drain_for, self.bound)).await
     }
 
-    pub(crate) async fn withdraw(&self, owner: &Address, (claim, revision): (&Claim, Revision)) -> Result<(), DeploymentError> {
-        let (proxy, loaded) = self.opened()?;
-        self.gateway.switch(proxy, (owner, Release::default()), Expected::Loaded(loaded), (claim, revision), (LEAVES_WITHIN, self.bound)).await?;
-        self.gateway.commit(owner, (claim, revision)).await
-    }
-
-    pub(crate) async fn announce(&self, host: &Domain, connected: &str, claim: &Claim, revision: Revision, accounts: &Accounts, within: Duration) -> Result<(), DeploymentError> {
+    pub(crate) async fn announce(
+        &self,
+        host: &Domain,
+        connected: &str,
+        accounts: &Accounts,
+        (step, state): (&mut Step<'_, Address, DeploymentError>, &Snapshot),
+        within: Duration,
+    ) -> Result<Outputs, DeploymentError> {
         let Gateway { project, owner, .. } = self.gateway;
-        let Some((zone, edge)) = self.destinations()?.remove(host) else { return Ok(()) };
+        let Some((zone, edge)) = self.destinations()?.remove(host) else { return Ok(Outputs::default()) };
         if edge.is_some() {
             let entrance = self.tunnels.lock().unwrap_or_else(PoisonError::into_inner).get(host).cloned();
             let entrance = entrance.ok_or_else(|| refused(owner.name(), format!("the tunnel of {host} is not connected")))?;
             entrance.cache(host, ownership::owner(project)).await?;
-            return dns::published((project, owner), (host, zone), dns::Destination::Records(vec![entrance.record(host)?]), claim, revision, accounts, within).await;
+            return dns::publish((project, owner), (host, zone), dns::Destination::Records(vec![entrance.record(host)?]), accounts, (step, state), within).await;
         }
         let (origins, ttl) = (self.addresses(connected)?, self.environment.ingress.as_ref().and_then(|entry| entry.ttl));
-        dns::published((project, owner), (host, zone), dns::Destination::Direct { origins: &origins, ttl }, claim, revision, accounts, within).await?;
-        match self.certificates() {
-            None => Ok(()),
-            Some(_) => {
-                let held = serving(self.gateway.docker, &self.opened()?.0).certificates(&BTreeSet::from([host.to_string()]), within).await?;
-                held.map(drop).ok_or_else(|| refused(owner.name(), format!("the proxy holds no certificate for {host} yet")))
-            }
+        let published = dns::publish((project, owner), (host, zone), dns::Destination::Direct { origins: &origins, ttl }, accounts, (step, state), within).await?;
+        if self.certificates().is_some() {
+            let held = serving(self.gateway.docker, &self.opened()?.0).certificates(&BTreeSet::from([host.to_string()]), within).await?;
+            held.map(drop).ok_or_else(|| refused(owner.name(), format!("the proxy holds no certificate for {host} yet")))?;
         }
+        Ok(published)
     }
 
     fn opened(&self) -> Result<&(String, LoadedConfiguration), DeploymentError> { self.proxy.get().ok_or_else(|| refused(self.gateway.owner.name(), "the ingress proxy is not running")) }
@@ -272,7 +259,7 @@ impl<'deployment> Ingress<'deployment> {
         backends: &[(Name, Backend)],
     ) -> Result<Upstreams<'deployment>, DeploymentError> {
         let owner = self.gateway.owner.name();
-        let sources = match &route.route.target {
+        let sources: Vec<(SocketAddr, (Name, String))> = match &route.route.target {
             Target::Declared(address) if address.kind() == Kind::Container => {
                 let container = self.placement.resources.containers.iter().find(|container| Address::from(&container.id) == *address);
                 let container = container.ok_or_else(|| refused(owner, format!("{address} has no deployment assignment")))?;
@@ -289,7 +276,7 @@ impl<'deployment> Ingress<'deployment> {
             Target::Identity => return Err(refused(owner, "identity service routes require a deployed directory")),
         };
         let endpoints = NEBTreeSet::try_from_set(sources.iter().map(|(address, _)| *address).collect()).ok_or_else(|| refused(owner, format!("{} has no ready backend", route.address.fqdn)))?;
-        Ok(Upstreams { route, endpoints, sources })
+        Ok(Upstreams { route, endpoints, containers: sources.into_iter().map(|(_, container)| container).collect() })
     }
 }
 

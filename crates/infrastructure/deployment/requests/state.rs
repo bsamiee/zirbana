@@ -10,7 +10,7 @@ use serde_with::DeserializeFromStr;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::provider::Store;
-use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana::reference::{Address, Id, Kind, LOCAL};
 use zirbana_state::Readers;
 
 use super::{Effect, Reply, Request, defined};
@@ -114,6 +114,9 @@ impl Request for Adopt {
 pub struct Unlock {
     #[arg(help = "Environment whose state is claimed")]
     pub environment: Name,
+    #[arg(value_name = "ADDRESS", help = "End the claims on these addresses alone, such as `app:shop`. Defaults to every claim")]
+    #[serde(default)]
+    pub addresses: Vec<Address>,
 }
 
 #[async_trait(?Send)]
@@ -125,7 +128,7 @@ impl Request for Unlock {
     fn environment(&self) -> Option<&Name> { Some(&self.environment) }
 
     async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        defined(lifetime, host, async |run, definition| reply.send(&inspection::unlock(run, definition.document(), host, self.environment).await?)).await
+        defined(lifetime, host, async |run, definition| reply.send(&inspection::unlock(run, definition.document(), host, self.environment, &self.addresses).await?)).await
     }
 }
 

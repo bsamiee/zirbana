@@ -175,7 +175,7 @@ async fn state_moves_and_changes_readers_through_the_commands() -> Result<(), Bo
     let local = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Directory(Directory::Store))), &Name::try_new("studio")?, None);
     let web = Name::try_new("web")?;
     for environment in ["production", "staging"] {
-        let claim = local.open(&Name::try_new(environment)?, &holder("ann")).await?;
+        let claim = local.open(&Name::try_new(environment)?, Scope::everything(), &holder("ann")).await?;
         claim.update(|draft| Ok::<_, StateFailure>(draft.contents.hosts.insert(web.clone(), format!("key of {environment}")))).await?;
         claim.release().await?;
     }

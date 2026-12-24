@@ -18,11 +18,10 @@ use zirbana::machine::{Capacity, Retirement, StorageDisposition};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::incus::{Endpoint, Machine};
-use zirbana::reference::{Address, Id};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::journal::OperationTarget;
 use zirbana_deployment::retirement::report::{self, Outcome, Retained};
 use zirbana_deployment::retirement::{self, Applied, Selection};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
@@ -127,7 +126,7 @@ impl Fleet {
         let store = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Directory(Directory::Store))), &backend, None);
         let started = Timestamp::now();
         let holder = Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana 1.0.0".into(), command: "create".to_owned(), started };
-        let claim = store.open(&environment, &holder).await?;
+        let claim = store.open(&environment, zirbana_state::Scope::everything(), &holder).await?;
         let owner = claim
             .update(|state| {
                 let mut record = |Retirement { machine, capacity, provider_id, .. }: &Retirement, immutable: Uuid| {
@@ -145,6 +144,7 @@ impl Fleet {
                         basis: None,
                         receipt: None,
                         outcome: Some(Ok(outputs)),
+                        ended: None,
                     };
                     state.records.insert(machine.into(), Record { standing: Some(created), latest: None });
                     state.contents.hosts.insert(machine.name().clone(), format!("host key of {machine}"));
@@ -182,13 +182,13 @@ impl Fleet {
 }
 
 #[track_caller]
-fn assert_report(outcomes: &[Outcome], completed: Option<&OperationTarget>, unavailable: &[&str]) {
+fn assert_report(outcomes: &[Outcome], completed: Option<&report::Target>, unavailable: &[&str]) {
     let (blocked, settled): (BTreeSet<&str>, Vec<_>) = outcomes
         .iter()
         .filter(|outcome| !matches!(outcome, Outcome::Retained { machine, resource: Retained::Machine } if unavailable.contains(&machine.as_ref())))
         .partition_map(|outcome| match outcome {
             Outcome::Unavailable { location: report::Location::Machine(machine), .. } => Either::Left(machine.as_ref()),
-            Outcome::Removed(id) | Outcome::Recovered(id) => Either::Right(Some(&id.target)),
+            Outcome::Removed(target) | Outcome::Absent(target) => Either::Right(Some(target)),
             _ => Either::Right(None),
         });
     assert_eq!((settled, blocked), (completed.map(Some).into_iter().collect(), unavailable.iter().copied().collect()), "{outcomes:?}");
@@ -203,13 +203,13 @@ fn assert_report(outcomes: &[Outcome], completed: Option<&OperationTarget>, unav
 #[tokio::test]
 async fn only_confirmed_instance_absence_completes_the_original_delete(#[case] receipt: Option<Uuid>, #[case] unknown: Instance) -> Result<(), Box<dyn Error>> {
     let fleet = Fleet::start(receipt).await?;
-    let worker = Id::parse_name("worker")?;
+    let worker = Id::<{ Kind::Machine }>::parse_name("worker")?;
     let mut owned = fleet.state().await?.contents;
     let first = fleet.checkout("first")?;
     assert_report(&fleet.apply(&fleet.plan(&first).await?, &first).await?.outcomes, None, &["worker", "spare"]);
     assert_eq!(fleet.peer().polled, receipt, "the issued operation expired while the instance was unreadable");
     let pending = fleet.state().await?;
-    let (address, target) = (Address::from(&worker), OperationTarget::Machine(worker.clone()));
+    let (address, target) = (Address::from(&worker), report::Target::Resource((&worker).into()));
     let request = pending.record(&address).and_then(Record::open).ok_or("missing pending retirement")?;
 
     let second = fleet.checkout("second")?;

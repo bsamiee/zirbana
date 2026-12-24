@@ -22,9 +22,9 @@ use zirbana_deployment::{DeploymentError, RecordError, site_configuration};
 use zirbana_placement::catalog::Generated;
 
 mod incus;
-mod journal;
 mod peering;
 mod provisioning;
+mod releases;
 mod retirement;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------

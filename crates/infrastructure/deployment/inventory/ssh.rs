@@ -1,6 +1,6 @@
 use core::error::Error;
 use core::fmt;
-use core::net::{IpAddr, SocketAddr};
+use core::net::IpAddr;
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +8,7 @@ use std::error::Report;
 use std::path::Path;
 use std::sync::Arc;
 
-use bollard::models::{ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum, DeviceRequest, PortSummaryTypeEnum, SystemInfo};
+use bollard::models::{ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum, DeviceRequest, SystemInfo};
 use bytesize::ByteSize;
 use futures::future::OptionFuture;
 use serde::Serialize;
@@ -54,39 +54,14 @@ pub(crate) struct Container {
     pub(crate) process: Option<ProcessReference>,
     pub(crate) running: bool,
     pub(crate) release: Option<uuid::Uuid>,
-    bridge: Option<IpAddr>,
-    ports: Vec<(u16, SocketAddr)>,
 }
 
 impl Container {
-    fn read(native: &ContainerSummary, bridge: &str) -> Option<Self> {
+    fn read(native: &ContainerSummary) -> Option<Self> {
         let id = native.id.clone()?;
-        let bridge = native
-            .network_settings
-            .as_ref()
-            .and_then(|settings| settings.networks.as_ref()?.get(bridge))
-            .and_then(|endpoint| endpoint.ip_address.iter().chain(&endpoint.global_ipv6_address).find_map(|address| address.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())));
-        let ports = native
-            .ports
-            .iter()
-            .flatten()
-            .filter(|port| port.typ == Some(PortSummaryTypeEnum::TCP))
-            .filter_map(|port| {
-                let ip = port.ip.as_ref()?.parse::<IpAddr>().ok()?.to_canonical();
-                let outer = NonZero::new(port.public_port?)?;
-                Some((port.private_port, SocketAddr::new(ip, outer.get())))
-            })
-            .collect();
         let process = labelled(native.labels.as_ref(), WorkloadLabel::Application).and_then(|host| ProcessReference::from_hostname(host).ok());
         let release = labelled(native.labels.as_ref(), WorkloadLabel::Release).and_then(|release| release.parse().ok());
-        Some(Self { id, process, running: native.state == Some(ContainerSummaryStateEnum::RUNNING), release, bridge, ports })
-    }
-
-    pub(crate) fn endpoint(&self, origin: Option<IpAddr>, port: u16) -> Option<SocketAddr> {
-        match origin.as_ref().map(IpAddr::to_canonical) {
-            Some(ip) => self.ports.iter().find_map(|&(inside, outside)| (inside == port && outside.ip() == ip).then_some(outside)),
-            None => self.bridge.map(|ip| SocketAddr::new(ip, port)),
-        }
+        Some(Self { id, process, running: native.state == Some(ContainerSummaryStateEnum::RUNNING), release })
     }
 }
 
@@ -251,9 +226,8 @@ pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project,
         Ok((docker, accelerators, engine)) => (Ok(docker), accelerators, Some(engine)),
         Err(error) => (Err(Arc::new(error)), None, None),
     };
-    let bridge = project.network().name;
     let owned = engine.iter().flat_map(|(_, _, held)| &held.listed).filter(|native| project.owns(native.labels.as_ref())).cloned().collect::<Vec<_>>();
-    let containers = current(project, &owned).filter_map(|(name, native)| Some((name.into_owned(), Container::read(native, &bridge)?))).collect();
+    let containers = current(project, &owned).filter_map(|(name, native)| Some((name.into_owned(), Container::read(native)?))).collect();
     let containers = docker.as_ref().map(|_| containers).map_err(Arc::clone);
     let bootstrap = docker.is_err() && Installation::observe(&host, GROUP).await.is_ok_and(|state| !state.changes(&RELEASE).is_empty());
     Ok((Observation { machine: machine?, docker, connectivity: interfaces.into(), accelerators, containers: Some(containers), bootstrap }, engine))

@@ -44,6 +44,9 @@ impl Scope {
     pub fn reading(self, addresses: impl IntoIterator<Item: Display>) -> Self { Self { read: addresses.into_iter().map(|address| address.to_string()).collect(), ..self } }
 
     #[must_use]
+    pub fn writes(&self, address: &impl Display) -> bool { within(&self.write, address) }
+
+    #[must_use]
     pub fn covers(&self, address: &impl Display) -> bool { [&self.write, &self.read].into_iter().any(|held| within(held, address)) }
 
     pub(crate) fn contested<'scope>(&'scope self, other: &'scope Self) -> Option<&'scope str> {

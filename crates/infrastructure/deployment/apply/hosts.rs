@@ -1,7 +1,6 @@
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
 
 use bollard::models::DeviceRequest;
 use futures::future::OptionFuture;
@@ -46,7 +45,6 @@ pub(super) struct Host<'run> {
     pub login: OnceCell<zirbana_ssh::Client>,
     pub runtime: OnceCell<Runtime>,
     pub settled: OnceCell<Observation>,
-    pub unrestored: Mutex<Vec<(Address, DeploymentError)>>,
     pub proxies: tokio::sync::Mutex<()>,
 }
 
@@ -64,8 +62,8 @@ pub(super) struct Runtime {
 impl<'run> Host<'run> {
     pub(super) fn new(machine: &'run Machine, planned: Option<&'run Reached>, inventory: &'run Inventory) -> Self {
         let facts = inventory.machines.get(machine.id.name()).and_then(|held| held.host.as_ref());
-        let (login, runtime, settled, unrestored, proxies) = Default::default();
-        Self { machine, target: Target::default(), planned, facts, login, runtime, settled, unrestored, proxies }
+        let (login, runtime, settled, proxies) = Default::default();
+        Self { machine, target: Target::default(), planned, facts, login, runtime, settled, proxies }
     }
 
     pub(super) fn facts(&self) -> Option<&ssh::Observation> { self.runtime.get().and_then(|runtime| runtime.facts.as_ref()).or(self.facts) }
@@ -118,9 +116,11 @@ impl<'run> Deploying<'run> {
                 (connection, (docker, daemon, observed), Some(facts))
             }
         };
-        if self.planning.gateway.as_ref() == Some(&host.machine.id) {
-            let unrestored = Gateway::new(&docker, project, &host.machine.id).restore_unfinished(self.claim, self.release.identity.revision).await;
-            host.unrestored.lock().unwrap_or_else(PoisonError::into_inner).extend(unrestored);
+        for (address, publication) in self.planning.unfinished()?.into_iter().filter(|(_, publication)| publication.gateway == host.machine.id) {
+            match Gateway::new(&docker, project, &host.machine.id).restore(&publication).await {
+                Ok(()) => self.claim.record(&address, |held| held.reject(format!("release {} replaced it", self.release.identity.revision))).await?,
+                Err(error) => tracing::error!(%address, %error, "the routes of an unfinished release remain"),
+            }
         }
         let observed = if observed.replacing(project).is_empty() {
             observed
@@ -272,7 +272,7 @@ impl<'run> Deploying<'run> {
         let (services, refused) = self.resolved(host);
         refused.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
         let apps = self.placement.runs_on(&host.machine.id).map(|(placed, _)| placed.process.app.clone()).collect::<BTreeSet<_>>();
-        let scope = (self.release.identity.revision, Some((&apps, &host.machine.id)));
+        let scope = Some((&apps, &host.machine.id));
         let services = services.contents(instance, |owner| self.planning.includes(owner));
         let _writing = OptionFuture::from(services.shares_a_proxy().then(|| host.proxies.lock())).await;
         let record = self.claim.state().contents.record.clone();
