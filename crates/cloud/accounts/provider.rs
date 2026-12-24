@@ -21,6 +21,8 @@ pub enum Provider {
     #[display("DigitalOcean")]
     Digitalocean,
     Doppler,
+    #[display("GitHub")]
+    Github,
     #[display("Google Cloud")]
     Google,
     Hostinger,

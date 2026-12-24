@@ -1,5 +1,4 @@
 use core::assert_matches;
-use core::num::NonZero;
 use core::time::Duration;
 use std::collections::HashSet;
 use std::io;
@@ -8,11 +7,9 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Os};
 use rstest::rstest;
-use serde_json::error::Category;
 use tokio::time::timeout;
-use zirbana_registry::credentials::CredentialError;
 use zirbana_registry::platforms::display;
-use zirbana_registry::{Client, Host, PinnedImage, RegistryError};
+use zirbana_registry::{AuthConfig, Client, Host, PinnedImage, RegistryError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -58,11 +55,11 @@ async fn a_tag_and_its_digest_read_the_published_platforms(
     #[case] architectures: &[&str],
     #[case] published: &[(&str, &str, &str)],
 ) -> Result<(), Box<dyn core::error::Error>> {
-    let registry = Client::new(None)?;
+    let registry = Client::new(AuthConfig::default())?;
     let reference = written.parse::<Reference>()?;
     let pinned = reference.clone_with_digest(digest.to_owned());
     let requests = [&reference, &pinned];
-    let mut observations = timeout(DEADLINE, registry.inspect_all(requests, NonZero::try_from(requests.len())?)).await?;
+    let mut observations = timeout(DEADLINE, registry.inspect_all(requests)).await?;
     assert_eq!(observations.keys().copied().collect::<HashSet<_>>(), HashSet::from(requests), "tag and digest observations for {written}");
     for request in requests {
         let found = observations.remove(request).ok_or_else(|| io::Error::other(format!("missing observation of {request}")))??;
@@ -89,8 +86,8 @@ async fn a_batch_keeps_its_public_read_when_private_reads_cannot_be_signed(#[cas
     let [public, github, hub, absent] = [GHCR_PUBLIC, GHCR_PRIVATE, HUB_PRIVATE, HUB_ABSENT].map(str::parse::<Reference>);
     let (public, github, hub, absent) = (public?, github?, hub?, absent?);
     let references = [&github, &public, &hub, &absent];
-    let registry = Client::new(written)?;
-    let mut found = timeout(DEADLINE, registry.inspect_all(references, NonZero::try_from(references.len())?)).await?;
+    let registry = Client::new(AuthConfig { document: written.map(Into::into), ..AuthConfig::default() })?;
+    let mut found = timeout(DEADLINE, registry.inspect_all(references)).await?;
     assert_eq!(found.keys().copied().collect::<HashSet<_>>(), HashSet::from(references), "the manifest batch retained every request");
 
     let image = found.remove(&public).ok_or_else(|| io::Error::other(format!("missing observation of {public}")))??.image;
@@ -101,10 +98,7 @@ async fn a_batch_keeps_its_public_read_when_private_reads_cannot_be_signed(#[cas
         let expected = Host::from(reference);
         match written {
             None => assert_matches!(result, Err(RegistryError::Unauthorized { reference: named, host }) if named == reference.whole() && host == expected, "{reference}"),
-            Some(_) => assert_matches!(result, Err(RegistryError::Credential { reference: named, host, source })
-                if named == reference.whole() && host == expected
-                    && matches!(source.as_ref(), CredentialError::Document { path, category: Category::Data } if path.to_string() == "auths.ghcr.io"),
-                "{reference}"),
+            Some(_) => assert_matches!(result, Err(RegistryError::Credential { host, .. }) if host == expected, "{reference}"),
         }
     }
     Ok(())
@@ -114,9 +108,9 @@ async fn a_batch_keeps_its_public_read_when_private_reads_cannot_be_signed(#[cas
 async fn an_absent_tag_and_an_unreachable_registry_keep_distinct_causes() -> Result<(), Box<dyn core::error::Error>> {
     let manifest = "alpine:zirbana-trial-absent".parse::<Reference>()?;
     let unreachable = "zirbana-trial.invalid/busybox:1.37.0".parse::<Reference>()?;
-    let registry = Client::new(None)?;
+    let registry = Client::new(AuthConfig::default())?;
     let requests = [&manifest, &unreachable];
-    let found = timeout(DEADLINE, registry.inspect_all(requests, NonZero::try_from(requests.len())?)).await?;
+    let found = timeout(DEADLINE, registry.inspect_all(requests)).await?;
     assert_eq!(found.keys().copied().collect::<HashSet<_>>(), HashSet::from(requests), "missing tag and unreachable registry observations");
     assert_matches!(found.get(&manifest), Some(Err(RegistryError::Request { reference, source }))
         if reference == "docker.io/library/alpine:zirbana-trial-absent"

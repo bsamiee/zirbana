@@ -16,10 +16,10 @@ use opentelemetry::trace::TraceId;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_NAME, SERVICE_NAMESPACE};
 use serde::{Deserialize, Serialize};
+use sqlx::QueryBuilder;
 use sqlx::error::BoxDynError;
-use sqlx::sqlite::{SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::types::{Json, Text};
-use sqlx::{QueryBuilder, Sqlite, SqlitePool};
+use sqlx_sqlite::{Sqlite, SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use uuid::Uuid;
 
 pub use self::exceptions::{ErrorEvent, ExceptionGroup, ExceptionOrigin};

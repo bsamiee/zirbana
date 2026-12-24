@@ -8,18 +8,22 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
+use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Project as Definition;
+use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::plan::Target;
-use zirbana_deployment::record::{Instance, Record};
+use zirbana_deployment::record::Instance;
+use zirbana_deployment::state::ClaimStore;
 use zirbana_deployment::{DeploymentError, DriverError, rollout};
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::catalog::{Generated, instance};
 use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_postgres::Endpoints;
+use zirbana_state::Files;
 
 use super::cleanup::Cleanup;
 use super::endpoint::local_docker;
@@ -51,7 +55,7 @@ impl LocalServices {
     }
 
     pub(crate) async fn apply(&self, resources: Value, local: Value) -> Result<(), Box<dyn Error>> {
-        let apps = resources.as_object().into_iter().flatten().map(|(app, resources)| json!({"id": format!("app:{app}"), "source": {"node": {"folder": format!("./{app}")}}, "resources": resources}));
+        let apps = resources.as_object().into_iter().flatten().map(|(app, resources)| json!({"id": format!("app:{app}"), "source": {"node": {"path": format!("./{app}")}}, "resources": resources}));
         let document = json!({"schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "local": local, "apps": apps.collect::<Vec<_>>()});
         self.apply_document(&document).await?;
         Ok(())
@@ -65,10 +69,10 @@ impl LocalServices {
     }
 
     pub(crate) async fn stored(&self, category: ServiceKind) -> io::Result<Instance> {
-        let store = EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name });
-        let mut record = zirbana_state::file::read::<Record>(&store, &self.backend).await.map_err(io::Error::other)?;
+        let store = ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name })), &self.backend, None);
+        let mut state = store.read(&literal!(Name, LOCAL)).await.map_err(io::Error::other)?;
         let name = instance(category);
-        record.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
+        state.contents.record.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
     }
 
     pub(crate) fn container(&self, category: ServiceKind) -> String { self.project.container_name(instance(category)) }

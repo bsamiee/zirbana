@@ -30,12 +30,12 @@ use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::inspection::repair;
+use zirbana_deployment::journal::{Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_deployment::plan::Proposal;
-use zirbana_deployment::record::Deployed;
 use zirbana_deployment::rollout::Applied;
+use zirbana_deployment::state::ClaimStore;
 use zirbana_deployment::{Cancel, DeploymentError};
-use zirbana_state::environment::ClaimStore;
-use zirbana_state::journal::{Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::Files;
 
 use super::incus;
 
@@ -141,13 +141,12 @@ impl Studio {
     fn project(home: &Path, size: &str) -> Result<Project, DocumentError> {
         let web = json!({
             "id": "machine:web",
-            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio"}},
-            "server": {"incus.instance": {"image": "debian/13", "pool": "fast"}},
+            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
             "connection": {"identity": {"sshAgent": {}}},
         });
-        let data = json!({"disk": {"name": "data", "scope": "machine:web", "source": {"newDisk": {"size": size}}}});
-        let first = json!({"diskSnapshot": {"name": "first", "source": {"copyDisk": {"disk": "data"}}}});
-        let production = json!({"id": "environment:production", "machines": [web], "machineAssets": [data, first]});
+        let data = json!({"id": "disk:data", "on": "machine:web", "detached": true, "size": size});
+        let first = json!({"id": "snapshot:first", "source": "disk:data"});
+        let production = json!({"id": "environment:production", "machines": [web], "disks": [data], "snapshots": [first]});
         Project::from_json(json!({"schema": Version::VERSION, "backend": "tools", "environments": [production]}).to_string().as_bytes())
     }
 
@@ -199,9 +198,9 @@ impl Studio {
     }
 
     async fn recorded(&self) -> Result<(OperationId, Operation), Box<dyn Error>> {
-        let store = ClaimStore::File { store: EngineHome::User(&self.host.home).path(Location::Directory(Directory::Store)), backend: self.project.document().backend.clone() };
-        let state = store.read::<Deployed>(&self.environment).await?;
-        let (id, operation) = state.journal().latest(&self.disk).ok_or("missing disk request")?;
+        let store = ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Directory(Directory::Store))), &self.project.document().backend, None);
+        let state = store.read(&self.environment).await?;
+        let (id, operation) = state.journal().latest_where(&self.disk, |_, _| true).ok_or("missing disk request")?;
         Ok((id.clone(), operation.clone()))
     }
 

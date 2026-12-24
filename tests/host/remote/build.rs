@@ -1,9 +1,9 @@
 use std::io;
 
-use zirbana_build::{Application, ImageContent, ImageDefinition};
+use zirbana_build::{Application, Content};
 use zirbana_docker::{Docker, Host};
 
-use crate::image::bases::{NODE, node, read, served, stated};
+use crate::image::bases::{NODE, node, served, stated};
 use crate::remote::ssh::machine;
 use crate::support::container::run_image;
 use crate::support::unique;
@@ -14,13 +14,8 @@ async fn the_remote_daemon_builds_and_runs_the_app_from_the_controllers_git_snap
     let docker = Docker::connect(Host::from(&machine))?;
     let proof = unique("node-resource");
     let module = format!("const proof = {proof:?};\n");
-    let (tag, wanted, image) = Box::pin(served(&docker, "node", NODE, async |snapshot| {
-        let application = Application { project: "host-image".to_owned(), ecosystem: node("./apps/portfolio"), .. };
-        let inputs = read(&docker, &application, snapshot).await?;
-        let content = ImageContent::Application { application: &application, inputs: &inputs, generated: Some(("apps/portfolio/zirbana/resources.js", &module)), served: None };
-        Ok((ImageDefinition::try_from(&content)?, content.paths()))
-    }))
-    .await?;
+    let content = Content::Application(Application { project: "host-image".to_owned(), ecosystem: node("./apps/portfolio"), .. });
+    let (tag, wanted, image) = Box::pin(served(&docker, "node", NODE, content, &[("apps/portfolio/zirbana/resources.js", &module)])).await?;
     let inspected = async {
         let (observed, info, native) = tokio::join!(
             stated(&docker, &tag),
@@ -38,7 +33,7 @@ async fn the_remote_daemon_builds_and_runs_the_app_from_the_controllers_git_snap
     untagged?;
     assert_eq!(native.lines().collect::<Vec<_>>(), [daemon.as_str(), image_id.as_ref()], "the SSH user's Docker CLI reports the daemon and exact image reached through dial-stdio");
     assert_eq!(used, image_id.as_ref(), "the remote container used the inspected image");
-    assert_eq!(held, wanted, "the remote image records the scoped Git tree and reproducible creation time");
+    assert_eq!(held, wanted, "the remote image records its label and reproducible creation time");
     assert_eq!((status, stdout.as_slice(), stderr.as_slice()), (0, format!("ui {proof}\n").as_bytes(), b"".as_slice()), "the app ran with its workspace dependency and this build's generated module");
     Ok(())
 }

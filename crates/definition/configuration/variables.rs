@@ -5,9 +5,9 @@ use genco::lang::Lang;
 use heck::AsUpperCamelCase;
 use zirbana::app::{App, Setting};
 use zirbana::names::{Key, Name, VariableName};
-use zirbana::resource::Request;
 use zirbana::resource::connection::{Connection, Encoding, properties};
 use zirbana::resource::queue::Role;
+use zirbana::resource::{Request, postgres};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -19,6 +19,7 @@ pub(crate) struct SettingBinding<'app> {
     pub(crate) key: &'app Key,
     pub(crate) variable: VariableName,
     pub(crate) hidden: bool,
+    pub(crate) encoding: Encoding,
 }
 
 pub(crate) struct Variables<'app> {
@@ -30,15 +31,24 @@ pub(crate) struct Variables<'app> {
 impl<'app> From<&'app App> for Variables<'app> {
     fn from(app: &'app App) -> Self {
         let resources = app.connections().collect::<Vec<_>>();
-        let settings = app.exposed_settings().map(|(key, setting)| SettingBinding { key, variable: VariableName::from(key), hidden: matches!(setting, Setting::Secret {}) }).collect::<Vec<_>>();
+        let settings = app.exposed_settings().map(|(key, setting)| {
+            let (hidden, encoding) = match setting {
+                Setting::Secret {} => (true, Encoding::Text),
+                Setting::Plain(postgres::Setting::Text(_)) => (false, Encoding::Text),
+                Setting::Plain(postgres::Setting::Integer(_)) => (false, Encoding::Integer),
+                Setting::Plain(postgres::Setting::Boolean(_)) => (false, Encoding::Flag),
+            };
+            SettingBinding { key, variable: VariableName::from(key), hidden, encoding }
+        });
+        let settings = settings.collect::<Vec<_>>();
         let encodings = resources.iter().flat_map(|(_, need)| &need.fields).map(|field| if field.encoding == Encoding::Store { Encoding::Text } else { field.encoding });
-        let readers = encodings.chain(settings.first().map(|_| Encoding::Text)).collect();
+        let readers = encodings.chain(settings.iter().map(|setting| setting.encoding)).collect();
         Self { resources, settings, readers }
     }
 }
 
 pub(crate) enum Typed {
-    Text,
+    Plain(Encoding),
     Secret,
     Connection(String),
     Public(String),
@@ -54,7 +64,8 @@ impl<'app> Variables<'app> {
     pub(crate) fn entries(&self) -> Vec<Entry<'app>> {
         let connections =
             self.resources.iter().map(|(key, need)| Entry { key, variable: need.variable.clone(), typed: if is_public(need) { Typed::Public(record(need)) } else { Typed::Connection(record(need)) } });
-        let settings = self.settings.iter().map(|setting| Entry { key: setting.key, variable: setting.variable.clone(), typed: if setting.hidden { Typed::Secret } else { Typed::Text } });
+        let settings =
+            self.settings.iter().map(|setting| Entry { key: setting.key, variable: setting.variable.clone(), typed: if setting.hidden { Typed::Secret } else { Typed::Plain(setting.encoding) } });
         connections.chain(settings).collect()
     }
 
@@ -93,6 +104,7 @@ pub(crate) const fn form(read: Encoding) -> Option<&'static str> {
     match read {
         Encoding::Port => Some("a port from 1 to 65535"),
         Encoding::Flag => Some("true or false"),
+        Encoding::Integer => Some("a whole number"),
         Encoding::Text | Encoding::Store => None,
     }
 }

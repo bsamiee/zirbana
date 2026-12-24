@@ -2,13 +2,15 @@
 
 pub mod catalog;
 pub mod connection;
+pub mod dependencies;
 pub mod errors;
-mod keep;
 pub mod network;
 pub mod placement;
 pub mod postgres;
 pub mod resources;
 pub mod scheduling;
+pub mod selection;
 pub mod services;
+mod supervision;
 
 pub use errors::PlanError;

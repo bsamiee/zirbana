@@ -133,6 +133,10 @@ impl Value for NonZero<u16> {
     fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.parsed(name, "a port from 1 to 65535", |text| text.parse().ok().filter(|port: &Self| port.to_string() == text)) }
 }
 
+impl Value for i64 {
+    fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.parsed(name, "a whole number", |text| text.parse().ok()) }
+}
+
 impl Value for bool {
     fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.parsed(name, "true or false", |text| text.parse().ok()) }
 }

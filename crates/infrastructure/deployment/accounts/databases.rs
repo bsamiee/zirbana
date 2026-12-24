@@ -23,7 +23,7 @@ impl Accounts {
             }
             HostedService::GoogleCloudSql(spec) => (Box::new(google::Project { client: accounts.google(offering)?, id: spec.project.clone(), location: place(&spec.region) }), &spec.tier, None),
             HostedService::DigitaloceanPostgres(spec) => (Box::new(accounts.database_account(offering, spec)?), &spec.size, None),
-            HostedService::AwsObjectStorage(_) | HostedService::DigitaloceanSpaces(_) | HostedService::CloudflareR2 | HostedService::DopplerProject => return Ok(None),
+            HostedService::AwsObjectStorage(_) | HostedService::DigitaloceanSpaces(_) | HostedService::CloudflareR2 {} | HostedService::DopplerProject {} => return Ok(None),
         };
         Ok(catalog.offer(&Terms { engine: Engine::Postgres, size, tier, major, at }).await.map(Some)?)
     }

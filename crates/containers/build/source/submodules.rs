@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use gix::Repository;
 use gix::bstr::{BString, ByteSlice};
+use gix::object::tree::EntryKind;
+use gix::{ObjectId, Repository};
 
 use crate::source::SourceError;
 
@@ -19,9 +20,15 @@ pub(super) fn checkouts(repository: &Repository) -> Result<BTreeMap<BString, Pat
         for (path, module) in declared(&held)? {
             let Some(checkout) = module.open()? else { continue };
             let path = if folder.is_empty() { path } else { BString::from([folder.as_bytes(), b"/", path.as_bytes()].concat()) };
-            found.insert(path.clone(), checkout.git_dir().to_owned());
+            found.insert(path.clone(), checkout.common_dir().to_owned());
             pending.push((path, checkout));
         }
     }
     Ok(found)
+}
+
+pub(super) fn embed(repository: &Repository, tree: ObjectId, path: &BString) -> Result<ObjectId, SourceError> {
+    let linked = repository.find_tree(tree)?.lookup_entry(path.split_str("/"))?.filter(|entry| entry.mode().is_commit());
+    let commit = linked.map(|entry| repository.try_find_object(entry.object_id())).transpose()?.flatten();
+    commit.map_or(Ok(tree), |commit| Ok(repository.edit_tree(tree)?.upsert(path, EntryKind::Tree, commit.peel_to_tree()?.id)?.write()?.detach()))
 }

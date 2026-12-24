@@ -1,4 +1,5 @@
 use core::task::Poll;
+use std::sync::Arc;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use itertools::Itertools;
@@ -11,8 +12,7 @@ use uuid::Uuid;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::{Identity, Lookup, Operation, Progress, ProviderError, Submission};
 use zirbana_edge::Tunnel;
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{self, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 use zirbana_virtual_networks::Outcome;
 use zirbana_virtual_networks::nat_gateways::NatGateway;
 use zirbana_virtual_networks::networks::Network;
@@ -20,7 +20,8 @@ use zirbana_virtual_networks::peerings::Peering;
 use zirbana_virtual_networks::routes::{IpForwarding, Route, TableAttachment, TableIdentity};
 
 use crate::DeploymentError;
-use crate::record::Deployed;
+use crate::journal::{self, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use crate::state::{Claim, Snapshot};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -166,14 +167,14 @@ impl Allocation {
 
 // --- [OPERATIONS]
 
-pub(crate) struct Provisioning<'claim, 'store> {
-    pub claim: &'claim mut Claim<'store, Deployed>,
+pub(crate) struct Provisioning<'claim> {
+    pub claim: &'claim Claim,
     pub revision: Revision,
     pub deadline: Option<Instant>,
 }
 
-impl Provisioning<'_, '_> {
-    pub(crate) const fn state(&self) -> &Snapshot<Deployed> { self.claim.state() }
+impl Provisioning<'_> {
+    pub(crate) fn state(&self) -> Arc<Snapshot> { self.claim.state() }
 
     pub(crate) fn halfway(&self) -> Option<Instant> {
         let now = Instant::now();
@@ -186,7 +187,7 @@ impl Provisioning<'_, '_> {
     }
 
     pub(crate) async fn ensure<T: Resource>(
-        &mut self,
+        &self,
         (target, acquisition, replaces): (&OperationTarget, OperationAction, bool),
         steps: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
@@ -195,7 +196,8 @@ impl Provisioning<'_, '_> {
             impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
         >,
     ) -> Result<Option<T>, DeploymentError> {
-        let operations = active_operations(self.state(), target);
+        let state = self.state();
+        let operations = active_operations(&state, target);
         let held = Allocation::from_operations(&operations)?;
         let first = operations.first().map(|(id, _)| id.action);
         let pending = operations.iter().rev().find(|(id, entry)| entry.outcome().is_none() && [acquisition, OperationAction::Replace].contains(&id.action)).map(|(id, _)| (*id).clone());
@@ -227,7 +229,7 @@ impl Provisioning<'_, '_> {
     }
 
     pub(crate) async fn retire<T: Resource>(
-        &mut self,
+        &self,
         target: &OperationTarget,
         steps: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
@@ -243,11 +245,12 @@ impl Provisioning<'_, '_> {
         }
     }
 
-    pub(crate) async fn forget(&mut self, target: &OperationTarget) -> Result<(), DeploymentError> {
+    pub(crate) async fn forget(&self, target: &OperationTarget) -> Result<(), DeploymentError> {
         if self.state().journal().current(target).is_none() {
             return Ok(());
         }
-        let recorded = self.state().journal();
+        let stored = self.state();
+        let recorded = stored.journal();
         let children = recorded.iter().filter_map(|(id, _)| match (target, &id.target) {
             (OperationTarget::VirtualNetwork(parent), OperationTarget::InternetAccess(network) | OperationTarget::Subnet { network, .. })
                 if parent == network && recorded.current(&id.target).is_some_and(|(latest, _)| latest == id) =>
@@ -281,7 +284,7 @@ impl Provisioning<'_, '_> {
     }
 
     pub(crate) async fn converge<T: Resource>(
-        &mut self,
+        &self,
         id: &OperationId,
         steps: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
@@ -294,7 +297,7 @@ impl Provisioning<'_, '_> {
     }
 
     pub(crate) async fn converge_checked<T: Resource>(
-        &mut self,
+        &self,
         id: &OperationId,
         steps: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
@@ -313,7 +316,7 @@ impl Provisioning<'_, '_> {
     }
 
     async fn advance<T: Resource>(
-        &mut self,
+        &self,
         id: &OperationId,
         Steps { machine, intent, read, reached, send, status, repeats, mut insists }: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
@@ -323,10 +326,11 @@ impl Provisioning<'_, '_> {
         >,
         precondition: Option<impl Fn(Option<&T>) -> Result<(), DeploymentError>>,
     ) -> Result<Poll<Option<T>>, DeploymentError> {
-        let existing = self.state().journal().get(id);
+        let state = self.state();
+        let existing = state.journal().get(id);
         let settled = existing.is_some_and(|entry| entry.outcome().is_some());
         let (request, mut evidence) = self.begin(id, machine, intent).await?;
-        let held = allocation(self.state(), &id.target)?.ok_or_else(|| refused(&id.target, "has no active operation"))?;
+        let held = allocation(&self.state(), &id.target)?.ok_or_else(|| refused(&id.target, "has no active operation"))?;
         let creates = matches!(id.action, OperationAction::Create | OperationAction::Capture);
         let once = !repeats && (creates || precondition.is_some());
         let mut pending = evidence.submission().and_then(|sent| sent.operation.as_ref());
@@ -415,10 +419,11 @@ impl Provisioning<'_, '_> {
         }
     }
 
-    pub(crate) async fn prepare(&mut self, id: &OperationId, intent: Value) -> Result<Uuid, DeploymentError> { self.begin(id, None, intent).await.map(|(request, _)| request) }
+    pub(crate) async fn prepare(&self, id: &OperationId, intent: Value) -> Result<Uuid, DeploymentError> { self.begin(id, None, intent).await.map(|(request, _)| request) }
 
-    async fn begin(&mut self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(Uuid, Evidence), DeploymentError> {
-        let journal = self.state().journal();
+    async fn begin(&self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(Uuid, Evidence), DeploymentError> {
+        let stored = self.state();
+        let journal = stored.journal();
         if let Some(entry) = journal.get(id) {
             if let Some(OperationOutcome::Rejected { reason }) = entry.outcome() {
                 return Err(refused(&id.target, reason));
@@ -429,7 +434,7 @@ impl Provisioning<'_, '_> {
             }
             return Ok((entry.request(), recorded));
         }
-        let held = allocation(self.state(), &id.target)?;
+        let held = allocation(&self.state(), &id.target)?;
         let evidence = Evidence { intent, owner: held.as_ref().map(|held| held.owner), dispatch: Dispatch::Prepared, observed: held.and_then(|held| Some((held.identity?, held.observed))) };
         self.claim
             .update(|state| {
@@ -441,7 +446,7 @@ impl Provisioning<'_, '_> {
             .await
     }
 
-    pub(crate) async fn answered<T>(&mut self, id: &OperationId, answer: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    pub(crate) async fn answered<T>(&self, id: &OperationId, answer: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         if let Err(DeploymentError::Account(source)) = &answer
             && source.rejected()
         {
@@ -460,9 +465,7 @@ pub(crate) fn sent<T: Resource>(outcome: Outcome<T>) -> Submission {
     }
 }
 
-pub(crate) fn intent<T: DeserializeOwned>(state: &Snapshot<Deployed>, id: &OperationId) -> Result<Option<T>, DeploymentError> {
-    state.journal().get(id).map(requested).transpose().map(Option::flatten)
-}
+pub(crate) fn intent<T: DeserializeOwned>(state: &Snapshot, id: &OperationId) -> Result<Option<T>, DeploymentError> { state.journal().get(id).map(requested).transpose().map(Option::flatten) }
 
 pub(crate) fn requested<T: DeserializeOwned>(operation: &journal::Operation) -> Result<Option<T>, DeploymentError> {
     let evidence = Evidence::of(operation)?;
@@ -485,19 +488,19 @@ pub(crate) fn dispatched(operation: &journal::Operation) -> Result<bool, Deploym
 
 pub(crate) fn submission(id: impl Into<Option<String>>, operation: Option<Operation>) -> Submission { Submission { id: id.into(), operation } }
 
-pub(crate) fn allocation(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<Allocation>, DeploymentError> { Allocation::from_operations(&active_operations(state, target)) }
+pub(crate) fn allocation(state: &Snapshot, target: &OperationTarget) -> Result<Option<Allocation>, DeploymentError> { Allocation::from_operations(&active_operations(state, target)) }
 
-pub(crate) fn recorded<T: DeserializeOwned>(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<T>, DeploymentError> {
+pub(crate) fn recorded<T: DeserializeOwned>(state: &Snapshot, target: &OperationTarget) -> Result<Option<T>, DeploymentError> {
     allocation(state, target)?.map(|held| held.resource()).transpose().map(Option::flatten)
 }
 
 pub(crate) fn refused(target: &OperationTarget, reason: impl Into<String>) -> DeploymentError { DeploymentError::Resource { target: Box::new(target.clone()), reason: reason.into() } }
 
-pub(crate) fn origin<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state journal::Operation)> {
+pub(crate) fn origin<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state journal::Operation)> {
     active_operations(state, target).into_iter().find(|(id, _)| ACQUISITIONS.contains(&id.action))
 }
 
-fn active_operations<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Vec<(&'state OperationId, &'state journal::Operation)> {
+fn active_operations<'state>(state: &'state Snapshot, target: &OperationTarget) -> Vec<(&'state OperationId, &'state journal::Operation)> {
     let journal = state.journal();
     let retired = journal.latest_where(target, |id, entry| id.action == OperationAction::Retire && entry.outcome() == Some(&OperationOutcome::Applied)).map(|(_, entry)| entry.sequence());
     let standing = journal.iter().filter(|(id, entry)| id.target == *target && !matches!(entry.outcome(), Some(OperationOutcome::Rejected { .. })));

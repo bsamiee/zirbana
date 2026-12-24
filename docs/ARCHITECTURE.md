@@ -19,19 +19,19 @@ For a request such as `api.db`, the declaration identifies a database. An instan
 
 [deployment/configuration](../crates/infrastructure/deployment/configuration.rs) locates each generated app file and prepares declared queries in a disposable database. [postgres/statements](../crates/databases/postgres/statements.rs) describes SQL through the database protocol. [definition/configuration](../crates/definition/configuration/) renders the same interface for a checkout and a captured build.
 
-[placement/resources](../crates/infrastructure/placement/resources.rs) resolves local services. [placement/placement](../crates/infrastructure/placement/placement.rs) resolves a named environment. [services](../crates/infrastructure/placement/services.rs) assigns requests to instances. [scheduling](../crates/infrastructure/placement/scheduling.rs) accounts for capacity, constraints, quotas and price evidence.
+[placement/resources](../crates/infrastructure/placement/resources.rs) resolves local services. [placement/placement](../crates/infrastructure/placement/placement.rs) resolves a named environment. [services](../crates/infrastructure/placement/services.rs) assigns requests to instances. [scheduling](../crates/infrastructure/placement/scheduling.rs) accounts for capacity, constraints, quotas and price evidence. [dependencies](../crates/infrastructure/placement/dependencies.rs) links apps to what they use, and [selection](../crates/infrastructure/placement/selection.rs) states what a change to chosen addresses includes, requires and affects.
 
 [deployment/plan](../crates/infrastructure/deployment/plan.rs) combines placement with native observations and stored ownership. The report distinguishes proposed effects from missing evidence. An offer can exist without an implementation that can provision it.
 
 [deployment/rollout](../crates/infrastructure/deployment/rollout.rs) coordinates application of the definition. [remote](../crates/infrastructure/deployment/remote.rs) handles named machines. [services](../crates/infrastructure/deployment/services.rs) reconciles self-hosted instances. [hosted](../crates/infrastructure/deployment/hosted.rs) coordinates managed database operations.
 
-[deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns. [rollback](../crates/infrastructure/deployment/rollback.rs) restores a release. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
+[deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns, and [journal](../crates/infrastructure/deployment/journal.rs) the operations it requested. [rollback](../crates/infrastructure/deployment/rollback.rs) restores a release. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
 
 Direct `apply` plans from current inputs. A [saved deployment](../crates/infrastructure/deployment/plan/saved.rs) binds a named environment to the reviewed definition, engine, state, schema files, image digests, placement and live resource identities. The executor observes the targets again and claims the observed state before acting. The journal distinguishes an interrupted execution from an unrelated change. [Releases](design/releases.md) describes the current limits.
 
 ## [03]-[INTERRUPTION_AND_OWNERSHIP]
 
-[State](../crates/infrastructure/state/) stores a snapshot, release history and ordered journal per environment. A local file lock or conditional write to a dedicated S3-compatible bucket grants one writer. A bucket claim can outlive its process. A saved plan compares its state basis to the complete snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
+[State](../crates/infrastructure/state/) claims addresses and keeps one value per address over any store with conditional writes. Holders of unrelated addresses write at the same time. It does not interpret values, so requests and their receipts belong to its callers. Deployment claims the whole environment and stores its own operation journal in those values. A saved plan compares its basis to the snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
 
 [Provisioning](../crates/infrastructure/deployment/provisioning.rs) records a request before dispatch. Its private `Resource` trait identifies an observed object. The caller supplies the read, completion predicate, submission and status operations. Machines, disks, snapshots, images, addresses and managed servers take those operations from the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
 
@@ -62,7 +62,7 @@ Paths below start at [crates](../crates/). Each category groups packages. The pu
 |  [13]   | `observability`  | `telemetry`, `monitoring`                  | Signals, probes, objectives and alerts |
 |  [14]   | `security`       | `secret-stores`                            | Doppler secret retrieval               |
 
-Application-facing libraries consume plain inputs. The packages that interpret the project model are bindings, configuration, placement, state, deployment and MCP. Shared provider clients belong in accounts. Each capability owns its provider-specific protocol, native IDs and supported operations. The definition can expose provider choices explicitly without selecting an unrelated service.
+Application-facing libraries consume plain inputs. The packages that interpret the project model are bindings, configuration, placement, deployment and MCP. Shared provider clients belong in accounts. Each capability owns its provider-specific protocol, native IDs and supported operations. The definition can expose provider choices explicitly without selecting an unrelated service.
 
 ## [05]-[PLANNED_EXECUTION]
 

@@ -19,9 +19,9 @@ macro_rules! cargo {
     };
 }
 
-const NODE: &str = r#"{ node: { folder: "./apps/shop" } }"#;
-const RUST: &str = r#"{ rust: { folder: "./apps/tiler" } }"#;
-const RUST_IMPORT: &str = r#"{ rust: { folder: "./apps/tiler", bin: "import" } }"#;
+const NODE: &str = r#"{ node: { path: "./apps/shop" } }"#;
+const RUST: &str = r#"{ rust: { path: "./apps/tiler" } }"#;
+const RUST_IMPORT: &str = r#"{ rust: { path: "./apps/tiler", bin: "import" } }"#;
 const MAIN: (&str, &str) = ("apps/tiler/src/main.rs", "fn main() {}\n");
 const IMPORT: (&str, &str) = ("apps/tiler/src/bin/import.rs", "fn main() {}\n");
 const OWN_MODULE: (&str, &str) = ("apps/tiler/src/main.rs", "mod resources;\nfn main() {}\n");
@@ -173,7 +173,7 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
         (
             "backend.ts",
             r#"export default { schema: "<version>", backend: "tools", apps: [{
-                id: "app:shop", source: { node: { folder: "./apps/shop" } },
+                id: "app:shop", source: { node: { path: "./apps/shop" } },
                 resources: { db: { postgres: { extensions: ["vector"], structure: "./sql" } } },
             }] };"#,
         ),
@@ -217,7 +217,7 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
 )]
 #[case::rust_ambiguous_binary(RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, IMPORT], ExitCode::DataErr, &["app `shop`", "no unique binary", "import, tiler"])]
 #[case::rust_missing_explicit_binary(
-    r#"{ rust: { folder: "./apps/tiler", bin: "tiles" } }"#,
+    r#"{ rust: { path: "./apps/tiler", bin: "tiles" } }"#,
     &[("apps/tiler/Cargo.toml", cargo!("default-run = \"tiler\"\n")), MAIN],
     ExitCode::DataErr,
     &["app `shop`", "no binary `tiles`"],
@@ -236,7 +236,7 @@ fn app_layout_refusal_preserves_every_existing_file(#[case] source: &str, #[case
 
 #[test]
 fn a_non_csharp_project_gets_no_csharp_binding() -> Result<(), Failure> {
-    let root = folder(&[("backend.ts", &app(r#"{ dotnet: { project: "./apps/api/Api.fsproj" } }"#)), ("apps/api/Api.fsproj", r#"<Project Sdk="Microsoft.NET.Sdk" />"#)])?;
+    let root = folder(&[("backend.ts", &app(r#"{ dotnet: { path: "./apps/api/Api.fsproj" } }"#)), ("apps/api/Api.fsproj", r#"<Project Sdk="Microsoft.NET.Sdk" />"#)])?;
     let before = listed(root.path())?;
     let output = engine(root.path(), &["generate"]).output()?;
     assert_eq!((stdout(&output), listed(root.path())?), (b"".as_slice(), before));
@@ -249,8 +249,8 @@ fn two_apps_cannot_claim_the_same_binding_through_a_directory_alias() -> io::Res
         (
             "backend.ts",
             r#"export default { schema: "<version>", backend: "tools", apps: [
-            { id: "app:shop", source: { node: { folder: "./shared" } }, settings: { shopLabel: "north" } },
-            { id: "app:admin", source: { node: { folder: "./alias" } }, settings: { adminLabel: "south" } },
+            { id: "app:shop", source: { node: { path: "./shared" } }, settings: { shopLabel: "north" } },
+            { id: "app:admin", source: { node: { path: "./alias" } }, settings: { adminLabel: "south" } },
         ] };"#,
         ),
         ("shared/package.json", "{}"),
@@ -271,8 +271,8 @@ fn a_user_owned_target_allows_reading_and_prevents_publication(#[case] path: &st
         (
             "backend.ts",
             r#"export default { schema: "<version>", backend: "tools", apps: [
-            { id: "app:shop", source: { node: { folder: "./apps/shop" } } },
-            { id: "app:admin", source: { node: { folder: "./apps/admin" } } },
+            { id: "app:shop", source: { node: { path: "./apps/shop" } } },
+            { id: "app:admin", source: { node: { path: "./apps/admin" } } },
         ] };"#,
         ),
         ("apps/shop/package.json", "{}"),
@@ -284,8 +284,8 @@ fn a_user_owned_target_allows_reading_and_prevents_publication(#[case] path: &st
     assert_eq!(
         inspected,
         json!({"schema": super::VERSION, "backend": "tools", "apps": [
-            {"id": "app:shop", "source": {"node": {"folder": "./apps/shop"}}},
-            {"id": "app:admin", "source": {"node": {"folder": "./apps/admin"}}},
+            {"id": "app:shop", "source": {"node": {"path": "./apps/shop"}}},
+            {"id": "app:admin", "source": {"node": {"path": "./apps/admin"}}},
         ]}),
         "reading returns the declaration despite the binding conflict"
     );

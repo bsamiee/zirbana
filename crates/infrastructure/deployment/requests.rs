@@ -2,6 +2,7 @@ use core::fmt::Display;
 use core::num::NonZero;
 use core::str::FromStr;
 
+use async_trait::async_trait;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -34,18 +35,27 @@ pub use telemetry::{BillingPeriod, Cost, History, Metrics, Objective, Probe, Que
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[async_trait(?Send)]
 pub trait Request: Sized {
     const NAME: &'static str;
     const ABOUT: &'static str;
     const REPEATS: bool = false;
 
-    fn answer(self, run: &mut Run, host: &Host, reply: &mut impl Reply) -> impl Future<Output = Result<(), DeploymentError>>;
+    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
 }
 
-pub trait Reply {
-    fn send(&mut self, value: &(impl Serialize + Display)) -> Result<(), DeploymentError>;
+pub trait Answer: erased_serde::Serialize + Display {}
 
-    fn send_partial(&mut self, value: &(impl Serialize + Display), failures: impl IntoIterator<Item = DeploymentError>) -> Result<(), DeploymentError> {
+impl<T: Serialize + Display> Answer for T {}
+
+erased_serde::serialize_trait_object!(Answer);
+
+pub trait Reply {
+    fn send(&mut self, value: &dyn Answer) -> Result<(), DeploymentError>;
+}
+
+impl dyn Reply + '_ {
+    pub(crate) fn send_partial(&mut self, value: &dyn Answer, failures: impl IntoIterator<Item = DeploymentError>) -> Result<(), DeploymentError> {
         DeploymentError::all(self.send(value).err().into_iter().chain(failures))
     }
 }
