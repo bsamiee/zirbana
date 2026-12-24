@@ -22,18 +22,18 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
 use zirbana_postgres::backup::VerifiedRestore;
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
+use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
 use crate::operator::Operator;
 use crate::plan::{Target, placement};
-use crate::record::Deployed;
 use crate::requests::ArchiveId;
 use crate::services::ServiceTarget;
+use crate::state::Claim;
 
 pub(super) mod postgres;
 pub mod schedule;
@@ -193,7 +193,7 @@ async fn saved(
     Ok(report)
 }
 
-async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Metadata>, database: &Database, claim: &mut Claim<'_, Deployed>) -> Result<Archive, DeploymentError> {
+async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Metadata>, database: &Database, claim: &Claim) -> Result<Archive, DeploymentError> {
     let subject = database.subject();
     let target = OperationTarget::Backup { instance: database.instance.clone(), database: database.name.clone() };
     let pending = claim.state().journal().unsettled_for(&target, OperationAction::Backup).map(|(id, operation)| (id.clone(), operation.request()));
@@ -202,12 +202,12 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Metad
     let archive = match ready {
         Some(archive) => archive,
         None => {
-            let machine = operator.machine_of(&database.instance, claim.state())?.cloned();
+            let machine = operator.machine_of(&database.instance, &claim.state())?.cloned();
             let owner = machine.clone().map(Id::<{ Kind::Machine }>::try_from).transpose().map_err(io::Error::other)?;
             let record = claim.state().contents.record.clone();
             let stored = record.stored(&database.instance)?;
             OptionFuture::from(pending.as_ref().map(|_| claim.intend(&operation, Timestamp::now(), owner.clone()))).await.transpose()?;
-            let docker = operator.docker(machine.as_ref(), claim.state()).await?;
+            let docker = operator.docker(machine.as_ref(), &claim.state()).await?;
             let service = ServiceTarget { docker: &docker, project: &operator.project, stored, bound: run.parallel };
             archive(service, storage, database, run.deadline(), async || match pending {
                 Some((_, id)) => {
@@ -294,7 +294,7 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
         let file = NamedTempFile::new()?;
         let source = storage.open(&subject, id, file.reopen()?).await?;
         source.portable()?;
-        let restored = postgres::restore(&docker, database, &source, &file, run.deadline(), operator.registry_login()).await?;
+        let restored = postgres::restore(&docker, database, &source, &file, run.deadline(), operator.registries()).await?;
         Ok(Recovery { database: database.clone(), source, archive: Some(id), machine: machine.cloned(), restored })
     })
     .await
@@ -313,7 +313,7 @@ pub async fn recover(run: &Run, document: &Document, target: &Target, host: &Hos
         let docker = operator.docker(machine, &state).await?;
         let service = ServiceTarget { docker: &docker, project: &operator.project, stored: state.contents.record.stored(&database.instance)?, bound: run.parallel };
         let (source, file) = Box::pin(postgres::capture(service, &database.name, run.deadline())).await?;
-        let restored = postgres::restore(&docker, &database, &source, &file, run.deadline(), operator.registry_login()).await?;
+        let restored = postgres::restore(&docker, &database, &source, &file, run.deadline(), operator.registries()).await?;
         Ok(Recovery { database, source, archive: None, machine: machine.cloned(), restored })
     })
     .await

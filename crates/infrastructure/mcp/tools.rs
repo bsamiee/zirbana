@@ -211,9 +211,8 @@ pub(crate) struct Failure {
 impl Failure {
     pub(crate) fn new(error: &DeploymentError, partial: Option<Value>) -> Self {
         let positions = error.positions().into_iter().map(|(position, related)| Position { file: position.0.display().to_string(), line: position.1, related }).collect();
-        let next = error.recovery().map(|recovery| {
-            let (request, environment) = recovery.request();
-            let request = CallToolRequestParams::new(tool_name(request));
+        let next = error.recovery().map(|(recovery, environment)| {
+            let request = CallToolRequestParams::new(tool_name(recovery.request()));
             match environment {
                 Some(environment) => request.with_arguments(JsonObject::from_iter([("environment".to_owned(), json!(environment))])),
                 None => request,

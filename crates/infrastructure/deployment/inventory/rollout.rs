@@ -19,13 +19,13 @@ use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKin
 use zirbana_postgres::Endpoints;
 use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::{ExtensionChange, ExtensionRequest};
-use zirbana_state::environment::Snapshot;
 
 use super::{Inventory, ssh};
 use crate::containers::{pinned, with_loopback};
-use crate::record::{Deployed, InstanceRecord};
+use crate::record::InstanceRecord;
 use crate::services::postgres::configuration::{ARGUMENT, changes};
 use crate::services::postgres::{invalid, requested_extensions, server, written};
+use crate::state::Snapshot;
 use crate::{DeploymentError, RecordError};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -85,7 +85,7 @@ impl fmt::Display for Service {
 
 struct Machine<'host> {
     project: &'host Project,
-    state: &'host Snapshot<Deployed>,
+    state: &'host Snapshot,
     settings: &'host BTreeMap<String, Setting>,
     docker: Docker,
     observed: Observation,
@@ -183,7 +183,7 @@ impl Inventory {
         placement: &Placement,
         settings: &BTreeMap<String, Setting>,
         machines: &BTreeMap<Name, zirbana_ssh::Client>,
-        state: &Snapshot<Deployed>,
+        state: &Snapshot,
         bound: NonZero<usize>,
     ) {
         let managed = placement.resources.instances.iter().filter_map(|instance| {

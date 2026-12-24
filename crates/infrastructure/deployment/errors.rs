@@ -32,8 +32,7 @@ use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
-use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::OperationTarget;
+use zirbana_state::StateFailure;
 use zirbana_valkey::ValkeyError;
 
 use crate::accounts::AccountError;
@@ -43,6 +42,7 @@ use crate::definition::packages::PackageError;
 use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
+use crate::journal::OperationTarget;
 use crate::network::connectivity::PathError;
 use crate::ownership::CheckoutError;
 use crate::report::Plan;
@@ -244,8 +244,8 @@ pub enum DeploymentError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Recovery<'error> {
-    Unlock(&'error Name),
+pub enum Recovery {
+    Unlock,
     Replan,
     ResumeRetirement,
     VerifyBackup,
@@ -264,25 +264,18 @@ impl DeploymentError {
     }
 
     #[must_use]
-    pub fn recovery(&self) -> Option<Recovery<'_>> {
-        fn store(error: &StateFailure) -> Option<Recovery<'_>> {
-            match error {
-                StateFailure::Held { environment, .. } => Some(Recovery::Unlock(environment)),
-                StateFailure::Changed { .. } => Some(Recovery::Replan),
-                StateFailure::Operation { .. } => Some(Recovery::RepairState),
-                StateFailure::Independent(errors) => errors.iter().find_map(store),
-                _ => None,
-            }
-        }
+    pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {
         self.leaves().find_map(|leaf| match leaf {
-            Self::Store(error) => store(error),
+            Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::Unlock, Some(environment.as_str()))),
+            Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
+            Self::Store(StateFailure::Conflict { .. }) => Some((Recovery::RepairState, None)),
             Self::Retirement(error) => match error.as_ref() {
-                retirement::RemovalError::ProviderPending => Some(Recovery::ResumeRetirement),
-                retirement::RemovalError::Drift | retirement::RemovalError::DifferentEngine { .. } => Some(Recovery::Replan),
-                retirement::RemovalError::Deploying(_) => Some(Recovery::InspectState),
+                retirement::RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
+                retirement::RemovalError::Drift | retirement::RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
+                retirement::RemovalError::Deploying(_) => Some((Recovery::InspectState, None)),
                 _ => None,
             },
-            Self::Repository(RepositoryError::Missing { .. }) | Self::NoArchive(_) | Self::IncompleteBackup => Some(Recovery::VerifyBackup),
+            Self::Repository(RepositoryError::Missing { .. }) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
             _ => None,
         })
     }

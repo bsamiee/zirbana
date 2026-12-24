@@ -23,8 +23,6 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement};
 use zirbana_ssh::SshError;
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
 use zirbana_terminal::Operation;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{ExitStatus, Output};
@@ -32,11 +30,13 @@ use zirbana_terminal::process::{ExitStatus, Output};
 use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
 use crate::host::{Host, Run};
+use crate::journal::{NativeReceipt, OperationAction, OperationTarget};
 use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Target, local_resources, placement};
-use crate::record::{Deployed, Record};
+use crate::record::Record;
 use crate::requests::{Connect, Logs, Moment, defined};
+use crate::state::Snapshot;
 use crate::{Cancel, DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -251,7 +251,13 @@ impl Address {
         let here = operator.name();
         let unknown = selected.filter(|&name| machines.is_empty() && (environment.is_some() || explicit.is_some() || name != &here));
         unknown.map_or(Ok(()), |name| Err(unavailable(&self.written, format!("the environment holds no machine `{name}`"))))?;
-        let state = operator.state().await?;
+        let state = match (environment, operator.state().await) {
+            (None, Err(error)) => {
+                tracing::warn!(error = %Report::new(error), "could not read the records of local services, so clients open without their credentials");
+                Snapshot::default()
+            }
+            (_, state) => state?,
+        };
         let (engines, shell) = match environment {
             None => (vec![(here, Ok(operator.docker(None, &state).await?))], None),
             Some(named) => {
@@ -321,7 +327,7 @@ impl Address {
         }
     }
 
-    fn task_log<'state>(&self, state: &'state Snapshot<Deployed>, machine: &Name, referenced: Option<&ProcessReference>) -> Option<(&'state str, Option<NonZero<usize>>)> {
+    fn task_log<'state>(&self, state: &'state Snapshot, machine: &Name, referenced: Option<&ProcessReference>) -> Option<(&'state str, Option<NonZero<usize>>)> {
         state
             .journal()
             .iter()
@@ -409,7 +415,7 @@ impl Connect {
     pub async fn attach(&self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let channel = run.bounded(async || self.channel(run, definition.document(), host).await).await?;
-            run.bounded(async || channel.attach(&self.command, Console::stdio()?).await).await
+            lifetime.bounded(async || channel.attach(&self.command, Console::stdio()?).await).await
         })
         .await
     }

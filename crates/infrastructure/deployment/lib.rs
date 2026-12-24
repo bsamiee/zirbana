@@ -15,6 +15,7 @@ mod hosted;
 pub mod ingress;
 pub mod inspection;
 pub mod inventory;
+pub mod journal;
 pub mod machines;
 pub mod metrics;
 pub mod network;
@@ -32,6 +33,7 @@ pub mod retirement;
 pub mod rollback;
 pub mod rollout;
 mod services;
+pub mod state;
 mod storage;
 pub mod worker;
 

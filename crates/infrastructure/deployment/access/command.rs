@@ -30,7 +30,7 @@ impl Exec {
     pub async fn attach(&self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let (command, mut holding) = run.bounded(async || prepare(definition.document(), &self.app, &self.command, host).await).await?;
-            let ended = pty::run(command, interrupted(run, holding.as_mut())).await;
+            let ended = pty::run(command, interrupted(lifetime, holding.as_mut())).await;
             finish(holding, ended.map_err(DeploymentError::from).flatten()).await
         })
         .await

@@ -1,11 +1,8 @@
-use core::num::NonZero;
-
 use bollard::query_parameters::InspectImageOptions;
 use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
@@ -16,10 +13,10 @@ use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::PORT;
 use zirbana_postgres::backup::{self, DIRECTORY, Snapshot, VerifiedRestore};
 use zirbana_postgres::{Endpoints, PostgresError};
+use zirbana_registry::{AuthConfig, Client};
 
 use super::Database;
 use crate::DeploymentError;
-use crate::application::image::registry_client;
 use crate::containers::with_loopback;
 use crate::record::draw;
 use crate::services::ServiceTarget;
@@ -79,7 +76,7 @@ pub(crate) async fn restore(
     metadata: &Metadata,
     file: &NamedTempFile,
     deadline: Option<Instant>,
-    auth: Option<&SecretString>,
+    credentials: AuthConfig,
 ) -> Result<VerifiedRestore, DeploymentError> {
     let image = &metadata.image;
     let platform = docker.daemon().await?.platform;
@@ -87,7 +84,7 @@ pub(crate) async fn restore(
         Some(found) => found,
         None => {
             let reference = portable_reference(image)?;
-            let resolved = registry_client(auth)?.inspect(&reference, None, NonZero::<usize>::MIN).await?;
+            let resolved = Client::new(credentials)?.inspect(&reference).await?;
             docker.acquire(&resolved.image, Some(&platform)).await?
         }
     };

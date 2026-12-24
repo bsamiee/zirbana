@@ -16,8 +16,6 @@ use zirbana::reference::Segment;
 use zirbana::route::Ingress;
 use zirbana_accounts::Provider;
 use zirbana_compute::machines::NetworkAttachment;
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::nat_gateways::NatGateway;
 use zirbana_virtual_networks::networks;
 use zirbana_virtual_networks::peerings::Peering;
@@ -27,8 +25,9 @@ use self::internet_access::InternetAccess;
 use self::provider_network::ProviderNetwork;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::provisioning::{Provisioning, recorded, refused};
-use crate::record::Deployed;
+use crate::state::{Claim, Snapshot};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -87,11 +86,11 @@ impl<'deployment> Topology<'deployment> {
 
     // --- [OBSERVATION]
 
-    pub(crate) async fn observe(&self, state: Option<&Snapshot<Deployed>>, ingress: Option<&Ingress>, bound: NonZero<usize>) -> BTreeMap<Name, Result<Network, DeploymentError>> {
+    pub(crate) async fn observe(&self, state: Option<&Snapshot>, ingress: Option<&Ingress>, bound: NonZero<usize>) -> BTreeMap<Name, Result<Network, DeploymentError>> {
         stream::iter(&self.environment.networks).map(async |declared| (declared.id.name().clone(), self.observe_network(declared, state, ingress).await)).buffer_unordered(bound.get()).collect().await
     }
 
-    async fn observe_network(&self, declared: &'deployment Vpc, state: Option<&Snapshot<Deployed>>, ingress: Option<&Ingress>) -> Result<Network, DeploymentError> {
+    async fn observe_network(&self, declared: &'deployment Vpc, state: Option<&Snapshot>, ingress: Option<&Ingress>) -> Result<Network, DeploymentError> {
         let Some(vpc) = Box::pin(self.open(declared)).await? else { return Ok(Network::default()) };
         let instance = vpc.read().await?;
         let policies = tokio::join!(nat::observe(self, &vpc), Box::pin(peering::observe(self, &vpc, instance.as_ref(), state)), internet_access::observe(self, &vpc, instance.as_ref(), ingress));
@@ -123,10 +122,10 @@ impl<'deployment> Topology<'deployment> {
         &self,
         planned: &BTreeMap<Name, Network>,
         ingress: Option<&Ingress>,
-        run: &mut Provisioning<'_, '_>,
+        run: &Provisioning<'_>,
         bound: NonZero<usize>,
     ) -> Result<(BTreeMap<Name, NetworkAttachment>, BTreeSet<(Name, Name)>), DeploymentError> {
-        for (name, observed) in self.observe(Some(run.state()), ingress, bound).await {
+        for (name, observed) in self.observe(Some(&run.state()), ingress, bound).await {
             (planned.get(&name) == Some(&observed?)).ok_or_else(|| refuse(&name, "the provider's network changed after planning"))?;
         }
         let provided = self.environment.networks.iter().filter(|network| network.provider.is_some());
@@ -145,7 +144,7 @@ impl<'deployment> Topology<'deployment> {
         Ok((attachments, peerings))
     }
 
-    pub(crate) async fn admit_operators<'plan>(&self, planned: impl Iterator<Item = (&'plan Name, &'plan Network)>, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
+    pub(crate) async fn admit_operators<'plan>(&self, planned: impl Iterator<Item = (&'plan Name, &'plan Network)>, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
         for (name, network) in planned {
             let Some(InternetAccess { desired, .. }) = network.internet_access.as_ref().filter(|access| !access.admits_operators()) else { continue };
             let Some((vpc, instance)) = self.open(self.declared(name)?).await?.zip(network.instance.as_ref().filter(|instance| instance.ready)) else { continue };
@@ -154,7 +153,7 @@ impl<'deployment> Topology<'deployment> {
         Ok(())
     }
 
-    async fn create(&self, declared: &'deployment Vpc, planned: Option<&Network>, run: &mut Provisioning<'_, '_>) -> Result<Vec<(Name, NetworkAttachment)>, DeploymentError> {
+    async fn create(&self, declared: &'deployment Vpc, planned: Option<&Network>, run: &Provisioning<'_>) -> Result<Vec<(Name, NetworkAttachment)>, DeploymentError> {
         let Some(vpc) = self.open(declared).await? else { return Ok(Vec::new()) };
         let gateways = self.environment.networks.iter().flat_map(|network| &network.subnets).flat_map(|subnet| &subnet.routes).map(|route| &route.via).collect::<BTreeSet<_>>();
         let Some(instance) = vpc.ensure(run).await? else { return Ok(Vec::new()) };
@@ -179,7 +178,7 @@ impl<'deployment> Topology<'deployment> {
         planned: &BTreeMap<Name, Network>,
         attachments: &BTreeMap<Name, NetworkAttachment>,
         connections: &BTreeMap<Name, zirbana_ssh::Client>,
-        run: &mut Provisioning<'_, '_>,
+        run: &Provisioning<'_>,
     ) -> Result<(), DeploymentError> {
         forwarding::reconcile_guests(self, connections, attachments, run).await?;
         forwarding::reconcile_interfaces(self, attachments, true, run).await?;
@@ -190,7 +189,7 @@ impl<'deployment> Topology<'deployment> {
 
     // --- [RECOVERY]
 
-    pub(crate) async fn repair(&self, claim: &mut Claim<'_, Deployed>, id: &OperationId, connection: Option<&zirbana_ssh::Client>) -> Result<bool, DeploymentError> {
+    pub(crate) async fn repair(&self, claim: &Claim, id: &OperationId, connection: Option<&zirbana_ssh::Client>) -> Result<bool, DeploymentError> {
         match &id.target {
             OperationTarget::InternetAccess(network) => internet_access::repair(self, claim, id, network).await,
             OperationTarget::SubnetRoute { network, subnet, .. } | OperationTarget::SubnetRouteTable { network, subnet } | OperationTarget::SubnetRouteAttachment { network, subnet } =>
@@ -202,22 +201,22 @@ impl<'deployment> Topology<'deployment> {
             }
             OperationTarget::Nat { network, subnet } => nat::repair(self, claim, id, (network, *subnet)).await,
             OperationTarget::Peering { .. } if id.action == OperationAction::Retire => {
-                let mut run = Provisioning { claim, revision: id.revision, deadline: None };
-                let retired = peering::disconnect(self, &mut run, &id.target).await?;
+                let run = Provisioning { claim, revision: id.revision, deadline: None };
+                let retired = peering::disconnect(self, &run, &id.target).await?;
                 Ok(run.state().journal().get(&retired).is_some_and(|entry| entry.outcome().is_some()))
             }
             _ if id.action == OperationAction::Retire => Ok(false),
-            OperationTarget::Peering { .. } => peering::connect(self, &mut Provisioning { claim, revision: id.revision, deadline: None }, &id.target).await,
+            OperationTarget::Peering { .. } => peering::connect(self, &Provisioning { claim, revision: id.revision, deadline: None }, &id.target).await,
             OperationTarget::VirtualNetwork(network) | OperationTarget::Subnet { network, .. } => {
                 let Some(vpc) = self.open(self.declared(network)?).await? else { return Ok(false) };
-                let mut run = Provisioning { claim, revision: id.revision, deadline: None };
+                let run = Provisioning { claim, revision: id.revision, deadline: None };
                 match &id.target {
                     OperationTarget::Subnet { subnet: prefix, .. } => {
                         let subnet = vpc.declared_subnet(*prefix).ok_or_else(|| refused(&id.target, "is no longer declared"))?;
                         let Some(parent) = vpc.read().await?.filter(|parent| parent.ready && vpc.matches(parent)) else { return Ok(false) };
-                        Ok(vpc.subnet(&parent, subnet).ensure(&mut run).await?.is_some())
+                        Ok(vpc.subnet(&parent, subnet).ensure(&run).await?.is_some())
                     }
-                    _ => Ok(vpc.ensure(&mut run).await?.is_some()),
+                    _ => Ok(vpc.ensure(&run).await?.is_some()),
                 }
             }
             _ => Ok(false),
@@ -227,11 +226,11 @@ impl<'deployment> Topology<'deployment> {
 
 // --- [EVIDENCE]
 
-fn allocated(state: &Snapshot<Deployed>, network: &Name, target: &OperationTarget) -> Result<networks::Network, DeploymentError> {
+fn allocated(state: &Snapshot, network: &Name, target: &OperationTarget) -> Result<networks::Network, DeploymentError> {
     recorded::<networks::Network>(state, target)?.filter(|native| native.ready).ok_or_else(|| refuse(network, format!("{target} has no ready native allocation")))
 }
 
-fn segment(state: &Snapshot<Deployed>, network: &Name, subnet: IpNet) -> Result<(networks::Network, networks::Network), DeploymentError> {
+fn segment(state: &Snapshot, network: &Name, subnet: IpNet) -> Result<(networks::Network, networks::Network), DeploymentError> {
     let parent = allocated(state, network, &OperationTarget::VirtualNetwork(network.clone()))?;
     Ok((parent, allocated(state, network, &OperationTarget::Subnet { network: network.clone(), subnet })?))
 }

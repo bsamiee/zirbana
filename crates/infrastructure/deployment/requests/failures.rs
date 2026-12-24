@@ -2,7 +2,6 @@ use std::io::{self, ErrorKind};
 
 use http::StatusCode;
 use serde::Serialize;
-use zirbana::names::Name;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_configuration::ProjectError;
@@ -13,7 +12,7 @@ use zirbana_object_storage::StorageError;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
-use zirbana_state::errors::StateFailure;
+use zirbana_state::StateFailure;
 use zirbana_terminal::TerminalError;
 
 use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Unlock};
@@ -66,16 +65,16 @@ impl From<Option<StatusCode>> for FailureClass {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Recovery<'_> {
+impl Recovery {
     #[must_use]
-    pub const fn request(&self) -> (&'static str, Option<&Name>) {
+    pub const fn request(self) -> &'static str {
         match self {
-            Self::Unlock(environment) => (Unlock::NAME, Some(environment)),
-            Self::Replan => (Plan::NAME, None),
-            Self::ResumeRetirement => (Destroy::NAME, None),
-            Self::VerifyBackup => (BackupList::NAME, None),
-            Self::InspectState => (Inspect::NAME, None),
-            Self::RepairState => (Repair::NAME, None),
+            Self::Unlock => Unlock::NAME,
+            Self::Replan => Plan::NAME,
+            Self::ResumeRetirement => Destroy::NAME,
+            Self::VerifyBackup => BackupList::NAME,
+            Self::InspectState => Inspect::NAME,
+            Self::RepairState => Repair::NAME,
         }
     }
 }
@@ -104,8 +103,8 @@ impl DeploymentError {
             Self::Store(error) => state(error),
             Self::Repository(RepositoryError::Storage(source)) | Self::ObjectStorage(source) => storage(source),
             Self::Configuration(ProjectError::Unread { source, .. }) => source.as_ref().into(),
-            Self::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_)) | Self::Image(BuildError::Source(_) | BuildError::Ecosystem(_)) =>
-                FailureClass::Refused,
+            Self::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
+            | Self::Image(BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. }) => FailureClass::Refused,
             Self::Docker(source) => docker(source),
             Self::Registry(source) => registry(source),
             Self::Account(error) => account(error),
@@ -173,10 +172,11 @@ const fn delivery(error: &DeliveryError) -> FailureClass {
 
 fn state(error: &StateFailure) -> FailureClass {
     match error {
-        StateFailure::Independent(errors) => most(errors.iter().map(state)),
-        StateFailure::Io(source) => source.into(),
-        StateFailure::Request { status, .. } => (*status).into(),
-        StateFailure::Held { .. } | StateFailure::FileHeld { .. } | StateFailure::Changed { .. } | StateFailure::Release { .. } => FailureClass::Retry,
+        StateFailure::Store(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }) => FailureClass::Forbidden,
+        StateFailure::Store(object_store::Error::Generic { source, .. }) => source.downcast_ref::<object_store::RetryError>().and_then(object_store::RetryError::status).into(),
+        StateFailure::Store(_) => FailureClass::Unavailable,
+        StateFailure::Encode(_) => FailureClass::Defect,
+        StateFailure::Held { .. } | StateFailure::Ended { .. } | StateFailure::Changed { .. } => FailureClass::Retry,
         _ => FailureClass::Refused,
     }
 }

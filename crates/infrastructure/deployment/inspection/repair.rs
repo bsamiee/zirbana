@@ -12,17 +12,17 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Origin};
 use zirbana_docker::{Docker, Project};
-use zirbana_state::environment::{Claim, DeploymentIdentity};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use super::receipts;
 use crate::accounts::Accounts;
 use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
+use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::machines::connections::{Connections, enrolled};
 use crate::operator::Operator;
-use crate::record::Deployed;
 use crate::remote::server;
+use crate::state::{Claim, DeploymentIdentity};
 use crate::{DeploymentError, application, ingress, network, provisioning, retirement, storage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -121,7 +121,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
             for (id, entry) in queued {
                 let result = match claim.state().journal().get(&id).and_then(Operation::outcome).cloned() {
                     Some(outcome) => Ok(outcome),
-                    None => match receipts::recorded(claim.state(), &id, &entry) {
+                    None => match receipts::recorded(&claim.state(), &id, &entry) {
                         Some(outcome) => {
                             claim.finish(&id, outcome.clone(), Timestamp::now()).await?;
                             Ok(outcome)
@@ -190,8 +190,9 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
         .await
 }
 
-async fn commit(claim: &mut Claim<'_, Deployed>, machines: &BTreeMap<Name, Result<bool, String>>) -> Result<Option<DeploymentIdentity>, DeploymentError> {
-    let Some(pending) = claim.state().pending() else { return Ok(None) };
+async fn commit(claim: &Claim, machines: &BTreeMap<Name, Result<bool, String>>) -> Result<Option<DeploymentIdentity>, DeploymentError> {
+    let state = claim.state();
+    let Some(pending) = state.pending() else { return Ok(None) };
     let blocked = machines.values().any(Result::is_err)
         || claim.state().journal().unsettled().any(|(id, _)| matches!(id.target, OperationTarget::Ingress(_) | OperationTarget::Route(_) | OperationTarget::Tunnel { .. }));
     if blocked {
@@ -204,7 +205,7 @@ async fn commit(claim: &mut Claim<'_, Deployed>, machines: &BTreeMap<Name, Resul
         .try_fold(None, |release, (id, entry)| match (&id.target, id.action, entry.receipts().last(), entry.outcome()) {
             (OperationTarget::Release, OperationAction::Apply | OperationAction::Rollback, Some(NativeReceipt::ReleaseGuard { digest }), None | Some(OperationOutcome::Applied))
                 if release.is_none() =>
-                Some(Some((id.clone(), digest.clone()))),
+                Some(Some((id.clone(), *digest))),
             (OperationTarget::Release, _, _, _) => None,
             (_, _, _, Some(OperationOutcome::Applied)) => Some(release),
             _ => None,
@@ -215,7 +216,7 @@ async fn commit(claim: &mut Claim<'_, Deployed>, machines: &BTreeMap<Name, Resul
 }
 
 impl Recovery<'_> {
-    async fn operation(&self, claim: &mut Claim<'_, Deployed>, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Result<OperationOutcome, String>, DeploymentError> {
+    async fn operation(&self, claim: &Claim, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Result<OperationOutcome, String>, DeploymentError> {
         if let Some(outcome) = claim.state().journal().get(id).and_then(Operation::outcome) {
             return Ok(Ok(outcome.clone()));
         }
@@ -260,7 +261,8 @@ impl Recovery<'_> {
         };
         Ok(isolated(recovered)?.and_then(|proved| {
             proved.then(|| claim.state().journal().get(id).and_then(Operation::outcome).cloned()).flatten().ok_or_else(|| {
-                let latest = claim.state().journal().get(id).unwrap_or(entry);
+                let state = claim.state();
+                let latest = state.journal().get(id).unwrap_or(entry);
                 match id.action {
                     OperationAction::Retire => "removal is unconfirmed. Run `destroy` again to review what remains".to_owned(),
                     _ => provisioning::pending(latest),
@@ -306,8 +308,9 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
             let (ssh_host_key, changed) = match (&machine.origin, &machine.capacity) {
                 (_, Capacity::Ssh(_)) => adopt_ssh(connections, machine, claim).await?,
                 (Origin::Existing(_) | Origin::Adopt(_), _) => {
-                    let recorded = claim.state().contents.hosts.contains_key(name)
-                        && claim.state().contents.servers.get(name).and_then(|server| server.operation.as_ref()).and_then(|id| claim.state().journal().get(id)).and_then(Operation::outcome)
+                    let state = claim.state();
+                    let recorded = state.contents.hosts.contains_key(name)
+                        && state.contents.servers.get(name).and_then(|server| server.operation.as_ref()).and_then(|id| state.journal().get(id)).and_then(Operation::outcome)
                             == Some(&OperationOutcome::Applied);
                     let host_key = server::adopt(connections, machine, Revision::new(Timestamp::now()), claim, deadline).await?;
                     (host_key, !recorded)
@@ -320,10 +323,10 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
         .await
 }
 
-async fn adopt_ssh(connections: &Connections<'_>, machine: &Machine, claim: &mut Claim<'_, Deployed>) -> Result<(String, bool), DeploymentError> {
+async fn adopt_ssh(connections: &Connections<'_>, machine: &Machine, claim: &Claim) -> Result<(String, bool), DeploymentError> {
     let name = machine.id.name();
-    let connection = connections.client(machine, claim.state()).await?;
-    let host_key = enrolled(machine, claim.state(), &connection)?;
+    let connection = connections.client(machine, &claim.state()).await?;
+    let host_key = enrolled(machine, &claim.state(), &connection)?;
     let target = OperationTarget::Machine(machine.id.clone());
     let unfinished = claim.state().journal().iter().find(|(id, entry)| id.target == target && id.action == OperationAction::Adopt && entry.outcome().is_none()).map(|(id, _)| id.clone());
     let (id, changed) = match (unfinished, claim.state().contents.hosts.contains_key(name)) {

@@ -9,17 +9,17 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::route::Visibility;
 use zirbana_placement::services::Hosting;
-use zirbana_state::environment::{ClaimStore, Snapshot, StateBasis};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource, Revision};
+use zirbana_state::records::{Fingerprint, Revision};
 
 use super::github::{Preview, preview_namespace};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run, released};
+use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource};
 use crate::operator::Operator;
-use crate::record::Deployed;
 use crate::retirement::{self, Applied, Selection};
 use crate::rollout::Promotion;
+use crate::state::{ClaimStore, Snapshot};
 
 // --- [RECORDS] -------------------------------------------------------------------------
 
@@ -33,7 +33,7 @@ pub(crate) struct ActivePreview {
 #[derive(Debug)]
 pub(crate) struct State {
     pub(crate) backend: Name,
-    pub(crate) basis: StateBasis,
+    pub(crate) basis: Fingerprint,
     pub(crate) applied: Option<ReleaseSource>,
     pub(crate) previews: BTreeMap<NonZero<u64>, ActivePreview>,
     pub(crate) generations: BTreeMap<NonZero<u64>, Revision>,
@@ -71,7 +71,7 @@ pub(crate) async fn state(run: &Run, document: &Document, environment: &Name, ho
     Ok(State { backend: document.backend.clone(), basis: release.basis()?, applied, previews: active, generations, storage })
 }
 
-fn applied_source(release: &Snapshot<Deployed>) -> Option<ReleaseSource> {
+fn applied_source(release: &Snapshot) -> Option<ReleaseSource> {
     crate::release::lineage(release, release.applied()?.revision).find_map(|revision| {
         release.journal().for_revision(revision).filter(|(id, _)| id.target == OperationTarget::Release).flat_map(|(_, operation)| operation.receipts()).find_map(|receipt| match receipt {
             NativeReceipt::ReleaseSource(source) => Some(*source),
@@ -86,7 +86,7 @@ struct Entry<'state> {
     active: Option<(ActivePreview, Option<&'state Value>)>,
 }
 
-fn preview_index(state: &Snapshot<Deployed>, repository: NonZero<u64>) -> BTreeMap<NonZero<u64>, Entry<'_>> {
+fn preview_index(state: &Snapshot, repository: NonZero<u64>) -> BTreeMap<NonZero<u64>, Entry<'_>> {
     let mut latest = BTreeMap::new();
     for (id, operation) in state.journal().iter() {
         let OperationTarget::Preview { repository: origin, pull, environment } = &id.target else { continue };
@@ -130,12 +130,13 @@ pub(crate) async fn apply_preview(
     let expires = preview.expires;
     (Timestamp::now() < expires).ok_or(PreviewError::Expired(expires))?;
     let index = index(&document, environment, preview.source.repository)?;
-    let holder = host.claimant(format_args!("preview {environment}"))?;
-    let mut claim = storage.open(&index, &holder).await?;
+    let holder = host.claimant(format_args!("preview {environment}"));
+    let claim = storage.open(&index, &holder).await?;
     let result = Box::pin(async {
         let now = Timestamp::now();
         (now < expires).then_some(()).ok_or(PreviewError::Expired(expires))?;
-        let entries = preview_index(claim.state(), preview.source.repository);
+        let state = claim.state();
+        let entries = preview_index(&state, preview.source.repository);
         let current = entries.get(&preview.pull);
         (current.map(|entry| entry.revision) == basis).then_some(()).ok_or(PreviewError::Changed(preview.pull))?;
         if let Some((active, _)) = current.and_then(|entry| entry.active.as_ref()).filter(|(active, _)| active.template != *template) {
@@ -176,9 +177,9 @@ pub(crate) async fn retire_preview(
     active: &ActivePreview,
 ) -> Result<Option<Applied>, DeploymentError> {
     let index = index(document, environment, active.preview.source.repository)?;
-    let holder = host.claimant(format_args!("retire preview {environment}"))?;
-    let mut claim = storage.open(&index, &holder).await?;
-    let current = preview_index(claim.state(), active.preview.source.repository)
+    let holder = host.claimant(format_args!("retire preview {environment}"));
+    let claim = storage.open(&index, &holder).await?;
+    let current = preview_index(&claim.state(), active.preview.source.repository)
         .remove(&active.preview.pull)
         .and_then(|entry| entry.active)
         .filter(|(current, _)| current == active)
@@ -251,7 +252,7 @@ async fn detach(run: &Run, document: &Document, environment: &Name, host: &Host,
     let deadline = run.readiness_deadline(document.timeout);
     operator
         .claimed(run, format_args!("drain preview {environment}"), async |claim| {
-            let docker = operator.docker(Some(ingress.machine.name()), claim.state()).await?;
+            let docker = operator.docker(Some(ingress.machine.name()), &claim.state()).await?;
             let within = deadline.saturating_duration_since(tokio::time::Instant::now());
             crate::ingress::detach(&operator.project, &docker, &ingress.machine, claim, revision, within).await
         })

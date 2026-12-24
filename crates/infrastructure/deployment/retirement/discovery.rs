@@ -14,8 +14,7 @@ use zirbana_dns::changes::{RecordChange, RecordPlan};
 use zirbana_docker::Docker;
 use zirbana_docker::projects::Observation;
 use zirbana_placement::services::Hosting;
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use super::observation::{Desired, observed, protected};
 use super::report::{Effect, Location, Outcome, Retained, Stage};
@@ -26,9 +25,10 @@ use crate::accounts::Secrets;
 use crate::host::Host;
 use crate::ingress::dns;
 use crate::inventory::access_inputs;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::machines::connections::Connections;
-use crate::record::Deployed;
 use crate::remote::server;
+use crate::state::Snapshot;
 
 pub(super) struct Inputs<'definition> {
     pub(super) named: &'definition Environment,
@@ -80,7 +80,7 @@ pub(super) struct Discovery {
 }
 
 impl Inputs<'_> {
-    pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot<Deployed>, selection: &Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
+    pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot, selection: &Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
         let (named, Resources { project, accounts, recorded, .. }) = (self.named, *removal);
         let connections = Connections::new(project, named, accounts, &self.held.names);
         let reached = stream::iter(&named.machines)
@@ -218,6 +218,6 @@ fn target(machine: &Id<{ Kind::Machine }>, engine: &str, id: &str, stage: Stage)
     }
 }
 
-pub(super) fn operation(state: &Snapshot<Deployed>, target: &OperationTarget, revision: Revision) -> OperationId {
+pub(super) fn operation(state: &Snapshot, target: &OperationTarget, revision: Revision) -> OperationId {
     state.journal().unsettled_for(target, OperationAction::Retire).map_or_else(|| OperationId { revision, target: target.clone(), action: OperationAction::Retire }, |(id, _)| id.clone())
 }

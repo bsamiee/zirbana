@@ -8,7 +8,7 @@ use gix::bstr::{BString, ByteSlice};
 use gix::{ObjectId, Repository};
 use tokio::process::Command;
 
-use crate::source::{Captured, Refusal, SourceError, submodules};
+use crate::source::{Captured, Refusal, SourceError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,7 +22,7 @@ pub(super) struct WorkingCopy {
 impl WorkingCopy {
     pub(super) fn capture(self, repository: &Repository) -> Result<Captured, SourceError> {
         let tree = repository.find_commit(self.commit)?.tree_id()?.detach();
-        Ok(Captured { tree, prefix: self.prefix, refused: self.conflicted, submodules: submodules::checkouts(repository)? })
+        Ok(Captured { tree, prefix: self.prefix, refused: self.conflicted })
     }
 }
 

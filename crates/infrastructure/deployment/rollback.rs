@@ -12,14 +12,14 @@ use zirbana::reference::{Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::is_running;
 use zirbana_docker::projects::replacement::must_stop_before;
 use zirbana_docker::{Docker, DockerError};
-use zirbana_state::environment::StateBasis;
-use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::StateFailure;
+use zirbana_state::records::{Fingerprint, Revision};
 
 use self::history::{evidence, ingress_dispatched};
 use self::preparation::{engine, gathered, observe, prepare, stops_before};
 use crate::DeploymentError;
 use crate::host::{Host, Run, released};
+use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -38,7 +38,7 @@ pub struct Rollback {
     ingress: Revision,
     target: Revision,
     revision: Revision,
-    basis: StateBasis,
+    basis: Fingerprint,
     changes: Vec<Change>,
     completed: bool,
 }
@@ -58,8 +58,8 @@ impl Rollback {
         };
         (fresh == self).ok_or_else(|| RestoreError::Changed(self.environment.clone()))?;
         let store = &prepared.storage;
-        let holder = host.claimant(format_args!("rollback {}", self.environment))?;
-        let mut claim = store.open(&self.environment, &holder).await?;
+        let holder = host.claimant(format_args!("rollback {}", self.environment));
+        let claim = store.open(&self.environment, &holder).await?;
         let done = run
             .bounded(async || {
                 claim.require_basis(self.basis).await?;
@@ -70,7 +70,7 @@ impl Rollback {
                     Ok((change, docker, name, current, retained))
                 })
                 .await?;
-                let guard = evidence(claim.state(), self.current)?.clone();
+                let guard = evidence(&claim.state(), self.current)?;
                 let direction = NativeReceipt::Rollback { from: self.active, to: self.target };
                 let operation = claim
                     .update(|draft| {
@@ -105,8 +105,8 @@ impl Rollback {
                     let undone = undo_restaged(&rollback_undo, prepared.bound).await;
                     return DeploymentError::cleaned(Err(failed), undone);
                 }
-                if let Err(error) = crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &mut claim, prepared.within).await {
-                    let undone = if ingress_dispatched(claim.state(), self.revision) { Ok(()) } else { undo_restaged(&rollback_undo, prepared.bound).await };
+                if let Err(error) = crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &claim, prepared.within).await {
+                    let undone = if ingress_dispatched(&claim.state(), self.revision) { Ok(()) } else { undo_restaged(&rollback_undo, prepared.bound).await };
                     return DeploymentError::cleaned(Err(error), undone);
                 }
                 for (change, docker, name, _, _) in observed {

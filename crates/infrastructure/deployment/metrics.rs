@@ -23,7 +23,6 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_machine::facts;
-use zirbana_state::environment::Snapshot;
 use zirbana_telemetry::Batch;
 use zirbana_telemetry::signals::resource_metrics;
 
@@ -36,6 +35,7 @@ use crate::observation::telemetry::APPLICATION;
 use crate::operator::Operator;
 use crate::plan::Target;
 use crate::report::outcomes::Outcome;
+use crate::state::Snapshot;
 
 // --- [MODULES] -------------------------------------------------------------------------
 

@@ -14,8 +14,6 @@ use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana_accounts::Provider;
 use zirbana_accounts::http::Client;
-use zirbana_state::environment::ClaimStore;
-use zirbana_state::journal::ReleaseSource;
 
 use self::errors::DeliveryError;
 use self::github::{GitHub, GitHubError, Pull, github_origin};
@@ -26,8 +24,10 @@ use crate::DeploymentError;
 use crate::definition::packages::{Installed, install};
 use crate::definition::{Definition, DefinitionError};
 use crate::host::{Host, Run};
+use crate::journal::ReleaseSource;
 use crate::plan::{Proposal, Target};
 use crate::rollout::{ApplyReport, Promotion};
+use crate::state::ClaimStore;
 
 mod checkout;
 pub(crate) mod errors;

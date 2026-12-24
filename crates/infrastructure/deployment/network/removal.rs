@@ -5,8 +5,6 @@ use zirbana::names::Name;
 use zirbana::network::Subnet;
 use zirbana::reference::{Origin, ResourceOptions};
 use zirbana_accounts::{Identity, Progress};
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{OperationId, OperationTarget};
 use zirbana_virtual_networks::nat_gateways::NatGateway;
 use zirbana_virtual_networks::networks::Network;
 use zirbana_virtual_networks::routes::{NextHop, Route, Routes};
@@ -16,8 +14,9 @@ use super::provider_network::ProviderNetwork;
 use super::routes::SubnetRoutes;
 use super::{Topology, refuse, routes};
 use crate::DeploymentError;
+use crate::journal::{OperationId, OperationTarget};
 use crate::provisioning::{Provisioning, Resource, Steps, allocation, recorded, refused, submission};
-use crate::record::Deployed;
+use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +37,7 @@ impl Resource for SubnetRemoval {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Topology<'_> {
-    pub(crate) async fn find(&self, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<String>, DeploymentError> {
+    pub(crate) async fn find(&self, state: &Snapshot, target: &OperationTarget) -> Result<Option<String>, DeploymentError> {
         let network = match target {
             OperationTarget::VirtualNetwork(network) | OperationTarget::Subnet { network, .. } | OperationTarget::Nat { network, .. } => network,
             OperationTarget::Peering { .. } => return super::peering::find(self, state, target).await,
@@ -61,14 +60,14 @@ impl Topology<'_> {
         Ok(found.map(|found| found.id))
     }
 
-    pub(crate) async fn remove(&self, target: &OperationTarget, run: &mut Provisioning<'_, '_>) -> Result<OperationId, DeploymentError> {
+    pub(crate) async fn remove(&self, target: &OperationTarget, run: &Provisioning<'_>) -> Result<OperationId, DeploymentError> {
         match target {
             OperationTarget::Peering { .. } => super::peering::disconnect(self, run, target).await,
             OperationTarget::Nat { network, subnet } => {
                 let vpc = self.provider_network(network).await?;
-                if let Some(gateway) = recorded::<NatGateway>(run.state(), target)? {
+                if let Some(gateway) = recorded::<NatGateway>(&run.state(), target)? {
                     let destination = default_route();
-                    let route = recorded::<Route>(run.state(), &routes::target(network, *subnet, destination))?;
+                    let route = recorded::<Route>(&run.state(), &routes::target(network, *subnet, destination))?;
                     if route.is_some_and(|route| route.next_hop == Some(NextHop::NatGateway(gateway.id))) {
                         clear_routes(&vpc, *subnet, run, |candidate| candidate == destination).await?;
                     }
@@ -94,7 +93,7 @@ impl Topology<'_> {
                 let fallback = undeclared(*subnet);
                 let declared = vpc.declared_subnet(*subnet).unwrap_or(&fallback);
                 let parent_target = vpc.target();
-                let ownership = allocation(run.state(), &parent_target)?;
+                let ownership = allocation(&run.state(), &parent_target)?;
                 let steps = Steps::of(
                     async |_| {
                         let Some(parent) = vpc.read().await? else { return Ok(None) };
@@ -143,9 +142,10 @@ impl Topology<'_> {
     }
 }
 
-async fn clear_routes(vpc: &ProviderNetwork<'_>, prefix: IpNet, run: &mut Provisioning<'_, '_>, selected: impl Fn(IpNet) -> bool) -> Result<(), DeploymentError> {
+async fn clear_routes(vpc: &ProviderNetwork<'_>, prefix: IpNet, run: &Provisioning<'_>, selected: impl Fn(IpNet) -> bool) -> Result<(), DeploymentError> {
     let name = vpc.declared.id.name();
-    let journal = run.state().journal();
+    let state = run.state();
+    let journal = state.journal();
     let recorded = journal.iter().filter_map(|(id, _)| match &id.target {
         OperationTarget::SubnetRoute { network, subnet, destination } if network == name && *subnet == prefix && selected(*destination) => journal.current(&id.target).map(|_| *destination),
         _ => None,
@@ -164,7 +164,7 @@ async fn clear_routes(vpc: &ProviderNetwork<'_>, prefix: IpNet, run: &mut Provis
     Ok(())
 }
 
-async fn remove_table(vpc: &ProviderNetwork<'_>, prefix: IpNet, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
+async fn remove_table(vpc: &ProviderNetwork<'_>, prefix: IpNet, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
     let (network, subnet) = (vpc.declared.id.name().clone(), prefix);
     let [attachment, table] = [OperationTarget::SubnetRouteAttachment { network: network.clone(), subnet }, OperationTarget::SubnetRouteTable { network, subnet }];
     let held = [&attachment, &table].map(|target| run.state().journal().current(target).is_some());
