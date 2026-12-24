@@ -52,9 +52,13 @@ impl From<&zirbana_ssh::Client> for Host {
 
 pub fn configured() -> Result<Option<PathBuf>, DockerError> {
     let host = bollard::context::resolve_host("")?;
-    match Path::new(host.strip_prefix("unix://").unwrap_or(&host)) {
-        _ if host.is_empty() => Ok(None),
-        socket if socket.is_absolute() => Ok(Some(socket.to_owned())),
+    match host.split_once("://").unwrap_or(("unix", &host)) {
+        ("unix", "") => Ok(None),
+        ("unix", socket) if Path::new(socket).is_absolute() => Ok(Some(socket.into())),
+        ("tcp" | "http" | "https" | "ssh", _) => {
+            tracing::info!(%host, "Docker's configured engine is on another machine, so this computer's own is used");
+            Ok(None)
+        }
         _ => Err(DockerError::UnsupportedHost { host }),
     }
 }

@@ -70,7 +70,7 @@ Each reaper holds the Docker socket as root, has no network, and stops and remov
 
 Set `ZIRBANA_REAPER=false` to run without the reaper. When Docker cannot run it, the lease process logs the cause and continues. Without a reaper, a killed lease process leaves its objects until the next session of that home or `zirbana prune`.
 
-Each reaper mounts the socket its lease process uses, and `/var/run/docker.sock` where the engine has no such socket. It starts once the engine behind the mounted socket lists the reaper itself. This covers Docker Engine, rootless Docker, Docker Desktop and the managed guest. `DOCKER_HOST` takes a local Unix socket. Sessions refuse a `tcp://` or `ssh://` engine, whose published ports are on another machine.
+Each reaper mounts the socket its lease process uses, and `/var/run/docker.sock` where the engine has no such socket. It starts once the engine behind the mounted socket lists the reaper itself. This covers Docker Engine, rootless Docker, Docker Desktop and the managed guest. Local environments run on this computer. When `DOCKER_HOST` or the Docker context names an engine on another machine over `tcp://` or `ssh://`, they use this computer's own engine, or the managed guest on macOS.
 
 Helper containers of readiness probes, file changes, connection counts, dependency readings and PostgreSQL programs end when the command that started them does, also when it is killed. A command killed while Docker creates a helper leaves a container that never ran, which cleanup removes after 15 minutes.
 
