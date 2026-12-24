@@ -1,6 +1,7 @@
 use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
@@ -14,8 +15,7 @@ use zirbana_dns::changes::{RecordChange, RecordPlan};
 use zirbana_docker::Docker;
 use zirbana_docker::projects::Observation;
 use zirbana_placement::services::Hosting;
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use super::observation::{Desired, observed, protected};
 use super::report::{Effect, Location, Outcome, Retained, Stage};
@@ -25,19 +25,21 @@ use crate::accounts::Secrets;
 use crate::host::Host;
 use crate::ingress::dns;
 use crate::inventory::access_inputs;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::machines::connections::Connections;
-use crate::record::Deployed;
 use crate::remote::server;
+use crate::state::Snapshot;
 use crate::{DeploymentError, DriverError};
 
 pub(super) struct Inputs<'definition> {
+    home: &'definition Path,
     pub(super) named: &'definition Environment,
     pub(super) held: Secrets,
     desired: Desired,
 }
 
 impl<'definition> Inputs<'definition> {
-    pub(super) async fn read(document: &'definition Document, environment: &Name, host: &Host, selection: &Selection) -> Result<Self, DeploymentError> {
+    pub(super) async fn read(document: &'definition Document, environment: &Name, host: &'definition Host, selection: &Selection) -> Result<Self, DeploymentError> {
         let named = crate::plan::environment(document, environment)?;
         let desired = match (selection, named.machines.as_slice()) {
             (Selection::Obsolete { .. }, []) if !named.routes.is_empty() || !named.daemons.is_empty() =>
@@ -46,22 +48,18 @@ impl<'definition> Inputs<'definition> {
             (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::refused("workload retirement cannot retire a provider machine").into()),
             (Selection::Obsolete { .. } | Selection::Workloads, _) => {
                 let placed = zirbana_placement::placement::placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) })?;
-                match selection {
-                    Selection::Workloads if !placed.routes.is_empty() || !placed.resources.daemons.is_empty() =>
-                        return Err(RemovalError::refused("the environment still declares routes or supervisor jobs").into()),
-                    Selection::Obsolete { .. } | Selection::Workloads => (),
-                }
+                let published = placed.routes.iter().filter(|route| matches!(selection, Selection::Obsolete { .. }) && route.route.visibility == Visibility::Public);
                 Desired {
                     applications: placed.processes.into_iter().map(|run| run.process).collect(),
                     containers: placed.resources.containers.into_iter().map(|container| container.id).collect(),
                     instances: placed.resources.instances.iter().map(|instance| instance.name().clone()).collect(),
                     hosted: placed.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect(),
-                    public_domains: placed.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| route.address.fqdn.clone()).collect(),
+                    public_domains: published.map(|route| route.address.fqdn.clone()).collect(),
                 }
             }
         };
         let (held, _) = access_inputs(document, named, host).await;
-        Ok(Self { named, held, desired })
+        Ok(Self { home: &host.home, named, held, desired })
     }
 }
 
@@ -80,15 +78,21 @@ pub(super) struct Discovery {
 }
 
 impl Inputs<'_> {
-    pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot<Deployed>, selection: &Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
+    pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot, selection: &Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
         let (named, Resources { project, accounts, recorded, .. }) = (self.named, *removal);
-        let connections = Connections::new(project, named, accounts, &self.held.names);
+        let connections = Connections::new(self.home, project, named, accounts, &self.held.names);
         let reached = stream::iter(&named.machines)
             .map(async |machine| {
                 let runtime = async {
                     let access = server::observe(&connections, machine, state).await?;
                     let docker = Docker::connect(zirbana_docker::Host::from(&access.connected(machine.id.name())?))?;
-                    let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), crate::ingress::live_backends(&docker, project));
+                    let live = async {
+                        match selection {
+                            Selection::Obsolete { .. } => crate::ingress::live_backends(&docker, project).await,
+                            Selection::Workloads => Ok(BTreeSet::new()),
+                        }
+                    };
+                    let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), live);
                     let engine = identity
                         .map_err(|error| DeploymentError::from(DriverError::from(error)))
                         .and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(|| RemovalError::refused("Docker engine did not provide an identity").into()));
@@ -218,6 +222,6 @@ fn target(machine: &Id<{ Kind::Machine }>, engine: &str, id: &str, stage: Stage)
     }
 }
 
-pub(super) fn operation(state: &Snapshot<Deployed>, target: &OperationTarget, revision: Revision) -> OperationId {
+pub(super) fn operation(state: &Snapshot, target: &OperationTarget, revision: Revision) -> OperationId {
     state.journal().unsettled_for(target, OperationAction::Retire).map_or_else(|| OperationId { revision, target: target.clone(), action: OperationAction::Retire }, |(id, _)| id.clone())
 }

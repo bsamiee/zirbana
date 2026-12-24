@@ -1,16 +1,13 @@
-use core::num::NonZero;
-
 use oci_spec::distribution::Reference;
-use secrecy::SecretString;
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
 use zirbana_docker::Docker;
 use zirbana_postgres::backup::{Snapshot, VerifiedRestore};
 use zirbana_postgres::docker::rehearse;
+use zirbana_registry::{AuthConfig, Client};
 
 use super::BackupError;
 use crate::DeploymentError;
-use crate::application::image::registry_client;
 use crate::ownership::NAMESPACE;
 use crate::services::ServiceTarget;
 
@@ -28,12 +25,12 @@ pub(super) async fn capture(target: ServiceTarget<'_>, database: &str) -> Result
     Ok((snapshot, file))
 }
 
-pub(super) async fn restore(docker: &Docker, snapshot: &Snapshot, file: &NamedTempFile, auth: Option<&SecretString>) -> Result<VerifiedRestore, DeploymentError> {
+pub(super) async fn restore(docker: &Docker, snapshot: &Snapshot, file: &NamedTempFile, credentials: AuthConfig) -> Result<VerifiedRestore, DeploymentError> {
     let platform = docker.daemon().await?.platform;
     let image = match docker.image(&snapshot.image, Some(&platform)).await? {
         Some(found) => found,
         None => {
-            let resolved = registry_client(auth)?.inspect(&portable(snapshot)?, None, NonZero::<usize>::MIN).await?;
+            let resolved = Client::new(credentials)?.inspect(&portable(snapshot)?).await?;
             docker.acquire(&resolved.image, Some(&platform)).await?
         }
     };

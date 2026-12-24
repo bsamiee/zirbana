@@ -16,12 +16,12 @@ bench = false
 
 [features]
 bindings = ["postgres", "dep:schemars"]
-postgres = ["dep:backon", "dep:jiff-sqlx", "dep:sqlx", "dep:zirbana-postgres"]
+postgres = ["dep:jiff-sqlx", "dep:sqlx", "dep:zirbana-postgres"]
 resources = ["postgres", "dep:zirbana-resources"]
 time-zones = ["jiff/tzdb-bundle-always"]
 
 [dependencies]
-backon = { workspace = true, optional = true }
+backon.workspace = true
 croner.workspace = true
 derive_more = { workspace = true, features = ["from_str"] }
 futures = { workspace = true, features = ["alloc"] }
@@ -34,7 +34,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 serde_with.workspace = true
-sqlx = { workspace = true, optional = true, features = ["json", "tls-rustls-aws-lc-rs", "uuid"] }
+sqlx = { workspace = true, optional = true, features = ["json", "postgres", "tls-rustls-aws-lc-rs", "uuid"] }
 thiserror.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

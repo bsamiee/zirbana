@@ -1,19 +1,18 @@
 use core::fmt;
 use core::pin::{Pin, pin};
 use core::time::Duration;
+use std::collections::VecDeque;
 
-use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::container::LogOutput;
 use bollard::errors::Error;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerState, ExecConfig, ExecInspectResponse};
-use bollard::query_parameters::WaitContainerOptions;
+use bollard::query_parameters::{LogsOptions, WaitContainerOptions};
 use futures::future::{self, OptionFuture};
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::time::{sleep, timeout};
 
-use crate::client::Docker;
+use crate::client::{Docker, pauses, within};
 use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -90,7 +89,7 @@ impl Docker {
     }
 
     pub async fn capture(&self, container: &str, config: ExecConfig, stdin: Option<&[u8]>, limits: Limits) -> Result<Output, DockerError> {
-        timeout(limits.within, async {
+        within(limits.within, container, async {
             let Attached { id, output, mut input } = self.attach_exec(container, ExecConfig { attach_stdin: Some(stdin.is_some()), ..config }).await?;
             let writing = OptionFuture::from(stdin.map(async |bytes| {
                 input.write_all(bytes).await?;
@@ -104,22 +103,18 @@ impl Docker {
             }
         })
         .await
-        .map_err(|source| DockerError::TimedOut { subject: container.to_owned(), source })?
     }
 
-    pub async fn exit_status(&self, id: &str) -> Result<i64, DockerError> {
-        timeout(Limits { .. }.within, self.finished_exec(id)).await.map_err(|source| DockerError::TimedOut { subject: id.to_owned(), source })?
-    }
+    pub async fn exit_status(&self, id: &str) -> Result<i64, DockerError> { within(Limits { .. }.within, id, self.finished_exec(id)).await }
 
     async fn finished_exec(&self, id: &str) -> Result<i64, DockerError> {
-        let mut delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).with_jitter().without_max_times().build();
+        let mut pauses = pin!(pauses(Duration::from_secs(1), stream::pending::<()>()));
         loop {
-            let ExecInspectResponse { running, exit_code, .. } = self.api().inspect_exec(id).await?;
-            match (running, exit_code) {
-                (Some(true), _) if let Some(delay) = delays.next() => sleep(delay).await,
-                (Some(false), Some(status)) => break Ok(status),
+            match self.api().inspect_exec(id).await? {
+                ExecInspectResponse { running: Some(true), .. } => pauses.next().await,
+                ExecInspectResponse { running: Some(false), exit_code: Some(status), .. } => break Ok(status),
                 _ => break Err(DockerError::missing(id)),
-            }
+            };
         }
     }
 
@@ -137,21 +132,34 @@ impl Docker {
         };
         Ok(Exit { status, cause })
     }
+
+    pub async fn tail_logs(&self, container: &str, lines: usize, bytes: usize, limit: Duration) -> Result<String, DockerError> {
+        let options = LogsOptions { stderr: true, stdout: true, tail: lines.to_string(), ..LogsOptions::default() };
+        let collected = self.api().logs(container, Some(options)).try_fold(VecDeque::new(), async |mut tail, frame| {
+            let frame = frame.into_bytes();
+            let kept = frame.iter().skip(frame.len().saturating_sub(bytes));
+            let over = tail.len().saturating_add(kept.len()).saturating_sub(bytes);
+            tail.drain(..over);
+            tail.extend(kept);
+            Ok(tail)
+        });
+        Ok(String::from_utf8_lossy(within(limit, container, collected).await?.make_contiguous()).trim_end().to_owned())
+    }
 }
 
 pub(super) async fn collect(output: impl Stream<Item = Result<LogOutput, Error>>, container: &str, limit: usize) -> Result<Output, DockerError> {
     output
         .map_err(DockerError::from)
-        .try_fold(Output::default(), |mut result, event| {
+        .try_fold(Output::default(), async |mut result, event| {
             let used = result.stdout.len().saturating_add(result.stderr.len());
             let (target, message) = match event {
                 LogOutput::StdErr { message } => (&mut result.stderr, message),
                 LogOutput::StdOut { message } | LogOutput::Console { message } => (&mut result.stdout, message),
-                LogOutput::StdIn { message: _ } => return core::future::ready(Ok(result)),
+                LogOutput::StdIn { message: _ } => return Ok(result),
             };
-            let next =
-                (message.len() <= limit.saturating_sub(used)).then(|| target.extend(message)).ok_or_else(|| DockerError::OutputLimit { container: container.to_owned(), limit }).map(|()| result);
-            core::future::ready(next)
+            (message.len() <= limit.saturating_sub(used)).ok_or_else(|| DockerError::OutputLimit { container: container.to_owned(), limit })?;
+            target.extend(message);
+            Ok(result)
         })
         .await
 }

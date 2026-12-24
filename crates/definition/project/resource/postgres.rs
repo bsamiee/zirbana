@@ -2,18 +2,18 @@ use core::fmt;
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use itertools::Itertools;
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::de::MapAccess;
-use serde::de::value::MapAccessDeserializer;
+use schemars::{JsonSchema, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de};
-use serde_with::{MapPreventDuplicates, TryFromInto, serde_as};
+use serde_untagged::UntaggedEnumVisitor;
+use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
 
-use crate::decoding::{ExternallyTagged, Tagged};
+use crate::decoding::schema_as;
+use crate::errors::InvalidValue;
 use crate::names::Folder;
 use crate::quantities::Duration;
+use crate::reference::ResourceOptions;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,21 +31,21 @@ pub struct Postgres {
     pub extensions: BTreeSet<Extension>,
     #[schemars(description = "Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
     pub settings: BTreeMap<String, Setting> = BTreeMap::new(),
     #[schemars(description = "Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.")]
-    #[serde_as(deserialize_as = "Option<ExternallyTagged<Structure>>")]
-    #[schemars(schema_with = "folder_or_structure")]
+    #[serde_as(as = "Option<FolderOrStructure>")]
+    #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structure: Option<Structure>,
     #[schemars(description = "Folder of named SQL statements relative to the Node or Python app. Generation describes them in an isolated PostgreSQL database.")]
-    #[schemars(with = "Option<String>")]
-    #[serde_as(deserialize_as = "Option<TryFromInto<PathBuf>>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queries: Option<Folder> = None,
     #[schemars(description = "Limits for this database's use of its PostgreSQL server.")]
     #[serde(default, skip_serializing_if = "super::is_default")]
     pub limits: Limits = Limits { .. },
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
@@ -94,13 +94,30 @@ impl fmt::Display for Extension {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.name()) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(rename = "PostgresSetting", description = "A PostgreSQL setting. Use text for units, lists, decimal values and other PostgreSQL syntax.")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[schemars(rename = "SettingValue", description = "Text, a whole number or a boolean.")]
 #[serde(untagged)]
 pub enum Setting {
     Text(String),
     Integer(i64),
     Boolean(bool),
+}
+
+impl Setting {
+    pub(crate) fn text(value: &str) -> Result<Self, InvalidValue> {
+        (!value.contains('\0')).then(|| Self::Text(value.to_owned())).ok_or_else(|| InvalidValue::new("text with no NUL character", value))
+    }
+}
+
+impl<'de> Deserialize<'de> for Setting {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        UntaggedEnumVisitor::new()
+            .expecting("text, a whole number or a boolean")
+            .string(|text| Self::text(text).map_err(de::Error::custom))
+            .i64(|number| Ok(Self::Integer(number)))
+            .bool(|flag| Ok(Self::Boolean(flag)))
+            .deserialize(deserializer)
+    }
 }
 
 impl fmt::Display for Setting {
@@ -119,7 +136,6 @@ impl fmt::Display for Setting {
 #[serde(deny_unknown_fields)]
 pub struct Structure {
     #[schemars(description = "SQL directory relative to the application source.")]
-    #[serde_as(deserialize_as = "TryFromInto<PathBuf>")]
     pub folder: Folder,
     #[schemars(description = "Kinds of potentially destructive changes permitted when reconciling this database.")]
     #[serde(default)]
@@ -129,18 +145,24 @@ pub struct Structure {
     pub lock_timeout: Duration = LOCK_TIMEOUT,
 }
 
-impl<'de> Tagged<'de> for Structure {
-    const EXPECTED: &'static str = "a folder of SQL, or `{ folder, allow, lockTimeout }`";
+struct FolderOrStructure;
 
-    fn word<E>(word: &str) -> Result<Self, E>
-    where E: de::Error {
-        Folder::try_from(PathBuf::from(word)).map(|folder| Self { folder, allow: BTreeSet::new(), .. }).map_err(E::custom)
+impl<'de> DeserializeAs<'de, Structure> for FolderOrStructure {
+    #[expect(clippy::redundant_closure_for_method_calls, reason = "The method's own lifetimes bind too early for the visitor")]
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Structure, D::Error> {
+        UntaggedEnumVisitor::new()
+            .expecting("a folder of SQL, or `{ folder, allow, lockTimeout }`")
+            .string(|word| Folder::try_new(word.into()).map(|folder| Structure { folder, allow: BTreeSet::new(), .. }).map_err(de::Error::custom))
+            .map(|options| options.deserialize())
+            .deserialize(deserializer)
     }
+}
 
-    fn entries<A>(map: A) -> Result<Self, A::Error>
-    where A: MapAccess<'de> {
-        Self::deserialize(MapAccessDeserializer::new(map))
-    }
+schema_as! {
+    FolderOrStructure as Structure => |generator| {
+        let (folder, structure) = (generator.subschema_for::<Folder>(), generator.subschema_for::<Structure>());
+        json_schema!({ "anyOf": [folder, structure] })
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, strum::AsRefStr, strum::Display)]
@@ -171,13 +193,12 @@ pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Ite
     let is_identifier = |segment: &str| segment.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_') && segment.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_');
     let spelled = settings.keys().map(|name| name.to_ascii_lowercase()).counts();
     settings
-        .iter()
-        .flat_map(move |(name, value)| {
+        .keys()
+        .flat_map(move |name| {
             let lowercase = name.to_ascii_lowercase();
             [
                 (spelled.get(&lowercase).is_some_and(|&count| count > 1)).then_some("is stated more than once"),
                 (!name.split('.').all(is_identifier)).then_some("is not the name of a setting"),
-                matches!(value, Setting::Text(text) if text.contains('\0')).then_some("holds a NUL character"),
                 OWNED.contains(&lowercase.as_str()).then_some("belongs to the PostgreSQL service"),
             ]
             .map(|refused| refused.map(|reason| InvalidSetting { name: name.clone(), reason: reason.into() }))
@@ -210,8 +231,3 @@ fn percent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<NonZero<
 const fn lock_timeout() -> Duration { LOCK_TIMEOUT }
 
 fn is_default_lock_timeout(timeout: &Duration) -> bool { *timeout == LOCK_TIMEOUT }
-
-fn folder_or_structure(generator: &mut SchemaGenerator) -> Schema {
-    let (folder, structure) = (generator.subschema_for::<Folder>(), generator.subschema_for::<Structure>());
-    json_schema!({ "anyOf": [folder, structure, { "type": "null" }] })
-}

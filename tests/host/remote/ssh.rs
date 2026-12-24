@@ -29,6 +29,6 @@ pub(super) async fn machine() -> Result<Client, Untried> {
     let host = Host::try_new(variable("ZIRBANA_TRIAL_MACHINE")?)?;
     let key = PublicKey::from_openssh(&variable("ZIRBANA_TRIAL_HOST_KEY")?)?;
     let identity = Auth::Key(Arc::new(PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?));
-    let options = ClientConfig::new(host.as_ref().into(), Ssh::default_port(), UserName::default().as_ref().into(), identity, HostKeyPolicy::Known(key));
+    let options = ClientConfig::new(host.as_ref().into(), Ssh::default_port(), UserName::default().as_ref().into(), identity, HostKeyPolicy::Known(vec![key]));
     Ok(Client::open(ClientConfig { timeout: Some(Duration::from_secs(30)), ..options }).await?)
 }

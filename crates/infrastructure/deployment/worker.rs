@@ -18,6 +18,7 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Docker, Project};
+use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::schema::{QueueWork, RelayWork, RemoteQueue, Schema};
 use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
 use zirbana_placement::PlanError;
@@ -80,8 +81,6 @@ struct Home {
 
 fn expose<S: Serializer>(value: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(value.expose_secret()) }
 
-pub(crate) struct Relays(RelayGroup<String>);
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [OBSERVATION]
@@ -126,11 +125,8 @@ async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<St
     let mut observed = Vec::new();
     for name in databases {
         let found = Box::pin(endpoints.with_session(&name, async |connection| {
-            Ok(match schema.is_installed(&mut *connection).await {
-                Ok(true) => schema.relay_work(connection).await.map(Some),
-                Ok(false) => Ok(None),
-                Err(source) => Err(source),
-            })
+            let working = async { Ok::<_, JobsError>(if schema.is_installed(&mut *connection).await? { Some(schema.relay_work(connection).await?) } else { None }) };
+            Ok(working.await)
         }))
         .await;
         match found {
@@ -259,7 +255,7 @@ impl Routes {
             .collect()
     }
 
-    pub(crate) fn start(&self, record: &Record) -> Result<Relays, DeploymentError> { Relays::start(&self.bound(record)?) }
+    pub(crate) async fn start(&self, record: &Record) -> Result<RelayGroup<String>, DeploymentError> { relays(&self.bound(record)?).await }
 
     pub(crate) fn daemon(
         &self,
@@ -291,30 +287,28 @@ impl Routes {
 
 // --- [RELAYS]
 
-impl Relays {
-    fn start(bindings: &[Binding]) -> Result<Self, DeploymentError> {
-        let opened = bindings.iter().map(|binding| Ok(((binding.port, binding.database.as_str()), binding.options()?))).collect::<Result<BTreeMap<_, _>, DriverError>>()?;
-        let load = |port: NonZero<u16>, name: &str| {
-            opened.get(&(port, name)).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("PostgreSQL work has no database {name} on port {port}")))
-        };
-        let relays = bindings.iter().map(|Binding { port, database, homes, .. }| {
-            let relay = homes.iter().try_fold(OutboxRelay::new(load(*port, database)?, Schema::default()), |relay, home| {
-                let refused = |source| DriverError::Queues { database: database.clone(), source };
-                relay.with_destination(load(home.port, &home.database)?, Schema::default(), home.queues.iter().map(String::as_str)).map_err(refused)
-            })?;
-            Ok::<_, DriverError>((format!("{database} on port {port}"), relay))
-        });
-        Ok(Self(RelayGroup::start(relays.collect::<Result<Vec<_>, _>>()?)))
+async fn relays(bindings: &[Binding]) -> Result<RelayGroup<String>, DeploymentError> {
+    let opened = bindings.iter().map(|binding| Ok(((binding.port, binding.database.as_str()), binding.options()?))).collect::<Result<BTreeMap<_, _>, DriverError>>()?;
+    let load =
+        |port: NonZero<u16>, name: &str| opened.get(&(port, name)).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("PostgreSQL work has no database {name} on port {port}")));
+    let mut group = RelayGroup::default();
+    for Binding { port, database, homes, .. } in bindings {
+        let relay = homes.iter().try_fold(OutboxRelay::new(load(*port, database)?, Schema::default()), |relay, home| {
+            let refused = |source| DriverError::Queues { database: database.clone(), source };
+            relay.with_destination(load(home.port, &home.database)?, Schema::default(), home.queues.iter().map(String::as_str)).map_err(refused)
+        })?;
+        group.start(format!("{database} on port {port}"), relay).await;
     }
+    Ok(group)
+}
 
-    pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let failures = self.0.stop().await.into_iter().map(|((_, database), source)| DriverError::Queues { database, source }).collect();
-        DeploymentError::cleaned(result, NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors))))
-    }
+pub(crate) async fn finish<T>(relays: RelayGroup<String>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    let failures = relays.close().await.into_iter().map(|((_, database), source)| DriverError::Queues { database, source }).collect();
+    DeploymentError::cleaned(result, NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors))))
 }
 
 pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<(), DeploymentError> {
-    let relays = Relays::start(&zirbana::decoding::read::<Vec<Binding>>(encoded.as_bytes())?)?;
+    let relays = relays(&zirbana::decoding::read::<Vec<Binding>>(encoded.as_bytes())?).await?;
     let result = lifetime.held(async || pending().await).await;
-    relays.finish(result).await
+    finish(relays, result).await
 }

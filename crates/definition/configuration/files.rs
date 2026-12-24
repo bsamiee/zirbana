@@ -2,10 +2,9 @@ use std::collections::BTreeSet;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use zirbana::app::App;
 use zirbana::names::Name;
 
-use crate::location::{GeneratedFile, SourceTree, canonical_target};
+use crate::location::{SourceTree, canonical_target};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -15,12 +14,8 @@ const IGNORE_TEXT: &[u8] = b"*\n";
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl SourceTree<'_> {
-    pub async fn write(&self, located: &[(&App, GeneratedFile)]) -> io::Result<Vec<PathBuf>> {
-        self.write_rendered(located.iter().map(|(app, file)| (app.id.name(), file.path.as_path(), file.render(app)))).await
-    }
-
-    pub async fn write_rendered<'file>(&self, files: impl IntoIterator<Item = (&'file Name, impl AsRef<Path>, String)>) -> io::Result<Vec<PathBuf>> {
-        let root = fs_err::tokio::canonicalize(self.root()).await?;
+    pub async fn write<'file>(&self, files: impl IntoIterator<Item = (&'file Name, impl AsRef<Path>, String)>) -> io::Result<Vec<PathBuf>> {
+        let root = fs_err::tokio::canonicalize(self.root).await?;
         let mut destinations = BTreeSet::new();
         let mut rendered = Vec::new();
         for (name, path, text) in files {

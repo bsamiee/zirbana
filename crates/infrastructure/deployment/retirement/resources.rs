@@ -6,8 +6,6 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Docker, Project};
-use zirbana_state::environment::Snapshot;
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 
 use super::report::{Effect, Location, Outcome};
 use super::unavailable;
@@ -16,21 +14,22 @@ use crate::accounts::Accounts;
 use crate::accounts::compute::AssetDetails;
 use crate::accounts::requirements::{Scope, required};
 use crate::host::Host;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::network::Topology;
 use crate::provisioning::{Provisioning, origin};
-use crate::record::Deployed;
+use crate::state::Snapshot;
 
 // --- [DISCOVERY] -----------------------------------------------------------------------
 
-pub(crate) async fn undeclared(state: &Snapshot<Deployed>, named: &Environment, hosted: &BTreeSet<Name>, accounts: &Accounts, project: &Project) -> Result<Vec<OperationTarget>, DeploymentError> {
-    let network = |name: &Name| named.networks.iter().find(|network| network.name == *name && network.provider.is_some());
+pub(crate) async fn undeclared(state: &Snapshot, named: &Environment, hosted: &BTreeSet<Name>, accounts: &Accounts, project: &Project) -> Result<Vec<OperationTarget>, DeploymentError> {
+    let network = |name: &Name| named.networks.iter().find(|network| network.id.name() == name && network.provider.is_some());
     let declared = |target: &OperationTarget| match target {
         OperationTarget::VirtualNetwork(name) => network(name).is_some(),
         OperationTarget::Subnet { network: name, subnet } => network(name).is_some_and(|network| network.subnets.iter().any(|held| held.cidr == *subnet)),
         OperationTarget::Nat { network: name, subnet } => network(name).is_some_and(|network| network.subnets.iter().any(|held| held.cidr == *subnet && held.nat.is_some())),
-        OperationTarget::Peering { network: left, peer: right } => network(left).zip(network(right)).is_some_and(|(first, second)| first.peers.contains(right) || second.peers.contains(left)),
-        OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Address(_) | OperationTarget::Image(_) =>
-            named.machine_assets.0.iter().any(|asset| OperationTarget::from(asset.key()) == *target),
+        OperationTarget::Peering { network: left, peer: right } =>
+            network(left).zip(network(right)).is_some_and(|(first, second)| first.peers.contains(&second.id) || second.peers.contains(&first.id)),
+        OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Address(_) | OperationTarget::Image(_) => named.assets().any(|asset| OperationTarget::from(asset) == *target),
         OperationTarget::Tunnel { .. } => false,
         OperationTarget::ManagedDatabase(name) => hosted.contains(name),
         _ => true,
@@ -77,7 +76,7 @@ pub(super) struct Resources<'recorded> {
 impl Resources<'_> {
     const fn topology(&self) -> Topology<'_> { Topology { backend: self.backend, environment: self.recorded, accounts: self.accounts } }
 
-    pub(super) async fn discover(&self, state: &Snapshot<Deployed>, hosted: &BTreeSet<Name>, data: &BTreeSet<String>) -> Result<(Vec<(OperationTarget, Effect)>, Vec<Outcome>), DeploymentError> {
+    pub(super) async fn discover(&self, state: &Snapshot, hosted: &BTreeSet<Name>, data: &BTreeSet<String>) -> Result<(Vec<(OperationTarget, Effect)>, Vec<Outcome>), DeploymentError> {
         let (mut effects, mut outcomes, mut defaults) = (Vec::new(), Vec::new(), Vec::new());
         for target in undeclared(state, self.named, hosted, self.accounts, self.project).await? {
             if self.is_default_subnet(state, &target) {
@@ -104,7 +103,7 @@ impl Resources<'_> {
         Ok((effects, outcomes))
     }
 
-    async fn effect(&self, state: &Snapshot<Deployed>, target: &OperationTarget, data: &BTreeSet<String>, outcomes: &[Outcome]) -> Result<Result<Effect, String>, DeploymentError> {
+    async fn effect(&self, state: &Snapshot, target: &OperationTarget, data: &BTreeSet<String>, outcomes: &[Outcome]) -> Result<Result<Effect, String>, DeploymentError> {
         let Some((id, created)) = origin(state, target) else { return Ok(Err("it has no recorded origin".to_owned())) };
         if created.outcome().is_none() {
             return Ok(Err("the provider has not confirmed its creation or adoption".to_owned()));
@@ -124,18 +123,18 @@ impl Resources<'_> {
             OperationTarget::VirtualNetwork(_) if let Some(dependent) = held.find(|retained| depends_on(retained, target)) => return Ok(Err(format!("{dependent} remains"))),
             OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::Address(_) => {
                 let found = crate::storage::find(self.recorded, self.accounts, state, target).await?;
-                if matches!(found.as_ref().map(|asset| &asset.observed), Some(AssetDetails::Address(address)) if !address.release_supported) {
+                if found.as_ref().is_some_and(|asset| matches!(asset.observed, AssetDetails::Address(_)) && asset.owner.is_none() && asset.identity.id == asset.identity.immutable) {
                     return Ok(Err("the provider cannot identify this address reservation for release".to_owned()));
                 }
                 let attached = found.as_ref().and_then(|found| found.observed.attachments().first()).map(|attached| attached.machine.clone());
                 let described = found.map(|found| match found.observed {
                     AssetDetails::Address(address) => address.ip.map_or(found.identity.id, |ip| ip.to_string()),
                     AssetDetails::Disk(disk) => disk.bytes.map_or_else(|| found.identity.id.clone(), |bytes| format!("{} of {}", found.identity.id, bytesize::ByteSize(bytes))),
-                    AssetDetails::Snapshot | AssetDetails::Image => found.identity.id,
+                    AssetDetails::Snapshot(_) | AssetDetails::Image(_) => found.identity.id,
                 });
                 (described, attached)
             }
-            OperationTarget::ManagedDatabase(_) => (crate::hosted::find(self.accounts, state, target).await?.map(|server| server.id), None),
+            OperationTarget::ManagedDatabase(_) => (crate::hosted::find(self.accounts, state, target).await?.map(|server| server.identity.id), None),
             OperationTarget::Tunnel { .. } => (crate::ingress::edge::find(self.recorded, self.accounts, state, target).await?.map(|(_, tunnel)| tunnel.id.to_string()), None),
             _ => (self.topology().find(state, target).await?, None),
         };
@@ -146,24 +145,24 @@ impl Resources<'_> {
         })
     }
 
-    fn occupant(&self, state: &Snapshot<Deployed>, target: &OperationTarget) -> Option<Name> {
+    fn occupant(&self, state: &Snapshot, target: &OperationTarget) -> Option<Name> {
         let retiring = |machine: &Id<{ Kind::Machine }>| self.named.retire_machines.iter().any(|request| request.machine == *machine);
         let subnets = self.recorded.networks.iter().flat_map(|network| network.subnets.iter().map(move |subnet| (network, subnet)));
         let members = subnets.filter(|(network, subnet)| match target {
-            OperationTarget::VirtualNetwork(name) => network.name == *name,
-            OperationTarget::Subnet { network: name, subnet: prefix } => network.name == *name && subnet.cidr == *prefix,
+            OperationTarget::VirtualNetwork(name) => network.id.name() == name,
+            OperationTarget::Subnet { network: name, subnet: prefix } => network.id.name() == name && subnet.cidr == *prefix,
             _ => false,
         });
         members.flat_map(|(_, subnet)| &subnet.machines).find(|machine| state.contents.servers.contains_key(machine.name()) && !retiring(machine)).map(|machine| machine.name().clone())
     }
 
-    fn is_default_subnet(&self, state: &Snapshot<Deployed>, target: &OperationTarget) -> bool {
+    fn is_default_subnet(&self, state: &Snapshot, target: &OperationTarget) -> bool {
         let OperationTarget::Subnet { network, subnet } = target else { return false };
-        let stated = self.recorded.networks.iter().filter(|held| held.name == *network).flat_map(|held| &held.subnets).any(|held| held.cidr == *subnet && held.existing.is_some());
+        let stated = self.recorded.networks.iter().filter(|held| held.id.name() == network).flat_map(|held| &held.subnets).any(|held| held.cidr == *subnet && held.origin.id().is_some());
         !stated && state.journal().current(target).is_some_and(|(id, _)| id.action == OperationAction::Adopt)
     }
 
-    pub(super) async fn remove<'docker>(&self, target: &OperationTarget, dockers: impl IntoIterator<Item = &'docker Docker>, run: &mut Provisioning<'_, '_>) -> Result<OperationId, DeploymentError> {
+    pub(super) async fn remove<'docker>(&self, target: &OperationTarget, dockers: impl IntoIterator<Item = &'docker Docker>, run: &Provisioning<'_>) -> Result<OperationId, DeploymentError> {
         match target {
             OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::Address(_) =>
                 Box::pin(crate::storage::remove(self.recorded, self.accounts, target, run)).await,
@@ -182,7 +181,7 @@ fn depends_on(resource: &OperationTarget, target: &OperationTarget) -> bool {
     }
 }
 
-pub(super) async fn accounts(document: &Document, named: &Environment, recorded: &Environment, state: &Snapshot<Deployed>, host: &Host) -> Result<Accounts, DeploymentError> {
+pub(super) async fn accounts(document: &Document, named: &Environment, recorded: &Environment, state: &Snapshot, host: &Host) -> Result<Accounts, DeploymentError> {
     let databases = state.journal().iter().filter_map(|(id, _)| match &id.target {
         OperationTarget::ManagedDatabase(name) => Some(name),
         _ => None,

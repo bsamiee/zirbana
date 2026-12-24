@@ -38,8 +38,9 @@ pub enum ConflictOwner {
 impl fmt::Display for Conflict {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { name, owner } = self;
-        let mut outside =
-            |kind: &str, id: Option<&String>| write!(out, "the name `{name}` belongs to a {kind}{} outside this project: remove or rename it", id.map_or_default(|id| format!(" `{id}`")));
+        let mut outside = |kind: &str, id: Option<&String>| {
+            write!(out, "the name `{name}` belongs to a {kind}{} outside this project: remove or rename it", id.map_or_default(|id| format!(" `{}`", id.get(..12).unwrap_or(id))))
+        };
         match owner {
             ConflictOwner::Container(id) => outside("container", id.as_ref()),
             ConflictOwner::Network(id) => outside("network", id.as_ref()),
@@ -63,6 +64,8 @@ pub enum DockerError {
     Engine(Error),
     #[error("Docker does not support Engine API {}", bollard::API_DEFAULT_VERSION)]
     Outdated { source: Error },
+    #[error("Docker keeps its images in the graph driver `{driver}`. Set `\"features\": {{\"containerd-snapshotter\": true}}` in the engine's `daemon.json` and restart it")]
+    ImageStore { driver: String },
     #[error("Docker endpoint `{host}` is no local Unix socket")]
     UnsupportedHost { host: String },
     #[error("could not reach `{}`", socket.display())]

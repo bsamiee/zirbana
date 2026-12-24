@@ -58,7 +58,9 @@ pub fn parameters(installation: &Installation, settings: &BTreeMap<String, Setti
 
 #[must_use]
 #[expect(clippy::expect_used, reason = "The bundled catalog declares every release image")]
-pub fn image(installation: &Installation) -> ImageDigest { if installation.is_spatial() { IMAGES.get("postgres_spatial").expect("a published OCI image") } else { ServiceEngine::Postgres.image() }.clone() }
+pub fn image(installation: &Installation) -> ImageDigest {
+    if installation.is_spatial() { IMAGES.get("postgres_spatial").expect("a published OCI image") } else { ServiceEngine::Postgres.image() }.clone()
+}
 
 #[must_use]
 pub fn engine_role(native_name: &str, role: EngineRole) -> String { format!("{native_name}{}", suffix(role)) }

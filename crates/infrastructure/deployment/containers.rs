@@ -1,22 +1,37 @@
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
+use futures::{StreamExt, TryStreamExt, stream};
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
+use oci_spec::distribution::Reference;
+use oci_spec::image::Platform;
+use validated::Validated;
 use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, Supervision};
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::quantities::Size;
-use zirbana_docker::containers::files::File;
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
+use zirbana_docker::containers::name_of;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::networks::HOST_ALIAS;
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Gateway, Label, Project};
-use zirbana_registry::PinnedImage;
+use zirbana_docker::projects::Observation;
+use zirbana_docker::projects::plan::Plan;
+use zirbana_docker::projects::replacement::Retention;
+use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Gateway, Host, Label, Project};
+use zirbana_machine::Machine;
+use zirbana_machine::commands::Privilege;
+use zirbana_registry::{Client, PinnedImage};
 
 use crate::DeploymentError;
+use crate::host::paths::{Directory, EngineHome, Location};
+use crate::ingress::ContainerScope;
 use crate::ownership::NAMESPACE;
+use crate::services::containers::ServiceLifetime;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -47,7 +62,7 @@ pub(crate) fn spec<I>(
     image: &PinnedImage,
     networks: &NEVec<String>,
 ) -> Result<ContainerSpec, DeploymentError> {
-    let Container { id, image: _, command, env, lifetime, keep, port: _, logs, on: () } = container;
+    let Container { id, image: _, command, env, lifetime, keep, port: _, logs, on: (), origin: _, options: _ } = container;
     let Supervision { start, restart, attempts, ready, stop: Stop { signal, within: stop } } = keep;
     let name = project.container_name(id.name());
     let probe = match ready {
@@ -99,6 +114,92 @@ pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifet
     }
 }
 
+pub(crate) async fn planned(
+    project: &Project,
+    (containers, ingress): (&[Container<Supervision<Start, Restart, NonZero<u16>>>], Option<ContainerScope<'_>>),
+    parts: &[NEVec<ContainerSpec>],
+    observed: &Observation,
+    (host, docker, daemon): (&crate::host::Host, &Docker, &Daemon),
+    lifetime: ServiceLifetime<'_>,
+    (resolved, bound): (Option<&HashMap<Reference, PinnedImage>>, NonZero<usize>),
+) -> Result<Plan, DeploymentError> {
+    let (machine, home, privilege) = match docker.host() {
+        Host::Ssh(connection) => (Machine::from(connection.clone()), EngineHome::System, Privilege::Root),
+        _ => (Machine::Local, EngineHome::User(&host.home), Privilege::User),
+    };
+    let folder = home.path(Location::Directory(Directory::Deadlines));
+    let expiring = containers.iter().filter_map(|container| {
+        let record = |expiring: zirbana_docker::expiry::Lifetime| (project.container_name(container.id.name()), expiring.record(project, &container.id.to_string(), &folder));
+        expiry(container.lifetime).map(|expiring| expiring.map(record)).transpose()
+    });
+    let expired = expiring.collect::<Result<BTreeMap<_, _>, _>>()?;
+    let held = observed.containers.iter().filter(|container| name_of(container).is_some_and(|name| expired.contains_key(name))).filter_map(|container| container.id.as_deref());
+    let current = held.map(|id| (home.path(Location::Deadline { id }), id)).collect::<BTreeMap<_, _>>();
+    let read = machine.read_all(current.keys().chain(expired.values()).map(PathBuf::as_path), privilege).await?;
+    let read = read.into_iter().map(|(file, bytes)| Deadline::decode(&file, &bytes).map(|deadline| (file, deadline))).collect::<Validated<BTreeMap<_, _>, _>>().ok()?;
+    let deadlines = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect::<BTreeMap<_, _>>();
+    let has_expired = |container: &Container<_>| expired.get(&project.container_name(container.id.name())).is_some_and(|file| read.contains_key(file));
+    let pending = containers.iter().filter(|container| !has_expired(container)).collect::<Vec<_>>();
+    let unresolved = pending.iter().map(|container| &container.image).filter(|_| resolved.is_none());
+    let found = resolve_images((docker, &daemon.platform), unresolved, host, bound).await?;
+    let protected = observed.containers.iter().filter(|container| ingress.is_some_and(|scope| scope.protects(container)));
+    let handed = protected.filter_map(|container| ContainerScope::declared(project, container)).collect::<BTreeSet<_>>();
+    let now = Timestamp::now();
+    let wanted = pending.into_iter().map(|container| {
+        let image = resolved.and_then(|images| images.get(&container.image)).or_else(|| found.get(&container.image)).ok_or_else(|| DockerError::Missing { subject: container.image.whole() })?;
+        let mut row = declared(project, container, daemon.gateway, image, now, (&observed.containers, &deadlines))?;
+        let routed = ingress.filter(|scope| scope.routed.contains(&container.id));
+        if routed.is_some() || handed.contains(&container.id) {
+            row.retention = Retention::KeepRunning;
+        }
+        if let (Some(address), Some(port)) = (routed.and_then(|scope| scope.origin), container.port) {
+            let port = format!("{port}/tcp");
+            let exposed = row.body.exposed_ports.get_or_insert_default();
+            if !exposed.contains(&port) {
+                exposed.push(port.clone());
+            }
+            let binding = PortBinding { host_ip: Some(address.to_string()), host_port: None };
+            row.body.host_config.get_or_insert_default().port_bindings.get_or_insert_default().entry(port).or_default().get_or_insert_default().push(binding);
+        }
+        if let (ServiceLifetime::Session { owner, .. }, Lifetime::Ephemeral) = (lifetime, container.lifetime) {
+            row.project = row.project.owned_by(owner.clone());
+        }
+        Ok::<_, DeploymentError>(row)
+    });
+    Ok(Plan::new(project, &wanted.collect::<Result<Vec<_>, _>>()?, parts, observed)?)
+}
+
+pub(crate) async fn resolve_images<'read>(
+    (docker, platform): (&Docker, &Platform),
+    references: impl IntoIterator<Item = &'read Reference>,
+    host: &crate::host::Host,
+    bound: NonZero<usize>,
+) -> Result<HashMap<&'read Reference, PinnedImage>, DeploymentError> {
+    let registry = Client::new(host.registries(None))?;
+    let (mut images, missing): (HashMap<_, _>, Vec<_>) = stream::iter(references.into_iter().unique())
+        .map(async |reference| {
+            if reference.digest().is_some() {
+                let pinned = PinnedImage::parse(&reference.whole())?;
+                if docker.image(&pinned.reference, Some(platform)).await?.is_some_and(|image| image.has_digest(&pinned.digest)) {
+                    return Ok(Either::Left((reference, pinned.with_credentials(registry.credentials()).await?)));
+                }
+            }
+            Ok::<_, DeploymentError>(Either::Right(reference))
+        })
+        .buffer_unordered(bound.get())
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter()
+        .partition_map(core::convert::identity);
+    let (resolved, failures): (Vec<_>, Vec<_>) =
+        registry.inspect_all(missing).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
+            Ok(found) => Either::Left((reference, found.image)),
+            Err(error) => Either::Right(error),
+        });
+    images.extend(resolved);
+    NEVec::try_from_vec(failures).map_or(Ok(images), |errors| Err(errors.into()))
+}
+
 fn check(probe: &Probe<NonZero<u16>>) -> Check {
     match probe {
         Probe::Tcp(port) => Check::Tcp(*port),
@@ -116,5 +217,5 @@ fn log_limits(Logs { max_size: Size(size), max_files }: Logs) -> HostConfigLogCo
 pub(crate) async fn read_file(docker: &Docker, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> { docker.read_file(container, path, 16 * 1024 * 1024).await }
 
 pub(crate) async fn write_file(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), content: &[u8]) -> Result<(), DockerError> {
-    docker.replace_file(container, File { path, uid, gid, content, .. }).await
+    docker.replace_file(container, Upload { path: path.to_owned(), uid, gid, bytes: content.to_vec().into(), .. }).await
 }

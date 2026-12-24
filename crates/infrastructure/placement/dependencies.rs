@@ -7,16 +7,15 @@ use zirbana::app::App;
 use zirbana::daemon::OUTBOX_RELAY;
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
-use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana::resource::Request;
 use zirbana::resource::queue::Role;
 
-use crate::address::Address;
 use crate::catalog::{Routing, interface};
 use crate::resources::Resources;
 use crate::scheduling::Evidence;
 use crate::selection::Change;
-use crate::services::{DeliveryMode, Instance, ServicePlacement, requested_owner};
+use crate::services::{DeliveryMode, Instance, ServicePlacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,26 +55,26 @@ impl Dependencies {
         let Resources { containers, daemons, instances } = resources;
         let declared = instances.iter().filter(|instance| instance.declared().is_some()).map(Instance::address).collect_vec();
         let stored = instances.iter().filter(|instance| instance.category != ServiceKind::Cache).flat_map(|instance| &instance.shares);
-        let stored = stored.flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner])).map(Address::from);
+        let stored = stored.flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner])).cloned();
 
-        let runs = apps.clone().into_iter().flat_map(|app| app.processes().map(|(name, _)| Link::new(&app.id, Relation::Runs, ProcessReference { app: app.id.clone(), process: name.clone() })));
+        let runs = apps.clone().into_iter().flat_map(|app| app.processes().map(|(name, _)| Link::new(&app.id, Relation::Runs, &ProcessReference { app: app.id.clone(), process: name.clone() })));
         let requests = apps.clone().into_iter().flat_map(|app| {
             app.resources.iter().map(|(key, request)| match (request, request.queue_role()) {
                 (Request::Process(called), _) => Link::new(&app.id, Relation::Uses, called),
-                (_, Some(Role::Sender)) => Link::new(&app.id, Relation::Uses, requested_owner(app, key, request)),
-                _ => Link::new(&app.id, Relation::Needs, requested_owner(app, key, request)),
+                (_, Some(Role::Sender)) => Link::new(&app.id, Relation::Uses, request.address(&app.id, key)),
+                _ => Link::new(&app.id, Relation::Needs, request.address(&app.id, key)),
             })
         });
         let ordered = daemons.iter().flat_map(|daemon| daemon.after.iter().map(|prior| Link::new(&daemon.id, Relation::Uses, prior)));
         let served = instances.iter().flat_map(|instance| {
             instance.shares.iter().flat_map(|share| {
                 let messages = share.kind.messages().filter(|message| message.name != share.owner).map(|message| match message.delivery {
-                    DeliveryMode::Stored { .. } => Link::new(&message.name, Relation::Needs, &share.owner),
-                    DeliveryMode::Forwarded(_) => Link::new(&share.owner, Relation::Uses, &message.name),
+                    DeliveryMode::Stored { .. } => Link::new(message.name.clone(), Relation::Needs, share.owner.clone()),
+                    DeliveryMode::Forwarded(_) => Link::new(share.owner.clone(), Relation::Uses, message.name.clone()),
                 });
                 let relayed = share.kind.messages().next().filter(|_| instance.placed.engine().is_some());
-                let relay = relayed.and_then(|_| Id::<{ Kind::Daemon }>::parse_name(OUTBOX_RELAY).ok()).map(|relay| Link::new(&share.owner, Relation::Configures, relay));
-                messages.chain(relay).chain([Link::new(&share.owner, Relation::Needs, instance.address())])
+                let relay = relayed.and_then(|_| Id::<{ Kind::Daemon }>::parse_name(OUTBOX_RELAY).ok()).map(|relay| Link::new(share.owner.clone(), Relation::Configures, &relay));
+                messages.chain(relay).chain([Link::new(share.owner.clone(), Relation::Needs, instance.address())])
             })
         });
         let fronted = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied);
@@ -103,33 +102,27 @@ impl Dependencies {
     pub(crate) fn present(&self, evidence: &Evidence) -> BTreeSet<&Address> {
         let mut present = self.addresses().filter(|address| evidence.lists(address)).collect::<BTreeSet<_>>();
         present.extend(self.links.iter().filter(|link| link.relation == Relation::Runs && evidence.lists(&link.to)).map(|link| &link.from));
-        let held = self.links.iter().filter(|link| link.relation == Relation::Needs && matches!((&link.from, &link.to), (Address::App(_), Address::Resource(_))) && present.contains(&link.from));
+        let held = self.links.iter().filter(|link| link.relation == Relation::Needs && link.from.kind() == Kind::App && present.contains(&link.from));
         let held = held.map(|link| &link.to).collect_vec();
         present.extend(held);
         present
     }
 
-    fn calls(&self) -> impl Iterator<Item = (&Id<{ Kind::App }>, &ProcessReference)> {
-        self.links.iter().filter_map(|link| match (link.relation, &link.from, &link.to) {
-            (Relation::Uses, Address::App(app), Address::Process(called)) if called.app != *app => Some((app, called)),
-            _ => None,
-        })
+    fn calls(&self, app: &Address) -> impl Iterator<Item = &Address> {
+        self.links.iter().filter(move |link| link.relation == Relation::Uses && link.from == *app && link.to.kind() == Kind::Process && !app.contains(&link.to)).map(|link| &link.to)
     }
 
-    pub fn producers(&self, app: &Id<{ Kind::App }>) -> impl Iterator<Item = &ProcessReference> { self.calls().filter(move |(caller, _)| *caller == app).map(|(_, called)| called) }
+    #[must_use]
+    pub fn producers(&self, app: &Id<{ Kind::App }>) -> Vec<ProcessReference> { self.calls(&app.into()).filter_map(|called| called.try_into().ok()).collect() }
 
     #[must_use]
     pub fn waves(&self) -> Vec<Vec<Id<{ Kind::App }>>> {
-        let apps = self.roots.iter().filter_map(|root| match root {
-            Address::App(app) => Some(app),
-            _ => None,
-        });
-        let mut waiting = apps.collect::<BTreeSet<_>>();
+        let mut waiting = self.roots.iter().filter(|root| root.kind() == Kind::App).collect::<BTreeSet<_>>();
         let waves = iter::from_fn(|| {
-            let ready = waiting.iter().copied().filter(|app| !self.producers(app).any(|called| waiting.contains(&called.app))).collect::<BTreeSet<_>>();
+            let ready = waiting.iter().copied().filter(|app| !self.calls(app).any(|called| waiting.iter().any(|producer| producer.contains(called)))).collect::<BTreeSet<_>>();
             let wave = if ready.is_empty() { waiting.clone() } else { ready };
             waiting.retain(|app| !wave.contains(app));
-            (!wave.is_empty()).then(|| wave.into_iter().cloned().collect())
+            (!wave.is_empty()).then(|| wave.into_iter().filter_map(|app| app.try_into().ok()).collect())
         });
         waves.collect()
     }

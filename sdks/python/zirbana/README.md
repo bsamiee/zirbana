@@ -40,7 +40,7 @@ Use text for plain settings and `secret()` for settings supplied by the environm
 
 For a Python app, `zirbana generate` writes `app_resources/__init__.py` inside the app package. With `postgres(queries="./queries")`, generation needs Docker and writes a callable for each SQL file. In a package named `shop` with `search.sql`, import `get_db` and `queries` with `from shop.app_resources import get_db, queries`, then execute `cursor.execute(*queries.db.search(term))` on a Psycopg `RawCursor` or await it on an `AsyncRawCursor`.
 
-Use `send` from `zirbana.jobs` inside an async Psycopg transaction. Open `AsyncRawCursor(db)` on the same connection when combining `send` with named queries. Use `await work(get_receipts(), handler, shutdown=stop, handler_timeout=timedelta(minutes=2))` for a receiving queue. Set the `asyncio.Event` named `stop` to drain. Cancelling the worker once requests a drain. Cancelling again stops the child and waits for handler cleanup.
+Use `send` from `zirbana.jobs` inside an async Psycopg transaction. Open `AsyncRawCursor(db)` on the same connection when combining `send` with named queries. Use `await work(get_receipts(), handler, shutdown=stop, slots=10, handler_timeout=timedelta(minutes=2))` for a receiving queue. It runs up to ten handlers at once. Set the `asyncio.Event` named `stop` to drain. Cancelling the worker once requests a drain. Cancelling again stops the child and waits for handler cleanup.
 
 ## [03]-[TEST]
 
@@ -55,7 +55,7 @@ with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as connection:
     database = connection.info.dbname
 ```
 
-- Pass a generated fixture from `<package>.app_resources` and run from the project root. Raw `postgres()` requests are unsupported in Python
+- Pass a generated fixture from `<package>.app_resources`, or a request such as `postgres(extensions=["pg_trgm"])`, and run from the project root
 - Fixtures share one server, each with its own database. Pass `instance="own"` for a dedicated server
 - Pass `engine=Engine(directory="/srv/studio")` when tests start outside the project root
 

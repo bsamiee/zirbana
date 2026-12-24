@@ -33,7 +33,7 @@ async fn converge(containers: Vec<ContainerSpec>) -> Result<(), NEVec<DockerErro
 
 Candidates start beside their predecessor when their ports, storage, devices and addresses allow it. Once ready, a candidate takes over the container's name. Give clients that name, or `<container>.<network>`, as Docker DNS moves it to the new container within milliseconds. Between the renames the name resolves to neither, so a client retries a failed lookup. An alias resolves to both containers until the predecessor exits.
 
-Predecessors keep the connections they accepted for up to `ContainerSpec::drain`, and then receive their stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Container names record each step, so an interrupted replacement resumes in the next plan or through `recover_replacements`.
+Predecessors keep the connections they accepted for up to `ContainerSpec::drain`, and then receive their stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Container names record each step, so the next plan or `recover_replacements` settles an interrupted replacement. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise.
 
 ## [03]-[HEALTH]
 
@@ -49,9 +49,13 @@ Set `healthcheck` in the request to change the interval, timeout or retries, or 
 
 Requests wait for the engine to answer. A deadline of the caller ends them, or `Docker::with_request_timeout` where each request has its own.
 
+Images live in the containerd store. `Docker::daemon` refuses an engine that still uses a graph driver and names the setting that moves it.
+
+`export_image` returns an image as an OCI layout and `import_image` gives it to another engine under its digest and name. An engine reached over SSH pulls the layers it lacks through that connection. Where its server forwards no port, it receives the whole image. `prune_images` removes images with a label once no container uses them, except digests its caller keeps and images tagged since a given time.
+
 - `usage` streams a container's measurements. `statistics` takes one sample, in milliseconds when given the previous one
 - `UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement
-- Bounded commands, exec streams, files, logs, image transfer between engines and expiring containers have operations of their own
+- Bounded commands, exec streams, files, logs and expiring containers have operations of their own
 - `Docker::api` returns the Bollard client for any other Engine operation
 
 | [INDEX] | [FEATURE]       | [ADDS]                                                 |

@@ -5,9 +5,9 @@ use futures::{StreamExt, stream};
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use secrecy::SecretString;
 use strum::VariantArray;
-use zirbana::errors::{Site, Subject};
+use zirbana::errors::Site;
 use zirbana::names::Name;
-use zirbana::reference::{Kind, Owner};
+use zirbana::reference::{Address, Segment};
 use zirbana::resource::postgres::{Extension, Limits, Setting};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
@@ -41,7 +41,7 @@ pub(crate) const RESERVED_SCHEMAS: &[&str] = &[SCHEMA];
 
 #[derive(Debug)]
 pub(crate) struct DatabaseRequest<'request> {
-    pub(crate) owner: &'request Owner,
+    pub(crate) owner: &'request Address,
     pub(crate) native_name: &'request str,
     pub(crate) roles: RoleNames,
     pub(crate) extensions: BTreeMap<String, Option<String>>,
@@ -53,7 +53,7 @@ pub(crate) struct DatabaseRequest<'request> {
 }
 
 impl<'request> DatabaseRequest<'request> {
-    pub(crate) fn new((owner, native_name): (&'request Owner, &'request str), (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits, replicas: usize) -> Self {
+    pub(crate) fn new((owner, native_name): (&'request Address, &'request str), (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits, replicas: usize) -> Self {
         const NO_QUEUES: &QueueRequest = &QueueRequest { definitions: Vec::new(), relay_targets: 0, producers: BTreeMap::new() };
         let (extensions, settings) = (requested_extensions(extensions), written(settings));
         Self { owner, native_name, roles: role_names(native_name), extensions, settings, limits, replicas, schema: None, queues: NO_QUEUES }
@@ -137,8 +137,8 @@ pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desire
             DatabaseRefusal::SchemaManagement { database } => (database, "structure", "the database already took another folder".to_owned()),
             DatabaseRefusal::SchemaFile { database, path } => (database, "structure", format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())),
         };
-        let owner = desired.iter().find(|request| request.native_name == database).map(|request| Subject::Owner(request.owner.clone()));
-        Site::from(owner.unwrap_or_else(|| Subject::Named { kind: Kind::Instance, name: instance.clone() })).keys(&["postgres", field]).refuse(reason)
+        let owner = desired.iter().find(|request| request.native_name == database).map(|request| request.owner.clone());
+        Site::from(owner.unwrap_or_else(|| Segment::Instance(instance.clone()).into())).keys(&["postgres", field]).refuse(reason)
     });
     PlanError::Refused(refusals.collect())
 }

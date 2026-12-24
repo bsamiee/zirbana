@@ -2,18 +2,20 @@ use std::io::{self, ErrorKind};
 
 use http::StatusCode;
 use serde::Serialize;
-use zirbana::names::Name;
+use zirbana_accounts::Refusal;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_configuration::ProjectError;
 use zirbana_docker::DockerError;
 use zirbana_leases::LeaseError;
 use zirbana_machine::MachineError;
+use zirbana_monitoring::storage::WebhookError;
 use zirbana_object_storage::StorageError;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
-use zirbana_state::errors::StateFailure;
+use zirbana_state::StateFailure;
+use zirbana_telemetry::storage::StoreError;
 use zirbana_terminal::TerminalError;
 
 use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Unlock};
@@ -69,7 +71,7 @@ impl From<Option<StatusCode>> for FailureClass {
 
 impl Recovery<'_> {
     #[must_use]
-    pub const fn request(&self) -> (&'static str, Option<&Name>) {
+    pub const fn request(&self) -> (&'static str, Option<&str>) {
         match self {
             Self::Unlock(environment) => (Unlock::NAME, Some(environment)),
             Self::Replan => (Plan::NAME, None),
@@ -100,10 +102,8 @@ impl DeploymentError {
             },
             Self::Delivery(error) => delivery(error),
             Self::Observation(error) => match error {
-                Failure::Io(source) => source.into(),
-                Failure::Webhook(status) => Some(*status).into(),
-                Failure::Environment | Failure::Setting(_) | Failure::Period { .. } => FailureClass::Refused,
-                Failure::NotificationPayload(_) => FailureClass::Defect,
+                Failure::Notification { source: WebhookError::Status(status), .. } => Some(*status).into(),
+                Failure::Environment | Failure::Setting(_) | Failure::Store(StoreError::Query(_)) => FailureClass::Refused,
                 _ => FailureClass::Unavailable,
             },
             Self::Store(error) => state(error),
@@ -120,7 +120,6 @@ impl DeploymentError {
             Self::Encode(_) | Self::Undrawn { .. } => FailureClass::Defect,
             Self::Backup(BackupError::Independent(_) | BackupError::Repository(_))
             | Self::Metrics(_)
-            | Self::NoDocker { .. }
             | Self::PartialMetrics
             | Self::PartialPlan(_)
             | Self::Private(_)
@@ -137,15 +136,17 @@ fn most(classes: impl Iterator<Item = FailureClass>) -> FailureClass { classes.m
 fn account(error: &AccountError) -> FailureClass {
     match error {
         AccountError::MissingCredential { .. } => FailureClass::Forbidden,
+        AccountError::Provider(source) if let Some(refusal) = source.refusal() => match refusal {
+            Refusal::State(_) => FailureClass::Retry,
+            Refusal::Absent | Refusal::Replaced | Refusal::Foreign | Refusal::Unsupported(_) | Refusal::Invalid(_) => FailureClass::Refused,
+        },
         AccountError::Unavailable { .. } => FailureClass::Refused,
         _ => error.status().into(),
     }
 }
 
-fn delivery(error: &DeliveryError) -> FailureClass {
+const fn delivery(error: &DeliveryError) -> FailureClass {
     match error {
-        DeliveryError::Preview(PreviewError::Deployment(source)) => source.class(),
-        DeliveryError::Preview(PreviewError::Store(source)) => state(source),
         DeliveryError::RevisionAdvanced | DeliveryError::Preview(PreviewError::Expired(_) | PreviewError::Changed(_)) => FailureClass::Retry,
         DeliveryError::GitHub(GitHubError::Origin | GitHubError::InvalidBranch(_)) => FailureClass::Refused,
         DeliveryError::GitHub(_) => FailureClass::Unavailable,
@@ -155,10 +156,11 @@ fn delivery(error: &DeliveryError) -> FailureClass {
 
 fn state(error: &StateFailure) -> FailureClass {
     match error {
-        StateFailure::Independent(errors) => most(errors.iter().map(state)),
-        StateFailure::Io(source) => source.into(),
-        StateFailure::Request { status, .. } => (*status).into(),
-        StateFailure::Held { .. } | StateFailure::FileHeld { .. } | StateFailure::Changed { .. } | StateFailure::Release { .. } => FailureClass::Retry,
+        StateFailure::Store(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }) => FailureClass::Forbidden,
+        StateFailure::Store(object_store::Error::Generic { source, .. }) => source.downcast_ref::<object_store::RetryError>().and_then(object_store::RetryError::status).into(),
+        StateFailure::Store(_) => FailureClass::Unavailable,
+        StateFailure::Encode(_) => FailureClass::Defect,
+        StateFailure::Held { .. } | StateFailure::Ended { .. } | StateFailure::Changed { .. } => FailureClass::Retry,
         _ => FailureClass::Refused,
     }
 }
@@ -182,7 +184,7 @@ fn storage(error: &StorageError) -> FailureClass {
 const fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
-        SshError::PrivateKey { .. } | SshError::Argument { .. } => FailureClass::Refused,
+        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }
@@ -204,7 +206,12 @@ fn docker(error: &DockerError) -> FailureClass {
         DockerError::Registry(source) => registry(source),
         DockerError::Ssh(source) => ssh(source),
         DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
-        DockerError::Conflict(_) | DockerError::Occupied { .. } | DockerError::Exited { .. } | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
+        DockerError::Conflict(_)
+        | DockerError::Occupied { .. }
+        | DockerError::SharedUpload { .. }
+        | DockerError::Unretainable { .. }
+        | DockerError::Exited { .. }
+        | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
         DockerError::Encode(_) => FailureClass::Defect,
         _ => FailureClass::Unavailable,
     }
@@ -227,8 +234,8 @@ fn postgres(error: &PostgresError) -> FailureClass {
 
 fn driver(error: &DriverError) -> FailureClass {
     match error {
-        DriverError::Checkout(crate::ownership::CheckoutError::Cleanup { source, .. }) => source.class(),
-        DriverError::Checkout(crate::ownership::CheckoutError::Record { source, .. })
+        DriverError::Checkout(crate::development::checkouts::CheckoutError::Cleanup { source, .. }) => source.class(),
+        DriverError::Checkout(crate::development::checkouts::CheckoutError::Record { source, .. })
         | DriverError::Io(source)
         | DriverError::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
         | DriverError::Machine(MachineError::Io(source)) => source.into(),
@@ -237,8 +244,8 @@ fn driver(error: &DriverError) -> FailureClass {
         DriverError::Registry(source) => registry(source),
         DriverError::Machine(MachineError::Ssh(source)) => ssh(source),
         DriverError::Machine(MachineError::Timeout { .. }) => FailureClass::Retry,
-        DriverError::Checkout(crate::ownership::CheckoutError::Daemon { .. } | crate::ownership::CheckoutError::Identity { .. } | crate::ownership::CheckoutError::Legacy { .. })
-        | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_))
+        DriverError::Checkout(crate::development::checkouts::CheckoutError::Daemon { .. } | crate::development::checkouts::CheckoutError::Identity { .. })
+        | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. })
         | DriverError::Plan(_)
         | DriverError::Record(_)
         | DriverError::Unshared { .. } => FailureClass::Refused,

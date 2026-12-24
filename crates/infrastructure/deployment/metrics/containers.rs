@@ -18,7 +18,7 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::{POOLER, POOLER_PORT};
 use zirbana_postgres::pgbouncer::PoolerSample;
 use zirbana_postgres::statistics::ServerSample as PostgresSample;
-use zirbana_valkey::statistics::ServerSample as ValkeySample;
+use zirbana_valkey::ServerSample as ValkeySample;
 
 use super::Sampling;
 use crate::ownership::{WorkloadLabel, labelled, unit};
@@ -137,7 +137,8 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
         sampling.within("sample the service", sampled).await.map_err(|error| failure(&engine.to_string(), error))
     }));
     let pooler = OptionFuture::from(
-        pool.filter(|_| running).map(async |(_, target)| sampling.within("sample PgBouncer", pool_sample(target)).await.map(|sample| sample.map(Box::new)).map_err(|error| failure("PgBouncer", error))),
+        pool.filter(|_| running)
+            .map(async |(_, target)| sampling.within("sample PgBouncer", pool_sample(target)).await.map(|sample| sample.map(Box::new)).map_err(|error| failure("PgBouncer", error))),
     );
     let (status, server, pooler) = tokio::join!(docker.statistics(id, None, sampling.deadline()), server, pooler);
     let (server, pooler) = (server.transpose(), pooler.transpose().map(Option::flatten));

@@ -1,37 +1,44 @@
 use uuid::Uuid;
-use zirbana_compute::machines::{Change, DiskDisposition, DiskRetention, MachineIdentity};
+use zirbana_accounts::{Lookup, Provider, Recorded, Refusal, Resource, Standing};
+use zirbana_compute::machines::{Change, DiskDisposition, DiskRetention, Machine, Power, Size};
 
-use crate::cloud::{Cloud, Outcome, SIZE, finished};
+use crate::cloud::{Cloud, Outcome, settled};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn an_adopted_machine_changes_for_its_owner_and_leaves_with_its_disk() -> Outcome<()> {
     let cloud = Cloud::start().await?;
-    let (machines, larger, owner) = (cloud.machines(SIZE), cloud.machines("t3.small"), Uuid::new_v4());
-    let machine = cloud.launched().await?;
-    let held = MachineIdentity { id: &machine.id, immutable: &machine.id, owner: Some(owner) };
-    let stranger = MachineIdentity { owner: Some(Uuid::new_v4()), ..held };
-    let status = async |operation: &_| machines.status(operation).await;
+    let (machines, owner, request) = (cloud.machines(), Uuid::new_v4(), Uuid::new_v4());
+    let held = Recorded { identity: cloud.launched().await?.identity, owner: Some(owner) };
+    let stranger = Recorded { owner: Some(Uuid::new_v4()), ..held.clone() };
+    let refusal = |outcome: Result<_, zirbana_accounts::ProviderError>| outcome.err().and_then(|error: zirbana_accounts::ProviderError| error.refusal());
+    let id = &held.identity.id;
+    let larger = Size::Named("t3.small".to_owned());
+    let resize = Change::Resize(&larger);
 
-    assert_eq!((machines.recover(owner, None).await?, machines.is_adopted(held).await?), (None, false), "a machine someone else made carries no owner");
-    finished(machines.adopt(held).await?.operation, status).await?;
-    let recovered = machines.recover(owner, None).await?.and_then(|receipt| receipt.id);
-    assert_eq!((recovered.as_ref(), machines.adopt(held).await?.operation), (Some(&machine.id), None), "a second adoption asks for nothing");
-    assert!(machines.adopt(stranger).await.is_err_and(|error| error.rejected()), "an owned machine is not adopted again");
+    let running = machines.read(Lookup::Id(id)).await?.ok_or("the machine is gone")?;
+    let standings = [resize, Change::Power(Power::On)].map(|change| Machine::compare(&running, &change, Provider::Aws));
+    assert_eq!(standings, [Standing::Refused(Refusal::State("it changes size while stopped")), Standing::Settled]);
+    assert_eq!((running.owner, machines.read(Lookup::Owner(owner)).await?), (None, None), "a machine someone else made carries no owner");
+    machines.adopt(&held).await?;
+    assert_eq!(machines.read(Lookup::Owner(owner)).await?.map(|found| found.identity), Some(held.identity.clone()));
+    assert_eq!(refusal(machines.adopt(&stranger).await), Some(Refusal::Foreign), "an owned machine is not adopted again");
 
-    assert!(machines.update(stranger, Change::Power(false), Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "another owner changes nothing");
-    assert!(larger.update(held, Change::Resize, Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "a running machine keeps its size");
-    assert!(machines.delete(held, DiskDisposition::uniform(DiskRetention::Retain), Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "a running machine stays");
+    assert_eq!(refusal(machines.change(&stranger, &Change::Power(Power::Off), request).await), Some(Refusal::Foreign), "another owner changes nothing");
+    assert!(refusal(machines.change(&held, &resize, request).await).is_some(), "a running machine keeps its size");
+    assert!(refusal(machines.remove(&held, request).await).is_some(), "a running machine stays");
 
-    finished(machines.update(held, Change::Power(false), Uuid::new_v4()).await?.operation, status).await?;
-    finished(larger.update(held, Change::Resize, Uuid::new_v4()).await?.operation, status).await?;
-    let resized = machines.read(&machine.id).await?.ok_or("the machine is gone")?;
-    assert_eq!((resized.is_stopped(), larger.matches_size(&resized)), (true, true));
+    let is_done = |change: Change<'static>| move |found: &_| Machine::compare(found, &change, Provider::Aws) == Standing::Settled;
+    machines.change(&held, &Change::Power(Power::Off), request).await?;
+    settled(machines, id, is_done(Change::Power(Power::Off))).await?;
+    machines.change(&held, &resize, request).await?;
+    settled(machines, id, |found| Machine::compare(found, &resize, Provider::Aws) == Standing::Settled).await?;
 
-    let disposition = DiskDisposition::uniform(DiskRetention::Delete);
-    finished(machines.update(held, Change::DiskRetention(disposition), Uuid::new_v4()).await?.operation, status).await?;
-    finished(machines.delete(held, disposition, Uuid::new_v4()).await?.operation, status).await?;
-    assert_eq!((machines.is_deleted(held).await?, machines.recover(owner, None).await?), (true, None));
+    let disposition = Change::Retain(DiskDisposition::uniform(DiskRetention::Delete));
+    machines.change(&held, &disposition, request).await?;
+    settled(machines, id, is_done(disposition)).await?;
+    machines.remove(&held, request).await?;
+    assert_eq!((machines.read(Lookup::Id(id)).await?, machines.read(Lookup::Owner(owner)).await?), (None, None));
     Ok(())
 }

@@ -10,17 +10,16 @@ use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
-use zirbana_docker::containers::is_running;
-use zirbana_docker::projects::replacement::must_stop_before;
-use zirbana_docker::{Docker, DockerError};
-use zirbana_state::environment::StateBasis;
-use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_docker::Docker;
+use zirbana_docker::projects::replacement::Switch;
+use zirbana_state::StateFailure;
+use zirbana_state::records::{Fingerprint, Revision};
 
 use self::history::{evidence, ingress_dispatched};
 use self::preparation::{engine, gathered, observe, prepare, stops_before};
 use crate::DeploymentError;
 use crate::host::{Host, Run, released};
+use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -39,7 +38,7 @@ pub struct Rollback {
     ingress: Revision,
     target: Revision,
     revision: Revision,
-    basis: StateBasis,
+    basis: Fingerprint,
     changes: Vec<Change>,
     completed: bool,
 }
@@ -59,8 +58,8 @@ impl Rollback {
         };
         (fresh == self).ok_or_else(|| RestoreError::Changed(self.environment.clone()))?;
         let store = &prepared.storage;
-        let holder = host.claimant(format_args!("rollback {}", self.environment))?;
-        let mut claim = store.open(&self.environment, &holder).await?;
+        let holder = host.claimant(format_args!("rollback {}", self.environment));
+        let claim = store.open(&self.environment, &holder).await?;
         let done = run
             .bounded(async || {
                 claim.require_basis(self.basis).await?;
@@ -71,7 +70,7 @@ impl Rollback {
                     Ok((change, docker, name, current, retained))
                 })
                 .await?;
-                let guard = evidence(claim.state(), self.current)?.clone();
+                let guard = evidence(&claim.state(), self.current)?;
                 let direction = NativeReceipt::Rollback { from: self.active, to: self.target };
                 let operation = claim
                     .update(|draft| {
@@ -84,18 +83,9 @@ impl Rollback {
                 let restaged = stream::iter(&observed)
                     .map(async |(change, docker, _, current, retained)| {
                         let machine = change.slot.machine.name();
-                        match retained.as_ref() {
-                            None => Ok(None),
-                            Some(prior) => {
-                                let stopped = current.as_ref().filter(|current| must_stop_before(current, prior)).and_then(|held| held.id.as_deref());
-                                let started = !is_running(prior);
-                                docker
-                                    .switch_to_retained(&prepared.project, current.as_ref(), prior)
-                                    .await
-                                    .map(|()| (started || stopped.is_some()).then(|| prior.id.as_deref().map(|prior_id| (machine, *docker, prior_id, stopped))).flatten())
-                                    .map_err(|error| (machine.clone(), DeploymentError::from(error)))
-                            }
-                        }
+                        let Some(prior) = retained else { return Ok(None) };
+                        let switched = docker.switch_to_retained(&prepared.project, current.as_ref(), prior).await;
+                        switched.map(|switch| Some((machine, *docker, switch))).map_err(|error| (machine.clone(), DeploymentError::from(error)))
                     })
                     .buffered(prepared.bound.get())
                     .collect::<Vec<_>>()
@@ -106,8 +96,8 @@ impl Rollback {
                     let undone = undo_restaged(&rollback_undo, prepared.bound).await;
                     return DeploymentError::cleaned(Err(DeploymentError::Machines(failed)), undone);
                 }
-                if let Err(error) = crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &mut claim, prepared.within).await {
-                    let undone = if ingress_dispatched(claim.state(), self.revision) { Ok(()) } else { undo_restaged(&rollback_undo, prepared.bound).await };
+                if let Err(error) = crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &claim, prepared.within).await {
+                    let undone = if ingress_dispatched(&claim.state(), self.revision) { Ok(()) } else { undo_restaged(&rollback_undo, prepared.bound).await };
                     return DeploymentError::cleaned(Err(error), undone);
                 }
                 for (change, docker, name, _, _) in observed {
@@ -217,14 +207,7 @@ pub async fn plan(run: &mut Run, document: &Document, environment: &Name, host: 
     run.bounded(async || prepare(document, environment, host, requested, None).await.map(|(plan, _)| plan)).await
 }
 
-async fn undo_restaged(restaged: &[(&Name, &Docker, &str, Option<&str>)], bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    gathered(restaged.iter().map(|&(machine, docker, prior, stopped)| (machine, (docker, prior, stopped))), bound, async |_, (docker, prior, stopped)| {
-        docker.stop(prior).await?;
-        if let Some(id) = stopped {
-            docker.api().start_container(id, None).await.map_err(DockerError::from)?;
-        }
-        Ok(())
-    })
-    .await
-    .map(drop)
+async fn undo_restaged(restaged: &[(&Name, &Docker, Switch)], bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let switched = restaged.iter().map(|(machine, docker, switch)| (*machine, (*docker, switch)));
+    gathered(switched, bound, async |_, (docker, switch)| Ok(docker.switch_back(switch).await?)).await.map(drop)
 }

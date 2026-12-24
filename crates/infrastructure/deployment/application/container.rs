@@ -80,7 +80,7 @@ impl ProcessContainer {
         let ProcessSettings { port, published, entry, ready } = settings;
         let app_name = app.id.name();
         let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
-        let once = stated.once.is_task();
+        let once = stated.run.is_task();
         let invalid = |reason: &str| DeploymentError::AppOption { app: app_name.clone(), reason: format!("{reference} {reason}") };
         let memory = stated.memory.map(|bytes| i64::try_from(bytes.0.get()).map_err(|_| invalid("declares more memory than Docker can represent"))).transpose()?;
         let nano_cpus = stated.cpus.map(|cores| i64::from(cores.get()) * 1_000_000_000);

@@ -6,10 +6,9 @@ use rust_decimal::Decimal;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_postgres::installation::Installation;
 
-use crate::address::Address;
 use crate::errors::PlacementConflict;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -32,15 +31,15 @@ pub struct Evidence {
 
 impl Evidence {
     pub(crate) fn lists(&self, address: &Address) -> bool {
-        match address {
-            Address::Machine(machine) => !self.allocating.contains(machine.name()),
+        match address.segments() {
+            [Segment::Machine(machine)] => !self.allocating.contains(machine),
             _ => self.present.contains(address) || self.running.get(address).is_some_and(|hosts| hosts.values().any(|&copies| copies > 0)),
         }
     }
 
     pub(super) fn hosts(&self) -> BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>> {
-        let stored = self.retained.iter().map(|(instance, machine)| (instance.into(), (machine, 1)));
-        let running = self.running.iter().filter(|(workload, _)| !matches!(workload, Address::Instance(name) if self.retained.contains_key(name)));
+        let stored = self.retained.iter().map(|(instance, machine)| (Address::from(Segment::Instance(instance.clone())), (machine, 1)));
+        let running = self.running.iter().filter(|(workload, _)| !matches!(workload.segments(), [Segment::Instance(name)] if self.retained.contains_key(name)));
         let running = running.flat_map(|(workload, hosts)| hosts.iter().map(move |(machine, &copies)| (workload.clone(), (machine, copies))));
         grouped(stored.chain(running).filter(|(_, (_, copies))| *copies > 0).filter_map(|(workload, (machine, copies))| Some((workload, [(Id::try_from(machine.clone()).ok()?, copies)]))))
     }

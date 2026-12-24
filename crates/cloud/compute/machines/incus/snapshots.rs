@@ -1,92 +1,86 @@
-use std::collections::BTreeMap;
-
+use async_trait::async_trait;
+use futures::stream::BoxStream;
 use jiff::Timestamp;
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Lookup, Observation, ProviderError, Submission};
+use zirbana_accounts::incus::{Endpoint, Project, snapshots};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission};
 
-use super::{PROVIDER, Project, name_of, owner, refused};
-use crate::machines::{MachineIdentity, PowerState};
-use crate::resource::remove;
+use super::{Instance, PROVIDER, Properties};
+use crate::machines::{Machine, PowerState};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InstanceSnapshot {
+    pub instance: String,
     pub created_at: Timestamp,
     pub expires_at: Option<Timestamp>,
     pub stateful: bool,
 }
 
-#[serde_as]
-#[derive(Deserialize)]
-struct Snapshot {
-    name: String,
-    created_at: Timestamp,
-    expires_at: Option<Timestamp>,
-    stateful: bool,
-    #[serde_as(as = "DefaultOnNull")]
-    config: BTreeMap<String, String>,
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotRequest<'input> {
+    pub machine: &'input Observation<Machine>,
+    pub stateful: bool,
+    pub expires_at: Option<Timestamp>,
 }
 
-impl Snapshot {
-    fn describe(&self, machine: MachineIdentity<'_>) -> Observation<InstanceSnapshot> {
-        let allocation = self.name.strip_prefix("snapshot-").and_then(|id| id.parse().ok());
-        let immutable = format!("{}/{}@{}", machine.immutable, self.name, self.created_at);
-        Observation::new(&self.name, immutable, allocation, true, InstanceSnapshot { created_at: self.created_at, expires_at: self.expires_at, stateful: self.stateful })
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StatefulRestore(pub bool);
+
+impl Resource for InstanceSnapshot {
+    type Request<'input> = SnapshotRequest<'input>;
+    type Change<'input> = StatefulRestore;
+
+    fn compare(found: &Observation<Self>, change: &StatefulRestore, _: Provider) -> Standing {
+        if change.0 && !found.observed.stateful { Standing::Refused(Refusal::Unsupported("the snapshot lacks the requested runtime state")) } else { Standing::Differs }
     }
+}
+
+#[derive(Deserialize)]
+struct Taken {
+    created_at: Timestamp,
+    expires_at: Option<Timestamp>,
+    #[serde(default)]
+    stateful: bool,
+    config: Option<Properties>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Project {
-    pub async fn read_instance_snapshot(&self, machine: MachineIdentity<'_>, lookup: Lookup<'_>) -> Result<Option<Observation<InstanceSnapshot>>, ProviderError> {
-        self.identified(machine).await?;
-        let label = name_of("snapshot", lookup);
-        Ok(self.instance_snapshot(machine, &label).await?.map(|snapshot| snapshot.describe(machine)))
+#[async_trait]
+impl Kind<Project> for InstanceSnapshot {
+    const ENDPOINT: Endpoint = Endpoint { names: &["instances", "snapshots"], query: &[] };
+    const MARKS: bool = false;
+
+    fn rows(project: &Project) -> BoxStream<'_, Result<(String, Value), ProviderError>> { snapshots(Machine::rows(project)) }
+
+    async fn observe(_: &Project, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+        let taken = PROVIDER.decode::<Taken>(native)?;
+        let (instance, name) = id.split_once('/').unwrap_or_default();
+        let origin = taken.config.as_ref().and_then(|config| config.get("volatile.uuid")).map_or(instance, String::as_str);
+        let immutable = format!("{origin}/{name}@{}", taken.created_at);
+        let expires_at = taken.expires_at.filter(|at| *at > taken.created_at);
+        let observed = Self { instance: instance.to_owned(), created_at: taken.created_at, expires_at, stateful: taken.stateful };
+        Ok(Some(Observation { name: Some(name.to_owned()), ..Observation::new(&id, immutable, Owner::named("snapshot", name), true, observed) }))
     }
 
-    pub async fn create_instance_snapshot(&self, machine: MachineIdentity<'_>, allocation: Uuid, stateful: bool, expires_at: Option<Timestamp>) -> Result<Submission, ProviderError> {
-        machine.owner.ok_or_else(|| refused(machine.id, "creating a snapshot requires the machine's recorded owner"))?;
-        let held = self.identified(machine).await?;
-        (!stateful || held.value.power() == PowerState::Running).ok_or_else(|| refused(machine.id, "a stateful snapshot needs a running instance"))?;
-        let label = name_of("snapshot", Lookup::Owner(allocation));
-        let body = json!({ "name": label, "stateful": stateful, "expires_at": expires_at });
-        let operation = self.client.submit(Method::POST, &["instances", machine.id, "snapshots"], None, Some(&body)).await?;
-        Ok(Submission::new(label, operation))
+    async fn create(project: &Project, request: SnapshotRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let (id, name) = (&request.machine.identity.id, Lookup::Owner(owner).name("snapshot"));
+        let (held, _) = project.unchanged(request.machine, Instance::immutable).await?;
+        (!request.stateful || held.power() == PowerState::Running).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("a stateful snapshot needs a running instance")))?;
+        project.post::<Self>(format!("{id}/{name}"), json!({ "name": name, "stateful": request.stateful, "expires_at": request.expires_at })).await
     }
 
-    pub async fn restore_instance_snapshot(&self, machine: MachineIdentity<'_>, snapshot: &Identity, stateful: bool) -> Result<Submission, ProviderError> {
-        machine.owner.ok_or_else(|| refused(machine.id, "restoring a snapshot requires the machine's recorded owner"))?;
-        let held = self.identified(machine).await?;
-        (held.value.power() == PowerState::Stopped).ok_or_else(|| refused(machine.id, "restoring a snapshot requires a stopped instance"))?;
-        let saved_state = self.recorded_snapshot(machine, snapshot).await?;
-        (!stateful || saved_state).ok_or_else(|| refused(&snapshot.id, "the snapshot lacks the requested runtime state"))?;
-        let etag = held.etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, machine.id))?;
-        let body = json!({ "restore": snapshot.id, "stateful": stateful });
-        let operation = self.client.submit(Method::PUT, &["instances", machine.id], Some(etag), Some(&body)).await?;
-        Ok(Submission::new(machine.id, operation))
-    }
-
-    pub async fn delete_instance_snapshot(&self, machine: MachineIdentity<'_>, snapshot: &Observation<InstanceSnapshot>) -> Result<Submission, ProviderError> {
-        machine.owner.ok_or_else(|| refused(machine.id, "deleting a snapshot requires the machine's recorded owner"))?;
-        self.identified(machine).await?;
-        let id = &snapshot.identity.id;
-        let found = self.instance_snapshot(machine, id).await?.map(|native| native.describe(machine));
-        remove(snapshot, PROVIDER, found, async |_| self.client.submit(Method::DELETE, &["instances", machine.id, "snapshots", id], None, None::<&Value>).await).await
-    }
-
-    pub(crate) async fn recorded_snapshot(&self, machine: MachineIdentity<'_>, snapshot: &Identity) -> Result<bool, ProviderError> {
-        let held = self.instance_snapshot(machine, &snapshot.id).await?.ok_or_else(|| refused(&snapshot.id, "it does not exist"))?;
-        (held.describe(machine).identity == *snapshot).ok_or_else(|| refused(&snapshot.id, "it no longer has its recorded identity"))?;
-        (owner(&held.config)? == machine.owner).then_some(held.stateful).ok_or_else(|| refused(&snapshot.id, "the snapshot has another machine owner"))
-    }
-
-    async fn instance_snapshot(&self, machine: MachineIdentity<'_>, label: &str) -> Result<Option<Snapshot>, ProviderError> {
-        let found = self.client.find::<Snapshot>(&["instances", machine.id, "snapshots", label]).await?.map(|found| found.value);
-        found.as_ref().is_none_or(|found| found.name == label).then_some(found).ok_or_else(|| refused(label, "Incus returned another instance snapshot"))
+    async fn apply(project: &Project, found: &Observation<Self>, change: &<Self as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (path, name) = (["instances", &found.observed.instance], &found.name);
+        let (held, etag) = project.client.versioned::<Instance>(&path, &[]).await?.ok_or_else(|| PROVIDER.refuse(&found.observed.instance, Refusal::Absent))?;
+        (held.power() == PowerState::Stopped).ok_or_else(|| PROVIDER.refuse(&found.observed.instance, Refusal::State("restoring a snapshot requires a stopped instance")))?;
+        let etag = etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, &found.observed.instance))?;
+        project.client.submit(Method::PUT, &path, Some(etag), Some(json!({ "restore": name, "stateful": change.0 }))).await
     }
 }

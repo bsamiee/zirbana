@@ -247,7 +247,7 @@ fn attach_drains_fixture_refusals_after_eof_and_preserves_each_request_id() -> i
     let mut input = attach.child.stdin.take().ok_or(ErrorKind::NotConnected)?;
     [
         json!({"jsonrpc":"2.0", "id":2, "method":"fixture", "params":{"request":{"postgres":{"bogus":true}}, "instance":"shared"}}),
-        json!({"jsonrpc":"2.0", "id":3, "method":"fixture", "params":{"request":"cache", "instance":"every"}}),
+        json!({"jsonrpc":"2.0", "id":3, "method":"fixture", "params":{"request": { "cache": {} }, "instance":"every"}}),
         json!({"jsonrpc":"2.0", "id":4, "method":"fixture", "params":{"request":{"stream":{}}, "instance":"shared"}}),
         json!({"jsonrpc":"2.0", "id":6, "method":"release", "params":{"handle":7}}),
     ]
@@ -260,7 +260,7 @@ fn attach_drains_fixture_refusals_after_eof_and_preserves_each_request_id() -> i
     let mut replies = stdout.lines().map(|line| zirbana::decoding::read::<Value>(line?.as_bytes()).map_err(io::Error::other)).collect::<io::Result<Vec<_>>>()?;
     replies.sort_by_key(|answer| answer.get("id").and_then(Value::as_u64));
     let expected = [
-        (2, -32602, Some("request.postgres.bogus"), "Invalid params"),
+        (2, -32602, Some("request.postgres"), "Invalid params"),
         (3, -32602, Some("instance"), "Invalid params"),
         (4, -32603, None, "makes no fixture of a stream"),
         (6, -32602, Some("handle"), "Invalid params"),

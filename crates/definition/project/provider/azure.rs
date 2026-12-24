@@ -1,44 +1,33 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::names::{UserName, VariableName};
-use crate::reference::ZoneId;
-use crate::schema::Annotation;
+use crate::names::VariableName;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "AzureVirtualMachine", description = "An Azure virtual machine size in a subscription and location.")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AzureVirtualMachine", description = "An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing.")]
 pub struct VirtualMachine {
-    #[schemars(description = "Azure subscription used to discover available VM sizes.")]
+    #[schemars(description = "The Azure subscription ID.")]
     pub subscription: String,
-    #[schemars(description = "The Azure location name to query.")]
+    #[schemars(description = "The Azure location name.")]
     pub region: String,
     #[schemars(description = "The virtual machine SKU name.")]
     pub size: String,
     #[schemars(description = "A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings.")]
     pub zone: Option<String>,
+    #[schemars(description = "Resource group for the machine and the objects created with it. Required with `image`.")]
+    pub resource_group: Option<String>,
+    pub image: Option<Image>,
+    #[schemars(description = "The ARM resource ID of an existing network interface. Omit it to create one in the machine's network.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_interface: Option<String>,
     #[schemars(description = "Credential variable prefix for Azure.")]
     pub credential: Option<VariableName>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "AzureLaunch", description = "Provision a virtual machine with a caller-selected image.")]
-pub struct Launch {
-    pub resource_group: String,
-    pub image: Image,
-    #[schemars(description = "The ARM resource ID of an existing network interface. Omit it to create one in the machine's network.")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub network_interface: Option<String>,
-    #[schemars(description = "Administrator username required by Azure for the VM.")]
-    pub user: UserName,
-    #[serde(default)]
-    pub private: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AzureVmImage", description = "An Azure image resource ID or a version of a platform image.")]
 pub enum Image {
@@ -63,12 +52,20 @@ pub struct FlexibleServer {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "AzureDnsZone")]
-pub struct DnsZone {
-    #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
-    pub id: ZoneId,
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "Azure")]
+pub struct Zone {
     pub subscription: String,
     pub resource_group: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "AzureBlob", description = "Existing Azure Blob Storage container for remote state.")]
+pub struct Blob {
+    #[schemars(description = "Storage account name.")]
+    pub account: String,
+    pub container: String,
+    #[schemars(description = "Credential variable prefix for Azure.")]
     pub credential: Option<VariableName>,
 }

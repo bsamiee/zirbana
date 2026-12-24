@@ -44,6 +44,7 @@ oci-spec.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+procfs-core = { workspace = true, features = ["serde1"] }
 rustix = { workspace = true, features = ["system"] }
 semver = { workspace = true, features = ["std"] }
 serde.workspace = true
@@ -59,12 +60,14 @@ uuid = { workspace = true, features = ["serde"] }
 zirbana-filesystem = { workspace = true, features = ["async-locks", "downloads"] }
 zirbana-ssh = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
+zirbana-terminal.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl.workspace = true
-sysinfo.workspace = true
+sysinfo = { workspace = true, features = ["disk", "network"] }
 
 [dev-dependencies]
+hmac-sha256.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros"] }

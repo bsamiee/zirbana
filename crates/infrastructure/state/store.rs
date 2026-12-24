@@ -1,0 +1,102 @@
+use core::any::Any;
+use core::fmt::{Debug, Display};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::TryStreamExt;
+use http::StatusCode;
+use jiff::Timestamp;
+use object_store::path::Path;
+use object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, Result, RetryError, UpdateVersion};
+use serde::de::DeserializeOwned;
+
+use crate::errors::StateFailure;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod files;
+#[cfg(feature = "postgres")]
+mod postgres;
+
+pub use files::Files;
+#[cfg(feature = "postgres")]
+pub use postgres::Postgres;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub version: UpdateVersion,
+    pub modified: Timestamp,
+    pub bytes: Bytes,
+}
+
+#[async_trait]
+pub trait Store: Debug + Display + Send + Sync {
+    async fn read(&self, key: &Path) -> Result<Option<Stored>>;
+
+    async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>>;
+
+    async fn list(&self, prefix: &Path) -> Result<Vec<Path>>;
+
+    async fn remove(&self, key: &Path) -> Result<()>;
+
+    async fn hold(&self, _key: &Path) -> Result<Option<Box<dyn Any + Send + Sync>>> { Ok(None) }
+
+    async fn is_held(&self, _key: &Path) -> Result<Option<bool>> { Ok(None) }
+}
+
+#[async_trait]
+impl<T: ObjectStore> Store for T {
+    async fn read(&self, key: &Path) -> Result<Option<Stored>> {
+        match self.get(key).await {
+            Ok(found) => {
+                let version = UpdateVersion { e_tag: found.meta.e_tag.clone(), version: found.meta.version.clone() };
+                let modified = Timestamp::from_millisecond(found.meta.last_modified.timestamp_millis()).map_err(|source| failed("object", source))?;
+                Ok(Some(Stored { version, modified, bytes: found.bytes().await? }))
+            }
+            Err(Error::NotFound { .. }) => Ok(None),
+            Err(source) => Err(source),
+        }
+    }
+
+    async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>> {
+        let mode = at.cloned().map_or(PutMode::Create, PutMode::Update);
+        match self.put_opts(key, bytes.into(), mode.into()).await {
+            Ok(written) => Ok(Some(written.into())),
+            Err(Error::AlreadyExists { .. } | Error::Precondition { .. } | Error::NotModified { .. }) => Ok(None),
+            Err(Error::Generic { source, .. }) if source.downcast_ref::<RetryError>().is_some_and(|answer| answer.status() == Some(StatusCode::NOT_IMPLEMENTED)) =>
+                Err(Error::NotImplemented { operation: source.to_string(), implementer: self.to_string() }),
+            Err(source) => Err(source),
+        }
+    }
+
+    async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { ObjectStore::list(self, Some(prefix)).map_ok(|found| found.location).try_collect().await }
+
+    async fn remove(&self, key: &Path) -> Result<()> {
+        match self.delete(key).await {
+            Err(Error::NotFound { .. }) => Ok(()),
+            removed => removed,
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn put(store: &dyn Store, key: &Path, at: Option<&UpdateVersion>, bytes: &Bytes) -> Result<Option<UpdateVersion>> {
+    let refused = match store.write(key, at, bytes.clone()).await {
+        Ok(Some(version)) => return Ok(Some(version)),
+        refused => refused,
+    };
+    match (store.read(key).await?, refused) {
+        (Some(found), _) if found.bytes == *bytes => Ok(Some(found.version)),
+        (found, Err(source)) if found.as_ref().map(|found| &found.version) == at => Err(source),
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn decode<T: DeserializeOwned>(store: &dyn Store, key: &Path, bytes: &[u8]) -> Result<T, StateFailure> {
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)).map_err(|source| StateFailure::unread(store, key, source))
+}
+
+fn failed(store: &'static str, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Error { Error::Generic { store, source: source.into() } }

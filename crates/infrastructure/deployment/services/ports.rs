@@ -9,9 +9,8 @@ use zirbana::names::Name;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::PlanError;
-use zirbana_postgres::PostgresError;
-use zirbana_postgres::docker;
 use zirbana_postgres::installation::Installation;
+use zirbana_postgres::{PostgresError, docker};
 
 use super::ServiceTarget;
 use super::postgres::InstalledServer;

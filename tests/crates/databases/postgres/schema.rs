@@ -114,9 +114,7 @@ fn a_change_releases_its_dependents_and_keeps_the_data_that_depends_on_it() -> R
 
 #[test]
 fn schema_changes_name_each_hazard_and_refuse_the_ones_not_allowed() -> Result<(), Box<dyn Error>> {
-    let total = |spelling: &str| {
-        json!({"path":"web.orders.total","shape":"","definition":spelling,"create":"","alter":format!("ALTER COLUMN total TYPE {spelling}"),"drop":"DROP COLUMN total","loses":"drop-column","converts":"alter-column-type"})
-    };
+    let total = |spelling: &str| json!({"path":"web.orders.total","shape":"","definition":spelling,"create":"","alter":format!("ALTER COLUMN total TYPE {spelling}"),"drop":"DROP COLUMN total","loses":"drop-column","converts":"alter-column-type"});
     let live = json!({"table web.old_orders":{"path":"web.old_orders","create":"CREATE TABLE old_orders ()","drop":"DROP TABLE web.old_orders","loses":"drop-table"},"column web.orders.total":total("integer")});
     let desired = json!({"column web.orders.total":total("numeric")});
     let expected = [(HazardKind::DropTable, "web.old_orders"), (HazardKind::AlterColumnType, "web.orders.total")].map(|(kind, path)| Hazard { kind, path: path.to_owned() });

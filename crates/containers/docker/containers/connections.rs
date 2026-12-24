@@ -1,8 +1,9 @@
 use core::iter;
 #[cfg(feature = "ssh")]
 use core::net::Ipv4Addr;
-use core::net::SocketAddr;
+use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,12 +11,12 @@ use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use futures::{StreamExt, stream};
 use procfs_core::net::{TcpNetEntries, TcpNetEntry, TcpState};
 use procfs_core::{ExplicitSystemInfo, FromBufReadSI};
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, timeout};
 use zirbana_registry::{PinnedImage, RegistryError};
 
-use crate::client::Docker;
 #[cfg(feature = "ssh")]
 use crate::client::Host;
+use crate::client::{Docker, pauses, within};
 use crate::containers::temporary::Temporary;
 use crate::containers::{is_running, labels};
 use crate::errors::DockerError;
@@ -33,7 +34,9 @@ static_toml::static_toml! {
 
 pub fn probe_image() -> Result<PinnedImage, RegistryError> { PinnedImage::parse(IMAGES.curl) }
 
-pub(crate) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
+pub(super) fn dial(address: IpAddr, port: u16, limit: Duration) -> Vec<String> { ["nc", "-z", "-w", &seconds(limit), &address.to_string(), &port.to_string()].map(str::to_owned).into() }
+
+pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
 
 impl Docker {
     pub(crate) async fn network_helper(&self, namespace: &Namespace, network: String, left: Duration) -> Result<Temporary, DockerError> {
@@ -70,10 +73,8 @@ impl Docker {
         stream::iter(endpoints.iter().copied())
             .map(async |end| {
                 let left = deadline.saturating_duration_since(Instant::now());
-                let command = ["nc", "-z", "-w", &seconds(left), &end.ip().to_string(), &end.port().to_string()].map(str::to_owned);
-                let config = ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() };
-                let result = timeout_at(deadline, self.output(container, config)).await.map_err(|source| DockerError::TimedOut { subject: end.to_string(), source });
-                (end, result.flatten().map(drop))
+                let config = ExecConfig { cmd: Some(dial(end.ip(), end.port(), left)), ..ExecConfig::default() };
+                (end, within(left, &end.to_string(), self.output(container, config)).await.map(drop))
             })
             .buffer_unordered(bound.get())
             .collect()
@@ -127,19 +128,18 @@ impl Docker {
     }
 
     async fn drained(&self, namespace: &Namespace, container: &str, within: Duration) -> Result<(), DockerError> {
-        const PAUSE: Duration = Duration::from_millis(200);
         let helper = self.network_helper(namespace, format!("container:{container}"), within.saturating_mul(2)).await?;
         let idle = timeout(within, async {
+            let mut pauses = pin!(pauses(Duration::from_millis(200), stream::pending::<()>()));
             loop {
                 let sockets = self.tcp_sockets(helper.id()).await?;
                 let listening = sockets.iter().filter(|socket| socket.state == TcpState::Listen).map(|socket| socket.local_address.port()).collect::<BTreeSet<_>>();
                 if !sockets.iter().any(|socket| socket.state == TcpState::Established && listening.contains(&socket.local_address.port())) {
                     break Ok(());
                 }
-                sleep(PAUSE).await;
+                pauses.next().await;
             }
-        })
-        .await;
-        DockerError::cleaned(idle.unwrap_or(Ok(())), helper.close().await)
+        });
+        DockerError::cleaned(idle.await.unwrap_or(Ok(())), helper.close().await)
     }
 }

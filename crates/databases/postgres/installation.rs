@@ -55,12 +55,16 @@ pub struct Installation {
 impl Installation {
     pub fn requested<'request>(requests: impl IntoIterator<Item = (&'request str, impl IntoIterator<Item = &'request str>)>) -> Result<Self, InvalidSettings> {
         let requests = requests.into_iter().flat_map(|(database, extensions)| extensions.into_iter().map(move |extension| (extension, database)));
-        let required = requests.into_grouping_map().collect::<BTreeSet<_>>().into_iter().sorted_unstable().filter_map(|(name, databases)| Some((name, Requirement::of(name)?, databases))).collect_vec();
+        let required =
+            requests.into_grouping_map().collect::<BTreeSet<_>>().into_iter().sorted_unstable().filter_map(|(name, databases)| Some((name, Requirement::of(name)?, databases))).collect_vec();
         let owned = required.iter().filter_map(|(name, requirement, databases)| match requirement {
-            Requirement::Worker(setting) => Some(databases.iter().exactly_one().map(|database| ((*setting).to_owned(), (*database).to_owned())).map_err(|several| InvalidSetting {
-                name: (*setting).to_owned(),
-                reason: format!("names one database of a server, requested by {}", several.format(", ")),
-            })),
+            Requirement::Worker(setting) => Some(
+                databases
+                    .iter()
+                    .exactly_one()
+                    .map(|database| ((*setting).to_owned(), (*database).to_owned()))
+                    .map_err(|several| InvalidSetting { name: (*setting).to_owned(), reason: format!("names one database of a server, requested by {}", several.format(", ")) }),
+            ),
             Requirement::Unavailable => Some(Err(unavailable(name))),
             Requirement::Preload | Requirement::Spatial => None,
         });
@@ -118,7 +122,9 @@ impl Installation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn accepted(refused: impl IntoIterator<Item = InvalidSetting>) -> Result<(), InvalidSettings> { NEVec::try_from_vec(refused.into_iter().collect()).map_or(Ok(()), |refused| Err(InvalidSettings(refused))) }
+fn accepted(refused: impl IntoIterator<Item = InvalidSetting>) -> Result<(), InvalidSettings> {
+    NEVec::try_from_vec(refused.into_iter().collect()).map_or(Ok(()), |refused| Err(InvalidSettings(refused)))
+}
 
 fn unavailable(name: &str) -> InvalidSetting {
     InvalidSetting { name: "shared_preload_libraries".to_owned(), reason: format!("requires the `{name}` library, which the bundled PostgreSQL images do not contain") }

@@ -14,9 +14,9 @@ pub mod maintenance;
 #[cfg(feature = "opentelemetry")]
 mod metrics;
 mod ownership;
+pub mod pgbouncer;
 #[cfg(feature = "docker")]
 mod replica;
-pub mod pgbouncer;
 pub mod roles;
 pub mod schema;
 pub mod server;

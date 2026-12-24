@@ -38,7 +38,7 @@ async fn a_project_is_planned_at_every_moment_of_its_container_restarting() -> R
         Ok::<_, Box<dyn Error>>(())
     }
     .await;
-    docker.remove_owned_container(&project, &id).await?;
-    docker.remove_owned_network(&project, &network).await?;
+    docker.remove_owned(&project, &id).await?;
+    docker.remove_owned(&project, &network).await?;
     planned
 }

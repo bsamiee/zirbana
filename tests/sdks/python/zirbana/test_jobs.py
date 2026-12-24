@@ -250,7 +250,6 @@ def test_failed_and_cancelled_deliveries_retry_before_the_next_one_completes(
     "event",
     [
         pytest.param("emit(None)", id="null"),
-        pytest.param('deliver("b")', id="overlapping-deliveries"),
         pytest.param("sys.stdout.write('\"shutdown\"'); sys.stdout.flush()", id="unterminated-acknowledgement"),
     ],
 )

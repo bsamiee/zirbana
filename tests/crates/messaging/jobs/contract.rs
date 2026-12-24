@@ -8,7 +8,7 @@ use serde_json::value::{RawValue, to_raw_value};
 use tokio::time::timeout;
 use zirbana_jobs::{
     CancellationReason, Completion, Cron, DeadLetterCause, ErrorCode, JobsError, Lease, MissedTimes, NewJob, Operation, OperationKind, Outcome, PositiveDuration, Replay, RetryPolicy, Schedule,
-    Shutdown, SignalResult, WorkerConfig, WorkerEvent,
+    SignalResult, WorkerConfig, WorkerEvent,
 };
 
 use crate::{Failed, Store, answer, completed, decoded, work};
@@ -262,7 +262,7 @@ async fn graceful_shutdown(store: &impl Store) -> Result<(), Failed> {
     let active_id = store.send(NewJob::new(&73)?).await?;
     let active = work(&worker).await?;
     let queued = store.send(NewJob::new(&74)?).await?;
-    worker.shutdown(Shutdown::default());
+    worker.shutdown();
     let saved = worker.step(&active.lease, "finished", Some(to_raw_value(&73)?)).await?;
     assert_eq!((&active.lease.id, saved.as_deref().map(RawValue::get)), (&active_id, Some("73")), "an active delivery records its result during grace");
     completed(&worker, &active, Outcome::Completed).await?;
@@ -336,7 +336,7 @@ async fn missed_times(store: &impl Store, missed: MissedTimes, sent: &[i64]) -> 
     let first = work(&former).await?;
     assert_eq!(first.decode::<Timestamp>()?, ago(3), "opening a schedule sends its newest time");
     completed(&former, &first, Outcome::Completed).await?;
-    former.close(Shutdown::default()).await?;
+    former.close().await?;
 
     let worker = store.worker(WorkerConfig { schedule: Some(Schedule { missed, ..schedule(&[2, 1])?.into() }), ..WorkerConfig::default() });
     let mut times = Vec::new();

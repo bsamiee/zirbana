@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use bollard::models::{ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum};
@@ -18,7 +18,7 @@ use validated::Validated;
 use crate::client::{Docker, joined};
 use crate::containers::{labels, name_of, summary_id};
 use crate::errors::{DockerError, all, decode};
-use crate::projects::{Label, Namespace, Project, filters};
+use crate::projects::{Label, Namespace, Project, each, filters};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -74,13 +74,7 @@ pub struct Deadline {
 }
 
 impl Deadline {
-    pub async fn read(file: &Path) -> Result<Option<Self>, DockerError> {
-        match fs_err::tokio::read(file).await {
-            Ok(bytes) => Self::decode(file, &bytes).map(Some),
-            Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(source.into()),
-        }
-    }
+    pub async fn read(file: &Path) -> Result<Option<Self>, DockerError> { present(fs_err::tokio::read(file).await)?.map(|bytes| Self::decode(file, &bytes)).transpose() }
 
     pub fn decode(file: &Path, bytes: &[u8]) -> Result<Self, DockerError> { decode(&file.display().to_string(), bytes) }
 
@@ -124,11 +118,9 @@ impl Docker {
             holding.extend(id.filter(|_| !matches!(expired, Ok(true))));
             failures.extend(expired.err().into_iter().flatten());
         }
-        let clearing = stream::iter(records.into_iter().filter(|id| !holding.contains(id))).map(async |id| match fs_err::tokio::remove_file(sweep.deadlines.join(id)).await {
-            Err(absent) if absent.kind() == ErrorKind::NotFound => None,
-            removal => removal.err().map(DockerError::from),
-        });
-        failures.extend(clearing.buffer_unordered(sweep.bound.get()).filter_map(async |uncleared| uncleared).collect::<Vec<_>>().await);
+        let ended = records.into_iter().filter(|id| !holding.contains(id)).map(|id| sweep.deadlines.join(id));
+        let cleared = each(ended.map(async |file| present(fs_err::tokio::remove_file(file).await)).collect(), sweep.bound).await;
+        failures.extend(cleared.err().into_iter().flatten());
         all(failures)
     }
 
@@ -149,13 +141,10 @@ impl Docker {
             let stale = due(namespace, None, labels).is_some_and(|at| at < now) || ended && container.created.is_some_and(|created| created < helpers_before.as_second());
             return if stale { Ok(self.stop_and_remove(id).await.map(|()| true)?) } else { Ok(false) };
         }
-        let held = match namespace.value(labels, Label::Renew) {
-            Some(_) => {
-                let (held, next) = self.renewal(namespace, deadlines, container, now).await?;
-                next.or(held)
-            }
-            None => Deadline::read(&deadlines.join(id)).await?,
-        };
+        if namespace.value(labels, Label::Renew).is_some() {
+            self.renew(namespace, deadlines, container, now).await?;
+        }
+        let held = Deadline::read(&deadlines.join(id)).await?;
         let Some(at) = due(namespace, held.as_ref(), labels).filter(|&at| at < now) else { return Ok(false) };
         if let Some(lifetime) = namespace.value(labels, Label::Expiry) {
             Deadline { at, accepted: 0 }.write(record(deadlines, lifetime)).await?;
@@ -164,10 +153,6 @@ impl Docker {
     }
 
     pub async fn renew(&self, namespace: &Namespace, deadlines: &Path, container: &ContainerSummary, now: Timestamp) -> Result<Option<Deadline>, NEVec<DockerError>> {
-        self.renewal(namespace, deadlines, container, now).await.map(|(_, next)| next)
-    }
-
-    async fn renewal(&self, namespace: &Namespace, deadlines: &Path, container: &ContainerSummary, now: Timestamp) -> Result<(Option<Deadline>, Option<Deadline>), NEVec<DockerError>> {
         let id = summary_id(container)?;
         let file = deadlines.join(id);
         let sampling = (container.state == Some(ContainerSummaryStateEnum::RUNNING)).then(|| self.accepted_connections(namespace, id));
@@ -177,15 +162,12 @@ impl Docker {
         if let Some(next) = &next {
             next.write(file).await?;
         }
-        Ok((held, next))
+        Ok(next)
     }
 }
 
 async fn recorded(deadlines: &Path) -> Result<Vec<String>, DockerError> {
-    let mut entries = match fs_err::tokio::read_dir(deadlines).await {
-        Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        entries => entries?,
-    };
+    let Some(mut entries) = present(fs_err::tokio::read_dir(deadlines).await)? else { return Ok(Vec::new()) };
     let mut ids = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
         let regular = entry.file_type().await?.is_file();
@@ -197,6 +179,13 @@ async fn recorded(deadlines: &Path) -> Result<Vec<String>, DockerError> {
 pub(crate) fn helper_labels(namespace: &Namespace, within: Duration) -> Result<HashMap<String, String>, DockerError> {
     let deadline = Timestamp::now().checked_add(SignedDuration::try_from(within)?)?;
     Ok(Project::helper(namespace.clone()).labels().into_iter().chain([(namespace.key(Label::Deadline), deadline.to_string())]).collect())
+}
+
+fn present<T>(answer: io::Result<T>) -> Result<Option<T>, DockerError> {
+    match answer {
+        Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(None),
+        answer => Ok(answer.map(Some)?),
+    }
 }
 
 fn record(deadlines: &Path, lifetime: &str) -> PathBuf {

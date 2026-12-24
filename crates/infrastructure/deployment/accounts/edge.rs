@@ -13,7 +13,7 @@ impl Accounts {
         let refused = |reason: &str| DeploymentError::Destination { name: zone.id().to_string(), reason: reason.to_owned() };
         let DnsZone::Cloudflare(place) = zone else { return Err(refused("Cloudflare proxies a tunnel's hostname from a Cloudflare zone alone")) };
         let client = self.scope(tunnel.credential.as_ref()).cloudflare(zone.id())?;
-        let tunnels = match place.account.as_deref() {
+        let tunnels = match place.at.account.as_deref() {
             Some(account) => Tunnels::new(client, account.parse().map_err(|_| refused("the Cloudflare account ID is invalid"))?),
             None => Tunnels::connect(client).await?,
         };

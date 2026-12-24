@@ -3,52 +3,77 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-#[cfg(any(feature = "aws", feature = "azure"))]
-use futures::{Stream, TryStreamExt};
 use itertools::Itertools;
+use jiff::Timestamp;
 use serde::Serialize;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{ProviderError, Refusal, Scope};
+use zirbana_costs::prices::Price;
+
+use crate::servers::Engine;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "aws")]
-pub mod aws;
+mod aws;
 #[cfg(feature = "azure")]
-pub mod azure;
+pub(crate) mod azure;
 #[cfg(feature = "digitalocean")]
-pub mod digitalocean;
+mod digitalocean;
 #[cfg(feature = "google")]
-pub mod google;
+mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[async_trait]
-pub trait OfferProvider: Send + Sync {
-    async fn list(&self, size: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError>;
+#[derive(Debug, Clone, Copy)]
+pub struct Terms<'input> {
+    pub engine: Engine,
+    pub size: &'input str,
+    pub tier: Option<&'input str>,
+    pub major: Option<NonZero<u16>>,
+    pub at: Timestamp,
+}
 
-    async fn read(&self, size: &str, major: Option<NonZero<u16>>) -> Result<Offer, ProviderError> {
-        let offer = self.list(size, major).await?;
-        let unlisted = match major {
-            _ if offer.versions.is_empty() => Some("No available PostgreSQL versions confirmed".to_owned()),
-            Some(version) if !offer.versions.iter().any(|listed| major_version(listed) == Some(version)) => Some(format!("PostgreSQL {version} is not listed for {size}")),
-            Some(_) | None => None,
+#[async_trait]
+pub trait Catalog: Scope {
+    fn engines(&self) -> &'static [Engine] { &[Engine::Postgres] }
+
+    async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError>;
+}
+
+impl dyn Catalog + '_ {
+    pub async fn offer(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError> {
+        let Terms { engine, size, major, .. } = *terms;
+        let listed = if self.engines().contains(&engine) { self.list(terms).await? } else { None };
+        let region = self.location().region.as_deref().unwrap_or("the account");
+        let unsupported = || self.provider().refuse(format_args!("{engine} {size} in {region}"), Refusal::Unsupported("the provider lists no offer of this size there"));
+        let offer = listed.ok_or_else(unsupported)?;
+        let versions = match major {
+            _ if offer.versions.is_empty() => Some(format!("No available {engine} versions confirmed")),
+            Some(major) if !offer.versions.iter().any(|version| major_version(version) == Some(major)) => Some(format!("{engine} {major} is not listed for {size}")),
+            _ => None,
         };
-        Ok(Offer { warnings: offer.warnings.into_iter().chain(unlisted).collect(), ..offer })
+        let unknown = [versions, offer.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"))];
+        Ok(Offer { warnings: offer.warnings.into_iter().chain(unknown.into_iter().flatten()).collect(), ..offer })
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
+    pub engine: Engine,
     pub versions: BTreeSet<String>,
-    pub zones: BTreeSet<String>,
-    pub storage: BTreeSet<String>,
-    pub high_availability: Option<bool>,
-    pub replicas: Option<bool>,
-    pub memory_bytes: Option<u64>,
-    pub vcpus: Option<u32>,
+    pub zones: BTreeSet<String> = BTreeSet::new(),
+    pub storage: BTreeSet<String> = BTreeSet::new(),
+    pub high_availability: Option<bool> = None,
+    pub replicas: Option<bool> = None,
+    pub memory_bytes: Option<u64> = None,
+    pub vcpus: Option<u32> = None,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub parameters: BTreeMap<String, Parameter>,
+    pub parameters: BTreeMap<String, Parameter> = BTreeMap::new(),
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<BTreeSet<String>> = None,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prices: Vec<Price> = Vec::new(),
     pub warnings: Vec<String>,
 }
 
@@ -59,7 +84,7 @@ impl Offer {
 
 impl fmt::Display for Offer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("PostgreSQL")?;
+        write!(formatter, "{}", self.engine)?;
         [("versions", &self.versions), ("zones", &self.zones), ("storage", &self.storage)]
             .into_iter()
             .filter(|(_, values)| !values.is_empty())
@@ -68,6 +93,8 @@ impl fmt::Display for Offer {
         self.memory_bytes.iter().try_for_each(|bytes| write!(formatter, ", {bytes} bytes"))?;
         self.high_availability.iter().try_for_each(|enabled| write!(formatter, ", high availability {enabled}"))?;
         self.replicas.iter().try_for_each(|enabled| write!(formatter, ", read replicas {enabled}"))?;
+        self.extensions.iter().try_for_each(|extensions| write!(formatter, ", {} extensions", extensions.len()))?;
+        self.prices.iter().try_for_each(|price| write!(formatter, ", {price}"))?;
         self.warnings.iter().try_for_each(|warning| write!(formatter, "\n  warning: {warning}"))
     }
 }
@@ -87,20 +114,3 @@ pub struct Parameter {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn major_version(name: &str) -> Option<NonZero<u16>> { name.split(['.', '_', '-']).next()?.parse().ok() }
-
-fn not_offered(provider: Provider, size: &str, location: &str) -> ProviderError {
-    ProviderError::Configuration { provider, resource: format!("PostgreSQL {size} in {location}"), reason: "the provider lists no offer of this size there" }
-}
-
-#[cfg(any(feature = "aws", feature = "azure"))]
-async fn collect_until_failure<T, E>(rows: impl Stream<Item = Result<T, E>>) -> (Vec<T>, Option<E>) {
-    let mut rows = core::pin::pin!(rows);
-    let mut values = Vec::new();
-    loop {
-        match rows.try_next().await {
-            Ok(Some(row)) => values.push(row),
-            Ok(None) => break (values, None),
-            Err(failure) => break (values, Some(failure)),
-        }
-    }
-}

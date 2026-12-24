@@ -12,6 +12,7 @@ use tracing::Span;
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 
 use crate::duration::PositiveDuration;
+use crate::errors::JobsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,41 +69,41 @@ pub enum InitialPosition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
 pub struct Lease {
     pub id: String,
     pub delivery: String,
+    #[cfg_attr(feature = "postgres", sqlx(try_from = "NonZero<i32>"))]
     pub attempt: NonZero<u32>,
 }
 
 impl Lease {
     #[must_use]
     pub fn completion(&self, outcome: Outcome) -> Completion { Completion { id: self.id.clone(), delivery: self.delivery.clone(), outcome } }
+
+    pub(crate) fn lost(&self) -> JobsError { JobsError::LeaseLost { id: self.id.clone(), delivery: self.delivery.clone() } }
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-pub struct Envelope<T = Box<RawValue>> {
+#[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
+pub struct Envelope {
     #[serde(flatten)]
+    #[cfg_attr(feature = "postgres", sqlx(flatten))]
     pub lease: Lease,
     #[cfg_attr(feature = "bindings", schemars(with = "String"))]
+    #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
     pub enqueued: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
+    #[cfg_attr(feature = "postgres", sqlx(json))]
     pub headers: BTreeMap<String, String>,
-    pub payload: T,
+    pub payload: Box<RawValue>,
 }
 
 impl Envelope {
     pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 
-    pub(crate) fn into_decoded<T: serde::de::DeserializeOwned>(self) -> Envelope<Result<T, serde_path_to_error::Error<serde_json::Error>>> {
-        let payload = self.decode();
-        let Self { lease, enqueued, position, headers, payload: _ } = self;
-        Envelope { lease, enqueued, position, headers, payload }
-    }
-}
-
-impl<T> Envelope<T> {
     pub fn continue_trace(&self, span: &Span) -> Result<(), SetParentError> {
         let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), &HeaderValues(&self.headers)));
         sender.has_active_span().then(|| span.set_parent(sender)).transpose().map(drop)
@@ -157,15 +158,21 @@ pub enum JobStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
 pub struct DeadLetter {
     pub id: String,
+    #[cfg_attr(feature = "postgres", sqlx(try_from = "NonZero<i32>"))]
     pub attempt: NonZero<u32>,
     pub cause: DeadLetterCause,
+    #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
     pub enqueued: Timestamp,
+    #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
     pub finished: Timestamp,
+    #[cfg_attr(feature = "postgres", sqlx(json))]
     pub headers: BTreeMap<String, String>,
     pub payload: Box<RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "postgres", sqlx(json(nullable)))]
     pub stream: Option<StreamOrigin>,
 }
 
@@ -183,7 +190,7 @@ pub enum DeadLetterCause {
     Diverged,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamOrigin {
     pub group: String,
     pub position: i64,

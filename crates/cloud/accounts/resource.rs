@@ -1,14 +1,50 @@
+use core::future::ready;
+use std::borrow::Cow;
+
+use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::provider::{Operation, Provider};
+use crate::errors::ProviderError;
+use crate::provider::Provider;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [IDENTITIES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub id: String,
     pub immutable: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recorded {
+    pub identity: Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[serde(untagged)]
+pub enum Owner {
+    Request(Uuid),
+    Other(String),
+}
+
+impl Owner {
+    pub const KEY: &str = "owning-request";
+
+    #[must_use]
+    pub fn among<'mark>(marks: impl IntoIterator<Item = (&'mark str, &'mark str)>) -> Option<Self> { marks.into_iter().find(|(key, _)| *key == Self::KEY).map(|(_, value)| value.to_owned().into()) }
+
+    #[must_use]
+    pub fn named(kind: &str, name: &str) -> Option<Self> { name.strip_prefix(kind)?.strip_prefix('-')?.parse().ok().map(Self::Request) }
+}
+
+impl From<String> for Owner {
+    fn from(mark: String) -> Self { mark.parse().map_or(Self::Other(mark), Self::Request) }
 }
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
@@ -17,42 +53,75 @@ pub enum Lookup<'resource> {
     Owner(Uuid),
 }
 
+impl<'resource> Lookup<'resource> {
+    #[must_use]
+    pub fn name(self, kind: &str) -> Cow<'resource, str> {
+        match self {
+            Self::Id(name) => Cow::Borrowed(name),
+            Self::Owner(owner) => Cow::Owned(format!("{kind}-{}", owner.simple())),
+        }
+    }
+
+    pub async fn select<T>(self, provider: Provider, rows: Discovery<'_, T>) -> Result<Option<Observation<T>>, ProviderError> {
+        let matching = rows.try_filter(|found| ready(!matches!(self, Self::Owner(owner) if !found.is_owned_by(owner))));
+        provider.unique(self, matching.try_collect::<Vec<_>>().await?)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Location {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+}
+
+impl Location {
+    #[must_use]
+    pub fn contains(&self, provider: Provider, other: &Self) -> bool {
+        [(&self.region, &other.region), (&self.zone, &other.zone)].into_iter().all(|pair| !matches!(pair, (Some(selected), Some(observed)) if !is_same(provider, selected, observed)))
+    }
+}
+
+// --- [OBSERVATIONS]
+
+pub type Discovery<'scope, T> = BoxStream<'scope, Result<Observation<T>, ProviderError>>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation<T> {
     pub identity: Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub location: Location,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<Uuid>,
+    pub owner: Option<Owner>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
     pub observed: T,
 }
 
 impl<T> Observation<T> {
     #[must_use]
+    pub fn new(id: impl Into<String>, immutable: impl Into<String>, owner: Option<Owner>, ready: bool, observed: T) -> Self {
+        Self { identity: Identity { id: id.into(), immutable: immutable.into() }, name: None, location: Location::default(), owner, revision: None, ready, failure: None, observed }
+    }
+
+    #[must_use]
     pub fn map<U>(self, describe: impl FnOnce(T) -> U) -> Observation<U> {
-        let Self { identity, owner, revision, ready, observed } = self;
-        Observation { identity, owner, revision, ready, observed: describe(observed) }
+        let Self { identity, name, location, owner, revision, ready, failure, observed } = self;
+        Observation { identity, name, location, owner, revision, ready, failure, observed: describe(observed) }
     }
 
     #[must_use]
-    pub fn new(id: impl Into<String>, immutable: impl Into<String>, owner: Option<Uuid>, ready: bool, observed: T) -> Self {
-        Self { identity: Identity { id: id.into(), immutable: immutable.into() }, owner, revision: None, ready, observed }
-    }
+    pub fn is(&self, provider: Provider, held: &Identity) -> bool { is_same(provider, &self.identity.id, &held.id) && is_same(provider, &self.identity.immutable, &held.immutable) }
 
     #[must_use]
-    pub fn is(&self, provider: Provider, id: &str, immutable: &str) -> bool { is_same(provider, &self.identity.id, id) && is_same(provider, &self.identity.immutable, immutable) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Submission {
-    pub id: Option<String>,
-    pub operation: Option<Operation>,
-}
-
-impl Submission {
-    #[must_use]
-    pub fn new(id: impl Into<String>, operation: impl Into<Option<Operation>>) -> Self { Self { id: Some(id.into()), operation: operation.into() } }
+    pub fn is_owned_by(&self, owner: Uuid) -> bool { self.owner == Some(Owner::Request(owner)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

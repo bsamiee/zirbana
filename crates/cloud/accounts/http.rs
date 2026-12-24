@@ -1,17 +1,19 @@
+use core::future::ready;
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use backon::{ExponentialBuilder, Retryable};
+use backon::{BackoffBuilder, ExponentialBuilder, Sleeper, TokioSleeper};
 use bytes::Bytes;
-use futures::{Stream, TryStreamExt, stream};
-use itertools::Itertools;
+use futures::future::BoxFuture;
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use jiff::Timestamp;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{ClientBuilder, Method, Request, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_path_to_error::Track;
 
 use crate::errors::{Call, ProviderError};
@@ -29,7 +31,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(provider: Provider, http: reqwest::Client, endpoint: Url) -> Result<Self, ProviderError> {
-        (!endpoint.cannot_be_a_base() && endpoint.has_host()).ok_or_else(|| ProviderError::configuration(provider, &endpoint, "the API needs a hierarchical URL"))?;
+        (!endpoint.cannot_be_a_base() && endpoint.has_host()).ok_or_else(|| provider.refuse(&endpoint, "the API needs a hierarchical URL"))?;
         Ok(Self { provider, http, endpoint, authorization: None })
     }
 
@@ -42,20 +44,14 @@ impl Client {
     }
 
     pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
-        let unusable = || ProviderError::configuration(self.provider, &self.endpoint, "a path segment names no resource of the API");
+        let unusable = || self.provider.refuse(&self.endpoint, "a path segment names no resource of the API");
         let mut url = self.endpoint.clone();
         let segments = path.into_iter().map(|segment| (!matches!(segment, "" | "." | "..")).then_some(segment).ok_or_else(unusable)).collect::<Result<Vec<_>, _>>()?;
         url.path_segments_mut().map_err(|()| unusable())?.pop_if_empty().extend(segments);
         Ok(self.at(method, url))
     }
 
-    fn at(&self, method: Method, url: Url) -> RequestBuilder {
-        let request = self.http.request(method, url);
-        match &self.authorization {
-            Some(authorization) => request.header(AUTHORIZATION, authorization.clone()),
-            None => request,
-        }
-    }
+    pub(crate) fn at(&self, method: Method, url: Url) -> RequestBuilder { self.http.request(method, url).headers(self.authorization.iter().map(|held| (AUTHORIZATION, held.clone())).collect()) }
 
     pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { send(self.provider, request).await }
 
@@ -66,15 +62,12 @@ impl Client {
 
     pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
     where T: DeserializeOwned {
-        match self.send(self.request(Method::GET, path)?).await? {
-            response if response.status == StatusCode::NOT_FOUND => Ok(None),
-            response => response.decode().map(Some),
-        }
+        present(self.get(path, &[]).await)
     }
 
     pub async fn write<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError>
     where T: DeserializeOwned {
-        self.send(self.request(method, path)?.json(body)).await.and_then(Response::decode).map_err(ProviderError::mutation)
+        read(self.provider, self.request(method, path)?.json(body)).await.map_err(ProviderError::mutation)
     }
 
     pub async fn submit<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: Option<&impl Serialize>) -> Result<(), ProviderError> {
@@ -83,30 +76,17 @@ impl Client {
             Some(body) => request.json(body),
             None => request,
         };
-        self.send(request).await.and_then(Response::accepted).map_err(ProviderError::mutation)
+        self.send(request).await.and_then(Response::accepted).map(drop).map_err(ProviderError::mutation)
     }
 
-    pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> {
-        match self.send(self.request(Method::DELETE, path)?).await {
-            Ok(response) if response.status == StatusCode::NOT_FOUND => Ok(()),
-            answered => answered.and_then(Response::accepted).map_err(ProviderError::mutation),
-        }
-    }
+    pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> { present(self.submit(Method::DELETE, path, None::<&Value>).await).map(drop) }
 
     pub fn follow<T>(&self, mut first: Url, next: fn(&mut T) -> Option<String>) -> impl Stream<Item = Result<T, ProviderError>> + '_
-    where T: DeserializeOwned + 'static {
+    where T: DeserializeOwned + Send + 'static {
         first.set_fragment(None);
         let origin = first.origin() == self.endpoint.origin() && first.username().is_empty() && first.password().is_none();
-        let first = origin.then_some(first).ok_or_else(|| ProviderError::configuration(self.provider, &self.endpoint, "the first page is outside the API endpoint"));
-        stream::iter([first]).map_ok(move |first| pages(self.provider, first, move |url| self.read_page(url, next))).try_flatten()
-    }
-
-    async fn read_page<T>(&self, url: Url, next: fn(&mut T) -> Option<String>) -> Result<(T, Result<Option<Url>, ProviderError>), ProviderError>
-    where T: DeserializeOwned {
-        let address = url.clone();
-        let mut page = read(self.provider, self.at(Method::GET, url)).await?;
-        let next = next(&mut page).map(|link| continuation(self.provider, &address, &link, str::eq)).transpose().map(Option::flatten);
-        Ok((page, next))
+        let first = origin.then_some(first).ok_or_else(|| self.provider.refuse(&self.endpoint, "the first page is outside the API endpoint"));
+        linked(self.provider, first, str::eq, next, |url| read(self.provider, self.at(Method::GET, url)).boxed())
     }
 }
 
@@ -119,21 +99,31 @@ pub struct Response {
 }
 
 impl Response {
+    pub fn accepted(self) -> Result<Self, ProviderError> { if self.status.is_success() { Ok(self) } else { Err(self.refused()) } }
+
     pub fn decode<T>(self) -> Result<T, ProviderError>
     where T: DeserializeOwned {
-        if self.status.is_success() { parse(&self.body).map_err(|source| ProviderError::Undecoded { call: self.call, source }) } else { Err(self.refused()) }
+        let Self { call, body, .. } = self.accepted()?;
+        parse(&body).map_err(|source| ProviderError::Undecoded { call, source })
     }
 
-    pub fn accepted(self) -> Result<(), ProviderError> { if self.status.is_success() { Ok(()) } else { Err(self.refused()) } }
+    pub(crate) fn refused(self) -> ProviderError { ProviderError::Answered { after: self.retry_after(), call: self.call, status: self.status, body: String::from_utf8_lossy(&self.body).into_owned() } }
 
-    pub(crate) fn refused(self) -> ProviderError { ProviderError::Answered { call: self.call, status: self.status, body: String::from_utf8_lossy(&self.body).into_owned() } }
+    pub(crate) fn retry_after(&self) -> Option<Duration> { retry_after(|name| self.headers.get(name)?.to_str().ok()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [REQUESTS]
 
-pub(crate) fn builder() -> ClientBuilder { reqwest::Client::builder().redirect(Policy::none()).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_mins(1)).retry(reqwest::retry::never()) }
+pub(crate) fn builder() -> ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")))
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_mins(1))
+        .retry(reqwest::retry::never())
+}
 
 pub fn client() -> Result<reqwest::Client, ProviderError> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -145,6 +135,13 @@ where T: DeserializeOwned {
     send(provider, request).await?.decode()
 }
 
+pub(crate) fn present<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, ProviderError> {
+    match answer {
+        Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
+        found => found.map(Some),
+    }
+}
+
 pub fn parse<'body, T>(body: &'body [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'body> {
     let mut json = serde_json::Deserializer::from_slice(body);
@@ -153,64 +150,61 @@ where T: Deserialize<'body> {
     Ok(value)
 }
 
-async fn send(provider: Provider, request: RequestBuilder) -> Result<Response, ProviderError> {
-    let (client, built) = request.build_split();
-    let built = built.map_err(ProviderError::sdk(provider, "build the request"))?;
-    let call = Call { provider, endpoint: Box::new(built.url().clone()) };
-    match *built.method() {
-        Method::GET | Method::HEAD if built.body().is_none() => retried(&client, built, &call).await,
-        _ => received(&client, built, &call).await,
-    }
-    .map_err(|source| ProviderError::Exchange { call, source })
+#[cfg(any(feature = "digitalocean", feature = "incus"))]
+pub(crate) fn path_of<'name>(provider: Provider, collections: &[&'name str], id: &'name str) -> Result<Vec<&'name str>, ProviderError> {
+    let names = id.split('/').collect::<Vec<_>>();
+    (names.len() == collections.len()).ok_or_else(|| provider.refuse(id, "its ID names each resource that holds it, then the resource itself"))?;
+    Ok(collections.iter().zip(names).flat_map(|(collection, name)| collection.split('/').chain([name])).collect())
 }
 
-async fn received(client: &reqwest::Client, request: Request, call: &Call) -> Result<Response, reqwest::Error> {
-    let mut response = client.execute(request).await?;
-    let status = response.status();
-    let headers = core::mem::take(response.headers_mut());
-    let body = response.bytes().await?;
-    Ok(Response { call: call.clone(), status, headers, body })
+#[must_use]
+pub fn stated(body: Value) -> Value {
+    match body {
+        Value::Object(fields) => fields.into_iter().filter(|(_, value)| !value.is_null()).map(|(field, value)| (field, stated(value))).collect(),
+        Value::Array(items) => items.into_iter().map(stated).collect(),
+        value => value,
+    }
 }
 
-async fn retried(client: &reqwest::Client, request: Request, call: &Call) -> Result<Response, reqwest::Error> {
-    enum Failure {
-        Response(Response),
-        Exchange(reqwest::Error),
-        Uncloneable,
-    }
-
-    let answered = (async || {
-        let request = request.try_clone().ok_or(Failure::Uncloneable)?;
-        match received(client, request, call).await.map_err(Failure::Exchange)? {
-            response if response.status.is_server_error() || matches!(response.status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) => Err(Failure::Response(response)),
-            response => Ok(response),
+async fn send(provider: Provider, unsent: RequestBuilder) -> Result<Response, ProviderError> {
+    let (client, built) = unsent.build_split();
+    let mut request = built.map_err(ProviderError::sdk(provider, "build the request"))?;
+    let call = Call { provider, endpoint: Box::new(request.url().clone()) };
+    let is_read = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
+    let mut delays = ExponentialBuilder::default().with_jitter().build();
+    loop {
+        let repeated = request.try_clone();
+        let answer = exchange(&client, request, &call).await;
+        let delay = match &answer {
+            Ok(response) if repeats(response.status, is_read) => delays.next().and_then(|delay| response.retry_after().map_or(Some(delay), |wait| (wait <= Duration::from_mins(1)).then_some(wait))),
+            Err(error) if is_read && (error.is_connect() || error.is_timeout() || error.is_body()) => delays.next(),
+            Ok(_) | Err(_) => None,
+        };
+        match repeated.zip(delay) {
+            Some((next, delay)) => {
+                TokioSleeper.sleep(delay).await;
+                request = next;
+            }
+            None => return answer.map_err(|source| ProviderError::Exchange { call, source }),
         }
-    })
-    .retry(ExponentialBuilder::default().with_jitter())
-    .when(|failure| match failure {
-        Failure::Response(response) => response.status != StatusCode::NOT_IMPLEMENTED,
-        Failure::Exchange(error) => error.is_connect() || error.is_timeout() || error.is_body(),
-        Failure::Uncloneable => false,
-    })
-    .adjust(|failure, proposed| match failure {
-        Failure::Response(response) => proposed.and_then(|delay| retry_after(&response.headers).map_or(Some(delay), |wait| (wait <= Duration::from_mins(1)).then_some(wait))),
-        Failure::Exchange(_) | Failure::Uncloneable => proposed,
-    })
-    .await;
-    match answered {
-        Ok(response) | Err(Failure::Response(response)) => Ok(response),
-        Err(Failure::Exchange(error)) => Err(error),
-        Err(Failure::Uncloneable) => received(client, request, call).await,
     }
 }
 
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let text = |name: &str| headers.get(name)?.to_str().ok();
+fn repeats(status: StatusCode, is_read: bool) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || is_read && status != StatusCode::NOT_IMPLEMENTED && (status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT)
+}
+
+async fn exchange(client: &reqwest::Client, request: Request, call: &Call) -> Result<Response, reqwest::Error> {
+    let mut response = client.execute(request).await?;
+    let (status, headers) = (response.status(), core::mem::take(response.headers_mut()));
+    Ok(Response { call: call.clone(), status, headers, body: response.bytes().await? })
+}
+
+pub(crate) fn retry_after<'header>(text: impl Fn(&'static str) -> Option<&'header str>) -> Option<Duration> {
     let date = |value: &str| Some(Timestamp::try_from(httpdate::parse_http_date(value).ok()?).ok()?.duration_since(Timestamp::now()).try_into().unwrap_or_default());
-    text("x-ms-retry-after-ms").and_then(|value| value.parse().ok()).map(Duration::from_millis).or_else(|| {
-        let value = text(RETRY_AFTER.as_str())?;
-        value.parse().ok().map(Duration::from_secs).or_else(|| date(value))
-    })
+    let milliseconds = ["x-ms-retry-after-ms", "retry-after-ms"].into_iter().find_map(|name| text(name)?.parse().ok()).map(Duration::from_millis);
+    let seconds = || ["retry-after", "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after"].into_iter().find_map(|name| text(name)?.parse().ok()).map(Duration::from_secs);
+    milliseconds.or_else(seconds).or_else(|| date(text("retry-after")?))
 }
 
 // --- [PAGES]
@@ -231,11 +225,29 @@ where
     })
 }
 
-pub async fn gather<T, Rows>(pages: impl Stream<Item = Result<Rows, ProviderError>>) -> (Vec<T>, Vec<String>)
-where Rows: IntoIterator<Item = Result<T, String>> {
-    let mut rows = Vec::new();
-    let read = pages.map_ok(|page| rows.extend(page)).try_collect::<()>().await;
-    rows.into_iter().chain(read.err().map(|error| Err(error.to_string()))).partition_result()
+pub(crate) fn linked<'read, Page: 'read>(
+    provider: Provider,
+    first: Result<Url, ProviderError>,
+    is_same_path: fn(&str, &str) -> bool,
+    next: fn(&mut Page) -> Option<String>,
+    read: impl Fn(Url) -> BoxFuture<'read, Result<Page, ProviderError>> + 'read,
+) -> impl Stream<Item = Result<Page, ProviderError>> + 'read {
+    let followed = move |address: Url| {
+        read(address.clone()).map_ok(move |mut page| {
+            let next = next(&mut page).map(|link| continuation(provider, &address, &link, is_same_path)).transpose().map(Option::flatten);
+            (page, next)
+        })
+    };
+    match first {
+        Ok(first) => pages(provider, first, followed).left_stream(),
+        Err(error) => stream::once(ready(Err(error))).right_stream(),
+    }
+}
+
+pub async fn gather<T>(rows: impl Stream<Item = Result<T, ProviderError>>) -> (Vec<T>, Option<ProviderError>) {
+    let mut held = Vec::new();
+    let read = rows.map_ok(|row| held.push(row)).try_collect::<()>().await;
+    (held, read.err())
 }
 
 pub fn continuation(provider: Provider, current: &Url, link: &str, same_path: impl FnOnce(&str, &str) -> bool) -> Result<Option<Url>, ProviderError> {

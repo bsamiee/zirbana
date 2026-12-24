@@ -91,7 +91,8 @@ pub async fn reconcile_owned(connection: &mut PgConnection, owner: &str, declare
 
 impl SchemaObjects<'_> {
     async fn lock(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        execute(connection, &format!("SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL check_function_bodies = off; SET LOCAL lock_timeout = {}", super::milliseconds(self.lock_timeout))).await?;
+        execute(connection, &format!("SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL check_function_bodies = off; SET LOCAL lock_timeout = {}", super::milliseconds(self.lock_timeout)))
+            .await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(self.name).execute(connection).await.map(drop)
     }
 

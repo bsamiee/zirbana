@@ -51,7 +51,6 @@ zirbana-telemetry = { workspace = true, features = ["export", "viewer"] }
 zirbana-terminal = { workspace = true, features = ["program"] }
 
 [dev-dependencies]
-age.workspace = true
 aws-sdk-iam.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
@@ -65,6 +64,7 @@ http.workspace = true
 jsonrpsee-types.workspace = true
 microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
+object_store = { workspace = true, features = ["aws"] }
 oci-client.workspace = true
 oci-spec.workspace = true
 plist.workspace = true
@@ -81,7 +81,7 @@ schemars.workspace = true
 semver.workspace = true
 serde_path_to_error.workspace = true
 shlex.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["postgres"] }
 tempfile.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
@@ -104,11 +104,10 @@ zirbana-placement-tests.workspace = true
 zirbana-postgres.workspace = true
 zirbana-project-tests.workspace = true
 zirbana-reverse-proxy.workspace = true
-zirbana-service-manager.workspace = true
+zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
 zirbana-ssh-tests.workspace = true
 zirbana-state.workspace = true
-zirbana-telemetry = { workspace = true, features = ["prometheus"] }
 zirbana-valkey.workspace = true
 
 [lints]

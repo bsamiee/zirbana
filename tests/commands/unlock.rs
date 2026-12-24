@@ -17,17 +17,16 @@ fn unlock_refuses_an_invalid_name_before_loading_a_definition() -> io::Result<()
 }
 
 #[test]
-fn unlock_names_a_backend_without_a_bucket() -> io::Result<()> {
+fn unlock_reports_a_local_environment_without_a_claim() -> io::Result<()> {
     let root = Project::new(r#"export default { schema: "<version>", backend: "tools" };"#)?;
     let output = Process::captured(root.command().args(["state", "unlock", "production"]))?;
-    let cause = b"error: backend `tools` has no remote state bucket\n".as_slice();
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice(), output.stderr.as_slice()), (Ok(ExitCode::DataErr), b"".as_slice(), cause));
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice(), output.stderr.as_slice()), (Ok(ExitCode::Ok), b"claim on production: absent\n".as_slice(), b"".as_slice()));
     Ok(())
 }
 
 #[test]
 fn unlock_names_the_missing_configuration_for_the_declared_store() -> io::Result<()> {
-    let state = r#""s3.compatible": { bucket: "deployment-journal", endpoint: "https://storage.example", region: "us-east-1" }"#;
+    let state = r#""s3Compatible": { bucket: "deployment-journal", endpoint: "https://storage.example", region: "us-east-1" }"#;
     let root = Project::new(&format!(r#"export default {{ schema: "<version>", backend: "tools", state: {{ {state} }} }};"#))?;
     let output = Process::captured(root.command().args(["state", "unlock", "production"]).env_remove("S3_ACCESS_KEY_ID"))?;
     let cause = "error: deployment-journal needs credential `S3_ACCESS_KEY_ID` with `S3_SECRET_ACCESS_KEY`\n";

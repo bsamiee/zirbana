@@ -1,3 +1,5 @@
+#![feature(default_field_values)]
+
 mod placement;
 
 use core::net::Ipv6Addr;
@@ -57,10 +59,10 @@ const QUEUE_HOMES: &str = include_str!("../../../fixtures/definitions/queue-home
 const STOREFRONT: &str = r#"{
     "schema": "<version>", "backend": "studio",
     "apps": [
-        { "id": "app:catalog", "source": { "node": { "folder": "./apps/catalog" } }, "processes": { "http": { "port": 8188 }, "health": { "port": 8299 } } },
-        { "id": "app:storefront", "source": { "node": { "folder": "./apps/storefront" } }, "resources": {
-            "catalog": { "app": "app:catalog", "process": "http" },
-            "status": { "app": "app:catalog", "process": "health" }
+        { "id": "app:catalog", "source": { "node": { "path": "./apps/catalog" } }, "processes": { "http": { "port": 8188 }, "health": { "port": 8299 } } },
+        { "id": "app:storefront", "source": { "node": { "path": "./apps/storefront" } }, "resources": {
+            "catalog": { "process": "app:catalog/process:http" },
+            "status": { "process": "app:catalog/process:health" }
         } }
     ]
 }"#;
@@ -450,7 +452,7 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[values(TypeScr
     let refused = ran(language, &stated(PORTFOLIO, "portfolio")?, variables(&changes), language.of(FAULTY));
     let causes = match &refused {
         Err(Failure::Thrown { message }) =>
-            message.strip_prefix("app portfolio cannot read its resources: ").and_then(|message| message.strip_suffix(": start it with `zirbana exec portfolio -- <command>`")),
+            message.strip_prefix("app portfolio cannot read its resources: ").and_then(|message| message.strip_suffix(": start it with `zirbana exec app:portfolio -- <command>`")),
         _ => None,
     }
     .map(|message| message.replace("\\u002B", "+").replace(", ZIRBANA_", "\nZIRBANA_"));
@@ -737,7 +739,7 @@ fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(),
     let found = ran(Rust, &stated(PORTFOLIO, "portfolio")?, [], RECORD)?;
     let want = concat!(
         r#"app portfolio cannot read its resources: ZIRBANA_DB_HOST is not set, ZIRBANA_DB_PORT holds "0", not a port from 1 to 65535, ZIRBANA_DB_TLS holds "1", not true or false: "#,
-        "start it with `zirbana exec portfolio -- <command>`",
+        "start it with `zirbana exec app:portfolio -- <command>`",
     );
     assert_eq!(found, format!("{want}\n{want}"), "`Display` and the `Debug` a `main` prints");
     Ok(())

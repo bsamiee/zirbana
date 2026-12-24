@@ -1,8 +1,10 @@
 use core::num::NonZero;
 use core::time::Duration;
 
+use backon::{BackoffBuilder, ExponentialBuilder};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::duration::PositiveDuration;
 
@@ -20,17 +22,8 @@ pub struct RetryPolicy {
 
 impl RetryPolicy {
     pub(crate) fn backoff(&self, job: &str, attempt: NonZero<u32>) -> Duration {
-        let cap = self.cap.get().as_micros();
-        let scale = 1_u128 << (attempt.get() - 1).min(u64::BITS - 1);
-        let ceiling = self.initial.get().as_micros().saturating_mul(scale).min(cap);
-        let chosen = if self.jitter {
-            let seed = Md5::new().chain_update(job).chain_update(attempt.get().to_be_bytes());
-            let fraction = u128::from_be_bytes(seed.finalize().into()) >> u64::BITS;
-            let half = ceiling.midpoint(0);
-            (half + ((fraction * (ceiling - half)) >> u64::BITS)).max(1)
-        } else {
-            ceiling
-        };
-        Duration::from_micros(u64::try_from(chosen).unwrap_or(u64::MAX))
+        let delays = ExponentialBuilder::new().with_min_delay(self.initial.get()).with_max_delay(self.cap.get()).without_max_times();
+        let delays = if self.jitter { delays.with_jitter().with_jitter_seed(Uuid::from_bytes(Md5::digest(job).into()).as_u64_pair().0) } else { delays };
+        delays.build().nth(usize::try_from(attempt.get() - 1).unwrap_or(usize::MAX)).unwrap_or(self.cap.get())
     }
 }

@@ -32,20 +32,23 @@ export default backend('guestbook', api, production);
 
 Put the Node project in `api`, its desired schema in `api/sql` and its queries in `api/queries`. Bind `api` to a variable when another declaration needs to refer to it. Removing the production environment leaves local development available. Declaring processes replaces the implicit web process.
 
-Pass machines, instances, containers and daemons to a named environment. It runs all apps unless `apps` selects a subset. To group databases on one server, import `instance` from `zirbana` and pass `instance(postgres, 'primary', { serves: [api] })` to the environment. Each database keeps its own roles and data.
+Pass machines, instances, containers and daemons to a named environment. It runs all apps unless `apps` selects a subset. Put place rules, routes, disks, networks, overrides and backups beside them in any order. To group databases on one server, pass `instance('postgres', 'primary', { serves: [api] })` to the environment. Each database keeps its own roles and data.
 
-Local development uses app requests by default. To group local databases, import `local` and `instance` from `zirbana`, then pass `local(instance(postgres, 'development', { serves: [api] }))` to `backend` alongside `production`. Include local containers and daemons in the same `local` call.
+Local development uses app requests by default. To group local databases, pass `local(instance('postgres', 'development', { serves: [api] }))` to `backend` alongside `production`. Include local containers and daemons in the same `local` call.
 
 - Sources include Node projects locked by pnpm, Python projects locked by uv, .NET project files, Rust crates, files and existing images
 - Pass a single-process app to `place(api, { on: host })` or `route(api)`. Evaluation lists the choices when an app has more
 - Give another app `resources: { catalog: api }` to call `api` through `getCatalog().url` on the same host
 - Select one process by name with `route(api.processes.web)` in TypeScript or `route(api["processes"]["web"])` in Python
-- Use `hosted` to select a supplier and `selfHosted` or Python's `self_hosted` to select a service implementation on a machine
+- Use `hosted` to select a supplier and `selfHosted: ['redis']` or Python's `self_hosted=("redis",)` to select a service implementation on a machine
+- Rename a declaration with `aliases`, and keep recorded data after its declaration is gone with `protect`
+- State a native ID as `existing` to read an object, or as `adopt` to manage it. `override` states one for an app request
+- Keep state in `state: cloudflare.r2('studio-state')` and archives in `backups(aws.s3('archives'))`, or [another store](design/definition.md)
 - Standalone containers and daemons can run without an app. A daemon remains installed when a development session ends
 - Pass strings for plain settings and `secret()` for runtime secrets. Build variables refer to plain settings by key
 - Build a [document](../crates/definition/project/project.rs) in Rust. Use [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/) from .NET
 
-Builder descriptions mark choices whose provisioning is unavailable. `zirbana plan` names them, and `apply` changes nothing while one remains.
+`zirbana plan` names each choice whose provisioning is unavailable, and `apply` changes nothing while one remains.
 
 | [INDEX] | [CHOICE]                             | [DEPLOYMENT]                                                                   |
 | :-----: | :----------------------------------- | :----------------------------------------------------------------------------- |
@@ -53,8 +56,14 @@ Builder descriptions mark choices whose provisioning is unavailable. `zirbana pl
 |  [02]   | `doppler.project` as `hosted`        | Runtime secrets                                                                |
 |  [03]   | Other `hosted` databases and buckets | Unavailable                                                                    |
 |  [04]   | `identity()`                         | Unavailable                                                                    |
-|  [05]   | `rustfs()`                           | Unavailable, machines use SeaweedFS                                            |
+|  [05]   | `rustfs` as `selfHosted`             | Unavailable, machines use SeaweedFS                                            |
 |  [06]   | `scheduling` set to `cluster`        | Unavailable                                                                    |
+|  [07]   | `aliases` and `protect`              | Unavailable                                                                    |
+|  [08]   | `adopt`                              | Machines, disks, snapshots, addresses, networks, subnets and NAT gateways      |
+|  [09]   | `existing`                           | Machines, Route 53 zones and Google Cloud zones                                |
+|  [10]   | `volume` and `registry`              | Unavailable                                                                    |
+|  [11]   | `google.storage`, `azure.blob`       | Unavailable for state and backups                                              |
+|  [12]   | `postgresStore`                      | Unavailable                                                                    |
 
 ## [02]-[APP_ACCESS]
 
@@ -98,7 +107,7 @@ import { fixtures } from './zirbana/resources.ts';
 await using db = await fixture(fixtures.db);
 ```
 
-In Python, import `fixtures` from the generated app package and run from the project root. Set `engine=Engine(directory=project_root)` to run from elsewhere. Pass `instance="own"` for a dedicated server. Raw `postgres()` requests are unsupported in Python.
+In Python, import `fixtures` from the generated app package and run from the project root. Set `engine=Engine(directory=project_root)` to run from elsewhere. Pass `instance="own"` for a dedicated server. Pass `postgres(extensions=["pg_trgm"])` in place of a generated fixture for a database without an app.
 
 ```python
 import psycopg
@@ -128,7 +137,7 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 
 For a named environment with published app images (`image(...)`), existing SSH hosts and PostgreSQL on Docker or DigitalOcean, save the plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists what saved plans exclude. The guestbook above builds from local source, so deploy it with `zirbana apply production`.
 
-Rollback and removal have separate plans. A rollback restores a release. Data recovery is a separate operation.
+Rollback and removal have separate plans, which `apply --plan` also runs. A rollback restores a release. Data recovery is a separate operation.
 
 ## [04]-[TARGET_CONTRACT]
 

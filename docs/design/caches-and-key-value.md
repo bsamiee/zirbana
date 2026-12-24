@@ -2,13 +2,13 @@
 
 `cache()` requests disposable storage with an eviction policy. `kv()` requests durable storage. Both use the Redis protocol.
 
-[Valkey package](../../crates/databases/valkey/README.md) operations run a server, administer ACLs, rotate passwords, copy a live dataset and read statistics. Deployment runs self-hosted Valkey or Redis with distinct cache and key-value settings. Hosted suppliers, replication and live moves follow the target contract below.
+[Valkey package](../../crates/databases/valkey/README.md) operations run a server, reconcile its users and their passwords, copy a live dataset and read statistics. Deployment runs self-hosted Valkey or Redis with distinct cache and key-value settings. Hosted suppliers, replication and live moves follow the target contract below.
 
 ## [01]-[REQUESTS]
 
 Omitting a service gives each request its own server. An explicit service can share one server among requests of the same kind. A cache and a durable request use separate servers because eviction and persistence apply server-wide. Plans show shared memory limits, latency and failure domains within each namespace arrangement.
 
-Apps read `ZIRBANA_<KEY>_URL` and `ZIRBANA_<KEY>_PREFIX`. Open a native client with the URL and prepend the entire supplied prefix to each key and channel. A shared server assigns each app a user scoped to its commands, keys and channels. A supplier with one unrestricted credential per server needs separate instances for independent requests. Expiring tokens require client refresh or a gateway. [Valkey ACLs](https://valkey.io/topics/acl/)
+Apps read `ZIRBANA_<KEY>_URL` and `ZIRBANA_<KEY>_PREFIX`. Open a native client with the URL and prepend the entire supplied prefix to each key and channel. A shared server assigns each app a user scoped to its keys and channels, without the commands that read or write data and name no key. A supplier with one unrestricted credential per server needs separate instances for independent requests. Expiring tokens require client refresh or a gateway. [Valkey ACLs](https://valkey.io/topics/acl/)
 
 ## [02]-[SUPPLIERS_AND_LIMITS]
 

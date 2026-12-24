@@ -1,18 +1,19 @@
 use core::fmt;
 use std::collections::BTreeSet;
 use std::io;
+use std::path::Path;
 
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
-use zirbana::environment::{BackupPolicy, Environment};
+use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::provider::ExistingBucket;
-use zirbana::reference::{Id, Kind, Owner};
+use zirbana::provider::Store;
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_backup::{ArchiveFormat, Repository, RepositoryError, Subject};
 use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
@@ -20,20 +21,20 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
 use zirbana_postgres::backup::{Snapshot, VerifiedRestore};
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use crate::accounts::{Accounts, Secrets};
 use crate::development::guest;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
+use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
 use crate::machines::connections::Connections;
 use crate::ownership::{checkout, project};
 use crate::plan::Target;
-use crate::record::Deployed;
 use crate::remote::environment_store;
 use crate::requests::ArchiveId;
 use crate::services::ServiceTarget;
+use crate::state::{Claim, local};
 use crate::{DeploymentError, DriverError, inventory, remote};
 
 pub(super) mod postgres;
@@ -67,7 +68,7 @@ pub struct Coverage {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[display("{resource} on {instance} ({reason})")]
 pub struct Exclusion {
-    pub resource: Owner,
+    pub resource: Address,
     pub instance: Name,
     pub reason: ExclusionReason,
 }
@@ -187,6 +188,7 @@ impl fmt::Display for Recovery {
 }
 
 struct ArchiveSource<'source> {
+    home: &'source Path,
     project: &'source zirbana_docker::Project,
     environment: &'source Environment,
     held: &'source Secrets,
@@ -217,14 +219,14 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
             Ok::<_, DeploymentError>((requested, held, native, store, storage))
         })
         .await?;
-    let holder = host.claimant(format_args!("backup create {environment}"))?;
-    let mut claim = store.open(environment, &holder).await?;
+    let holder = host.claimant(format_args!("backup create {environment}"));
+    let claim = store.open(environment, &holder).await?;
     let result = run
         .bounded(async || {
             let accounts = Accounts::new(&held.names, native);
             let project = project(&document.backend, environment);
-            let archive = ArchiveSource { project: &project, environment: named, held: &held, accounts: &accounts, storage: &storage };
-            Box::pin(saved(requested, &storage, named.backup_policy, async |database| Box::pin(archive.save(database, &mut claim)).await)).await
+            let archive = ArchiveSource { home: &host.home, project: &project, environment: named, held: &held, accounts: &accounts, storage: &storage };
+            Box::pin(saved(requested, &storage, named.backup.as_ref().and_then(|backups| backups.schedule), async |database| Box::pin(archive.save(database, &claim)).await)).await
         })
         .await;
     crate::host::released(claim, result).await
@@ -233,7 +235,7 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
 async fn saved(
     Coverage { databases, excluded }: Coverage,
     storage: &Repository<Snapshot>,
-    policy: Option<BackupPolicy>,
+    schedule: Option<BackupSchedule>,
     mut save: impl AsyncFnMut(&Database) -> Result<zirbana_backup::Archive, DeploymentError>,
 ) -> Result<Backups, DeploymentError> {
     let bound = processors()?;
@@ -241,7 +243,7 @@ async fn saved(
     for database in databases {
         let failure = match save(&database).await {
             Ok(saved) => {
-                let expired = futures::future::OptionFuture::from(policy.map(|policy| storage.retain(&saved.subject, policy.keep, bound))).await.transpose();
+                let expired = futures::future::OptionFuture::from(schedule.map(|schedule| storage.retain(&saved.subject, schedule.keep, bound))).await.transpose();
                 report.archives.extend(Archive::new(saved));
                 expired.err().map(DeploymentError::from)
             }
@@ -280,7 +282,7 @@ pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host
             ArchiveId::Latest => storage.list(Some(&subject)).await?.first().map(|latest| latest.id).ok_or_else(|| BackupError::NoArchive(database.clone()))?,
         };
         let destination = match declared {
-            None => itertools::Either::Left(guest::connect(EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?),
+            None => itertools::Either::Left(guest::reached(EngineHome::User(&host.home)).await?),
             Some(declared) => itertools::Either::Right(declared),
         };
         let file = NamedTempFile::new()?;
@@ -295,7 +297,7 @@ pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host
                 Docker::connect(zirbana_docker::Host::from(&connection))?
             }
         };
-        let restored = postgres::restore(&docker, &metadata, &file, held.docker_auth_config.as_ref().or(host.auth_config.as_ref())).await?;
+        let restored = Box::pin(postgres::restore(&docker, &metadata, &file, host.registries(held.docker_auth_config.as_ref()))).await?;
         Ok(Recovery { instance: database.instance.clone(), snapshot: metadata, archive: Some(id), machine: machine.cloned(), restored })
     })
     .await
@@ -304,7 +306,7 @@ pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host
 // --- [ARCHIVE_SOURCE]
 
 impl ArchiveSource<'_> {
-    async fn save(&self, database: &Database, claim: &mut Claim<'_, Deployed>) -> Result<zirbana_backup::Archive, DeploymentError> {
+    async fn save(&self, database: &Database, claim: &Claim) -> Result<zirbana_backup::Archive, DeploymentError> {
         let subject = database.subject();
         let target = OperationTarget::Backup { instance: database.instance.clone(), database: database.name.clone() };
         let pending = claim.state().journal().unsettled_for(&target, OperationAction::Backup).map(|(id, operation)| (id.clone(), operation.request()));
@@ -324,10 +326,11 @@ impl ArchiveSource<'_> {
                     }
                     None => None,
                 };
-                let connections = Connections::new(self.project, self.environment, self.accounts, &self.held.names);
-                let connection = remote::server::observe(&connections, declared, claim.state()).await?.connected(&machine)?;
+                let connections = Connections::new(self.home, self.project, self.environment, self.accounts, &self.held.names);
+                let connection = remote::server::observe(&connections, declared, &claim.state()).await?.connected(&machine)?;
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
-                let stored = claim.state().contents.record.stored(&database.instance)?;
+                let state = claim.state();
+                let stored = state.contents.record.stored(&database.instance)?;
                 let service = ServiceTarget { docker: &docker, project: self.project, stored, bound: processors()? };
                 let (captured, file) = Box::pin(postgres::capture(service, &database.name)).await?;
                 postgres::portable(&captured)?;
@@ -387,11 +390,11 @@ async fn inputs(document: &Document, named: &Environment, host: &Host) -> (Secre
 }
 
 async fn storage(document: &Document, named: &Environment, accounts: &Accounts) -> Result<Repository<Snapshot>, DeploymentError> {
-    let bucket = named.backup.as_ref().ok_or_else(|| BackupError::NoBucket(named.id.name().clone()))?;
-    repository((&document.backend, named.id.name()), bucket, accounts).await
+    let backups = named.backup.as_ref().ok_or_else(|| BackupError::NoBucket(named.id.name().clone()))?;
+    repository((&document.backend, named.id.name()), &backups.store, accounts).await
 }
 
-async fn repository((backend, environment): (&Name, &Name), bucket: &ExistingBucket, accounts: &Accounts) -> Result<Repository<Snapshot>, DeploymentError> {
+async fn repository((backend, environment): (&Name, &Name), bucket: &Store, accounts: &Accounts) -> Result<Repository<Snapshot>, DeploymentError> {
     Ok(Repository::new(accounts.bucket_storage(bucket).await?, bucket.name().to_owned(), format!("{backend}/{environment}/backups/"), FORMAT))
 }
 
@@ -401,16 +404,16 @@ fn unrecorded(database: &Database) -> DriverError { DriverError::from(PlanError:
 
 // --- [RECOVERY]
 
-pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: &Host, request: &str) -> Result<Recovery, DeploymentError> {
+pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: &Host, request: &Address) -> Result<Recovery, DeploymentError> {
     run.bounded(async || {
         let home = EngineHome::User(&host.home);
-        let (docker, project, database, record, auth, machine) = match target.environment(document)? {
+        let (docker, project, database, record, credentials, machine) = match target.environment(document)? {
             None => {
                 let resources = crate::plan::local_resources(document)?;
                 let database = selected(document, &resources.instances, request)?;
                 let project = checkout(&document.backend, &host.root);
-                let record = zirbana_state::file::read(&host.records(&project), &document.backend).await?;
-                (guest::connect(home).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?, project, database, record, host.auth_config.clone(), None)
+                let record = local(host, &project, &document.backend).await?.contents.record;
+                (guest::reached(home).await?, project, database, record, host.registries(None), None)
             }
             Some(named) => {
                 let placement = placement(document, named)?;
@@ -418,30 +421,29 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 let (held, native) = inventory::access_inputs(document, named, host).await;
                 let accounts = Accounts::new(&held.names, native);
                 let store = environment_store(document, host, &held).await?;
-                let state = store.read::<Deployed>(named.id.name()).await?;
+                let state = store.read(named.id.name()).await?;
                 let machine = state.contents.volumes.get(&database.instance).ok_or_else(|| unrecorded(&database))?;
                 state.contents.record.stored(&database.instance)?;
                 let declared = named.machines.iter().find(|item| item.id.name() == machine).ok_or_else(|| unreached(machine))?;
                 let project = project(&document.backend, named.id.name());
-                let connection = remote::server::observe(&Connections::new(&project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
-                let auth = held.docker_auth_config.or_else(|| host.auth_config.clone());
-                (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, auth, Some(machine.clone()))
+                let connection = remote::server::observe(&Connections::new(&host.home, &project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
+                let credentials = host.registries(held.docker_auth_config.as_ref());
+                (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, credentials, Some(machine.clone()))
             }
         };
         let service = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: processors()? };
         let (captured, file) = Box::pin(postgres::capture(service, &database.name)).await?;
-        let restored = postgres::restore(&docker, &captured, &file, auth.as_ref()).await?;
+        let restored = Box::pin(postgres::restore(&docker, &captured, &file, credentials)).await?;
         Ok(Recovery { instance: database.instance, snapshot: captured, archive: None, machine, restored })
     })
     .await
 }
 
-fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>], subject: &str) -> Result<Database, DeploymentError> {
-    let missing = || DeploymentError::Destination { name: subject.to_owned(), reason: "choose a deployed PostgreSQL resource by app and key".to_owned() };
-    let (app, key) = subject.split_once('.').ok_or_else(missing)?;
-    let app = document.apps.iter().find(|declared| declared.id.name().as_ref() == app).ok_or_else(missing)?;
-    let key = key.parse().map_err(|_| missing())?;
-    match Bindings::new(instances).get(app, &key).map_err(DriverError::from)?.ok_or_else(missing)? {
+fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>], request: &Address) -> Result<Database, DeploymentError> {
+    let missing = || DeploymentError::Destination { name: request.to_string(), reason: "choose a deployed PostgreSQL resource of an app".to_owned() };
+    let [Segment::App(app), Segment::Database(key)] = request.segments() else { return Err(missing()) };
+    let app = document.apps.iter().find(|declared| declared.id.name() == app).ok_or_else(missing)?;
+    match Bindings::new(instances).get(app, key).map_err(DriverError::from)?.ok_or_else(missing)? {
         Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) =>
             database(binding.instance, binding.share).ok_or_else(|| BackupError::Database(Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() }).into()),
         _ => Err(missing()),

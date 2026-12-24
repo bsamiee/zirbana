@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
 use futures::TryStreamExt;
 use hmac_sha256::Hash;
-use oci_spec::image::Digest;
 use serde::{Deserialize, Serialize};
 use tokio_util::io::ReaderStream;
 use zirbana::app::source::Source;
@@ -15,17 +14,18 @@ use zirbana::reference::ProcessReference;
 use zirbana_docker::Project;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::POOLER;
-use zirbana_state::environment::{Snapshot, StateBasis, digest};
-use zirbana_state::journal::{NativeReceipt, OperationOutcome, OperationTarget};
+use zirbana_placement::services::ServicePlacement;
+use zirbana_state::records::Fingerprint;
 
 use super::{Deployment, Proposal, Review, environment, observe};
 use crate::application::container::process_name;
 use crate::host::{Host, Run, processors};
-use crate::inventory::ssh::{Docker, current};
+use crate::inventory::ssh::current;
+use crate::journal::{NativeReceipt, OperationOutcome, OperationTarget};
 use crate::ownership::{project, unit};
-use crate::record::Deployed;
-use crate::report::{Plan, Schema};
+use crate::report::{Plan, Process, Schema, Supplier};
 use crate::rollout::Applied;
+use crate::state::Snapshot;
 use crate::{DeploymentError, hosted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -36,8 +36,8 @@ pub struct Executable {
     backend: Name,
     environment: Name,
     engine: String,
-    definition: Digest,
-    basis: StateBasis,
+    definition: Fingerprint,
+    basis: Fingerprint,
     machines: BTreeMap<Name, Machine>,
     managed: BTreeMap<Name, hosted::Change>,
     schemas: Vec<Schema>,
@@ -74,13 +74,13 @@ struct Application {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Executable {
-    pub(super) async fn capture(deployment: &Deployment<'_>, plan: &Plan, state: &Snapshot<Deployed>) -> Result<Option<Self>, DeploymentError> {
-        let Deployment { document, named, host, images, placement, schemas, input, basis, .. } = deployment;
+    pub(super) async fn capture(deployment: &Deployment<'_>, plan: &Plan, state: &Snapshot) -> Result<Option<Self>, DeploymentError> {
+        let Deployment { document, named, host, images, placement, input, basis, .. } = deployment;
         let Some(inventory) = plan.inventory() else { return Ok(None) };
         if input.is_some()
             || document.network.is_some()
             || !named.networks.is_empty()
-            || !named.machine_assets.0.is_empty()
+            || named.assets().next().is_some()
             || !named.retire_machines.is_empty()
             || named.machines.iter().any(|machine| !matches!(machine.capacity, Capacity::Ssh(_)))
             || placement.resources.instances.iter().flat_map(|instance| &instance.shares).any(|share| share.kind.messages().next().is_some())
@@ -91,7 +91,7 @@ impl Executable {
             || !plan.containers.is_empty()
             || !plan.daemons.is_empty()
             || named.backup.is_some()
-            || plan.instances.iter().any(|service| service.r#move.is_some() || service.engine.is_some_and(|engine| engine != ServiceEngine::Postgres))
+            || plan.instances.values().any(|service| service.instance.placed.engine().is_some_and(|engine| engine != ServiceEngine::Postgres))
         {
             return Ok(None);
         }
@@ -101,8 +101,8 @@ impl Executable {
             .iter()
             .map(|(name, machine)| {
                 let observation = machine.host.as_ref()?;
-                let Docker::Available { id: Some(engine), .. } = &observation.docker else { return None };
-                let observed = observation.containers.as_ref()?;
+                let engine = observation.engine()?.to_owned();
+                let observed = observation.containers()?;
                 let units = machine
                     .services
                     .keys()
@@ -113,10 +113,10 @@ impl Executable {
                         Some((unit, id))
                     })
                     .collect::<Option<_>>()?;
-                let containers = observed.iter().filter(|(_, container)| container.application).map(|(unit, container)| (unit.clone(), container.id.clone())).collect();
+                let containers = observed.iter().filter(|(_, container)| container.process.is_some()).map(|(unit, container)| (unit.clone(), container.id.clone())).collect();
                 let services = machine.services.iter().map(|(id, service)| (id.clone(), Service { image: service.image.clone(), volume: service.volume.clone(), created: service.created })).collect();
                 let key = deployment.machines.get(name)?.host_key().to_openssh().ok()?;
-                Some((name.clone(), Machine { host: key, engine: engine.clone(), containers, services, units }))
+                Some((name.clone(), Machine { host: key, engine, containers, services, units }))
             })
             .collect::<Option<BTreeMap<_, _>>>();
         let Some(machines) = machines else { return Ok(None) };
@@ -127,29 +127,29 @@ impl Executable {
             .map(|(app, report)| {
                 let Source::Image(source) = &app.source else { return None };
                 let image = images.get(source.reference())?.reference.clone();
-                let connections = report.resources.iter().filter_map(|(key, need)| Some((key.clone(), need.instance.clone()?))).collect();
-                let dependencies = report.resources.iter().filter_map(|(key, need)| Some((key.clone(), need.process.clone()?))).collect();
-                let processes = report.processes.iter().map(|(id, process)| (id.clone(), process.on.clone())).collect();
-                Some((app.id.name().clone(), Application { image, connections, dependencies, processes }))
+                let connections = report.resources.iter().filter_map(|(key, need)| if let Supplier::Service { instance, .. } = &need.supplier { Some((key.clone(), instance.clone())) } else { None });
+                let dependencies = report.resources.iter().filter_map(|(key, need)| if let Supplier::Process { process } = &need.supplier { Some((key.clone(), process.clone())) } else { None });
+                let on = |process: &Process| process.run.on.iter().map(|(machine, &copies)| (machine.name().clone(), copies)).collect();
+                let processes = report.processes.iter().map(|(id, process)| (id.clone(), on(process))).collect();
+                Some((app.id.name().clone(), Application { image, connections: connections.collect(), dependencies: dependencies.collect(), processes }))
             })
             .collect::<Option<BTreeMap<_, _>>>();
         let Some(applications) = applications else { return Ok(None) };
-        let schemas = schemas.digests().map(|(instance, owner, digest)| Schema { instance: instance.clone(), owner: owner.clone(), digest }).collect();
         Ok(Some(Self {
             backend: plan.backend.clone(),
             environment: plan.environment.clone(),
             engine: engine(host).await?,
-            definition: digest(document)?,
+            definition: Fingerprint::of(document)?,
             basis: *basis,
             machines,
             managed: inventory.managed.clone(),
-            schemas,
+            schemas: plan.schemas().to_vec(),
             applications,
         }))
     }
 
     pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>) -> Result<Applied, DeploymentError> {
-        if self.backend != document.backend || self.definition != digest(document)? {
+        if self.backend != document.backend || self.definition != Fingerprint::of(document)? {
             return Err(self.stale("the backend definition changed"));
         }
         let named = environment(document, &self.environment)?;
@@ -186,10 +186,10 @@ impl Executable {
         Ok(running)
     }
 
-    pub(super) fn compare(&self, plan: &Plan, state: &Snapshot<Deployed>) -> Result<Digest, DeploymentError> {
+    pub(super) fn compare(&self, plan: &Plan, state: &Snapshot) -> Result<Fingerprint, DeploymentError> {
         let current = plan.executable.as_deref().ok_or_else(|| self.stale("the observed deployment cannot be saved"))?;
-        let identity = digest(self)?;
-        let resuming = state.execution() == Some(&identity);
+        let identity = Fingerprint::of(self)?;
+        let resuming = state.execution == Some(identity);
         if self.engine != current.engine {
             return Err(self.stale("the engine version changed"));
         }
@@ -221,10 +221,8 @@ impl Executable {
                     return Err(self.stale(format_args!("the image or data volume of {id} on {name} changed")));
                 }
             }
-            let observed = plan
-                .inventory()
-                .and_then(|inventory| inventory.machines.get(name)?.host.as_ref()?.containers.as_ref())
-                .ok_or_else(|| self.stale(format_args!("containers on {name} are unobserved")))?;
+            let observed =
+                plan.inventory().and_then(|inventory| inventory.machines.get(name)?.host.as_ref()?.containers()).ok_or_else(|| self.stale(format_args!("containers on {name} are unobserved")))?;
             if !resuming && reviewed.units != live.units {
                 return Err(self.stale(format_args!("the service containers on {name} changed")));
             }

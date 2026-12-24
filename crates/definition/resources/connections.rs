@@ -96,7 +96,7 @@ impl fmt::Display for Unset {
         let Self { app, faults } = self;
         write!(formatter, "app {app} cannot read its resources: ")?;
         faults.iter().enumerate().try_for_each(|(index, fault)| write!(formatter, "{}{fault}", if index == 0 { "" } else { ", " }))?;
-        write!(formatter, ": start it with `zirbana exec {app} -- <command>`")
+        write!(formatter, ": start it with `zirbana exec app:{app} -- <command>`")
     }
 }
 
@@ -131,6 +131,10 @@ impl Value for String {
 
 impl Value for NonZero<u16> {
     fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.parsed(name, "a port from 1 to 65535", |text| text.parse().ok().filter(|port: &Self| port.to_string() == text)) }
+}
+
+impl Value for i64 {
+    fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.parsed(name, "a whole number", |text| text.parse().ok()) }
 }
 
 impl Value for bool {

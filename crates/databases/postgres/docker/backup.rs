@@ -4,14 +4,13 @@ use bollard::query_parameters::InspectImageOptions;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sqlx::types::Json;
 use sqlx::Connection;
+use sqlx::types::Json;
 use tokio::io::{AsyncRead, AsyncWrite};
-use zirbana_docker::containers::files::File;
 use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, DockerError};
 
-use super::containers::{SETTINGS_FILE, USER};
+use super::containers::{SETTINGS_FILE, upload};
 use super::helpers::{Disposable, Helper, Session, WORKING_DIRECTORY, draw, with_disposable};
 use super::{Container, FILE_LIMIT};
 use crate::backup::{Inventory, Snapshot, VerifiedRestore};
@@ -55,7 +54,8 @@ impl Server<'_> {
         let captured = self.endpoints.opened((self.endpoints.server, options), (self.endpoints.administrator, database), async |connection| {
             let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
             let held = sqlx::query_scalar::<_, Json<Held>>(
-                "SELECT jsonb_build_object('identity', pg_export_snapshot(), 'captured', transaction_timestamp(), 'system', (pg_control_system()).system_identifier, 'bytes', pg_database_size(current_database()))",
+                "SELECT jsonb_build_object('identity', pg_export_snapshot(), 'captured', transaction_timestamp(),
+                    'system', (pg_control_system()).system_identifier, 'bytes', pg_database_size(current_database()))",
             );
             let Json(Held { identity, captured, system, bytes }) = held.fetch_one(&mut *transaction).await?;
             let settings = SETTINGS_FILE.stated(&mut transaction).await?;
@@ -66,7 +66,7 @@ impl Server<'_> {
                 session.run("mkdir", &["-m", "700", DIRECTORY], None).await?;
                 let manifest = Manifest { bytes, replica, inventory: session.inventory(&format!("SET TRANSACTION SNAPSHOT '{identity}';")).await? };
                 let content = serde_json::to_vec(&manifest).map_err(std::io::Error::from)?;
-                docker.put_files(helper.id, "/", [File { path: MANIFEST, uid: USER, gid: USER, content: &content, .. }]).await?;
+                docker.upload(helper.id, &[upload(MANIFEST, content)]).await?;
                 let jobs = format!("--jobs={}", self.concurrency);
                 session.run("pg_dump", &["--format=directory", &jobs, "--compress=zstd", "--statistics", "--snapshot", &identity, "--file", DATA], None).await?;
                 Ok(docker.download_archive(helper.id, &format!("{WORKING_DIRECTORY}/{DIRECTORY}"), archive).await?)
@@ -123,7 +123,8 @@ impl Server<'_> {
             Ok(held.bind([recovered, serving, retained]).bind(serving).fetch_one(connection).await?.0)
         });
         let Held { databases, followers } = observed.await?;
-        (databases == BTreeSet::from([recovered, serving].map(str::to_owned))).ok_or_else(|| refused(format!("needs `{recovered}` to exist and `{retained}` to be free, where the server holds {}", databases.iter().format(", "))))?;
+        (databases == BTreeSet::from([recovered, serving].map(str::to_owned)))
+            .ok_or_else(|| refused(format!("needs `{recovered}` to exist and `{retained}` to be free, where the server holds {}", databases.iter().format(", "))))?;
         followers.is_empty().ok_or_else(|| refused(format!("still has {}, which would follow the retired database", followers.iter().format(", "))))?;
         let rename = "SELECT format('ALTER DATABASE %1$I RENAME TO %2$I; ALTER DATABASE %3$I RENAME TO %1$I', $1::text, $2::text, $3::text)";
         let exchanged = self.endpoints.with_session(maintenance, async |connection| Ok(execute_formatted(connection, sqlx::query_scalar(rename).bind(serving).bind(retained).bind(recovered)).await?));
@@ -177,7 +178,8 @@ impl Manifest {
         (provisional.len() <= 63).ok_or_else(|| refused("needs a shorter name".to_owned()))?;
         let held = sqlx::query_scalar::<_, Json<Held>>(
             "SELECT jsonb_build_object('is_locked', pg_try_advisory_lock(hashtextextended($1, 0)), 'databases', ARRAY(SELECT datname FROM pg_database WHERE datname IN ($1, $2)),
-                'roles', (SELECT coalesce(jsonb_object_agg(rolname, shobj_description(oid, 'pg_authid')), '{}') FROM pg_roles WHERE rolname = ANY($3)), 'wal', pg_size_bytes(current_setting('max_wal_size')))",
+                'roles', (SELECT coalesce(jsonb_object_agg(rolname, shobj_description(oid, 'pg_authid')), '{}') FROM pg_roles WHERE rolname = ANY($3)),
+                'wal', pg_size_bytes(current_setting('max_wal_size')))",
         );
         let Json(Held { is_locked, databases, roles, wal }) = held.bind(provisional).bind(target).bind(self.replica.roles.keys().collect::<Vec<_>>()).fetch_one(&mut *connection).await?;
         let foreign = roles.iter().filter(|(name, comment)| self.replica.roles.get(*name).is_some_and(|role| role.comment != **comment)).map(|(name, _)| name).join(", ");

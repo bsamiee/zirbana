@@ -3,9 +3,7 @@ use std::collections::BTreeMap;
 use std::error::Report;
 use std::io;
 
-use futures::future::{OptionFuture, join_all};
-use futures::{StreamExt, stream};
-use itertools::Itertools;
+use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use opentelemetry::trace::{SpanId, TraceId};
 use opentelemetry::{Array, KeyValue};
@@ -18,52 +16,39 @@ use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
 use serde::Serialize;
-use serde_with::serde_as;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
-use zirbana_telemetry::export::{Delivery, DeliveryError};
+use zirbana_state::records::Revision;
 use zirbana_telemetry::signals::{resource_logs, resource_spans, unix_nanos};
-use zirbana_telemetry::storage::{StoreError, WriteResult};
-use zirbana_telemetry::{Batch, OtlpExporter, Signal, TelemetryStore};
+use zirbana_telemetry::storage::Export;
+use zirbana_telemetry::{Batch, Signal, TelemetryStore};
 
 use super::Failure;
 use crate::DeploymentError;
 use crate::host::Host;
 use crate::inventory::access_inputs;
+use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::plan::Target;
-use crate::record::Deployed;
 use crate::remote::environment_store;
-use crate::report::outcomes::Outcome;
 
 #[derive(Debug, Serialize)]
 pub struct Import<'document> {
     pub environment: &'document Name,
     pub releases: Vec<Deployment>,
+    pub exported: Option<Export>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Deployment {
     pub revision: Revision,
-    pub signals: Vec<DeliveryReport>,
+    pub signals: Vec<StoredSignal>,
 }
 
-#[serde_as]
 #[derive(Debug, Serialize)]
-pub struct DeliveryReport {
+pub struct StoredSignal {
     pub signal: Signal,
-    #[serde_as(serialize_as = "Outcome")]
-    pub retained: Result<WriteResult, StoreError>,
-    #[serde_as(serialize_as = "Option<Outcome>")]
-    pub exported: Option<Result<Delivery, DeliveryError>>,
-}
-
-impl Import<'_> {
-    #[must_use]
-    pub fn partial(&self) -> bool {
-        self.releases.iter().flat_map(|release| &release.signals).any(|signal| signal.retained.is_err() || matches!(signal.exported, Some(Err(_) | Ok(Delivery::Rejected { .. }))))
-    }
+    pub sequence: Option<i64>,
 }
 
 impl fmt::Display for Import<'_> {
@@ -71,52 +56,40 @@ impl fmt::Display for Import<'_> {
         writeln!(out, "{} · {} releases", self.environment, self.releases.len())?;
         self.releases.iter().try_for_each(|release| {
             writeln!(out, "  {} · {}", release.revision.at, release.revision.id)?;
-            release.signals.iter().try_for_each(|delivery| {
-                write!(out, "    {} · ", delivery.signal)?;
-                match &delivery.retained {
-                    Ok(WriteResult { sequence: Some(sequence), evicted }) => write!(out, "stored as {sequence} · {evicted} expired"),
-                    Ok(WriteResult { sequence: None, evicted }) => write!(out, "already stored · {evicted} expired"),
-                    Err(error) => write!(out, "storage failed · {}", Report::new(error)),
-                }?;
-                match &delivery.exported {
-                    Some(Ok(Delivery::Accepted { warning })) => {
-                        write!(out, " · receiver accepted")?;
-                        warning.iter().try_for_each(|warning| write!(out, " · {warning}"))?;
-                    }
-                    Some(Ok(Delivery::Rejected { records, reason })) => write!(out, " · receiver rejected {records} records · {reason}")?,
-                    Some(Err(error)) => write!(out, " · export failed · {}", Report::new(error))?,
-                    None => (),
+            release.signals.iter().try_for_each(|StoredSignal { signal, sequence }| {
+                write!(out, "    {signal} · ")?;
+                match sequence {
+                    Some(sequence) => writeln!(out, "stored as {sequence}"),
+                    None => writeln!(out, "already stored"),
                 }
-                writeln!(out)
             })
+        })?;
+        self.exported.iter().try_for_each(|Export { accepted, pending, refused, failures, .. }| {
+            writeln!(out, "Collector accepted {accepted} batches and refused {}, with {pending} pending", refused.len())?;
+            refused.iter().try_for_each(|batch| writeln!(out, "  {} batch {} refused · {}", batch.signal, batch.sequence, batch.reason))?;
+            failures.iter().try_for_each(|failure| writeln!(out, "  {} waiting · {}", failure.signal, Report::new(&failure.error)))
         })
     }
 }
 
-pub async fn import<'document>(store: &TelemetryStore, exporter: Option<&OtlpExporter>, document: &'document Document, target: &Target, host: &Host) -> Result<Import<'document>, DeploymentError> {
+pub async fn import<'document>(store: &TelemetryStore, destination: Option<&str>, document: &'document Document, target: &Target, host: &Host) -> Result<Import<'document>, DeploymentError> {
     let environment = target.environment(document)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, Failure::Environment))?;
     let (held, _) = access_inputs(document, environment, host).await;
     let storage = environment_store(document, host, &held).await?;
     let environment = environment.id.name();
-    let state = storage.read::<Deployed>(environment).await?;
+    let state = storage.read(environment).await?;
     let at = Timestamp::now();
-    let releases = stream::iter(state.journal().releases().sorted_unstable_by_key(|(revision, _)| (revision.at, revision.id)))
-        .then(async |(revision, operations)| {
-            let signals = signals(&document.backend, environment, revision, operations).into_iter().filter(|batch| !batch.is_empty());
-            let signals = join_all(signals.map(async |batch| {
-                let deliver = OptionFuture::from(exporter.map(|exporter| exporter.send(&batch)));
-                let (retained, delivered) = tokio::join!(store.record(&batch, at, Some(revision.id)), deliver);
-                DeliveryReport { signal: batch.signal(), retained, exported: delivered }
-            }))
-            .await;
-            Deployment { revision, signals }
-        })
-        .collect()
-        .await;
-    Ok(Import { environment, releases })
+    let releases = stream::iter(state.journal().revisions()).then(async |(revision, operations)| {
+        let signals = stream::iter(signals(&document.backend, environment, revision, &operations)).then(async |batch| {
+            let sequence = store.record(&batch, at, Some(revision.id), destination.as_slice()).await?;
+            Ok::<_, Failure>(StoredSignal { signal: batch.signal(), sequence })
+        });
+        Ok::<_, Failure>(Deployment { revision, signals: signals.try_collect().await? })
+    });
+    Ok(Import { environment, releases: releases.try_collect().await?, exported: None })
 }
 
-fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &[(OperationId, Operation)]) -> [Batch; 2] {
+fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &[(&OperationId, &Operation)]) -> [Batch; 2] {
     let root = operations.iter().find(|(id, _)| matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Apply | OperationAction::Rollback))).map(|(_, root)| root.request());
     let trace = TraceId::from_bytes(*revision.id.as_bytes());
     let correlation = if trace == TraceId::INVALID { Vec::new() } else { trace.to_bytes().to_vec() };
@@ -137,13 +110,14 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
             Some(
                 match receipt {
                     NativeReceipt::ProviderOperation { locator, .. } => locator.clone(),
-                    NativeReceipt::Artifact { digest } | NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
+                    NativeReceipt::Artifact { digest } => digest.to_string(),
+                    NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
                     NativeReceipt::Machine { identity }
                     | NativeReceipt::ProviderAllocation { identity, .. }
                     | NativeReceipt::Process { id: identity, .. }
                     | NativeReceipt::Task { container: identity, .. }
                     | NativeReceipt::Backup { key: identity } => identity.clone(),
-                    NativeReceipt::Preview { commit, .. } | NativeReceipt::ReleaseSource(zirbana_state::journal::ReleaseSource { commit, .. }) => commit.to_string(),
+                    NativeReceipt::Preview { commit, .. } | NativeReceipt::ReleaseSource(crate::journal::ReleaseSource { commit, .. }) => commit.to_string(),
                     NativeReceipt::Rollback { to, .. } | NativeReceipt::ReleaseRepair { source: to } => to.id.to_string(),
                     NativeReceipt::Route { .. } | NativeReceipt::Removed => return None,
                 }

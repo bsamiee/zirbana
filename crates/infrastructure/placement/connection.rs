@@ -14,7 +14,7 @@ use zirbana::errors::Subject;
 use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::project::Document;
-use zirbana::reference::{Owner, ProcessReference};
+use zirbana::reference::{Address, ProcessReference};
 use zirbana::resource::Request;
 use zirbana::resource::connection::{Property, properties};
 use zirbana::resource::queue::Role;
@@ -23,7 +23,7 @@ use crate::PlanError;
 use crate::catalog::{REGION, Routing, ServiceEngine, interface, ports};
 use crate::errors::service;
 use crate::postgres::{EngineRole, POOLER, engine_role};
-use crate::services::{DeliveryMode, Instance, ServicePlacement, Share, requested_owner, resource_name};
+use crate::services::{DeliveryMode, Instance, ServicePlacement, Share, owned, resource_name};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,7 +32,7 @@ pub enum Connection<'share> {
     Database { native_name: &'share str, password: &'share SecretString, reader: &'share SecretString },
     Prefix { native_name: &'share str, password: &'share SecretString },
     Bucket { native_name: &'share str, id: &'share SecretString, secret: &'share SecretString },
-    Queue { name: &'share Owner, role: &'share Owner, database: &'share Owner, password: &'share SecretString },
+    Queue { name: &'share Address, role: &'share Address, database: &'share Address, password: &'share SecretString },
     Stream { native_name: &'share str, app: &'share Name, password: &'share SecretString },
 }
 
@@ -132,7 +132,7 @@ impl<'instance, P> ServiceBinding<'instance, P> {
         };
         match (request, &self.queue, credentials.get(login.as_ref())) {
             (Request::Postgres(_), ..) => Ok(Connection::Database { native_name, password: password(&login)?, reader: password(&engine_role(native_name, EngineRole::Reader))? }),
-            (Request::Cache | Request::Kv, ..) => Ok(Connection::Prefix { native_name, password: password(&login)? }),
+            (Request::Cache(_) | Request::Kv(_), ..) => Ok(Connection::Prefix { native_name, password: password(&login)? }),
             (Request::Stream(_), ..) => Ok(Connection::Stream { native_name, app: app.id.name(), password: password(&login)? }),
             (_, Some(QueueBinding { name, role, database }), _) => Ok(Connection::Queue { name, role, database, password: password(&login)? }),
             (Request::Bucket(_), _, Some(Credential::Key { id, secret })) => Ok(Connection::Bucket { native_name, id, secret }),
@@ -143,15 +143,15 @@ impl<'instance, P> ServiceBinding<'instance, P> {
 
 #[derive(Debug)]
 struct QueueBinding {
-    name: Owner,
-    database: Owner,
-    role: Owner,
+    name: Address,
+    database: Address,
+    role: Address,
 }
 
 #[derive(Debug)]
 pub struct Bindings<'definition, P> {
-    holders: BTreeMap<&'definition Owner, (&'definition Instance<P>, &'definition Share)>,
-    homes: BTreeMap<&'definition Owner, (&'definition Instance<P>, &'definition Share)>,
+    holders: BTreeMap<&'definition Address, (&'definition Instance<P>, &'definition Share)>,
+    homes: BTreeMap<&'definition Address, (&'definition Instance<P>, &'definition Share)>,
 }
 
 impl<'definition, P> Bindings<'definition, P> {
@@ -167,10 +167,10 @@ impl<'definition, P> Bindings<'definition, P> {
     }
 
     #[must_use]
-    pub fn work_database(&self, owner: &Owner) -> Option<(&'definition Instance<P>, &'definition Share)> { self.homes.get(owner).copied() }
+    pub fn work_database(&self, owner: &Address) -> Option<(&'definition Instance<P>, &'definition Share)> { self.homes.get(owner).copied() }
 
     #[must_use]
-    pub fn transfer_counts(&self) -> BTreeMap<&'definition Owner, usize> {
+    pub fn transfer_counts(&self) -> BTreeMap<&'definition Address, usize> {
         let transfers = self.holders.values().flat_map(|(_, share)| {
             let forwarded = share.kind.messages().filter(|message| matches!(message.delivery, DeliveryMode::Forwarded(_)));
             forwarded.filter_map(|message| Some((&share.owner, &self.homes.get(&message.name)?.1.owner)))
@@ -192,17 +192,21 @@ impl<'definition, P> Bindings<'definition, P> {
     pub fn get(&self, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> { app.resources.get(key).map(|request| self.bind(app, key, request)).transpose() }
 
     fn bind(&self, app: &App, key: &Key, request: &'definition Request) -> Result<Binding<'definition, P>, PlanError> {
-        let owner = requested_owner(app, key, request);
+        let owner = request.address(&app.id, key);
         let (holder, queue) = match (request, request.queue_role()) {
             (Request::Process(reference), _) => return Ok(Binding::Process(reference)),
             (_, None) => (owner, None),
             (_, Some(role)) => {
-                let (_, home) = self.work_database(&owner).ok_or_else(|| PlanError::unconnected(Subject::Owner(owner.clone()), "has no home database in this plan"))?;
-                let own = |held: &Key| Owner::App { app: app.id.clone(), key: held.clone() };
-                let outbox = (role == Role::Sender).then(|| app.publishing_database(key)).transpose().map_err(|refused| PlanError::Refused(NEVec::new(refused)))?.flatten();
+                let (_, home) = self.work_database(&owner).ok_or_else(|| PlanError::unconnected(Subject::from(owner.clone()), "has no home database in this plan"))?;
+                let outbox = (role == Role::Sender)
+                    .then(|| app.publishing_database(key))
+                    .transpose()
+                    .map_err(|refused| PlanError::Refused(NEVec::new(refused)))?
+                    .flatten()
+                    .and_then(|database| app.address(database));
                 let (database, login) = match (role, outbox) {
-                    (Role::Sender, Some(outbox)) => (own(outbox), own(outbox)),
-                    (Role::Sender, None) => (home.owner.clone(), own(key)),
+                    (Role::Sender, Some(outbox)) => (outbox.clone(), outbox),
+                    (Role::Sender, None) => (home.owner.clone(), owned(app, key, request)),
                     (Role::Private | Role::Receiver, _) => (home.owner.clone(), home.owner.clone()),
                 };
                 (database.clone(), Some(QueueBinding { name: owner, database, role: login }))
@@ -314,14 +318,14 @@ fn process_values(
     processes: &BTreeMap<ProcessReference, Host<String>>,
     variables: impl Iterator<Item = (Property, VariableName)>,
 ) -> Result<Vec<(VariableName, SecretString)>, PlanError> {
-    let absent = |reason: &str| PlanError::unconnected(Subject::Process(reference.clone()), reason);
+    let absent = |reason: &str| PlanError::unconnected(Subject::from(reference), reason);
     let app = document.apps.iter().find(|declared| declared.id == reference.app);
     let (app, process) = app.and_then(|app| Some((app, app.process(&reference.process)?))).ok_or_else(|| absent("has no reachable endpoint"))?;
+    let port = app.serving_port(process).ok_or_else(|| absent("has no serving port"))?;
     let host = processes.get(reference).cloned().unwrap_or_else(|| match access {
         Access::Loopback => Host::Ipv4(Ipv4Addr::LOCALHOST),
         Access::Bridge { .. } | Access::Private { .. } => Host::Domain(reference.hostname().to_string()),
     });
-    let port = app.serving_port(process).ok_or_else(|| absent("has no serving port"))?;
     let endpoint = Url::parse(&format!("http://{host}:{port}")).map_err(|source| absent(&source.to_string()))?;
     let values = variables.filter_map(|(property, variable)| {
         let value = match property {

@@ -5,9 +5,11 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use nonempty_collections::nev;
 use rstest::rstest;
-use zirbana_service_manager::readiness::{Check, Readiness};
-use zirbana_service_manager::{Attempts, Field, Limits, Manager, Restart, Scope, Service, ServiceError, Signal, Start, Stop};
+use zirbana_machine::files::Entry;
+use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Start, Stop};
+use zirbana_service_manager::{Field, Manager, Readiness, Service, ServiceError};
 
 use super::fixtures::{home, sections, service, services, sync, unit};
 
@@ -39,7 +41,7 @@ fn directive(service: &Service, home: &str, key: &str) -> Result<String, Box<dyn
         environment: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
         working_directory: Some(PathBuf::from("/srv/sync")),
         user: Some("backup".to_owned()),
-        limits: Limits { memory: NonZero::new(1 << 30), cpus: NonZero::new(2), open_files: NonZero::new(4096) },
+        limits: Limits { memory: NonZero::new(1 << 30), cpus: NonZero::new(2), files: NonZero::new(4096) },
         after: BTreeSet::from(["example.net".to_owned()]),
         restart: Restart::Always,
         attempts: Attempts::Count(const { NonZero::new(5).unwrap() }),
@@ -75,7 +77,11 @@ fn systemd_reads_each_setting_in_its_own_section(
 ) -> Result<(), Box<dyn Error>> {
     let files = services(Manager::Systemd, Path::new(home(Manager::Systemd))).files(&stated)?;
     let environment = Path::new(state).join("services/example.sync.env");
-    assert_eq!((files.len(), unit(&files, &environment)?.as_str()), (2, variables));
+    let link = files.iter().find_map(|(link, entry)| if let Entry::Link(target) = entry { Some((link.to_str()?, target.as_path())) } else { None });
+    let target = enrollment.first().and_then(|line| line.strip_prefix("WantedBy="));
+    let wanted = target.map(|target| path.replace("/example.sync.service", &format!("/{target}.wants/example.sync.service")));
+    assert_eq!(link, wanted.as_deref().map(|wants| (wants, Path::new(path))), "a started unit is enabled by its link");
+    assert_eq!(unit(&files, &environment)?.as_str(), variables);
     let held = format!("EnvironmentFile={}", environment.display());
     let mut execution = [held.as_str(), "StandardError=journal", "StandardOutput=journal"].into_iter().chain(execution.iter().copied()).collect::<Vec<_>>();
     execution.sort_unstable();
@@ -103,7 +109,7 @@ fn each_value_is_written_as_systemd_reads_it(#[case] stated: Service, #[case] ho
 #[test]
 fn a_runner_performs_the_check_after_each_start_within_one_deadline() -> Result<(), Box<dyn Error>> {
     let runner = ["/opt/example/current/example", "ready", r#"{"exec":["test","-e","/run/100% $up"]}"#].map(str::to_owned);
-    let check = Check::Command(["test", "-e", "/run/100% $up"].map(str::to_owned).into());
+    let check = Check::Command(nev!["test".to_owned(), "-e".to_owned(), "/run/100% $up".to_owned()]);
     let stated = Service {
         readiness: Some(Readiness::Check { check, within: Duration::from_millis(90_125), runner: runner.into() }),
         stop: Stop { signal: None, within: Duration::from_secs(2) },

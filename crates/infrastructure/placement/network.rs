@@ -1,3 +1,4 @@
+use core::fmt;
 use core::net::IpAddr;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,11 +16,14 @@ use crate::scheduling::Evidence;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum PathKind {
+    #[display("peered with {destination_network}")]
     Peering { destination_network: Name },
+    #[display("through {machine}")]
     Gateway { machine: Id<{ Kind::Machine }> },
+    #[display("via overlay")]
     Overlay,
 }
 
@@ -34,6 +38,15 @@ pub struct PrivatePath {
     pub kind: Option<PathKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed: Option<IpAddr>,
+}
+
+impl fmt::Display for PrivatePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} to {}", self.source, self.destination)?;
+        self.network.iter().try_for_each(|network| write!(f, " via {network}"))?;
+        self.kind.iter().try_for_each(|kind| write!(f, " {kind}"))?;
+        self.observed.iter().try_for_each(|address| write!(f, " at {address}"))
+    }
 }
 
 impl PrivatePath {
@@ -113,7 +126,7 @@ impl Routes {
     }
 
     pub(super) fn new(document: &Document, environment: &Environment, evidence: &Evidence) -> Self {
-        let networks = environment.networks.iter().map(|network| (&network.name, network)).collect::<BTreeMap<_, _>>();
+        let networks = environment.networks.iter().map(|network| (&network.id, network)).collect::<BTreeMap<_, _>>();
         let overlays =
             document.network.iter().flat_map(|_| {
                 let peers = environment
@@ -131,8 +144,8 @@ impl Routes {
                 attached(left).cartesian_product(attached(right)).filter_map(move |((source, origin), (target, subnet))| {
                     let observed = evidence.addresses.get(target.name()).and_then(|addresses| addresses.iter().copied().filter(|&ip| PrivatePath::accepts(subnet.cidr, ip)).exactly_one().ok());
                     let destination = observed.map_or(subnet.cidr, IpNet::from);
-                    let kind = match (left.name == right.name, origin.cidr.contains(&destination)) {
-                        (false, _) => Some(PathKind::Peering { destination_network: right.name.clone() }),
+                    let kind = match (left.id == right.id, origin.cidr.contains(&destination)) {
+                        (false, _) => Some(PathKind::Peering { destination_network: right.id.name().clone() }),
                         (true, true) => None,
                         (true, false) => origin
                             .routes
@@ -141,7 +154,7 @@ impl Routes {
                             .max_by_key(|route| route.to.prefix_len())
                             .map(|route| PathKind::Gateway { machine: route.via.clone() }),
                     };
-                    let path = PrivatePath { network: Some(left.name.clone()), source: origin.cidr, destination: subnet.cidr, kind, observed };
+                    let path = PrivatePath { network: Some(left.id.name().clone()), source: origin.cidr, destination: subnet.cidr, kind, observed };
                     (source != target && origin.cidr.addr().is_ipv4() == subnet.cidr.addr().is_ipv4()).then_some((source, target, path))
                 })
             })

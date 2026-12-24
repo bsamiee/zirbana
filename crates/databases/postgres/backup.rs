@@ -62,8 +62,11 @@ impl Inventory {
             differences("rows of", &self.relations, &restored.relations),
         ];
         NEVec::try_from_vec(lost.concat()).map_or(Ok(()), |differences| Err(PostgresError::Restore(differences)))?;
-        let changed =
-            [differences("extension", &self.extensions, &restored.extensions), differences("materialized view", &self.views, &restored.views), differences("subscription", &self.subscriptions, &restored.subscriptions)];
+        let changed = [
+            differences("extension", &self.extensions, &restored.extensions),
+            differences("materialized view", &self.views, &restored.views),
+            differences("subscription", &self.subscriptions, &restored.subscriptions),
+        ];
         Ok(VerifiedRestore {
             relations: restored.relations.len() + restored.views.len(),
             rows: restored.relations.values().copied().map(u128::from).sum(),

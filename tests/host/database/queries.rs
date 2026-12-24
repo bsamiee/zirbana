@@ -74,7 +74,7 @@ fn write(host: &Host, app: &str, files: &[(&str, &str)]) -> io::Result<()> {
 
 async fn generated(host: &Host, backend: &Name, extensions: &[&str]) -> Result<Result<Vec<PathBuf>, DeploymentError>, Box<dyn Error>> {
     let database = json!({"queries": "queries", "structure": {"folder": "sql"}, "extensions": extensions});
-    let app = json!({"id": "app:shop", "source": {"node": {"folder": "./shop"}}, "resources": {"db": {"postgres": database}}});
+    let app = json!({"id": "app:shop", "source": {"node": {"path": "./shop"}}, "resources": {"db": {"postgres": database}}});
     let document = Project::from_json(json!({"schema": env!("CARGO_PKG_VERSION"), "backend": backend, "apps": [app]}).to_string().as_bytes())?.into_document();
     Ok(Box::pin(configuration::write(&document.backend, &document.apps, host)).await)
 }
@@ -108,7 +108,7 @@ async fn execute<T: DeserializeOwned>(host: &Host, client: Client, program: &str
     fs_err::os::unix::fs::symlink(Path::new(SDK).join("node_modules/postgres"), host.root.join("node_modules/postgres"))?;
     completed(engine(host)?.arg("generate")).await?;
     completed(engine(host)?.arg("apply")).await?;
-    let printed = completed(engine(host)?.args(["exec", "shop", "--", interpreter, file, seed])).await?;
+    let printed = completed(engine(host)?.args(["exec", "app:shop", "--", interpreter, file, seed])).await?;
     Ok(zirbana::decoding::read(&printed)?)
 }
 

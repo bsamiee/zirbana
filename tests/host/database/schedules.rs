@@ -13,10 +13,10 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgExecutor, PgPool, Transaction};
 use tokio::time;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
-use zirbana_jobs::{Cron, ErrorCode, JobsError, MissedTimes, NewJob, Outcome, PositiveDuration, Postgres, Schedule, ScheduleError, Shutdown, Worker, WorkerConfig};
+use zirbana_jobs::{Cron, ErrorCode, JobsError, MissedTimes, NewJob, Outcome, PositiveDuration, Postgres, Schedule, ScheduleError, Worker, WorkerConfig};
 use zirbana_jobs_tests::{completed, work};
 
-use super::worker::{Failed, leased, on, relay, stored};
+use super::worker::{Failed, lease, leased, on, relay, stored};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -116,7 +116,7 @@ async fn retained(pool: &PgPool) -> Result<Vec<String>, JobsError> {
 }
 
 async fn pending(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id::text FROM jobs.job WHERE queue = $1 AND state = 'waiting' ORDER BY id").bind(UPLOADS).fetch_all(pool).await
+    sqlx::query_scalar("SELECT id::text FROM jobs.job WHERE queue = $1 AND finished_at IS NULL ORDER BY id").bind(UPLOADS).fetch_all(pool).await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -182,7 +182,7 @@ async fn concurrent_replicas_send_once_and_only_a_committed_lease_can_finish(
         assert_eq!(identity.enqueue_behind(pool, holder, ending, slot).await?, slot, "waiting replica of {identity:?} after {ending:?}");
         let expected = occurrences(earlier.into_iter().map(|due| (identity, due)).chain([(identity, slot), (sibling, other)]));
         assert_eq!(sent(pool).await?, expected, "all jobs after {ending:?} of {identity:?}");
-        let finished = Schema::default().complete(pool, &id, &delivery).await;
+        let finished = Schema::default().complete(pool, &lease(&id, &delivery)).await;
         match ending {
             Ending::Commit => assert!(finished?, "commit keeps delivery {delivery} of {id}"),
             Ending::Rollback => assert_eq!(finished.err().and_then(|error| error.code()), Some(ErrorCode::LeaseExpired), "rolled back delivery {delivery} of {id}"),
@@ -227,8 +227,8 @@ async fn retirement_drains_committed_work_including_late_relay_deliveries_and_st
                 assert!(schema.retire(pool, UPLOADS).await?, "retire with {id} leased");
                 let attempted = stream::iter([DIGEST, UNNAMED, INVENTORY]).then(|identity| identity.enqueue(pool, during, false)).try_collect::<Vec<_>>().await?;
                 assert_eq!(pending(pool).await?, waiting, "retired schedule replies {attempted:?}");
-                assert_eq!(relay(source, pool).await?, ["job"], "forward {remote} after retirement");
-                assert!(schema.complete(pool, &id, &delivery).await?, "finish original {delivery}");
+                assert_eq!(relay(source, pool).await?, ["accepted"], "forward {remote} after retirement");
+                assert!(schema.complete(pool, &lease(&id, &delivery)).await?, "finish original {delivery}");
                 let unleased = waiting.into_iter().filter(|held| held != &id).chain([remote.clone()]).sorted().collect::<Vec<_>>();
                 assert_eq!(drain(pool).await?, unleased, "committed uploads including {remote}");
                 assert!(!schema.has_worker_work(pool).await?, "no work left after drain");
@@ -300,7 +300,7 @@ async fn an_active_cursor_outlives_expired_jobs_and_prevents_repurposing(
     database("schedule-expire", async |pool| {
         assert_eq!(identity.enqueue(pool, slot, false).await?, slot, "first occurrence");
         let (id, delivery) = leased(pool, UPLOADS, "10 min").await?;
-        assert!(schema.complete(pool, &id, &delivery).await?, "complete {id}");
+        assert!(schema.complete(pool, &lease(&id, &delivery)).await?, "complete {id}");
         sqlx::query("UPDATE jobs.job j SET finished_at = finished_at - q.retention FROM jobs.queue q WHERE j.queue = q.name").execute(pool).await?;
         let deleted = sqlx::query_scalar::<_, i32>("SELECT deleted_jobs FROM jobs.delete_expired()").fetch_one(pool).await?;
         assert_eq!((deleted, sent(pool).await?), (1, Vec::new()), "expire {id}");
@@ -333,7 +333,7 @@ async fn a_named_worker_resumes_under_a_changed_expression_and_drains_previous_w
             let schedule = Schedule { name: schedule.to_owned(), missed: policy, ..cron.into() };
             Ok(store.queue(queue.to_owned(), WorkerConfig { schedule: Some(schedule), ..WorkerConfig::default() }))
         };
-        open(DIGEST, &[4], MissedTimes::Newest)?.close(Shutdown::default()).await?;
+        open(DIGEST, &[4], MissedTimes::Newest)?.close().await?;
         let worker = open(DIGEST, &[3, 2, 1], missed)?;
         let deliveries = stream::iter(0..expected.len())
             .then(async |_| {
@@ -344,11 +344,11 @@ async fn a_named_worker_resumes_under_a_changed_expression_and_drains_previous_w
             })
             .try_collect::<Vec<_>>()
             .await;
-        worker.close(Shutdown::default()).await?;
+        worker.close().await?;
         assert_eq!(deliveries?.into_iter().sorted().collect::<Vec<_>>(), expected, "original job and {missed:?} occurrences");
 
         for (identity, offset) in [(DIGEST, 5), (INVENTORY, 1), (UNNAMED, 1), (EXPORTED, 5), (INVENTORY, 1)] {
-            open(identity, &[offset], MissedTimes::Newest)?.close(Shutdown::default()).await?;
+            open(identity, &[offset], MissedTimes::Newest)?.close().await?;
         }
         let jobs = expected.into_iter().map(|due| (DIGEST, due)).chain([(INVENTORY, ago(1)), (UNNAMED, ago(1)), (EXPORTED, ago(5))]);
         let messages = jobs.map(|(identity, due)| (identity.queue.to_owned(), due.to_string())).sorted().collect::<Vec<_>>();

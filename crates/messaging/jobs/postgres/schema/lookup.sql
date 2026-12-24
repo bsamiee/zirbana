@@ -1,3 +1,7 @@
+create or replace function jobs.now() returns timestamptz language sql as $$
+    select greatest(clock_timestamp() + i.clock_offset, i.clock_read_at) from jobs.installation i
+$$;
+
 create or replace function jobs.find_queue(name text) returns jobs.queue language plpgsql stable as $$
 declare
     named jobs.queue;
@@ -13,6 +17,7 @@ create or replace function jobs.authorize_send(name text) returns jobs.queue lan
 declare
     named jobs.queue;
 begin
+    perform jobs.detect_lost_client();
     perform from jobs.queue q where q.name = authorize_send.name for key share;
     named := jobs.find_queue(authorize_send.name);
     if not (session_user = any(named.senders) or has_table_privilege(session_user, 'jobs.job', 'INSERT')) then
@@ -37,18 +42,9 @@ begin
     return named;
 end $$;
 
-create or replace function jobs.recovery_window() returns interval language sql immutable as $$ select interval '1 day' $$;
-
-create or replace function jobs.visible_after(delay interval) returns timestamptz language sql as $$
-    select greatest(clock_timestamp(), s.floor_sampled_at) + coalesce(visible_after.delay, '0') from jobs.installation s
-$$;
-
-create or replace function jobs.without_trace(headers jsonb) returns jsonb language sql immutable as $$
-    select without_trace.headers - array(select name from jsonb_object_keys(without_trace.headers) name where lower(name) in ('traceparent', 'tracestate'))
-$$;
-
 create or replace function jobs.digest(queue text, id uuid, signal text, key text, delay interval, message json, headers jsonb) returns bytea language sql immutable as $$
-    select sha256(convert_to(jsonb_build_array(digest.queue, digest.id, digest.signal, digest.key, digest.delay, digest.message::jsonb, jobs.without_trace(digest.headers))::text, 'UTF8'))
+    select sha256(convert_to(jsonb_build_array(digest.queue, digest.id, digest.signal, digest.key, digest.delay, digest.message::jsonb,
+        digest.headers - array(select name from jsonb_object_keys(digest.headers) name where lower(name) in ('traceparent', 'tracestate')))::text, 'UTF8'))
 $$;
 
 create or replace function jobs.channel(queue text) returns text language sql stable as $$
@@ -65,7 +61,7 @@ $$;
 
 create or replace function jobs.holds_records(held jobs.queue) returns boolean language sql stable as $$
     select held.pruned_through > held.receipts_pruned_through
-        or exists (select from jobs.job j where j.queue = held.name and (not held.retired or j.state <> 'done'))
+        or exists (select from jobs.job j where j.queue = held.name and (not held.retired or j.outcome is distinct from 'done' and j.outcome is distinct from 'cancelled'))
         or exists (select from jobs.signal s where s.queue = held.name)
         or exists (select from jobs.outbox o where o.queue = held.name)
         or exists (select from jobs.inbox r where r.queue = held.name)
@@ -97,19 +93,3 @@ begin
         on conflict (name) do update set partition_size = excluded.partition_size, max_bytes = excluded.max_bytes;
     perform jobs.notify_workers('');
 end $$;
-
-create or replace function jobs.finished_through(held jobs.consumer_group) returns bigint language sql stable as $$
-    select coalesce(min(j.stream_position), held.position) from jobs.job j where j.queue = held.stream and j.stream_group = held.name and j.state = 'waiting'
-$$;
-
-create or replace function jobs.unblocks(ended jobs.job) returns boolean language sql stable as $$
-    select unblocks.ended.ordering_key is not null or exists (
-        select from jobs.consumer_group g join jobs.stream s on s.name = g.stream
-        where g.stream = unblocks.ended.queue and g.name = unblocks.ended.stream_group and g.position - unblocks.ended.stream_position >= s.partition_size)
-$$;
-
-create or replace function jobs.has_unread(held jobs.consumer_group) returns boolean language sql stable as $$
-    select (held.position < s.next_position or exists (select from jobs.stream_buffer b where b.stream = s.name and held.position = s.next_position))
-       and held.position - jobs.finished_through(held) < s.partition_size
-    from jobs.stream s where s.name = held.stream
-$$;

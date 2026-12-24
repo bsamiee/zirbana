@@ -1,13 +1,13 @@
 use core::fmt;
 use core::num::NonZero;
 use std::collections::BTreeMap;
-use std::error::Report;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
+use serde_with::skip_serializing_none;
 use zirbana::names::Name;
 use zirbana::resource::postgres::Setting;
 use zirbana_docker::projects::Observation;
@@ -19,37 +19,29 @@ use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKin
 use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::{Endpoints, Server, ServerSpec};
-use zirbana_state::environment::Snapshot;
 
-use super::{Inventory, ssh};
+use super::{Failure, Inventory};
 use crate::containers::pinned;
-use crate::record::Deployed;
 use crate::services::ServiceTarget;
 use crate::services::postgres::{DatabaseRequest, InstalledServer, invalid, passwords, recorded_roles};
+use crate::state::Snapshot;
 use crate::{DeploymentError, RecordError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
+#[skip_serializing_none]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Service {
     pub(crate) image: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pull: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     running_image: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) volume: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) created: Option<jiff::Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     parameters: Option<SettingChanges>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     extensions: Option<BTreeMap<String, Vec<ExtensionChange>>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     outdated_collations: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    unavailable: Vec<String>,
 }
 
 impl fmt::Display for Service {
@@ -60,9 +52,7 @@ impl fmt::Display for Service {
             None => "unknown cache identity for",
         };
         write!(f, "{image} {}", self.image)?;
-        if let Some(volume) = &self.volume {
-            write!(f, ", reuse volume {volume}")?;
-        }
+        self.volume.iter().try_for_each(|volume| write!(f, ", reuse volume {volume}"))?;
         if let Some(parameters) = &self.parameters {
             if !parameters.restart.is_empty() {
                 write!(f, ", restart for {}", parameters.restart.iter().format(", "))?;
@@ -79,8 +69,7 @@ impl fmt::Display for Service {
                 write!(f, "\n    {database} {} {previous} → {}{dependency}", change.name, change.version)
             })
         })?;
-        self.outdated_collations.iter().try_for_each(|(database, version)| write!(f, "\n    {database} rebuild text indexes sorted by collation version {version}"))?;
-        self.unavailable.iter().try_for_each(|failed| write!(f, "\n    unknown: {failed}"))
+        self.outdated_collations.iter().try_for_each(|(database, version)| write!(f, "\n    {database} rebuild text indexes sorted by collation version {version}"))
     }
 }
 
@@ -88,7 +77,7 @@ impl fmt::Display for Service {
 
 struct Machine<'host> {
     project: &'host Project,
-    state: &'host Snapshot<Deployed>,
+    state: &'host Snapshot,
     settings: &'host BTreeMap<String, Setting>,
     docker: Docker,
     observed: Observation,
@@ -104,7 +93,7 @@ impl Machine<'_> {
         })
     }
 
-    async fn service(&self, instance: &Instance<InstancePlacement>, engine: ServiceEngine) -> Result<Service, DeploymentError> {
+    async fn service(&self, instance: &Instance<InstancePlacement>, engine: ServiceEngine) -> Result<(Service, Vec<DeploymentError>), DeploymentError> {
         let target = instance.name();
         let unit = self.project.container_name(target);
         let stored = self.state.contents.record.stored(target).ok();
@@ -147,8 +136,8 @@ impl Machine<'_> {
             }
         };
         let (cached, compatible) = tokio::join!(holds(&image.reference), native);
-        let mut unavailable = Vec::new();
-        let known = stored.filter(|_| answer(compatible.map(Some), &mut unavailable) == Some(true));
+        let mut failures = Vec::new();
+        let known = stored.filter(|_| answer(compatible, &mut failures) == Some(true));
         let server =
             stored.filter(|_| running.is_some() && desired.is_some()).map(|stored| ServiceTarget { docker: &self.docker, project: self.project, stored, bound: self.bound }.postgres()).transpose()?;
         let (parameters, proposed) = tokio::join!(
@@ -161,12 +150,13 @@ impl Machine<'_> {
                 direct.observe(&spec, &passwords(record.instance)).await.map_err(DeploymentError::from)
             })),
         );
-        let pull = answer(cached.map(|cached| Some(!cached)), &mut unavailable);
-        let parameters = answer(parameters.transpose(), &mut unavailable);
-        let (extensions, outdated_collations) = answer(proposed.transpose(), &mut unavailable)
+        let pull = answer(cached, &mut failures).map(|cached| !cached);
+        let parameters = answer(parameters.transpose(), &mut failures).flatten();
+        let (extensions, outdated) = answer(proposed.transpose(), &mut failures)
+            .flatten()
             .map(|live| (live.extension_changes, live.databases.into_iter().filter_map(|(name, held)| Some((name, held.outdated_collation?))).collect()))
             .unzip();
-        Ok(Service { image: image.reference, pull, running_image, volume, created, parameters, extensions, outdated_collations: outdated_collations.unwrap_or_default(), unavailable })
+        Ok((Service { image: image.reference, pull, running_image, volume, created, parameters, extensions, outdated_collations: outdated.unwrap_or_default() }, failures))
     }
 }
 
@@ -179,30 +169,26 @@ impl Inventory {
         placement: &Placement,
         settings: &BTreeMap<String, Setting>,
         machines: &BTreeMap<Name, zirbana_ssh::Client>,
-        state: &Snapshot<Deployed>,
+        state: &Snapshot,
         bound: NonZero<usize>,
     ) {
         let managed = placement.resources.instances.iter().filter_map(|instance| {
             let Hosting::Machine { engine, on } = &instance.placed.hosting else { return None };
             requirements(instance.category, *engine)?;
             let host = self.machines.get(on.name())?.host.as_ref()?;
-            matches!(host.docker, ssh::Docker::Available { .. }).then_some((on.name(), [(instance, *engine)]))
+            host.docker.is_ok().then_some((on, [(instance, *engine)]))
         });
         let grouped = zirbana::errors::grouped::<_, _, Vec<_>>(managed);
         let results = stream::iter(grouped)
             .map(async |(machine, instances)| {
                 let available = async {
-                    let connection = machines.get(machine).ok_or_else(|| DeploymentError::Unplaced { environment: machine.clone() })?;
+                    let connection = machines.get(machine.name()).ok_or_else(|| DeploymentError::Unplaced { environment: machine.name().clone() })?;
                     let docker = Docker::connect(Host::from(connection))?;
                     let observed = docker.observe_project(project, bound).await?;
-                    let memory = match self.machines.get(machine).and_then(|held| Some(&held.host.as_ref()?.docker)) {
-                        Some(ssh::Docker::Available { memory_bytes, .. }) => *memory_bytes,
-                        _ => None,
-                    };
+                    let memory = self.machines.get(machine.name()).and_then(|held| held.host.as_ref()?.docker.as_ref().ok()?.memory_bytes);
                     let servers = instances.iter().filter(|(_, engine)| *engine == ServiceEngine::Postgres).count();
                     let host = Machine { project, state, settings, docker, observed, memory: (memory, servers), bound };
-                    let results =
-                        stream::iter(instances).map(async |(instance, engine)| (instance.name().clone(), host.service(instance, engine).await)).buffered(bound.get()).collect::<Vec<_>>().await;
+                    let results = stream::iter(instances).map(async |(instance, engine)| (instance, Box::pin(host.service(instance, engine)).await)).buffered(bound.get()).collect::<Vec<_>>().await;
                     Ok::<_, DeploymentError>(results)
                 }
                 .await;
@@ -212,27 +198,18 @@ impl Inventory {
             .collect::<Vec<_>>()
             .await;
         for (machine, services) in results {
-            match services {
-                Err(error) => self.failures.push(format!("{machine}: {}", Report::new(error))),
-                Ok(services) => {
-                    let (plans, errors): (BTreeMap<_, _>, Vec<_>) = services
-                        .into_iter()
-                        .map(|(id, service)| match service {
-                            Ok(observation) => Ok((id, observation)),
-                            Err(error) => Err(format!("{machine}/{id}: {}", Report::new(error))),
-                        })
-                        .partition_result();
-                    self.failures.extend(errors);
-                    self.failures.extend(plans.iter().flat_map(|(id, observation)| observation.unavailable.iter().map(move |error| format!("{machine}/{id}: {error}"))));
-                    if let Some(target) = self.machines.get_mut(machine) {
-                        target.services = plans;
-                    }
+            let mut plans = BTreeMap::new();
+            for (instance, service) in self.settle(machine, services).into_iter().flatten() {
+                if let Some((service, failures)) = self.settle(instance.address(), service) {
+                    self.failures.extend(failures.into_iter().map(|source| Failure::Unread { subject: instance.address().into(), source }));
+                    plans.insert(instance.name().clone(), service);
                 }
+            }
+            if let Some(target) = self.machines.get_mut(machine.name()) {
+                target.services = plans;
             }
         }
     }
 }
 
-fn answer<T>(observation: Result<Option<T>, impl core::error::Error>, unavailable: &mut Vec<String>) -> Option<T> {
-    observation.inspect_err(|error| unavailable.push(Report::new(error).to_string())).ok().flatten()
-}
+fn answer<T>(observation: Result<T, impl Into<DeploymentError>>, failures: &mut Vec<DeploymentError>) -> Option<T> { observation.map_err(|error| failures.push(error.into())).ok() }

@@ -127,9 +127,9 @@ impl NetworkProvider for Networks {
 }
 
 impl Networks {
-    async fn vpcs(&self) -> Result<client::Networks, ProviderError> { self.client.open(async |credentials| client::Networks::builder().with_credentials(credentials).build().await).await }
+    async fn vpcs(&self) -> Result<client::Networks, ProviderError> { self.client.open(client::Networks::builder()).await }
 
-    async fn subnetworks(&self) -> Result<client::Subnetworks, ProviderError> { self.client.open(async |credentials| client::Subnetworks::builder().with_credentials(credentials).build().await).await }
+    async fn subnetworks(&self) -> Result<client::Subnetworks, ProviderError> { self.client.open(client::Subnetworks::builder()).await }
 
     async fn subnet_region(&self, parent: &Network, name: &str) -> Result<Option<String>, ProviderError> {
         let request = self.vpcs().await?.get().set_project(&self.project).set_network(self.name(&parent.id, "global/networks")?);
@@ -174,4 +174,4 @@ fn check_owner(lookup: Lookup<'_>, description: Option<&str>) -> Result<(), Prov
 
 fn missing(resource: &str) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
 
-fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+fn refused(resource: &str, reason: &'static str) -> ProviderError { PROVIDER.refuse(resource, reason) }

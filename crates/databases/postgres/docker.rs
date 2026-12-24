@@ -3,14 +3,13 @@ use std::collections::BTreeMap;
 
 use bollard::models::{ContainerInspectResponse, ExecConfig};
 use nonempty_collections::NEVec;
-use zirbana_docker::containers::files::File;
 use zirbana_docker::containers::{id_of, is_running, labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Project};
 use zirbana_registry::PinnedImage;
 
-use self::containers::{CONFIG, LIMITS, READY, SETTINGS_FILE, USER};
+use self::containers::{CONFIG, LIMITS, READY, SETTINGS_FILE, upload};
 use self::helpers::query;
 use crate::configuration::{SettingChanges, memory_settings};
 use crate::errors::PostgresError;
@@ -90,9 +89,7 @@ impl Container<'_> {
         self.docker.container(&unit).await?.and_then(|held| held.image).ok_or_else(|| DockerError::Missing { subject: format!("image of container {unit}") })
     }
 
-    pub(crate) async fn write_limits(&self, limits: &PoolerLimits) -> Result<(), PostgresError> {
-        Ok(self.docker.replace_file(&self.pooler(), File { path: LIMITS, uid: USER, gid: USER, content: limits.to_string().as_bytes(), .. }).await?)
-    }
+    pub(crate) async fn write_limits(&self, limits: &PoolerLimits) -> Result<(), PostgresError> { Ok(self.docker.replace_file(&self.pooler(), upload(LIMITS, limits.to_string())).await?) }
 
     pub(crate) async fn open_files(&self) -> Result<u64, PostgresError> { Ok(self.measure(&self.pooler(), "ulimit -Hn").await?.unwrap_or(u64::MAX)) }
 
@@ -105,7 +102,9 @@ impl Container<'_> {
 }
 
 impl<'server> Server<'server> {
-    pub(crate) fn container(&self) -> Result<Container<'server>, PostgresError> { self.endpoints.container.ok_or_else(|| PostgresError::refused("server", "names no container to run its programs in")) }
+    pub(crate) fn container(&self) -> Result<Container<'server>, PostgresError> {
+        self.endpoints.container.ok_or_else(|| PostgresError::refused("server", "names no container to run its programs in"))
+    }
 
     pub fn containers(&self, configuration: &Configuration<'_>) -> Result<NEVec<ContainerSpec>, PostgresError> {
         let Container { project, name, .. } = self.container()?;
@@ -150,7 +149,7 @@ impl Server<'_> {
         let (docker, unit, wanted) = (container.docker, container.unit(), SETTINGS_FILE.render(containers::INHERITED, &configuration.parameters()));
         let previous = docker.read_file(&unit, CONFIG, FILE_LIMIT).await?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
         let load = async |content: &[u8]| {
-            docker.replace_file(&unit, File { path: CONFIG, uid: USER, gid: USER, content, .. }).await?;
+            docker.replace_file(&unit, upload(CONFIG, content)).await?;
             self.endpoints.with_session(self.endpoints.database, async |connection| SETTINGS_FILE.reload(connection, READY).await).await
         };
         match load(&wanted).await {

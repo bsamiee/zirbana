@@ -9,10 +9,9 @@ State what changes and what you observed. `placed` reads the definition alone, s
 ```rust
 use microlp::SolveOptions;
 use nonempty_collections::nebts;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana::{Document, Environment};
 use zirbana_placement::PlanError;
-use zirbana_placement::address::Address;
 use zirbana_placement::placement::{Placement, placed};
 use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::Change;
@@ -30,10 +29,10 @@ Printed for `app:shop`, whose database shares the server `main` with other apps,
 
 ```text
 included app:shop: chosen
-included process `web` of `app:shop`: app:shop runs process `web` of `app:shop`
-included instance:main: absent, shop.db needs instance:main
-included shop.db: app:shop needs shop.db
-required machine:web: process `web` of `app:shop` runs on machine:web, instance:main runs on machine:web
+included app:shop/process:web: app:shop runs app:shop/process:web
+included app:shop/database:db: app:shop needs app:shop/database:db
+required machine:web: app:shop/process:web runs on machine:web, instance:main runs on machine:web
+included instance:main: absent, app:shop/database:db needs instance:main
 ```
 
 `solve` can run on a blocking thread, because `Schedule` borrows nothing.

@@ -1,10 +1,9 @@
-create index job_ready on jobs.job (queue, stream_group, visible_at, id) where state = 'waiting';
-create index job_ordered on jobs.job (queue, stream_group, ordering_key, stream_position) where state = 'waiting' and stream_group <> '';
-create unique index job_key on jobs.job (queue, key) where state = 'waiting' and key is not null;
-create index job_finished on jobs.job (queue, state, finished_at, id) where state <> 'waiting';
-create index attempt_result_recorded on jobs.attempt_result (recorded_at);
+create index job_ready on jobs.job (queue, stream_group, visible_at, id) where finished_at is null;
+create index job_ordered on jobs.job (queue, stream_group, ordering_key, stream_position) where finished_at is null and stream_group <> '';
+create unique index job_key on jobs.job (queue, key) where finished_at is null and key is not null;
+create index job_finished on jobs.job (queue, (outcome >= 'failed'), finished_at, id) where finished_at is not null;
 create index workflow_step_waiting on jobs.workflow_step (name) where kind = 'wait' and result is null;
-create index signal_sent on jobs.signal (queue, sent_at);
+create index signal_expiry on jobs.signal (expires_at);
 create index outbox_open on jobs.outbox (queue, position) where acknowledged_at is null and conflicted_at is null;
 create index outbox_position on jobs.outbox (queue, position);
 create index outbox_acknowledged on jobs.outbox (queue, acknowledged_at) where acknowledged_at is not null;

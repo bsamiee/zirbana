@@ -11,16 +11,17 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana_placement::services::hosted_service;
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder, Snapshot, StateBasis};
-use zirbana_state::errors::StateFailure;
-use zirbana_state::journal::{Journal, OperationOutcome, Revision};
+use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_state::{Holder, StateFailure};
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
 use crate::host::{Host, Run, store};
+use crate::journal::{Journal, OperationOutcome};
 use crate::record::{Allocation, Deployed, Ownership};
 use crate::remote::environment_store;
+use crate::state::{ClaimStore, DeploymentIdentity, Snapshot};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -47,7 +48,7 @@ pub enum State {
 
 #[derive(Debug, Serialize)]
 pub struct StateRecord {
-    pub basis: StateBasis,
+    pub basis: Fingerprint,
     pub holder: Option<Holder>,
     pub revisions: Vec<Revision>,
     pub pending: Option<DeploymentIdentity>,
@@ -71,8 +72,9 @@ pub struct Instance {
 }
 
 impl StateRecord {
-    fn from_state(state: Snapshot<Deployed>, revisions: Vec<Revision>, holder: Option<Holder>) -> Result<Self, StateFailure> {
+    fn from_state(state: Snapshot, holder: Option<Holder>) -> Result<Self, StateFailure> {
         let basis = state.basis()?;
+        let revisions = state.history().map(|release| release.revision).collect();
         let journal = state.journal().clone();
         let (pending, applied) = (state.pending().cloned(), state.applied().cloned());
         let Deployed { servers, hosts, volumes, service_containers, record, .. } = state.contents;
@@ -144,8 +146,8 @@ impl fmt::Display for ClaimRemoval {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { environment, removed } = self;
         match removed {
-            Some(Holder { user, host, engine, command, started }) =>
-                writeln!(out, "claim on {environment}: removed\n  user: {user}\n  host: {host}\n  engine: {engine}\n  command: {command}\n  started: {started}"),
+            Some(Holder { user, host, program, command, started }) =>
+                writeln!(out, "claim on {environment}: removed\n  user: {user}\n  host: {host}\n  program: {program}\n  command: {command}\n  started: {started}"),
             None => writeln!(out, "claim on {environment}: absent"),
         }
     }
@@ -156,10 +158,9 @@ impl fmt::Display for ClaimRemoval {
 pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
     run.bounded(async || {
         let storage = stored(document, host, environment).await?;
-        let state = match storage.inspect(environment).await {
-            Ok(zirbana_state::environment::Inspection { state: Some(state), revisions, holder }) => State::Recorded(Box::new(StateRecord::from_state(state, revisions, holder)?)),
-            Ok(zirbana_state::environment::Inspection { state: None, holder, .. }) => State::Absent { holder },
-            Err(error) => return Err(error.into()),
+        let state = match storage.inspect(environment).await? {
+            (Some(state), holder) => State::Recorded(Box::new(StateRecord::from_state(state, holder)?)),
+            (None, holder) => State::Absent { holder },
         };
         Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), state })
     })
@@ -168,8 +169,8 @@ pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environmen
 
 pub async fn history(run: &mut Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
     run.bounded(async || {
-        let retained = stored(document, host, environment).await?.inspect::<Deployed>(environment).await?;
-        let revisions = retained.revisions.into_iter().sorted_unstable_by(|left, right| right.cmp(left)).take(limit.map_or(usize::MAX, NonZero::get)).collect();
+        let retained = stored(document, host, environment).await?.read(environment).await?;
+        let revisions = retained.history().map(|release| release.revision).sorted_unstable_by(|left, right| right.cmp(left)).take(limit.map_or(usize::MAX, NonZero::get)).collect();
         Ok(History { environment: environment.clone(), revisions })
     })
     .await
@@ -186,8 +187,8 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
         Some(_) => {
             let named = document.environment(environment);
             let managed = match named {
-                Some(named) => matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject)),
-                None => document.hosted.iter().any(|candidate| matches!(candidate, HostedService::DopplerProject)),
+                Some(named) => matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {})),
+                None => document.hosted.iter().any(|candidate| matches!(candidate, HostedService::DopplerProject {})),
             };
             let config = named.map_or(environment, Environment::secret_configuration);
             let root = std::env::var(ROOT_KEY).ok().filter(|value| !value.trim().is_empty());
@@ -204,10 +205,13 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
 }
 
 pub async fn unlock(run: &mut Run, document: &Document, host: &Host, environment: Name) -> Result<ClaimRemoval, DeploymentError> {
-    let state = document.state.as_ref().ok_or_else(|| DeploymentError::FileState { backend: document.backend.clone() })?;
     run.bounded(async || {
-        let names = state_inputs(document, host, &environment).await?.names;
-        let removed = store(&document.backend, state, &names).await?.unlock(environment.clone()).await?;
+        let held = state_inputs(document, host, &environment).await?;
+        let storage = match &document.state {
+            Some(bucket) => ClaimStore::new(store(bucket, &held.names).await?, &document.backend, None),
+            None => environment_store(document, host, &held).await?,
+        };
+        let removed = storage.unlock(&environment).await?;
         Ok(ClaimRemoval { environment, removed })
     })
     .await

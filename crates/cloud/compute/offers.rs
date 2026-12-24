@@ -1,15 +1,16 @@
 use core::fmt;
-use core::time::Duration;
 use std::collections::BTreeSet;
 
+use async_trait::async_trait;
 use bytesize::ByteSize;
-use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use zirbana_accounts::Provider;
+use jiff::Timestamp;
+use serde::Serialize;
+use zirbana_accounts::{Provider, ProviderError, Refusal};
+use zirbana_costs::prices::Price;
 
 use crate::hardware::Hardware;
-use crate::quotas::Quota;
-use crate::reservations::Reservation;
+use crate::machines::Size;
+use crate::quotas::Allowance;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -28,6 +29,20 @@ pub(crate) mod incus;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[async_trait]
+pub trait Catalog: Allowance {
+    async fn offers(&self, size: Option<&Size>, at: Timestamp) -> Result<Vec<Offer>, ProviderError>;
+
+    async fn offer(&self, size: &Size, at: Timestamp) -> Result<Offer, ProviderError> {
+        let found = self.provider().unique(size, self.offers(Some(size), at).await?)?;
+        found.ok_or_else(|| self.provider().refuse(size, Refusal::Unsupported("the catalog lists no such size")))
+    }
+
+    async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
+        Err(self.provider().refuse(kind.unwrap_or("a disk"), Refusal::Unsupported("the provider's catalog has no rate per GiB")))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
@@ -36,39 +51,18 @@ pub struct Offer {
     #[serde(flatten)]
     pub hardware: Hardware,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub free_tier_eligible: Option<bool>,
-    pub quotas: Vec<Quota>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub reservations: Vec<Reservation>,
+    pub free_tier_eligible: Option<bool> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub host_resources: Option<HostResources>,
+    pub host_resources: Option<HostResources> = None,
     pub storage: Option<Storage>,
     pub locations: BTreeSet<Location>,
-    pub prices: Vec<Price>,
-    pub warnings: Vec<String>,
+    pub prices: Vec<Price> = Vec::new(),
+    pub warnings: Vec<String> = Vec::new(),
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub price_warnings: Vec<String>,
+    pub price_warnings: Vec<String> = Vec::new(),
 }
 
 impl Offer {
-    #[must_use]
-    pub fn new(provider: Provider, name: String) -> Self {
-        Self {
-            provider,
-            name,
-            hardware: Hardware::default(),
-            free_tier_eligible: None,
-            quotas: Vec::new(),
-            reservations: Vec::new(),
-            host_resources: None,
-            storage: None,
-            locations: BTreeSet::new(),
-            prices: Vec::new(),
-            warnings: Vec::new(),
-            price_warnings: Vec::new(),
-        }
-    }
-
     #[must_use]
     pub fn is_unavailable(&self) -> bool { !self.locations.is_empty() && self.locations.iter().all(|location| location.availability == Availability::Unavailable) }
 }
@@ -79,41 +73,20 @@ impl fmt::Display for Offer {
         if self.free_tier_eligible == Some(true) {
             formatter.write_str(", eligible SKU for the free tier")?;
         }
-        self.quotas.iter().try_for_each(|quota| write!(formatter, ", {} ({}) {}/{} in use, {} required", quota.name, quota.scope, quota.used, quota.limit, quota.required))?;
-        self.reservations.iter().try_for_each(|held| write!(formatter, ", reservation {} ({}) has {} available in {} at {}", held.id, held.account, held.available, held.zone, held.observed))?;
-        self.host_resources.iter().try_for_each(|host| {
-            write!(formatter, ", responding host {} has {} CPU threads", host.architecture, host.cpu_threads)?;
-            host.gpus.iter().try_for_each(|gpus| write!(formatter, ", {gpus} GPUs"))?;
-            write!(formatter, " and {} of {} memory in use at {}", ByteSize::b(host.used_memory_bytes).display().iec(), ByteSize::b(host.memory_bytes).display().iec(), host.observed)
-        })?;
+        self.host_resources.iter().try_for_each(|host| write!(formatter, ", {host}"))?;
         self.warnings.iter().try_for_each(|reason| write!(formatter, ", unknown: {reason}"))?;
         match self.storage {
-            Some(Storage::Included(bytes)) => write!(formatter, ", {} included storage", ByteSize::b(bytes).display().iec()),
-            Some(Storage::Local(bytes)) => write!(formatter, ", {} local storage", ByteSize::b(bytes).display().iec()),
-            Some(Storage::AttachmentLimit { total_bytes, devices }) => {
-                write!(formatter, ", up to {} attached storage", ByteSize::b(total_bytes).display().iec())?;
-                devices.iter().try_for_each(|devices| write!(formatter, " across {devices} disks"))
-            }
+            Some(storage) => write!(formatter, ", {storage}"),
             None => formatter.write_str(", storage unreported"),
         }?;
         if self.locations.is_empty() {
             formatter.write_str(", no locations reported")?;
         }
-        self.locations.iter().try_for_each(|location| {
-            match &location.kind {
-                LocationKind::Region => write!(formatter, ", region {}", location.id),
-                LocationKind::Zone { region: Some(region) } => write!(formatter, ", zone {region}/{}", location.id),
-                LocationKind::Zone { region: None } => write!(formatter, ", zone {}", location.id),
-                LocationKind::DataCenter { country: Some(country) } => write!(formatter, ", data center {} ({country})", location.id),
-                LocationKind::DataCenter { country: None } => write!(formatter, ", data center {}", location.id),
-                LocationKind::Project => write!(formatter, ", project {}", location.id),
-            }?;
-            write!(formatter, " {}", location.availability)
-        })?;
-        match self.prices.as_slice() {
-            [] => formatter.write_str(", pricing unreported"),
-            prices => prices.iter().try_for_each(|price| write!(formatter, ", {price}")),
-        }?;
+        self.locations.iter().try_for_each(|Location { kind, id, availability }| write!(formatter, ", {kind}{id} {availability}"))?;
+        if self.prices.is_empty() {
+            formatter.write_str(", pricing unreported")?;
+        }
+        self.prices.iter().try_for_each(|price| write!(formatter, ", {price}"))?;
         self.price_warnings.iter().try_for_each(|reason| write!(formatter, ", pricing: {reason}"))
     }
 }
@@ -126,12 +99,16 @@ pub struct Location {
     pub availability: Availability,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum LocationKind {
+    #[display("region ")]
     Region,
+    #[display("zone {}", region.as_ref().map_or_default(|region| format!("{region}/")))]
     Zone { region: Option<String> },
+    #[display("{}data center ", country.as_ref().map_or_default(|country| format!("{country} ")))]
     DataCenter { country: Option<String> },
+    #[display("project ")]
     Project,
 }
 
@@ -146,102 +123,30 @@ pub enum Availability {
     Unavailable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
 pub enum Storage {
+    #[display("{} included storage", ByteSize::b(*_0).display().iec())]
     Included(u64),
+    #[display("{} local storage", ByteSize::b(*_0).display().iec())]
     Local(u64),
+    #[display("up to {} attached storage{}", ByteSize::b(*total_bytes).display().iec(), devices.map_or_default(|devices| format!(" across {devices} disks")))]
     AttachmentLimit { total_bytes: u64, devices: Option<u32> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
+#[display(
+    "responding host {architecture} has {cpu_threads} CPU threads{} and {} of {} memory in use at {observed}",
+    gpus.map_or_default(|gpus| format!(", {gpus} GPUs")),
+    ByteSize::b(*used_memory_bytes).display().iec(),
+    ByteSize::b(*memory_bytes).display().iec()
+)]
 pub struct HostResources {
     pub architecture: String,
     pub cpu_threads: u64,
     pub gpus: Option<u32>,
     pub memory_bytes: u64,
     pub used_memory_bytes: u64,
-    pub observed: jiff::Timestamp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Price {
-    pub product: String,
-    pub scope: PriceScope,
-    pub currency: String,
-    pub amount: Decimal,
-    pub charge: Charge,
-    pub period: Period,
-    pub count: u32,
-    pub first_amount: Option<Decimal>,
-}
-
-impl Price {
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    const fn public(product: String, currency: String, amount: Decimal, charge: Charge, period: Period) -> Self {
-        Self { product, scope: PriceScope::Public, currency, amount, charge, period, count: 1, first_amount: None }
-    }
-
-    #[must_use]
-    pub fn unit_rate(&self) -> Option<Decimal> {
-        let seconds = match (self.charge, self.period) {
-            (Charge::Usage, Period::Second) => Duration::from_secs(1),
-            (Charge::Usage, Period::Hour) => Duration::from_hours(1),
-            (Charge::Usage, Period::Day) => Duration::from_hours(24),
-            (Charge::Usage, Period::Week) => Duration::from_hours(7 * 24),
-            _ => return None,
-        };
-        self.amount.checked_div(Decimal::from(self.count) * Decimal::from(seconds.as_secs()))
-    }
-}
-
-impl fmt::Display for Price {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { product, scope, currency, amount, charge, period, count, first_amount } = self;
-        write!(f, "{product} {scope} {amount} {currency} {charge}")?;
-        match (period, count) {
-            (Period::Once, _) => write!(f, " {period}"),
-            (_, 1) => write!(f, " per {period}"),
-            _ => write!(f, " per {count} {period}s"),
-        }?;
-        first_amount.iter().try_for_each(|first_amount| write!(f, " ({first_amount} {currency} for the first term)"))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
-pub enum Period {
-    Second,
-    Hour,
-    Day,
-    Week,
-    Month,
-    Year,
-    #[serde(rename = "none")]
-    #[display("one-time")]
-    Once,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
-pub enum Charge {
-    #[display("usage rate")]
-    Usage,
-    #[display("cap")]
-    Cap,
-    #[display("prepaid")]
-    Prepaid,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-pub enum PriceScope {
-    #[serde(rename = "public-catalog")]
-    #[display("public catalog")]
-    Public,
-    #[serde(rename = "account-catalog")]
-    #[display("account catalog")]
-    Account,
+    pub observed: Timestamp,
 }

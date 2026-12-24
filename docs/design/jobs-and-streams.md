@@ -58,7 +58,7 @@ async def submit(order_id: str):
 
 In Python, import `work` from `zirbana.jobs` and pass an async handler to `await work(get_receipts(), handler)`. Set `handler_timeout` and delays with `timedelta`. The engine cancels the handler task on timeout or lease loss. In TypeScript the handler receives an `AbortSignal`. Send large integers as `bigint`. The sender rejects unsafe integral `number` values to prevent precision loss.
 
-Each Python or TypeScript worker runs one delivery at a time. The packaged Rust engine leases through the pooled URL and listens through the direct URL. Request a drain with an `asyncio.Event` in Python or an `AbortSignal` in TypeScript. A drain stops new leases. Loss of the parent during delivery counts as a failed attempt. If the engine exits before confirming settlement, consult the queue before repeating external work. Clients in other languages can speak the same [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
+Pass `slots` to `work` to run that many handlers at once in Python or TypeScript. One delivery runs at a time unless stated. The packaged Rust engine leases through the pooled URL and listens through the direct URL. Request a drain with an `asyncio.Event` in Python or an `AbortSignal` in TypeScript. A drain stops new leases. Loss of the parent during delivery counts as a failed attempt. If the engine exits before confirming settlement, consult the queue before repeating external work. Clients in other languages can speak the same [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
 
 Local `up` runs the relay for the session. Local `apply` alone leaves cross-database work in its outbox. Place both databases on one machine for a named deployment. The engine installs the relay there. Relays retry a failing database and keep delivering for the others.
 
@@ -70,9 +70,9 @@ For a queue in the same database, PostgreSQL reuses the waiting job's ID for the
 
 ## [02]-[DELIVERY]
 
-Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. Retry, failure and dead lettering retain the cause and identity for inspection or replay.
+Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. A lapsed token stays active until another worker leases the job, so work finished during an outage is kept. Retry, failure and dead lettering retain the cause and identity for inspection or replay.
 
-[Rust apps](../../crates/messaging/jobs/README.md#011-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL. Its transaction can outlast the lease, as the worker renews over connections of its own. Workers and relays remove finished work past its retention.
+[Rust apps](../../crates/messaging/jobs/README.md#011-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL. Its transaction can outlast the lease, as the worker renews over connections of its own. Workers and relays remove finished work past its retention. Due times follow a clock in the database that never runs backwards, so setting the machine's clock back delays no job.
 
 Future [delivery work](../ROADMAP.md) extends the PostgreSQL worker.
 

@@ -1,9 +1,9 @@
 use std::error::Report;
 use std::io;
 use std::path::PathBuf;
-use std::process::ExitStatus;
 
 use zirbana_filesystem::DownloadError;
+use zirbana_machine::MachineError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,18 +19,10 @@ pub enum LimaError {
     Broken { instance: String, errors: Vec<String> },
     #[error("`{}` gives instance `{instance}` a socket path of {bytes} bytes", home.display())]
     SocketPath { home: PathBuf, instance: String, bytes: usize, source: io::Error },
-    #[error("Lima listed instance `{instance}` in another form")]
-    Decode { instance: String, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("`{}` is no Lima template", file.display())]
-    Template { file: PathBuf, source: Box<serde_saphyr::Error> },
-    #[error("could not encode a Lima configuration")]
-    Encode(#[from] serde_json::Error),
+    #[error("could not decode the {subject} of Lima instance `{instance}`")]
+    Decode { instance: String, subject: &'static str, source: Box<serde_saphyr::Error> },
     #[error("`{}` cannot be part of a search path", folder.display())]
     SearchPath { folder: PathBuf, source: std::env::JoinPathsError },
-    #[error("`{command}` could not run")]
-    Start { command: String, source: io::Error },
-    #[error("`{command}` ended with {status}: {stderr}")]
-    Ended { command: String, status: ExitStatus, stderr: String },
     #[error("the edit failed, and starting the instance again failed: {}", Report::new(restart.as_ref()))]
     Restart {
         #[source]
@@ -39,6 +31,8 @@ pub enum LimaError {
     },
     #[error(transparent)]
     Download(#[from] DownloadError),
+    #[error(transparent)]
+    Machine(#[from] MachineError),
     #[error(transparent)]
     Io(#[from] io::Error),
 }

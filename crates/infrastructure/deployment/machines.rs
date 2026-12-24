@@ -1,6 +1,7 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Report;
 use std::sync::Arc;
 
 use bollard::models::DeviceRequest;
@@ -35,22 +36,22 @@ use zirbana_placement::resources::Run;
 use zirbana_placement::services::Instance;
 use zirbana_registry::PinnedImage;
 use zirbana_ssh::forwarding::Forward;
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::Revision;
+use zirbana_state::records::Revision;
 
-use crate::accounts::{AccountError, Accounts};
+use crate::accounts::Accounts;
 use crate::host::Host;
 use crate::host::paths::{EngineHome, Location};
 use crate::inventory::{demand, ssh};
-use crate::record::{Deployed, Record};
+use crate::record::Record;
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::apply_with_ports;
+use crate::state::Claim;
 use crate::{DeploymentError, DriverError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub(crate) mod bootstrap;
+pub mod bootstrap;
 pub(crate) mod connections;
 pub mod daemons;
 
@@ -84,15 +85,12 @@ impl Rollout<'_> {
         let hosts = stream::iter(endpoints)
             .map(async |(name, (connection, engine, daemon))| {
                 let workloads = ssh::GpuWorkloads::from_runs(self.project, requested.get(name).into_iter().flatten().copied());
-                let host = Box::pin(ssh::reached(connection, engine, self.project, &workloads, self.bound)).await;
+                let host = Box::pin(ssh::collect(connection, Ok(engine), self.project, &workloads, self.bound)).await;
                 (name, (workloads, host, daemon.info.id.as_deref()))
             })
             .buffer_unordered(self.bound.get())
             .collect::<BTreeMap<_, _>>();
-        let overlay = OptionFuture::from(self.document.network.as_ref().filter(|_| !endpoints.is_empty()).map(async |network| {
-            let accounts = Accounts::new(self.secrets, self.native);
-            Ok::<_, AccountError>(accounts.mesh_peers(network)?.list().await?)
-        }));
+        let overlay = OptionFuture::from(self.document.network.as_ref().filter(|_| !endpoints.is_empty()).map(async |network| Accounts::new(self.secrets, self.native).mesh_peers(network).await));
         let (observed, peers) = tokio::join!(hosts, overlay);
         let live = observed.iter().filter_map(|(&name, (_, result, _))| Some((name, result.as_ref().ok()?)));
         let (evidence, mut diagnostics) = demand::evidence(live, peers.iter().flatten().flatten());
@@ -117,20 +115,17 @@ impl Rollout<'_> {
             reached
                 .and_then(|host| {
                     let mut faults = diagnostics.remove(name).unwrap_or_default();
-                    faults.extend(match host.docker {
-                        ssh::Docker::Unavailable { error } => Some(error),
-                        ssh::Docker::Available { id, .. } => (id.as_deref() != daemon).then(|| "Docker engine changed during machine admission".to_owned()),
+                    faults.extend(match &host.docker {
+                        Err(error) => Some(Report::new(error).to_string()),
+                        Ok(docker) => (docker.id.as_deref() != daemon).then(|| "Docker engine changed during machine admission".to_owned()),
                     });
-                    faults.extend(match &host.accelerators {
-                        Some(ssh::Accelerators::Unavailable { error }) => Some(error.clone()),
-                        Some(ssh::Accelerators::Available { .. }) | None => None,
+                    let accelerators = host.accelerators.transpose().unwrap_or_else(|error| {
+                        faults.push(Report::new(error).to_string());
+                        None
                     });
                     faults.is_empty().then_some(()).ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: faults.join(", ") })?;
-                    let devices = match host.accelerators {
-                        Some(ssh::Accelerators::Available { inventory, .. }) => workloads.claim(name, &inventory)?,
-                        Some(ssh::Accelerators::Unavailable { .. }) | None => BTreeMap::new(),
-                    };
-                    Ok(((name.clone(), devices), (name.clone(), host.connectivity)))
+                    let devices = accelerators.map(|held| workloads.claim(name, &held.inventory)).transpose()?.unwrap_or_default();
+                    Ok(((name.clone(), devices), (name.clone(), host.connectivity.0)))
                 })
                 .map_or_else(|error| itertools::Either::Right((name.clone(), error)), itertools::Either::Left)
         });
@@ -186,7 +181,7 @@ impl Target {
         rollout: &Rollout<'_>,
         Allocation { ingress, private, retain_others, devices, revision, hosted }: Allocation<'_>,
         initial: Observation,
-        claim: &mut Claim<'_, Deployed>,
+        claim: &Claim,
     ) -> Result<Outcome, DeploymentError> {
         let containers = &self.containers;
         let Rollout { project, host, bound, images, .. } = *rollout;
@@ -205,7 +200,8 @@ impl Target {
                 let mut record = services.credentials(previous, &observed)?;
                 let mut unavailable = published(&observed.containers);
                 unavailable.extend(refused.iter().copied());
-                let local = claim.state().contents.volumes.iter().filter(|(_, assigned)| *assigned == id.name()).map(|(instance, _)| instance).chain(&parts);
+                let stored = claim.state();
+                let local = stored.contents.volumes.iter().filter(|(_, assigned)| *assigned == id.name()).map(|(instance, _)| instance).chain(&parts);
                 unavailable.extend(local.filter_map(|instance| record.instances.get(instance)).flat_map(|held| held.ports.values().copied()));
                 let mut assigned = BTreeSet::new();
                 for (name, port) in services.ports() {
@@ -235,16 +231,11 @@ impl Target {
             }
             .await;
             let (record, changes) = after_close(prepared, reservations, bound).await?;
-            replaced |= changes.plan.changes().any(has_replacement);
+            replaced |= changes.plan.steps.iter().any(|step| matches!(step.change, Change::Install(_)));
             Ok((record, changes))
         };
         let (record, failed) = apply_with_ports((&docker, &daemon, project), &parts, bound, services.reserved_ports(), preserved, drawing).await?;
-        claim
-            .update(|state| {
-                state.contents.record = record;
-                Ok::<_, DeploymentError>(())
-            })
-            .await?;
+        crate::services::record_services(claim, &record).await?;
         NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
         let mut tunnels = Vec::new();
         let reconciled = async {
@@ -258,36 +249,20 @@ impl Target {
                 }
                 managed.instances.insert(name.clone(), stored);
             }
-            let held = tokio::sync::Mutex::new(&mut *claim);
-            let (created, failures) = services
-                .reconcile(&docker, &managed, async |instance, created| {
-                    crate::application::seeds::intend(rollout.document, &self.instances, instance, created, revision, Some((&hosted, id)), *held.lock().await).await
-                })
-                .await?;
-            let acknowledged =
-                crate::application::seeds::acknowledge((&docker, project), rollout.document, &self.instances, (&created, failures.is_none()), Some((&hosted, id)), held.into_inner()).await;
-            Ok::<_, DeploymentError>((failures, acknowledged))
+            crate::application::seeds::reconcile(&services, (&docker, &managed), (rollout.document, &self.instances), (revision, Some((&hosted, id))), claim).await
         }
         .await;
-        let (failures, acknowledged) = match reconciled {
-            Ok(outcome) => outcome,
+        let failures = match reconciled {
+            Ok(failures) => failures,
             Err(error) => return after_close(Err(error), tunnels, bound).await,
         };
         let closed = after_close(Ok(()), tunnels, bound).await;
-        let failures = failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()).chain(closed.err()).collect();
+        let failures = failures.into_iter().chain(closed.err()).collect();
         Ok(Outcome { connection: reached, docker, daemon, values: BTreeMap::new(), devices, blocked: BTreeSet::new(), failures, replaced })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn has_replacement(change: &Change) -> bool {
-    match change {
-        Change::Replace(_) => true,
-        Change::Create(spec) => !spec.uploads.is_empty(),
-        _ => false,
-    }
-}
 
 pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_ssh::Client, Docker, Daemon), DeploymentError> {
     let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;

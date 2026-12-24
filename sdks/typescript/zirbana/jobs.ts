@@ -1,4 +1,4 @@
-import { addAbortListener } from 'node:events';
+import { addAbortListener, once } from 'node:events';
 import type { Readable } from 'node:stream';
 import type { ISql } from 'postgres';
 import { Engine } from '#/engine';
@@ -42,6 +42,7 @@ export interface Job {
 export interface WorkOptions {
     readonly engine?: Engine;
     readonly signal?: AbortSignal;
+    readonly slots?: number;
     readonly timeout?: string;
     readonly retry?: {
         readonly attempts?: number;
@@ -83,109 +84,71 @@ export async function send(
     return receipt;
 }
 
-function deliveries(handler: Parameters<typeof work>[1], write: (message: object) => void, fail: (error: unknown) => void) {
-    let current: { readonly job: Job; readonly controller: AbortController; readonly settled: Promise<void> } | undefined;
-    const perform = async (job: Job, signal: AbortSignal): Promise<void> => {
-        let completed = true;
-        try {
-            if (!signal.aborted) await handler(job, signal);
-        } catch (error) {
-            completed = false;
-            if (!signal.aborted) console.error(error);
-        }
-        const outcome = completed && !signal.aborted ? 'completed' : { retry: { delay: null } };
-        write({ complete: { id: job.id, delivery: job.delivery, outcome } });
-    };
-    const dispatch = (event: DeliveryEvent): void => {
-        if ('work' in event) {
-            if (current !== undefined) throw new Error('The engine sent a second delivery before the first settled');
-            const controller = new AbortController();
-            const settled = Promise.resolve().then(() => perform(event.work, controller.signal)).catch(fail).finally(() => { current = undefined; });
-            current = { job: event.work, controller, settled };
-        } else if ('cancel' in event) {
-            const { id, delivery, reason } = event.cancel;
-            if (current?.job.id === id && current.job.delivery === delivery) current.controller.abort(reason);
-        } else {
-            throw new Error('The engine returned an unknown worker event');
-        }
-    };
-    return {
-        dispatch,
-        abort(reason: unknown) { current?.controller.abort(reason); },
-        get settled() { return current?.settled; },
-    };
-}
-
-async function receive(stdout: Readable, dispatch: (event: DeliveryEvent) => void): Promise<boolean> {
+async function* events(stdout: Readable): AsyncGenerator<DeliveryEvent | 'shutdown'> {
     let partial = '';
-    function* events(chunk: string): Generator<DeliveryEvent | 'shutdown'> {
-        const frames = chunk.split('\n');
-        const tail = frames.pop() ?? '';
+    for await (const chunk of stdout.setEncoding('utf8')) {
+        const frames = (partial + String(chunk)).split('\n');
+        partial = frames.pop() ?? '';
         for (const frame of frames) {
-            yield JSON.parse(partial + frame, (_key, value: unknown, { source }) =>
+            yield JSON.parse(frame, (_key, value: unknown, { source }) =>
                 typeof value === 'number' && !Number.isSafeInteger(value) && source !== undefined && !/[.eE]/u.test(source)
                     ? BigInt(source)
                     : value);
-            partial = '';
-        }
-        partial += tail;
-    }
-    for await (const chunk of stdout.setEncoding('utf8')) {
-        for (const event of events(String(chunk))) {
-            if (event === 'shutdown') return true;
-            dispatch(event);
         }
     }
-    return false;
 }
 
 export async function work(
     queue: QueueReceiver,
     handler: (job: Job, signal: AbortSignal) => void | Promise<void>,
-    { engine = new Engine(), signal, timeout, retry, version }: WorkOptions = {},
+    { engine = new Engine(), signal, slots, timeout, retry, version }: WorkOptions = {},
 ): Promise<void> {
     if (signal?.aborted === true) return;
     if (queue.store !== 'postgres' || !['receiver', 'private'].includes(queue.role)) throw new TypeError(`Queue ${queue.name} needs PostgreSQL receiver access`);
     const child = engine.start(['internal', 'work'], { stdio: ['pipe', 'pipe', 'inherit'] });
-    const exit = Promise.withResolvers<{ readonly status: number | null; readonly signal: NodeJS.Signals | null }>();
-    let closed = false;
-    let shutdown = false;
-    let failure: Error | undefined;
+    const exit = once(child, 'close');
+    const running = new Map<string, { readonly controller: AbortController; readonly settled: Promise<void> }>();
     let refusal: ErrorOptions = {};
-
-    const fail = (cause: unknown): void => {
-        if (closed) return;
-        closed = true;
-        failure = cause instanceof Error ? cause : new Error('The worker connection failed', { cause });
-        worker.abort(failure);
-        child.stdout.destroy();
-        child.stdin.destroy();
-        child.kill('SIGKILL');
-    };
-    const write = (message: object): void => {
-        if (!closed) child.stdin.write(JSON.stringify(message) + '\n');
-    };
-    const worker = deliveries(handler, write, fail);
-    child.once('close', (status, signal) => { exit.resolve({ status, signal }); });
-    child.on('error', fail);
     child.stdin.on('error', (cause) => { refusal = { cause }; });
-    const stop = signal === undefined ? undefined : addAbortListener(signal, () => { write({ shutdown: {} }); });
-    try {
-        write({ source: { queue: { url: queue.url, pool_url: queue.poolUrl, name: queue.name } }, worker: { timeout, retry, version } });
-        shutdown = await receive(child.stdout, worker.dispatch);
-    } catch (error) {
-        fail(error);
-    } finally {
-        stop?.[Symbol.dispose]();
-        closed = true;
-        worker.abort(failure ?? (shutdown ? 'shutdown' : 'lost'));
-        child.stdin.end();
-    }
+    const write = (message: unknown): void => { if (child.stdin.writable) child.stdin.write(JSON.stringify(message) + '\n'); };
+    const perform = async (job: Job, cancelled: AbortSignal): Promise<void> => {
+        const completed = await Promise.resolve().then(() => handler(job, cancelled)).then(() => !cancelled.aborted, (error: unknown) => {
+            if (!cancelled.aborted) console.error(error);
+            return false;
+        });
+        running.delete(job.delivery);
+        write({ complete: { id: job.id, delivery: job.delivery, outcome: completed ? 'completed' : { retry: { delay: null } } } });
+    };
 
-    const [result] = await Promise.all([exit.promise, worker.settled]);
-    if (failure !== undefined) throw failure;
-    const ended = result.status === null ? `signal ${result.signal}` : `status ${result.status}`;
-    if (result.status !== 0 || !shutdown) {
-        throw new Error(`The queue worker exited with ${ended}${shutdown ? '' : ' before acknowledging shutdown'}`, refusal);
+    let ended: unknown = 'lost';
+    using _stop = signal === undefined ? undefined : addAbortListener(signal, () => { write('shutdown'); });
+    try {
+        write({ source: { url: queue.url, pool_url: queue.poolUrl, name: queue.name }, slots, worker: { timeout, retry, version } });
+        for await (const event of events(child.stdout)) {
+            if (event === 'shutdown') {
+                ended = event;
+                break;
+            }
+            if ('work' in event) {
+                const controller = new AbortController();
+                running.set(event.work.delivery, { controller, settled: perform(event.work, controller.signal) });
+            } else {
+                running.get(event.cancel.delivery)?.controller.abort(event.cancel.reason);
+            }
+        }
+    } catch (error) {
+        ended = error;
+        child.kill('SIGKILL');
+    }
+    child.stdin.end();
+    const settling = [...running.values()].map(({ controller, settled }) => {
+        controller.abort(ended);
+        return settled;
+    });
+    const [[status, killed]] = await Promise.all([exit, ...settling]) as [[number | null, NodeJS.Signals | null]];
+    if (ended instanceof Error) throw ended;
+    if (status !== 0 || ended !== 'shutdown') {
+        const cause = status === null ? `signal ${killed}` : `status ${status}`;
+        throw new Error(`The queue worker exited with ${cause}${ended === 'shutdown' ? '' : ' before acknowledging shutdown'}`, refusal);
     }
 }

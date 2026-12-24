@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use zirbana::names::Name;
-use zirbana::reference::Owner;
+use zirbana::reference::Address;
 use zirbana::resource::postgres::{SchemaRisk, Structure};
 use zirbana_placement::services::{Instance, ShareKind};
 use zirbana_postgres::schema::changes::HazardKind;
@@ -41,7 +41,7 @@ impl SchemaInput {
 }
 
 #[derive(Debug)]
-pub(crate) struct SchemaInputs(BTreeMap<Name, BTreeMap<Owner, Arc<SchemaInput>>>);
+pub(crate) struct SchemaInputs(BTreeMap<Name, BTreeMap<Address, Arc<SchemaInput>>>);
 
 impl SchemaInputs {
     pub(crate) async fn capture<'placement, P: 'placement>(root: &Path, instances: impl IntoIterator<Item = &'placement Instance<P>>, bound: NonZero<usize>) -> (Self, Vec<DriverError>) {
@@ -69,9 +69,11 @@ impl SchemaInputs {
         (Self(zirbana::errors::grouped(inputs)), failed)
     }
 
-    pub(crate) fn digests(&self) -> impl Iterator<Item = (&Name, &Owner, String)> {
+    pub(crate) fn digests(&self) -> impl Iterator<Item = (&Name, &Address, String)> {
         self.0.iter().flat_map(|(instance, shares)| shares.iter().map(move |(owner, input)| (instance, owner, input.declared().approval_digest())))
     }
 
-    pub(crate) fn get(&self, instance: &Name, owner: &Owner, structure: &Structure) -> Option<Arc<SchemaInput>> { self.0.get(instance)?.get(owner).filter(|input| &input.source == structure).cloned() }
+    pub(crate) fn get(&self, instance: &Name, owner: &Address, structure: &Structure) -> Option<Arc<SchemaInput>> {
+        self.0.get(instance)?.get(owner).filter(|input| &input.source == structure).cloned()
+    }
 }

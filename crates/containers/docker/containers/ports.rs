@@ -10,10 +10,6 @@ use crate::containers::is_running;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn bindings(ports: Option<&PortMap>) -> impl Iterator<Item = (&str, Option<IpAddr>, Option<NonZero<u16>>)> {
-    binding_rows(ports).map(|(target, address, port)| (target, address.filter(|address| !address.is_unspecified()), port))
-}
-
-pub(super) fn binding_rows(ports: Option<&PortMap>) -> impl Iterator<Item = (&str, Option<IpAddr>, Option<NonZero<u16>>)> {
     ports.into_iter().flatten().flat_map(|(target, bindings)| {
         bindings.iter().flatten().map(move |binding| {
             let address = binding.host_ip.as_deref().and_then(|address| address.parse::<IpAddr>().ok()).map(|address| address.to_canonical());
@@ -25,7 +21,7 @@ pub(super) fn binding_rows(ports: Option<&PortMap>) -> impl Iterator<Item = (&st
 fn fixed_ports(ports: Option<&PortMap>) -> impl Iterator<Item = (PortSummaryTypeEnum, NonZero<u16>, Option<IpAddr>)> {
     bindings(ports).filter_map(|(target, address, fixed)| {
         let protocol = target.rsplit_once('/').map_or(Ok(PortSummaryTypeEnum::TCP), |(_, protocol)| protocol.parse()).ok()?;
-        Some((protocol, fixed?, address))
+        Some((protocol, fixed?, address.filter(|address| !address.is_unspecified())))
     })
 }
 
@@ -37,13 +33,13 @@ pub(crate) fn conflict(left: Option<&PortMap>, right: Option<&PortMap>) -> bool 
 }
 
 pub(crate) fn matches(requested: &HostConfig, held: &ContainerInspectResponse) -> bool {
-    let declared = binding_rows(requested.port_bindings.as_ref()).sorted_unstable().collect::<Vec<_>>();
+    let declared = bindings(requested.port_bindings.as_ref()).sorted_unstable().collect::<Vec<_>>();
     let Some(current) = &held.host_config else { return declared.is_empty() && requested.publish_all_ports != Some(true) };
     let publish_all = requested.publish_all_ports == Some(true);
-    if publish_all != (current.publish_all_ports == Some(true)) || declared.iter().copied().ne(binding_rows(current.port_bindings.as_ref()).sorted_unstable()) {
+    if publish_all != (current.publish_all_ports == Some(true)) || declared.iter().copied().ne(bindings(current.port_bindings.as_ref()).sorted_unstable()) {
         return false;
     }
-    let served = binding_rows(held.network_settings.as_ref().and_then(|network| network.ports.as_ref())).collect::<Vec<_>>();
+    let served = bindings(held.network_settings.as_ref().and_then(|network| network.ports.as_ref())).collect::<Vec<_>>();
     let covers = |&(target, address, port): &(&str, Option<IpAddr>, Option<NonZero<u16>>), &(live_target, live_address, live_port): &(&str, Option<IpAddr>, Option<NonZero<u16>>)| {
         target == live_target && address.is_none_or(|address| live_address == Some(address)) && live_port.is_some_and(|live_port| port.is_none_or(|port| live_port == port))
     };

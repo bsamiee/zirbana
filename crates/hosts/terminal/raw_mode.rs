@@ -1,12 +1,12 @@
-use core::mem::DropGuard;
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::nonpoison::Mutex;
 use std::sync::{Arc, Weak};
 
-use rustix::fs::fstat;
+use rustix::fs::{Dev, fstat};
 use rustix::io::retry_on_intr;
 use rustix::process::{Signal, getpgrp};
 use rustix::termios::{OptionalActions, SpecialCodeIndex, Termios, Winsize, isatty, tcgetattr, tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr};
@@ -14,7 +14,7 @@ use tokio::signal::unix::SignalKind;
 
 use crate::errors::{Operation, TerminalError};
 use crate::process::listen;
-use crate::standard_streams::{FileIdentity, descriptor_error, duplicate};
+use crate::standard_streams::{descriptor_error, duplicate};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -55,7 +55,17 @@ impl Terminal {
     }
 
     pub fn raw(&self) -> Result<RawGuard<'_>, TerminalError> {
-        let guard = RawGuard { terminal: self, leases: [self.input.lease()?, self.output.lease()?], size: None };
+        let mut guard = RawGuard { held: [&self.input, &self.output].map(|device| (device, None)), size: None };
+        for (device, original) in &mut guard.held {
+            if !device.is_foreground() {
+                let source = io::Error::new(ErrorKind::PermissionDenied, "the terminal belongs to a different foreground process group");
+                return Err(Operation::Control("set terminal mode").failure(source));
+            }
+            let mut originals = SAVED_SETTINGS.lock();
+            let saved = device.original(&originals)?;
+            originals.insert(device.identity, Arc::downgrade(&saved));
+            *original = Some(saved);
+        }
         guard.apply()?;
         Ok(guard)
     }
@@ -64,54 +74,38 @@ impl Terminal {
 #[derive(Debug)]
 #[must_use = "the guard holds the terminal in raw mode"]
 pub struct RawGuard<'terminal> {
-    terminal: &'terminal Terminal,
-    leases: [DropGuard<RawModeLease<'terminal>, fn(RawModeLease<'_>)>; 2],
+    held: [(&'terminal Device, Option<Arc<Termios>>); 2],
     size: Option<Winsize>,
+}
+
+impl Drop for RawGuard<'_> {
+    fn drop(&mut self) { self.release().unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not restore terminal settings")); }
 }
 
 impl RawGuard<'_> {
     pub async fn resized(&mut self) -> Result<Winsize, TerminalError> {
-        let (mut resized, mut resumed) = (listen(SignalKind::window_change())?, listen(SignalKind::from_raw(Signal::CONT.as_raw()))?);
-        loop {
-            self.apply()?;
-            let size = self.terminal.size()?;
-            match self.size.replace(size) {
-                Some(known) if known == size => tokio::select! {
-                    _ = resized.recv() => (),
-                    _ = resumed.recv() => self.size = None,
-                },
-                _ => return Ok(size),
-            }
-        }
+        let mut known = self.size.take();
+        let [_, (output, _)] = &self.held;
+        let size = resized(&output.fd, &mut known, || self.apply()).await?;
+        self.size = known;
+        Ok(size)
     }
 
-    pub fn restore(self) -> Result<(), TerminalError> {
-        self.leases.into_iter().try_for_each(|lease| DropGuard::dismiss(lease).release()).map_err(|source| Operation::Control("restore terminal settings").failure(source))
-    }
+    pub fn restore(mut self) -> Result<(), TerminalError> { self.release() }
 
-    fn apply(&self) -> Result<(), TerminalError> { self.leases.iter().try_for_each(|lease| lease.apply()).map_err(|source| Operation::Control("set terminal mode").failure(source)) }
-}
-
-#[derive(Debug)]
-struct RawModeLease<'terminal> {
-    device: &'terminal Device,
-    original: Arc<Termios>,
-}
-
-impl RawModeLease<'_> {
-    fn apply(&self) -> io::Result<()> {
-        self.device.foreground().map_or(Ok(()), |fd| {
-            let mut raw = Termios::clone(&self.original);
+    fn apply(&self) -> Result<(), TerminalError> {
+        self.held.iter().filter_map(|(device, original)| Some((device, original.as_deref()?))).try_for_each(|(device, original)| {
+            let mut raw = original.clone();
             raw.make_raw();
-            set(fd, &raw)
+            device.set(&raw)
         })
     }
 
-    fn release(self) -> io::Result<()> {
+    fn release(&mut self) -> Result<(), TerminalError> {
         let mut originals = SAVED_SETTINGS.lock();
-        Arc::into_inner(self.original).map_or(Ok(()), |original| {
-            originals.remove(&self.device.identity);
-            self.device.foreground().map_or(Ok(()), |fd| set(fd, &original))
+        self.held.iter_mut().filter_map(|(device, original)| Some((device, Arc::into_inner(original.take()?)?))).try_for_each(|(device, original)| {
+            originals.remove(&device.identity);
+            device.set(&original)
         })
     }
 }
@@ -119,7 +113,7 @@ impl RawModeLease<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Identity {
     Controlling(NonZero<i32>),
-    Device(FileIdentity),
+    Device(Dev, u64),
 }
 
 #[derive(Debug)]
@@ -130,38 +124,44 @@ struct Device {
 
 impl Device {
     fn open(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> {
-        duplicate(fd)
-            .and_then(|owned| {
-                let session = tcgetsid(&owned).map(|session| Identity::Controlling(session.as_raw_nonzero()));
-                let identity = session.or_else(|_| fstat(&owned).map(|status| Identity::Device(status.into())))?;
-                Ok(Self { fd: owned, identity })
-            })
-            .map_err(descriptor_error)
+        let opened = duplicate(fd).and_then(|fd| {
+            let session = tcgetsid(&fd).map(|session| Identity::Controlling(session.as_raw_nonzero()));
+            let identity = session.or_else(|_| fstat(&fd).map(|status| Identity::Device(status.st_dev, status.st_ino)))?;
+            Ok(Self { fd, identity })
+        });
+        opened.map_err(descriptor_error)
     }
 
-    fn foreground(&self) -> Option<&OwnedFd> { tcgetpgrp(&self.fd).map_or(true, |group| group == getpgrp()).then_some(&self.fd) }
+    fn is_foreground(&self) -> bool { tcgetpgrp(&self.fd).map_or(true, |group| group == getpgrp()) }
 
     fn original(&self, originals: &BTreeMap<Identity, Weak<Termios>>) -> Result<Arc<Termios>, TerminalError> {
         originals.get(&self.identity).and_then(Weak::upgrade).map_or_else(|| attributes(&self.fd).map(Arc::new), Ok)
     }
 
-    fn lease(&self) -> Result<DropGuard<RawModeLease<'_>, fn(RawModeLease<'_>)>, TerminalError> {
-        self.foreground()
-            .ok_or_else(|| io::Error::new(ErrorKind::PermissionDenied, "the terminal belongs to a different foreground process group"))
-            .map_err(|source| Operation::Control("set terminal mode").failure(source))?;
-        let mut originals = SAVED_SETTINGS.lock();
-        let original = self.original(&originals)?;
-        originals.insert(self.identity, Arc::downgrade(&original));
-        Ok(DropGuard::new(RawModeLease { device: self, original }, |lease| {
-            lease.release().unwrap_or_else(|error| tracing::warn!(%error, "could not restore terminal settings"));
-        }))
-    }
+    fn set(&self, settings: &Termios) -> Result<(), TerminalError> { if self.is_foreground() { set(&self.fd, settings) } else { Ok(()) } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn attributes(fd: impl AsFd) -> Result<Termios, TerminalError> { tcgetattr(fd).map_err(|source| Operation::Control("read terminal settings").failure(source)) }
 
-pub(crate) fn set(fd: impl AsFd, settings: &Termios) -> io::Result<()> { retry_on_intr(|| tcsetattr(&fd, OptionalActions::Now, settings)).map_err(io::Error::from) }
+pub(crate) fn set(fd: impl AsFd, settings: &Termios) -> Result<(), TerminalError> {
+    retry_on_intr(|| tcsetattr(&fd, OptionalActions::Now, settings)).map_err(|source| Operation::Control("set terminal mode").failure(source))
+}
 
 pub(crate) fn size(fd: impl AsFd) -> Result<Winsize, TerminalError> { tcgetwinsize(fd).map_err(|source| Operation::ReadSize.failure(source)) }
+
+pub(crate) async fn resized(terminal: impl AsFd, known: &mut Option<Winsize>, resuming: impl Fn() -> Result<(), TerminalError>) -> Result<Winsize, TerminalError> {
+    let (mut changed, mut resumed) = (listen(SignalKind::window_change())?, listen(SignalKind::from_raw(Signal::CONT.as_raw()))?);
+    loop {
+        resuming()?;
+        let current = size(&terminal)?;
+        if known.replace(current) != Some(current) {
+            return Ok(current);
+        }
+        tokio::select! {
+            _ = changed.recv() => (),
+            _ = resumed.recv() => *known = None,
+        }
+    }
+}

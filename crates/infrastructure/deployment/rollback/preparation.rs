@@ -14,8 +14,7 @@ use zirbana::project::Document;
 use zirbana_docker::containers::labels;
 use zirbana_docker::projects::replacement::must_stop_before;
 use zirbana_docker::{Conflict, ConflictOwner, Docker, DockerError, Label, Project};
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity};
-use zirbana_state::journal::{OperationAction, OperationOutcome, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use super::history::{evidence, guard, history, slot, workloads};
 use super::{Change, RestoreError, Rollback, Slot};
@@ -24,10 +23,12 @@ use crate::accounts::Accounts;
 use crate::application::container::process_name;
 use crate::host::{Host, processors};
 use crate::inventory::access_inputs;
+use crate::journal::{OperationAction, OperationOutcome, OperationTarget};
 use crate::machines::connections::Connections;
 use crate::ownership::{WorkloadLabel, labelled, project};
 use crate::release::lineage;
 use crate::remote::{environment_store, server};
+use crate::state::{ClaimStore, DeploymentIdentity};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -47,8 +48,8 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
     let (held, native) = access_inputs(document, named, host).await;
     let storage = environment_store(document, host, &held).await?;
     let store = &storage;
-    let observed = store.inspect(environment).await?;
-    let state = observed.state.ok_or(RestoreError::Unapplied)?;
+    let state = store.inspect(environment).await?.0.ok_or(RestoreError::Unapplied)?;
+    let revisions = state.history().map(|release| release.revision).collect::<Vec<_>>();
     let current = state.applied().ok_or(RestoreError::Unapplied)?.revision;
     let basis = state.basis()?;
     let backend = document.backend.clone();
@@ -61,8 +62,7 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
     }
     let fresh = || proposed.unwrap_or_else(|| Revision::new(host.started));
     let choose = || {
-        observed
-            .revisions
+        revisions
             .iter()
             .copied()
             .skip_while(|candidate| *candidate != current)
@@ -86,15 +86,13 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
         },
         None => (current, choose()?, fresh()),
     };
-    let prior = store.revision(environment, target).await?.ok_or(RestoreError::UnknownRevision(target.id))?;
-    let identity =
-        prior.applied().filter(|identity| identity.revision == target).map(|identity| DeploymentIdentity { revision, ..identity.clone() }).ok_or(RestoreError::UnknownRevision(target.id))?;
-    let crossed = observed.revisions.into_iter().skip_while(|intervening| *intervening != current).take_while(|intervening| *intervening != target).collect::<Vec<_>>();
+    let identity = state.history().find(|identity| identity.revision == target).map(|identity| DeploymentIdentity { revision, ..identity.clone() }).ok_or(RestoreError::UnknownRevision(target.id))?;
+    let crossed = revisions.iter().copied().skip_while(|intervening| *intervening != current).take_while(|intervening| *intervening != target).collect::<Vec<_>>();
     let guard = evidence(&state, current)?;
     for &intervening in crossed.iter().filter(|&&intervening| intervening != current) {
         (guard == evidence(&state, intervening)?).then_some(()).ok_or(RestoreError::Infrastructure(intervening))?;
     }
-    (guard == evidence(&prior, target)?).then_some(()).ok_or(RestoreError::Infrastructure(target))?;
+    (guard == evidence(&state, target)?).then_some(()).ok_or(RestoreError::Infrastructure(target))?;
     let target_lineage = lineage(&state, target).collect::<BTreeSet<_>>();
     let effects = crossed.iter().copied().chain([active]).flat_map(|intervening| lineage(&state, intervening)).filter(|source| !target_lineage.contains(source)).collect::<BTreeSet<_>>();
     if let Some((id, _)) =
@@ -120,7 +118,7 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
     if active != current {
         running.extend(workloads(&state, active));
     }
-    let retained = workloads(&prior, target);
+    let retained = workloads(&state, target);
     let unsettled = (active != current)
         .then(|| state.journal().for_revision(active))
         .into_iter()
@@ -132,7 +130,7 @@ pub(super) async fn prepare(document: &Document, environment: &Name, host: &Host
     let bound = processors()?;
     let accounts = Accounts::new(&held.names, native);
     let machines = named.machines.iter().filter(|machine| machine.uses_ssh()).map(|machine| (machine.id.name(), machine)).collect::<BTreeMap<_, _>>();
-    let connections = Connections::new(&project, named, &accounts, &held.names);
+    let connections = Connections::new(&host.home, &project, named, &accounts, &held.names);
     let engines = gathered(required.into_iter().map(|name| (name, ())), bound, async |name, ()| {
         let machine = machines.get(name).ok_or_else(|| RestoreError::MissingMachine(name.clone()))?;
         let connection = server::observe(&connections, machine, &state).await?.connected(name)?;

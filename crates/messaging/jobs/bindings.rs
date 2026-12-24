@@ -1,22 +1,23 @@
+use core::cell::RefCell;
+use core::num::NonZero;
 use core::pin::pin;
+use core::sync::atomic::Ordering;
+use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind};
 
-use futures::future::{Fuse, FusedFuture, FutureExt};
+use futures::future::{FusedFuture, FutureExt};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
+use tokio_util::sync::CancellationToken;
 
-use crate::errors::{ErrorCode, JobsError};
-use crate::job::{Completion, InitialPosition, Lease, Outcome};
+use crate::errors::JobsError;
+use crate::job::{Cancellation, Completion, InitialPosition, Outcome};
 use crate::postgres::Postgres;
-use crate::worker::{Shutdown, Worker, WorkerConfig, WorkerEvent};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const INTERRUPTED: Outcome = Outcome::Retry { delay: None };
-const REQUEST_BYTES: usize = 1 << 20;
+use crate::worker::{Worker, WorkerConfig, WorkerEvent};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,33 +27,36 @@ pub struct WorkerOptions {
     pub source: Source,
     #[serde(default)]
     pub worker: WorkerConfig,
+    #[serde(default = "one")]
+    pub slots: NonZero<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase", deny_unknown_fields)]
-pub enum Source {
-    Queue {
-        url: String,
-        pool_url: Option<String>,
-        name: String,
-    },
-    Stream {
-        url: String,
-        pool_url: Option<String>,
-        name: String,
-        group: String,
-        #[serde(default)]
-        from: InitialPosition,
-    },
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub url: String,
+    pub pool_url: Option<String>,
+    pub name: String,
+    pub group: Option<Group>,
 }
 
-impl WorkerOptions {
-    pub async fn open(self) -> Result<Worker, JobsError> {
-        let (Source::Queue { url, pool_url, .. } | Source::Stream { url, pool_url, .. }) = &self.source;
-        let store = Postgres::connect_with(pool_url.as_ref().unwrap_or(url).parse()?).await?.with_notifications(url.parse()?);
-        Ok(match self.source {
-            Source::Queue { name, .. } => store.queue(name, self.worker),
-            Source::Stream { name, group, from, .. } => store.stream(name, group, from, self.worker),
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub name: String,
+    #[serde(default)]
+    pub from: InitialPosition,
+}
+
+const fn one() -> NonZero<u16> { NonZero::<u16>::MIN }
+
+impl Source {
+    pub async fn open(self, config: WorkerConfig) -> Result<Worker, JobsError> {
+        let Self { url, pool_url, name, group } = self;
+        let store = Postgres::connect_with(pool_url.as_ref().unwrap_or(&url).parse()?).await?.with_notifications(url.parse()?);
+        Ok(match group {
+            None => store.queue(name, config),
+            Some(Group { name: group, from }) => store.stream(name, group, from, config),
         })
     }
 }
@@ -61,7 +65,7 @@ impl WorkerOptions {
 #[serde(rename_all = "lowercase")]
 pub enum Request {
     Complete(Completion),
-    Shutdown(Shutdown),
+    Shutdown,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -82,80 +86,84 @@ impl From<LinesCodecError> for ServeError {
     }
 }
 
-struct Held {
-    lease: Lease,
-    cancelled: bool,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpin, stopped: impl Future<Output = ()>) -> Result<(), ServeError> {
-    let mut requests = FramedRead::new(input, LinesCodec::new_with_max_length(REQUEST_BYTES));
-    let mut events = FramedWrite::new(output, LinesCodec::new());
+    let mut requests = FramedRead::new(input, LinesCodec::new_with_max_length(1 << 20));
+    let mut lines = FramedWrite::new(output, LinesCodec::new());
     let opening = requests.next().await.ok_or_else(|| ServeError::Connection { source: ErrorKind::UnexpectedEof.into() })??;
-    let worker = decoded::<WorkerOptions>(&opening)?.open().await?;
-    let mut stopped = pin!(stopped.fuse());
-    let mut settling = pin!(Fuse::terminated());
-    let mut held = None::<Held>;
-    let (mut connected, mut stopping) = (true, false);
-    let ended = loop {
+    let WorkerOptions { source, worker: config, slots } = decoded(&opening)?;
+    let worker = source.open(config).await?;
+    let (events, mut outgoing) = mpsc::unbounded_channel();
+    let (settling, stop) = (RefCell::new(Some(BTreeMap::<String, oneshot::Sender<Outcome>>::new())), CancellationToken::new());
+    let mut reading = pin!(
+        async {
+            while let Some(line) = requests.next().await {
+                match decoded(&line?)? {
+                    Request::Shutdown => stop.cancel(),
+                    Request::Complete(Completion { delivery, outcome, .. }) => {
+                        let handled = settling.borrow_mut().as_mut().and_then(|open| open.remove(&delivery)).ok_or(JobsError::UnexpectedReply)?;
+                        _ = handled.send(outcome);
+                    }
+                }
+            }
+            Ok::<_, ServeError>(())
+        }
+        .fuse()
+    );
+    let mut writing = pin!(
+        async {
+            while let Some(event) = outgoing.recv().await {
+                lines.send(serde_json::to_string(&event).map_err(JobsError::from)?.replace(['\r', '\n'], "")).await?;
+                if matches!(event, WorkerEvent::Shutdown) {
+                    break;
+                }
+            }
+            Ok::<_, ServeError>(())
+        }
+        .fuse()
+    );
+    let stopping = async {
         tokio::select! {
-            biased;
-            () = &mut stopped, if !stopped.is_terminated() => {
-                stopping = true;
-                worker.shutdown(Shutdown::default());
-            }
-            settled = &mut settling => match (settled, held.take()) {
-                (Err(error), Some(Held { cancelled: false, .. })) if error.code() == Some(ErrorCode::LeaseExpired) => break Err(error),
-                (Err(error @ JobsError::IncompleteShutdown { .. }), _) => break Err(error),
-                (Err(JobsError::WorkerStopped { source: None }), _) if stopping => {}
-                (Err(error), _) if error.code() != Some(ErrorCode::LeaseExpired) => return Err(error.into()),
-                (Ok(()) | Err(_), _) => {}
-            },
-            line = requests.next(), if connected => {
-                let pending = held.as_ref().filter(|_| settling.is_terminated());
-                match line.transpose()?.map(|line| decoded::<Request>(&line)).transpose()? {
-                    Some(Request::Shutdown(shutdown)) => {
-                        stopping = true;
-                        worker.shutdown(shutdown);
-                    }
-                    Some(Request::Complete(Completion { id, delivery, outcome })) => {
-                        let Held { lease, cancelled } = pending.filter(|open| open.lease.id == id && open.lease.delivery == delivery).ok_or(JobsError::UnexpectedReply)?;
-                        settling.set(worker.complete(lease.completion(if *cancelled { INTERRUPTED } else { outcome })).fuse());
-                    }
-                    None => {
-                        pending.filter(|_| !stopping).into_iter().for_each(|open| settling.set(worker.complete(open.lease.completion(INTERRUPTED)).fuse()));
-                        (connected, stopping) = (false, true);
-                        worker.shutdown(Shutdown::default());
-                    }
-                }
-            }
-            event = worker.poll(u16::from(!stopping && held.is_none())) => {
-                let event = match event {
-                    Err(error @ JobsError::IncompleteShutdown { .. }) => break Err(error),
-                    answered => answered?,
-                };
-                match &event {
-                    WorkerEvent::Work(job) => held = Some(Held { lease: job.lease.clone(), cancelled: false }),
-                    WorkerEvent::Cancel(cancel) => held.iter_mut().filter(|held| held.lease == cancel.lease).for_each(|held| held.cancelled = true),
-                    WorkerEvent::Shutdown => break Ok(()),
-                }
-                if connected {
-                    send(&mut events, &event).await?;
-                }
-            }
+            () = stopped => {}
+            () = stop.cancelled() => {}
         }
     };
-    if connected {
-        send(&mut events, &WorkerEvent::Shutdown).await?;
+    let mut working = pin!(worker.run(slots, stopping, async |delivery| {
+        delivery.cooperative.store(true, Ordering::Relaxed);
+        let lease = &delivery.envelope().lease;
+        let (settle, mut settled) = oneshot::channel();
+        let is_connected = settling.borrow_mut().as_mut().map(|open| open.insert(lease.delivery.clone(), settle)).is_some();
+        drop(events.send(WorkerEvent::Work(delivery.envelope().clone())));
+        let answered = tokio::select! {
+            answered = &mut settled => answered,
+            reason = delivery.reason(), if is_connected => {
+                drop(events.send(WorkerEvent::Cancel(Cancellation { lease: lease.clone(), reason })));
+                settled.await
+            }
+        };
+        answered.unwrap_or(Outcome::Retry { delay: None })
+    }));
+    let mut disconnected = None;
+    let result = loop {
+        let ended = tokio::select! {
+            biased;
+            finished = &mut working => break finished,
+            ended = &mut reading, if !reading.is_terminated() => ended,
+            ended = &mut writing, if !writing.is_terminated() => ended,
+        };
+        disconnected.get_or_insert(ended);
+        drop(settling.take());
+        stop.cancel();
+    };
+    match disconnected {
+        Some(ended) => result.map_err(ServeError::from).and(ended),
+        None => {
+            drop(events.send(WorkerEvent::Shutdown));
+            writing.await?;
+            Ok(result?)
+        }
     }
-    Ok(ended?)
-}
-
-async fn send(events: &mut FramedWrite<impl AsyncWrite + Unpin, LinesCodec>, event: &WorkerEvent) -> Result<(), ServeError> {
-    let mut line = serde_json::to_string(event).map_err(JobsError::from)?;
-    line.retain(|letter| !matches!(letter, '\r' | '\n'));
-    Ok(events.send(line).await?)
 }
 
 fn decoded<T: DeserializeOwned>(line: &str) -> Result<T, JobsError> {

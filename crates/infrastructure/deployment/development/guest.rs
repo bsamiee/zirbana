@@ -20,7 +20,8 @@ use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
 use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::{Attempts, Limits, Manager, Observation, ProcessState, Restart, Scope, Service, ServiceId, Start, Stop};
+use zirbana_service_manager::supervision::{Restart, Scope, Stop};
+use zirbana_service_manager::{Manager, Service, ServiceId};
 
 use crate::development::cleanup::collect_if_due;
 use crate::host::SYSTEM;
@@ -55,6 +56,8 @@ fn host(home: EngineHome<'_>) -> Result<Host, DockerError> {
 
 pub async fn connect(home: EngineHome<'_>) -> Result<Option<Docker>, DockerError> { host(home)?.answer().await }
 
+pub(crate) async fn reached(home: EngineHome<'_>) -> Result<Docker, DockerError> { connect(home).await?.ok_or_else(|| stopped(home)) }
+
 #[must_use]
 pub fn stopped(home: EngineHome<'_>) -> DockerError {
     match host(home) {
@@ -64,38 +67,30 @@ pub fn stopped(home: EngineHome<'_>) -> DockerError {
     }
 }
 
-pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DeploymentError> { observed(connect(home).await?).await }
-
-async fn observed(connection: Option<Docker>) -> Result<Option<(Docker, Daemon)>, DeploymentError> {
-    let observing = connection.map(async |docker| docker.daemon().await.map(|daemon| (docker, daemon)));
-    Ok(OptionFuture::from(observing).await.transpose()?)
+pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DockerError> {
+    let Some(docker) = connect(home).await? else { return Ok(None) };
+    let daemon = docker.daemon().await?;
+    Ok(Some((docker, daemon)))
 }
 
-pub(crate) async fn docker(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DeploymentError> {
-    match SYSTEM {
-        Os::Linux if endpoint(home)?.is_none() && !is_answered(home).await? =>
-            Machine::Local
-                .while_locked(
-                    &EngineHome::System.path(Location::InstallLock),
-                    Privilege::Root,
-                    async {
-                        if is_answered(home).await? {
-                            return observe(home).await;
-                        }
-                        let installation = Installation::observe(&Machine::Local, GROUP).await?;
-                        let release = installation.release.clone().unwrap_or(RELEASE);
-                        let fetch = async || INSTALLER.read(&reqwest::Client::new()).await;
-                        prepare(&mut Machine::Local, &installation.changes(&release), &release, GROUP, fetch).await.map_err(DriverError::from)?;
-                        match (installation.membership, connect(home).await) {
-                            (Membership::Absent | Membership::NextLogin, Err(refused)) if is_denied(&refused) => Err(DeploymentError::Regroup),
-                            (_, answered) => observed(answered?).await,
-                        }
-                    },
-                    DeploymentError::from,
-                )
-                .await,
-        Os::Linux | Os::Macos => observe(home).await,
+pub(crate) async fn docker(home: EngineHome<'_>) -> Result<(Docker, Daemon), DeploymentError> {
+    if SYSTEM == Os::Linux && endpoint(home)?.is_none() && !is_answered(home).await? {
+        let installing = async {
+            if is_answered(home).await? {
+                return Ok(());
+            }
+            let installation = Installation::observe(&Machine::Local, GROUP).await?;
+            let release = installation.release.clone().unwrap_or(RELEASE);
+            let fetch = async || INSTALLER.read(&reqwest::Client::new()).await;
+            prepare(&mut Machine::Local, &installation.changes(&release), &release, GROUP, fetch).await.map_err(DriverError::from)?;
+            match (installation.membership, connect(home).await) {
+                (Membership::Absent | Membership::NextLogin, Err(refused)) if is_denied(&refused) => Err(DeploymentError::Regroup),
+                (_, answered) => Ok(answered.map(drop)?),
+            }
+        };
+        Machine::Local.while_locked(&EngineHome::System.path(Location::InstallLock), Privilege::Root, installing, DeploymentError::from).await?;
     }
+    observe(home).await?.ok_or_else(|| stopped(home).into())
 }
 
 async fn is_answered(home: EngineHome<'_>) -> Result<bool, DockerError> {
@@ -182,39 +177,39 @@ pub(crate) async fn needed(document: &Document, client: &crate::host::Host, need
     }
 }
 
-pub(crate) async fn prepare_guest(document: &Document, client: &crate::host::Host, needs: bool, bound: NonZero<usize>) -> Result<(Option<Change>, Option<Lock>), DeploymentError> {
-    collect_if_due(&client.home, bound).await;
+pub(crate) async fn converge(document: &Document, client: &crate::host::Host, needs: bool, bound: NonZero<usize>) -> Result<(Option<Change>, Vec<String>), DeploymentError> {
+    collect_if_due(&client.home).await;
     let home = EngineHome::User(&client.home);
-    let managed = SYSTEM == Os::Macos && endpoint(home)?.is_none();
-    let lock = OptionFuture::from(managed.then(|| Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive))).await.transpose()?;
-    if managed {
-        manager(Machine::Local, &client.home).recover(&service_name("lima"), bound).await?;
+    if SYSTEM == Os::Linux || endpoint(home)?.is_some() {
+        return Ok((None, Vec::new()));
     }
+    let _starting = Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive).await?;
+    let services = manager(Machine::Local, &client.home);
+    services.recover(&service_name("lima"), bound).await?;
+    let (http, release) = (reqwest::Client::new(), home.path(Location::LimaRelease));
     let change = match needed(document, client, needs).await {
         Err(DriverError::Lima(LimaError::NotInstalled { .. })) => {
-            Lima::install(&reqwest::Client::new(), &home.path(Location::LimaRelease)).await?;
+            Lima::install(&http, &release).await?;
             needed(document, client, needs).await?
         }
         change => change?,
     };
-    Ok((change, lock))
+    let restarted = restarted(home, change.as_ref()).await?;
+    if let Some(change) = change.as_ref().filter(|change| !matches!(change, Change::Unchanged)) {
+        services.apply(&agent(client, None).await?, bound).await?;
+        Lima::install(&http, &release).await?;
+        let configuration = match change {
+            Change::Create => provisioned(&document.local.docker, None).await?,
+            _ => configuration(&document.local.docker),
+        };
+        let canonical = fs_err::tokio::canonicalize(&client.home).await?;
+        lima(EngineHome::User(&canonical), &client.path)?.apply(LIMA_INSTANCE, &configuration, change).await?;
+    }
+    Ok((change, restarted))
 }
 
-pub(crate) async fn start_guest(document: &Document, client: &crate::host::Host, change: Option<&Change>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let Some(change) = change.filter(|change| !matches!(change, Change::Unchanged)) else { return Ok(()) };
-    let canonical = fs_err::tokio::canonicalize(&client.home).await?;
-    let home = EngineHome::User(&canonical);
-    manager(Machine::Local, &client.home).apply(&agent(client, None).await?, bound).await?;
-    let http = reqwest::Client::new();
-    Lima::install(&http, &home.path(Location::LimaRelease)).await?;
-    let configuration = match change {
-        Change::Create => provisioned(&document.local.docker, None).await?,
-        _ => configuration(&document.local.docker),
-    };
-    Ok(lima(home, &client.path)?.apply(LIMA_INSTANCE, &configuration, change).await?)
-}
-
-pub(crate) async fn running(docker: &Docker) -> Result<Vec<String>, DockerError> {
+pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> Result<Vec<String>, DockerError> {
+    let Some(docker) = OptionFuture::from(change.filter(|change| change.restarts()).map(|_| connect(home))).await.transpose()?.flatten() else { return Ok(Vec::new()) };
     let listed = docker.api().list_containers(None::<ListContainersOptions>).await?;
     Ok(listed.into_iter().flat_map(|held| held.names.unwrap_or_default()).map(|name| name.trim_start_matches('/').to_owned()).collect())
 }
@@ -226,12 +221,9 @@ pub(crate) async fn agent(client: &crate::host::Host, start: Option<DockerStart>
             let services = manager(Machine::Local, &client.home);
             let canonical = fs_err::tokio::canonicalize(&client.home).await?;
             let agent = login_service(EngineHome::User(&canonical))?;
-            let ServiceId { name, scope } = &agent.id;
-            let files = services.machine.read_all([services.unit_path(&agent.id, agent.start).as_path()], (*scope).into()).await?;
-            let shown = services.status(*scope, name).await?;
-            let loaded = (shown.process != ProcessState::NotLoaded).then(|| (agent.id.clone(), shown));
+            let (name, observed) = (agent.id.name.clone(), services.observe(&agent.id.name, &[]).await?);
             let wanted = matches!(start, Some(DockerStart::Login)).then_some(agent);
-            Ok(services.plan(&service_name(""), wanted.as_slice(), &Observation { files, services: loaded.into_iter().collect(), ..Observation::default() })?)
+            Ok(services.plan(&name, wanted.as_slice(), &observed)?)
         }
         Os::Linux | Os::Macos => Ok(Plan::default()),
     }
@@ -246,16 +238,9 @@ pub fn login_service(home: EngineHome<'_>) -> Result<Service, DeploymentError> {
         id: ServiceId::new(service_name("lima"), Scope::User),
         program: "/usr/bin/lockf".to_owned(),
         arguments: iter::chain(arguments, Lima::start_arguments(LIMA_INSTANCE).map(str::to_owned)).collect(),
-        upload: None,
         environment: BTreeMap::from([("LIMA_HOME".to_owned(), text(folders.as_os_str())?), ("PATH".to_owned(), text(lima.search_path())?)]),
-        working_directory: None,
-        user: None,
-        limits: Limits::default(),
-        after: iter::empty().collect(),
-        start: Start::Login,
         restart: Restart::Always,
-        attempts: Attempts::Unlimited,
-        readiness: None,
         stop: Stop { signal: None, within: zirbana::app::process::Stop::within().into() },
+        ..
     })
 }

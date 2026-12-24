@@ -35,11 +35,12 @@ use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{WorkloadLabel, labelled, project, unit};
-use zirbana_deployment::record::Deployed;
+use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{POOLER, POOLER_PORT, PORT};
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot, StateBasis};
+use zirbana_state::Files;
+use zirbana_state::records::Fingerprint;
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
@@ -51,7 +52,7 @@ use crate::support::{home, unique};
 const MACHINE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd
 ";
-const ENTRY: [&str; 2] = ["sleep", "infinity"];
+const ENTRY: [&str; 3] = ["sh", "-c", "echo serving; exec sleep infinity"];
 const WITHIN: Duration = Duration::from_mins(2);
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -161,7 +162,7 @@ struct Workload {
 
 struct Deployment {
     release: DeploymentIdentity,
-    basis: StateBasis,
+    basis: Fingerprint,
     workloads: BTreeMap<String, Workload>,
     database: Name,
     cluster: i64,
@@ -197,6 +198,12 @@ impl Trial {
     fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
 
     fn plan_command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
+        let mut command = self.command(checkout, arguments);
+        command.arg(self.path("release.json"));
+        command
+    }
+
+    fn command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
         command
             .env_clear()
@@ -206,7 +213,6 @@ impl Trial {
             .env("ZIRBANA_MACHINE_WEB_KEY", &self.key)
             .current_dir(checkout)
             .args(arguments)
-            .arg(self.path("release.json"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -220,14 +226,14 @@ impl Trial {
 
     async fn apply(&self, checkout: &TempDir) -> Result<Output, Box<dyn Error>> { Ok(timeout(WITHIN, self.applying(checkout).output()).await??) }
 
-    async fn applied(&self, checkout: &TempDir) -> Result<(Report, Snapshot<Deployed>), Box<dyn Error>> {
+    async fn applied(&self, checkout: &TempDir) -> Result<(Report, Snapshot), Box<dyn Error>> {
         let report: Report = read(&succeeded(self.apply(checkout).await?)?)?;
         let state = self.state().await?;
         assert_eq!((report.failures.as_slice(), state.pending(), state.applied()), ([].as_slice(), None, Some(&report.release)), "apply of {} from {}", self.project, checkout.path().display());
         Ok((report, state))
     }
 
-    async fn state(&self) -> Result<Snapshot<Deployed>, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
+    async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
 
     fn name(&self, role: Role, database: &Name) -> Result<String, Box<dyn Error>> {
         Ok(match role {
@@ -304,7 +310,7 @@ impl Trial {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn assigned(state: &Snapshot<Deployed>) -> Result<&Name, Box<dyn Error>> {
+fn assigned(state: &Snapshot) -> Result<&Name, Box<dyn Error>> {
     let (database, machine) = state.contents.volumes.iter().exactly_one().map_err(|held| format!("{} assignments for one volume", held.len()))?;
     assert_eq!(machine.as_ref(), "web", "machine holding {database}");
     Ok(database)
@@ -351,11 +357,11 @@ async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<
                 "capacity": { "ssh": { "host": "127.0.0.1", "port": machine.port } },
                 "connection": { "host": { "hostKey": host.public_key().to_openssh()? } }
             }],
-            "place": [{ "workload": { "app": "app:web", "process": "serve" }, "on": "machine:web", "replicas": 2 }]
+            "place": [{ "workload": "app:web/process:serve", "on": "machine:web", "replicas": 2 }]
         }]
     });
     [&author, &runner].into_iter().try_for_each(|checkout| fs_err::write(checkout.path().join("backend.ts"), format!("export default {definition};\n")))?;
-    let store = ClaimStore::File { store: EngineHome::User(&folder.path().join("home")).path(Location::Directory(Directory::Store)), backend };
+    let store = ClaimStore::new(Files::new(EngineHome::User(&folder.path().join("home")).path(Location::Directory(Directory::Store))), &backend, None);
     let key = login.to_openssh(LineEnding::LF)?.to_string();
     let mut trial = Trial { docker, machine, project, environment, store, folder, author, runner, key };
     let outcome = tokio::select! {
@@ -432,6 +438,31 @@ async fn a_changed_workload_requires_a_new_review_before_recovery(#[case] role: 
         let running = trial.workloads().await?.into_iter().filter_map(|(unit, held)| (held.state == RUNNING).then_some(unit)).collect::<BTreeSet<_>>();
         assert_eq!(running, serving, "release {} after {change:?} {name}", restored.release.revision);
         assert_eq!(trial.pooled_rows().await?, [(cluster, trial.project.name.clone())], "cluster and row through PgBouncer after {change:?} {name}");
+        Ok(())
+    })
+    .await
+}
+
+// --- [ADDRESSES]
+
+#[tokio::test]
+async fn logs_read_every_replica_and_a_saved_removal_applies_from_another_checkout() -> Result<(), Box<dyn Error>> {
+    staged("release-address", async |trial| {
+        let Deployment { workloads, .. } = trial.completed().await?;
+        let environment = trial.environment.as_ref();
+        let printed = async |name: &str| -> Result<Vec<String>, Box<dyn Error>> {
+            let printed = succeeded(timeout(WITHIN, trial.command(&trial.runner, &["logs", name, environment]).output()).await??)?;
+            Ok(String::from_utf8(printed)?.lines().map(str::to_owned).sorted().collect())
+        };
+        let each = [1, 2].map(|replica| format!("machine:web/app:web/process:serve/replica:{replica} serving"));
+        assert_eq!((printed("app:web").await?, printed("app:web/process:serve/replica:2").await?), (each.to_vec(), vec!["serving".to_owned()]), "logs of the app and of one replica");
+
+        succeeded(timeout(WITHIN, trial.plan_command(&trial.author, &["destroy", environment, "--workloads", "--out"]).output()).await??)?;
+        assert_eq!(trial.workloads().await?, workloads, "reviewing the removal changes nothing");
+        let refused = timeout(WITHIN, trial.plan_command(&trial.runner, &["apply", "--parallel", "2", "--plan"]).output()).await??;
+        assert_eq!((ExitCode::try_from(refused.status), trial.workloads().await?), (Ok(ExitCode::DataErr), workloads), "{}", String::from_utf8_lossy(&refused.stderr));
+        succeeded(trial.apply(&trial.runner).await?)?;
+        assert_eq!(states(&trial.workloads().await?), BTreeMap::new(), "the saved removal took every workload of {}", trial.project);
         Ok(())
     })
     .await

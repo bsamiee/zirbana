@@ -5,19 +5,26 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use url::Url;
 
-use crate::names::{UserName, VariableName};
+use crate::names::VariableName;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "IncusMachine", description = "Virtual machine capacity in an Incus project.")]
+#[schemars(rename = "IncusMachine", description = "Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing.")]
 pub struct Machine {
     pub endpoint: Endpoint,
     pub project: String,
     pub cpus: Option<NonZero<u32>>,
     #[schemars(description = "VM memory limit in bytes.")]
     pub memory_bytes: Option<NonZero<u64>>,
+    #[schemars(description = "The image fingerprint or alias.")]
+    pub image: Option<String>,
+    pub remote: Option<crate::network::Endpoint>,
+    pub pool: Option<String>,
+    pub network: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<String>,
     pub credential: Option<VariableName>,
 }
 
@@ -27,23 +34,6 @@ pub struct Machine {
 pub enum Endpoint {
     Unix(#[serde(deserialize_with = "unix_socket")] PathBuf),
     Https(#[serde(deserialize_with = "https_endpoint")] Url),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "IncusLaunch", description = "Provision a virtual machine from an Incus image.")]
-pub struct Launch {
-    #[schemars(description = "The image fingerprint or alias.")]
-    pub image: String,
-    pub remote: Option<crate::network::Endpoint>,
-    pub pool: Option<String>,
-    pub network: Option<String>,
-    #[serde(default)]
-    pub profiles: Vec<String>,
-    #[serde(default)]
-    pub user: UserName,
-    #[schemars(description = "Use the guest's private address. Omit for the usual Incus private network.")]
-    pub private: Option<bool>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

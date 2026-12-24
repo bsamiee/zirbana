@@ -52,11 +52,7 @@ impl RouteProvider for SubnetRoutes {
     fn attaches(&self) -> bool { false }
 
     async fn read(&self) -> Result<RouteTable, ProviderError> {
-        #[derive(Deserialize)]
-        struct Listing {
-            routes: Vec<Native>,
-        }
-        let listed = self.networks.client.list(self.path(), [], |page: Listing| page.routes).await?;
+        let listed = self.networks.client.list::<Native>(self.path(), []).await?;
         let (routes, inherited) = listed.into_iter().map(Route::from).partition(|route| route.managed);
         Ok(RouteTable { routes, inherited, ..RouteTable::default() })
     }

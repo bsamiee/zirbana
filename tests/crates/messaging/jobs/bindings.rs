@@ -7,9 +7,9 @@ use insta::assert_snapshot;
 use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::error::Category;
-use zirbana_jobs::bindings::{Request, Source, WorkerOptions};
+use zirbana_jobs::bindings::{Group, Request, Source, WorkerOptions};
 use zirbana_jobs::{
-    Cancellation, CancellationReason, Completion, DeadLetter, DeadLetterCause, Envelope, InitialPosition, Lease, MissedTimes, Outcome, PositiveDuration, Replay, RetryPolicy, Shutdown, StreamOrigin,
+    Cancellation, CancellationReason, Completion, DeadLetter, DeadLetterCause, Envelope, InitialPosition, Lease, MissedTimes, Outcome, PositiveDuration, Replay, RetryPolicy, StreamOrigin,
     WorkerConfig, WorkerEvent,
 };
 use zirbana_jobs_tests::{Failed, decoded};
@@ -48,9 +48,9 @@ fn time_holds_lengths_to_the_most_microseconds_a_store_counts(#[case] length: Du
 
 #[test]
 fn an_opening_keeps_its_defaults_apart_from_the_settings_it_states() -> Result<(), Failed> {
-    let bare = decoded::<WorkerOptions>(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}}}"#)?.worker;
+    let bare = decoded::<WorkerOptions>(r#"{"source":{"url":"postgres://db/media","name":"uploads"}}"#)?.worker;
     let full = decoded::<WorkerOptions>(
-        r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"lease":"4s","poll_interval":"20ms","timeout":"2m",
+        r#"{"source":{"url":"postgres://db/media","name":"uploads"},"worker":{"lease":"4s","poll_interval":"20ms","timeout":"2m",
             "retry":{"attempts":3,"cap":"90s","initial":"8s","jitter":true},"version":"build-7","schedule":{"cron":"0 3 * * *","name":"digest","missed":"all"}}}"#,
     )?
     .worker;
@@ -66,14 +66,14 @@ fn an_opening_keeps_its_defaults_apart_from_the_settings_it_states() -> Result<(
 
 #[test]
 fn a_source_names_its_queue_or_the_group_and_start_position_of_its_stream() -> Result<(), Failed> {
-    let queue = decoded::<WorkerOptions>(r#"{"source":{"queue":{"url":"postgres://media@db:5432/media","pool_url":"postgres://media@db:6432/media","name":"uploads"}}}"#)?;
-    let stream = |from| decoded::<WorkerOptions>(&format!(r#"{{"source":{{"stream":{{"url":"postgres://db/activity","name":"changes","group":"api/feed"{from}}}}}}}"#));
+    let queue = decoded::<WorkerOptions>(r#"{"source":{"url":"postgres://media@db:5432/media","pool_url":"postgres://media@db:6432/media","name":"uploads"}}"#)?;
+    let stream = |from| decoded::<WorkerOptions>(&format!(r#"{{"source":{{"url":"postgres://db/activity","name":"changes","group":{{"name":"api/feed"{from}}}}}}}"#));
     assert_matches!(
         queue.source,
-        Source::Queue { url, pool_url: Some(pool), name } if (url.as_str(), pool.as_str(), name.as_str()) == ("postgres://media@db:5432/media", "postgres://media@db:6432/media", "uploads")
+        Source { url, pool_url: Some(pool), name, group: None } if (url.as_str(), pool.as_str(), name.as_str()) == ("postgres://media@db:5432/media", "postgres://media@db:6432/media", "uploads")
     );
     let read = |source| match source {
-        Source::Stream { url, pool_url: None, name, group, from } => Some((url, name, group, from)),
+        Source { url, pool_url: None, name, group: Some(Group { name: group, from }) } => Some((url, name, group, from)),
         _ => None,
     };
     let expected = |from| Some(("postgres://db/activity".to_owned(), "changes".to_owned(), "api/feed".to_owned(), from));
@@ -100,48 +100,46 @@ fn complete_decodes_its_outcome(#[case] outcome: &str, #[case] want: Outcome) ->
 #[test]
 fn each_request_decodes_by_its_one_key() -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
     let completed = decoded::<Request>(r#"{"complete":{"id":"7","delivery":"8","outcome":"completed"}}"#)?;
-    let (stated, bare) = (decoded::<Request>(r#"{"shutdown":{"grace_period":"30s"}}"#)?, decoded::<Request>(r#"{"shutdown":{}}"#)?);
     assert_matches!(completed, Request::Complete(Completion { id, delivery, outcome: Outcome::Completed }) if (id.as_str(), delivery.as_str()) == ("7", "8"));
-    assert_matches!((stated, bare), (Request::Shutdown(stated), Request::Shutdown(bare)) if (stated.grace_period.get(), bare.grace_period.get()) == (Duration::from_secs(30), Duration::from_secs(8)));
+    assert_matches!(decoded::<Request>(r#""shutdown""#)?, Request::Shutdown);
     Ok(())
 }
 
 #[test]
 fn published_schema_advertises_the_retry_contract_and_shutdown_default() {
     let open = schemars::schema_for!(WorkerOptions);
-    let stop = schemars::schema_for!(Shutdown);
     let retry = open.as_value().pointer("/$defs/WorkerConfig/properties/retry/default");
     let document = open.as_value();
     let dereference = |schema: &serde_json::Value| schema.get("$ref").and_then(serde_json::Value::as_str).and_then(|reference| document.pointer(reference.trim_start_matches('#')));
     let attempts = document.pointer("/$defs/WorkerConfig/properties/retry").and_then(dereference).and_then(|inputs| inputs.pointer("/properties/attempts"));
     assert_eq!(retry, Some(&serde_json::json!({"attempts":5,"cap":"PT5M","initial":"PT1S","jitter":false})), "SDKs can obtain the same retry defaults exposed by an omitted declaration");
     assert_eq!(attempts.and_then(|schema| schema.get("minimum")).and_then(serde_json::Value::as_f64), Some(1.0), "a job has at least one attempt");
-    assert_eq!(stop.as_value().pointer("/properties/grace_period/default"), Some(&serde_json::json!("PT8S")), "the schema publishes the default shutdown grace");
+    assert_eq!(document.pointer("/$defs/WorkerConfig/properties/grace_period/default"), Some(&serde_json::json!("PT8S")), "the schema publishes the default shutdown grace");
 }
 
 #[rstest]
 #[case::answer_with_a_field_no_form_holds(r#"{"retry":{"after":"10s"}}"#, refused::<Outcome>, &["retry", "after"], "unknown field")]
 #[case::answer_retrying_after_no_time(r#"{"retry":{"delay":"0s"}}"#, refused::<Outcome>, &["retry", "delay"], "is not above zero")]
-#[case::opening_with_a_cron_beside_its_source(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"cron":"0 3 * * *"}"#, refused::<WorkerOptions>, &["cron"], "unknown field")]
-#[case::opening_of_no_known_source(r#"{"source":{"store":"postgres"}}"#, refused::<WorkerOptions>, &["source"], "unknown variant")]
+#[case::opening_with_a_cron_beside_its_source(r#"{"source":{"url":"postgres://db/media","name":"uploads"},"cron":"0 3 * * *"}"#, refused::<WorkerOptions>, &["cron"], "unknown field")]
+#[case::opening_of_no_known_source(r#"{"source":{"store":"postgres"}}"#, refused::<WorkerOptions>, &["source", "store"], "unknown field")]
 #[case::opening_of_a_schedule_with_an_empty_list_element(
-    r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"schedule":{"cron":"0,,5 3 * * *"}}}"#,
+    r#"{"source":{"url":"postgres://db/media","name":"uploads"},"worker":{"schedule":{"cron":"0,,5 3 * * *"}}}"#,
     refused::<WorkerOptions>,
     &["worker", "schedule", "cron"], "cron expression `0,,5 3 * * *` is refused"
 )]
-#[case::opening_of_a_stream_without_its_group(
-    r#"{"source":{"stream":{"url":"postgres://db/a","name":"a"}}}"#,
+#[case::opening_of_a_group_without_its_name(
+    r#"{"source":{"url":"postgres://db/a","name":"a","group":{}}}"#,
     refused::<WorkerOptions>,
-    &["source", "stream"], "missing field `group`"
+    &["source", "group"], "missing field `name`"
 )]
-#[case::opening_retrying_by_a_backoff(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"retry":{"backoff":"exponential"}}}"#, refused::<WorkerOptions>, &["worker", "retry", "backoff"], "unknown field")]
-#[case::opening_of_no_attempts(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"retry":{"attempts":0}}}"#, refused::<WorkerOptions>, &["worker", "retry", "attempts"], "expected a nonzero u32")]
-#[case::opening_timed_out_after_no_time(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"timeout":"0s"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "is not above zero")]
-#[case::opening_timed_out_below_zero(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"timeout":"-1ns"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "is not above zero")]
-#[case::opening_timed_out_by_a_part_of_a_microsecond(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"timeout":"1ns"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "holds a part of a microsecond")]
-#[case::opening_timed_out_in_months(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"timeout":"1mo"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "has no fixed length")]
-#[case::opening_timed_out_with_no_unit(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"timeout":"10"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "duration")]
-#[case::stop_with_a_field_it_lacks(r#"{"grace_period":"30s","timeout":"1m"}"#, refused::<Shutdown>, &["timeout"], "unknown field")]
+#[case::opening_retrying_by_a_backoff(r#"{"source":{"url":"postgres://db/media","name":"uploads"},"worker":{"retry":{"backoff":"exponential"}}}"#, refused::<WorkerOptions>, &["worker", "retry", "backoff"], "unknown field")]
+#[case::opening_of_no_attempts(r#"{"source":{"url":"postgres://db/media","name":"uploads"},"worker":{"retry":{"attempts":0}}}"#, refused::<WorkerOptions>, &["worker", "retry", "attempts"], "expected a nonzero u32")]
+#[case::opening_timed_out_after_no_time(r#"{"source":{"url":"postgres://db/media","name":"uploads"},"worker":{"timeout":"0s"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "is not above zero")]
+#[case::opening_timed_out_below_zero(r#"{"source":{"url":"postgres://db/media","name":"uploads"},"worker":{"timeout":"-1ns"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "is not above zero")]
+#[case::opening_timed_out_by_a_part_of_a_microsecond(r#"{"source":{"url":"postgres://db/media","name":"uploads"},"worker":{"timeout":"1ns"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "holds a part of a microsecond")]
+#[case::opening_timed_out_in_months(r#"{"source":{"url":"postgres://db/media","name":"uploads"},"worker":{"timeout":"1mo"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "has no fixed length")]
+#[case::opening_timed_out_with_no_unit(r#"{"source":{"url":"postgres://db/media","name":"uploads"},"worker":{"timeout":"10"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "duration")]
+#[case::opening_of_no_slots(r#"{"source":{"url":"postgres://db/media","name":"uploads"},"slots":0}"#, refused::<WorkerOptions>, &["slots"], "expected a nonzero u16")]
 fn message_outside_its_form_is_refused_at_its_field(
     #[case] message: &str,
     #[case] decode: fn(&str) -> Result<(), serde_path_to_error::Error<serde_json::Error>>,

@@ -44,7 +44,7 @@ const VOLUME: &str = "/var/lib/postgresql";
 
 pub(super) fn pooler(project: &Project, name: &str) -> String { project.container_name(format_args!("{name}-pgbouncer")) }
 
-fn upload(path: &str, contents: impl Into<Vec<u8>>) -> Upload { Upload { path: path.to_owned(), uid: USER, gid: USER, bytes: contents.into().into(), .. } }
+pub(super) fn upload(path: &str, contents: impl Into<Vec<u8>>) -> Upload { Upload { path: path.to_owned(), uid: USER, gid: USER, bytes: contents.into().into(), .. } }
 
 #[must_use]
 pub fn readiness(port: NonZero<u16>) -> NEVec<String> {
@@ -60,11 +60,7 @@ pub fn readiness(port: NonZero<u16>) -> NEVec<String> {
 pub(super) fn server(password: &SecretString, settings: &BTreeMap<String, String>, shared: u64, disposable: Option<&[&str]>) -> (ContainerCreateBody, Vec<Upload>) {
     let [config_file, hba_file] = [("config_file", CONFIG), ("hba_file", HBA)].map(|(setting, path)| format!("{setting}={path}"));
     let stated = ["listen_addresses=*", &config_file, &hba_file].into_iter().chain(disposable.into_iter().flat_map(|stated| DISPOSABLE.iter().chain(stated).copied()));
-    let storage = Mount {
-        target: Some(VOLUME.to_owned()),
-        typ: Some(if disposable.is_some() { MountType::TMPFS } else { MountType::VOLUME }),
-        ..Mount::default()
-    };
+    let storage = Mount { target: Some(VOLUME.to_owned()), typ: Some(if disposable.is_some() { MountType::TMPFS } else { MountType::VOLUME }), ..Mount::default() };
     let body = ContainerCreateBody {
         cmd: Some(iter::once("postgres".to_owned()).chain(stated.flat_map(|setting| ["-c".to_owned(), setting.to_owned()])).collect()),
         env: Some(iter::once(format!("{PASSWORD}={}", password.expose_secret())).chain(disposable.map(|_| "POSTGRES_INITDB_ARGS=--no-sync".to_owned())).collect()),

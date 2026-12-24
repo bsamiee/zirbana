@@ -10,10 +10,9 @@ use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use tokio::sync::Semaphore;
 use zirbana::app::App;
-use zirbana::app::process::{Once, Process};
+use zirbana::app::process::{Process, Trigger};
 use zirbana::app::source::Source;
 use zirbana::environment::Environment;
-use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
@@ -23,10 +22,9 @@ use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::resources::Resources;
-use zirbana_placement::services::Instance;
-use zirbana_state::journal::Revision;
+use zirbana_state::records::Revision;
 
-use self::configuration::{Configuration, plain};
+use self::configuration::Configuration;
 use self::container::{Mode, ProcessContainer, ProcessSettings, process_name};
 use self::process::{Launch, Launcher};
 use crate::DeploymentError;
@@ -34,6 +32,7 @@ use crate::host::Host;
 use crate::host::paths::EngineHome;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled, session};
 use crate::record::Record;
+use crate::state::Claim;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -78,23 +77,18 @@ pub(crate) async fn launched(
     (document, input): (&Document, Option<&image::BuildInput>),
     host: &Host,
     resources: &Resources,
-    record: &Record,
+    (claim, record): (&Claim, &Record),
     bound: NonZero<usize>,
 ) -> Result<Vec<Launch>, DeploymentError> {
     let (instances, dependencies) = (resources.instances.as_slice(), resources.dependencies(document));
-    let proxy = instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::name);
-    let serving = crate::services::serving(record);
     let project = &project.clone().owned_by(session(EngineHome::User(&host.home), &host.engine.version, &project.name)?);
     docker.recover_replacements(project).await?;
     let mut requested = document
         .apps
         .iter()
         .filter_map(|app| {
-            let rows = app.processes().filter(|(_, row)| !matches!(row.once, Once::Seed { .. })).map(|(name, row)| (name, row, None)).collect::<Vec<_>>();
-            (!rows.is_empty()).then(|| {
-                let configuration = configuration::local((document, project), app, instances, &serving, proxy);
-                (&app.id, AppRequest { app, rows, configuration })
-            })
+            let rows = app.processes().filter(|(_, row)| !matches!(row.run, Trigger::Seed(_))).map(|(name, row)| (name, row, None)).collect::<Vec<_>>();
+            (!rows.is_empty()).then(|| (&app.id, AppRequest { app, rows, configuration: configuration::local((document, project), app, instances, record) }))
         })
         .collect::<BTreeMap<_, _>>();
     if !document.apps.is_empty() {
@@ -105,18 +99,18 @@ pub(crate) async fn launched(
             Source::Image(_) => None,
             Source::Base(_) | Source::Files(_) => input,
         };
-        Box::pin(image::image((docker, daemon), host, (&document.backend, project), app, source, &plain(app, None), (None, bound))).await
+        Box::pin(image::image((docker, daemon), host, (&document.backend, project), app, source, (None, bound))).await
     };
     let (mut started, mut rejected) = (Vec::new(), Vec::new());
     for mut wave in dependencies.waves() {
-        wave.retain(|app| match missing_producer(app, dependencies.producers(app), &started) {
+        wave.retain(|app| match missing_producer(app, &dependencies.producers(app), &started) {
             Some(failure) => {
                 rejected.push(failure);
                 false
             }
             None => true,
         });
-        let seed_failures = seeds::run((docker, daemon, project), (document, host), instances, record, &image, &wave).await?;
+        let seed_failures = seeds::run((docker, daemon, project), (document, instances), (claim, record), &image, &wave).await?;
         wave.retain(|app| !seed_failures.iter().any(|failed| failed.app == *app.name()));
         rejected.extend(seed_failures);
         let current = wave.iter().filter_map(|app| requested.remove(app)).collect();
@@ -148,7 +142,7 @@ pub(crate) async fn deployed(
         .filter_map(|app| {
             let rows = app
                 .processes()
-                .filter(|(_, row)| !row.once.is_task())
+                .filter(|(_, row)| !row.run.is_task())
                 .flat_map(|(name, row)| {
                     let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
                     let copies = placement.get(&reference).map_or(0, |copies| copies.get());
@@ -166,8 +160,8 @@ pub(crate) async fn deployed(
     reconciled(target, host, requests, mode, image, bound).await
 }
 
-pub(crate) fn missing_producer<'called>(app: &Id<{ Kind::App }>, needed: impl Iterator<Item = &'called ProcessReference>, started: &[Launch]) -> Option<LaunchFailure> {
-    let missing = needed.filter(|need| !started.iter().any(|process| process.continuous() && process.reference == **need)).collect::<Vec<_>>();
+pub(crate) fn missing_producer(app: &Id<{ Kind::App }>, needed: &[ProcessReference], started: &[Launch]) -> Option<LaunchFailure> {
+    let missing = needed.iter().filter(|need| !started.iter().any(|process| process.continuous() && process.reference == **need)).collect::<Vec<_>>();
     (!missing.is_empty()).then(|| {
         let app = app.name();
         let reason = format!("has no ready producer for {}", missing.iter().format(", "));

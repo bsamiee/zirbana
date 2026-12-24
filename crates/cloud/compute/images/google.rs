@@ -1,39 +1,39 @@
 use async_trait::async_trait;
-use google_cloud_compute_v1::client;
-use google_cloud_compute_v1::model::{Image, image};
-use google_cloud_gax::options::RequestOptionsBuilder;
+use google_cloud_compute_v1::model::{self, image};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::Location;
-use zirbana_accounts::google::optional;
-use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Submission};
+use zirbana_accounts::compute_engine::{Kind, Native, marks, zone_of};
+use zirbana_accounts::google::Project;
+use zirbana_accounts::{Observation, ProviderError, Refusal};
 
-use super::ImageProvider;
-use crate::machines::Instance;
-use crate::machines::google::{Zone, found_as, labelled_owner, labels, name_of, owned, refused, submit};
+use super::Image;
+use crate::disks::bytes;
+use crate::disks::google::source;
+use crate::hardware::architecture;
+use crate::machines::Machine;
+use crate::machines::google::PROVIDER;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl ImageProvider for Zone {
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
-        let answer = self.images().await?.get().set_project(&self.project).set_image(name_of("resource", lookup)).send().await;
-        let found = owned(optional(answer, "read the Compute Engine image")?, lookup, |found: &Image| &found.labels)?;
-        found.map(|held| found_as(held.name, held.id, labelled_owner(&held.labels), held.status == Some(image::Status::Ready), ())).transpose()
+impl Kind for Image {
+    type Native = model::Image;
+
+    async fn body(project: &Project, _: &str, machine: &Observation<Machine>, owner: Uuid) -> Result<model::Image, ProviderError> {
+        let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref());
+        let boot = boot.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("an image needs a persistent boot disk")))?;
+        Ok(model::Image::new().set_source_disk(source(project, zone_of(project, &machine.location)?, boot)).set_labels(marks(owner)))
     }
 
-    async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref()).ok_or_else(|| refused(&machine.identity.id, "an image needs a persistent boot disk"))?;
-        let name = name_of("resource", Lookup::Owner(owner));
-        let body = Image::new().set_name(&name).set_source_disk(format!("projects/{}/zones/{}/disks/{boot}", self.project, self.name)).set_labels(labels(owner));
-        let operation = submit!(self, Location::Global, self.images().await?.insert().set_body(body), owner, "capture the Compute Engine image")?;
-        Ok(Submission::new(name, operation))
+    async fn observe(_: &Project, native: model::Image) -> Result<Observation<Self>, ProviderError> {
+        let named = native.architecture.as_ref().filter(|arch| **arch != image::Architecture::Unspecified);
+        let observed = Self {
+            architecture: named.and_then(image::Architecture::name).map(architecture),
+            minimum_disk_bytes: bytes(native.disk_size_gb),
+            created_at: native.creation_timestamp.as_deref().and_then(|at| at.parse().ok()),
+        };
+        Ok(Observation {
+            failure: (native.status == Some(image::Status::Failed)).then(|| "capturing the Compute Engine image failed".to_owned()),
+            ..native.observation(native.status == Some(image::Status::Ready), observed)?
+        })
     }
-
-    async fn delete(&self, image: &Observation<()>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        submit!(self, Location::Global, self.images().await?.delete().set_image(&image.identity.id), request, "delete the Compute Engine image").map(Some)
-    }
-}
-
-impl Zone {
-    async fn images(&self) -> Result<client::Images, ProviderError> { self.client.open(async |credentials| client::Images::builder().with_credentials(credentials).build().await).await }
 }

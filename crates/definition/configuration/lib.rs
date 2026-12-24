@@ -1,4 +1,4 @@
-#![feature(deref_patterns, normalize_lexically)]
+#![feature(default_field_values, deref_patterns, normalize_lexically)]
 
 mod csharp;
 mod errors;

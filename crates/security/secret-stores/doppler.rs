@@ -30,6 +30,6 @@ impl Client {
         }
         let secrets = decoded?;
         let is_scope = [("DOPPLER_PROJECT", project), ("DOPPLER_CONFIG", config)].into_iter().all(|(name, requested)| secrets.get(name).is_none_or(|held| held.expose_secret() == requested));
-        is_scope.then_some(Some(secrets)).ok_or_else(|| ProviderError::configuration(PROVIDER, format_args!("config `{config}` of project `{project}`"), "the token belongs to another config"))
+        is_scope.then_some(Some(secrets)).ok_or_else(|| PROVIDER.refuse(format_args!("config `{config}` of project `{project}`"), "the token belongs to another config"))
     }
 }

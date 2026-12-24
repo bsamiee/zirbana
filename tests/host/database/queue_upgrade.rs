@@ -94,8 +94,8 @@ async fn send(producer: &mut PgConnection) -> Result<Uuid, sqlx::Error> { sqlx::
 async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_retry() -> Result<(), Box<dyn Error>> {
     let unsupported = "42883";
     let case = LocalServices::new("host-queue-upgrade").await?;
-    let uploads = json!({"queue": {"name": "uploads", "retention": "3d"}});
-    let apply = || case.apply(json!({"media": {"inbox": {"receive": {"queue": uploads}}}, "notify": {"uploads": uploads}}), shared(ResourceKind::Postgres, &[]));
+    let uploads = json!({"name": "uploads", "retention": "3d"});
+    let apply = || case.apply(json!({"media": {"inbox": {"receive": {"queue": uploads}}}, "notify": {"uploads": {"queue": uploads}}}), shared(ResourceKind::Postgres, &[]));
     apply().await?;
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let address = endpoints(&held)?;
@@ -152,7 +152,7 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     assert_eq!(send(&mut producer).await?, sent, "the producer repeats its key after the retry");
     let completed = sqlx::query_scalar::<_, bool>("SELECT jobs.complete($1, $2)").bind(sent).bind(delivery).fetch_one(&mut worker).await?;
     assert!(completed, "delivery {delivery} from before the upgrade completes {sent}");
-    let jobs = sqlx::query_as::<_, (Value, String)>("SELECT message, state::text FROM jobs.job").fetch_all(&mut admin).await?;
+    let jobs = sqlx::query_as::<_, (Value, String)>("SELECT message, coalesce(outcome::text, 'waiting') FROM jobs.job").fetch_all(&mut admin).await?;
     let waiting = [first, second, next, digest].map(|slot| (json!(slot), "waiting".to_owned()));
     assert_eq!(jobs.into_iter().counts(), waiting.into_iter().chain([(json!(42), "done".to_owned())]).counts(), "one job for each slot and one for the upload");
 

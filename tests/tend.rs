@@ -1,5 +1,4 @@
 use core::error::Error;
-use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
@@ -14,25 +13,22 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tiny_http::{Method, Server};
 use url::Url;
-use zirbana::container::Logs;
 use zirbana::names::Name;
-use zirbana::quantities::Size;
 use zirbana_build::WorkingTree;
-use zirbana_deployment::development::cleanup::{EngineFiles, LogLimits, Prunable, plan, timer};
+use zirbana_deployment::development::cleanup::{EngineFiles, plan};
 use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::machines::bootstrap::timer;
 use zirbana_deployment::machines::daemons::manager;
 use zirbana_deployment::ownership::{checkout, home_identity};
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_machine::Machine;
-use zirbana_placement::resources::{Os, resolved};
-use zirbana_project_tests::decode;
-use zirbana_service_manager::{InstalledService, Manager, Scope, ServiceId, ServiceManager};
+use zirbana_machine::files::Entry;
+use zirbana_service_manager::supervision::Scope;
+use zirbana_service_manager::{InstalledService, Manager, ServiceId, ServiceManager};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 const NOW: Timestamp = Timestamp::constant(1_795_521_600, 0);
-
-const LIMIT: Logs = Logs { max_size: Size(NonZero::new(1_048_576).unwrap()), max_files: NonZero::<u32>::MIN };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -42,15 +38,9 @@ fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> { pairs.iter().map(
 
 fn set(items: &[&str]) -> BTreeSet<String> { items.iter().map(|&item| item.to_owned()).collect() }
 
-fn truncated(names: &[&str]) -> BTreeMap<String, BTreeSet<NonZero<u32>>> { names.iter().map(|&name| (name.to_owned(), BTreeSet::new())).collect() }
-
-fn sized(logs: &[(&str, u64)]) -> BTreeMap<String, u64> { logs.iter().map(|&(file, length)| (file.to_owned(), length)).collect() }
-
 fn installed(name: &str, command: Option<&[&str]>) -> InstalledService {
     InstalledService { service: ServiceId::new(name.to_owned(), Scope::User), path: PathBuf::from(name), command: command.map(|words| words.iter().map(|&word| word.to_owned()).collect()) }
 }
-
-fn limits(stated: &[(&str, Logs)]) -> LogLimits { LogLimits(stated.iter().map(|&(name, limits)| (name.to_owned(), limits)).collect()) }
 
 fn services(manager_kind: Manager, home: &Path) -> ServiceManager { ServiceManager { manager: manager_kind, ..manager(Machine::Local, home) } }
 
@@ -102,6 +92,7 @@ fn pruning_removes_each_abandoned_session_of_this_home_and_leaves_active_and_for
             let named = |id: &str| groups.iter().find_map(|(group, marks)| id.strip_prefix(group)?.starts_with('-').then_some(marks)).filter(|_| !removed.contains(id));
             let (status, body) = match (request.method(), segments.as_slice()) {
                 (Method::Get, ["containers", "json"]) => (200, json!(listed("container").iter().map(|(id, marks)| json!({"Id":id, "Labels":marks, "State":"exited"})).collect::<Vec<_>>())),
+                (Method::Get, ["images", "json"]) => (200, json!([])),
                 (Method::Get, ["networks"]) => (200, json!(listed("network").iter().map(|(id, marks)| json!({"Id":id, "Name":id, "Labels":marks})).collect::<Vec<_>>())),
                 (Method::Get, ["volumes"]) => {
                     let volumes = listed("volume").iter().map(|(id, marks)| json!({"Name":id, "Labels":marks, "Driver":"local", "Mountpoint":"/", "Scope":"local", "Options":{}})).collect::<Vec<_>>();
@@ -159,111 +150,20 @@ fn each_folder_has_a_project_its_containers_name(#[case] folder: &str, #[case] p
 // --- [ENGINE_FILES]
 
 #[test]
-fn logs_rotate_above_the_limit_recorded_for_their_service() {
-    let names = ["past", "at", "manual", "unstated"].map(|name| format!("zirbana.tools.local.{name}"));
-    let [past, at, manual, unstated] = names.each_ref().map(String::as_str);
-    let files = EngineFiles {
-        services: names.iter().map(|name| installed(name, Some(&[]))).collect(),
-        logs: sized(&[
-            ("zirbana.tools.local.past.log", 1_048_577),
-            ("zirbana.tools.local.at.log", 1_048_576),
-            ("zirbana.tools.local.manual.log", 1_048_577),
-            ("zirbana.tools.local.manual.log.1", 1),
-            ("zirbana.tools.local.unstated.log", 1_048_577),
-        ]),
-        log_limits: limits(&[(past, LIMIT), (at, LIMIT), (manual, LIMIT)]),
-        ..EngineFiles::default()
-    };
-    let want = Prunable { rotated: truncated(&[past, manual]), removed: set(&["zirbana.tools.local.manual.log.1"]), ..Prunable::default() };
-    assert_eq!(plan(EngineHome::User(Path::new("/Users/dev")), &files), want, "a limit of 1048576 bytes for three services and none for {unstated}");
-}
-
-#[test]
-fn sparse_log_rotation_moves_existing_generations_without_overflow() {
-    let name = "zirbana.tools.local.sync";
-    let excess = format!("{name}.log.{}", u32::MAX);
-    let files = EngineFiles {
-        services: vec![installed(name, Some(&[]))],
-        logs: sized(&[(&format!("{name}.log"), 1_048_577), (&format!("{name}.log.2"), 1), (&format!("{name}.log.{}", u32::MAX - 2), 1), (&excess, 1)]),
-        log_limits: limits(&[(name, Logs { max_files: NonZero::<u32>::MAX, ..LIMIT })]),
-        ..EngineFiles::default()
-    };
-    let rotated = BTreeMap::from([(name.to_owned(), [1, 3, u32::MAX - 1].into_iter().filter_map(NonZero::new).collect())]);
-    let want = Prunable { rotated, removed: set(&[&excess]), ..Prunable::default() };
-    assert_eq!(plan(EngineHome::User(Path::new("/Users/dev")), &files), want, "sparse archives move to their immediate successors inside the declared count");
-}
-
-#[test]
-fn declared_log_policy_survives_its_record() -> Result<(), Box<dyn Error>> {
-    let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"logs":{"maxSize":"1MiB","maxFiles":3}}]}}"#)?;
-    let daemons = resolved(&document, Os::Macos).map_err(|refusals| refusals.first().to_string())?.daemons;
-    let name = "zirbana.tools.local.sync";
-    let stated = LogLimits(daemons.iter().filter_map(|daemon| Some((name.to_owned(), daemon.logs?))).collect());
-    let files = EngineFiles {
-        services: vec![installed(name, Some(&[]))],
-        logs: sized(&[("zirbana.tools.local.sync.log", 1_048_577), ("zirbana.tools.local.sync.log.1", 12), ("zirbana.tools.local.sync.log.2", 10), ("zirbana.tools.local.sync.log.3", 8)]),
-        log_limits: zirbana::decoding::read(&serde_json::to_vec(&stated)?)?,
-        ..EngineFiles::default()
-    };
-    let rotated = BTreeMap::from([(name.to_owned(), [1, 2].into_iter().filter_map(NonZero::new).collect())]);
-    assert_eq!(
-        plan(EngineHome::User(Path::new("/Users/dev")), &files),
-        Prunable { rotated, removed: set(&["zirbana.tools.local.sync.log.3"]), ..Prunable::default() },
-        "the declared 1 MiB limit and three-file total make room for the active log and two generations",
-    );
-    Ok(())
-}
-
-#[test]
-fn orphan_logs_are_removed_only_with_complete_service_evidence() {
+fn an_engine_goes_once_every_service_states_a_command_that_leaves_it() {
     let home = EngineHome::User(Path::new("/Users/dev"));
     let mut files = EngineFiles {
         engines: BTreeMap::from([("1.4.2".to_owned(), PathBuf::from("/Users/dev/.zirbana/engine/1.4.2/zirbana"))]),
-        services: vec![installed("zirbana.tools.local.sync", Some(&["/opt/sync"])), installed("zirbana.tools.local.manual", Some(&["/opt/manual"]))],
-        logs: sized(&[
-            ("zirbana.tools.local.sync.log", 1_048_577),
-            ("zirbana.tools.local.sync.log.4", 1),
-            ("zirbana.tools.local.manual.log", 1),
-            ("zirbana.tools.local.sync-old.log", 1),
-            ("zirbana.tools.local.old.log", 1),
-            ("zirbana.tools.local.old.log.1", 1),
-            ("zirbana.tools.local.old.log.4", 1),
-            ("zirbana.tools.local.gone.log.2", 1),
-            ("zirbana.tools.local.old.log.5", 1),
-            ("zirbana.tools.local.old.log.0", 1),
-            ("zirbana.tools.local.old.log.01", 1),
-            ("zirbana.tools.local.old.log.4294967296", 1),
-            ("session.log", 1),
-            ("zirbana.log", 1),
-            ("zirbana-other.log", 1),
-        ]),
-        log_limits: limits(&[("zirbana.tools.local.sync", LIMIT)]),
+        services: vec![installed("zirbana.tools.local.sync", Some(&["/opt/sync"]))],
         ..EngineFiles::default()
     };
-    let removed = set(&[
-        "zirbana.tools.local.sync.log.4",
-        "zirbana.tools.local.sync-old.log",
-        "zirbana.tools.local.old.log",
-        "zirbana.tools.local.old.log.1",
-        "zirbana.tools.local.old.log.4",
-        "zirbana.tools.local.old.log.5",
-        "zirbana.tools.local.gone.log.2",
-    ]);
-    assert_eq!(
-        plan(home, &files),
-        Prunable { removed, engines: set(&["1.4.2"]), rotated: truncated(&["zirbana.tools.local.sync"]) },
-        "only recognized orphaned files and old generations of known services can be removed"
-    );
+    assert_eq!(plan(home, &files), set(&["1.4.2"]));
     files.services.push(installed("zirbana.tools.local.old", None));
-    assert_eq!(
-        plan(home, &files),
-        Prunable { removed: set(&["zirbana.tools.local.sync.log.4"]), rotated: truncated(&["zirbana.tools.local.sync"]), ..Prunable::default() },
-        "an unreadable service may reference old logs or engines, but cannot stop rotation for a recognized one",
-    );
+    assert_eq!(plan(home, &files), BTreeSet::new(), "an unreadable service may start an old engine");
 }
 
 #[tokio::test]
-async fn journal_units_keep_their_engine_but_only_the_session_writes_a_file_on_linux() -> Result<(), Box<dyn Error>> {
+async fn a_unit_keeps_the_engine_its_probe_command_names() -> Result<(), Box<dyn Error>> {
     let folder = tempfile::TempDir::new()?;
     let home = folder.path().join("dev ops%1");
     let program = home.join(".zirbana/engine/1.4.2/zirbana");
@@ -278,11 +178,9 @@ async fn journal_units_keep_their_engine_but_only_the_session_writes_a_file_on_l
     let files = EngineFiles {
         engines: BTreeMap::from([("1.4.2".to_owned(), program), ("1.4.1".to_owned(), unused)]),
         services: services(Manager::Systemd, &home).installed("zirbana.", Scope::User).await.map_err(|failures| failures.first().to_string())?,
-        logs: sized(&[("zirbana.tools.local.sync.log", 50_000_001), ("zirbana.tools.local.sync.log.1", 1), ("zirbana.tools.local.gone.log", 1), ("session.log", 50_000_001), ("session.log.1", 1)]),
         ..EngineFiles::default()
     };
-    let want = Prunable { removed: set(&["zirbana.tools.local.gone.log", "session.log.1"]), rotated: truncated(&["session"]), engines: set(&["1.4.1"]) };
-    assert_eq!(plan(EngineHome::User(&home), &files), want, "the quoted probe command still uses its engine, seen {files:?}");
+    assert_eq!(plan(EngineHome::User(&home), &files), set(&["1.4.1"]), "the quoted probe command still uses its engine, seen {files:?}");
     Ok(())
 }
 
@@ -298,21 +196,16 @@ async fn engine_the_timer_runs_stays_and_every_other_goes(#[case] native: Manage
     let engines = [older.as_str(), selected, "1.4.2"].map(|version| (version.to_owned(), home.join(format!(".zirbana/engine/{version}/zirbana"))));
     let services = services(native, &home);
     services
-        .schedule_files(&timer(&services, EngineHome::User(&home))?)?
+        .files(&timer(&services, EngineHome::User(&home))?)?
         .into_iter()
-        .try_for_each(|(path, file)| fs_err::create_dir_all(path.with_file_name("")).and_then(|()| fs_err::write(path, file.bytes)))?;
+        .filter_map(|(path, entry)| if let Entry::File(bytes) = entry { Some((path, bytes)) } else { None })
+        .try_for_each(|(path, bytes)| fs_err::create_dir_all(path.with_file_name("")).and_then(|()| fs_err::write(path, bytes)))?;
     let files = EngineFiles {
         current: engines.iter().find(|(version, _)| version == selected).map(|(_, engine)| engine.clone()),
         engines: engines.into(),
         services: services.installed("zirbana.", Scope::User).await.map_err(|failures| failures.first().to_string())?,
-        ..EngineFiles::default()
     };
-    assert_eq!(
-        plan(EngineHome::User(&home), &files),
-        Prunable { engines: set(&["1.4.2", &older]), ..Prunable::default() },
-        "retain only the engine the {native} timer selects under {}",
-        home.display()
-    );
+    assert_eq!(plan(EngineHome::User(&home), &files), set(&["1.4.2", &older]), "retain only the engine the {native} timer selects under {}", home.display());
     Ok(())
 }
 

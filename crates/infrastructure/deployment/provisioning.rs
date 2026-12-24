@@ -1,4 +1,5 @@
 use core::task::Poll;
+use std::sync::Arc;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use itertools::Itertools;
@@ -10,11 +11,8 @@ use tokio::time::{Instant, sleep, timeout_at};
 use uuid::Uuid;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::{Identity, Lookup, Operation, Progress, ProviderError, Submission};
-use zirbana_compute::machines::Machine;
 use zirbana_edge::Tunnel;
-use zirbana_managed_databases::servers::Server;
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{self, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 use zirbana_virtual_networks::Outcome;
 use zirbana_virtual_networks::nat_gateways::NatGateway;
 use zirbana_virtual_networks::networks::Network;
@@ -22,7 +20,8 @@ use zirbana_virtual_networks::peerings::Peering;
 use zirbana_virtual_networks::routes::{IpForwarding, Route, TableAttachment, TableIdentity};
 
 use crate::DeploymentError;
-use crate::record::Deployed;
+use crate::journal::{self, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use crate::state::{Claim, Snapshot};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -34,6 +33,8 @@ const ACQUISITIONS: [OperationAction; 3] = [OperationAction::Create, OperationAc
 
 pub(crate) trait Resource: Serialize {
     fn identity(&self) -> Identity;
+
+    fn failure(&self) -> Option<&str> { None }
 }
 
 macro_rules! identified {
@@ -49,7 +50,6 @@ macro_rules! identified {
 
 identified! {
     IpForwarding => |held| (held.interface, held.interface),
-    Machine => |held| (held.id, held.id),
     NatGateway => |held| (held.id, held.id),
     Network => |held| (held.id, held.identity),
     Route => |held| (held.id, held.identity),
@@ -57,12 +57,10 @@ identified! {
     TableIdentity => |held| (held.id, held.identity),
 }
 
-impl Resource for Server {
-    fn identity(&self) -> Identity { Identity { id: self.id.clone(), immutable: self.immutable_id.clone().unwrap_or_else(|| self.id.clone()) } }
-}
-
 impl<T: Serialize> Resource for zirbana_accounts::Observation<T> {
     fn identity(&self) -> Identity { self.identity.clone() }
+
+    fn failure(&self) -> Option<&str> { self.failure.as_deref() }
 }
 
 impl Resource for Tunnel<Uuid> {
@@ -84,6 +82,7 @@ pub(crate) struct Steps<Read, Reached, Send, Status> {
     pub send: Send,
     pub status: Status,
     pub repeats: bool,
+    pub insists: Option<Instant>,
 }
 
 impl<Read, Reached, Send, Status> Steps<Read, Reached, Send, Status> {
@@ -94,7 +93,7 @@ impl<Read, Reached, Send, Status> Steps<Read, Reached, Send, Status> {
         Send: AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
         Status: AsyncFn(&Operation) -> Result<Progress, ProviderError>,
     {
-        Self { machine: None, intent: Value::Null, read, reached, send, status, repeats: false }
+        Self { machine: None, intent: Value::Null, read, reached, send, status, repeats: false, insists: None }
     }
 }
 
@@ -168,14 +167,19 @@ impl Allocation {
 
 // --- [OPERATIONS]
 
-pub(crate) struct Provisioning<'claim, 'store> {
-    pub claim: &'claim mut Claim<'store, Deployed>,
+pub(crate) struct Provisioning<'claim> {
+    pub claim: &'claim Claim,
     pub revision: Revision,
     pub deadline: Option<Instant>,
 }
 
-impl Provisioning<'_, '_> {
-    pub(crate) const fn state(&self) -> &Snapshot<Deployed> { self.claim.state() }
+impl Provisioning<'_> {
+    pub(crate) fn state(&self) -> Arc<Snapshot> { self.claim.state() }
+
+    pub(crate) fn halfway(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.deadline.map(|end| now + end.saturating_duration_since(now) / 2)
+    }
 
     pub(crate) fn operation(&self, target: &OperationTarget, action: OperationAction) -> OperationId {
         let pending = self.state().journal().unsettled_for(target, action).map(|(id, _)| id.clone());
@@ -183,7 +187,7 @@ impl Provisioning<'_, '_> {
     }
 
     pub(crate) async fn ensure<T: Resource>(
-        &mut self,
+        &self,
         (target, acquisition, replaces): (&OperationTarget, OperationAction, bool),
         steps: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
@@ -192,7 +196,8 @@ impl Provisioning<'_, '_> {
             impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
         >,
     ) -> Result<Option<T>, DeploymentError> {
-        let operations = active_operations(self.state(), target);
+        let state = self.state();
+        let operations = active_operations(&state, target);
         let held = Allocation::from_operations(&operations)?;
         let first = operations.first().map(|(id, _)| id.action);
         let pending = operations.iter().rev().find(|(id, entry)| entry.outcome().is_none() && [acquisition, OperationAction::Replace].contains(&id.action)).map(|(id, _)| (*id).clone());
@@ -224,7 +229,7 @@ impl Provisioning<'_, '_> {
     }
 
     pub(crate) async fn retire<T: Resource>(
-        &mut self,
+        &self,
         target: &OperationTarget,
         steps: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
@@ -240,11 +245,12 @@ impl Provisioning<'_, '_> {
         }
     }
 
-    pub(crate) async fn forget(&mut self, target: &OperationTarget) -> Result<(), DeploymentError> {
+    pub(crate) async fn forget(&self, target: &OperationTarget) -> Result<(), DeploymentError> {
         if self.state().journal().current(target).is_none() {
             return Ok(());
         }
-        let recorded = self.state().journal();
+        let stored = self.state();
+        let recorded = stored.journal();
         let children = recorded.iter().filter_map(|(id, _)| match (target, &id.target) {
             (OperationTarget::VirtualNetwork(parent), OperationTarget::InternetAccess(network) | OperationTarget::Subnet { network, .. })
                 if parent == network && recorded.current(&id.target).is_some_and(|(latest, _)| latest == id) =>
@@ -278,7 +284,7 @@ impl Provisioning<'_, '_> {
     }
 
     pub(crate) async fn converge<T: Resource>(
-        &mut self,
+        &self,
         id: &OperationId,
         steps: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
@@ -291,7 +297,7 @@ impl Provisioning<'_, '_> {
     }
 
     pub(crate) async fn converge_checked<T: Resource>(
-        &mut self,
+        &self,
         id: &OperationId,
         steps: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
@@ -301,16 +307,18 @@ impl Provisioning<'_, '_> {
         >,
         precondition: Option<impl Fn(Option<&T>) -> Result<(), DeploymentError>>,
     ) -> Result<Poll<Option<T>>, DeploymentError> {
-        match self.deadline {
-            Some(deadline) => timeout_at(deadline, self.advance(id, steps, precondition)).await.map_err(|_| refused(&id.target, format!("did not finish its {} before the deadline", id.action)))?,
-            None => self.advance(id, steps, precondition).await,
+        let deadline = self.deadline;
+        let advanced = Box::pin(self.advance(id, steps, precondition));
+        match deadline {
+            Some(deadline) => timeout_at(deadline, advanced).await.map_err(|_| refused(&id.target, format!("did not finish its {} before the deadline", id.action)))?,
+            None => advanced.await,
         }
     }
 
     async fn advance<T: Resource>(
-        &mut self,
+        &self,
         id: &OperationId,
-        Steps { machine, intent, read, reached, send, status, repeats }: Steps<
+        Steps { machine, intent, read, reached, send, status, repeats, mut insists }: Steps<
             impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
             impl Fn(Option<&T>, Uuid) -> bool,
             impl AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
@@ -318,22 +326,34 @@ impl Provisioning<'_, '_> {
         >,
         precondition: Option<impl Fn(Option<&T>) -> Result<(), DeploymentError>>,
     ) -> Result<Poll<Option<T>>, DeploymentError> {
-        let existing = self.state().journal().get(id);
+        let state = self.state();
+        let existing = state.journal().get(id);
         let settled = existing.is_some_and(|entry| entry.outcome().is_some());
         let (request, mut evidence) = self.begin(id, machine, intent).await?;
-        let held = allocation(self.state(), &id.target)?.ok_or_else(|| refused(&id.target, "has no active operation"))?;
+        let held = allocation(&self.state(), &id.target)?.ok_or_else(|| refused(&id.target, "has no active operation"))?;
         let creates = matches!(id.action, OperationAction::Create | OperationAction::Capture);
         let once = !repeats && (creates || precondition.is_some());
         let mut pending = evidence.submission().and_then(|sent| sent.operation.as_ref());
         let mut identified = Allocation { submitted: evidence.submission().and_then(|sent| sent.id.clone()).or(held.submitted.clone()), ..held };
         let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
         loop {
-            if let Some(operation) = pending
-                && status(operation).await? != Progress::Pending
-            {
-                pending = None;
+            let insisting = evidence.submission().is_some() && insists.take_if(|at| Instant::now() >= *at).is_some();
+            pending = pending.filter(|_| !insisting);
+            let mut stated = None;
+            if let Some(operation) = pending.filter(|_| !settled) {
+                match status(operation).await? {
+                    Progress::Pending { after } => stated = after,
+                    Progress::Finished | Progress::Expired => pending = None,
+                    Progress::Awaiting(step) => return Err(refused(&id.target, step)),
+                    Progress::Failed { reason } => {
+                        if !creates || read(Some(identified.lookup())).await?.is_none() {
+                            self.claim.finish(id, OperationOutcome::Rejected { reason: reason.clone() }, Timestamp::now()).await?;
+                        }
+                        return Err(refused(&id.target, reason));
+                    }
+                }
             }
-            if pending.is_none() {
+            if settled || pending.is_none() {
                 let found = read(Some(identified.lookup())).await?;
                 if id.action != OperationAction::Replace || evidence.submission().is_none() {
                     identified.check(&id.target, found.as_ref())?;
@@ -360,6 +380,12 @@ impl Provisioning<'_, '_> {
                 if settled {
                     return Err(refused(&id.target, "is no longer in the state its operation reached"));
                 }
+                if creates
+                    && evidence.submission().is_some()
+                    && let Some(reason) = found.as_ref().and_then(Resource::failure)
+                {
+                    return Err(refused(&id.target, reason));
+                }
                 if self.deadline.is_none() {
                     return Ok(Poll::Pending);
                 }
@@ -369,7 +395,7 @@ impl Provisioning<'_, '_> {
                         return Err(refused(&id.target, "has an unresolved creation request with no visible resource. Recover the original request before ordering another")),
                     Dispatch::Sending if once => false,
                     Dispatch::Prepared | Dispatch::Sending => !creates || repeats || found.is_none(),
-                    Dispatch::Submitted(_) => repeats && observed != evidence.observed,
+                    Dispatch::Submitted(_) => insisting || repeats && observed != evidence.observed,
                 };
                 if due {
                     if once {
@@ -389,14 +415,15 @@ impl Provisioning<'_, '_> {
             if self.deadline.is_none() {
                 return Ok(Poll::Pending);
             }
-            sleep(delays.next().unwrap_or_default()).await;
+            sleep(stated.or_else(|| delays.next()).unwrap_or_default()).await;
         }
     }
 
-    pub(crate) async fn prepare(&mut self, id: &OperationId, intent: Value) -> Result<Uuid, DeploymentError> { self.begin(id, None, intent).await.map(|(request, _)| request) }
+    pub(crate) async fn prepare(&self, id: &OperationId, intent: Value) -> Result<Uuid, DeploymentError> { self.begin(id, None, intent).await.map(|(request, _)| request) }
 
-    async fn begin(&mut self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(Uuid, Evidence), DeploymentError> {
-        let journal = self.state().journal();
+    async fn begin(&self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(Uuid, Evidence), DeploymentError> {
+        let stored = self.state();
+        let journal = stored.journal();
         if let Some(entry) = journal.get(id) {
             if let Some(OperationOutcome::Rejected { reason }) = entry.outcome() {
                 return Err(refused(&id.target, reason));
@@ -407,7 +434,7 @@ impl Provisioning<'_, '_> {
             }
             return Ok((entry.request(), recorded));
         }
-        let held = allocation(self.state(), &id.target)?;
+        let held = allocation(&self.state(), &id.target)?;
         let evidence = Evidence { intent, owner: held.as_ref().map(|held| held.owner), dispatch: Dispatch::Prepared, observed: held.and_then(|held| Some((held.identity?, held.observed))) };
         self.claim
             .update(|state| {
@@ -419,7 +446,7 @@ impl Provisioning<'_, '_> {
             .await
     }
 
-    pub(crate) async fn answered<T>(&mut self, id: &OperationId, answer: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    pub(crate) async fn answered<T>(&self, id: &OperationId, answer: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         if let Err(DeploymentError::Account(source)) = &answer
             && source.rejected()
         {
@@ -438,9 +465,7 @@ pub(crate) fn sent<T: Resource>(outcome: Outcome<T>) -> Submission {
     }
 }
 
-pub(crate) fn intent<T: DeserializeOwned>(state: &Snapshot<Deployed>, id: &OperationId) -> Result<Option<T>, DeploymentError> {
-    state.journal().get(id).map(requested).transpose().map(Option::flatten)
-}
+pub(crate) fn intent<T: DeserializeOwned>(state: &Snapshot, id: &OperationId) -> Result<Option<T>, DeploymentError> { state.journal().get(id).map(requested).transpose().map(Option::flatten) }
 
 pub(crate) fn requested<T: DeserializeOwned>(operation: &journal::Operation) -> Result<Option<T>, DeploymentError> {
     let evidence = Evidence::of(operation)?;
@@ -463,19 +488,19 @@ pub(crate) fn dispatched(operation: &journal::Operation) -> Result<bool, Deploym
 
 pub(crate) fn submission(id: impl Into<Option<String>>, operation: Option<Operation>) -> Submission { Submission { id: id.into(), operation } }
 
-pub(crate) fn allocation(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<Allocation>, DeploymentError> { Allocation::from_operations(&active_operations(state, target)) }
+pub(crate) fn allocation(state: &Snapshot, target: &OperationTarget) -> Result<Option<Allocation>, DeploymentError> { Allocation::from_operations(&active_operations(state, target)) }
 
-pub(crate) fn recorded<T: DeserializeOwned>(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<T>, DeploymentError> {
+pub(crate) fn recorded<T: DeserializeOwned>(state: &Snapshot, target: &OperationTarget) -> Result<Option<T>, DeploymentError> {
     allocation(state, target)?.map(|held| held.resource()).transpose().map(Option::flatten)
 }
 
 pub(crate) fn refused(target: &OperationTarget, reason: impl Into<String>) -> DeploymentError { DeploymentError::Resource { target: Box::new(target.clone()), reason: reason.into() } }
 
-pub(crate) fn origin<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state journal::Operation)> {
+pub(crate) fn origin<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state journal::Operation)> {
     active_operations(state, target).into_iter().find(|(id, _)| ACQUISITIONS.contains(&id.action))
 }
 
-fn active_operations<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Vec<(&'state OperationId, &'state journal::Operation)> {
+fn active_operations<'state>(state: &'state Snapshot, target: &OperationTarget) -> Vec<(&'state OperationId, &'state journal::Operation)> {
     let journal = state.journal();
     let retired = journal.latest_where(target, |id, entry| id.action == OperationAction::Retire && entry.outcome() == Some(&OperationOutcome::Applied)).map(|(_, entry)| entry.sequence());
     let standing = journal.iter().filter(|(id, entry)| id.target == *target && !matches!(entry.outcome(), Some(OperationOutcome::Rejected { .. })));

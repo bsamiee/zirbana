@@ -2,6 +2,7 @@ use core::assert_matches;
 use core::time::Duration;
 use std::io;
 
+use jiff::Timestamp;
 use jiff::civil::Date;
 use secrecy::SecretString;
 use serde_json::json;
@@ -21,13 +22,23 @@ async fn a_cached_aws_identity_cannot_supply_another_accounts_billing() -> Resul
         true,
     );
     let region = "us-east-1";
-    let machine = Capacity::Aws(Ec2 { instance_type: "c8g.large".into(), region: region.into(), zone: Some("us-east-1b".into()), credential: Some("CAPACITY".parse()?) });
+    let machine = Capacity::Aws(Ec2 {
+        instance_type: "c8g.large".into(),
+        region: region.into(),
+        zone: Some("us-east-1b".into()),
+        ami: None,
+        subnet: None,
+        security_groups: Vec::new(),
+        ssh_key: None,
+        public_ip: None,
+        credential: Some("CAPACITY".parse()?),
+    });
     let scope = BillingScope::of(&machine).ok_or_else(|| io::Error::other("EC2 has no billing account"))?;
     assert_eq!(serde_json::to_value(scope)?, json!({"provider": "aws", "credential": "CAPACITY", "region": "us-east-1"}), "Cost Explorer uses the capacity credential as its billing scope");
     let start = "2026-02-01".parse::<Date>()?;
     let end = "2026-02-02".parse::<Date>()?;
-    let bill = timeout(DEADLINE, accounts.statement(scope, start..end)).await?;
+    let bill = timeout(DEADLINE, accounts.statement(scope, start..end, Timestamp::constant(1_770_000_000, 0))).await?;
     assert_matches!(bill.map(drop), Err(AccountError::MissingCredential { target, credential: credential @ Secret::Credential { .. } })
-        if target == "AWS" && credential.variables().eq(["CAPACITY_AWS_ACCESS_KEY_ID", "CAPACITY_AWS_SECRET_ACCESS_KEY"]));
+        if target == "AWS" && credential.variables().eq(["ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "ROLE_ARN", "WEB_IDENTITY_TOKEN_FILE"].map(|name| format!("CAPACITY_AWS_{name}"))));
     Ok(())
 }
