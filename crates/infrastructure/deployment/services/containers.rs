@@ -64,26 +64,8 @@ pub(crate) struct ServiceInstance<'record> {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ServiceLifetime<'owner> {
-    Session(&'owner Owner),
-    Development { owner: &'owner Owner, durable: &'owner BTreeSet<String> },
+    Session { owner: &'owner Owner, durable: &'owner BTreeSet<String> },
     Durable,
-}
-
-impl<'owner> ServiceLifetime<'owner> {
-    pub(crate) const fn session(self) -> Option<&'owner Owner> {
-        match self {
-            Self::Session(owner) | Self::Development { owner, .. } => Some(owner),
-            Self::Durable => None,
-        }
-    }
-
-    fn supervision(self, container: &str) -> (Lifetime, Restart, Option<&'owner Owner>) {
-        match self {
-            Self::Development { durable, .. } if durable.contains(container) => (Lifetime::Stable, Restart::Always, None),
-            Self::Session(owner) | Self::Development { owner, .. } => (Lifetime::Ephemeral, Restart::Never, Some(owner)),
-            Self::Durable => (Lifetime::Stable, Restart::Always, None),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +123,10 @@ pub(crate) fn specs(
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|&(name, ..)| project.container_name(name)).unique().collect()));
     let published = fronts.into_iter().map(|(_, _, listen, _)| (listen, listen)).collect::<Vec<_>>();
     let made = |(instance, engine, image): (&Name, ServiceEngine, &PinnedImage), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
-        let (lifetime, restart, owner) = lifetime.supervision(&project.container_name(instance));
+        let (lifetime, restart, owner) = match lifetime {
+            ServiceLifetime::Session { owner, durable } if !durable.contains(&project.container_name(instance)) => (Lifetime::Ephemeral, Restart::Never, Some(owner)),
+            ServiceLifetime::Session { .. } | ServiceLifetime::Durable => (Lifetime::Stable, Restart::Always, None),
+        };
         let ServiceContainer { name, mut command, env, variables, user, port, storage, ready, stop, mut uploads } = container;
         let (networks, bindings) = match exposure {
             Exposure::Proxy => {

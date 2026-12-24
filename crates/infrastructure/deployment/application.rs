@@ -13,7 +13,6 @@ use zirbana::app::App;
 use zirbana::app::process::{Process, Trigger};
 use zirbana::app::source::Source;
 use zirbana::environment::Environment;
-use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
@@ -23,7 +22,6 @@ use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::resources::Resources;
-use zirbana_placement::services::Instance;
 use zirbana_state::records::Revision;
 
 use self::configuration::Configuration;
@@ -34,6 +32,7 @@ use crate::host::Host;
 use crate::host::paths::EngineHome;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled, session};
 use crate::record::Record;
+use crate::state::Claim;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -78,12 +77,10 @@ pub(crate) async fn launched(
     (document, input): (&Document, Option<&image::BuildInput>),
     host: &Host,
     resources: &Resources,
-    record: &Record,
+    (claim, record): (&Claim, &Record),
     bound: NonZero<usize>,
 ) -> Result<Vec<Launch>, DeploymentError> {
     let (instances, dependencies) = (resources.instances.as_slice(), resources.dependencies(document));
-    let proxy = instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::name);
-    let serving = crate::services::serving(record);
     let project = &project.clone().owned_by(session(EngineHome::User(&host.home), &host.engine.version, &project.name)?);
     docker.recover_replacements(project).await?;
     let mut requested = document
@@ -91,10 +88,7 @@ pub(crate) async fn launched(
         .iter()
         .filter_map(|app| {
             let rows = app.processes().filter(|(_, row)| !matches!(row.run, Trigger::Seed(_))).map(|(name, row)| (name, row, None)).collect::<Vec<_>>();
-            (!rows.is_empty()).then(|| {
-                let configuration = configuration::local((document, project), app, instances, &serving, proxy);
-                (&app.id, AppRequest { app, rows, configuration })
-            })
+            (!rows.is_empty()).then(|| (&app.id, AppRequest { app, rows, configuration: configuration::local((document, project), app, instances, record) }))
         })
         .collect::<BTreeMap<_, _>>();
     if !document.apps.is_empty() {
@@ -116,7 +110,7 @@ pub(crate) async fn launched(
             }
             None => true,
         });
-        let seed_failures = seeds::run((docker, daemon, project), (document, host), instances, record, &image, &wave).await?;
+        let seed_failures = seeds::run((docker, daemon, project), (document, instances), (claim, record), &image, &wave).await?;
         wave.retain(|app| !seed_failures.iter().any(|failed| failed.app == *app.name()));
         rejected.extend(seed_failures);
         let current = wave.iter().filter_map(|app| requested.remove(app)).collect();

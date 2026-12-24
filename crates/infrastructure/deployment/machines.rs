@@ -51,7 +51,7 @@ use crate::{DeploymentError, DriverError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub(crate) mod bootstrap;
+pub mod bootstrap;
 pub(crate) mod connections;
 pub mod daemons;
 
@@ -235,12 +235,7 @@ impl Target {
             Ok((record, changes))
         };
         let (record, failed) = apply_with_ports((&docker, &daemon, project), &parts, bound, services.reserved_ports(), preserved, drawing).await?;
-        claim
-            .update(|state| {
-                state.contents.record = record;
-                Ok::<_, DeploymentError>(())
-            })
-            .await?;
+        crate::services::record_services(claim, &record).await?;
         NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
         let mut tunnels = Vec::new();
         let reconciled = async {
@@ -254,21 +249,15 @@ impl Target {
                 }
                 managed.instances.insert(name.clone(), stored);
             }
-            let (created, failures) = services
-                .reconcile(&docker, &managed, async |instance, created| {
-                    crate::application::seeds::intend(rollout.document, &self.instances, instance, created, revision, Some((&hosted, id)), claim).await
-                })
-                .await?;
-            let acknowledged = crate::application::seeds::acknowledge((&docker, project), rollout.document, &self.instances, (&created, failures.is_none()), Some((&hosted, id)), claim).await;
-            Ok::<_, DeploymentError>((failures, acknowledged))
+            crate::application::seeds::reconcile(&services, (&docker, &managed), (rollout.document, &self.instances), (revision, Some((&hosted, id))), claim).await
         }
         .await;
-        let (failures, acknowledged) = match reconciled {
-            Ok(outcome) => outcome,
+        let failures = match reconciled {
+            Ok(failures) => failures,
             Err(error) => return after_close(Err(error), tunnels, bound).await,
         };
         let closed = after_close(Ok(()), tunnels, bound).await;
-        let failures = failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()).chain(closed.err()).collect();
+        let failures = failures.into_iter().chain(closed.err()).collect();
         Ok(Outcome { connection: reached, docker, daemon, values: BTreeMap::new(), devices, blocked: BTreeSet::new(), failures, replaced })
     }
 }

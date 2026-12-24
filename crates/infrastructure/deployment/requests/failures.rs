@@ -122,7 +122,6 @@ impl DeploymentError {
             | Self::DescribeStatement(zirbana_postgres::statements::DescribeError::Unavailable { .. })
             | Self::FixtureConnection
             | Self::Metrics(_)
-            | Self::NoDocker { .. }
             | Self::PartialMetrics
             | Self::PartialPlan(_)
             | Self::Private(_)
@@ -148,10 +147,8 @@ fn account(error: &AccountError) -> FailureClass {
     }
 }
 
-fn delivery(error: &DeliveryError) -> FailureClass {
+const fn delivery(error: &DeliveryError) -> FailureClass {
     match error {
-        DeliveryError::Preview(PreviewError::Deployment(source)) => source.class(),
-        DeliveryError::Preview(PreviewError::Store(source)) => state(source),
         DeliveryError::RevisionAdvanced | DeliveryError::Preview(PreviewError::Expired(_) | PreviewError::Changed(_)) => FailureClass::Retry,
         DeliveryError::GitHub(GitHubError::Origin | GitHubError::InvalidBranch(_)) => FailureClass::Refused,
         DeliveryError::GitHub(_) => FailureClass::Unavailable,
@@ -225,8 +222,8 @@ fn docker(error: &DockerError) -> FailureClass {
 fn driver(error: &DriverError) -> FailureClass {
     match error {
         DriverError::SchemaApply { source, .. } | DriverError::HelperCleanup { source, .. } => driver(source),
-        DriverError::Checkout(crate::ownership::CheckoutError::Cleanup { source, .. }) => source.class(),
-        DriverError::Checkout(crate::ownership::CheckoutError::Record { source, .. })
+        DriverError::Checkout(crate::development::checkouts::CheckoutError::Cleanup { source, .. }) => source.class(),
+        DriverError::Checkout(crate::development::checkouts::CheckoutError::Record { source, .. })
         | DriverError::Io(source)
         | DriverError::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
         | DriverError::Machine(MachineError::Io(source))
@@ -235,7 +232,7 @@ fn driver(error: &DriverError) -> FailureClass {
         DriverError::Registry(source) => registry(source),
         DriverError::Machine(MachineError::Ssh(source)) => ssh(source),
         DriverError::Machine(MachineError::Timeout { .. }) => FailureClass::Retry,
-        DriverError::Checkout(crate::ownership::CheckoutError::Daemon { .. } | crate::ownership::CheckoutError::Identity { .. } | crate::ownership::CheckoutError::Legacy { .. })
+        DriverError::Checkout(crate::development::checkouts::CheckoutError::Daemon { .. } | crate::development::checkouts::CheckoutError::Identity { .. })
         | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. })
         | DriverError::Plan(_)
         | DriverError::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))

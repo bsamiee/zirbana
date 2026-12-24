@@ -1,7 +1,6 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
 use std::sync::Arc;
 
 use enum_dispatch::enum_dispatch;
@@ -31,11 +30,11 @@ use self::ports::{Operations, Volume};
 use self::postgres::DatabaseRequest;
 use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
-use crate::containers::pinned;
+use crate::containers::{pinned, planned};
 use crate::host::Host;
 use crate::ingress::ContainerScope;
-use crate::plan::container_plan;
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
+use crate::state::Claim;
 use crate::worker::draining_receivers;
 use crate::{DeploymentError, DriverError, RecordError};
 
@@ -179,19 +178,7 @@ pub(crate) struct Services<'definition> {
 }
 
 impl<'definition> Services<'definition> {
-    pub(crate) async fn resolve(
-        root: &Path,
-        project: &'definition Project,
-        instances: &'definition [Instance],
-        postgres: &'definition BTreeMap<String, Setting>,
-        bound: NonZero<usize>,
-    ) -> Result<Self, DeploymentError> {
-        let (inputs, failures) = SchemaInputs::capture(root, instances, bound).await;
-        NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
-        Self::resolve_captured(project, instances, postgres, bound, &inputs)
-    }
-
-    pub(crate) fn resolve_captured(
+    pub(crate) fn resolve(
         project: &'definition Project,
         instances: &'definition [Instance],
         postgres: &'definition BTreeMap<String, Setting>,
@@ -289,7 +276,7 @@ impl<'definition> Services<'definition> {
         private.inspect(|private| private.publish(&mut parts, self.entries.iter().map(|plan| (plan.source.name(), plan.source.category)), record, &observed));
         let reloads = postgres::configuration::configure(docker, &mut parts, &mut observed, servers, self.bound).await?;
         observed.serving.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
-        let plan = container_plan(self.project, (declared, ingress), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
+        let plan = planned(self.project, (declared, ingress), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
         Ok(Operations { plan, reloads, volumes })
     }
 
@@ -374,6 +361,15 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
 pub(crate) fn raised<E>(failures: NEVec<E>) -> NEVec<DriverError>
 where DriverError: From<E> {
     failures.into_nonempty_iter().map(DriverError::from).collect()
+}
+
+pub(crate) async fn record_services(claim: &Claim, record: &Record) -> Result<(), DeploymentError> {
+    claim
+        .update(|state| {
+            state.contents.record.clone_from(record);
+            Ok(())
+        })
+        .await
 }
 
 pub(crate) fn serving(record: &Record) -> BTreeMap<Name, Serving<'_>> {

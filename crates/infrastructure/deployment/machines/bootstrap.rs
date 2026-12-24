@@ -1,28 +1,35 @@
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeSet;
-use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::{env, io};
 
+use futures::future::join_all;
 use hex::FromHex;
 use itertools::Itertools;
+use nonempty_collections::NEVec;
 use oci_spec::image::Arch;
 use tokio::sync::OnceCell;
 use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana_filesystem::Download;
-use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
+use zirbana_machine::{Machine, MachineError};
+use zirbana_service_manager::plan::Plan;
+use zirbana_service_manager::supervision::Start;
+use zirbana_service_manager::{Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager};
 
-use super::daemons::{manager, scope_of};
+use super::daemons::{manager, scope_of, service_name};
 use crate::DeploymentError;
-use crate::development::cleanup::{self, Installation};
-use crate::host::paths::{Directory, EngineHome, Location};
+use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::host::{Engine, Host};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CURRENT: &str = "current";
+
+pub(crate) const CLEANUP_INTERVAL: Duration = Duration::from_mins(15);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,6 +39,47 @@ pub(crate) struct Destination {
     pub(crate) architecture: Arch,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Installation {
+    pub version: String,
+    pub scope: Scope,
+    pub differs: bool,
+    pub timer: Plan,
+}
+
+impl Installation {
+    async fn observe(services: &ServiceManager, scope: Scope, folder: &Path, version: &str, expected: &[u8; 32]) -> Result<Self, NEVec<ServiceError>> {
+        let home = EngineHome::new(scope, folder);
+        let (selected, name, timer) = (engine_path(home), cleanup_name(home), [timer(services, home)?]);
+        let differs = services.machine.digests([selected.as_path()], true, scope_of(scope).into()).await.map_err(ServiceError::from)?.get(&selected) != Some(expected);
+        Ok(Self { version: version.to_owned(), scope, differs, timer: services.plan(&name, &timer, &services.observe(&name, &timer).await?)? })
+    }
+
+    async fn install(
+        services: &ServiceManager,
+        scope: Scope,
+        folder: &Path,
+        version: &str,
+        expected: &[u8; 32],
+        acquire: impl AsyncFnOnce(&Path, Privilege) -> Result<(), MachineError>,
+    ) -> Result<(), DeploymentError> {
+        let (machine, home, privilege) = (&services.machine, EngineHome::new(scope, folder), Privilege::from(scope_of(scope)));
+        let installing = async {
+            services.recover(&cleanup_name(home), NonZero::<usize>::MIN).await?;
+            let Self { differs, timer, .. } = Self::observe(services, scope, folder, version, expected).await?;
+            if differs {
+                let copy = home.path(Location::Engine { version });
+                if machine.digests([copy.as_path()], true, privilege).await?.get(&copy) != Some(expected) {
+                    acquire(&copy, privilege).await?;
+                }
+                machine.link(version.as_ref(), &current_engine(home), privilege).await?;
+            }
+            Ok(services.apply(&timer, NonZero::<usize>::MIN).await?)
+        };
+        machine.while_locked(&home.path(Location::InstallLock), privilege, installing, DeploymentError::from).await
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
@@ -39,37 +87,64 @@ pub(crate) fn engine_path(home: EngineHome<'_>) -> PathBuf { home.path(Location:
 
 pub(crate) fn current_engine(home: EngineHome<'_>) -> PathBuf { home.path(Location::Directory(Directory::Engine)).join(CURRENT) }
 
-pub(crate) async fn install_local(host: &Host, installations: Vec<Installation>) -> Result<(), DeploymentError> {
-    if installations.is_empty() {
-        return Ok(());
+#[must_use]
+pub fn cleanup_name(home: EngineHome<'_>) -> String { service_name(&format!("prune.{}", path_digest(&home.path(Location::Data)))) }
+
+pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<Service, ServiceError> {
+    let id = ServiceId::new(cleanup_name(home), scope_of(home.scope()));
+    let text = |path: &Path| path.to_str().map(str::to_owned).ok_or_else(|| ServiceError::from(io::Error::new(io::ErrorKind::InvalidFilename, path.display().to_string())));
+    let unit = services.unit_path(&id, Start::Login);
+    let (script, owned) = match services.manager {
+        Manager::Launchd => (
+            r#"test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@""#,
+            vec![unit, services.log_path(&id), home.path(Location::Directory(Directory::Logs)), home.path(Location::Data)],
+        ),
+        Manager::Systemd => (
+            r#"test -e "$4" || { systemctl "$1" disable --now "$0.timer"; systemctl "$1" clean --what=state "$0.timer"; rm -f "$2" "$3"; exec systemctl "$1" daemon-reload; }; shift 3; exec "$@""#,
+            vec![PathBuf::from(format!("--{}", home.scope())), unit.with_extension("timer"), unit],
+        ),
+    };
+    let selection = match home {
+        EngineHome::User(folder) => vec!["--home".to_owned(), text(folder)?],
+        EngineHome::System => vec!["--system".to_owned()],
+    };
+    let paths = owned.iter().map(PathBuf::as_path).chain([engine_path(home).as_path()]).map(text).collect::<Result<Vec<_>, _>>()?;
+    let arguments = ["-c".to_owned(), script.to_owned(), id.name.clone()].into_iter().chain(paths).chain(["prune".to_owned()]).chain(selection).collect();
+    Ok(Service { id, program: "/bin/sh".to_owned(), arguments, schedule: Some(Schedule::Interval(CLEANUP_INTERVAL)), background: true, .. })
+}
+
+fn versioned(arch: &str, system: &str, abi: &str, digest: &[u8; 32]) -> String { format!("{}+{arch}-{system}-{abi}.{}", Version::VERSION, hex::encode(digest)) }
+
+async fn local_version(engine: &Engine) -> io::Result<(String, &[u8; 32])> {
+    let abi = cfg_select! {
+        target_env = "musl" => "musl",
+        target_env = "gnu" => "gnu",
+        _ => env::consts::FAMILY,
+    };
+    let digest = engine.digest().await?;
+    Ok((versioned(env::consts::ARCH, env::consts::OS, abi, digest), digest))
+}
+
+pub(crate) async fn installations(host: &Host, scopes: &BTreeSet<Scope>) -> Result<Vec<Installation>, NEVec<ServiceError>> {
+    if scopes.is_empty() {
+        return Ok(Vec::new());
     }
     let services = manager(Machine::Local, &host.home);
-    for Installation { scope, .. } in installations {
-        let home = EngineHome::new(scope, &host.home);
-        Machine::Local
-            .while_locked(
-                &home.path(Location::InstallLock),
-                scope_of(scope).into(),
-                async {
-                    services.recover(&cleanup::service_name(home), NonZero::<usize>::MIN).await?;
-                    for Installation { version, differs, timer, .. } in cleanup::installations(&host.home, &host.engine, [scope]).await? {
-                        if differs {
-                            let privilege = scope_of(scope).into();
-                            Machine::Local.upload(&host.engine.path, &home.path(Location::Engine { version: &version }), 0o755, privilege).await?;
-                            Machine::Local.link(version.as_ref(), &current_engine(home), privilege).await?;
-                        }
-                        services.apply(&timer, NonZero::<usize>::MIN).await?;
-                    }
-                    Ok(())
-                },
-                DeploymentError::from,
-            )
-            .await?;
+    let (version, digest) = local_version(&host.engine).await.map_err(ServiceError::from)?;
+    let observed = scopes.iter().map(async |&scope| Installation::observe(&services, scope, &host.home, &version, digest).await);
+    let (planned, failed): (Vec<_>, Vec<_>) = join_all(observed).await.into_iter().partition_result();
+    NEVec::try_from_vec(failed.into_iter().flatten().collect()).map_or(Ok(planned), Err)
+}
+
+pub(crate) async fn install_local(host: &Host, scopes: &BTreeSet<Scope>) -> Result<(), DeploymentError> {
+    let services = manager(Machine::Local, &host.home);
+    for &scope in scopes {
+        let (version, digest) = local_version(&host.engine).await?;
+        let upload = async |copy: &Path, privilege| Machine::Local.upload(&host.engine.path, copy, 0o755, privilege).await;
+        Installation::install(&services, scope, &host.home, &version, digest, upload).await?;
     }
     Ok(())
 }
-
-pub(crate) fn installation(arch: &str, system: &str, abi: &str, digest: &[u8; 32]) -> String { format!("{}+{arch}-{system}-{abi}.{}", Version::VERSION, hex::encode(digest)) }
 
 pub(crate) async fn install_remote(
     connection: &zirbana_ssh::Client,
@@ -93,7 +168,8 @@ pub(crate) async fn install_remote(
         let reason = format!("an engine built from source runs on another host as a static build alone, built with `--target {local}-unknown-linux-musl`");
         DeploymentError::Unsupported { target: target.clone(), reason }
     })?;
-    let machine = &Machine::from(connection.clone());
+    let services = manager(Machine::from(connection.clone()), &destination.home);
+    let machine = &services.machine;
     let asset_name = format!("zirbana-linux-{cpu}");
     let release = format!("{}/releases/download/v{}", env!("CARGO_PKG_REPOSITORY"), Version::VERSION);
     let expected = if portable {
@@ -118,28 +194,16 @@ pub(crate) async fn install_remote(
             .and_then(|value| <[u8; 32]>::from_hex(value).ok());
         digest.ok_or_else(|| DeploymentError::Unsupported { target: target.clone(), reason: format!("release v{} lists no SHA-256 digest for {asset_name}", Version::VERSION) })?
     };
-    let installed = installation(local, "linux", "musl", &expected);
+    let installed = versioned(local, "linux", "musl", &expected);
     for &scope in scopes {
-        let home = EngineHome::new(scope, &destination.home);
-        let copy = home.path(Location::Engine { version: &installed });
-        let privilege = Privilege::from(scope_of(scope));
-        machine
-            .while_locked(
-                &home.path(Location::InstallLock),
-                privilege,
-                async {
-                    if !portable {
-                        machine.install(&Download { url: &format!("{release}/{asset_name}"), sha256: expected }, &copy, privilege).await?;
-                    } else if machine.digests([copy.as_path()], true, privilege).await?.get(&copy) != Some(&expected) {
-                        machine.upload(&engine.path, &copy, 0o755, privilege).await?;
-                    }
-                    machine.link(installed.as_ref(), &current_engine(home), privilege).await?;
-                    let services = manager(machine.clone(), &destination.home);
-                    Ok(services.reconcile(&cleanup::service_name(home), &[cleanup::timer(&services, home)?], NonZero::<usize>::MIN).await?)
-                },
-                DeploymentError::from,
-            )
-            .await?;
+        let acquire = async |copy: &Path, privilege| {
+            if portable {
+                machine.upload(&engine.path, copy, 0o755, privilege).await
+            } else {
+                machine.install(&Download { url: &format!("{release}/{asset_name}"), sha256: expected }, copy, privilege).await
+            }
+        };
+        Installation::install(&services, scope, &destination.home, &installed, &expected, acquire).await?;
     }
     Ok(Some(installed))
 }

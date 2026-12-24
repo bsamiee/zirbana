@@ -91,7 +91,6 @@ impl Host {
         let root = self.root.clone();
         Ok(task::spawn_blocking(move || {
             fs_err::metadata(&root)?.is_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotADirectory, root.display().to_string()))?;
-            crate::ownership::CheckoutDocker::initialize(&folder)?;
             zirbana_filesystem::replace(&folder, 0o644, root.as_os_str().as_encoded_bytes())?;
             Ok::<_, io::Error>(guard)
         })

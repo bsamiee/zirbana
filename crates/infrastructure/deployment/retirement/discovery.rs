@@ -48,17 +48,13 @@ impl<'definition> Inputs<'definition> {
             (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::refused("workload retirement cannot retire a provider machine").into()),
             (Selection::Obsolete { .. } | Selection::Workloads, _) => {
                 let placed = zirbana_placement::placement::placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) })?;
-                match selection {
-                    Selection::Workloads if !placed.routes.is_empty() || !placed.resources.daemons.is_empty() =>
-                        return Err(RemovalError::refused("the environment still declares routes or supervisor jobs").into()),
-                    Selection::Obsolete { .. } | Selection::Workloads => (),
-                }
+                let published = placed.routes.iter().filter(|route| matches!(selection, Selection::Obsolete { .. }) && route.route.visibility == Visibility::Public);
                 Desired {
                     applications: placed.processes.into_iter().map(|run| run.process).collect(),
                     containers: placed.resources.containers.into_iter().map(|container| container.id).collect(),
                     instances: placed.resources.instances.iter().map(|instance| instance.name().clone()).collect(),
                     hosted: placed.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect(),
-                    public_domains: placed.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| route.address.fqdn.clone()).collect(),
+                    public_domains: published.map(|route| route.address.fqdn.clone()).collect(),
                 }
             }
         };
@@ -90,7 +86,13 @@ impl Inputs<'_> {
                 let runtime = async {
                     let access = server::observe(&connections, machine, state).await?;
                     let docker = Docker::connect(zirbana_docker::Host::from(&access.connected(machine.id.name())?))?;
-                    let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), crate::ingress::live_backends(&docker, project));
+                    let live = async {
+                        match selection {
+                            Selection::Obsolete { .. } => crate::ingress::live_backends(&docker, project).await,
+                            Selection::Workloads => Ok(BTreeSet::new()),
+                        }
+                    };
+                    let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), live);
                     let engine = identity
                         .map_err(|error| DeploymentError::from(DriverError::from(error)))
                         .and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(|| RemovalError::refused("Docker engine did not provide an identity").into()));

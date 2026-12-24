@@ -35,7 +35,7 @@ use crate::machines::connections::Connections;
 use crate::observation::telemetry::APPLICATION;
 use crate::plan::Target;
 use crate::report::outcomes::Outcome;
-use crate::state::local_services;
+use crate::state::local;
 use crate::{DeploymentError, DriverError, inventory, remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -218,7 +218,7 @@ pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: 
         }
         None => {
             let environment = literal!(Name, LOCAL);
-            let machines = BTreeMap::from([(environment.clone(), local_machine(document, host, &sampling).await?)]);
+            let machines = BTreeMap::from([(environment.clone(), Box::pin(local_machine(document, host, &sampling)).await?)]);
             Ok(Collection { namespace, environment, machines, prometheus: Vec::new() })
         }
     })
@@ -228,12 +228,12 @@ pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: 
 async fn local_machine(document: &Document, host: &Host, sampling: &Sampling) -> Result<MachineSample, DeploymentError> {
     let project = crate::ownership::checkout(&document.backend, &host.root);
     let (docker, stored, observed) = tokio::join!(
-        sampling.within("reach local Docker", crate::development::guest::connect(EngineHome::User(&host.home))),
-        sampling.within("read local service placements", local_services(host, &project, &document.backend)),
+        sampling.within("reach local Docker", crate::development::guest::reached(EngineHome::User(&host.home))),
+        sampling.within("read local service placements", local(host, &project, &document.backend)),
         facts::Host::observe(&Machine::Local),
     );
-    let docker = docker?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
-    let mut containers = ContainerSamples::observe(&docker, &project, stored.as_ref().ok(), sampling).await?;
+    let docker = docker?;
+    let mut containers = ContainerSamples::observe(&docker, &project, stored.as_ref().ok().map(|state| &state.contents.record), sampling).await?;
     containers.failures.extend(stored.err().map(|error| SampleFailure { subject: "service placements".to_owned(), error }));
     Ok(MachineSample { containers: Ok(containers), host: Some(observed.map_err(DeploymentError::from).map(HostSample::from)) })
 }

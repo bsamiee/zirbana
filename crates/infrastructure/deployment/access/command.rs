@@ -1,8 +1,10 @@
+use core::pin::pin;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::{env, process};
 
+use futures::future::{Either, select};
 use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::io::AsyncWrite;
@@ -18,7 +20,7 @@ use zirbana_terminal::pty;
 
 use crate::accounts::credentials::is_app_variable;
 use crate::development::cleanup::collect_if_due;
-use crate::development::{Session, started};
+use crate::development::{Lifetime, LocalEnvironment, Session};
 use crate::host::{Host, Run, processors};
 use crate::observation::telemetry::{EXPORT_PREFIX, Instrumentation};
 use crate::plan::local_resources;
@@ -30,53 +32,35 @@ use crate::{Cancel, DeploymentError, Operation};
 impl Exec {
     pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let (command, mut holding) = run.bounded(async || prepare(definition.document(), self.app.name(), &self.command, host).await).await?;
-            let ended = pty::run(command, interrupted(run, holding.as_mut())).await;
-            finish(holding, ended.map_err(DeploymentError::from).flatten()).await
+            let (command, mut session) = run.bounded(async || prepare(definition.document(), self.app.name(), &self.command, host).await).await?;
+            let ended = pty::run(command, async { select(pin!(session.wait()), pin!(run.cancelled())).await.factor_first().0 }).await;
+            session.finish(ended.map_err(DeploymentError::from).flatten()).await
         })
         .await
     }
 
     pub async fn capture(&self, lifetime: &mut Run, host: &Host, streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let (command, holding) = run.bounded(async || prepare(definition.document(), self.app.name(), &self.command, host).await).await?;
-            captured(run, command, holding, self.stdin.as_deref().map(str::as_bytes), streams).await
+            let (mut command, mut session) = run.bounded(async || prepare(definition.document(), self.app.name(), &self.command, host).await).await?;
+            let mut lost = None;
+            let interrupted = async {
+                match select(pin!(session.wait()), pin!(run.interrupted())).await {
+                    Either::Left((failure, _)) => {
+                        lost = Some(failure);
+                        Cancel::Requested
+                    }
+                    Either::Right((cancel, _)) => cancel,
+                }
+            };
+            let captured = Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), streams, Stop::within().into(), interrupted).await;
+            let captured = captured.map_err(|source| DeploymentError::Io { operation: Operation::Run, source });
+            session.finish(DeploymentError::cleaned(captured, lost.map_or(Ok(()), Err))).await
         })
         .await
     }
 }
 
-async fn interrupted(run: &Run, session: Option<&mut Session>) -> DeploymentError {
-    tokio::select! {
-        failure = session_failure(session) => failure,
-        failure = run.cancelled() => failure,
-    }
-}
-
-async fn captured(
-    run: &mut Run,
-    mut command: Command,
-    mut holding: Option<Session>,
-    input: Option<&[u8]>,
-    streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
-) -> Result<Output<Cancel>, DeploymentError> {
-    let mut lost = None;
-    let done = {
-        let interrupted = async {
-            tokio::select! {
-                failure = session_failure(holding.as_mut()) => {
-                    lost = Some(failure);
-                    Cancel::Requested
-                }
-                cancel = run.interrupted() => cancel,
-            }
-        };
-        Group::capture(&mut command, input, streams, Stop::within().into(), interrupted).await.map_err(|source| DeploymentError::Io { operation: Operation::Run, source })
-    };
-    finish(holding, DeploymentError::cleaned(done, lost.map_or(Ok(()), Err))).await
-}
-
-async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<(Command, Option<Session>), DeploymentError> {
+async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<(Command, Session), DeploymentError> {
     let failed = |operation: Operation| move |source| DeploymentError::Io { operation, source };
     let (program, arguments) = command.split_first().ok_or_else(|| failed(Operation::Run)(ErrorKind::InvalidInput.into()))?;
     let app = document
@@ -84,24 +68,24 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         .iter()
         .find(|held| held.id.name() == app)
         .ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(document.apps.iter().map(|held| held.id.name().clone()).collect()) })?;
-    let settings = crate::application::configuration::settings(app)?;
-    let resources = local_resources(document)?;
-    let (dependencies, Resources { containers, instances, .. }) = (resources.dependencies(document), &resources);
-    let needed = dependencies.needed(&app.id);
+    let settings = crate::application::configuration::inherited(app)?;
+    let declared = local_resources(document)?;
+    let dependencies = declared.dependencies(document);
+    let addresses = dependencies.needed(&app.id);
+    let instances = &declared.instances;
+    let needed = instances.iter().filter(|instance| addresses.contains(&instance.address())).cloned().collect::<Vec<_>>();
     let bound = processors()?;
     crate::configuration::write_bounded(&document.backend, [app], host, bound).await?;
-    let bindings = Bindings::new(instances);
-    let parts = instances.iter().filter(|instance| needed.contains(&instance.address())).cloned().collect::<Vec<_>>();
-    let holding = if parts.is_empty() {
-        collect_if_due(&host.home, bound).await;
-        Ok(None)
+    let session = if needed.is_empty() {
+        collect_if_due(&host.home).await;
+        Session::default()
     } else {
-        Box::pin(started(document, host, containers, &parts, None, bound)).await.map(Some)
-    }?;
-    let serving = holding.as_ref().map_or_else(Default::default, |held| crate::services::serving(&held.record));
-    let shares = match bindings.connect(document, app, &serving, Access::Loopback, &BTreeMap::new()) {
+        let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
+        Box::pin(LocalEnvironment::new(document, host, resources, Lifetime::Command, bound).start()).await?.1.map_err(DeploymentError::observations)?
+    };
+    let shares = match Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record), Access::Loopback, &BTreeMap::new()) {
         Ok(shares) => shares,
-        Err(errors) => return finish(holding, Err(errors.into())).await,
+        Err(errors) => return session.finish(Err(errors.into())).await,
     };
     let service = app.id.name().as_ref();
     let observed = Instrumentation {
@@ -125,24 +109,5 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         .envs(observed.variables(&app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
         .envs(settings.iter().map(|(name, value)| (name.as_ref(), value)))
         .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())));
-    Ok((spawned, holding))
-}
-
-async fn finish<T>(holding: Option<Session>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    match holding {
-        Some(session) => session.finish(result).await,
-        None => result,
-    }
-}
-
-async fn session_failure(holding: Option<&mut Session>) -> DeploymentError {
-    match holding {
-        Some(session) => loop {
-            match session.wait().await {
-                Ok(()) => (),
-                Err(failure) => break failure,
-            }
-        },
-        None => core::future::pending().await,
-    }
+    Ok((spawned, session))
 }

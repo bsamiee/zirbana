@@ -12,9 +12,10 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::DockerError;
+use zirbana_docker::containers::{is_running, labels};
 use zirbana_state::records::{Fingerprint, Revision};
 
-use self::discovery::{Discovery, Inputs, operation};
+use self::discovery::{Discovery, Inputs, Runtime, operation};
 use self::observation::present;
 use self::report::{Effect, Location, Outcome, Stage};
 use self::resources::Resources;
@@ -22,7 +23,7 @@ use crate::DeploymentError;
 use crate::accounts::AccountError;
 use crate::host::{Host, Run, processors};
 use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
-use crate::ownership::project;
+use crate::ownership::{WorkloadLabel, labelled, project};
 use crate::provisioning::Provisioning;
 use crate::remote::environment_store;
 use crate::state::{Claim, Snapshot};
@@ -130,6 +131,12 @@ impl Retirement {
             Some(expected) => Some(unavailable(Location::Machine(machine.name().clone()), RemovalError::DifferentEngine { expected: expected.clone(), actual: live.engine.clone() })),
             None => Some(unavailable(Location::Machine(machine.name().clone()), RemovalError::Drift)),
         }));
+        if matches!(self.selection, Selection::Workloads) {
+            let serves = |live: &Runtime| live.view.containers.iter().any(|held| labelled(labels(held), WorkloadLabel::Ingress).is_some() && is_running(held));
+            for (machine, runtime) in machines.iter().filter(|(machine, live)| self.engines.get(*machine) == Some(&live.engine) && serves(live)) {
+                crate::ingress::detach(project, &runtime.docker, machine, claim, self.revision, deadline.saturating_duration_since(Instant::now())).await?;
+            }
+        }
         let mut failed = BTreeSet::new();
         for (target, observed) in &actions {
             let included = self.actions.iter().any(|(approved, _)| approved == target);

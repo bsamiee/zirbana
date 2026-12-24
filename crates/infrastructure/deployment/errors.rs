@@ -97,7 +97,7 @@ impl RecordError {
 #[derive(Debug, thiserror::Error)]
 pub enum DriverError {
     #[error(transparent)]
-    Checkout(#[from] crate::ownership::CheckoutError),
+    Checkout(#[from] crate::development::checkouts::CheckoutError),
     #[error("{queue} has no receiving database on the same machine as {database}")]
     MissingReceiver { queue: Address, database: String },
     #[error("{owner} requests a {category} without a provisioning driver")]
@@ -186,8 +186,6 @@ pub enum DeploymentError {
     Destination { name: String, reason: String },
     #[error(transparent)]
     Daemon(Box<crate::requests::DaemonError>),
-    #[error("Docker is unavailable for project `{backend}`")]
-    NoDocker { backend: Name },
     #[error(transparent)]
     Definition(Box<DefinitionError>),
     #[error(transparent)]
@@ -368,34 +366,6 @@ impl DeploymentError {
     }
 }
 
-impl From<crate::development::sessions::Failure> for DeploymentError {
-    fn from(value: crate::development::sessions::Failure) -> Self {
-        match value {
-            crate::development::sessions::Failure::Deployment(source) => source,
-            crate::development::sessions::Failure::Endpoint(source) => Self::Session { exchange: Exchange::Serve, source },
-            crate::development::sessions::Failure::Operations { preceding: None, failures } => Self::observations(failures),
-            crate::development::sessions::Failure::Operations { preceding: Some(first), failures } => {
-                let mut all = NEVec::new(Self::from(*first));
-                all.extend(failures);
-                Self::Observations(all)
-            }
-        }
-    }
-}
-
-impl From<GitHubError> for DeploymentError {
-    fn from(value: GitHubError) -> Self { DeliveryError::GitHub(value).into() }
-}
-
-impl From<PreviewError> for DeploymentError {
-    fn from(value: PreviewError) -> Self {
-        match value {
-            PreviewError::Deployment(source) => source,
-            failure => DeliveryError::Preview(failure).into(),
-        }
-    }
-}
-
 impl From<DriverError> for DeploymentError {
     fn from(value: DriverError) -> Self { Self::Driver(NEVec::new(value)) }
 }
@@ -430,10 +400,12 @@ macro_rules! converted {
 
 converted! {
     CollectionError => |value| Self::Metrics(Box::new(value)),
-    crate::ownership::CheckoutError => |value| DriverError::from(value).into(),
+    crate::development::checkouts::CheckoutError => |value| DriverError::from(value).into(),
     crate::requests::DaemonError => |value| Self::Daemon(Box::new(value)),
     DefinitionError => |value| Self::Definition(Box::new(value)),
     DeliveryError => |value| Self::Delivery(Box::new(value)),
+    GitHubError => |value| DeliveryError::from(value).into(),
+    PreviewError => |value| DeliveryError::from(value).into(),
     PlanError => |value| DriverError::from(value).into(),
     DockerError => |value| DriverError::from(value).into(),
     BuildError => |value| DriverError::from(value).into(),

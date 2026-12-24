@@ -267,13 +267,6 @@ pub struct CredentialRequest<'part> {
     pub secrets: &'part [Generated],
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Replaced {
-    pub instance: Name,
-    pub port: NonZero<u16>,
-    pub was: NonZero<u16>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
@@ -324,7 +317,7 @@ pub fn assign_ports<'wanted>(
     wanted: impl IntoIterator<Item = (&'wanted Name, NonZero<u16>)>,
     published: &BTreeSet<NonZero<u16>>,
     refused: &BTreeSet<NonZero<u16>>,
-) -> io::Result<(Record, BTreeSet<Replaced>)> {
+) -> io::Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>)> {
     let wanted = wanted.into_iter().collect::<BTreeSet<_>>();
     let owners = record.instances.iter().flat_map(|(name, held)| held.ports.iter().map(move |(&port, &native)| (native, (name, port)))).into_grouping_map().min();
     let unavailable = owners.keys().chain(published).chain(refused).copied().collect::<BTreeSet<_>>();
@@ -342,7 +335,7 @@ pub fn assign_ports<'wanted>(
         .into_iter()
         .filter_map(|((instance, port), (native, _))| {
             let was = record.instances.entry(instance.clone()).or_default().ports.insert(port, native)?;
-            Some(Replaced { instance: instance.clone(), port, was })
+            Some(((instance.clone(), port), was))
         })
         .collect();
     Ok((record, replaced))

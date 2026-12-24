@@ -41,7 +41,6 @@ Each checkout has independent ports, containers, service names, volumes and cred
 - Use the service move contract for local supplier changes or explicitly request a separate empty service
 - Use the checkout's recorded Docker daemon for apply, development sessions and removal. Set `DOCKER_HOST` if its socket changes
 - Retire checkout workloads and list retained volumes on removal. Prune keeps records when volume listings are incomplete
-- Resume a legacy checkout with its original Docker daemon. Use a separate checkout to start with fresh state
 - Recover a moved checkout's local ownership by moving its recorded identity
 
 ## [04]-[FIXTURES]

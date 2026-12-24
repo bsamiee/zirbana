@@ -168,7 +168,7 @@ pub struct Service {
 pub struct Local {
     pub guest: Option<Change>,
     pub restarted: Vec<String>,
-    pub install: Vec<crate::development::cleanup::Installation>,
+    pub install: Vec<crate::machines::bootstrap::Installation>,
     pub containers: Option<zirbana_docker::projects::plan::Plan>,
     pub services: Vec<Name>,
     pub deferred_services: bool,

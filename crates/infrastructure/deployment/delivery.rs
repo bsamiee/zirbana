@@ -308,7 +308,7 @@ impl Checkout<'_> {
 
 impl Prepared {
     async fn state(&self, run: &mut Run, environment: &Name, repository: NonZero<u64>) -> Result<State, DeploymentError> {
-        let read = run.bounded(async || Box::pin(preview::state(self.definition.document(), environment, &self.host, repository)).await.map_err(DeploymentError::from));
+        let read = run.bounded(async || Box::pin(preview::state(self.definition.document(), environment, &self.host, repository)).await);
         read.await.map_err(|error| self.definition.with_source(error))
     }
 }

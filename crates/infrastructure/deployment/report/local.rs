@@ -12,7 +12,7 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{self, Change, Plan, Run};
 
 use super::{Local, ObservedContainer};
-use crate::development::cleanup::Installation;
+use crate::machines::bootstrap::Installation;
 use crate::ownership::{WorkloadLabel, labelled};
 
 // --- [MODELS] --------------------------------------------------------------------------

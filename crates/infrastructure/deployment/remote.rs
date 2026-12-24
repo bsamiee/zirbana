@@ -181,7 +181,7 @@ async fn deploy(
     }
     let project = rollout.project;
     let (mut assignments, mut failures): (BTreeMap<_, _>, Vec<_>) = targets.iter().partition_map(|(&id, assigned)| {
-        let prepared = || Ok::<_, DeploymentError>((crate::worker::routes(&assigned.instances, id)?, Services::resolve_captured(project, &assigned.instances, &named.postgres, bound, &captured)?));
+        let prepared = || Ok::<_, DeploymentError>((crate::worker::routes(&assigned.instances, id)?, Services::resolve(project, &assigned.instances, &named.postgres, bound, &captured)?));
         match prepared() {
             Ok(services) => itertools::Either::Left((id, services)),
             Err(error) => itertools::Either::Right((id.clone(), error)),
@@ -377,7 +377,7 @@ async fn deploy(
                         None => None,
                     };
                     let desired = daemons.iter().cloned().chain(mover).collect::<Vec<_>>();
-                    Box::pin(machines::daemons::reconcile((&outcome.connection, &resolved.home), root, project, target, id, &desired, bound)).await?;
+                    Box::pin(machines::daemons::deploy((&outcome.connection, &resolved.home), root, project, target, id, &desired, bound)).await?;
                     crate::continuity::schedule::schedule((&outcome.connection, &resolved.home), (&document.backend, target), archived, record, secrets).await?;
                 }
                 let published_services = destination

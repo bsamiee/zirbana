@@ -33,7 +33,7 @@ use crate::ownership::{WorkloadLabel, checkout, labelled, project};
 use crate::plan::{Target, local_resources};
 use crate::record::Record;
 use crate::requests::{Connect, Logs, Moment, defined};
-use crate::state::{Snapshot, local_services};
+use crate::state::{Snapshot, local};
 use crate::{Cancel, DeploymentError, DriverError, inventory, remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -78,11 +78,7 @@ struct Login {
 }
 
 impl Container {
-    async fn execution(&self, document: &Document, target: &Target, host: &Host, snapshot: Record) -> Result<ExecConfig, DeploymentError> {
-        let record = match (&self.client, target) {
-            (Client::Postgres(Some(_)) | Client::Redis { account: Some(_), .. }, Target::Local) => local_services(host, &checkout(&document.backend, &host.root), &document.backend).await?,
-            _ => snapshot,
-        };
+    fn execution(&self, record: &Record) -> Result<ExecConfig, DeploymentError> {
         let environment = |variable: &str, Login { instance, user }: &Login| {
             let password = record.stored(instance)?.credential(user, Generated::Password)?;
             Ok::<_, DeploymentError>(Some(vec![format!("{variable}={}", password.expose_secret())]))
@@ -125,8 +121,10 @@ async fn resolve(address: &Address, document: &Document, target: &Target, host: 
             if let Some(name) = selected.filter(|&name| subject.is_empty() || name != &here) {
                 return Err(missing(name));
             }
-            let docker = crate::development::guest::connect(EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
-            (checkout(&document.backend, &host.root), vec![(here, Ok(docker))], Snapshot::default())
+            let docker = crate::development::guest::reached(EngineHome::User(&host.home)).await?;
+            let project = checkout(&document.backend, &host.root);
+            let state = local(host, &project, &document.backend).await?;
+            (project, vec![(here, Ok(docker))], state)
         }
         Some(named) => {
             let machines = named.machines.iter().filter(|node| selected.is_none_or(|name| node.id.name() == name));
@@ -349,7 +347,7 @@ impl Connect {
             Destination::Machine { connection, .. } => Ok(Channel::Machine(connection)),
             Destination::Container(container) => {
                 let execution = match self.command.as_slice() {
-                    [] => container.execution(document, &self.environment, host, record).await?,
+                    [] => container.execution(&record)?,
                     words => {
                         let argv = words.iter().map(|word| word.to_str().map(str::to_owned).ok_or_else(|| unavailable(&self.name, "Docker commands require UTF-8 arguments")));
                         ExecConfig { cmd: Some(argv.collect::<Result<_, _>>()?), ..ExecConfig::default() }
