@@ -13,7 +13,7 @@ use crate::client::Docker;
 use crate::containers::comparison::agrees;
 use crate::containers::{ContainerSpec, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found, unclaimed};
-use crate::projects::{Label, Namespace, Project, filters, warn};
+use crate::projects::{Label, Namespace, Project, ensured, filters, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -85,26 +85,21 @@ impl Docker {
 
     pub async fn ensure_network(&self, namespace: &Namespace, request: NetworkCreateRequest) -> Result<String, DockerError> {
         let name = &request.name;
-        let checked = |observed: NetworkInspect| {
-            let id = observed.id.clone().filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(name))?;
-            let renamed = observed.name.as_ref().is_some_and(|actual| actual != name).then(|| ConflictOwner::Network(Some(id.clone())));
-            let owner = renamed.map_or_else(|| conflict(namespace, &request, (Some(&id), observed.labels.as_ref()), &observed), |owner| Ok(Some(owner)))?;
-            owner.map_or(Ok(id), |owner| Err(Conflict { name: name.clone(), owner }.into()))
-        };
-        if let Some(observed) = self.network(name).await? {
-            return checked(observed);
-        }
-        match self.api().create_network(request.clone()).await {
-            Ok(NetworkCreateResponse { id, warning }) => {
+        let observed = ensured(
+            async || self.network(name).await,
+            async || {
+                let NetworkCreateResponse { id, warning } = self.api().create_network(request.clone()).await?;
                 warn(name, [warning]);
-                (!id.is_empty()).ok_or_else(|| DockerError::missing(name))?;
-                checked(self.api().inspect_network(&id, None).await?)
-            }
-            Err(source) => match self.network(name).await {
-                Ok(Some(observed)) => checked(observed),
-                _ => Err(source.into()),
+                self.network(&id).await?.ok_or_else(|| DockerError::missing(name))
             },
-        }
+        );
+        let observed = observed.await?;
+        let id = observed.id.clone().ok_or_else(|| DockerError::missing(name))?;
+        let owner = match &observed.name {
+            Some(actual) if actual != name => Some(ConflictOwner::Network(Some(id.clone()))),
+            _ => conflict(namespace, &request, (Some(&id), observed.labels.as_ref()), &observed)?,
+        };
+        owner.map_or(Ok(id), |owner| Err(Conflict { name: name.clone(), owner }.into()))
     }
 
     pub async fn remove_owned_network(&self, project: &Project, id: &str) -> Result<(), DockerError> {

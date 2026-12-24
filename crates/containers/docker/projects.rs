@@ -37,11 +37,10 @@ impl Namespace {
     }
 
     pub(crate) fn admits(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>) -> bool {
-        let owners = [Label::Home, Label::Session, Label::Engine];
-        let shared = owners.into_iter().all(|label| self.value(held, label).is_none());
-        let is_owner = |key: &String| owners.into_iter().any(|label| *key == self.key(label));
+        let shared = Owner::LABELS.into_iter().all(|label| self.value(held, label).is_none());
+        let is_owner = |key: &String| Owner::LABELS.into_iter().any(|label| *key == self.key(label));
         requested.into_iter().flatten().all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value) || shared && is_owner(key))
-            && owners.into_iter().chain([Label::Project]).all(|label| self.value(held, label).is_none() || self.value(requested, label).is_some())
+            && Owner::LABELS.into_iter().chain([Label::Project]).all(|label| self.value(held, label).is_none() || self.value(requested, label).is_some())
     }
 }
 
@@ -85,10 +84,12 @@ pub struct Owner {
 }
 
 impl Owner {
+    const LABELS: [Label; 3] = [Label::Home, Label::Session, Label::Engine];
+
     #[must_use]
     pub fn labels(&self, namespace: &Namespace) -> HashMap<String, String> {
         let Self { home, session, engine } = self;
-        HashMap::from([(Label::Home, home), (Label::Session, session), (Label::Engine, engine)].map(|(label, value)| (namespace.key(label), value.clone())))
+        Self::LABELS.into_iter().zip([home, session, engine]).map(|(label, value)| (namespace.key(label), value.clone())).collect()
     }
 }
 
@@ -152,12 +153,8 @@ impl Project {
 
     pub(crate) fn matches<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
     where S: BuildHasher {
-        self.owns(labels) && self.scope().into_iter().all(|(label, expected)| self.label(labels, label) == expected)
-    }
-
-    pub(crate) fn scope(&self) -> [(Label, Option<&str>); 3] {
-        let owner = self.owner.as_ref();
-        [(Label::Home, owner.map(|owner| owner.home.as_str())), (Label::Session, owner.map(|owner| owner.session.as_str())), (Label::Engine, owner.map(|owner| owner.engine.as_str()))]
+        let own = self.labels();
+        self.owns(labels) && Owner::LABELS.into_iter().all(|label| self.label(labels, label) == self.label(Some(&own), label))
     }
 
     pub(crate) fn filter(&self) -> HashMap<String, Vec<String>> { filters("label", vec![format!("{}={self}", self.namespace.key(Label::Project))]) }
@@ -233,6 +230,16 @@ impl Docker {
         let complete = listed.volumes.is_some() && warnings.iter().all(String::is_empty);
         warn("volumes", warnings);
         Ok((listed.volumes.unwrap_or_default(), complete))
+    }
+}
+
+pub(crate) async fn ensured<T>(observe: impl AsyncFn() -> Result<Option<T>, DockerError>, create: impl AsyncFnOnce() -> Result<T, DockerError>) -> Result<T, DockerError> {
+    if let Some(held) = observe().await? {
+        return Ok(held);
+    }
+    match create().await {
+        Err(source) => observe().await.ok().flatten().ok_or(source),
+        created => created,
     }
 }
 
