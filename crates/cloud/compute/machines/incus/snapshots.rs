@@ -1,11 +1,12 @@
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use jiff::Timestamp;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Collection, Project, snapshots};
-use zirbana_accounts::{Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission};
+use zirbana_accounts::incus::{Endpoint, Project, snapshots};
+use zirbana_accounts::{Collection, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission};
 
 use super::{Instance, PROVIDER, Properties};
 use crate::machines::{Machine, PowerState};
@@ -51,20 +52,20 @@ struct Taken {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for InstanceSnapshot {
-    const PATH: &'static [&'static str] = &["instances", "snapshots"];
+impl Collection<Project> for InstanceSnapshot {
+    const ENDPOINT: Endpoint = Endpoint { names: &["instances", "snapshots"], query: &[] };
     const MARKS: bool = false;
 
-    async fn rows(project: &Project) -> Vec<Result<(String, Value), ProviderError>> { snapshots(Machine::rows(project).await) }
+    fn rows(project: &Project) -> BoxStream<'_, Result<(String, Value), ProviderError>> { snapshots(Machine::rows(project)) }
 
-    async fn observe(_: &Project, id: String, native: Value) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(_: &Project, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let taken = PROVIDER.decode::<Taken>(native)?;
         let (instance, name) = id.split_once('/').unwrap_or_default();
         let origin = taken.config.as_ref().and_then(|config| config.get("volatile.uuid")).map_or(instance, String::as_str);
         let immutable = format!("{origin}/{name}@{}", taken.created_at);
         let expires_at = taken.expires_at.filter(|at| *at > taken.created_at);
         let observed = Self { instance: instance.to_owned(), created_at: taken.created_at, expires_at, stateful: taken.stateful };
-        Ok(Observation { name: Some(name.to_owned()), ..Observation::new(&id, immutable, Owner::named("snapshot", name), true, observed) })
+        Ok(Some(Observation { name: Some(name.to_owned()), ..Observation::new(&id, immutable, Owner::named("snapshot", name), true, observed) }))
     }
 
     async fn create(project: &Project, request: SnapshotRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -74,7 +75,7 @@ impl Collection for InstanceSnapshot {
         project.post::<Self>(format!("{id}/{name}"), json!({ "name": name, "stateful": request.stateful, "expires_at": request.expires_at })).await
     }
 
-    async fn apply(project: &Project, found: &Observation<Self>, change: &<Self as Resource>::Change<'_>) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(project: &Project, found: &Observation<Self>, change: &<Self as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (path, name) = (["instances", &found.observed.instance], &found.name);
         let (held, etag) = project.client.versioned::<Instance>(&path, &[]).await?.ok_or_else(|| PROVIDER.refuse(&found.observed.instance, Refusal::Absent))?;
         (held.power() == PowerState::Stopped).ok_or_else(|| PROVIDER.refuse(&found.observed.instance, Refusal::State("restoring a snapshot requires a stopped instance")))?;

@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Collection, Resource, ResourceType, Subscription};
-use zirbana_accounts::{Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::azure::{Resource, ResourceType, Subscription};
+use zirbana_accounts::{Collection, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
 
 use super::{Access, Backup, Capacity, Change, Connection, Engine, Request, Restore, Role, Server, Source, is_standby, networks, postgres_endpoint, reachable};
 use crate::offers::azure::{API_VERSION, tier_of};
@@ -23,6 +23,8 @@ use crate::offers::azure::{API_VERSION, tier_of};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Azure;
+
+const SERVERS: ResourceType = ResourceType { namespace: "Microsoft.DBforPostgreSQL", name: "flexibleServers", version: API_VERSION, expand: None };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -80,13 +82,14 @@ struct ServerBackup {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Server {
-    const TYPE: ResourceType = ResourceType { namespace: "Microsoft.DBforPostgreSQL", name: "flexibleServers", version: API_VERSION };
-    const IS_NAMED_BY_OWNER: bool = false;
+impl Collection<Subscription> for Server {
+    const ENDPOINT: ResourceType = SERVERS;
 
-    async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
+    fn id(_: &Subscription, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
+
+    async fn observe(subscription: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
         let server = native.decode::<FlexibleServer>()?;
-        let rules = children::<FirewallRule>(subscription, native.id.as_deref().unwrap_or_default(), "firewallRules").await?;
+        let rules = children::<FirewallRule>(subscription, &id, "firewallRules").await?;
         let sources = rules.into_iter().filter_map(|rule| rule.properties).flat_map(|rule| Ipv4Subnets::new(rule.start, rule.end, 0)).map(|network| Source::Network(network.into())).collect();
         let nodes = if server.high_availability.mode.is_none_or(|mode| mode == "Disabled") { NonZero::<u32>::MIN } else { const { NonZero::new(2).unwrap() } };
         let storage_bytes = server.storage.gibibytes.and_then(|held| held.checked_mul(GIB)).and_then(NonZero::new);
@@ -108,8 +111,7 @@ impl Collection for Server {
             endpoints: server.fully_qualified_domain_name.map(|host| postgres_endpoint(host, role, private)).into_iter().collect(),
             connection_name: None,
         };
-        let immutable = server.create_date.or_else(|| native.id.clone());
-        native.observe(immutable, status.as_ref(), observed)
+        native.observe(server.create_date.or(Some(id)), status.as_ref(), observed)
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -176,7 +178,7 @@ impl Access for Subscription {
 fn availability(capacity: &Capacity) -> Result<&'static str, ProviderError> { is_standby(capacity, PROVIDER).map(|standby| if standby { "ZoneRedundant" } else { "Disabled" }) }
 
 fn child(subscription: &Subscription, server: &str, path: &[&str]) -> Result<Url, ProviderError> {
-    let mut url = subscription.url(Server::TYPE, server)?;
+    let mut url = subscription.url(SERVERS, server)?;
     url.path_segments_mut().map_err(|()| ProviderError::incomplete(PROVIDER, server))?.extend(path);
     Ok(url)
 }

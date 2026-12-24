@@ -144,7 +144,8 @@ where T: Deserialize<'body> {
     Ok(value)
 }
 
-pub fn path_of<'name>(provider: Provider, collections: &[&'name str], id: &'name str) -> Result<Vec<&'name str>, ProviderError> {
+#[cfg(any(feature = "digitalocean", feature = "incus"))]
+pub(crate) fn path_of<'name>(provider: Provider, collections: &[&'name str], id: &'name str) -> Result<Vec<&'name str>, ProviderError> {
     let names = id.split('/').collect::<Vec<_>>();
     (names.len() == collections.len()).ok_or_else(|| provider.refuse(id, "its ID names each resource that holds it, then the resource itself"))?;
     Ok(collections.iter().zip(names).flat_map(|(collection, name)| collection.split('/').chain([name])).collect())

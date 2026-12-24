@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use reqwest::header::{ETAG, HeaderValue, IF_MATCH};
 use reqwest::{Certificate, Identity, Method, StatusCode, Url};
@@ -11,9 +12,10 @@ use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal};
 use crate::http::{self, path_of};
-use crate::provider::{Operation, Progress, Provider, Replay, Submission};
-use crate::resource::{Discovery, Location, Lookup, Observation};
-use crate::supplier::{Resource, Scope, Supplier};
+use crate::provider::{Operation, Progress, Provider, Submission};
+use crate::resource::{Location, Observation};
+use crate::rest::{Collection, Rest};
+use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -57,11 +59,9 @@ impl Client {
         self.api.get::<Envelope<T>>(path.iter().copied(), query).await.map(|answer| answer.metadata)
     }
 
-    pub async fn rows(&self, path: &[&str], recursion: &str) -> Vec<Result<(String, Value), ProviderError>> {
-        match self.read::<Vec<Value>>(path, &[("recursion", recursion)]).await {
-            Ok(rows) => rows.into_iter().map(named).collect(),
-            Err(error) => vec![Err(error)],
-        }
+    pub fn rows<'client>(&'client self, path: Vec<&'client str>) -> BoxStream<'client, Result<(String, Value), ProviderError>> {
+        let listed = async move { self.read::<Vec<Value>>(&path, &[("recursion", "2")]).await };
+        listed.into_stream().map_ok(|rows| stream::iter(rows.into_iter().map(named))).try_flatten().boxed()
     }
 
     pub async fn find<T>(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Option<T>, ProviderError>
@@ -145,16 +145,18 @@ impl Project {
     #[must_use]
     pub const fn new(client: Client, pool: Option<String>) -> Self { Self { client, pool, location: Location { region: None, zone: None } } }
 
-    pub async fn unchanged<T: Collection, Native>(&self, found: &Observation<T>, immutable: impl FnOnce(&Native) -> Option<String>) -> Result<(Native, HeaderValue), ProviderError>
+    pub fn path<T: Collection<Self>>(id: &str) -> Result<Vec<&str>, ProviderError> { path_of(PROVIDER, T::ENDPOINT.names, id) }
+
+    pub async fn unchanged<T: Collection<Self>, Native>(&self, found: &Observation<T>, immutable: impl FnOnce(&Native) -> Option<String>) -> Result<(Native, HeaderValue), ProviderError>
     where Native: DeserializeOwned {
         let id = &found.identity.id;
-        let (native, etag) = self.client.versioned::<Native>(&T::path(id)?, &[]).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+        let (native, etag) = self.client.versioned::<Native>(&Self::path::<T>(id)?, &[]).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
         (immutable(&native).as_ref() == Some(&found.identity.immutable)).ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))?;
         Ok((native, etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?))
     }
 
-    pub async fn post<T: Collection>(&self, id: String, body: Value) -> Result<Submission, ProviderError> {
-        let path = T::path(&id)?;
+    pub async fn post<T: Collection<Self>>(&self, id: String, body: Value) -> Result<Submission, ProviderError> {
+        let path = Self::path::<T>(&id)?;
         let collection = path.split_last().map_or(&[][..], |(_, collection)| collection);
         let operation = self.client.submit(Method::POST, collection, None, Some(body)).await?;
         Ok(Submission::new(id, operation))
@@ -172,64 +174,23 @@ impl Scope for Project {
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
-#[async_trait]
-pub trait Collection: Resource {
-    const PATH: &'static [&'static str];
-    const QUERY: &'static [(&'static str, &'static str)] = &[];
-    const REPLAY: Replay = Replay::Name;
-    const MARKS: bool = true;
-
-    fn path(id: &str) -> Result<Vec<&str>, ProviderError> { path_of(PROVIDER, Self::PATH, id) }
-
-    #[must_use]
-    fn id(_: &Project, _: Uuid) -> Option<String> { None }
-
-    async fn rows(project: &Project) -> Vec<Result<(String, Value), ProviderError>>;
-
-    async fn observe(project: &Project, id: String, native: Value) -> Result<Observation<Self>, ProviderError>;
-
-    async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError>;
-
-    async fn mark(_: &Project, found: &Observation<Self>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Err(PROVIDER.refuse(&found.identity.id, Refusal::Unsupported("Incus records no owner on it")))
-    }
-
-    async fn apply(_: &Project, found: &Observation<Self>, _: &Self::Change<'_>) -> Result<Option<Operation>, ProviderError> {
-        Err(PROVIDER.refuse(&found.identity.id, Refusal::Unsupported("Incus has no change for it")))
-    }
-
-    async fn check_removal(_: &Project, _: &Observation<Self>) -> Result<(), ProviderError> { Ok(()) }
+#[derive(Debug, Clone, Copy)]
+pub struct Endpoint {
+    pub names: &'static [&'static str],
+    pub query: &'static [(&'static str, &'static str)],
 }
 
 #[async_trait]
-impl<T: Collection> Supplier<T> for Project {
-    fn list(&self) -> Discovery<'_, T> { T::rows(self).into_stream().flat_map(stream::iter).and_then(|(id, native)| T::observe(self, id, native)).boxed() }
+impl Rest for Project {
+    type Endpoint = Endpoint;
+    type Native = Value;
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
-        let named = match lookup {
-            Lookup::Id(id) => Some(id.to_owned()),
-            Lookup::Owner(owner) => T::id(self, owner),
-        };
-        let Some(id) = named else { return lookup.select(PROVIDER, self.list()).await };
-        match self.client.find(&T::path(&id)?, T::QUERY).await? {
-            Some(native) => T::observe(self, id, native).await.map(Some),
-            None => Ok(None),
-        }
-    }
+    fn rows(&self, endpoint: Endpoint) -> BoxStream<'_, Result<(String, Value), ProviderError>> { self.client.rows(endpoint.names.to_vec()) }
 
-    fn replay(&self) -> Replay { T::REPLAY }
+    async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Value>, ProviderError> { self.client.find(&path_of(PROVIDER, endpoint.names, id)?, endpoint.query).await }
 
-    async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { T::create(self, request, owner).await }
-
-    fn marks(&self) -> bool { T::MARKS }
-
-    async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { T::mark(self, found, owner).await }
-
-    async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { T::apply(self, found, change).await }
-
-    async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        T::check_removal(self, found).await?;
-        self.client.submit(Method::DELETE, &T::path(&found.identity.id)?, None, None).await
+    async fn erase(&self, endpoint: Endpoint, id: &str, _: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.submit(Method::DELETE, &path_of(PROVIDER, endpoint.names, id)?, None, None).await
     }
 }
 
@@ -237,13 +198,11 @@ impl<T: Collection> Supplier<T> for Project {
 
 fn named(row: Value) -> Result<(String, Value), ProviderError> { PROVIDER.decode::<Named>(&row).map(|held| (held.name, row)) }
 
-#[must_use]
-pub fn snapshots(holders: Vec<Result<(String, Value), ProviderError>>) -> Vec<Result<(String, Value), ProviderError>> {
-    let taken = |holder: Result<(String, Value), ProviderError>| {
+pub fn snapshots(holders: BoxStream<'_, Result<(String, Value), ProviderError>>) -> BoxStream<'_, Result<(String, Value), ProviderError>> {
+    let taken = holders.map(|holder| {
         let (id, native) = holder?;
-        let snapshots = PROVIDER.decode::<Named>(native)?.snapshots.unwrap_or_default();
-        let identified = move |snapshot| named(snapshot).map(|(name, row)| (format!("{id}/{}", name.rsplit('/').next().unwrap_or_default()), row));
-        Ok(snapshots.into_iter().map(identified))
-    };
-    holders.into_iter().flat_map(|holder| taken(holder).map_or_else(|error| vec![Err(error)], Iterator::collect)).collect()
+        let held = PROVIDER.decode::<Named>(native)?.snapshots.unwrap_or_default().into_iter();
+        Ok(stream::iter(held.map(move |snapshot| named(snapshot).map(|(name, row)| (format!("{id}/{}", name.rsplit('/').next().unwrap_or_default()), row)))))
+    });
+    taken.try_flatten().boxed()
 }

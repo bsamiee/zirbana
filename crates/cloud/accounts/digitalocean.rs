@@ -1,4 +1,3 @@
-use core::future::ready;
 use core::num::NonZero;
 
 use async_trait::async_trait;
@@ -13,10 +12,11 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal};
-use crate::http::{self, stated};
-use crate::provider::{Operation, Progress, Provider, Replay, Submission};
-use crate::resource::{Discovery, Location, Lookup, Observation, Owner};
-use crate::supplier::{Resource, Scope, Supplier};
+use crate::http::{self, path_of, stated};
+use crate::provider::{Operation, Progress, Provider, Submission};
+use crate::resource::{Location, Owner};
+use crate::rest::{Collection, Rest};
+use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -144,14 +144,16 @@ impl Team {
 
     pub fn region(&self) -> Result<&str, ProviderError> { self.location.region.as_deref().ok_or_else(|| PROVIDER.refuse("a DigitalOcean resource", "creating it needs a region")) }
 
-    pub async fn post<T: Collection>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
+    pub fn path<T: Collection<Self>>(id: &str) -> Result<Vec<&str>, ProviderError> { T::ENDPOINT.of(id) }
+
+    pub async fn post<T: Collection<Self>>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
         let Answer { links, item } = self.client.write(Method::POST, path.iter().copied(), &stated(body)).await?;
-        let made = T::observe(self, "", item).and_then(|made| made.ok_or_else(|| ProviderError::incomplete(PROVIDER, "the created resource"))).map_err(ProviderError::unconfirmed)?;
-        Ok(Submission::new(made.identity.id, links.actions.into_iter().next().map(Operation::from)))
+        let made = T::observe(self, String::new(), item).await.and_then(|made| made.ok_or_else(|| ProviderError::incomplete(PROVIDER, "the created resource")));
+        Ok(Submission::new(made.map_err(ProviderError::unconfirmed)?.identity.id, links.actions.into_iter().next().map(Operation::from)))
     }
 
-    pub async fn act<T: Collection>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
-        let path = T::path(id)?.into_iter().chain(["actions"]);
+    pub async fn act<T: Collection<Self>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
+        let path = Self::path::<T>(id)?.into_iter().chain(["actions"]);
         self.client.write::<Answer<Action>>(Method::POST, path, &stated(body)).await.map(|started| started.item.into())
     }
 }
@@ -167,53 +169,35 @@ impl Scope for Team {
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
-#[async_trait]
-pub trait Collection: Resource {
-    const LISTINGS: &'static [(&'static str, &'static [(&'static str, &'static str)])];
-    const TAGGED: Option<&'static str> = None;
-    const REPLAY: Replay = Replay::Mark;
+#[derive(Debug, Clone, Copy)]
+pub struct Endpoint {
+    pub names: fn(&str) -> &'static [&'static str],
+    pub listings: &'static [(&'static str, &'static [(&'static str, &'static str)])],
+    pub tagged_as: Option<&'static str>,
+}
 
-    fn path(id: &str) -> Result<Vec<&str>, ProviderError> { Ok(Self::LISTINGS.iter().take(1).map(|(collection, _)| *collection).chain([id]).collect()) }
-
-    fn rows(team: &Team) -> BoxStream<'_, Result<(String, Value), ProviderError>> {
-        let listed = Self::LISTINGS.iter().map(|(collection, query)| team.client.rows([*collection], query.iter().copied()));
-        stream::iter(listed).flatten().map_ok(|native| (String::new(), native)).boxed()
-    }
-
-    fn observe(team: &Team, parent: &str, native: Value) -> Result<Option<Observation<Self>>, ProviderError>;
-
-    async fn create(team: &Team, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError>;
-
-    async fn apply(_: &Team, found: &Observation<Self>, _: &Self::Change<'_>) -> Result<Option<Operation>, ProviderError> {
-        Err(PROVIDER.refuse(&found.identity.id, Refusal::Unsupported("DigitalOcean has no change for it")))
-    }
+impl Endpoint {
+    fn of(self, id: &str) -> Result<Vec<&str>, ProviderError> { path_of(PROVIDER, (self.names)(id), id) }
 }
 
 #[async_trait]
-impl<T: Collection> Supplier<T> for Team {
-    fn list(&self) -> Discovery<'_, T> { T::rows(self).try_filter_map(|(parent, native)| ready(T::observe(self, &parent, native))).boxed() }
+impl Rest for Team {
+    type Endpoint = Endpoint;
+    type Native = Value;
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
-        let Lookup::Id(id) = lookup else { return lookup.select(PROVIDER, self.list()).await };
-        let Some(answer) = self.client.find::<Answer<Value>>(T::path(id)?).await? else { return Ok(None) };
-        let parent = id.split_once('/').map_or("", |(parent, _)| parent);
-        T::observe(self, parent, answer.item)?.map(Some).ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("it is of another kind")))
+    fn rows(&self, endpoint: Endpoint) -> BoxStream<'_, Result<(String, Value), ProviderError>> {
+        let listed = endpoint.listings.iter().map(|(collection, query)| self.client.rows([*collection], query.iter().copied()));
+        stream::iter(listed).flatten().map_ok(|native| (String::new(), native)).boxed()
     }
 
-    fn replay(&self) -> Replay { T::REPLAY }
+    async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Value>, ProviderError> { Ok(self.client.find::<Answer<Value>>(endpoint.of(id)?).await?.map(|answer| answer.item)) }
 
-    async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { T::create(self, request, owner).await }
-
-    fn marks(&self) -> bool { T::TAGGED.is_some() }
-
-    async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let kind = T::TAGGED.ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::Unsupported("DigitalOcean records no owner on it")))?;
-        self.client.tag(&owner_tag(owner), kind, [found.identity.id.as_str()]).await.map(|()| None)
+    async fn tag(&self, endpoint: Endpoint, id: &str, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("DigitalOcean records no owner on it")))?;
+        self.client.tag(&owner_tag(owner), kind, [id]).await.map(|()| None)
     }
 
-    async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { T::apply(self, found, change).await }
-
-    async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(T::path(&found.identity.id)?).await.map(|()| None) }
+    async fn erase(&self, endpoint: Endpoint, id: &str, _: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(endpoint.of(id)?).await.map(|()| None) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

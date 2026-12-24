@@ -10,8 +10,8 @@ use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Collection, Project};
-use zirbana_accounts::{Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::incus::{Endpoint, Project};
+use zirbana_accounts::{Collection, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, Size, user_data};
 use crate::disks::check_exclusive;
@@ -115,15 +115,12 @@ struct InterfaceAddress {
 // --- [MACHINES] ------------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Machine {
-    const PATH: &'static [&'static str] = &["instances"];
-    const QUERY: &'static [(&'static str, &'static str)] = &[("recursion", "1")];
+impl Collection<Project> for Machine {
+    const ENDPOINT: Endpoint = Endpoint { names: &["instances"], query: &[("recursion", "1")] };
 
-    fn id(_: &Project, owner: Uuid) -> Option<String> { Some(Lookup::Owner(owner).name("vm").into_owned()) }
+    fn id(_: &Project, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Lookup::Owner(owner).name("vm").into_owned())) }
 
-    async fn rows(project: &Project) -> Vec<Result<(String, Value), ProviderError>> { project.client.rows(Self::PATH, "2").await }
-
-    async fn observe(_: &Project, id: String, native: Value) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(_: &Project, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let instance = PROVIDER.decode::<Instance>(native)?;
         let (immutable, power) = (instance.immutable().ok_or_else(|| ProviderError::incomplete(PROVIDER, &id))?, instance.power());
         let (config, devices, state) = (instance.expanded_config.unwrap_or_default(), instance.expanded_devices.unwrap_or_default(), instance.state.unwrap_or_default());
@@ -154,7 +151,7 @@ impl Collection for Machine {
         };
         let name = Some(instance.settings.description).filter(|text| !text.is_empty()).unwrap_or_else(|| id.clone());
         let owner = marked(instance.settings.config.as_ref());
-        Ok(Observation { name: Some(name), location: member(&instance.location), ..Observation::new(id, immutable, owner, power.is_settled(), observed) })
+        Ok(Some(Observation { name: Some(name), location: member(&instance.location), ..Observation::new(id, immutable, owner, power.is_settled(), observed) }))
     }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -189,7 +186,7 @@ impl Collection for Machine {
         .await
     }
 
-    async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         match change {
             Change::Power(power) => {

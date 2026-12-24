@@ -4,8 +4,8 @@ use bytesize::ByteSize;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, Collection, Resource, ResourceType, Subscription};
-use zirbana_accounts::{Lookup, Observation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::azure::{COMPUTE_API, Resource, ResourceType, Subscription};
+use zirbana_accounts::{Collection, Lookup, Observation, Owner, ProviderError, Refusal, Submission};
 
 use super::Image;
 use crate::machines::Machine;
@@ -35,15 +35,14 @@ struct BootDisk {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Image {
-    const TYPE: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "images", version: COMPUTE_API };
+impl Collection<Subscription> for Image {
+    const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "images", version: COMPUTE_API, expand: None };
 
-    async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(_: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
         let image = native.decode::<ManagedImage>()?;
         let size = image.storage_profile.and_then(|storage| storage.os_disk?.size);
         let observed = Self { architecture: None, minimum_disk_bytes: size.map(|size| ByteSize::gib(size).as_u64()), created_at: None };
-        let id = native.id.clone();
-        native.observe(id, image.provisioning_state.as_ref(), observed)
+        native.observe(Some(id), image.provisioning_state.as_ref(), observed)
     }
 
     async fn create(subscription: &Subscription, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {

@@ -6,8 +6,8 @@ use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Collection, Project};
-use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission, Supplier};
+use zirbana_accounts::incus::{Endpoint, Project};
+use zirbana_accounts::{Collection, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission, Supplier};
 
 use super::Image;
 use crate::hardware::architecture;
@@ -43,19 +43,17 @@ struct Alias {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Image {
-    const PATH: &'static [&'static str] = &["images"];
+impl Collection<Project> for Image {
+    const ENDPOINT: Endpoint = Endpoint { names: &["images"], query: &[] };
     const REPLAY: Replay = Replay::Mark;
 
-    async fn rows(project: &Project) -> Vec<Result<(String, Value), ProviderError>> { project.client.rows(Self::PATH, "1").await }
-
-    async fn observe(_: &Project, _: String, native: Value) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(_: &Project, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let image = PROVIDER.decode::<LocalImage>(native)?;
         let properties = image.properties.unwrap_or_default();
         let owner = Owner::among(properties.iter().map(|(key, value)| (key.as_str(), value.as_str())));
         let name = image.aliases.into_iter().flatten().next().map(|alias| alias.name).or_else(|| properties.get("description").cloned());
         let observed = Self { architecture: image.architecture.as_deref().map(architecture), minimum_disk_bytes: None, created_at: image.created_at };
-        Ok(Observation { name, ..Observation::new(&image.fingerprint, &image.fingerprint, owner, true, observed) })
+        Ok(Some(Observation { name, ..Observation::new(&image.fingerprint, &image.fingerprint, owner, true, observed) }))
     }
 
     async fn create(project: &Project, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {

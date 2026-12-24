@@ -9,12 +9,11 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, Collection, NETWORK_API, NetworkInterface, Resource, ResourceType, Subscription};
-use zirbana_accounts::{Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Resource, ResourceType, Subscription};
+use zirbana_accounts::{Collection, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission};
 
 use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Request};
-use crate::addresses::Address;
-use crate::addresses::azure::PublicIp;
+use crate::addresses::azure::{PUBLIC_ADDRESSES, PublicIp};
 use crate::disks::{check_exclusive, gibibytes};
 use crate::hardware::Hardware;
 use crate::offers;
@@ -23,7 +22,8 @@ use crate::offers;
 
 pub(crate) const PROVIDER: Provider = Provider::Azure;
 
-pub(crate) const NETWORK_INTERFACES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "networkInterfaces", version: NETWORK_API };
+const VIRTUAL_MACHINES: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "virtualMachines", version: COMPUTE_API, expand: Some("instanceView") };
+pub(crate) const NETWORK_INTERFACES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "networkInterfaces", version: NETWORK_API, expand: None };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -149,11 +149,10 @@ struct InstanceStatus {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Machine {
-    const TYPE: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "virtualMachines", version: COMPUTE_API };
-    const EXPAND: Option<&'static str> = Some("instanceView");
+impl Collection<Subscription> for Machine {
+    const ENDPOINT: ResourceType = VIRTUAL_MACHINES;
 
-    async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(subscription: &Subscription, _: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
         let machine = native.decode::<VirtualMachine>()?;
         let (size, details) = machine.hardware_profile.and_then(|profile| Some((profile.size?, profile.details))).ok_or_else(|| native.incomplete())?;
         let state = machine.instance_view.as_ref().and_then(|view| view.codes().find_map(|code| code.strip_prefix("PowerState/"))).unwrap_or_default().to_owned();
@@ -184,7 +183,7 @@ impl Collection for Machine {
             private,
         };
         let found = native.observe(machine.vm_id, machine.provisioning_state.as_ref(), observed)?;
-        Ok(Observation { ready: found.ready && power.is_settled(), ..found })
+        Ok(found.map(|found| Observation { ready: found.ready && power.is_settled(), ..found }))
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -257,7 +256,7 @@ impl Collection for Machine {
 }
 
 pub(crate) async fn command(subscription: &Subscription, machine: &str, command: &str, request: Uuid, body: Option<&Value>) -> Result<Option<Operation>, ProviderError> {
-    let mut url = subscription.url(Machine::TYPE, machine)?;
+    let mut url = subscription.url(VIRTUAL_MACHINES, machine)?;
     url.path_segments_mut().map_err(|()| ProviderError::incomplete(PROVIDER, machine))?.push(command);
     subscription.client.change("change the virtual machine", Method::Post, &url, None, request, body).await
 }
@@ -265,7 +264,7 @@ pub(crate) async fn command(subscription: &Subscription, machine: &str, command:
 pub(crate) async fn instance_view(subscription: &Subscription, id: &str) -> Result<Option<InstanceView>, ProviderError> { Ok(virtual_machine(subscription, id).await?.instance_view) }
 
 async fn virtual_machine(subscription: &Subscription, id: &str) -> Result<VirtualMachine, ProviderError> {
-    let native = subscription.native::<VirtualMachine>(Machine::TYPE, id, Machine::EXPAND).await?;
+    let native = subscription.native::<VirtualMachine>(VIRTUAL_MACHINES, id).await?;
     native.and_then(|native| native.properties).ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))
 }
 
@@ -275,7 +274,7 @@ async fn addresses(subscription: &Subscription, attached: &[super::NetworkInterf
     let configurations = interfaces.into_iter().filter_map(|interface| interface.properties).flat_map(|settings| settings.ip_configurations).filter_map(|held| held.properties);
     let configurations = configurations.sorted_by_key(|held| held.primary != Some(true)).collect::<Vec<_>>();
     let public = join_all(configurations.iter().filter_map(|held| held.public_ip_address.as_ref()?.id.as_deref()).map(async |address| {
-        let found = subscription.client.get::<Resource<PublicIp>>(subscription.url(Address::TYPE, address)?).await?;
+        let found = subscription.client.get::<Resource<PublicIp>>(subscription.url(PUBLIC_ADDRESSES, address)?).await?;
         Ok::<_, ProviderError>(found.properties.and_then(|properties| properties.ip_address))
     }));
     let private = configurations.iter().filter_map(|held| held.private_ip_address.as_deref()).filter(|address| !address.contains('/')).unique().map(str::parse::<IpAddr>);

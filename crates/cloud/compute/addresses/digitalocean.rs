@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Collection, Team};
-use zirbana_accounts::{Location, Observation, Operation, ProviderError, Replay, Submission};
+use zirbana_accounts::digitalocean::{Endpoint, Team};
+use zirbana_accounts::{Collection, Location, Observation, Operation, ProviderError, Replay, Submission};
 
 use super::{Address, AddressFamily, Change, Request};
 use crate::disks::Attachment;
@@ -33,13 +33,13 @@ struct Assignee {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Address {
-    const LISTINGS: &'static [(&'static str, &'static [(&'static str, &'static str)])] = &[("reserved_ips", &[]), ("reserved_ipv6", &[])];
+impl Collection<Team> for Address {
+    const ENDPOINT: Endpoint =
+        Endpoint { names: |id| if id.contains(':') { &["reserved_ipv6"] } else { &["reserved_ips"] }, listings: &[("reserved_ips", &[]), ("reserved_ipv6", &[])], tagged_as: None };
     const REPLAY: Replay = Replay::Never;
+    const MARKS: bool = false;
 
-    fn path(id: &str) -> Result<Vec<&str>, ProviderError> { Ok(vec![if id.contains(':') { "reserved_ipv6" } else { "reserved_ips" }, id]) }
-
-    fn observe(_: &Team, _: &str, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let address = PROVIDER.decode::<Reserved>(native)?;
         let id = address.ip.to_string();
         let immutable = address.since.or(address.project_id).map_or_else(|| id.clone(), |mark| format!("{id}@{mark}"));
@@ -58,7 +58,7 @@ impl Collection for Address {
         team.post::<Self>(&[path], body).await
     }
 
-    async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let body = match change {
             Change::Assign(place) | Change::Move { to: place, .. } => json!({ "type": "assign", "droplet_id": numeric(&place.machine.identity.id)? }),
             Change::Unassign(_) => json!({ "type": "unassign" }),

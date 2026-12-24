@@ -6,8 +6,8 @@ use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Collection, Team, marked, owner_tag};
-use zirbana_accounts::{Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::digitalocean::{Endpoint, Team, marked, owner_tag};
+use zirbana_accounts::{Collection, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission};
 
 use super::{Attachment, Change, Disk, Request, Snapshot, gibibytes};
 use crate::machines::digitalocean::{PROVIDER, RegionSlug, numeric};
@@ -50,11 +50,11 @@ impl Taken {
 // --- [DISKS] ---------------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Disk {
-    const LISTINGS: &'static [(&'static str, &'static [(&'static str, &'static str)])] = &[("volumes", &[])];
-    const TAGGED: Option<&'static str> = Some("volume");
+impl Collection<Team> for Disk {
+    const ENDPOINT: Endpoint = Endpoint { names: |_| &["volumes"], listings: &[("volumes", &[])], tagged_as: Some("volume") };
+    const REPLAY: Replay = Replay::Mark;
 
-    fn observe(_: &Team, _: &str, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let volume = PROVIDER.decode::<Volume>(native)?;
         let attached = volume.droplet_ids.into_iter().flatten().map(|droplet| Attachment { machine: droplet.to_string(), interface: None }).collect();
         let observed = Self { bytes: Some(ByteSize::gib(volume.size_gigabytes).as_u64()), kind: None, attached };
@@ -75,7 +75,7 @@ impl Collection for Disk {
         team.post::<Self>(&["volumes"], body).await
     }
 
-    async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         let body = match change {
             Change::Grow(bytes) => json!({ "type": "resize", "size_gigabytes": gibibytes::<u64>(PROVIDER, *bytes)? }),
@@ -90,11 +90,11 @@ impl Collection for Disk {
 // --- [SNAPSHOTS] -----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Snapshot {
-    const LISTINGS: &'static [(&'static str, &'static [(&'static str, &'static str)])] = &[("snapshots", &[("resource_type", "volume")])];
-    const TAGGED: Option<&'static str> = Some("volume_snapshot");
+impl Collection<Team> for Snapshot {
+    const ENDPOINT: Endpoint = Endpoint { names: |_| &["snapshots"], listings: &[("snapshots", &[("resource_type", "volume")])], tagged_as: Some("volume_snapshot") };
+    const REPLAY: Replay = Replay::Mark;
 
-    fn observe(team: &Team, _: &str, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(team: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let taken = PROVIDER.decode::<Taken>(native)?;
         Ok(taken.observe(team, ("volume", "volume"), |taken| Self {
             bytes: taken.size_gigabytes.and_then(|size| (size * Decimal::from(GIB)).to_u64()),

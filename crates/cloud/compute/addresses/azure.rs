@@ -7,13 +7,17 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Collection, NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Revision, Subscription};
+use zirbana_accounts::azure::{NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Revision, Subscription};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
+use zirbana_accounts::{Collection, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
 
 use super::{Address, AddressFamily, Change, Request, selected};
 use crate::disks::Attachment;
 use crate::machines::azure::{NETWORK_INTERFACES, PROVIDER};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const PUBLIC_ADDRESSES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "publicIPAddresses", version: NETWORK_API, expand: None };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,10 +34,10 @@ pub(crate) struct PublicIp {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Address {
-    const TYPE: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "publicIPAddresses", version: NETWORK_API };
+impl Collection<Subscription> for Address {
+    const ENDPOINT: ResourceType = PUBLIC_ADDRESSES;
 
-    async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(subscription: &Subscription, _: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
         let address = native.decode::<PublicIp>()?;
         let interface = match address.ip_configuration.and_then(|configuration| configuration.id) {
             Some(configuration) => Some(attachment(subscription, configuration).await?),
@@ -97,7 +101,7 @@ impl Collection for Address {
 
 async fn attachment(subscription: &Subscription, configuration: String) -> Result<Attachment, ProviderError> {
     let Some(interface) = nic_of(&configuration) else { return Ok(Attachment { machine: configuration, interface: None }) };
-    let held = subscription.native::<NetworkInterface>(NETWORK_INTERFACES, interface, None).await?.ok_or_else(|| ProviderError::incomplete(PROVIDER, interface))?;
+    let held = subscription.native::<NetworkInterface>(NETWORK_INTERFACES, interface).await?.ok_or_else(|| ProviderError::incomplete(PROVIDER, interface))?;
     let machine = held.properties.and_then(|properties| properties.virtual_machine?.id).unwrap_or_else(|| interface.to_owned());
     Ok(Attachment { machine, interface: Some(configuration) })
 }

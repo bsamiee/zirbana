@@ -13,9 +13,9 @@ use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Answer, Collection, Team, marked, owner_tag};
+use zirbana_accounts::digitalocean::{self, Answer, Team, marked, owner_tag};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Submission};
+use zirbana_accounts::{Collection, Location, Observation, Operation, Provider, ProviderError, Refusal, Submission};
 
 use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Request, Restore, Role, Server, Source};
 
@@ -99,12 +99,10 @@ struct Certificate {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Server {
-    const LISTINGS: &'static [(&'static str, &'static [(&'static str, &'static str)])] = &[("databases", &[])];
-    const TAGGED: Option<&'static str> = Some("database");
-    const REPLAY: Replay = Replay::Name;
+impl Collection<Team> for Server {
+    const ENDPOINT: digitalocean::Endpoint = digitalocean::Endpoint { names: |_| &["databases"], listings: &[("databases", &[])], tagged_as: Some("database") };
 
-    fn observe(_: &Team, _: &str, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let cluster = PROVIDER.decode::<Cluster>(native)?;
         let connections = [
             (&cluster.connection, Role::Primary, false),
@@ -153,7 +151,7 @@ impl Collection for Server {
         team.post::<Self>(&["databases"], body).await
     }
 
-    async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (setting, body) = match change {
             Change::Resize(capacity) => {
                 let held = found.observed.capacity.as_ref().and_then(|held| held.storage_bytes);

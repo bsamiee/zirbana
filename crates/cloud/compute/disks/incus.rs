@@ -1,14 +1,18 @@
+use core::future::ready;
+
 use async_trait::async_trait;
 use bytesize::ByteSize;
 use futures::future::join_all;
+use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Collection, Project, snapshots};
-use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::incus::{Endpoint, Project, snapshots};
+use zirbana_accounts::{Collection, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot};
 use crate::machines::Machine;
@@ -52,44 +56,43 @@ impl Volume {
 // --- [DISKS] ---------------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Disk {
-    const PATH: &'static [&'static str] = &["storage-pools", "volumes/custom"];
+impl Collection<Project> for Disk {
+    const ENDPOINT: Endpoint = Endpoint { names: &["storage-pools", "volumes/custom"], query: &[] };
 
-    fn id(project: &Project, owner: Uuid) -> Option<String> { project.pool.as_ref().map(|pool| format!("{pool}/{}", Lookup::Owner(owner).name("volume"))) }
+    fn id(project: &Project, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(project.pool.as_ref().map(|pool| format!("{pool}/{}", Lookup::Owner(owner).name("volume")))) }
 
-    async fn rows(project: &Project) -> Vec<Result<(String, Value), ProviderError>> {
-        let pools = match &project.pool {
-            Some(pool) => Ok(vec![pool.clone()]),
-            None => project.client.read::<Vec<String>>(&["storage-pools"], &[]).await,
+    fn rows(project: &Project) -> BoxStream<'_, Result<(String, Value), ProviderError>> {
+        let pools = async move {
+            match &project.pool {
+                Some(pool) => Ok(vec![pool.clone()]),
+                None => project.client.read::<Vec<String>>(&["storage-pools"], &[]).await,
+            }
         };
-        let held = async |pool: &String| {
+        let volumes = async move |pool: String| {
             let pool = pool.rsplit('/').next().unwrap_or_default();
-            let rows = project.client.rows(&["storage-pools", pool, "volumes", "custom"], "2").await.into_iter();
-            let volumes = rows.filter_ok(|(name, _)| !name.contains('/')).map_ok(|(name, native)| (format!("{pool}/{name}"), native));
-            volumes.map(|row| row.map_err(ProviderError::unread(format_args!("storage pool {pool}")))).collect::<Vec<_>>()
+            let rows = project.client.rows(vec!["storage-pools", pool, "volumes", "custom"]).map_err(ProviderError::unread(format!("storage pool {pool}")));
+            let volumes = rows.try_filter(|(name, _)| ready(!name.contains('/'))).map_ok(|(name, native)| (format!("{pool}/{name}"), native));
+            Ok(stream::iter(volumes.collect::<Vec<_>>().await))
         };
-        match pools {
-            Ok(pools) => join_all(pools.iter().map(held)).await.into_iter().flatten().collect(),
-            Err(error) => vec![Err(error)],
-        }
+        pools.into_stream().map_ok(|pools| stream::iter(pools.into_iter().map(Ok))).try_flatten().and_then(volumes).try_flatten().boxed()
     }
 
-    async fn observe(project: &Project, id: String, native: Value) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(project: &Project, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let native = PROVIDER.decode::<Volume>(native)?;
         let attached = join_all(native.used_by.iter().flatten().map(async |user| attachments(project, user, &id).await)).await.into_iter().flatten_ok().collect::<Result<_, _>>()?;
         let (bytes, immutable) = (native.bytes()?, native.immutable(&id));
         let observed = Self { bytes, kind: Some(DiskKind { name: native.content_type, iops: None, throughput: None }), attached };
         let name = id.split_once('/').map(|(_, name)| name.to_owned());
-        Ok(Observation { name, location: member(&native.location), ..Observation::new(id, immutable, marked(native.config.as_ref()), true, observed) })
+        Ok(Some(Observation { name, location: member(&native.location), ..Observation::new(id, immutable, marked(native.config.as_ref()), true, observed) }))
     }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let id = Self::id(project, owner).ok_or_else(|| PROVIDER.refuse("a storage volume", "select a storage pool"))?;
+        let id = Self::id(project, owner)?.ok_or_else(|| PROVIDER.refuse("a storage volume", "select a storage pool"))?;
         let content = request.kind.map_or(BLOCK, |kind| kind.name.as_str());
         let source = match request.snapshot {
             None => json!({}),
             Some(source) => {
-                let held = project.client.find::<Volume>(&Snapshot::path(&source.id)?, &[]).await?;
+                let held = project.client.find::<Volume>(&Project::path::<Snapshot>(&source.id)?, &[]).await?;
                 let is_same = held.is_some_and(|held| held.content_type == content && held.immutable(&source.id) == source.immutable);
                 is_same.ok_or_else(|| PROVIDER.refuse(&source.id, "the source differs from its recorded volume snapshot or content type"))?;
                 let (pool, name) = source.id.split_once('/').unwrap_or_default();
@@ -103,7 +106,7 @@ impl Collection for Disk {
 
     async fn mark(project: &Project, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { configure(project, found, mark_key(), owner.to_string()).await }
 
-    async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         match change {
             Change::Grow(bytes) => {
@@ -130,7 +133,7 @@ impl Collection for Disk {
     }
 
     async fn check_removal(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> {
-        let path = Self::path(&found.identity.id)?.into_iter().chain(["snapshots"]).collect::<Vec<_>>();
+        let path = Project::path::<Self>(&found.identity.id)?.into_iter().chain(["snapshots"]).collect::<Vec<_>>();
         let snapshots = project.client.read::<Vec<String>>(&path, &[]).await?;
         snapshots.is_empty().ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::State("the volume still has snapshots")))
     }
@@ -161,7 +164,7 @@ async fn configure(project: &Project, disk: &Observation<Disk>, key: String, val
     let id = &disk.identity.id;
     let (held, etag) = project.unchanged(disk, |held: &Volume| Some(held.immutable(id))).await?;
     let config = held.config.into_iter().flatten().chain([(key, value)]).collect::<Properties>();
-    project.client.submit(Method::PUT, &Disk::path(id)?, Some(etag), Some(json!({ "description": held.description, "config": config }))).await
+    project.client.submit(Method::PUT, &Project::path::<Disk>(id)?, Some(etag), Some(json!({ "description": held.description, "config": config }))).await
 }
 
 async fn attachments(project: &Project, user: &str, volume: &str) -> Result<Vec<Attachment>, ProviderError> {
@@ -178,17 +181,17 @@ async fn attachments(project: &Project, user: &str, volume: &str) -> Result<Vec<
 // --- [SNAPSHOTS] -----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Snapshot {
-    const PATH: &'static [&'static str] = &["storage-pools", "volumes/custom", "snapshots"];
+impl Collection<Project> for Snapshot {
+    const ENDPOINT: Endpoint = Endpoint { names: &["storage-pools", "volumes/custom", "snapshots"], query: &[] };
     const MARKS: bool = false;
 
-    async fn rows(project: &Project) -> Vec<Result<(String, Value), ProviderError>> { snapshots(Disk::rows(project).await) }
+    fn rows(project: &Project) -> BoxStream<'_, Result<(String, Value), ProviderError>> { snapshots(Disk::rows(project)) }
 
-    async fn observe(_: &Project, id: String, native: Value) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(_: &Project, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let taken = PROVIDER.decode::<Volume>(native)?;
         let (source, name) = id.rsplit_once('/').unwrap_or_default();
         let observed = Self { bytes: taken.bytes()?, source: Some(source.to_owned()), created_at: Some(taken.created_at) };
-        Ok(Observation { name: Some(name.to_owned()), ..Observation::new(&id, taken.immutable(&id), Owner::named("volume", name), true, observed) })
+        Ok(Some(Observation { name: Some(name.to_owned()), ..Observation::new(&id, taken.immutable(&id), Owner::named("volume", name), true, observed) }))
     }
 
     async fn create(project: &Project, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {

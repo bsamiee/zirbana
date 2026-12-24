@@ -96,31 +96,20 @@ impl ProviderError {
 
     #[must_use]
     pub fn status(&self) -> Option<StatusCode> {
-        match self {
+        match self.origin() {
             Self::Answered { status, .. } => Some(*status),
-            Self::Unconfirmed(source) | Self::Unread { source, .. } => source.status(),
             Self::Sdk { status, .. } => *status,
             _ => None,
         }
     }
 
     #[must_use]
-    pub fn retry_after(&self) -> Option<Duration> {
-        match self {
-            Self::Answered { after, .. } | Self::Sdk { after, .. } => *after,
-            Self::Unconfirmed(source) | Self::Unread { source, .. } => source.retry_after(),
-            _ => None,
-        }
-    }
+    pub fn retry_after(&self) -> Option<Duration> { if let Self::Answered { after, .. } | Self::Sdk { after, .. } = self.origin() { *after } else { None } }
 
     #[must_use]
-    pub fn refusal(&self) -> Option<Refusal> {
-        match self {
-            Self::Refused { refusal, .. } => Some(*refusal),
-            Self::Unconfirmed(source) | Self::Unread { source, .. } => source.refusal(),
-            _ => None,
-        }
-    }
+    pub fn refusal(&self) -> Option<Refusal> { if let Self::Refused { refusal, .. } = self.origin() { Some(*refusal) } else { None } }
+
+    fn origin(&self) -> &Self { if let Self::Unconfirmed(source) | Self::Unread { source, .. } = self { source.origin() } else { self } }
 }
 
 #[derive(Default)]

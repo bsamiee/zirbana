@@ -9,8 +9,8 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Collection, Team, marked, network_tag, owner_tag};
-use zirbana_accounts::{Location, Observation, Operation, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::digitalocean::{Endpoint, Team, marked, network_tag, owner_tag};
+use zirbana_accounts::{Collection, Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request, user_data};
 use crate::hardware::Hardware;
@@ -69,11 +69,11 @@ struct Interface {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Machine {
-    const LISTINGS: &'static [(&'static str, &'static [(&'static str, &'static str)])] = &[("droplets", &[]), ("droplets", &[("type", "gpus")])];
-    const TAGGED: Option<&'static str> = Some("droplet");
+impl Collection<Team> for Machine {
+    const ENDPOINT: Endpoint = Endpoint { names: |_| &["droplets"], listings: &[("droplets", &[]), ("droplets", &[("type", "gpus")])], tagged_as: Some("droplet") };
+    const REPLAY: Replay = Replay::Mark;
 
-    fn observe(_: &Team, _: &str, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let droplet = PROVIDER.decode::<Droplet>(native)?;
         let power = match droplet.status.as_str() {
             "new" => PowerState::Starting,
@@ -123,7 +123,7 @@ impl Collection for Machine {
         team.post::<Self>(&["droplets"], body).await
     }
 
-    async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         let body = match change {
             Change::Power(Power::On) => json!({ "type": "power_on" }),

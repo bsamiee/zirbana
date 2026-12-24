@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use bytesize::ByteSize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Collection, Team};
-use zirbana_accounts::{Lookup, Observation, ProviderError, Submission};
+use zirbana_accounts::digitalocean::{Endpoint, Team};
+use zirbana_accounts::{Collection, Lookup, Observation, ProviderError, Replay, Submission};
 
 use super::Image;
 use crate::disks::digitalocean::Taken;
@@ -13,11 +13,11 @@ use crate::machines::digitalocean::PROVIDER;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Collection for Image {
-    const LISTINGS: &'static [(&'static str, &'static [(&'static str, &'static str)])] = &[("snapshots", &[("resource_type", "droplet")])];
-    const TAGGED: Option<&'static str> = Some("image");
+impl Collection<Team> for Image {
+    const ENDPOINT: Endpoint = Endpoint { names: |_| &["snapshots"], listings: &[("snapshots", &[("resource_type", "droplet")])], tagged_as: Some("image") };
+    const REPLAY: Replay = Replay::Mark;
 
-    fn observe(team: &Team, _: &str, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(team: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
         let taken = PROVIDER.decode::<Taken>(native)?;
         let minimum = |size| ByteSize::gib(size).as_u64();
         Ok(taken.observe(team, ("droplet", "image"), |taken| Self { architecture: None, minimum_disk_bytes: taken.min_disk_size.map(minimum), created_at: taken.created_at }))
