@@ -134,15 +134,16 @@ async fn write_settings<T: Tools>(tools: &T, reserved_schemas: &[&str]) -> Resul
 pub async fn apply<T: Tools>(target: ToolSession<'_, T>, plans: &[SchemaPlan], lock_timeout: Duration, reserved_schemas: &[&str]) -> Result<(), InterruptedApply<T::Failure>>
 where T::Failure: core::error::Error + 'static {
     let executable = || plans.iter().filter(|plan| plan.is_executable());
+    let wait = format!("{}ms", milliseconds(lock_timeout));
     for (index, plan) in executable().enumerate() {
         let applied = async {
             write_settings(target.tools, reserved_schemas).await?;
-            let native = plan.executable(lock_timeout).map_err(|source| PostgresError::Decode { tool: "pgschema", source })?;
-            target.tools.write(PLAN, &native).await?;
-            let wait = format!("{}ms", lock_timeout.as_millis());
+            target.tools.write(PLAN, &plan.native).await?;
             target.pgschema("apply", &plan.schema, &["--plan", PLAN, "--auto-approve", "--lock-timeout", &wait], None).await
         };
         applied.await.map_err(|source| InterruptedApply { schema: plan.schema.clone(), completed: executable().take(index).map(|prior| prior.schema.clone()).collect(), source })?;
     }
     Ok(())
 }
+
+const fn milliseconds(duration: Duration) -> u128 { duration.as_nanos().div_ceil(Duration::from_millis(1).as_nanos()) }

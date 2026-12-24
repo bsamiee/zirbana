@@ -236,8 +236,8 @@ impl Server<'_> {
         let required = required_roles(spec);
         let logins = spec.logins.iter().map(|login| (login.role, login)).collect::<BTreeMap<_, _>>();
         let requests = spec.databases.iter().map(|database| (database.name, database)).collect::<BTreeMap<_, _>>();
-        let recorded = spec.recorded.iter().map(|(name, roles)| (name.as_str(), roles));
-        let known = recorded.chain(spec.databases.iter().map(|database| (database.name, database.roles))).filter(|(name, _)| !logins.contains_key(name)).collect::<BTreeMap<_, _>>();
+        let recorded = spec.recorded.iter().filter(|(name, _)| !logins.contains_key(name.as_str())).map(|(name, roles)| (name.as_str(), roles));
+        let known = recorded.chain(spec.databases.iter().map(|database| (database.name, database.roles))).collect::<BTreeMap<_, _>>();
         let names = known.keys().copied().collect::<Vec<_>>();
         let wanted = known.values().flat_map(|roles| roles.iter()).chain(logins.keys().copied()).unique().collect::<Vec<_>>();
         let server = self.endpoints.with_session(self.endpoints.database, async |admin| {
@@ -247,7 +247,13 @@ impl Server<'_> {
             .fetch_one(&mut *admin)
             .await?;
             let library_paths = sqlx::query_as("SELECT name, current_setting(name) FROM unnest($1::text[]) name").bind(extensions::PATHS).fetch_all(&mut *admin).await?.into_iter().collect();
-            let live = LiveState { max_connections: maximum.cast_unsigned(), reserved_connections: reserved.cast_unsigned(), library_paths, ..LiveState::default() };
+            let live = LiveState {
+                administrator: Some(self.endpoints.administrator.to_owned()),
+                max_connections: maximum.cast_unsigned(),
+                reserved_connections: reserved.cast_unsigned(),
+                library_paths,
+                ..LiveState::default()
+            };
             Ok((live, roles::accounts(&mut *admin, &wanted).await?, existing_databases(admin, &names).await?))
         });
         let (live, mut accounts, existing) = server.await?;

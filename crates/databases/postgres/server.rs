@@ -19,6 +19,7 @@ pub struct Server<'server> {
 
 #[derive(Debug, Clone, Default)]
 pub struct LiveState {
+    pub administrator: Option<String>,
     pub max_connections: u32,
     pub reserved_connections: u32,
     pub library_paths: BTreeMap<String, String>,

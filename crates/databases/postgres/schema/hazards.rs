@@ -1,7 +1,4 @@
-use core::time::Duration;
-
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use super::dependencies::{Dependency, ObjectKind};
 
@@ -76,7 +73,7 @@ struct NativePlan {
 pub struct SchemaPlan {
     pub schema: String,
     observed: NativePlan,
-    native: Vec<u8>,
+    pub(super) native: Vec<u8>,
 }
 
 impl SchemaPlan {
@@ -84,23 +81,6 @@ impl SchemaPlan {
         let observed = crate::tools::decode(&native)?;
         let plan = Self { schema, observed, native };
         Ok((!plan.observed.hazards.is_empty() || plan.is_executable()).then_some(plan))
-    }
-
-    pub(super) fn executable(&self, lock_timeout: Duration) -> Result<Vec<u8>, serde_path_to_error::Error<serde_json::Error>> {
-        let mut native = crate::tools::decode::<Value>(&self.native)?;
-        let wait = |milliseconds| json!({ "steps": [{ "sql": format!("SET lock_timeout = {milliseconds}"), "path": self.schema }] });
-        if let Some(Value::Array(groups)) = native.get_mut("groups") {
-            let held = core::mem::take(groups);
-            groups.extend(self.observed.groups.iter().flatten().zip(held).flat_map(|(observed, group)| {
-                let builds_concurrently = observed.steps.iter().any(|step| {
-                    let sql = step.sql.trim_ascii_start();
-                    ["CREATE INDEX CONCURRENTLY ", "CREATE UNIQUE INDEX CONCURRENTLY "].into_iter().any(|prefix| sql.starts_with(prefix))
-                });
-                let [unbounded, bounded] = [0, lock_timeout.as_millis()].map(|limit| builds_concurrently.then(|| wait(limit)));
-                unbounded.into_iter().chain([group]).chain(bounded)
-            }));
-        }
-        Ok(native.to_string().into_bytes())
     }
 
     pub fn hazards(&self) -> impl Iterator<Item = &Hazard> { self.observed.hazards.iter() }

@@ -229,7 +229,7 @@ impl Server<'_> {
         let endpoints = Endpoints { administrator: owner, superuser: false, password, ..self.endpoints };
         let attempt = async || {
             let session = endpoints.with_session(database, async |connection| {
-                execute(connection, &format!("SET lock_timeout = {}", declared.lock_timeout.as_millis())).await?;
+                execute(connection, &format!("SET lock_timeout = {}", super::milliseconds(declared.lock_timeout))).await?;
                 reconcile(connection, declared).await
             });
             session.await

@@ -8,11 +8,11 @@ PostgreSQL requests provide an isolated database and roles, with selectable serv
 
 Bare requests get their own pinned server. Named services can serve databases with separate roles, settings and resource accounting. Self-hosted instances own storage and PgBouncer. Managed candidates include RDS, Cloud SQL, Azure Flexible Server, DigitalOcean Managed Databases, Neon and Supabase. Select version and settings from the installed catalog and observed support. Resolve required extensions and workload compatibility independently.
 
-| [INDEX] | [CONNECTION]  | [USE]                                                     |
-| :-----: | :------------ | :-------------------------------------------------------- |
-|  [01]   | `DB_URL`      | Session state, schema, direct clients and listen sessions |
-|  [02]   | `DB_POOL_URL` | Short transactions under declared pooler semantics        |
-|  [03]   | `DB_READ_URL` | Read-only requests accepting the declared replica lag     |
+| [INDEX] | [CONNECTION]          | [USE]                                                     |
+| :-----: | :-------------------- | :-------------------------------------------------------- |
+|  [01]   | `ZIRBANA_DB_URL`      | Session state, schema, direct clients and listen sessions |
+|  [02]   | `ZIRBANA_DB_POOL_URL` | Short transactions under declared pooler semantics        |
+|  [03]   | `ZIRBANA_DB_READ_URL` | Read-only requests accepting the declared replica lag     |
 
 Poolers can be self-hosted or supplied by the provider. Use a compatible pool where supported and report any difference in prepared statements, session features, authentication or connection budgets. The read endpoint can resolve to the primary when the policy allows it. Role budgets include direct sessions, pooled backends, administrative slots, pooler file descriptors, waiters and workload replicas. Connections and queueing capacity are separate.
 
@@ -42,7 +42,7 @@ Observe cluster identity alongside volume identity and server configuration befo
 
 `schema.aliases` identifies previous names. A rename preserves database object identity when native SQL permits. Consumers of the old name need compatible expansion and later contraction, or the declared release interruption. `schema.backfill` records key ranges and restarts from committed progress. `schema.allow` names the object and permitted hazard. Drops wait for all active and retained releases referencing the objects. Rollback evaluates compatibility against the resulting schema and data.
 
-`schema.lockTimeout` limits DDL lock waits. Omission uses the applying role's effective PostgreSQL setting within the operation deadline. The plan reports the applicable bound. Apply reads the live catalog under the operation's database claim. Each native transaction records the resulting state. A non-transactional statement uses the catalog to establish whether it finished. A retry recomputes the pending difference from native observations. A cancelled concurrent build can leave an invalid index, which is reported and retired or rebuilt as its own operation. The same definition can reconcile a database after a retained partial apply. [PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/current/sql-altertable.html) · [CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) · [Lock timeout](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-LOCK-TIMEOUT)
+`structure.lockTimeout` bounds each lock wait. A long index build can keep running after it acquires its locks, up to the command deadline. Apply reads the live catalog under the operation's database claim. Each native transaction records the resulting state. A non-transactional statement uses the catalog to establish whether it finished. A retry recomputes the pending difference from native observations. A cancelled concurrent build can leave an invalid index, which is reported and retired or rebuilt as its own operation. The same definition can reconcile a database after a retained partial apply. [PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/current/sql-altertable.html) · [CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) · [Lock timeout](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-LOCK-TIMEOUT)
 
 ## [04]-[REPLICATION_AND_FAILOVER]
 
