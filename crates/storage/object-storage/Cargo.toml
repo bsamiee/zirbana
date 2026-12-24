@@ -20,7 +20,7 @@ path = "../../../tests/crates/storage/object-storage/main.rs"
 required-features = ["seaweedfs"]
 
 [features]
-backblaze = ["dep:reqwest", "dep:url", "dep:zirbana-accounts"]
+backblaze = ["dep:reqwest", "dep:url", "dep:zirbana-accounts", "url/serde"]
 seaweedfs = ["dep:aws-sdk-iam", "dep:nonempty-collections", "dep:percent-encoding", "dep:url", "dep:validated"]
 transfers = ["dep:aws-s3-transfer", "tokio/rt", "tokio/sync"]
 
