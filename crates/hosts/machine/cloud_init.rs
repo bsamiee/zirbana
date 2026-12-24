@@ -3,6 +3,7 @@ use core::time::Duration;
 use backon::{ExponentialBuilder, RetryableWithContext};
 use serde::Serialize;
 use tokio::time::timeout;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use crate::commands::Privilege;
 use crate::errors::MachineError;
@@ -52,10 +53,13 @@ async fn status(machine: &Machine) -> Result<CloudInit, MachineError> {
     "#;
     let response = machine.run(["sh", "-c", WAIT], &[], Privilege::User).await?;
     match response.status {
-        0 => Ok(CloudInit::Complete),
-        2 => Ok(CloudInit::Degraded { detail: combined(response.stdout, &response.stderr) }),
-        127 if response.stderr.is_empty() && response.stdout.is_empty() => Ok(CloudInit::Absent),
-        status => Err(MachineError::Exited { host: machine.host().into_owned(), command: "cloud-init status --wait --long".to_owned(), status, stderr: combined(response.stdout, &response.stderr) }),
+        ExitStatus::Exited(0) => Ok(CloudInit::Complete),
+        ExitStatus::Exited(2) => Ok(CloudInit::Degraded { detail: combined(response.stdout, &response.stderr) }),
+        ExitStatus::Exited(127) if response.stderr.is_empty() && response.stdout.is_empty() => Ok(CloudInit::Absent),
+        status => {
+            let source = CommandError { command: "cloud-init status --wait --long".to_owned(), status, stderr: combined(response.stdout, &response.stderr) };
+            Err(MachineError::Command { host: machine.host().into_owned(), source })
+        }
     }
 }
 

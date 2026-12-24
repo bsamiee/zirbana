@@ -39,7 +39,7 @@ impl Filesystem {
         let [capacity, mount_output] = machine.batch([CAPACITY, MOUNT], [path.as_os_str()]).await?;
         let subject = format!("filesystem at `{}`", path.display());
         let capacity = machine.require_success(capacity, || format!("stat -f -- {}", path.display()))?;
-        let text = str::from_utf8(&capacity.stdout).map_err(|source| machine.malformed(&subject, Some(Box::new(source))))?;
+        let text = str::from_utf8(&capacity).map_err(|source| machine.malformed(&subject, Some(Box::new(source))))?;
         let mut fields = text.split_ascii_whitespace();
         let invalid = || machine.malformed(&subject, None);
         let [id, unit, total, free, available, total_inodes, free_inodes, kind] = fields.next_chunk().map_err(|_| invalid())?;
@@ -52,7 +52,7 @@ impl Filesystem {
             struct Report {
                 filesystems: [Mount; 1],
             }
-            let Report { filesystems: [mount] } = machine.decode(&subject, &output.stdout)?;
+            let Report { filesystems: [mount] } = machine.decode(&subject, &output)?;
             Ok(mount)
         });
         let (capacity_bytes, free_bytes, available_bytes) =

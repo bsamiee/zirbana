@@ -1,4 +1,5 @@
 use backon::{ExponentialBuilder, Retryable};
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use crate::commands::Privilege;
 use crate::errors::MachineError;
@@ -24,8 +25,8 @@ impl Machine {
     "#;
         let present = self.run(["sh", "-c", PRESENT, "sh", program], &[], Privilege::User).await?;
         match present.status {
-            0 => Ok(()),
-            1 | 127 => {
+            ExitStatus::Exited(0) => Ok(()),
+            ExitStatus::Exited(1 | 127) => {
                 self.install_packages(&["sh", "-c", INSTALL, "sh", program, package], &[]).await?;
                 self.exec(["sh", "-c", PRESENT, "sh", program], &[], Privilege::User).await.map(drop)
             }
@@ -38,7 +39,7 @@ impl Machine {
         install
             .retry(ExponentialBuilder::default().without_max_times())
             .when(|failure| {
-                matches!(failure, MachineError::Exited { status: 100, stderr, .. } if stderr.lines().any(|line| {
+                matches!(failure, MachineError::Command { source: CommandError { status: ExitStatus::Exited(100), stderr, .. }, .. } if stderr.lines().any(|line| {
                     line.starts_with("E: Could not get lock ") && (line.contains(". It is held by process ") || line.ends_with(": Resource temporarily unavailable)"))
                 }))
             })

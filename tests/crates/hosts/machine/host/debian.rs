@@ -10,7 +10,7 @@ use zirbana_machine::docker::{Installation, Membership};
 use zirbana_machine::facts::Host;
 use zirbana_machine::facts::network::{Interface, Route};
 use zirbana_machine::facts::storage::{BlockDevice, Filesystem};
-use zirbana_machine::files::{Entry, WriteOptions};
+use zirbana_machine::files::{Entry, Placement};
 use zirbana_machine::{Machine, sysctl};
 use zirbana_ssh_tests::Container;
 
@@ -22,13 +22,16 @@ async fn files_of_root_are_written_listed_and_removed_through_a_login_that_canno
     let machine = Machine::from(client);
     let folder = Path::new("/etc/example files");
     let (first, second) = (folder.join("app.key"), folder.join("app.conf"));
-    let secret = WriteOptions { mode: 0o600, privilege: Privilege::Root, create_new: true };
-    machine.write(&first, b"\0\xffkey\n".to_vec(), secret).await?;
+    let placed = [
+        Placement { path: first.clone(), entry: Some(Entry::File(b"\0\xffkey\n".to_vec())), mode: 0o600 },
+        Placement { path: folder.join("app.link"), entry: Some(Entry::Link(PathBuf::from("app.conf"))), mode: 0 },
+        Placement { path: folder.join("app.old"), entry: None, mode: 0 },
+    ];
+    machine.write(&folder.join("app.old"), b"stale", 0o644, Privilege::Root).await?;
+    machine.place(&placed, Privilege::Root).await?;
     machine.exec(["chmod", "700", "/etc/example files"], b"", Privilege::Root).await?;
-    assert!(machine.write(&first, b"other".to_vec(), secret).await.is_err_and(|refused| refused.is_existing_file()));
-    machine.write(&second, b"port=1\n".to_vec(), WriteOptions { privilege: Privilege::Root, ..WriteOptions::default() }).await?;
-    machine.exec(["ln", "-s", "app.conf", "/etc/example files/app.link"], b"", Privilege::Root).await?;
-    let listed = machine.read_folder(folder, "app.", Privilege::Root).await?;
+    machine.write(&second, b"port=1\n", 0o644, Privilege::Root).await?;
+    let listed = machine.read_folders([folder], "app.", Privilege::Root).await?;
     let want = [(first.clone(), Entry::File(b"\0\xffkey\n".to_vec())), (second.clone(), Entry::File(b"port=1\n".to_vec())), (folder.join("app.link"), Entry::Link(PathBuf::from("app.conf")))];
     assert_eq!(listed, BTreeMap::from(want));
     assert_eq!(machine.read(&second, Privilege::Root).await?.as_deref(), Some(b"port=1\n".as_slice()));
@@ -46,12 +49,11 @@ async fn an_upload_replaces_a_file_whole_and_its_hard_link_keeps_the_earlier_byt
     let (path, link) = (Path::new("/srv/new 'folder'/unit $draft"), Path::new("/srv/first"));
     let source = tempfile::NamedTempFile::new()?;
     fs_err::write(&source, b"second generation\nbinary \0\x02")?;
-    let root = WriteOptions { mode: 0o640, privilege: Privilege::Root, create_new: false };
-    machine.write(path, b"first \0\xff\n".to_vec(), root).await?;
+    machine.write(path, b"first \0\xff\n", 0o640, Privilege::Root).await?;
     machine.exec(["ln".as_ref(), "--".as_ref(), path.as_os_str(), link.as_os_str()], b"", Privilege::Root).await?;
-    machine.upload(source.path(), path, WriteOptions { mode: 0o604, ..root }).await?;
+    machine.upload(source.path(), path, 0o604, Privilege::Root).await?;
     let modes = machine.exec(["stat".as_ref(), "-c".as_ref(), "%a %u".as_ref(), path.as_os_str(), link.as_os_str()], b"", Privilege::Root).await?;
-    let entries = machine.read_folder(Path::new("/srv/new 'folder'"), "", Privilege::Root).await?;
+    let entries = machine.read_folders([Path::new("/srv/new 'folder'")], "", Privilege::Root).await?;
     assert_eq!(modes, b"604 0\n640 0\n");
     assert_eq!(entries, BTreeMap::from([(path.to_owned(), Entry::File(fs_err::read(&source)?))]), "no staged file stays behind");
     assert_eq!(machine.read(link, Privilege::Root).await?.as_deref(), Some(b"first \0\xff\n".as_slice()));

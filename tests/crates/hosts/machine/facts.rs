@@ -14,6 +14,7 @@ use zirbana_machine::facts::storage::Filesystem;
 use zirbana_machine::facts::{Host, PressureResource};
 use zirbana_machine::{Machine, MachineError};
 use zirbana_ssh_tests::with_host;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -27,9 +28,9 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
         assert_matches!(observed.boot_id.0.as_ref().map_err(Arc::as_ref),
             Err(MachineError::Malformed { host: observed, subject, source: Some(_) }) if observed == &name && subject == "boot identity");
         assert_matches!(observed.pressure.get(&PressureResource::Io).and_then(|pressure| pressure.0.as_ref().err()).map(Arc::as_ref),
-            Some(MachineError::Exited { host: observed, command, status: 4, stderr })
+            Some(MachineError::Command { host: observed, source: CommandError { command, status: ExitStatus::Exited(4), stderr } })
                 if observed == &name && command == "cat /proc/pressure/io" && stderr == "pressure accounting unavailable\n");
-        let report = serde_json::to_value(observed)?;
+        let report = serde_json::to_string(&observed)?.parse::<serde_json::Value>()?;
         assert_eq!(
             ["architecture", "operatingSystem", "kernel", "cpus", "memory", "distribution", "load"].map(|key| report.get(key).unwrap_or(&serde_json::Value::Null)),
             [
@@ -42,12 +43,22 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
                 &json!([0.87, 1.42, 0.33]),
             ],
         );
-        assert_eq!(report.pointer("/pressure/cpu").ok_or("missing cpu pressure")?, &json!({"some":{"avg10":4.2,"avg60":7.5,"avg300":1.2,"totalMicroseconds":360_009}}));
+        assert_eq!(report.pointer("/pressure/cpu").ok_or("missing cpu pressure")?, &json!({"some":{"avg10":4.2,"avg60":7.5,"avg300":1.2,"total":360_009}}));
         assert_eq!(
             report.pointer("/pressure/memory").ok_or("missing memory pressure")?,
             &json!({
-                "some":{"avg10":2.7,"avg60":1.64,"avg300":6.1,"totalMicroseconds":2242},
-                "full":{"avg10":0.2,"avg60":0.03,"avg300":0.41,"totalMicroseconds":1997},
+                "some":{"avg10":2.7,"avg60":1.64,"avg300":6.1,"total":2242},
+                "full":{"avg10":0.2,"avg60":0.03,"avg300":0.41,"total":1997},
+            })
+        );
+        assert_eq!(
+            report.get("activity").ok_or("missing activity")?,
+            &json!({
+                "uptimeSeconds": 4210.57,
+                "cpuSeconds": {"user":1.8,"nice":0.01,"system":0.02,"idle":9.0,"iowait":0.3},
+                "disks": {"vda":{"reads":120,"readBytes":1_024_000,"writes":7,"writtenBytes":8192}},
+                "interfaces": {"eth7":{"receivedBytes":9001,"receiveErrors":2,"sentBytes":512,"sendErrors":1}},
+                "filesystems": [{"device":"/dev/vda1","kind":"ext4","mount":"/srv/my data","capacityBytes":1_024_000,"usedBytes":614_400,"availableBytes":358_400}],
             })
         );
         assert_matches!(report.pointer("/bootId/error"), Some(serde_json::Value::String(message)) if message.contains(&name));
@@ -93,38 +104,51 @@ async fn host_metrics_carry_the_names_units_and_states_dashboards_read() -> Resu
                 _ => Vec::new(),
             };
             points.into_iter().map(move |point| {
-                let state = point.attributes.into_iter().map(|attribute| (attribute.key, attribute.value.and_then(|value| value.value))).next();
-                let state = state.and_then(|(key, value)| if let Some(any_value::Value::StringValue(text)) = value { Some(format!("{key}={text}")) } else { None });
+                let attributes = point.attributes.into_iter().filter_map(|attribute| match attribute.value?.value? {
+                    any_value::Value::StringValue(text) => Some(format!("{}={text}", attribute.key)),
+                    any_value::Value::IntValue(whole) => Some(format!("{}={whole}", attribute.key)),
+                    _ => None,
+                });
+                let state = attributes.collect::<Vec<_>>().join(",");
                 let value = match point.value {
                     Some(Value::AsInt(whole)) => whole.to_string(),
                     Some(Value::AsDouble(fraction)) => fraction.to_string(),
                     None => String::new(),
                 };
-                format!("{} {} {} {value}", metric.name, metric.unit, state.unwrap_or_default())
+                format!("{} {} {state} {value}", metric.name, metric.unit)
             })
         });
         assert_eq!(
-            points.collect::<Vec<_>>(),
+            points.filter(|point| !point.starts_with("system.linux.pressure.average")).collect::<Vec<_>>(),
             [
+                "system.uptime s  4210.57",
                 "system.cpu.logical.count {cpu}  3",
+                "system.cpu.time s cpu.mode=idle 9",
+                "system.cpu.time s cpu.mode=iowait 0.3",
+                "system.cpu.time s cpu.mode=nice 0.01",
+                "system.cpu.time s cpu.mode=system 0.02",
+                "system.cpu.time s cpu.mode=user 1.8",
                 "system.memory.limit By  8389632",
                 "system.memory.usage By system.memory.state=used 8389632",
                 "system.memory.usage By system.memory.state=available 0",
                 "system.memory.utilization 1 system.memory.state=used 1",
                 "system.memory.utilization 1 system.memory.state=available 0",
                 "system.memory.linux.available By  0",
-                "system.cpu.linux.pressure.some_time s  0.360009",
-                "system.memory.linux.pressure.some_time s  0.002242",
-                "system.memory.linux.pressure.full_time s  0.001997",
-                "system.linux.pressure.average 1 system.linux.pressure.resource=cpu 0.042",
-                "system.linux.pressure.average 1 system.linux.pressure.resource=cpu 0.075",
-                "system.linux.pressure.average 1 system.linux.pressure.resource=cpu 0.012",
-                "system.linux.pressure.average 1 system.linux.pressure.resource=memory 0.027000000000000003",
-                "system.linux.pressure.average 1 system.linux.pressure.resource=memory 0.016399999999999998",
-                "system.linux.pressure.average 1 system.linux.pressure.resource=memory 0.061",
-                "system.linux.pressure.average 1 system.linux.pressure.resource=memory 0.002",
-                "system.linux.pressure.average 1 system.linux.pressure.resource=memory 0.0003",
-                "system.linux.pressure.average 1 system.linux.pressure.resource=memory 0.0040999999999999995",
+                "system.disk.io By system.device=vda,disk.io.direction=read 1024000",
+                "system.disk.io By system.device=vda,disk.io.direction=write 8192",
+                "system.disk.operations {operation} system.device=vda,disk.io.direction=read 120",
+                "system.disk.operations {operation} system.device=vda,disk.io.direction=write 7",
+                "system.network.io By network.interface.name=eth7,network.io.direction=receive 9001",
+                "system.network.io By network.interface.name=eth7,network.io.direction=transmit 512",
+                "system.network.errors {error} network.interface.name=eth7,network.io.direction=receive 2",
+                "system.network.errors {error} network.interface.name=eth7,network.io.direction=transmit 1",
+                "system.filesystem.limit By system.device=/dev/vda1,system.filesystem.mountpoint=/srv/my data,system.filesystem.type=ext4 1024000",
+                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/srv/my data,system.filesystem.type=ext4,system.filesystem.state=used 614400",
+                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/srv/my data,system.filesystem.type=ext4,system.filesystem.state=free 358400",
+                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/srv/my data,system.filesystem.type=ext4,system.filesystem.state=reserved 51200",
+                "system.linux.pressure.time s system.linux.pressure.resource=cpu,system.linux.pressure.scope=some 0.360009",
+                "system.linux.pressure.time s system.linux.pressure.resource=memory,system.linux.pressure.scope=some 0.002242",
+                "system.linux.pressure.time s system.linux.pressure.resource=memory,system.linux.pressure.scope=full 0.001997",
             ],
         );
         Ok(())
@@ -162,11 +186,20 @@ fn linux(command: &str) -> (u32, Vec<u8>) {
                         "uname -srm" => Some("0\0Linux 6.19.12-edge aarch64\n\0\0"),
                         "test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release" => Some("0\0ID=edge\nVERSION_ID=39.2\nPRETTY_NAME=\"Edge Linux\"\n\0\0"),
                         "cat /proc/sys/kernel/random/boot_id" => Some("0\0unknown-boot\n\0\0"),
-                        "cat /proc/stat" => Some("0\0cpu 180 1 2\ncpu0 30 2 5\ncpu3 50 1 1\ncpu19 100 7 4\nintr 8290\n\0\0"),
+                        "cat /proc/stat" => Some("0\0cpu  180 1 2 900 30\ncpu0 30 0 1 300 10\ncpu3 50 1 1 300 10\ncpu19 100 0 0 300 10\nintr 8290\nctxt 77\nbtime 1797740000\nprocesses 91\n\0\0"),
                         "cat /proc/meminfo" => Some("0\0MemTotal:       8193 kB\nMemFree:        1087 kB\nMemAvailable:      0 kB\n\0\0"),
                         "cat /proc/loadavg" => Some(concat!("0\0", "0.87 1.42 0.33 1/83 3969\n\0\0")),
                         "cat /proc/pressure/cpu" => Some("0\0some avg10=4.20 avg60=7.50 avg300=1.20 total=360009\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\0\0"),
                         "cat /proc/pressure/memory" => Some("0\0some avg10=2.70 avg60=1.64 avg300=6.10 total=2242\nfull avg10=0.20 avg60=0.03 avg300=0.41 total=1997\n\0\0"),
+                        "cat /proc/uptime" => Some("0\x004210.57 9000.12\n\0\0"),
+                        "cat /proc/diskstats" => Some("0\0 253 0 vda 120 0 2000 40 7 0 16 3 0 9 12 0 0 0 0\n   7 0 loop0 0 0 0 0 0 0 0 0 0 0 0\n\0\0"),
+                        "cat /proc/net/dev" => Some(concat!(
+                            "0\0Inter-|   Receive                                                |  Transmit\n",
+                            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
+                            "  eth7: 9001 12 2 0 0 0 0 0 512 4 1 0 0 0 0 0\n\0\0"
+                        )),
+                        "df -PTkl 2>/dev/null || exec df -PTk" =>
+                            Some("0\0Filesystem     Type 1024-blocks  Used Available Capacity Mounted on\n/dev/vda1      ext4        1000   600       350      64% /srv/my data\n\0\0"),
                         "cat /proc/pressure/io" => Some("4\0\0pressure accounting unavailable\n\0"),
                         _ => None,
                     })

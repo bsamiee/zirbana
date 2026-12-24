@@ -5,7 +5,6 @@ use ipnet::IpNet;
 
 use crate::commands::Privilege;
 use crate::errors::MachineError;
-use crate::files::WriteOptions;
 use crate::machine::Machine;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -73,7 +72,7 @@ pub async fn reconcile(machine: &Machine, owner: &str, settings: &BTreeMap<&str,
                     }
                 }
                 if !persisted {
-                    machine.write(Path::new(&file), body.into_bytes(), WriteOptions { privilege: Privilege::Root, ..WriteOptions::default() }).await?;
+                    machine.write(Path::new(&file), body.as_bytes(), 0o644, Privilege::Root).await?;
                 }
                 Ok(true)
             }

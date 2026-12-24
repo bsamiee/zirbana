@@ -1,59 +1,96 @@
 use jiff::Timestamp;
-use oci_spec::image::Os;
 use opentelemetry::KeyValue;
-use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
-use opentelemetry_semantic_conventions::attribute::SYSTEM_MEMORY_STATE;
-use opentelemetry_semantic_conventions::metric::{SYSTEM_CPU_LOGICAL_COUNT, SYSTEM_MEMORY_LIMIT, SYSTEM_MEMORY_LINUX_AVAILABLE, SYSTEM_MEMORY_USAGE, SYSTEM_MEMORY_UTILIZATION};
-use zirbana_telemetry::metrics::{Instrument, Series, number};
+use opentelemetry_proto::tonic::metrics::v1::{Metric, NumberDataPoint};
+use opentelemetry_semantic_conventions::attribute::{
+    CPU_MODE, DISK_IO_DIRECTION, NETWORK_INTERFACE_NAME, NETWORK_IO_DIRECTION, SYSTEM_DEVICE, SYSTEM_FILESYSTEM_MOUNTPOINT, SYSTEM_FILESYSTEM_STATE, SYSTEM_FILESYSTEM_TYPE, SYSTEM_MEMORY_STATE,
+};
+use opentelemetry_semantic_conventions::metric::{
+    SYSTEM_CPU_LOGICAL_COUNT, SYSTEM_CPU_TIME, SYSTEM_DISK_IO, SYSTEM_DISK_OPERATIONS, SYSTEM_FILESYSTEM_LIMIT, SYSTEM_FILESYSTEM_USAGE, SYSTEM_MEMORY_LIMIT, SYSTEM_MEMORY_LINUX_AVAILABLE,
+    SYSTEM_MEMORY_USAGE, SYSTEM_MEMORY_UTILIZATION, SYSTEM_NETWORK_ERRORS, SYSTEM_NETWORK_IO, SYSTEM_UPTIME,
+};
+use zirbana_telemetry::metrics::Instrument::{self, Counter, Gauge, UpDownCounter};
+use zirbana_telemetry::metrics::{Series, number};
 
-use crate::facts::{Host, PressureResource};
+use crate::facts::{Fact, Host};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Host {
     pub fn metrics(&self, observed: Timestamp) -> impl Iterator<Item = Metric> {
-        let series = move |name, unit| Series { time: observed, start: None, name, unit };
-        let cpus = self.cpus.0.as_ref().ok().and_then(|count| series(SYSTEM_CPU_LOGICAL_COUNT, "{cpu}").reading(number(count.get().into()), Instrument::UpDownCounter));
-        let memory = self.memory.0.as_ref().ok().into_iter().flat_map(move |memory| {
-            let total = memory.total.get();
-            let states = memory.available.map(|available| [("used", total.saturating_sub(available)), ("available", available)]);
-            let split = |whole: Series, instrument, value: fn(u64, u64) -> Value| {
-                let points = states.into_iter().flatten().map(|(state, bytes)| whole.point(value(bytes, total), [KeyValue::new(SYSTEM_MEMORY_STATE, state)]));
-                whole.metric(points.collect(), instrument)
-            };
-            let limit = series(SYSTEM_MEMORY_LIMIT, "By").reading(number(total), Instrument::UpDownCounter);
-            let usage = split(series(SYSTEM_MEMORY_USAGE, "By"), Instrument::UpDownCounter, |bytes, _| number(bytes));
-            let available =
-                memory.available.filter(|_| self.operating_system == Os::Linux).and_then(|bytes| series(SYSTEM_MEMORY_LINUX_AVAILABLE, "By").reading(number(bytes), Instrument::UpDownCounter));
-            [limit, usage, split(series(SYSTEM_MEMORY_UTILIZATION, "1"), Instrument::Gauge, ratio), available]
-        });
-        let pressure = || self.pressure.iter().filter_map(|(resource, pressure)| Some((resource, pressure.0.as_ref().ok()?)));
-        let stalls = pressure().flat_map(|(resource, pressure)| {
-            let (some, full) = match resource {
-                PressureResource::Cpu => ("system.cpu.linux.pressure.some_time", None),
-                PressureResource::Memory => ("system.memory.linux.pressure.some_time", Some("system.memory.linux.pressure.full_time")),
-                PressureResource::Io => ("system.io.linux.pressure.some_time", Some("system.io.linux.pressure.full_time")),
-            };
-            [Some((some, pressure.some)), full.zip(pressure.full)].into_iter().flatten()
-        });
-        let stalled = stalls.map(move |(name, stall)| series(name, "s").reading(Value::AsDouble(stall.total.as_secs_f64()), Instrument::Counter));
-        let average = series("system.linux.pressure.average", "1");
-        let averages = pressure().flat_map(|(resource, pressure)| {
-            let full = pressure.full.filter(|_| *resource != PressureResource::Cpu);
-            [("some", Some(pressure.some)), ("full", full)].into_iter().filter_map(move |(scope, stall)| Some((resource, scope, stall?)))
-        });
-        let averages = averages.flat_map(|(resource, scope, stall)| {
-            [(10_i64, stall.avg10), (60, stall.avg60), (300, stall.avg300)].into_iter().filter(|(_, percent)| (0.0..=100.0).contains(percent)).map(move |(window, percent)| {
-                average.point(
-                    Value::AsDouble(percent / 100.0),
-                    [KeyValue::new("system.linux.pressure.resource", resource.to_string()), KeyValue::new("system.linux.pressure.scope", scope), KeyValue::new("system.linux.pressure.window", window)],
-                )
+        let metric = move |name, unit, instrument: Instrument, points: Vec<(Value, Vec<KeyValue>)>| {
+            let series = Series { time: observed, start: None, name, unit };
+            series.metric(points.into_iter().map(|(value, attributes)| series.point(value, attributes)).collect::<Vec<NumberDataPoint>>(), instrument)
+        };
+        let attribute = |key: &'static str, value: &str| KeyValue::new(key, value.to_owned());
+        let seconds = Value::AsDouble;
+        let memory = read(&self.memory).map(|memory| (memory.total.get(), memory.available));
+        let states = || {
+            let split = |(total, available): (u64, Option<u64>)| available.map(|bytes| [("used", total.saturating_sub(bytes), total), ("available", bytes, total)]);
+            memory.and_then(split).into_iter().flatten()
+        };
+        let disks = || {
+            read(&self.activity.disks).into_iter().flatten().flat_map(|(device, disk)| [("read", disk.read_bytes, disk.reads), ("write", disk.written_bytes, disk.writes)].map(|flow| (device, flow)))
+        };
+        let interfaces = || {
+            let flows = read(&self.activity.interfaces).into_iter().flatten();
+            flows.flat_map(|(name, link)| [("receive", link.received_bytes, link.receive_errors), ("transmit", link.sent_bytes, link.send_errors)].map(|flow| (name, flow)))
+        };
+        let disk = |device: &str, direction| vec![attribute(SYSTEM_DEVICE, device), attribute(DISK_IO_DIRECTION, direction)];
+        let link = |name: &str, direction| vec![attribute(NETWORK_INTERFACE_NAME, name), attribute(NETWORK_IO_DIRECTION, direction)];
+        let filesystems = || {
+            read(&self.activity.filesystems).into_iter().flatten().map(|held| {
+                let shared = vec![attribute(SYSTEM_DEVICE, &held.device), attribute(SYSTEM_FILESYSTEM_MOUNTPOINT, &held.mount.display().to_string()), attribute(SYSTEM_FILESYSTEM_TYPE, &held.kind)];
+                (held, shared)
             })
+        };
+        let usage = filesystems().flat_map(|(held, shared)| {
+            let reserved = held.capacity_bytes.saturating_sub(held.used_bytes).saturating_sub(held.available_bytes);
+            [("used", held.used_bytes), ("free", held.available_bytes), ("reserved", reserved)]
+                .map(|(state, bytes)| (number(bytes), [shared.clone(), vec![attribute(SYSTEM_FILESYSTEM_STATE, state)]].concat()))
         });
-        core::iter::once(cpus).chain(memory).chain(stalled).chain([average.metric(averages.collect(), Instrument::Gauge)]).flatten()
+        let stalls = || {
+            let measured = self.pressure.iter().filter_map(|(resource, pressure)| Some((resource, read(pressure)?)));
+            measured.flat_map(|(resource, pressure)| [("some", Some(&pressure.some)), ("full", pressure.full.as_ref())].into_iter().filter_map(move |(scope, record)| Some((resource, scope, record?))))
+        };
+        let stalled = |resource: &dyn core::fmt::Display, scope| vec![KeyValue::new("system.linux.pressure.resource", resource.to_string()), attribute("system.linux.pressure.scope", scope)];
+        let averages = stalls().flat_map(|(resource, scope, record)| {
+            let windows = [(10_i64, record.avg10), (60, record.avg60), (300, record.avg300)];
+            windows.map(|(window, percent)| (Value::AsDouble(f64::from(percent) / 100.0), [stalled(resource, scope), vec![KeyValue::new("system.linux.pressure.window", window)]].concat()))
+        });
+        [
+            metric(SYSTEM_UPTIME, "s", Gauge, read(&self.activity.uptime_seconds).map(|&uptime| (seconds(uptime), Vec::new())).into_iter().collect()),
+            metric(SYSTEM_CPU_LOGICAL_COUNT, "{cpu}", UpDownCounter, read(&self.cpus).map(|count| (number(count.get().into()), Vec::new())).into_iter().collect()),
+            metric(SYSTEM_CPU_TIME, "s", Counter, read(&self.activity.cpu_seconds).into_iter().flatten().map(|(mode, &spent)| (seconds(spent), vec![attribute(CPU_MODE, mode)])).collect()),
+            metric(SYSTEM_MEMORY_LIMIT, "By", UpDownCounter, memory.map(|(total, _)| (number(total), Vec::new())).into_iter().collect()),
+            metric(SYSTEM_MEMORY_USAGE, "By", UpDownCounter, states().map(|(state, bytes, _)| (number(bytes), vec![attribute(SYSTEM_MEMORY_STATE, state)])).collect()),
+            metric(SYSTEM_MEMORY_UTILIZATION, "1", Gauge, states().map(|(state, bytes, total)| (ratio(bytes, total), vec![attribute(SYSTEM_MEMORY_STATE, state)])).collect()),
+            metric(
+                SYSTEM_MEMORY_LINUX_AVAILABLE,
+                "By",
+                UpDownCounter,
+                memory.and_then(|(_, available)| available).filter(|_| self.operating_system == oci_spec::image::Os::Linux).map(|bytes| (number(bytes), Vec::new())).into_iter().collect(),
+            ),
+            metric(SYSTEM_DISK_IO, "By", Counter, disks().map(|(device, (direction, bytes, _))| (number(bytes), disk(device, direction))).collect()),
+            metric(SYSTEM_DISK_OPERATIONS, "{operation}", Counter, disks().filter_map(|(device, (direction, _, count))| Some((number(count?), disk(device, direction)))).collect()),
+            metric(SYSTEM_NETWORK_IO, "By", Counter, interfaces().map(|(name, (direction, bytes, _))| (number(bytes), link(name, direction))).collect()),
+            metric(SYSTEM_NETWORK_ERRORS, "{error}", Counter, interfaces().map(|(name, (direction, _, count))| (number(count), link(name, direction))).collect()),
+            metric(SYSTEM_FILESYSTEM_LIMIT, "By", UpDownCounter, filesystems().map(|(held, shared)| (number(held.capacity_bytes), shared)).collect()),
+            metric(SYSTEM_FILESYSTEM_USAGE, "By", UpDownCounter, usage.collect()),
+            metric(
+                "system.linux.pressure.time",
+                "s",
+                Counter,
+                stalls().map(|(resource, scope, record)| (seconds(core::time::Duration::from_micros(record.total).as_secs_f64()), stalled(resource, scope))).collect(),
+            ),
+            metric("system.linux.pressure.average", "1", Gauge, averages.collect()),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
+
+fn read<T>(fact: &Fact<T>) -> Option<&T> { fact.0.as_ref().ok() }
 
 #[expect(clippy::cast_precision_loss, reason = "OTLP holds a fraction as a double")]
 fn ratio(bytes: u64, total: u64) -> Value { Value::AsDouble(bytes as f64 / total as f64) }
