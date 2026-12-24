@@ -14,16 +14,15 @@ use super::{Application, ObservedContainer, Plan, Process, Scope, Service};
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{} / {}", self.backend, self.environment)?;
-        if let Scope::Named { selection, changes, .. } = &self.scope {
-            changes.iter().try_for_each(|changes| write!(f, "Changes\n{changes}"))?;
+        self.changes.iter().try_for_each(|changes| write!(f, "Changes\n{changes}"))?;
+        if let Scope::Named { selection, .. } = &self.scope {
             let mut affected = selection.affected().peekable();
             if affected.peek().is_some() {
                 writeln!(f, "Outside this change")?;
                 affected.try_for_each(|(address, reasons)| writeln!(f, "affected {address}: {}", reasons.iter().format(", ")))?;
             }
         }
-        if let Scope::Local { apply, exec, observed } = &self.scope {
-            write!(f, "Apply\n{apply}")?;
+        if let Scope::Local { exec, observed } = &self.scope {
             writeln!(f, "Up selects [{}]", self.applications.keys().format(", "))?;
             exec.iter().try_for_each(|(app, instances)| writeln!(f, "Exec {app} starts instances [{}] for loopback access", instances.iter().format(", ")))?;
             match observed {
@@ -31,7 +30,7 @@ impl fmt::Display for Plan {
                     writeln!(f, "Observed Docker containers")?;
                     observed.iter().try_for_each(|(name, container)| write!(f, "  {name}{container}"))?;
                 }
-                None => writeln!(f, "Docker has not answered")?,
+                None => writeln!(f, "Docker has not answered. Volumes, networks and containers are planned once it does")?,
             }
         }
         writeln!(f, "Desired topology")?;

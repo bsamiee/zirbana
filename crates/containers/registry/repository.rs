@@ -11,6 +11,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest, ImageIndex, MediaType};
 use tokio::sync::Semaphore;
 
+use crate::client::PinnedImage;
 use crate::credentials::{Host, HostCredential};
 use crate::errors::{RegistryError, digest, is_rate_limited};
 use crate::index::{Chunks, Content, Document, Manifest, decode};
@@ -31,6 +32,8 @@ impl<'client> Repository<'client> {
         client.store_auth_if_needed(reference.resolve_registry(), &auth).await;
         Self { client, reference, credential, auth, requests }
     }
+
+    pub(crate) fn pinned(&self, digest: Digest) -> PinnedImage { PinnedImage::new(&self.reference, digest, self.credential.clone()) }
 
     pub(crate) fn failed(&self, target: &Reference, source: OciDistributionError) -> RegistryError {
         let (reference, source) = (target.whole(), Box::new(source));

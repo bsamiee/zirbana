@@ -24,7 +24,7 @@ mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Terms<'input> {
     pub engine: Engine,
     pub size: &'input str,
@@ -42,14 +42,14 @@ pub trait Catalog: Scope {
 
 impl dyn Catalog + '_ {
     pub async fn offer(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError> {
-        let Terms { engine, size, major, .. } = *terms;
-        let listed = if self.engines().contains(&engine) { self.list(terms).await? } else { None };
+        let Terms { engine, size, major, .. } = terms;
+        let listed = if self.engines().contains(engine) { self.list(terms).await? } else { None };
         let region = self.location().region.as_deref().unwrap_or("the account");
         let unsupported = || self.provider().refuse(format_args!("{engine} {size} in {region}"), Refusal::Unsupported("the provider lists no offer of this size there"));
         let offer = listed.ok_or_else(unsupported)?;
         let versions = match major {
             _ if offer.versions.is_empty() => Some(format!("No available {engine} versions confirmed")),
-            Some(major) if !offer.versions.iter().any(|version| major_version(version) == Some(major)) => Some(format!("{engine} {major} is not listed for {size}")),
+            Some(major) if !offer.versions.iter().any(|version| major_version(version) == Some(*major)) => Some(format!("{engine} {major} is not listed for {size}")),
             _ => None,
         };
         let unknown = [versions, offer.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"))];

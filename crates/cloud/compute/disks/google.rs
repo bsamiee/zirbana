@@ -7,9 +7,9 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Kind, Mutation, Native, Path, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Lookup, Observation, Operation, ProviderError, Refusal, Supplier};
+use zirbana_accounts::{Observation, Operation, ProviderError, Refusal};
 
-use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, gibibytes};
+use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, check_source};
 use crate::machines::google::PROVIDER;
 
 // --- [DISKS] ---------------------------------------------------------------------------
@@ -19,13 +19,10 @@ impl Kind for Disk {
     type Native = model::Disk;
 
     async fn body(project: &Project, zone: &str, request: Request<'_>, owner: Uuid) -> Result<model::Disk, ProviderError> {
-        if let Some(source) = request.snapshot {
-            let found = Supplier::<Snapshot>::find(project, Lookup::Id(&source.id)).await?;
-            found.is_some_and(|found| found.ready && found.identity == *source).ok_or_else(|| PROVIDER.refuse(&source.id, "the source snapshot changed or is still being created"))?;
-        }
+        check_source(project, request.snapshot).await?;
         let (kind, iops, throughput) = performance(zone, request.kind);
         Ok(model::Disk::new()
-            .set_size_gb(gibibytes::<i64>(PROVIDER, request.bytes)?)
+            .set_size_gb(PROVIDER.gibibytes::<i64>(request.bytes)?)
             .set_or_clear_source_snapshot(request.snapshot.map(|source| format!("projects/{}/global/snapshots/{}", project.id, source.id)))
             .set_or_clear_type(kind)
             .set_or_clear_provisioned_iops(iops)
@@ -36,7 +33,7 @@ impl Kind for Disk {
     async fn apply(project: &Project, Path { place, name }: Path<'_>, _: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
         match change {
             Change::Grow(bytes) => {
-                let body = DisksResizeRequest::new().set_size_gb(gibibytes::<i64>(PROVIDER, *bytes)?);
+                let body = DisksResizeRequest::new().set_size_gb(PROVIDER.gibibytes::<i64>(*bytes)?);
                 disks::ResizeRequest::new().set_zone(place).set_disk(name).set_body(body).submit(project, request).await
             }
             Change::Attach(holder) => {

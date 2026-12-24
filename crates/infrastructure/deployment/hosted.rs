@@ -55,7 +55,7 @@ pub(crate) struct Configuration {
 impl Configuration {
     fn capacity(&self) -> Capacity { Capacity { size: self.provider.size.clone(), nodes: NonZero::<u32>::MIN, storage_bytes: None } }
 
-    fn runs(&self, server: &Observation<Server>) -> bool { server.observed.runs(Engine::Postgres, Some(&self.major.to_string())) }
+    fn runs(&self, server: &Observation<Server>) -> bool { server.observed.runs(&Engine::Postgres, Some(&self.major.to_string())) }
 
     fn is_sized(&self, server: &Observation<Server>) -> bool { server.observed.capacity.as_ref().is_some_and(|held| held.holds(&self.capacity())) }
 

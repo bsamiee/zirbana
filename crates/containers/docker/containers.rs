@@ -3,8 +3,8 @@ pub mod connections;
 pub mod exec;
 pub mod files;
 pub mod health;
+pub mod helpers;
 pub mod ports;
-pub mod temporary;
 
 use core::fmt;
 use core::time::Duration;
@@ -13,10 +13,9 @@ use std::collections::{BTreeMap, HashMap};
 use bollard::container::StartContainerResult;
 use bollard::errors::Error;
 use bollard::models::{
-    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Mount, MountType,
-    RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, Mount, MountType, RestartPolicyNameEnum,
 };
-use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RemoveVolumeOptions, RenameContainerOptions, WaitContainerOptions};
+use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
 use futures::{TryStreamExt, future};
 use hmac_sha256::Hash;
 use itertools::Itertools;
@@ -27,7 +26,7 @@ use zirbana_registry::PinnedImage;
 use self::comparison::{fields, inherited, variable};
 use self::files::{Upload, UploadChange};
 use self::health::Probe;
-use crate::client::Docker;
+use crate::client::{Docker, joined};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
 use crate::projects::plan::Resource;
 use crate::projects::replacement::Retention;
@@ -81,7 +80,7 @@ impl fmt::Debug for ContainerSpec {
 
 impl ContainerSpec {
     pub fn labels(&self) -> Result<HashMap<String, String>, DockerError> {
-        let digests = fields(&self.image.reference, &self.request())?.into_iter().map(|(field, value)| Ok((field, fingerprint(&value)?))).collect::<Result<BTreeMap<_, _>, DockerError>>()?;
+        let digests = fields(&self.image.digest, &self.request())?.into_iter().map(|(field, value)| Ok((field, fingerprint(&value)?))).collect::<Result<BTreeMap<_, _>, DockerError>>()?;
         let namespace = &self.project.namespace;
         let uploads = self
             .uploads
@@ -92,11 +91,10 @@ impl ContainerSpec {
         let derived = [
             (Label::Name, self.identity.clone()),
             (Label::ConfigHash, serde_json::to_string(&digests)?),
-            (Label::Image, self.image.digest.to_string()),
             (Label::Readiness, serde_json::to_string(&self.probe)?),
             (Label::Drain, self.drain.as_millis().to_string()),
         ];
-        let derived = derived.into_iter().chain(uploaded).map(|(label, value)| (namespace.key(label), value));
+        let derived = namespace.keyed(derived.into_iter().chain(uploaded));
         let stated = self.provenance.labels.clone().into_iter().chain(self.body.labels.clone().into_iter().flatten());
         Ok(stated.chain(self.project.labels()).chain(derived).collect())
     }
@@ -110,7 +108,7 @@ impl ContainerSpec {
         mounts.filter_map(|mount: &Mount| mount.source.as_deref()).unique()
     }
 
-    pub(crate) fn owns_volume(&self, labels: &HashMap<String, String>) -> bool { self.project.shares(Some(labels)) && self.project.label(Some(labels), Label::Name) == Some(&self.identity) }
+    pub(crate) fn owns_volume(&self, labels: &HashMap<String, String>) -> bool { self.project.shares(Some(labels)) && self.project.namespace.value(Some(labels), Label::Name) == Some(&self.identity) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -134,8 +132,8 @@ impl Docker {
         let image = probed.and(image)?;
         let (environment, volumes) = image.config.map_or_default(|config| (config.env, config.volumes.unwrap_or_default()));
         let (id, request) = (image.id.to_string(), spec.request());
-        let extra = [(Label::ImageId, id.clone()), (Label::Inherited, fingerprint(&inherited(environment.as_deref(), request.env.as_deref()))?)];
-        let labels = spec.labels()?.into_iter().chain(extra.map(|(label, value)| (spec.project.namespace.key(label), value))).collect();
+        let inherited = (spec.project.namespace.key(Label::Inherited), fingerprint(&inherited(environment.as_deref(), request.env.as_deref()))?);
+        let labels = spec.labels()?.into_iter().chain([inherited]).collect();
         let recorded = |entry: String| match spec.provenance.variables.get_key_value(variable(&entry)) {
             Some((name, value)) => format!("{name}={value}"),
             None => entry,
@@ -169,25 +167,27 @@ impl Docker {
 
     pub(crate) async fn launch(&self, id: &str) -> Result<StartContainerResult, DockerError> { Ok(self.api().start_container(id, None).await?) }
 
-    pub(crate) async fn update(&self, id: &str, body: ContainerUpdateBody) -> Result<(), DockerError> { Ok(self.api().update_container(id, body).await?) }
-
     pub async fn stop(&self, container: &str) -> Result<(), DockerError> { found(self.api().stop_container(container, None).await).map(drop) }
 
     pub async fn stop_and_remove(&self, container: &str) -> Result<(), DockerError> {
         const ANONYMOUS: &str = "com.docker.volume.anonymous";
         let Some(held) = self.container(container).await? else { return Ok(()) };
-        let id = id_of(&held)?;
-        self.stop(id).await?;
-        self.remove(id).await?;
-        let mounts = held.mounts.iter().flatten().filter(|mount| mount.typ.as_deref().is_none_or(|kind| kind == "volume")).filter_map(|mount| mount.name.as_deref()).unique();
-        let removed = future::join_all(mounts.map(async |name| match self.volume(name).await? {
-            Some(volume) if volume.labels.contains_key(ANONYMOUS) => match found(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await) {
-                Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => Ok(()),
-                removed => removed.map(drop),
-            },
-            _ => Ok(()),
-        }));
-        removed.await.into_iter().collect()
+        let id = id_of(&held)?.to_owned();
+        self.stop(&id).await?;
+        let mounts = held.mounts.into_iter().flatten().filter(|mount| mount.typ.as_deref().is_none_or(|kind| kind == "volume")).filter_map(|mount| mount.name).unique();
+        let (docker, volumes) = (self.clone(), mounts.collect::<Vec<_>>());
+        let removing = tokio::spawn(async move {
+            docker.remove(&id).await?;
+            let removed = future::join_all(volumes.iter().map(async |name| match docker.volume(name).await? {
+                Some(volume) if volume.labels.contains_key(ANONYMOUS) => match docker.remove_volume(name).await {
+                    Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => Ok(()),
+                    removed => removed,
+                },
+                _ => Ok(()),
+            }));
+            removed.await.into_iter().collect()
+        });
+        joined(removing.await)?
     }
 
     pub async fn remove(&self, container: &str) -> Result<(), DockerError> {

@@ -117,12 +117,14 @@ impl<'project> Proposal<'project> {
         document: &'project Document,
         name: &Name,
         host: &'project Host,
-        restored: &'project BTreeMap<Name, (Contents, Running)>,
+        (restored, apps): (&'project BTreeMap<Name, (Contents, Running)>, &Apps),
     ) -> Result<Self, DeploymentError> {
         let named = environment(document, name)?;
-        let proposal = run.bounded(async || Box::pin(observe(run, document, (named, &Apps::new()), host, Review::Restore(restored))).await).await?;
+        let proposal = run.bounded(async || Box::pin(observe(run, document, (named, apps), host, Review::Restore(restored))).await).await?;
         Ok(Self { restored: Some(restored), ..proposal })
     }
+
+    pub(crate) fn basis(&self) -> Option<&BTreeMap<Address, Fingerprint>> { self.deployment.as_ref().map(|deployment| &deployment.basis) }
 
     pub(crate) fn into_report(self) -> Plan { self.plan }
 
@@ -357,7 +359,7 @@ async fn observe<'project>(
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     let (backend, repository) = (&document.backend, document.registry(named).map(AsRef::as_ref));
-    let mut builds = Builds { registry, repository, backend, project: project.clone(), input: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
+    let mut builds = Builds { registry, repository, backend, project: project.clone(), sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
     if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.blocked()) {
         let built = document.apps.iter().filter(|app| running.contains(&app.id) && concerns(&Address::from(&app.id).into()) && !matches!(app.source, Source::Image(_)));
         let hosts = |app: &App| {
@@ -430,7 +432,7 @@ async fn observe<'project>(
 pub async fn inspect(run: &Run, document: &Document, (environment, apps): (&Target, &Apps), host: &Host, saves: bool) -> Result<Plan, DeploymentError> {
     match environment {
         Target::Local if !apps.is_empty() => Err(unselectable()),
-        Target::Local => run.bounded(async || Box::pin(LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?.plan()).await).await,
+        Target::Local => run.bounded(async || Box::pin(LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?.inspect()).await).await,
         Target::Named(name) => {
             let named = self::environment(document, name)?;
             Ok(run.bounded(async || Box::pin(observe(run, document, (named, apps), host, Review::Capture { saves })).await).await?.plan)

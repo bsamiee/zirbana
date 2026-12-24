@@ -20,6 +20,8 @@ Future [local development work](../ROADMAP.md) adds selecting individual apps (`
 |  [04]   | Fixture     | Allocation follows a disposable handle              |
 |  [05]   | Sandbox     | Planned allocation with an expiry and no project    |
 
+[Changes](../../crates/infrastructure/deployment/README.md#02-local_apply) of a session or local apply proceed together and wait for what they use alone.
+
 Sessions can reuse compatible durable resources while holding their dependencies. Ending a session leaves durable services available. Durable apply can replace conflicting allocations only after their session releases them. Port reservations use the checkout or lease identity and actual listener address family and can recover after restart.
 
 - Host programs receive a forwarded loopback endpoint. Containers receive a reachable name and internal port
@@ -62,7 +64,7 @@ Templates key by service version and effective schema, extensions and settings. 
 
 Local lease processes track holders by connection and allocations by handle. Exit or disconnection releases that holder's references. Transient cleanup begins after the last release. Allocations that finish after cancellation return to their owner for release. Retain identity for failed releases. Delete transient allocations only after observing release or expiry.
 
-One lease process serves each home and engine version. It removes a session's containers, networks and session volumes 10 seconds after the last holder leaves, however that holder ended. A starting lease process first removes what earlier sessions left, those of other engine versions included.
+One lease process serves each home and engine version. It removes a session's containers, networks and session volumes 10 seconds after the last holder leaves, however that holder ended. Before it removes them it records which tasks had finished, so the next `up` does not run those again. A starting lease process first removes what earlier sessions left, those of other engine versions included.
 
 Each lease process starts one reaper container, which removes the same objects once Docker closes the connection to its lease process. A killed process closes it at once. A laptop that sleeps with its own engine or guest keeps it, so its sessions continue after it wakes. An engine on another machine keeps it until the network connection expires. Sessions do not wait for the reaper to start.
 

@@ -1,6 +1,6 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bollard::models::Volume;
@@ -40,7 +40,7 @@ use crate::host::Host;
 use crate::ingress::ContainerScope;
 use crate::record::{self, CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::state::Claim;
-use crate::worker::draining_receivers;
+use crate::worker::{draining_receivers, exchanges};
 use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -143,6 +143,7 @@ struct ServicePlan<'definition> {
 pub(crate) struct Services<'definition> {
     pub(crate) project: &'definition Project,
     bound: NonZero<usize>,
+    instances: &'definition [Instance],
     entries: Vec<ServicePlan<'definition>>,
     unselected: BTreeSet<String>,
     overwritable: Vec<(Name, String)>,
@@ -182,7 +183,7 @@ impl<'definition> Services<'definition> {
         let overwritable = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied).flat_map(|instance| {
             instance.shares.iter().filter(|share| matches!(share.kind, ShareKind::Bucket(policy) if !policy.lock)).map(|share| (instance.name().clone(), share.native_name.clone()))
         });
-        (Self { project, bound, entries, unselected: BTreeSet::new(), overwritable: overwritable.collect(), postgres }, failures)
+        (Self { project, bound, instances, entries, unselected: BTreeSet::new(), overwritable: overwritable.collect(), postgres }, failures)
     }
 
     pub(crate) fn contents(self, instance: &Name, is_included: impl Fn(&Address) -> bool) -> Self {
@@ -249,7 +250,7 @@ impl<'definition> Services<'definition> {
         (declared, ingress, private): (&[Container<Supervision<Start, Restart, NonZero<u16>>>], Option<ContainerScope<'_>>, Option<&crate::network::connectivity::Publications>),
         mut observed: Observation,
         lifetime: ServiceLifetime<'_>,
-        images: Option<&HashMap<Reference, PinnedImage>>,
+        images: impl Fn(&Reference) -> Result<PinnedImage, DeploymentError>,
     ) -> Result<Operations, DeploymentError> {
         let servers = self.entries.iter().filter(|plan| plan.installation.is_some()).count();
         let memory = (ingress.and_then(|_| u64::try_from(daemon.info.mem_total?).ok()), servers);
@@ -302,7 +303,8 @@ impl<'definition> Services<'definition> {
         unread.extend(unanswered);
         observed.pending_restart.extend(restarts.into_iter().flatten());
         observed.serving.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
-        let plan = planned(self.project, (declared, ingress), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
+        let (plan, unspecified) = planned(self.project, (declared, ingress), &parts, &observed, (host, docker, daemon), lifetime, images).await?;
+        unread.extend(unspecified);
         let services = iter::zip(entries, &parts).flat_map(|(entry, set)| {
             let front = self.project.container_name(entry.source.name());
             set.iter().flat_map(|spec| [spec.name.clone(), spec.image.reference.clone()]).chain([front]).map(|unit| (unit, entry.source.address()))
@@ -325,7 +327,10 @@ impl<'definition> Services<'definition> {
             kept.instances.entry(plan.source.name().clone()).and_modify(|held| held.shares.retain(|login, _| wanted.contains(login)));
             kept
         });
-        let draining = &draining_receivers((docker, self.project), self.entries.iter().map(|plan| plan.source), record, self.bound).await?;
+        let is_exchanging = self.entries.iter().any(|plan| exchanges(plan.source, record));
+        let is_own = |instance: &Instance| self.entries.iter().any(|plan| plan.source.name() == instance.name());
+        let consulted = self.instances.iter().filter(|instance| is_own(instance) || is_exchanging && exchanges(*instance, record));
+        let draining = &draining_receivers((docker, self.project), consulted, record, self.bound).await?;
         let (empty, before, settled) = (&BTreeSet::new(), &before, &settled);
         let mut failures = Vec::new();
         let mut proxies = Vec::new();

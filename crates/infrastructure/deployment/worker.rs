@@ -105,6 +105,10 @@ fn historical<'record>(instances: impl IntoIterator<Item = &'record Name>, recor
     })
 }
 
+pub(crate) fn exchanges<P>(instance: &Instance<P>, record: &Record) -> bool {
+    instance.shares.iter().any(|share| share.kind.messages().next().is_some()) || historical([instance.name()], record).next().is_some()
+}
+
 async fn observed<'record>(
     (docker, project): (&Docker, &Project),
     databases: impl Iterator<Item = (InstanceRecord<'record>, Vec<String>)>,

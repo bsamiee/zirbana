@@ -1,6 +1,6 @@
+use std::ffi::OsString;
 use std::fs::{FileTimes, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
 use std::process::{Command, Output};
 use std::time::SystemTime;
 use std::{env, io};
@@ -8,7 +8,11 @@ use std::{env, io};
 use rstest::rstest;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
+use zirbana::literal;
+use zirbana_deployment::development::checkouts::Checkout;
+use zirbana_deployment::ownership::checkout;
 
+use super::super::registered;
 use super::{Failure, assert_failed, document, engine, folder, listed};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -185,11 +189,13 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
     let read = Command::new("node").arg("read.ts").current_dir(root.path().join("apps/shop")).output()?;
     let request: Value = zirbana::decoding::read(stdout(&read))?;
     assert_eq!(request, json!({"postgres": {"extensions": ["vector"], "structure": {"folder": "apps/shop/sql", "allow": []}}}));
-    let records = fs_err::read_dir(home.path().join(".zirbana/checkouts"))?.map(|entry| entry.and_then(|held| fs_err::read_to_string(held.path().join("folder")))).collect::<io::Result<Vec<_>>>()?;
-    assert_eq!(records.iter().map(Path::new).collect::<Vec<_>>(), [fs_err::canonicalize(root.path())?.as_path()]);
+    let checkouts = fs_err::read_dir(home.path().join(".zirbana/checkouts"))?.map(|entry| entry.map(|held| held.file_name())).collect::<io::Result<Vec<_>>>()?;
+    let root = fs_err::canonicalize(root.path())?;
+    assert_eq!(checkouts, [OsString::from(&checkout(&literal!(Name, "tools"), &root).name)]);
+    let recorded = registered(home.path(), &root)?.ok_or_else(|| io::Error::other("the fixture's project root"))?;
+    assert_eq!(recorded, Checkout { folder: root.clone().into(), docker: None });
     let sql = request.pointer("/postgres/structure/folder").and_then(Value::as_str).ok_or_else(|| io::Error::other("the fixture's SQL folder"))?;
-    let registered = records.first().ok_or_else(|| io::Error::other("the fixture's project root"))?;
-    assert_eq!(fs_err::read_to_string(Path::new(registered).join(sql).join("inventory.sql"))?, "CREATE TABLE inventory (sku text PRIMARY KEY);\n");
+    assert_eq!(fs_err::read_to_string(root.join(sql).join("inventory.sql"))?, "CREATE TABLE inventory (sku text PRIMARY KEY);\n");
     Ok(())
 }
 

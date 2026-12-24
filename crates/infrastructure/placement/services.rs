@@ -43,40 +43,22 @@ impl NativeNames {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Instance<P = ServiceEngine> {
-    #[serde(flatten)]
-    pub identity: InstanceIdentity,
+    pub name: Name,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<Id<{ Kind::Instance }>>,
     pub category: ServiceKind,
     pub shares: Vec<Share>,
     pub placed: P,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InstanceIdentity {
-    Declared { id: Id<{ Kind::Instance }>, name: Name },
-    Derived(Name),
-}
-
 impl<P> Instance<P> {
     #[must_use]
-    pub const fn name(&self) -> &Name {
-        match &self.identity {
-            InstanceIdentity::Declared { name, .. } | InstanceIdentity::Derived(name) => name,
-        }
-    }
+    pub const fn name(&self) -> &Name { &self.name }
 
     #[must_use]
-    pub fn address(&self) -> Address { self.declared().map_or_else(|| Segment::Instance(self.name().clone()).into(), Address::from) }
+    pub fn address(&self) -> Address { self.declared.as_ref().map_or_else(|| Segment::Instance(self.name.clone()).into(), Address::from) }
 
-    pub(crate) fn site(&self, within: &Subject) -> Site { site(self.declared(), &self.shares, within) }
-
-    #[must_use]
-    pub const fn declared(&self) -> Option<&Id<{ Kind::Instance }>> {
-        match &self.identity {
-            InstanceIdentity::Declared { id, .. } => Some(id),
-            InstanceIdentity::Derived(_) => None,
-        }
-    }
+    pub(crate) fn site(&self, within: &Subject) -> Site { site(self.declared.as_ref(), &self.shares, within) }
 }
 
 impl Instance<InstancePlacement<Candidates>> {
@@ -173,16 +155,12 @@ impl Group<'_> {
 
     fn into_instance<P>(self, within: &Site, native: &NativeNames, place: impl FnOnce(&Self, &Site) -> Validated<P, Refusal>) -> Result<Instance<P>, NEVec<Refusal>> {
         let (at, category) = (site(self.declaration.map(|instance| &instance.id), &self.shares, &within.subject), self.kind.server());
-        let identity = match self.declaration {
-            Some(instance) => Ok(InstanceIdentity::Declared { id: instance.id.clone(), name: native.instances.get(&(&instance.id).into()).unwrap_or(instance.id.name()).clone() }),
-            None => {
-                let held = self.shares.iter().find_map(|share| native.instances.get(&share.owner)).cloned();
-                let name = held.map_or_else(|| derived(category, self.shares.first().map(|share| &share.owner)), Ok);
-                name.map(InstanceIdentity::Derived).map_err(|invalid| at.clone().refuse(invalid.to_string()))
-            }
-        };
+        let declared = self.declaration.map(|instance| instance.id.clone());
+        let held = declared.iter().map(Address::from).chain(self.shares.iter().map(|share| share.owner.clone())).find_map(|owner| native.instances.get(&owner)).cloned();
+        let stated = held.or_else(|| declared.as_ref().map(|id| id.name().clone()));
+        let name = stated.map_or_else(|| derived(category, self.shares.first().map(|share| &share.owner)), Ok).map_err(|invalid| at.clone().refuse(invalid.to_string()));
         let placed = place(&self, &at);
-        Validated::from(identity).map2(placed, |identity, placed| Instance { identity, category, shares: self.shares, placed }).ok()
+        Validated::from(name).map2(placed, |name, placed| Instance { name, declared, category, shares: self.shares, placed }).ok()
     }
 }
 
@@ -243,7 +221,7 @@ pub fn hosted_service<'scope>(document: &'scope Document, environment: &'scope E
 pub(crate) fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngine) -> P) -> Result<Instance<P>, Refusal> {
     let base = instance(ServiceKind::ReverseProxy);
     let name = machine.map_or_else(|| Ok(base.clone()), |machine| Name::derived(&base, machine.as_ref(), None))?;
-    Ok(Instance { identity: InstanceIdentity::Derived(name), category: ServiceKind::ReverseProxy, shares: Vec::new(), placed: placed(ServiceEngine::Traefik) })
+    Ok(Instance { name, declared: None, category: ServiceKind::ReverseProxy, shares: Vec::new(), placed: placed(ServiceEngine::Traefik) })
 }
 
 pub(crate) fn duplicate_self_hosted_services(within: &Site, members: &[SelfHostedService]) -> Vec<Refusal> {

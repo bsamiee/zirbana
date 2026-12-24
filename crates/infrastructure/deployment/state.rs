@@ -126,6 +126,11 @@ impl Snapshot {
 
     pub(crate) fn standing(&self) -> impl Iterator<Item = &Address> { self.records.iter().filter(|(_, record)| record.standing.is_some()).map(|(address, _)| address) }
 
+    pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
+        let is_workload = |address: &Address| matches!(address.segments().first(), Some(Segment::App(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_)));
+        self.records.retain(|address, record| record.open().is_some() || !is_workload(address) || is_declared(address));
+    }
+
     pub(crate) fn output<T: DeserializeOwned>(&self, address: &Address, name: &str) -> Result<Option<T>, DeploymentError> {
         Ok(self.record(address).and_then(|record| record.outputs()?.values.get(name)).map(serde_path_to_error::deserialize).transpose()?)
     }
@@ -139,6 +144,8 @@ impl Snapshot {
     }
 
     pub fn basis(&self) -> Result<Fingerprint, StateFailure> { Ok(Fingerprint::of(self)?) }
+
+    pub(crate) fn unsettled(&self, scope: &Scope) -> Option<&DeploymentIdentity> { self.pending.iter().find(|(address, _)| scope.covers(address)).map(|(_, release)| release) }
 
     pub(crate) fn parts(&self, scope: &Scope) -> Result<BTreeMap<Address, Fingerprint>, StateFailure> {
         let Self { contents, records, .. } = self.clone();
@@ -281,7 +288,11 @@ impl ClaimStore {
 
     pub(crate) async fn unread(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> { Ok(Self::over(declared(document, host, held).await?, &document.backend, None)) }
 
-    pub(crate) fn checkout(host: &Host, project: &Project, document: &Document) -> Self { Self::new(Files::new(host.records(project)), &document.backend, None).renaming(document) }
+    pub(crate) fn checkout(home: &std::path::Path, project: &str) -> Self {
+        let store = Files::new(EngineHome::User(home).path(Location::Checkout { project }));
+        let root = Path::from(project.split_once('.').map_or(project, |(backend, _)| backend));
+        Self { environments: Environment { store: Arc::new(store), root, .. }, renames: Arc::default() }
+    }
 
     pub async fn read(&self, environment: &Name) -> Result<Snapshot, StateFailure> { Ok(self.inspect(environment).await?.0.unwrap_or_default()) }
 
@@ -406,7 +417,7 @@ impl Claim {
         unchanged.ok_or_else(|| StateFailure::Changed { environment: self.environment.to_string(), address: Address::from(Segment::Release).to_string() })
     }
 
-    pub(crate) fn writes(&self, address: &Address) -> bool { self.scope.writes(address) }
+    pub(crate) fn writes(&self, address: &impl Display) -> bool { self.scope.writes(address) }
 
     pub(crate) async fn require_parts(&self, scope: &Scope, expected: &BTreeMap<Address, Fingerprint>) -> Result<(), StateFailure> {
         self.held.require_current().await?;
@@ -464,7 +475,9 @@ fn named(held: &Secrets, name: &str) -> Option<SecretString> {
     held.names.get(name).cloned().filter(stated).or_else(|| env::var(name).ok().map(SecretString::from).filter(stated))
 }
 
-pub(crate) async fn local(host: &Host, project: &Project, document: &Document) -> Result<Snapshot, StateFailure> { ClaimStore::checkout(host, project, document).read(&literal!(Name, LOCAL)).await }
+pub(crate) async fn local(host: &Host, project: &Project, document: &Document) -> Result<Snapshot, StateFailure> {
+    ClaimStore::checkout(&host.home, &project.name).renaming(document).read(&literal!(Name, LOCAL)).await
+}
 
 pub(crate) fn environment() -> Address { Segment::Release.into() }
 
@@ -481,12 +494,17 @@ fn readdressed(value: Value, current: &impl Fn(&Address) -> Address) -> Value {
     }
 }
 
+pub(crate) fn claimed(address: &Address) -> Address {
+    match address.segments() {
+        [Segment::Machine(_) | Segment::Network(_) | Segment::Zone(_), ..] | [] => address.clone(),
+        [root, ..] => root.clone().into(),
+    }
+}
+
 fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, is_included: impl Fn(&Address) -> bool) -> Snapshot {
     let requests = state
         .releases()
-        .flat_map(|release| {
-        release.addresses.iter().filter(|app| is_included(app)).filter_map(|app| Some((app.clone(), [release.values.get(&app.child(Segment::Release))?.records.values().next()?.standing.clone()?])))
-    });
+        .flat_map(|release| release.addresses.iter().filter(|app| is_included(app)).filter_map(|app| Some((app.clone(), [release.values.get(&app.child(Segment::Release))?.records.values().next()?.standing.clone()?]))));
     let released = beside.released.into_iter().chain(grouped(requests)).collect();
     state.iter().filter(|(address, _)| is_included(address)).fold(Snapshot { released, ..beside }, |held, (_, part)| held.with(part.clone()))
 }

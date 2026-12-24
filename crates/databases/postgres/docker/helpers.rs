@@ -13,7 +13,7 @@ use secrecy::{ExposeSecret, SecretString};
 use tokio::time::sleep;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::health::NotReady;
-use zirbana_docker::containers::temporary::Temporary;
+use zirbana_docker::containers::helpers::HelperContainer;
 use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, DockerError};
 
@@ -110,7 +110,7 @@ impl Server<'_> {
     pub(super) async fn with_client<T>(&self, run: impl AsyncFnOnce(Helper<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let container = self.container()?;
         let network = format!("container:{}", container.unit());
-        let client = Temporary::start(container.docker, &container.project.namespace, body(container.image().await?, network, None), None).await?;
+        let client = HelperContainer::start(container.docker, &container.project.namespace, body(container.image().await?, network, None), None).await?;
         let outcome = run(Helper { docker: container.docker, id: client.id() }).await;
         PostgresError::cleaned(outcome, client.close().await.map_err(PostgresError::from))
     }
@@ -157,7 +157,7 @@ pub(super) async fn with_disposable<T>(
     let isolated = ["listen_addresses=127.0.0.1", "archive_mode=off", "ssl=off", "cron.launch_active_jobs=off"];
     let (server, uploads) = containers::server(password, settings, 1 << 30, Some(&isolated));
     let mounts = server.host_config.and_then(|host| host.mounts).filter(|_| in_memory);
-    let container = Temporary::start(docker, namespace, ContainerCreateBody { env: server.env, ..body(image, network, mounts) }, None).await?;
+    let container = HelperContainer::start(docker, namespace, ContainerCreateBody { env: server.env, ..body(image, network, mounts) }, None).await?;
     let id = container.id();
     let serving = async {
         let command = iter::once("docker-entrypoint.sh".to_owned()).chain(server.cmd.into_iter().flatten()).collect();

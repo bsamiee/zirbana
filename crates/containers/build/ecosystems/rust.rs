@@ -7,7 +7,7 @@ use cargo_util_schemas::lockfile::TomlLockfile;
 
 use crate::definition::{Steps, copy, exec_form, packaged};
 use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, from_repository, in_repository, join, reachable_from};
+use crate::ecosystems::{Application, BuildInputs, EcosystemError, Workspace, from_repository, in_repository, join, pinned, reachable_from};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -30,14 +30,14 @@ pub(super) async fn read<E: From<EcosystemError>>(
 ) -> Result<BuildInputs, E> {
     const SCRIPT: &str = r#"export RUSTC_BOOTSTRAP=1
 for package in "$@"; do cargo pkgid --offline "$package"; done"#;
-    let images = application.images(|| Ok([IMAGES.rust, IMAGES.debian]))?;
+    let images = application.images(|| Ok([pinned("rust"), pinned("debian")]))?;
     let Workspace { root, folder, held, .. } = workspace;
     let packages = toml::from_slice::<TomlLockfile>(workspace.lock(LOCK)?).map_err(EcosystemError::malformed(join(root, LOCK)))?.package.unwrap_or_default();
     let local = packages.iter().enumerate().filter(|(_, package)| package.source.is_none()).collect::<Vec<_>>();
     let toolchain = workspace.above(root, &TOOLCHAIN);
     let files = workspace.present(&[MANIFEST, LOCK]).into_iter().chain(workspace.above(root, &CONFIGURATION)).collect::<BTreeSet<_>>();
     let reads = |path: &Path| is_source(path) || path.ends_with(MANIFEST) || files.iter().any(|file| path == Path::new(file));
-    let printed = workspace.ask(run, &images.builder, reads, SCRIPT, local.iter().map(|(_, package)| format!("{}@{}", package.name, package.version))).await?;
+    let printed = workspace.ask(run, &images.builder.reference, reads, SCRIPT, local.iter().map(|(_, package)| format!("{}@{}", package.name, package.version))).await?;
     let located = |line: &str| {
         let id = PackageIdSpec::parse(line).map_err(EcosystemError::malformed("`cargo pkgid`"))?;
         from_repository(&id.url().and_then(|url| url.to_file_path().ok()).unwrap_or_else(|| PathBuf::from(line)))

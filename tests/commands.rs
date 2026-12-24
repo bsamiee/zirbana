@@ -12,14 +12,54 @@ use std::fs::File;
 use std::io::{self, BufRead, ErrorKind, Seek};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 
+use jiff::Timestamp;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 use tempfile::TempDir;
+use tokio::runtime::Builder;
 use tokio::time::Instant;
+use zirbana::literal;
+use zirbana::reference::LOCAL;
+use zirbana_deployment::development::checkouts::{Checkout, CheckoutDocker};
+use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::ownership::checkout;
+use zirbana_deployment::state::ClaimStore;
+use zirbana_state::{Files, Holder, Scope, StateFailure};
+
+// --- [CHECKOUTS] -----------------------------------------------------------------------
+
+fn records(home: &Path, root: &Path) -> (ClaimStore, PathBuf) {
+    let backend = literal!(Name, "tools");
+    let folder = EngineHome::User(home).path(Location::Checkout { project: &checkout(&backend, root).name });
+    (ClaimStore::new(Files::new(folder.clone()), &backend, None), folder)
+}
+
+fn stored<T>(work: impl Future<Output = Result<T, StateFailure>>) -> io::Result<T> { Builder::new_current_thread().enable_all().build()?.block_on(work).map_err(io::Error::other) }
+
+fn register(home: &Path, root: &Path, docker: Option<CheckoutDocker>) -> io::Result<PathBuf> {
+    let (store, folder) = records(home, root);
+    let [user, host, program, command] = ["1000", "laptop", "zirbana", "up"].map(str::to_owned);
+    let holder = Holder { user, host, program, command, started: Timestamp::UNIX_EPOCH };
+    stored(async {
+        let claim = store.open(&literal!(Name, LOCAL), Scope::everything(), &holder).await?;
+        let registering = claim.update(|state| {
+            state.contents.checkout = Some(Checkout { folder: root.into(), docker });
+            Ok::<_, StateFailure>(())
+        });
+        registering.await?;
+        claim.release().await
+    })?;
+    Ok(folder)
+}
+
+fn registered(home: &Path, root: &Path) -> io::Result<Option<Checkout>> {
+    let (store, _) = records(home, root);
+    Ok(stored(store.read(&literal!(Name, LOCAL)))?.contents.checkout)
+}
 
 // --- [PROCESSES] -----------------------------------------------------------------------
 

@@ -20,6 +20,11 @@ path = "../../../tests/crates/cloud/compute/google.rs"
 required-features = ["google"]
 
 [[test]]
+name = "inventory"
+path = "../../../tests/crates/cloud/compute/inventory.rs"
+required-features = ["digitalocean"]
+
+[[test]]
 name = "host"
 path = "../../../tests/crates/cloud/compute/host/main.rs"
 test = false
@@ -60,16 +65,18 @@ rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_with = { workspace = true, optional = true }
+strum.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 uuid = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
 zirbana-costs.workspace = true
 
 [dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
 google-cloud-billing-v1.workspace = true
 rstest.workspace = true
 serde_path_to_error.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true
 

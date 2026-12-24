@@ -10,6 +10,7 @@ use itertools::Itertools;
 use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest, ImageIndexBuilder, MediaType, Platform, SCHEMA_VERSION};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
@@ -30,7 +31,8 @@ use crate::transfer::Transfer;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
 pub struct PinnedImage {
     pub reference: String,
     pub digest: Digest,
@@ -66,6 +68,12 @@ impl PinnedImage {
     }
 }
 
+impl TryFrom<String> for PinnedImage {
+    type Error = RegistryError;
+
+    fn try_from(image: String) -> Result<Self, RegistryError> { Self::parse(&image) }
+}
+
 impl fmt::Display for PinnedImage {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str(&self.reference)?;
@@ -90,17 +98,16 @@ enum Access {
     Writing,
 }
 
+#[derive(derive_more::Debug)]
 pub struct Client {
+    #[debug(skip)]
     options: Box<dyn Fn() -> ClientConfig + Send + Sync>,
+    #[debug(skip)]
     transports: Mutex<HashMap<(Access, bool), oci_client::Client>>,
     credentials: AuthConfig,
     mirrors: BTreeMap<Host, Host>,
     requests: Semaphore,
     uploads: Semaphore,
-}
-
-impl fmt::Debug for Client {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result { output.debug_struct("Client").field("mirrors", &self.mirrors).finish_non_exhaustive() }
 }
 
 impl Client {
@@ -128,7 +135,7 @@ impl Client {
     pub async fn resolve(&self, reference: &Reference) -> Result<(PinnedImage, Vec<Platform>), RegistryError> {
         self.read(reference, None, async |repository| {
             let document = repository.read(&repository.reference).await?;
-            let image = PinnedImage::new(&repository.reference, document.digest.clone(), repository.credential.clone());
+            let image = repository.pinned(document.digest.clone());
             let platforms = match document.platforms() {
                 Some(platforms) => platforms,
                 None => variants(&repository, document, None).await?.into_iter().map(|variant| variant.platform).collect(),
@@ -141,20 +148,18 @@ impl Client {
     pub async fn inspect(&self, reference: &Reference) -> Result<InspectedImage, RegistryError> {
         self.read(reference, None, async |repository| {
             let document = repository.read(&repository.reference).await?;
-            let image = PinnedImage::new(&repository.reference, document.digest.clone(), repository.credential.clone());
+            let image = repository.pinned(document.digest.clone());
             Ok(InspectedImage { image, variants: variants(&repository, document, None).await? })
         })
         .await
     }
 
-    pub async fn find(&self, reference: &Reference) -> Result<Option<InspectedImage>, RegistryError> {
-        match self.inspect(reference).await {
+    pub async fn find(&self, reference: &Reference) -> Result<Option<PinnedImage>, RegistryError> {
+        match self.read(reference, None, async |repository| Ok(repository.pinned(repository.read(&repository.reference).await?.digest))).await {
             Err(absent) if absent.is_missing() => Ok(None),
             found => found.map(Some),
         }
     }
-
-    pub async fn digest(&self, reference: &Reference) -> Result<Digest, RegistryError> { self.read(reference, None, async |repository| Ok(repository.read(&repository.reference).await?.digest)).await }
 
     pub async fn tags(&self, reference: &Reference) -> Result<Vec<String>, RegistryError> { self.read(reference, None, async |repository| repository.tags().await).await }
 
@@ -251,11 +256,11 @@ impl Client {
     pub async fn claim(&self, image: &PinnedImage, tag: &Reference) -> Result<PinnedImage, RegistryError> {
         const OTHER_WRITERS: Duration = Duration::from_secs(2);
         if let Some(held) = self.find(tag).await? {
-            return Ok(held.image);
+            return Ok(held);
         }
         let written = self.copy(image, tag).await;
         sleep(OTHER_WRITERS).await;
-        self.find(tag).await?.map_or(written, |held| Ok(held.image))
+        self.find(tag).await?.map_or(written, Ok)
     }
 
     pub async fn join(&self, repository: &Reference, images: &[Digest]) -> Result<PinnedImage, RegistryError> {

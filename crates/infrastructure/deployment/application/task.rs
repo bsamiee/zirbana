@@ -2,13 +2,14 @@ use core::borrow::Borrow;
 use core::time::Duration;
 
 use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, DeviceRequest};
-use itertools::Itertools;
+use futures::future::OptionFuture;
+use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Ready};
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::containers::exec::Exit;
 use zirbana_docker::containers::labels;
 use zirbana_docker::{Conflict, ConflictOwner, Daemon, Docker, DockerError, Label, Project};
@@ -17,10 +18,11 @@ use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::Fingerprint;
 
 use super::configuration::Configuration;
-use super::container::{Mode, ProcessContainer, ProcessSettings, gpu_request};
+use super::container::{Mode, ProcessContainer, ProcessSettings};
 use super::image::Runnable;
 use crate::DeploymentError;
 use crate::ownership::labelled;
+use crate::state::Claim;
 use crate::storage::refused;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -64,12 +66,28 @@ impl Attempt {
 
     pub(crate) fn of(request: &Request<Address>) -> Result<Option<Self>, DeploymentError> { crate::release::evidence(request, ATTEMPT) }
 
-    pub(crate) fn finished(step: &Step<'_, Address, DeploymentError>) -> Result<Option<Self>, DeploymentError> {
-        Ok(step.standing().and_then(|outputs| outputs.values.get(ATTEMPT)).map(serde_path_to_error::deserialize).transpose()?)
-    }
+    fn renewed(self) -> Self { Self { name: None, container: None, exit: None, ..self } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn released(
+    docker: &Docker,
+    (purpose, machine): (Purpose, Option<Id<{ Kind::Machine }>>),
+    step: &Step<'_, Address, DeploymentError>,
+) -> Result<Either<Outputs, Attempt>, DeploymentError> {
+    let sent = step.receipt::<Attempt>()?;
+    let finished = step.standing().and_then(|outputs| outputs.values.get(ATTEMPT)).map(serde_path_to_error::deserialize::<_, Attempt>).transpose()?;
+    let is_finished = finished.is_some_and(|finished| finished.purpose == purpose);
+    match sent.filter(|sent| sent.container.is_some() || sent.purpose == purpose && sent.machine == machine) {
+        Some(sent) if sent.purpose == purpose => Ok(Either::Right(sent)),
+        None if is_finished => Ok(Either::Left(step.standing().cloned().unwrap_or_default())),
+        earlier => {
+            OptionFuture::from(earlier.as_ref().map(|earlier| finish_earlier(docker, &step.change.address, earlier))).await.transpose()?;
+            Ok(Either::Right(Attempt::new(purpose, machine)))
+        }
+    }
+}
 
 pub(crate) async fn run<I: Borrow<Runnable>>(
     (docker, daemon, project): (&Docker, &Daemon, &Project),
@@ -84,10 +102,9 @@ pub(crate) async fn run<I: Borrow<Runnable>>(
         return ended(docker, address, &attempt, Exit { status, cause: None }).await;
     }
     let (image, configuration) = prepare.await?;
-    let local = process.gpus.filter(|_| attempt.machine.is_none()).map(gpu_request);
-    let mode = Mode::Task(device.or(local.as_ref()));
+    let settings = ProcessSettings::new(app, (name, process))?;
     let ProcessContainer { mut spec, .. } =
-        ProcessContainer::new((project, daemon), app, (name, process, ProcessSettings::new(app, (name, process))?), (mode, None, 1), image.borrow(), &configuration)?;
+        ProcessContainer::new((project, daemon), app, (name, process, settings), (Mode::Task(device), None, 1), image.borrow(), &configuration)?;
     let unique = attempt.name.get_or_insert_with(|| format!("{}.{}", spec.name, Uuid::new_v4().simple())).clone();
     spec.name.clone_from(&unique);
     spec.identity.clone_from(&unique);
@@ -128,7 +145,26 @@ pub(crate) async fn observe(docker: &Docker, step: &mut Step<'_, Address, Deploy
     }
 }
 
-pub(crate) async fn finish_earlier(docker: &Docker, address: &Address, attempt: &Attempt) -> Result<(), DeploymentError> {
+pub(crate) async fn settle_interrupted(docker: &Docker, claim: &Claim, app: Option<&Name>, is_over: bool) -> Result<(), DeploymentError> {
+    let state = claim.state();
+    let of_app = |address: &Address| matches!(address.segments(), [Segment::App(held), Segment::Process(_)] if app.is_none_or(|app| app == held));
+    let open = state.records.iter().filter(|(address, _)| of_app(address)).filter_map(|(address, record)| Some((address, record.open()?, Attempt::latest(record)?)));
+    for (address, request, attempt) in open.filter(|(.., attempt)| attempt.exit != Some(0)) {
+        let Some(container) = &attempt.container else { continue };
+        let held = docker.container(container).await?.and_then(|held| held.state);
+        let settled = match held.as_ref().map(|held| (held.status, Exit::from(held))) {
+            Some((Some(ContainerStateStatusEnum::EXITED), Exit { status: 0, cause: None })) => Attempt { exit: Some(0), ..attempt },
+            Some((Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::RUNNING), _)) if !is_over => continue,
+            _ => attempt.renewed(),
+        };
+        let receipt = serde_json::to_value(settled)?;
+        let settling = claim.record(address, |record| record.intend(request.action, request.work.clone(), receipt));
+        settling.await?;
+    }
+    Ok(())
+}
+
+async fn finish_earlier(docker: &Docker, address: &Address, attempt: &Attempt) -> Result<(), DeploymentError> {
     let Attempt { container: Some(id), exit: None, .. } = attempt else { return Ok(()) };
     docker.container(id).await?.ok_or_else(|| lost(address))?;
     let exit = docker.wait_exit(id, None).await?;
@@ -163,7 +199,7 @@ async fn ended(docker: &Docker, address: &Address, attempt: &Attempt, exit: Exit
 
 fn lost(address: &Address) -> DeploymentError { refused(address, "was started, and its container is gone. Its effects are unknown") }
 
-pub(super) async fn exited((docker, command, name, id): (&Docker, &impl ToString, &str, &str), Exit { status, cause }: Exit) -> DockerError {
+async fn exited((docker, command, name, id): (&Docker, &impl ToString, &str, &str), Exit { status, cause }: Exit) -> DockerError {
     let logs = docker.tail_logs(id, 10, 4096, Duration::from(Ready::within()) / 16).await.unwrap_or_default();
     let stderr = cause.map(|cause| cause.to_string()).into_iter().chain([logs]).filter(|line| !line.is_empty()).join("\n");
     DockerError::Exited { container: name.to_owned(), command: command.to_string(), status, stderr }

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use async_trait::async_trait;
 use aws_sdk_rds::Client;
 use aws_sdk_rds::config::Builder;
@@ -6,19 +8,18 @@ use aws_smithy_types::DateTime;
 use bytesize::GIB;
 use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
+use reqwest::Method;
 use secrecy::ExposeSecret;
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, items, read_error, write_error};
+use zirbana_accounts::aws::{Account, home_region, items, read_error, write_error};
 use zirbana_accounts::aws_sdk::ThrottledAlone;
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, http};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Request, Restore, Role, Server, Source, gibibytes, is_standby, reachable};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Request, Restore, Role, Server, Source, check_engine, is_standby, reachable};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Aws;
-
-const AUTHORITIES: &str = "https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -35,8 +36,9 @@ impl Supplier<Server> for Account {
 
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let client = writer(self, self.location());
-        (request.engine == Engine::Postgres).ok_or_else(|| PROVIDER.refuse(request.engine, Refusal::Unsupported("RDS runs no such engine")))?;
-        let (groups, standby, storage) = (security_groups(request.sources)?, is_standby(request.capacity, PROVIDER)?, gibibytes(PROVIDER, request.capacity.storage_bytes)?);
+        check_engine(&request, PROVIDER)?;
+        let storage = request.capacity.storage_bytes.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
+        let (groups, standby) = (security_groups(request.sources)?, is_standby(request.capacity, PROVIDER)?);
         macro_rules! submit {
             ($call:expr, $operation:literal) => {{
                 let call = $call.db_instance_class(&request.capacity.size).multi_az(standby).publicly_accessible(request.network.is_none()).tags(tag(owner));
@@ -76,7 +78,8 @@ impl Supplier<Server> for Account {
     async fn apply(&self, found: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let call = writer(self, &found.location).modify_db_instance().db_instance_identifier(&found.identity.id).apply_immediately(true);
         let call = match change {
-            Change::Resize(capacity) => call.db_instance_class(&capacity.size).multi_az(is_standby(capacity, PROVIDER)?).set_allocated_storage(gibibytes(PROVIDER, capacity.growth(found))?),
+            Change::Resize(capacity) =>
+                call.db_instance_class(&capacity.size).multi_az(is_standby(capacity, PROVIDER)?).set_allocated_storage(capacity.growth(found).map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?),
             Change::Admit(sources) => call.set_vpc_security_group_ids(Some(security_groups(sources)?)),
         };
         call.send().await.map(|_| None).map_err(write_error("change the RDS instance"))
@@ -84,7 +87,8 @@ impl Supplier<Server> for Account {
 
     async fn delete(&self, found: &Observation<Server>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let call = writer(self, &found.location).delete_db_instance().db_instance_identifier(&found.identity.id);
-        call.final_db_snapshot_identifier(format!("final-{}", request.simple())).send().await.map(|_| None).map_err(write_error("delete the RDS instance"))
+        let copy = (found.observed.role != Role::Replica).then(|| format!("final-{}", request.simple()));
+        call.skip_final_snapshot(copy.is_none()).set_final_db_snapshot_identifier(copy).send().await.map(|_| None).map_err(write_error("delete the RDS instance"))
     }
 }
 
@@ -92,8 +96,10 @@ impl Supplier<Server> for Account {
 impl Access for Account {
     async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError> {
         let endpoint = reachable(server, PROVIDER, private)?;
-        let bundle = http::client()?.get(AUTHORITIES).send().await.and_then(reqwest::Response::error_for_status).map_err(ProviderError::Client)?;
-        Ok(Connection { endpoint, login: None, database: Some("postgres".to_owned()), authority: Some(bundle.text().await.map_err(ProviderError::Client)?) })
+        let trust = http::Client::hosted(PROVIDER, trust_store(self.config().region().map_or("", AsRef::as_ref)))?;
+        let bundle = trust.send(trust.request(Method::GET, ["global", "global-bundle.pem"])?).await?.accepted()?.body;
+        let authority = String::from_utf8(bundle.into()).map_err(ProviderError::sdk(PROVIDER, "decode the RDS certificate authorities"))?;
+        Ok(Connection { endpoint, login: None, database: Some("postgres".to_owned()), authority: Some(authority) })
     }
 
     async fn backups(&self, server: &Observation<Server>) -> Result<Vec<Backup>, ProviderError> {
@@ -110,12 +116,20 @@ impl Access for Account {
     }
 }
 
+fn trust_store(region: &str) -> &'static str {
+    match home_region(region) {
+        "cn-northwest-1" => "https://rds-truststore.s3.cn-north-1.amazonaws.com.cn",
+        "us-gov-west-1" => "https://truststore.pki.us-gov-west-1.rds.amazonaws.com",
+        _ => "https://truststore.pki.rds.amazonaws.com",
+    }
+}
+
 fn writer(account: &Account, location: &Location) -> Client { Client::from_conf(Builder::from(&account.at(location)).retry_classifier(ThrottledAlone).build()) }
 
 fn servers<'scope>(account: &'scope Account, id: Option<&str>) -> Discovery<'scope, Server> {
-    let filters = [("engine", Some("postgres")), ("db-instance-id", id)].into_iter().filter_map(|(name, value)| Some(Filter::builder().name(name).values(value?).build())).collect::<Vec<_>>();
+    let filters = id.map(|id| vec![Filter::builder().name("db-instance-id").values(id).build()]);
     account.discover(move |config| {
-        let rows = Client::new(&config).describe_db_instances().set_filters(Some(filters.clone())).into_paginator().items().send();
+        let rows = Client::new(&config).describe_db_instances().set_filters(filters.clone()).into_paginator().items().send();
         items(rows, "list the RDS instances").map(|native| describe(&native?)).boxed()
     })
 }
@@ -134,7 +148,10 @@ fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
     let is_failed =
         native.db_instance_status().is_some_and(|status| matches!(status, "failed" | "restore-error" | "storage-full") || status.starts_with("incompatible-") || status.starts_with("inaccessible-"));
     let observed = Server {
-        engine: Engine::Postgres,
+        engine: match native.engine().ok_or_else(missing)? {
+            "postgres" => Engine::Postgres,
+            engine => Engine::Other(engine.to_owned()),
+        },
         version: native.engine_version().map(str::to_owned),
         capacity,
         state: native.db_instance_status().map(str::to_owned),
@@ -155,7 +172,7 @@ fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
 
 fn tag(owner: Uuid) -> Tag { Tag::builder().key(Owner::KEY).value(owner.to_string()).build() }
 
-fn security_groups(sources: &std::collections::BTreeSet<Source>) -> Result<Vec<String>, ProviderError> {
+fn security_groups(sources: &BTreeSet<Source>) -> Result<Vec<String>, ProviderError> {
     let of = |source: &Source| match source {
         Source::SecurityGroup(id) => Ok(id.clone()),
         source => Err(PROVIDER.refuse(source, Refusal::Unsupported("RDS admits the members of its security groups"))),

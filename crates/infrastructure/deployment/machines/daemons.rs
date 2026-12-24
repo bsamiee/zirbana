@@ -15,7 +15,7 @@ use zirbana::reference::{Id, Kind, Segment};
 use zirbana_docker::Project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::{self, Check};
-use zirbana_service_manager::{Folders, Manager, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
+use zirbana_service_manager::{Folders, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
 
 use super::bootstrap::engine_path;
 use crate::DeploymentError;
@@ -183,25 +183,21 @@ pub fn resolve_programs(
 
 // --- [MACHINES]
 
-pub(crate) async fn deploy(
-    (connection, home): (&zirbana_ssh::Client, &Path),
+pub(crate) async fn supervise(
+    (machine, home): (Machine, &Path),
     root: &Path,
-    project: &Project,
-    environment: &Name,
-    machine: &Id<{ Kind::Machine }>,
-    (daemons, is_included): (&[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>], &dyn Fn(&Id<{ Kind::Daemon }>) -> bool),
+    (project, environment): (&Project, Option<&Name>),
+    (daemons, is_included): (&[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>], &dyn Fn(&Id<{ Kind::Daemon }>) -> bool),
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
-    let (host, prefix) = (Machine::from(connection.clone()), service_prefix(project));
-    let wanted = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| Daemon { on: (), ..daemon.clone() }).collect();
-    let wanted = located(&host, Manager::Systemd.default_path().as_ref(), wanted, Some(environment), bound).await?;
-    let services = wanted.iter().map(|daemon| service(&prefix, daemon, home, root)).collect::<Vec<_>>();
+    let prefix = service_prefix(project);
+    let services = daemons.iter().map(|daemon| service(&prefix, daemon, home, root)).collect::<Vec<_>>();
     let concerns = |service: &ServiceId| service.name.strip_prefix(&prefix).and_then(|name| Id::parse_name(name).ok()).is_some_and(|daemon| is_included(&daemon));
     let reconciled = async {
-        let manager = manager(host, home);
+        let manager = manager(machine, home);
         manager.recover(&prefix, bound).await?;
         let observed = manager.observe(&prefix, &services).await?;
         manager.apply(&manager.plan(&prefix, &services, &observed)?.of(concerns), bound).await
     };
-    reconciled.await.map_err(|failures| refused(failures, &prefix, Some(environment)))
+    reconciled.await.map_err(|failures| refused(failures, &prefix, environment))
 }

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
-use zirbana_docker::containers::connections::probe_image;
+use zirbana_docker::containers::helpers::IMAGES;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{ContainerSpec, Docker, Host, Label, Namespace, Project};
 use zirbana_docker_tests::{Object, own};
@@ -18,7 +18,7 @@ async fn a_project_is_planned_at_every_moment_of_its_container_restarting() -> R
     let docker = Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?;
     let project = Project::new(Namespace::new("zirbana-docker-restarts"), std::process::id().to_string());
     own(None, &[Object::Labelled(&project.namespace.key(Label::Project), &project.to_string())])?;
-    let image = probe_image()?;
+    let image = IMAGES.curl.clone();
     let network = docker.ensure_network(&project.namespace, project.network()).await?;
     let endpoints = HashMap::from([(project.network().name, EndpointSettings::default())]);
     let body = ContainerCreateBody {

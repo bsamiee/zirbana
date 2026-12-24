@@ -84,7 +84,7 @@ pub trait Kind: Resource {
     fn location(project: &Project, _: &Self::Request<'_>) -> resource::Location { project.location.clone() }
 
     async fn recover(project: &Project, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        Project { location: Self::location(project, request), ..project.clone() }.find(Lookup::Owner(owner)).await
+        Project { location: Self::location(project, request), ..project.clone() }.find(Lookup::Id(&Owner::name(Self::PREFIX, owner))).await
     }
 
     async fn observe(project: &Project, native: Self::Native) -> Result<Observation<Self>, ProviderError>;
@@ -103,8 +103,8 @@ impl<T: Kind> Supplier<T> for Project {
     fn list(&self) -> Discovery<'_, T> { observations(self, None) }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
-        let name = lookup.name(T::PREFIX);
-        match T::Native::path(self, &self.location, &name) {
+        let Lookup::Id(name) = lookup else { return lookup.select(PROVIDER, self.list()).await };
+        match T::Native::path(self, &self.location, name) {
             Ok(path) => match T::Native::read(self, path).await? {
                 Some(native) => T::observe(self, native).await.map(Some),
                 None => Ok(None),
@@ -119,7 +119,7 @@ impl<T: Kind> Supplier<T> for Project {
     fn replay(&self) -> Replay { Replay::Name }
 
     async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (name, location) = (Lookup::Owner(owner).name(T::PREFIX), T::location(self, &request));
+        let (name, location) = (Owner::name(T::PREFIX, owner), T::location(self, &request));
         let path = T::Native::path(self, &location, &name)?;
         let operation = T::body(self, path.place, request, owner).await?.insert(path).submit(self, Uuid::new_v4()).await?;
         Ok(Submission::new(name, operation))
@@ -287,7 +287,7 @@ pub fn resource_path(link: &str) -> &str {
 
 fn observation<T>(name: Option<&str>, identity: (Option<&str>, Option<u64>), location: resource::Location, owner: Option<Owner>, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
     let (name, (id, immutable)) = name.zip(identity.0.zip(identity.1)).ok_or_else(|| ProviderError::incomplete(PROVIDER, name.unwrap_or("a Compute Engine resource")))?;
-    let location = resource::Location { region: region(&location).map(str::to_owned), ..location };
+    let location = resource::Location { region: location.region(PROVIDER).map(str::to_owned), ..location };
     Ok(Observation { name: Some(name.to_owned()), location, ..Observation::new(id, immutable.to_string(), owner, ready, observed) })
 }
 
@@ -313,11 +313,9 @@ pub fn zone_of<'place>(project: &'place Project, location: &'place resource::Loc
     location.zone.as_deref().or(project.location.zone.as_deref()).ok_or_else(|| PROVIDER.refuse(&project.id, "the resource needs a zone"))
 }
 
-fn region_of<'place>(project: &'place Project, location: &'place resource::Location) -> Result<&'place str, ProviderError> {
-    region(location).or_else(|| region(&project.location)).ok_or_else(|| PROVIDER.refuse(&project.id, "the resource needs a region"))
+pub fn region_of<'place>(project: &'place Project, location: &'place resource::Location) -> Result<&'place str, ProviderError> {
+    location.region(PROVIDER).or_else(|| project.location.region(PROVIDER)).ok_or_else(|| PROVIDER.refuse(&project.id, "the resource needs a region"))
 }
-
-fn region(location: &resource::Location) -> Option<&str> { location.region.as_deref().or_else(|| location.zone.as_deref()?.rsplit_once('-').map(|(region, _)| region)) }
 
 #[must_use]
 pub fn last(link: Option<&str>) -> Option<String> { link?.rsplit('/').next().filter(|name| !name.is_empty()).map(str::to_owned) }

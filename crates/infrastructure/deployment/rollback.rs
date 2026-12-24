@@ -17,7 +17,7 @@ use crate::accounts::requirements::Scope;
 use crate::application::task::{Attempt, Purpose};
 use crate::host::{Host, Run};
 use crate::operator::Operator;
-use crate::plan::Proposal;
+use crate::plan::{Apps, Proposal};
 use crate::release::{Contents, Running, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, Promotion};
@@ -31,7 +31,7 @@ pub struct Rollback {
     backend: Name,
     pub(crate) environment: Name,
     release: Option<Revision>,
-    basis: Fingerprint,
+    basis: BTreeMap<Address, Fingerprint>,
     apps: BTreeMap<Name, Restored>,
     #[serde(skip)]
     plan: Option<Box<Plan>>,
@@ -53,16 +53,19 @@ impl Rollback {
 
     pub async fn restore(self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
         let state = run.bounded(async || recorded(run, document, &self.environment, host).await).await?;
-        let is_current = self.backend == document.backend && state.basis()? == self.basis;
-        is_current.ok_or_else(|| RestoreError::Changed(self.environment.clone()))?;
+        let changed = || RestoreError::Changed(self.environment.clone());
+        let is_based = |basis: &BTreeMap<Address, Fingerprint>| basis.iter().all(|(address, held)| self.basis.get(address).is_none_or(|planned| planned == held));
+        let selected = selected(&state, self.release, &self.apps)?;
+        (self.backend == document.backend && state.parts(&scope(&selected))? == self.basis).ok_or_else(changed)?;
         let chosen = self.apps.iter().filter_map(|(name, app)| Some((name.clone(), app.to?))).collect();
         let (document, contents) = declared(document, &self.environment, &state, &chosen)?;
         let source = self.release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
-        let proposal = Proposal::restoring(run, &document, &self.environment, host, &contents).await?;
+        let proposal = Proposal::restoring(run, &document, &self.environment, host, (&contents, &selected)).await?;
+        proposal.basis().is_none_or(is_based).ok_or_else(changed)?;
         if proposal.report().partial() {
             Err(DeploymentError::PartialPlan(Box::new(proposal.into_report())))
         } else {
-            Box::pin(proposal.apply(run, Some(Promotion { source, expected: Some(self.basis) }))).await
+            Box::pin(proposal.apply(run, Some(Promotion { source, expected: None }))).await
         }
     }
 }
@@ -111,17 +114,18 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let state = run.bounded(async || recorded(run, document, environment, host).await).await?;
     let (release, chosen) = chosen(&state, requested)?;
     let (restored, contents) = declared(document, environment, &state, &chosen)?;
-    let proposal = Proposal::restoring(run, &restored, environment, host, &contents).await?;
-    let changed = contents.iter().find_map(|(app, (contents, _))| {
-        let id = Address::from(Segment::App(app.clone()));
-        let current = proposal.report().schemas().iter().filter(|schema| id.contains(&schema.owner)).collect::<Vec<_>>();
-        contents.schemas.iter().find(|schema| !current.contains(schema)).or_else(|| current.into_iter().find(|schema| !contents.schemas.contains(schema))).map(|schema| schema.owner.clone())
-    });
-    changed.map_or(Ok(()), |owner| Err(RestoreError::Schema(Box::new(owner))))?;
     let standing = state.records.iter().filter_map(|(address, record)| if let [Segment::App(app), Segment::Release] = address.segments() { Some((app.clone(), record.basis()?)) } else { None });
     let standing = standing.collect::<BTreeMap<_, _>>();
     let apps = standing.keys().chain(chosen.keys()).map(|app| (app.clone(), Restored { from: standing.get(app).copied(), to: chosen.get(app).copied() })).collect();
-    Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, basis: state.basis()?, apps, plan: Some(Box::new(proposal.into_report())) })
+    let selected = selected(&state, release, &apps)?;
+    let proposal = Proposal::restoring(run, &restored, environment, host, (&contents, &selected)).await?;
+    let moved = contents.iter().map(|(app, (earlier, _))| (Address::from(Segment::App(app.clone())), earlier)).filter(|(id, _)| scope(&selected).writes(id));
+    let changed = moved.into_iter().find_map(|(id, earlier)| {
+        let current = proposal.report().schemas().iter().filter(|schema| id.contains(&schema.owner)).collect::<Vec<_>>();
+        earlier.schemas.iter().find(|schema| !current.contains(schema)).or_else(|| current.into_iter().find(|schema| !earlier.schemas.contains(schema))).map(|schema| schema.owner.clone())
+    });
+    changed.map_or(Ok(()), |owner| Err(RestoreError::Schema(Box::new(owner))))?;
+    Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, basis: state.parts(&scope(&selected))?, apps, plan: Some(Box::new(proposal.into_report())) })
 }
 
 async fn recorded(run: &Run, document: &Document, environment: &Name, host: &Host) -> Result<Snapshot, DeploymentError> {
@@ -146,6 +150,17 @@ fn chosen(state: &Snapshot, requested: Option<Uuid>) -> Result<(Option<Revision>
         }
     }
 }
+
+fn selected(state: &Snapshot, release: Option<Revision>, apps: &BTreeMap<Name, Restored>) -> Result<Apps, DeploymentError> {
+    let is_open = |app: &Name| state.record(&Address::from(Segment::App(app.clone())).child(Segment::Release)).is_some_and(|record| record.open().is_some());
+    let moved = apps.iter().filter(|(app, Restored { from, to })| from != to || release.is_some() && is_open(app)).collect::<Vec<_>>();
+    if moved.iter().any(|(_, app)| app.to.is_none()) {
+        return Ok(Apps::new());
+    }
+    Ok(moved.into_iter().map(|(app, _)| Id::try_from(app.clone())).collect::<Result<_, _>>()?)
+}
+
+fn scope(selected: &Apps) -> zirbana_state::Scope { if selected.is_empty() { zirbana_state::Scope::everything() } else { zirbana_state::Scope::write(selected) } }
 
 fn requests(state: &Snapshot) -> impl Iterator<Item = (&Name, &Request<Address>)> {
     let standing = state.records.iter().filter_map(|(address, record)| if let [Segment::App(app), Segment::Release] = address.segments() { Some((app, record.standing.as_ref()?)) } else { None });

@@ -76,7 +76,7 @@ async fn a_tag_and_its_digest_read_the_published_platforms(
         variants.sort_unstable_by(|one, other| one.1.cmp(&other.1));
         assert_eq!(variants.iter().map(|(platform, manifest, config)| (platform.as_str(), manifest.as_str(), config.as_str())).collect::<Vec<_>>(), published, "{request}");
     }
-    assert_eq!(timeout(DEADLINE, registry.digest(&reference)).await??.as_ref(), digest, "root digest of {written}");
+    assert_eq!(timeout(DEADLINE, registry.resolve(&reference)).await??.0.digest.as_ref(), digest, "root digest of {written}");
     Ok(())
 }
 

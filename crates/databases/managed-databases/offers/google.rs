@@ -30,7 +30,7 @@ impl Catalog for Project {
             let warnings = iter::once(missing.to_owned()).chain(unplaced).chain(flags.as_ref().err().map(ToString::to_string)).collect();
             let parameters = flags.into_iter().flat_map(|flags| flags.items).filter_map(parameter).collect::<BTreeMap<_, _>>();
             Offer {
-                engine: terms.engine,
+                engine: terms.engine.clone(),
                 versions: parameters.values().flat_map(|parameter| parameter.versions.iter().cloned()).collect(),
                 memory_bytes: u64::try_from(tier.ram).ok().filter(|bytes| *bytes > 0),
                 parameters,

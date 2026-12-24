@@ -12,7 +12,6 @@ use axum::http::StatusCode;
 use axum::http::header::{CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use axum::response::IntoResponse;
 use axum::routing::{any, get};
-use hmac_sha256::Hash;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{ConfigBuilder, Descriptor, ImageIndex, MediaType, Platform};
 use tokio::net::TcpListener;
@@ -38,7 +37,7 @@ async fn write(State(manifests): State<Arc<Manifests>>, Path((_, id)): Path<(Str
     if id == "shared" && manifests.is_claimed.swap(true, Ordering::Relaxed) {
         sleep(Duration::from_millis(600)).await;
     }
-    let (location, digest) = (format!("/v2/apps/manifests/{id}"), sha256(Hash::hash(&bytes)).to_string());
+    let (location, digest) = (format!("/v2/apps/manifests/{id}"), sha256(&bytes).to_string());
     manifests.held.lock().unwrap_or_else(PoisonError::into_inner).extend([(id, bytes.clone()), (digest, bytes)]);
     (StatusCode::CREATED, [(LOCATION, location)])
 }
@@ -100,7 +99,7 @@ async fn an_exported_image_keeps_its_digest_beside_what_refers_to_it() -> Result
         if path.as_os_str() == "index.json" {
             let mut index = serde_path_to_error::deserialize::<_, ImageIndex>(&mut serde_json::Deserializer::from_slice(&bytes))?;
             let mut listed = index.manifests().clone();
-            let mut statement = Descriptor::new(MediaType::ImageManifest, 2, sha256(Hash::hash(b"{}")));
+            let mut statement = Descriptor::new(MediaType::ImageManifest, 2, sha256(b"{}"));
             statement.set_annotations(Some(HashMap::from([("io.containerd.manifest.subject".to_owned(), image.digest().to_string())])));
             listed.push(statement);
             index.set_manifests(listed);

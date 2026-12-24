@@ -14,7 +14,7 @@ use zirbana_accounts::azure::{COMPUTE_API, NetworkInterface, Reference, Resource
 use zirbana_accounts::rest::Kind;
 use zirbana_accounts::{Discovery, Observation, Operation, ProviderError, Refusal, Submission, Supplier};
 
-use super::{NETWORKS, PROVIDER, SUBNETS, attached, detach, edit, observed, parent, sibling, tagged};
+use super::{NETWORKS, PROVIDER, SUBNETS, attached, detach, edit, observed, parent, sibling};
 use crate::networks::{named, part_name};
 use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing};
 
@@ -67,7 +67,7 @@ impl Kind<Subscription> for RouteTable {
 
     fn id(account: &Subscription, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling(account, TABLES, owner).map(Some) }
 
-    async fn observe(_: &Subscription, id: String, native: Native<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> {
         let Table { provisioning_state, resource_guid, routes, subnets } = native.decode()?;
         let subnets = subnets.iter().filter_map(|subnet| attached(Some(subnet))).collect::<BTreeSet<_>>();
         let route = |route: Native<TableRoute>| {
@@ -82,11 +82,11 @@ impl Kind<Subscription> for RouteTable {
         };
         let network = subnets.first().map(|subnet| parent(subnet, NETWORKS.name, "subnets")).transpose()?.unwrap_or_default();
         let table = Self { network, subnets, routes: routes.into_iter().filter_map(route).collect(), inherited: BTreeSet::new() };
-        observed(native, &id, resource_guid, provisioning_state.as_ref(), table)
+        observed(native, resource_guid, provisioning_state.as_ref(), table)
     }
 
     async fn create(account: &Subscription, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        account.put::<Self>(&named(owner), owner, tagged(account, owner, &json!({ "routes": rows(&wanted, owner)? }))?).await
+        account.put::<Self>(&named(owner), owner, json!({ "properties": { "routes": rows(&wanted, owner)? } })).await
     }
 
     async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &Routing<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {

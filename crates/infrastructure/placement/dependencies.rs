@@ -53,7 +53,7 @@ pub struct Dependencies {
 impl Dependencies {
     pub(crate) fn new<'app, M, P: ServicePlacement>(apps: impl IntoIterator<Item = &'app App> + Clone, resources: &Resources<M, P>) -> Self {
         let Resources { containers, daemons, instances } = resources;
-        let declared = instances.iter().filter(|instance| instance.declared().is_some()).map(Instance::address).collect_vec();
+        let declared = instances.iter().filter(|instance| instance.declared.is_some()).map(Instance::address).collect_vec();
         let stored = instances.iter().filter(|instance| instance.category != ServiceKind::Cache).flat_map(|instance| &instance.shares);
         let stored = stored.flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner])).cloned();
 

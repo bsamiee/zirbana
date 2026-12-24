@@ -57,15 +57,15 @@ impl<'project> Operator<'project> {
     pub(crate) async fn store(&self) -> Result<ClaimStore, DeploymentError> {
         match self.environment {
             Some(_) => ClaimStore::declared(self.document, self.host, &self.held).await,
-            None => Ok(ClaimStore::checkout(self.host, &self.project, self.document)),
+            None => Ok(ClaimStore::checkout(&self.host.home, &self.project.name).renaming(self.document)),
         }
     }
 
     pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { Ok(self.store().await?.read(&self.name()).await?) }
 
-    pub(crate) async fn claimed<T>(&self, run: &Run, command: impl Display, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    pub(crate) async fn claimed<T>(&self, run: &Run, (scope, command): (zirbana_state::Scope, impl Display), work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let store = run.bounded(async || self.store().await).await?;
-        let claim = store.open(&self.name(), zirbana_state::Scope::everything(), &self.host.claimant(command)).await?;
+        let claim = store.open(&self.name(), scope, &self.host.claimant(command)).await?;
         let outcome = run.bounded(async || work(&claim).await).await;
         released(claim, outcome).await
     }

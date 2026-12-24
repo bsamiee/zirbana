@@ -6,7 +6,7 @@ use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Endpoint, Project};
+use zirbana_accounts::incus::{Endpoint, Project, Row};
 use zirbana_accounts::rest::Kind;
 use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission, Supplier};
 
@@ -48,13 +48,13 @@ impl Kind<Project> for Image {
     const ENDPOINT: Endpoint = Endpoint { names: &["images"], query: &[] };
     const REPLAY: Replay = Replay::Mark;
 
-    async fn observe(_: &Project, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Project, Row { native, .. }: Row) -> Result<Observation<Self>, ProviderError> {
         let image = PROVIDER.decode::<LocalImage>(native)?;
         let properties = image.properties.unwrap_or_default();
         let owner = Owner::among(properties.iter().map(|(key, value)| (key.as_str(), value.as_str())));
         let name = image.aliases.into_iter().flatten().next().map(|alias| alias.name).or_else(|| properties.get("description").cloned());
         let observed = Self { architecture: image.architecture.as_deref().map(architecture), minimum_disk_bytes: None, created_at: image.created_at };
-        Ok(Some(Observation { name, ..Observation::new(&image.fingerprint, &image.fingerprint, owner, true, observed) }))
+        Ok(Observation { name, ..Observation::new(&image.fingerprint, &image.fingerprint, owner, true, observed) })
     }
 
     async fn create(project: &Project, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -76,7 +76,7 @@ pub async fn capture_snapshot(project: &Project, snapshot: &Observation<Instance
 }
 
 async fn publish(project: &Project, kind: &str, name: &str, owner: Uuid) -> Result<Submission, ProviderError> {
-    let alias = Lookup::Owner(owner).name("image");
+    let alias = Owner::name("image", owner);
     let body = json!({ "source": { "type": kind, "name": name }, "aliases": [{ "name": alias }], "properties": { (Owner::KEY): owner } });
     project.client.submit(Method::POST, &["images"], None, Some(body)).await.map(|operation| Submission { id: None, operation })
 }

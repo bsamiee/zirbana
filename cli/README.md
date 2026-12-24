@@ -27,7 +27,7 @@ Use `daemon status` to read process state and `daemon restart` to request a rest
 
 To deploy a reviewed release from a second checkout, use the same engine release, evaluated definition, schema files and state store. Development builds (`0.0.0`) require identical engine bytes. Share state across machines through a [store](../docs/design/definition.md#05-stores) of its own, and set `ZIRBANA_ROOT_KEY` to an identity from `age-keygen -pq`. Supply credentials on each runner. Claims left by a stopped runner expire a minute after their last renewal. `state unlock production app:shop` ends those on one app at once, and `state unlock production` ends all of them.
 
-Runs for different apps of one environment can proceed at the same time. A run that needs an address another one holds stops with status 75 and names the address and its holder. `apply` without apps needs the whole environment. `state inspect` lists the holders, and each release with the apps it covers.
+Runs for different apps of one environment can proceed at the same time. A run that needs an address another one holds stops with status 75 and names the address and its holder. `rollback` claims the apps it moves and `destroy` what it removes. `apply` without apps needs the whole environment. `state inspect` lists the holders, and each release with the apps it covers.
 
 ```sh
 zirbana plan production --out release.json

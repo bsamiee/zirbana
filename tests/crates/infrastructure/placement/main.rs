@@ -107,7 +107,7 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
         .iter()
         .map(|instance| {
             let owners = instance.shares.iter().map(|share| share.owner.to_string()).sorted_unstable().collect::<Vec<_>>();
-            (instance.declared().map(|id| id.name().as_ref()), owners)
+            (instance.declared.as_ref().map(|id| id.name().as_ref()), owners)
         })
         .sorted_unstable()
         .collect::<Vec<_>>();
@@ -122,7 +122,7 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
                 binding.map(|target| {
                     let owner = app.address(key).map_or_default(|address| address.to_string());
                     match target {
-                        Binding::Service(service) => Ok((owner, service.share.owner.to_string(), service.instance.declared().map(|id| id.name().as_ref()))),
+                        Binding::Service(service) => Ok((owner, service.share.owner.to_string(), service.instance.declared.as_ref().map(|id| id.name().as_ref()))),
                         Binding::Process(target_process) => Err((owner, target_process)),
                     }
                 })

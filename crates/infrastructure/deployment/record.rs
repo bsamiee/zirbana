@@ -28,6 +28,7 @@ use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::record::Record as Requests;
 
 use crate::RecordError;
+use crate::development::checkouts::Checkout;
 use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -57,26 +58,29 @@ pub struct Deployed {
     pub record: Record,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared: Option<Box<Environment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<Checkout>,
 }
 
 impl Deployed {
     pub(crate) fn split(self) -> BTreeMap<Address, Self> {
-        let Self { hosts, volumes, record, declared } = self;
+        let Self { hosts, volumes, record, declared, checkout } = self;
         let hosts = hosts.into_iter().map(|(name, held)| (Segment::Machine(name.clone()).into(), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
         let volumes = volumes.into_iter().map(|(name, held)| (record.address(&name), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() })).collect::<Vec<_>>();
         let instances = record.instances.into_iter().map(|(name, held)| (held.address(&name), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
-        let environment = Self { declared, ..Self::default() };
+        let environment = Self { declared, checkout, ..Self::default() };
         hosts.chain(volumes).chain(instances).chain([(Segment::Release.into(), environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
             parts.entry(target).or_insert_with(Self::default).join(part);
             parts
         })
     }
 
-    pub(crate) fn join(&mut self, Self { hosts, volumes, record, declared }: Self) {
+    pub(crate) fn join(&mut self, Self { hosts, volumes, record, declared, checkout }: Self) {
         self.hosts.extend(hosts);
         self.volumes.extend(volumes);
         self.record.instances.extend(record.instances);
         self.declared = declared.or_else(|| self.declared.take());
+        self.checkout = checkout.or_else(|| self.checkout.take());
     }
 
     pub(crate) fn declaration(&self, records: &BTreeMap<Address, Requests<Address>>, current: &Environment) -> Environment {
@@ -140,7 +144,7 @@ impl Record {
         let refused = placed.iter().filter_map(|&(instance, requested)| {
             let (name, held) = (instance.name(), stored.get(instance.name()).copied());
             let changed = held
-                .filter(|held| (held.category, held.engine, held.declared.as_ref()) != (instance.category, requested, instance.declared()))
+                .filter(|held| (held.category, held.engine, held.declared.as_ref()) != (instance.category, requested, instance.declared.as_ref()))
                 .map(|Ownership { category, engine, declared, .. }| format!("{name} already belongs to a {} {engine} instance of {category}", if declared.is_some() { "declared" } else { "derived" }));
             let claimed = instance.shares.iter().flat_map(|share| {
                 let (native_name, owner) = (&share.native_name, &share.owner);
@@ -155,7 +159,7 @@ impl Record {
         accepted.for_each(|(instance, engine)| {
             let held = &mut self.instances.entry(instance.name().clone()).or_default().ownership;
             let earlier = held.take_if(|held| is_durable(held.category, held.engine));
-            let ownership = held.insert(earlier.unwrap_or_else(|| Box::new(Ownership { category: instance.category, engine, declared: instance.declared().cloned(), shares: BTreeMap::new() })));
+            let ownership = held.insert(earlier.unwrap_or_else(|| Box::new(Ownership { category: instance.category, engine, declared: instance.declared.clone(), shares: BTreeMap::new() })));
             ownership.shares.extend(instance.shares.iter().map(|share| (share.native_name.clone(), share.owner.clone())));
         });
         (self, refused)

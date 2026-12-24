@@ -157,7 +157,7 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
         None => coverage,
     };
     let storage = run.bounded(async || storage(&operator, named).await).await?;
-    Box::pin(operator.claimed(run, format_args!("backup create {environment}"), async |claim| {
+    Box::pin(operator.claimed(run, (zirbana_state::Scope::everything(), format_args!("backup create {environment}")), async |claim| {
         Box::pin(saved(requested, &storage, named.backup.as_ref().and_then(|backups| backups.schedule), run.parallel, async |database| {
             let owner = owners.get(database).cloned().ok_or_else(|| unmanaged(database))?;
             Box::pin(recorded(run, &operator, &storage, (database, owner), claim)).await

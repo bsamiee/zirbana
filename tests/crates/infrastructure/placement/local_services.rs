@@ -14,7 +14,7 @@ use zirbana::reference::{Address, Id};
 use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Os, Resources, resolved};
-use zirbana_placement::services::{BucketPolicy, DeliveryMode, Instance, InstanceIdentity, MessageBinding, NativeNames, Share, ShareKind, resource_name};
+use zirbana_placement::services::{BucketPolicy, DeliveryMode, Instance, MessageBinding, NativeNames, Share, ShareKind, resource_name};
 use zirbana_project_tests::{assert_refused, checked, decode};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -51,7 +51,7 @@ fn sorted(mut instances: Vec<Instance>) -> Vec<Instance> {
 }
 
 fn instance(name: &str, category: ServiceKind, placed: ServiceEngine, shares: Vec<Share>) -> Result<Instance, InvalidValue> {
-    Ok(Instance { identity: InstanceIdentity::Derived(Name::try_new(name)?), category, placed, shares })
+    Ok(Instance { name: Name::try_new(name)?, declared: None, category, placed, shares })
 }
 
 fn postgres(name: &str, share: Share) -> Result<Instance, InvalidValue> { instance(name, ServiceKind::RelationalDatabase, ServiceEngine::Postgres, vec![share]) }

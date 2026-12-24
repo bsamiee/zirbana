@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::errors::ProviderError;
-use crate::http::{self, path_of, stated};
+use crate::http::{self, stated};
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Owner};
 use crate::rest::{Kind, Rest};
@@ -144,17 +144,14 @@ impl Team {
 
     pub fn region(&self) -> Result<&str, ProviderError> { self.location.region.as_deref().ok_or_else(|| PROVIDER.refuse("a DigitalOcean resource", "creating it needs a region")) }
 
-    pub fn path<T: Kind<Self>>(id: &str) -> Result<Vec<&str>, ProviderError> { T::ENDPOINT.of(id) }
-
     pub async fn post<T: Kind<Self>>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
         let Answer { links, item } = self.client.write(Method::POST, path.iter().copied(), &stated(body)).await?;
-        let made = T::observe(self, String::new(), item).await.and_then(|made| made.ok_or_else(|| ProviderError::incomplete(PROVIDER, "the created resource")));
-        Ok(Submission::new(made.map_err(ProviderError::unconfirmed)?.identity.id, links.actions.into_iter().next().map(Operation::from)))
+        let made = T::observe(self, item).await.map_err(ProviderError::unconfirmed)?;
+        Ok(Submission::new(made.identity.id, links.actions.into_iter().next().map(Operation::from)))
     }
 
     pub async fn act<T: Kind<Self>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
-        let path = Self::path::<T>(id)?.into_iter().chain(["actions"]);
-        self.client.write::<Answer<Action>>(Method::POST, path, &stated(body)).await.map(|started| started.item.into())
+        self.client.write::<Answer<Action>>(Method::POST, T::ENDPOINT.at(id).into_iter().chain(["actions"]), &stated(body)).await.map(|started| started.item.into())
     }
 }
 
@@ -169,13 +166,14 @@ impl Scope for Team {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Endpoint {
-    pub names: fn(&str) -> &'static [&'static str],
+    pub collection: fn(&str) -> &'static str,
     pub listings: &'static [(&'static str, &'static [(&'static str, &'static str)])],
     pub tagged_as: Option<&'static str>,
 }
 
 impl Endpoint {
-    fn of(self, id: &str) -> Result<Vec<&str>, ProviderError> { path_of(PROVIDER, (self.names)(id), id) }
+    #[must_use]
+    pub fn at(self, id: &str) -> [&str; 2] { [(self.collection)(id), id] }
 }
 
 #[async_trait]
@@ -183,19 +181,19 @@ impl Rest for Team {
     type Endpoint = Endpoint;
     type Native = Value;
 
-    fn rows(&self, endpoint: Endpoint) -> BoxStream<'_, Result<(String, Value), ProviderError>> {
+    fn rows(&self, endpoint: Endpoint) -> BoxStream<'_, Result<Value, ProviderError>> {
         let listed = endpoint.listings.iter().map(|(collection, query)| self.client.rows([*collection], query.iter().copied()));
-        stream::iter(listed).flatten().map_ok(|native| (String::new(), native)).boxed()
+        stream::iter(listed).flatten().boxed()
     }
 
-    async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Value>, ProviderError> { Ok(self.client.find::<Answer<Value>>(endpoint.of(id)?).await?.map(|answer| answer.item)) }
+    async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Value>, ProviderError> { Ok(self.client.find::<Answer<Value>>(endpoint.at(id)).await?.map(|answer| answer.item)) }
 
     async fn tag(&self, endpoint: Endpoint, id: &str, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.unmarkable(id))?;
         self.client.tag(&owner_tag(owner), kind, [id]).await.map(|()| None)
     }
 
-    async fn erase(&self, endpoint: Endpoint, id: &str, _: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(endpoint.of(id)?).await.map(|()| None) }
+    async fn erase(&self, endpoint: Endpoint, id: &str, _: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(endpoint.at(id)).await.map(|()| None) }
 
     async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }

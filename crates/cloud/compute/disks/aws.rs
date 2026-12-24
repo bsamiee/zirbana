@@ -11,7 +11,7 @@ use zirbana_accounts::aws::{Account, items, write_error};
 use zirbana_accounts::ec2::{Kind, observation, owner_tags};
 use zirbana_accounts::{Discovery, Location, Observation, ProviderError, Refusal, Replay};
 
-use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, gibibytes};
+use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes};
 use crate::machines::aws::{PROVIDER, TOKEN, performance, zone};
 
 // --- [DISKS] ---------------------------------------------------------------------------
@@ -32,7 +32,7 @@ impl Kind for Disk {
             .create_volume()
             .set_availability_zone(zone)
             .set_availability_zone_id(zone_id)
-            .size(gibibytes(PROVIDER, request.bytes)?)
+            .size(PROVIDER.gibibytes(request.bytes)?)
             .volume_type(kind)
             .set_iops(iops)
             .set_throughput(throughput)
@@ -46,7 +46,7 @@ impl Kind for Disk {
     async fn apply(_: &Account, client: &Client, found: &Observation<Self>, change: &Change<'_>) -> Result<(), ProviderError> {
         let id = &found.identity.id;
         match change {
-            Change::Grow(bytes) => client.modify_volume().volume_id(id).size(gibibytes(PROVIDER, *bytes)?).send().await.map(drop).map_err(write_error("grow the EBS volume")),
+            Change::Grow(bytes) => client.modify_volume().volume_id(id).size(PROVIDER.gibibytes(*bytes)?).send().await.map(drop).map_err(write_error("grow the EBS volume")),
             Change::Attach(place) => {
                 let instance = &place.machine.identity.id;
                 let letters = place.machine.observed.disks.iter().filter_map(|held| held.interface.as_deref()?.chars().next_back()).collect::<Vec<_>>();

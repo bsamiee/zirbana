@@ -24,7 +24,6 @@ use zirbana_service_manager::supervision::{Restart, Scope, Stop};
 use zirbana_service_manager::{Manager, Service, ServiceId};
 
 use crate::DeploymentError;
-use crate::development::cleanup::collect_if_due;
 use crate::host::SYSTEM;
 use crate::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use crate::machines::daemons::{manager, service_name};
@@ -32,6 +31,18 @@ use crate::machines::daemons::{manager, service_name};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const SOCKET: &str = "sock/docker.sock";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub(crate) struct Needed {
+    pub needs_tools: bool,
+    pub change: Option<Change>,
+}
+
+impl Needed {
+    pub(crate) fn is_changing(&self) -> bool { self.needs_tools || self.change.as_ref().is_some_and(|change| !matches!(change, Change::Unchanged)) }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -161,53 +172,49 @@ async fn provisioned(settings: &zirbana::machine::Docker, held: Option<&Instance
     Ok(Configuration { provision: provision(installer), ..configuration(settings) })
 }
 
-pub(crate) async fn needed(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Option<Change>, DeploymentError> {
-    let home = EngineHome::User(&client.home);
-    match SYSTEM {
-        Os::Macos if endpoint(home)?.is_none() => {
-            let canonical = fs_err::tokio::canonicalize(&client.home).await?;
-            let lima = lima(EngineHome::User(&canonical), &client.path)?;
-            let change = match lima.instance(LIMA_INSTANCE).await? {
-                None => Change::Create,
-                Some(held) => provisioned(&document.local.docker, Some(&held)).await?.change(LIMA_INSTANCE, Some(&held))?,
-            };
-            let change = (needs || change.keeps_running()).then_some(change);
-            change.is_some().then(|| lima.require_socket_room(LIMA_INSTANCE)).transpose()?;
-            Ok(change)
-        }
-        Os::Linux | Os::Macos => Ok(None),
-    }
-}
-
-pub(crate) async fn converge(document: &Document, client: &crate::host::Host, needs: bool, bound: NonZero<usize>) -> Result<(Option<Change>, Vec<String>), DeploymentError> {
-    collect_if_due(&client.home).await;
+pub(crate) async fn needed(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Needed, DeploymentError> {
     let home = EngineHome::User(&client.home);
     if SYSTEM == Os::Linux || endpoint(home)?.is_some() {
-        return Ok((None, Vec::new()));
+        return Ok(Needed::default());
+    }
+    let canonical = fs_err::tokio::canonicalize(&client.home).await?;
+    let lima = lima(EngineHome::User(&canonical), &client.path)?;
+    let change = match lima.instance(LIMA_INSTANCE).await {
+        Err(LimaError::NotInstalled { .. }) => None,
+        found => Some(match found? {
+            None => Change::Create,
+            Some(held) => provisioned(&document.local.docker, Some(&held)).await?.change(LIMA_INSTANCE, Some(&held))?,
+        }),
+    };
+    let needs_tools = needs && !fs_err::tokio::try_exists(home.path(Location::Limactl)).await?;
+    let change = change.filter(|change| needs || change.keeps_running());
+    (needs_tools || change.is_some()).then(|| lima.require_socket_room(LIMA_INSTANCE)).transpose()?;
+    Ok(Needed { needs_tools, change })
+}
+
+pub(crate) async fn converge(document: &Document, client: &crate::host::Host, needs: bool, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let home = EngineHome::User(&client.home);
+    if SYSTEM == Os::Linux || endpoint(home)?.is_some() {
+        return Ok(());
     }
     let _starting = Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive).await?;
     let services = manager(Machine::Local, &client.home);
     services.recover(&service_name("lima"), bound).await?;
-    let (http, release) = (reqwest::Client::new(), home.path(Location::LimaRelease));
-    let change = match needed(document, client, needs).await {
-        Err(DeploymentError::Lima(LimaError::NotInstalled { .. })) => {
-            Lima::install(&http, &release).await?;
-            needed(document, client, needs).await?
-        }
-        change => change?,
-    };
-    let restarted = restarted(home, change.as_ref()).await?;
-    if let Some(change) = change.as_ref().filter(|change| !matches!(change, Change::Unchanged)) {
+    let found = needed(document, client, needs).await?;
+    if found.is_changing() {
         services.apply(&agent(client, None).await?, bound).await?;
-        Lima::install(&http, &release).await?;
+        Lima::install(&reqwest::Client::new(), &home.path(Location::LimaRelease)).await?;
+    }
+    let change = if found.needs_tools { needed(document, client, needs).await?.change } else { found.change };
+    if let Some(change) = change.filter(|change| !matches!(change, Change::Unchanged)) {
         let configuration = match change {
             Change::Create => provisioned(&document.local.docker, None).await?,
             _ => configuration(&document.local.docker),
         };
         let canonical = fs_err::tokio::canonicalize(&client.home).await?;
-        lima(EngineHome::User(&canonical), &client.path)?.apply(LIMA_INSTANCE, &configuration, change).await?;
+        lima(EngineHome::User(&canonical), &client.path)?.apply(LIMA_INSTANCE, &configuration, &change).await?;
     }
-    Ok((change, restarted))
+    Ok(services.apply(&agent(client, document.local.docker.start).await?, bound).await?)
 }
 
 pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> Result<Vec<String>, DockerError> {

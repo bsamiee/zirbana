@@ -1,7 +1,7 @@
 use jiff::Timestamp;
 use oci_spec::image::Arch;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Observation, Provider, Resource, Standing};
+use zirbana_accounts::{Fixed, Observation, Provider, Resource, Standing};
 
 use crate::machines::Machine;
 
@@ -29,7 +29,7 @@ pub struct Image {
 
 impl Resource for Image {
     type Request<'input> = &'input Observation<Machine>;
-    type Change<'input> = !;
+    type Change<'input> = Fixed;
 
-    fn compare(_: &Observation<Self>, _: &!, _: Provider) -> Standing { Standing::Settled }
+    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider) -> Standing { Standing::Settled }
 }

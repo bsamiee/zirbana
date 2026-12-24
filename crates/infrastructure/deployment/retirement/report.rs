@@ -42,6 +42,7 @@ pub struct Asset {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Removal {
     pub asset: Asset,
+    pub owner: Option<Address>,
     pub stage: Stage,
     pub activity: Option<ContainerStateStatusEnum>,
     pub dependencies: BTreeSet<String>,

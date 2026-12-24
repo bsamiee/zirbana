@@ -11,8 +11,8 @@ use zirbana_accounts::google::Project;
 use zirbana_accounts::{Observation, Operation, Provider, ProviderError};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
+use crate::disks::check_exclusive;
 use crate::disks::google::performance;
-use crate::disks::{check_exclusive, gibibytes};
 use crate::hardware::Hardware;
 use crate::offers;
 
@@ -52,7 +52,7 @@ impl Kind for Machine {
         let boot = AttachedDiskInitializeParams::new()
             .set_source_image(&launch.image)
             .set_labels(marks(owner))
-            .set_or_clear_disk_size_gb(request.boot.bytes.map(|bytes| gibibytes::<i64>(PROVIDER, bytes)).transpose()?)
+            .set_or_clear_disk_size_gb(request.boot.bytes.map(|bytes| PROVIDER.gibibytes::<i64>(bytes)).transpose()?)
             .set_or_clear_disk_type(kind)
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput);

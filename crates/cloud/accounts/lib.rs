@@ -1,4 +1,4 @@
-#![feature(once_cell_try)]
+#![feature(once_cell_try, type_changing_struct_update)]
 #![cfg_attr(feature = "google-compute", feature(macro_metavar_expr_concat))]
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -33,8 +33,10 @@ mod provider;
 mod resource;
 pub mod rest;
 mod supplier;
+mod survey;
 
 pub use errors::{Call, ProviderError, Refusal};
 pub use provider::{Operation, Progress, Provider, Replay, Submission};
 pub use resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, is_same};
-pub use supplier::{Resource, Scope, Standing, Supplier};
+pub use supplier::{Fixed, Resource, Scope, Standing, Supplier};
+pub use survey::{Declaration, Holder, Records, Survey, Surveyed};

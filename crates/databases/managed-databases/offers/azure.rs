@@ -37,7 +37,7 @@ impl Catalog for Subscription {
         let (prices, unpriced) = listing.quote(size, |_| true);
         let restrictions = rows.iter().filter_map(|(location, ..)| location.restriction(region)).unique();
         Ok(Some(Offer {
-            engine: terms.engine,
+            engine: terms.engine.clone(),
             versions: rows.iter().flat_map(|(location, ..)| &location.supported_server_versions).map(|version| version.name.clone()).collect(),
             zones: rows.iter().flat_map(|(_, _, sku)| sku.supported_zones.iter().cloned()).collect(),
             storage: rows.iter().flat_map(|(_, edition, _)| &edition.supported_storage_editions).map(|storage| storage.name.clone()).collect(),

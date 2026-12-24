@@ -45,6 +45,8 @@ impl Resource for Machine {
     type Request<'input> = Request<'input>;
     type Change<'input> = Change<'input>;
 
+    const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
+
     fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
         let (power, disks) = (found.observed.power, &found.observed.disks);
         match (change, power) {
@@ -214,11 +216,14 @@ pub struct NetworkAttachment {
     pub ip_forwarding: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum::IntoStaticStr, strum::VariantNames)]
 #[serde(rename_all = "kebab-case")]
 pub enum Change<'input> {
+    #[strum(serialize = "power")]
     Power(Power),
+    #[strum(serialize = "size")]
     Resize(&'input Size),
+    #[strum(serialize = "disks")]
     Retain(DiskDisposition),
 }
 
