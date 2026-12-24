@@ -2,7 +2,7 @@
 
 `zirbana-accounts` opens authenticated clients of cloud and hosting providers, and states one contract for every resource they hold. A capability package supplies the native calls of a machine, a disk or a database server. A caller then discovers, reads, adopts, changes and removes each of them in the same way.
 
-Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list, `aws-regions` covers every enabled region of an AWS account, `google-compute` follows Compute Engine operations and `google-sql` follows Cloud SQL operations. No feature is on by default.
+Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list, `aws-compute` supplies EC2 resources in every enabled region of an AWS account, `google-compute` supplies Compute Engine resources and follows their operations, and `google-sql` follows Cloud SQL operations. No feature is on by default.
 
 ## [01]-[USE]
 
@@ -67,6 +67,7 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 
 - `Recorded` holds the native identity and owner a caller stored. A change is refused when either no longer matches
 - `Observation::owner` is empty on an unmarked resource. It is `Owner::Request` for a UUID and `Owner::Other` for other text under the same key
+- Implement `ec2::Kind` or `compute_engine::Kind` for a type to supply it from every AWS account or Google Cloud project. It states the calls and fields that differ. Listing, lookup, marks and submission are shared
 - Marks are stored as the tag, label or key `owning-request`. A team's own `owner` tag stays as it is
 
 ## [04]-[OUTCOMES]

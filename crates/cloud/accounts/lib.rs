@@ -1,5 +1,6 @@
 #![feature(once_cell_try)]
 #![cfg_attr(feature = "azure", feature(iter_next_chunk))]
+#![cfg_attr(feature = "google-compute", feature(macro_metavar_expr, macro_metavar_expr_concat))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -17,6 +18,8 @@ pub mod cloudflare;
 pub mod compute_engine;
 #[cfg(feature = "digitalocean")]
 pub mod digitalocean;
+#[cfg(feature = "aws-compute")]
+pub mod ec2;
 mod errors;
 #[cfg(feature = "google")]
 pub mod google;

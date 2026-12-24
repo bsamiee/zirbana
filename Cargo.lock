@@ -9655,6 +9655,8 @@ dependencies = [
  "aws-sdk-ec2",
  "aws-sdk-pricing",
  "aws-sdk-sts",
+ "aws-smithy-async",
+ "aws-smithy-types-convert",
  "aws-types",
  "azure_core",
  "azure_identity",
