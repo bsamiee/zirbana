@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::{Acquire, AssertSqlSafe, PgConnection, PgExecutor, Postgres, SqlSafeStr, SqlStr};
-use zirbana_postgres::schema::comparison::{self, SchemaChange, SchemaObjects};
+use zirbana_postgres::schema::installation::{self, SchemaChange, SchemaObjects};
 
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
@@ -43,7 +43,7 @@ impl Definition {
     #[must_use]
     pub fn schema_objects(&self) -> SchemaObjects<'_> {
         let Self { name, objects, indexes, routines, rows } = self;
-        SchemaObjects { name, objects, indexes, routines, rows, private_functions: true, identity_column: Some(("installation", "origin", "uuid")), reconcile_checks_on: &["queue"], .. }
+        SchemaObjects { name, objects, indexes, routines, rows, private_functions: true, identity_column: Some(("installation", "origin", "uuid")), .. }
     }
 }
 
@@ -128,11 +128,11 @@ impl Schema {
     }
 
     pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, JobsError> {
-        comparison::install(connection, &self.definition().schema_objects()).await.map_err(|source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) })
+        installation::install(connection, &self.definition().schema_objects()).await.map_err(|source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) })
     }
 
     pub async fn reconcile(&self, connection: &mut PgConnection) -> Result<SchemaChange, JobsError> {
-        comparison::reconcile(connection, &self.definition().schema_objects()).await.map_err(|source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) })
+        installation::reconcile(connection, &self.definition().schema_objects()).await.map_err(|source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) })
     }
 
     pub async fn is_installed(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> {

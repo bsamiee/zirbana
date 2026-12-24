@@ -1,49 +1,43 @@
 use core::assert_matches;
 
+use serde_json::{Value, json};
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::backup::VerifiedRestore;
+use zirbana_postgres::backup::Inventory;
 
-// --- [VALUES] --------------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
-const CURRENT: &[u8] = br#"{"large_objects":[7,11],"extensions":{"citext":"1.6","plpgsql":"1.0"},"database":{"collation":"en_US","icu_rules":null},"sequences":{}}
-["audit","changes",41]
-["audit","shadow",null]
-["public","events",23]
-"#;
+fn inventory(changes: &Value) -> Result<Inventory, serde_path_to_error::Error<serde_json::Error>> {
+    let mut stated = json!({
+        "large_objects": {"count": 7, "pages": 11}, "locale": {"collation": "en_US", "icu_rules": null}, "sequences": {"public.ticket": [40, true]},
+        "relations": {"audit.changes": 41, "public.events": 23}, "extensions": {"citext": ["1.6", "a1"]}, "views": {"audit.daily": true}, "subscriptions": {}
+    });
+    stated.as_object_mut().into_iter().zip(changes.as_object()).for_each(|(held, given)| held.extend(given.clone()));
+    serde_path_to_error::deserialize(stated)
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
-fn restore_counts_relations_without_treating_unpopulated_views_as_rows() {
-    let restored = br#"{"database":{"icu_rules":null,"collation":"en_US"},"sequences":{},"extensions":{"plpgsql":"1.0","citext":"1.6"},"large_objects":[7,11]}
-["public","events",23]
-["audit","changes",41]
-["audit","shadow",null]
-"#;
-    assert_matches!(VerifiedRestore::compare(CURRENT, restored), Ok(VerifiedRestore { relations: 3, rows: 64, large_objects: 7 }));
+fn a_restore_reports_what_only_its_server_changed_beside_the_verified_data() -> Result<(), Box<dyn core::error::Error>> {
+    let restored = json!({"sequences": {"public.ticket": [41, true]}, "extensions": {"citext": ["1.7", "b2"]}, "views": {"audit.daily": false}});
+    let verified = inventory(&json!({"subscriptions": {"upstream": "slot"}}))?.verify(&inventory(&restored)?)?;
+    assert_eq!((verified.relations, verified.rows, verified.large_objects), (3, 64, 7));
+    let changed = verified.changed.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let expected = [
+        r#"restored extension citext holds ["1.7","b2"], and its source ["1.6","a1"]"#,
+        "restored materialized view audit.daily holds false, and its source true",
+        r#"restored subscription upstream holds null, and its source "slot""#,
+    ];
+    assert_eq!(changed, expected);
+    Ok(())
 }
 
 #[test]
-fn restore_reports_each_different_catalog_identity_and_row_count() {
-    let changed = br#"{"large_objects":[7,12],"extensions":{"citext":"1.7","plpgsql":"1.0"},"database":{"collation":"en_US"},"sequences":{}}
-["audit","changes",40]
-["public","events",24]
-"#;
-    let differences = VerifiedRestore::compare(CURRENT, changed).err().map(|error| error.to_string());
-    assert_eq!(
-        differences.unwrap_or_default().lines().collect::<Vec<_>>(),
-        [
-            "restored database setting icu_rules holds nothing, and its source null",
-            "restored extension citext holds \"1.7\", and its source \"1.6\"",
-            "restored large objects holds [7,12], and its source [7,11]",
-            "restored rows of audit.changes holds 40, and its source 41",
-            "restored rows of audit.shadow holds nothing, and its source null",
-            "restored rows of public.events holds 24, and its source 23",
-        ]
-    );
-    let malformed = br#"{"large_objects":[7,11],"extensions":{},"database":{},"sequences":{}}
-["audit","changes",-1]
-"#;
-    assert_matches!(VerifiedRestore::compare(b"\n", CURRENT), Err(PostgresError::Decode { source, .. }) if source.inner().is_eof());
-    assert_matches!(VerifiedRestore::compare(CURRENT, malformed), Err(PostgresError::Decode { source, .. }) if source.inner().is_data());
+fn a_restore_that_lost_data_is_refused_with_each_difference() -> Result<(), Box<dyn core::error::Error>> {
+    let lost = json!({"large_objects": {"count": 7, "pages": 10}, "locale": {"collation": "C", "icu_rules": null}, "sequences": {"public.ticket": [39, true]}, "relations": {"audit.changes": 40}});
+    let outcome = inventory(&json!({}))?.verify(&inventory(&lost)?);
+    assert_matches!(&outcome, Err(PostgresError::Restore(differences)) if differences.iter().map(|difference| difference.object.as_str()).eq([
+        "large object pages", "database setting collation", "position of sequence public.ticket", "rows of audit.changes", "rows of public.events"
+    ]), "{outcome:?}");
+    Ok(())
 }

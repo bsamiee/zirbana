@@ -5,7 +5,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use zirbana_jobs::postgres::schema::{Definition, QueueDefinition, QueueLocation, Schema};
 use zirbana_jobs::{JobsError, NewJob, PositiveDuration};
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::schema::comparison::{SchemaChange, reconcile, reconcile_owned};
+use zirbana_postgres::schema::installation::{SchemaChange, reconcile, reconcile_owned};
 
 use super::worker::{Failed, on, stored};
 

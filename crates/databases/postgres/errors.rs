@@ -12,7 +12,7 @@ use zirbana_docker::DockerError;
 
 use crate::backup::InventoryDifference;
 use crate::databases::DatabaseRefusal;
-use crate::schema::hazards::Hazard;
+use crate::schema::changes::Hazard;
 use crate::statements::DescribeError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -37,11 +37,8 @@ pub enum PostgresError {
     SchemaChanged { schema: String },
     #[error("database `{database}` requires approval of {}", hazards.iter().format(", "))]
     Hazards { database: String, hazards: NEVec<Hazard> },
-    #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
-        [] => String::new(),
-        names => format!(" after applying {}", names.iter().format(", ")),
-    })]
-    SchemaApply { database: String, schema: String, completed: Vec<String>, source: Box<Self> },
+    #[error("could not change the schema of database {database} with `{statement}`")]
+    SchemaApply { database: String, statement: String, source: Box<Self> },
     #[error("PostgreSQL's session of `{role}` on database `{database}` failed")]
     Session { role: String, database: String, source: Box<sqlx::Error> },
     #[error(transparent)]
@@ -85,6 +82,7 @@ impl PostgresError {
         match self {
             Self::Independent(failures) => failures.first().query(),
             Self::Session { source, .. } | Self::Query(source) => Some(source),
+            Self::SchemaApply { source, .. } => source.query(),
             _ => None,
         }
     }

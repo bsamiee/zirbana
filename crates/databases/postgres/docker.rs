@@ -24,7 +24,6 @@ mod backup;
 mod containers;
 mod fixtures;
 mod helpers;
-mod schema;
 
 pub use self::backup::rehearse;
 pub use self::containers::{POOLER_PORT, SERVER_PORT, readiness};

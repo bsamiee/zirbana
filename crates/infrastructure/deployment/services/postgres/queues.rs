@@ -16,7 +16,7 @@ use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, resource_
 use zirbana_postgres::databases::ChangeTarget;
 use zirbana_postgres::roles::privileges::SchemaGrant;
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
-use zirbana_postgres::schema::comparison::{is_current, reconcile_owned};
+use zirbana_postgres::schema::installation::{is_current, reconcile_owned};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{PostgresError, Server};
 

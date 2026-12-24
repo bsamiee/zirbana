@@ -19,8 +19,8 @@ use crate::ownership::{Mark, set_settings_pending};
 use crate::pgbouncer::PoolerLimits;
 use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::{self, LoginSpec, Role, RoleNames, RoleState};
-use crate::schema::Comparison;
-use crate::schema::definition::DeclaredSchema;
+use crate::schema::Declaration;
+use crate::schema::changes::{Catalog, HazardKind};
 use crate::server::{LiveState, Server};
 use crate::{database_settings, extensions};
 
@@ -34,7 +34,7 @@ pub struct DatabaseSpec<'spec> {
     pub roles: &'spec RoleNames,
     pub extensions: &'spec BTreeMap<String, Option<String>>,
     pub settings: &'spec BTreeMap<String, String>,
-    pub schema: Option<DeclaredSchema<'spec>>,
+    pub schema: Option<Declaration<'spec>>,
     pub replicas: usize,
     pub reserved_connections: u32 = 1,
     pub temp_file_percent: Option<NonZero<u8>> = None,
@@ -108,7 +108,7 @@ pub enum DatabaseChange {
     SetTempFileLimit { database: String, roles: Vec<String>, kibibytes: Option<i32> },
     UpdateExtensions { database: String, extensions: BTreeMap<String, Option<String>>, library_paths: BTreeMap<String, String> },
     Configure { database: String, settings: BTreeMap<String, String> },
-    ApplySchema { database: String, roles: RoleNames, schema: Comparison, digest: String, lock_timeout: Duration },
+    ApplySchema { database: String, roles: RoleNames, files: Vec<(PathBuf, Vec<u8>)>, allowed_hazards: BTreeSet<HazardKind>, digest: String, lock_timeout: Duration, desired: Option<Catalog> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -210,7 +210,7 @@ impl DatabaseSpec<'_> {
         let Self { name, roles, extensions, settings, schema, .. } = *self;
         let database = || name.to_owned();
         let found = observed.databases.get(name);
-        let (files, misplaced): (Vec<_>, Vec<_>) = schema.into_iter().flat_map(DeclaredSchema::ordered).partition_map(|file| match file {
+        let (files, misplaced): (Vec<_>, Vec<_>) = schema.into_iter().flat_map(Declaration::ordered).partition_map(|file| match file {
             Ok((path, bytes)) => Either::Left((path.clone(), bytes.clone())),
             Err(path) => Either::Right(DatabaseRefusal::SchemaFile { database: database(), path: path.clone() }),
         });
@@ -241,9 +241,11 @@ impl DatabaseSpec<'_> {
             schema.map(|declared| DatabaseChange::ApplySchema {
                 database: database(),
                 roles: roles.clone(),
-                schema: Comparison::Deferred { files, allowed_hazards: declared.allowed_hazards.clone() },
+                files,
+                allowed_hazards: declared.allowed_hazards.clone(),
                 digest: declared.digest(),
                 lock_timeout: declared.lock_timeout,
+                desired: None,
             }),
         ];
         (changes.into_iter().flatten().collect(), refusals)
@@ -257,9 +259,13 @@ impl Server<'_> {
             matches!(change, DatabaseChange::GrantPrivileges { .. } | DatabaseChange::AlterOwner { .. } | DatabaseChange::UpdateExtensions { .. } | DatabaseChange::Configure { .. })
         };
         let changing = changes.iter().filter(|change| prepares(change)).filter_map(|change| change.database().map(str::to_owned)).collect::<BTreeSet<_>>();
-        let comparing = stream::iter(changes).map(|change| self.compared(observed, &changing, change)).buffered(self.concurrency.get()).collect::<Vec<_>>();
-        let (compared, failures): (Vec<_>, Vec<_>) = comparing.await.into_iter().partition_result();
-        let failures = failures.into_iter().map(|failure| *failure).collect::<BTreeMap<_, _>>();
+        let comparing = stream::iter(changes).map(async |change| {
+            let database = change.database().unwrap_or_default().to_owned();
+            let held = observed.databases.get(&database).filter(|_| !changing.contains(&database));
+            Box::pin(self.compared(change, (held.is_some(), held.and_then(|held| held.schema.digest())))).await.map_err(|failure| (database, Box::new(failure)))
+        });
+        let (compared, failures): (Vec<_>, Vec<_>) = comparing.buffered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().partition_result();
+        let failures = failures.into_iter().map(|(database, failure)| (database, *failure)).collect::<BTreeMap<_, _>>();
         let planned = ServerPlan { changes: compared.into_iter().flatten().collect(), pooler_limits };
         Ok((planned.without(spec, |database| failures.contains_key(database)), failures))
     }
@@ -270,18 +276,6 @@ impl Server<'_> {
         let (plan, refused) = planned.map_err(|refusals| PostgresError::independent(refusals.into_nonempty_iter().map(PostgresError::from).collect()))?;
         let (created, failed) = self.apply(&plan, &|role| credentials.get(role).copied(), async |_| Vec::<PostgresError>::new()).await;
         NEVec::try_from_vec(refused.into_values().chain(failed).collect()).map_or(Ok(created), |failures| Err(PostgresError::independent(failures)))
-    }
-
-    async fn compared(&self, observed: &LiveState, changing: &BTreeSet<String>, change: DatabaseChange) -> Result<Option<DatabaseChange>, Box<(String, PostgresError)>> {
-        let DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout } = change else { return Ok(Some(change)) };
-        let Some(found) = observed.databases.get(&database).filter(|_| !changing.contains(&database)) else {
-            return Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout }));
-        };
-        match Box::pin(self.schema_changes((&database, &roles.owner), &files, &allowed_hazards)).await {
-            Ok(changes) if changes.is_empty() && found.schema.digest() == Some(&digest) => Ok(None),
-            Ok(changes) => Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Planned(changes), digest, lock_timeout })),
-            Err(source) => Err(Box::new((database, source))),
-        }
     }
 }
 

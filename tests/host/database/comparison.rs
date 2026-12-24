@@ -1,5 +1,5 @@
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_postgres::schema::comparison::{is_current, reconcile};
+use zirbana_postgres::schema::installation::{is_current, reconcile};
 
 use super::worker::{Failed, leased, on, stored};
 

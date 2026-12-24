@@ -9,8 +9,8 @@ use zirbana::names::Name;
 use zirbana::reference::Owner;
 use zirbana::resource::postgres::{SchemaRisk, Structure};
 use zirbana_placement::services::{Instance, ShareKind};
-use zirbana_postgres::schema::definition::{DeclaredSchema, read};
-use zirbana_postgres::schema::hazards::HazardKind;
+use zirbana_postgres::schema::changes::HazardKind;
+use zirbana_postgres::schema::{Declaration, read};
 
 use crate::DriverError;
 
@@ -37,7 +37,7 @@ impl SchemaInput {
         Self { files, source: structure.clone(), allowed_hazards: allowed_hazards.collect() }
     }
 
-    pub(crate) fn declared(&self) -> DeclaredSchema<'_> { DeclaredSchema { files: &self.files, allowed_hazards: &self.allowed_hazards, lock_timeout: self.source.lock_timeout.into() } }
+    pub(crate) fn declared(&self) -> Declaration<'_> { Declaration { files: &self.files, allowed_hazards: &self.allowed_hazards, lock_timeout: self.source.lock_timeout.into() } }
 }
 
 #[derive(Debug)]

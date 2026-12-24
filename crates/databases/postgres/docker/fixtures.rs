@@ -20,14 +20,14 @@ use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 
 use super::containers::{self, PASSWORD, POOLER_PORT, SERVER_PORT};
-use super::schema::draw;
+use super::helpers::draw;
 use super::{Configuration, Container, Ports};
 use crate::connection::{Endpoints, execute_formatted};
 use crate::database_settings;
 use crate::databases::{DatabaseSpec, ServerSpec};
 use crate::errors::PostgresError;
 use crate::roles::RoleNames;
-use crate::schema::definition::{DeclaredSchema, digest};
+use crate::schema::{Declaration, digest};
 use crate::server::Server;
 use crate::statements::{Description, describe};
 
@@ -44,7 +44,7 @@ pub struct FixtureDatabase<'request> {
     pub name: &'request str,
     pub extensions: &'request BTreeMap<String, Option<String>> = const { &BTreeMap::new() },
     pub settings: &'request BTreeMap<String, String> = const { &BTreeMap::new() },
-    pub schema: Option<DeclaredSchema<'request>> = None,
+    pub schema: Option<Declaration<'request>> = None,
     pub reserved_schemas: &'request [&'request str] = &[],
     pub reserved_connections: u32 = 1,
     pub temp_file_percent: Option<NonZero<u8>> = None,
@@ -53,7 +53,7 @@ pub struct FixtureDatabase<'request> {
 impl FixtureDatabase<'_> {
     fn template(&self) -> String {
         let Self { name, extensions, settings, schema, reserved_schemas, reserved_connections, temp_file_percent } = self;
-        let stated = serde_json::json!([extensions, settings, reserved_schemas, reserved_connections, temp_file_percent, schema.map(DeclaredSchema::approval_digest)]);
+        let stated = serde_json::json!([extensions, settings, reserved_schemas, reserved_connections, temp_file_percent, schema.map(Declaration::approval_digest)]);
         format!("{name}_{:.16}", digest([stated.to_string()]))
     }
 }

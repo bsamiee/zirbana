@@ -1,34 +1,40 @@
 use core::iter;
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount, MountType};
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount};
 use bollard::query_parameters::AttachContainerOptions;
 use itertools::Itertools;
+use rand::distr::{Alphanumeric, SampleString};
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time::sleep;
 use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::containers::files::{File, Upload};
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, DockerError, Project};
 
-use super::containers::{CONFIG, DISPOSABLE, HBA, PASSWORD, SERVER_PORT, USER, VOLUME, access, flags};
-use super::FILE_LIMIT;
+use super::containers::{self, SERVER_PORT, SETTINGS_FILE};
 use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS};
 use crate::errors::PostgresError;
+use crate::replica::Replica;
+use crate::schema::changes::Catalog;
 use crate::server::Server;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const WORKING_DIRECTORY: &str = "/tmp";
 
-const APPLYING: &str = r#"applying() {
-    for process in /proc/[0-9]*/comm; do
-        { read -r name < "$process"; } 2>/dev/null && [ "$name" = pgschema ] && return
-    done
-    return 1
-}"#;
+const PROGRAM_SETTINGS: [(&str, &str); MAINTENANCE_SETTINGS.len() + 1] = {
+    let mut settings = [("event_triggers", "off"); MAINTENANCE_SETTINGS.len() + 1];
+    let (stated, _) = settings.split_at_mut(MAINTENANCE_SETTINGS.len());
+    stated.copy_from_slice(MAINTENANCE_SETTINGS);
+    settings
+};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,8 +58,7 @@ pub(super) struct Disposable<'request> {
     pub(super) image: String,
     pub(super) network: String,
     pub(super) password: &'request SecretString,
-    pub(super) database: &'request str,
-    pub(super) configuration: Vec<u8>,
+    pub(super) settings: &'request BTreeMap<String, String>,
     pub(super) in_memory: bool,
 }
 
@@ -64,18 +69,12 @@ pub(super) struct Disposable<'request> {
 impl<'run> Helper<'run> {
     pub(super) const fn administrator<'session>(self, host: &'session str, database: &'session str, password: &'session SecretString) -> Session<'session>
     where 'run: 'session {
-        Session { helper: self, host, database, user: ADMINISTRATOR, password, settings: MAINTENANCE_SETTINGS }
-    }
-
-    pub(super) async fn read(self, file: &str) -> Result<Option<Vec<u8>>, DockerError> { self.docker.read_file(self.id, &format!("{WORKING_DIRECTORY}/{file}"), FILE_LIMIT).await }
-
-    pub(super) async fn write(self, file: &str, content: &[u8]) -> Result<(), DockerError> {
-        self.docker.replace_file(self.id, File { path: &format!("{WORKING_DIRECTORY}/{file}"), uid: USER, gid: USER, content, .. }).await
+        Session { helper: self, host, database, user: ADMINISTRATOR, password, settings: &PROGRAM_SETTINGS }
     }
 }
 
 impl Session<'_> {
-    async fn execute(self, program: &str, arguments: impl Iterator<Item = String>, input: Option<&[u8]>, additional: Option<String>) -> Result<Vec<u8>, PostgresError> {
+    async fn execute(self, program: &str, arguments: impl Iterator<Item = String>, input: Option<&[u8]>) -> Result<Vec<u8>, PostgresError> {
         let Self { helper: Helper { docker, id }, host, database, user, password, settings } = self;
         let environment = [
             format!("PGHOST={host}"),
@@ -86,23 +85,22 @@ impl Session<'_> {
             format!("PGOPTIONS=-c client_encoding=UTF8 {}", options(settings)),
         ];
         let command = iter::once(program.to_owned()).chain(arguments).collect();
-        let config = ExecConfig { cmd: Some(command), env: Some(environment.into_iter().chain(additional).collect()), ..ExecConfig::default() };
+        let config = ExecConfig { cmd: Some(command), env: Some(environment.into()), ..ExecConfig::default() };
         Ok(docker.capture(id, config, input, Limits { within: Duration::MAX, .. }).await?.success(id, program.to_owned())?)
     }
 
-    pub(super) async fn run(self, program: &str, arguments: &[&str]) -> Result<Vec<u8>, PostgresError> { self.execute(program, arguments.iter().map(|&word| word.to_owned()), None, None).await }
+    pub(super) async fn run(self, program: &str, arguments: &[&str]) -> Result<Vec<u8>, PostgresError> { self.execute(program, arguments.iter().map(|&word| word.to_owned()), None).await }
+
+    pub(super) async fn feed(self, program: &str, arguments: &[&str], input: &[u8]) -> Result<Vec<u8>, PostgresError> { self.execute(program, arguments.iter().map(|&word| word.to_owned()), Some(input)).await }
 
     pub(super) async fn psql(self, sql: &[u8], arguments: &[&str]) -> Result<Vec<u8>, PostgresError> {
-        self.execute("psql", ["-XqAt", "-v", "ON_ERROR_STOP=1"].iter().chain(arguments).map(|&word| word.to_owned()), Some(sql), None).await
-    }
-
-    pub(super) async fn pgschema(self, operation: &str, schema: &str, arguments: &[&str], plan_password: Option<&SecretString>) -> Result<Vec<u8>, PostgresError> {
-        let port = SERVER_PORT.to_string();
-        let target = [operation, "--host", self.host, "--port", &port, "--db", self.database, "--user", self.user, "--sslmode", "disable", "--schema", schema];
-        let additional = plan_password.map(|password| format!("PGSCHEMA_PLAN_PASSWORD={}", password.expose_secret()));
-        self.execute("pgschema", target.iter().chain(arguments).map(|&word| word.to_owned()), None, additional).await
+        self.execute("psql", ["-XqAt", "-v", "ON_ERROR_STOP=1"].iter().chain(arguments).map(|&word| word.to_owned()), Some(sql)).await
     }
 }
+
+pub(super) fn draw() -> SecretString { Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32).into() }
+
+fn literal(text: &str) -> String { format!("'{}'", text.replace('\'', "''")) }
 
 fn options(settings: &[(&str, &str)]) -> impl core::fmt::Display { settings.iter().map(|(name, value)| format!("-c {name}={value}")).join(" ") }
 
@@ -123,40 +121,51 @@ impl Server<'_> {
         attached(container.docker, body, &[], false, run).await
     }
 
-    pub(super) async fn with_schema_client<T>(&self, run: impl AsyncFnOnce(Helper<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let container = self.container()?;
-        let wait = format!("{APPLYING}\ncat >/dev/null\nwhile applying; do sleep 1; done");
-        let command = ["sh".to_owned(), "-c".to_owned(), wait];
-        let body = ContainerCreateBody { cmd: Some(command.into()), ..body(&container.project.namespace, container.image().await?, container.project.network().name, None) };
-        attached(container.docker, body, &[], false, run).await
+    pub(crate) async fn declared(&self, (database, owner): (&str, &str), files: &[(PathBuf, Vec<u8>)]) -> Result<Catalog, PostgresError> {
+        let text = |(file, bytes): &(PathBuf, Vec<u8>)| String::from_utf8(bytes.clone()).map_err(|source| PostgresError::refused(format_args!("SQL file `{}`", file.display()), source.utf8_error()));
+        let texts = files.iter().map(text).collect::<Result<Vec<_>, _>>()?;
+        let (container, password, fence) = (self.container()?, draw(), draw());
+        let fence = fence.expose_secret();
+        let (replica, settings) = self.endpoints.with_session(database, async |connection| Ok((Replica::read(&mut *connection).await?, SETTINGS_FILE.stated(connection).await?))).await?;
+        let shadow = Disposable { image: container.image().await?, network: container.project.network().name, password: &password, settings: &settings, in_memory: true };
+        let declare = async |helper: Helper<'_>| {
+            let scratch = replica.install(helper.administrator("127.0.0.1", ADMINISTRATOR, &password), database, &BTreeSet::new()).await?;
+            let login = b"\\getenv password PGPASSWORD\nALTER ROLE :\"owner\" LOGIN PASSWORD :'password' CONNECTION LIMIT -1;";
+            scratch.psql(login, &["-v", &format!("owner={owner}")]).await?;
+            let limits = MAINTENANCE_SETTINGS.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect::<Vec<_>>();
+            let declaration = format!("\\restrict {fence}\nBEGIN;\n{}\nCOMMIT;\n\\unrestrict {fence}\n", texts.join("\n"));
+            Session { user: owner, settings: &limits, ..scratch }.psql(declaration.as_bytes(), &[]).await?;
+            let reserved = self.reserved_schemas.iter().format_with(",", |name, out| out(&format_args!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))));
+            let query = format!("SET search_path = '';\n{}\n\\bind :reserved \\g\n", Catalog::QUERY.replace("$2", "NULL"));
+            PostgresError::decode("psql", &scratch.psql(query.as_bytes(), &["-v", &format!("reserved={{{reserved}}}")]).await?)
+        };
+        with_disposable(container.docker, &container.project.namespace, shadow, declare).await
     }
+}
 
-    pub(super) async fn with_shadow<T>(&self, database: &str, password: &SecretString, run: impl AsyncFnOnce(Helper<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let container = self.container()?;
-        let unit = container.unit();
-        let configuration = container.docker.read_file(&unit, CONFIG, FILE_LIMIT).await?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
-        let shadow = Disposable { image: container.image().await?, network: container.project.network().name, password, database, configuration, in_memory: true };
-        with_disposable(container.docker, &container.project.namespace, shadow, run).await
+impl Replica {
+    pub(super) async fn install<'session>(&self, administrator: Session<'session>, target: &'session str, held: &BTreeSet<String>) -> Result<Session<'session>, PostgresError> {
+        let missing = || self.roles.iter().filter(|(name, _)| !held.contains(*name)).map(|(_, role)| role);
+        let roles = missing().map(|role| &role.create).chain(missing().flat_map(|role| &role.finish)).format_with("", |statement, out| out(&format_args!("{statement};\n")));
+        let created = format!("{roles}SELECT format({}, :'target') \\gexec\n", literal(&self.create));
+        administrator.psql(created.as_bytes(), &["-v", &format!("target={target}")]).await?;
+        let restored = Session { database: target, ..administrator };
+        restored.psql(self.prepare.iter().format_with("", |statement, out| out(&format_args!("{statement};\n"))).to_string().as_bytes(), &[]).await?;
+        Ok(restored)
     }
 }
 
 pub(super) async fn with_disposable<T>(
     docker: &Docker,
     namespace: &Namespace,
-    Disposable { image, network, password, database, configuration, in_memory }: Disposable<'_>,
+    Disposable { image, network, password, settings, in_memory }: Disposable<'_>,
     run: impl AsyncFnOnce(Helper<'_>) -> Result<T, PostgresError>,
 ) -> Result<T, PostgresError> {
-    let start = format!("{APPLYING}\nexec 3<&0\n{{ cat <&3 >/dev/null; while applying; do sleep 1; done; while kill -INT 1; do sleep 1; done; }} &\nexec docker-entrypoint.sh \"$@\" 3<&-");
-    let [config_file, hba_file] = [("config_file", CONFIG), ("hba_file", HBA)].map(|(setting, path)| format!("{setting}={path}"));
-    let settings = [config_file.as_str(), &hba_file, "listen_addresses=127.0.0.1", "archive_mode=off", "ssl=off", "cron.launch_active_jobs=off"];
-    let mounts = in_memory.then(|| vec![Mount { target: Some(VOLUME.to_owned()), typ: Some(MountType::TMPFS), ..Mount::default() }]);
-    let body = ContainerCreateBody {
-        entrypoint: Some(vec!["sh".to_owned(), "-c".to_owned(), start, "sh".to_owned()]),
-        cmd: Some(iter::once("postgres".to_owned()).chain(flags(settings.into_iter().chain(DISPOSABLE))).collect()),
-        env: Some(vec![format!("{PASSWORD}={}", password.expose_secret()), format!("POSTGRES_DB={database}"), "POSTGRES_INITDB_ARGS=--no-sync".to_owned()]),
-        ..body(namespace, image, network, mounts)
-    };
-    let uploads = [Upload { path: CONFIG.to_owned(), uid: USER, gid: USER, bytes: configuration.into(), .. }, access()];
+    let start = "exec 3<&0\n{ cat <&3 >/dev/null; while kill -INT 1; do sleep 1; done; } &\nexec docker-entrypoint.sh \"$@\" 3<&-".to_owned();
+    let isolated = ["listen_addresses=127.0.0.1", "archive_mode=off", "ssl=off", "cron.launch_active_jobs=off"];
+    let (server, uploads) = containers::server(password, settings, 1 << 30, Some(&isolated));
+    let mounts = server.host_config.and_then(|host| host.mounts).filter(|_| in_memory);
+    let body = ContainerCreateBody { entrypoint: Some(vec!["sh".to_owned(), "-c".to_owned(), start, "sh".to_owned()]), cmd: server.cmd, env: server.env, ..body(namespace, image, network, mounts) };
     attached(docker, body, &uploads, true, run).await
 }
 

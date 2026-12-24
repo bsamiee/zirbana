@@ -14,7 +14,7 @@ use zirbana_placement::catalog::{ServiceEngine, instance};
 use zirbana_placement::connection::{Connection, outputs};
 use zirbana_placement::postgres::{Installation, POOLER_PORT, PORT};
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
-use zirbana_postgres::schema::definition::read;
+use zirbana_postgres::schema::read;
 
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::services::postgres::schemas::SchemaInput;

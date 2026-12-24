@@ -8,4 +8,3 @@ sdks/python/zirbana/python/zirbana/_values.py -linguist-generated
 Cargo.lock linguist-generated
 pnpm-lock.yaml linguist-generated
 uv.lock linguist-generated
-images/postgres/pgschema*.patch whitespace=-space-before-tab,-blank-at-eol

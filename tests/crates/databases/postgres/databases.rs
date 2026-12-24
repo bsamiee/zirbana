@@ -7,8 +7,7 @@ use rstest::rstest;
 use zirbana_postgres::databases::{ChangeTarget, Database, SchemaState};
 use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::roles::{Role, RoleState};
-use zirbana_postgres::schema::Comparison;
-use zirbana_postgres::schema::definition::DeclaredSchema;
+use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec};
 
@@ -43,9 +42,11 @@ fn structured() -> DatabaseChange {
     DatabaseChange::ApplySchema {
         database: PORTFOLIO.to_owned(),
         roles: roles(PORTFOLIO),
-        schema: Comparison::Deferred { files: files(&SAMPLE).into_iter().collect(), allowed_hazards: BTreeSet::new() },
+        files: files(&SAMPLE).into_iter().collect(),
+        allowed_hazards: BTreeSet::new(),
         digest: DIGEST.to_owned(),
         lock_timeout: Duration::from_secs(3),
+        desired: None,
     }
 }
 
@@ -113,7 +114,7 @@ fn database_changes_keep_native_prerequisites_in_order(
     let requested_extensions = wants_schema.then(vector).unwrap_or_default();
     let settings = settings.unwrap_or_default();
     let wanted = DatabaseSpec {
-        schema: wants_schema.then_some(DeclaredSchema { files: &schema, allowed_hazards: const { &BTreeSet::new() }, .. }),
+        schema: wants_schema.then_some(Declaration { files: &schema, allowed_hazards: const { &BTreeSet::new() }, .. }),
         extensions: &requested_extensions,
         settings: &settings,
         ..requested(&names)
@@ -137,7 +138,7 @@ fn login_reconciliation_preserves_foreign_roles_and_precedes_database_work() -> 
     let schema = files(&SAMPLE);
     let wanted = [
         requested(&shop),
-        DatabaseSpec { schema: Some(DeclaredSchema { files: &schema, allowed_hazards: const { &BTreeSet::new() }, .. }), ..requested(&portfolio) },
+        DatabaseSpec { schema: Some(Declaration { files: &schema, allowed_hazards: const { &BTreeSet::new() }, .. }), ..requested(&portfolio) },
         requested(&occupied),
         requested(&adoptable),
         requested(&new),

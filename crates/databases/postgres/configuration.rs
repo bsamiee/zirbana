@@ -74,6 +74,12 @@ impl SettingsFile<'_> {
         refusal.is_empty().then_some(changes).ok_or_else(|| PostgresError::refused("server", refusal))
     }
 
+    pub async fn stated(&self, connection: &mut PgConnection) -> Result<BTreeMap<String, String>, PostgresError> {
+        let stated = "SELECT coalesce(jsonb_object_agg(name, setting), '{}') FROM pg_file_settings WHERE applied AND sourcefile = current_setting('config_file') AND name <> $1";
+        let Json(settings) = sqlx::query_scalar(stated).bind(self.revision_setting).fetch_one(connection).await?;
+        Ok(settings)
+    }
+
     pub async fn is_loaded(&self, connection: &mut PgConnection) -> Result<bool, PostgresError> { Ok(sqlx::query_scalar(LOADED).bind(self.revision_setting).fetch_one(connection).await?) }
 
     pub async fn reload(&self, connection: &mut PgConnection, within: Duration) -> Result<(), PostgresError> {

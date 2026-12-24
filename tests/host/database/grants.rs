@@ -17,7 +17,7 @@ use zirbana_deployment::record::Instance;
 use zirbana_docker::DockerError;
 use zirbana_placement::catalog::Generated;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::schema::hazards::HazardKind;
+use zirbana_postgres::schema::changes::HazardKind;
 
 use super::server::{login, sqlstate};
 use crate::support::services::{LocalServices, credential, driver, endpoints, shared};

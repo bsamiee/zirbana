@@ -7,7 +7,7 @@ use zirbana::names::{Key, Name};
 use zirbana::resource::Request;
 use zirbana_configuration::queries::Query;
 use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain};
-use zirbana_postgres::schema::definition::read;
+use zirbana_postgres::schema::read;
 
 use crate::DeploymentError;
 use crate::development::queries::describe;

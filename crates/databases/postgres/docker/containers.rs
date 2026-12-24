@@ -2,7 +2,7 @@ use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
 use nonempty_collections::{NEVec, nev};
@@ -22,7 +22,7 @@ pub const POOLER_PORT: NonZero<u16> = NonZero::new(6432).unwrap();
 
 pub(super) const CONFIG: &str = "/etc/postgresql.conf";
 
-pub(super) const HBA: &str = "/etc/pg_hba.conf";
+const HBA: &str = "/etc/pg_hba.conf";
 
 pub(super) const INHERITED: &str = "/var/lib/postgresql/19/docker/postgresql.conf";
 
@@ -34,21 +34,17 @@ pub(super) const READY: Duration = Duration::from_mins(1);
 
 pub(super) const SETTINGS_FILE: SettingsFile<'static> = SettingsFile { revision_setting: "configuration.revision" };
 
-pub(super) const DISPOSABLE: [&str; 5] = ["fsync=off", "synchronous_commit=off", "full_page_writes=off", "shared_buffers=128MB", "huge_pages=off"];
+const DISPOSABLE: [&str; 5] = ["fsync=off", "synchronous_commit=off", "full_page_writes=off", "shared_buffers=128MB", "huge_pages=off"];
 
 pub(super) const USER: u32 = 999;
 
-pub(super) const VOLUME: &str = "/var/lib/postgresql";
+const VOLUME: &str = "/var/lib/postgresql";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn pooler(project: &Project, name: &str) -> String { project.container_name(format_args!("{name}-pgbouncer")) }
 
 fn upload(path: &str, contents: impl Into<Vec<u8>>) -> Upload { Upload { path: path.to_owned(), uid: USER, gid: USER, bytes: contents.into().into(), .. } }
-
-pub(super) fn access() -> Upload { upload(HBA, "include /var/lib/postgresql/19/docker/pg_hba.conf\nhost all all all scram-sha-256\n") }
-
-pub(super) fn flags<'setting>(settings: impl IntoIterator<Item = &'setting str>) -> impl Iterator<Item = String> { settings.into_iter().flat_map(|setting| ["-c".to_owned(), setting.to_owned()]) }
 
 #[must_use]
 pub fn readiness(port: NonZero<u16>) -> NEVec<String> {
@@ -61,13 +57,32 @@ pub fn readiness(port: NonZero<u16>) -> NEVec<String> {
     NEVec::from(("psql".to_owned(), iter::once(host).chain(words).chain([is_primary]).map(str::to_owned).chain([format!("--port={port}")]).collect()))
 }
 
+pub(super) fn server(password: &SecretString, settings: &BTreeMap<String, String>, shared: u64, disposable: Option<&[&str]>) -> (ContainerCreateBody, Vec<Upload>) {
+    let [config_file, hba_file] = [("config_file", CONFIG), ("hba_file", HBA)].map(|(setting, path)| format!("{setting}={path}"));
+    let stated = ["listen_addresses=*", &config_file, &hba_file].into_iter().chain(disposable.into_iter().flat_map(|stated| DISPOSABLE.iter().chain(stated).copied()));
+    let storage = Mount {
+        target: Some(VOLUME.to_owned()),
+        typ: Some(if disposable.is_some() { MountType::TMPFS } else { MountType::VOLUME }),
+        ..Mount::default()
+    };
+    let body = ContainerCreateBody {
+        cmd: Some(iter::once("postgres".to_owned()).chain(stated.flat_map(|setting| ["-c".to_owned(), setting.to_owned()])).collect()),
+        env: Some(iter::once(format!("{PASSWORD}={}", password.expose_secret())).chain(disposable.map(|_| "POSTGRES_INITDB_ARGS=--no-sync".to_owned())).collect()),
+        stop_timeout: Some(60),
+        host_config: Some(HostConfig { mounts: Some(vec![storage]), shm_size: i64::try_from(shared).ok(), ..HostConfig::default() }),
+        ..ContainerCreateBody::default()
+    };
+    let access = "include /var/lib/postgresql/19/docker/pg_hba.conf\nhost all all all scram-sha-256\n";
+    (body, vec![Upload { on_change: UploadChange::Keep, ..upload(CONFIG, SETTINGS_FILE.render(INHERITED, settings)) }, upload(HBA, access)])
+}
+
 pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), configuration: &Configuration<'_>, published: Option<(NonZero<u16>, Option<NonZero<u16>>)>) -> NEVec<ContainerSpec> {
     const INI: &str = "/etc/pgbouncer/pgbouncer.ini";
     const USERS: &str = "/etc/pgbouncer/userlist.txt";
     let disposable = published.is_none();
     let secret = password.expose_secret();
     let network = project.network().name;
-    let spec = |alias: String, (port, listen): (NonZero<u16>, Option<NonZero<u16>>), uploads: Vec<Upload>, body: ContainerCreateBody, host: HostConfig| {
+    let spec = |alias: String, (port, listen): (NonZero<u16>, Option<NonZero<u16>>), uploads: Vec<Upload>, body: ContainerCreateBody| {
         let target = format!("{port}/tcp");
         let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: listen.map(|listen| listen.to_string()) };
         let restart = if disposable { RestartPolicyNameEnum::NO } else { RestartPolicyNameEnum::UNLESS_STOPPED };
@@ -77,7 +92,7 @@ pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), 
             restart_policy: Some(RestartPolicy { name: Some(restart), maximum_retry_count: Some(0) }),
             auto_remove: disposable.then_some(true),
             init: Some(true),
-            ..host
+            ..body.host_config.unwrap_or_default()
         };
         ContainerSpec {
             project: project.clone(),
@@ -97,27 +112,9 @@ pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), 
             ..
         }
     };
-    let storage = Mount {
-        target: Some(VOLUME.to_owned()),
-        typ: Some(if disposable { MountType::TMPFS } else { MountType::VOLUME }),
-        source: (!disposable).then(|| project.container_name(name)),
-        ..Mount::default()
-    };
-    let shared = configuration.planned().unwrap_or(1 << 30);
-    let [config_file, hba_file] = [("config_file", CONFIG), ("hba_file", HBA)].map(|(setting, path)| format!("{setting}={path}"));
-    let settings = ["listen_addresses=*", &config_file, &hba_file].into_iter().chain(disposable.then_some(DISPOSABLE).into_iter().flatten());
-    let server = spec(
-        name.to_owned(),
-        (SERVER_PORT, published.map(|(server, _)| server)),
-        vec![Upload { on_change: UploadChange::Keep, ..upload(CONFIG, SETTINGS_FILE.render(INHERITED, &configuration.parameters())) }, access()],
-        ContainerCreateBody {
-            cmd: Some(iter::once("postgres".to_owned()).chain(flags(settings)).collect()),
-            env: Some(iter::once(format!("{PASSWORD}={secret}")).chain(disposable.then(|| "POSTGRES_INITDB_ARGS=--no-sync".to_owned())).collect()),
-            stop_timeout: Some(60),
-            ..ContainerCreateBody::default()
-        },
-        HostConfig { mounts: Some(vec![storage]), shm_size: i64::try_from(shared).ok(), ..HostConfig::default() },
-    );
+    let (mut body, uploads) = server(password, &configuration.parameters(), configuration.planned().unwrap_or(1 << 30), disposable.then_some(&[]));
+    body.host_config.iter_mut().flat_map(|host| host.mounts.iter_mut().flatten()).filter(|_| !disposable).for_each(|mount| mount.source = Some(project.container_name(name)));
+    let primary = spec(name.to_owned(), (SERVER_PORT, published.map(|(server, _)| server)), uploads, body);
     let ini = format!(
         "[databases]
 * = host={name} port={SERVER_PORT}
@@ -146,7 +143,6 @@ ignore_startup_parameters = extra_float_digits
             stop_timeout: Some(90),
             ..ContainerCreateBody::default()
         },
-        HostConfig::default(),
     );
-    nev![server, pooler]
+    nev![primary, pooler]
 }

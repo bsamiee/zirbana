@@ -9,7 +9,7 @@ use sqlx::{Connection, FromRow, PgConnection};
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DriverError;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::schema::hazards::HazardKind;
+use zirbana_postgres::schema::changes::HazardKind;
 
 use super::server::login;
 use crate::support::services::{LocalServices, driver, endpoints, shared};

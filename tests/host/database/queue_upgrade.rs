@@ -14,7 +14,7 @@ use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_postgres::roles::privileges::SchemaGrant;
-use zirbana_postgres::schema::comparison::{SchemaChange, reconcile};
+use zirbana_postgres::schema::installation::{SchemaChange, reconcile};
 
 use super::server::{login, sqlstate};
 use crate::support::services::{LocalServices, credential, driver, endpoints, shared};

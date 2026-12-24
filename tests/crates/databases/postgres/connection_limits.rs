@@ -9,7 +9,7 @@ use rstest::rstest;
 use zirbana_postgres::databases::{Database, DatabaseRefusal, SchemaState};
 use zirbana_postgres::pgbouncer::{PoolerLimits, UserLimits};
 use zirbana_postgres::roles::{LoginSpec, Role, RoleState};
-use zirbana_postgres::schema::definition::DeclaredSchema;
+use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, ServerSpec};
 
@@ -106,7 +106,7 @@ proptest! {
         let files = BTreeMap::new();
         let databases = names.iter().zip(&shares).map(|(names, &(replicas, _, structured))| DatabaseSpec {
             replicas: usize::from(replicas),
-            schema: structured.then_some(DeclaredSchema { files: &files, allowed_hazards: const { &BTreeSet::new() }, .. }),
+            schema: structured.then_some(Declaration { files: &files, allowed_hazards: const { &BTreeSet::new() }, .. }),
             ..requested(names)
         }).collect::<Vec<_>>();
         let relays = names.iter().zip(&shares).filter(|(_, (_, relayed, _))| *relayed).flat_map(|(names, _)| {
