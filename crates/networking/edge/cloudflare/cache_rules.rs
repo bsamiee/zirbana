@@ -1,12 +1,12 @@
 use reqwest::{Method, StatusCode};
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zirbana_accounts::ProviderError;
+use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
+use zirbana_accounts::{Owner, ProviderError, Refusal, Submission};
 
 use super::PROVIDER;
-use crate::CacheRule;
+use crate::tunnels::hostname;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -24,7 +24,7 @@ impl CacheRules {
     #[must_use]
     pub const fn new(client: Client, zone: String) -> Self { Self { client, zone } }
 
-    pub async fn respect_origin(&self, host: &str, owner: &str) -> Result<CacheRule, ProviderError> {
+    pub async fn respect_origin(&self, host: &str, owner: Uuid) -> Result<Submission, ProviderError> {
         let desired = Rule::respect_origin(host, owner);
         let ruleset = match self.ruleset().await? {
             Some(ruleset) => ruleset,
@@ -32,32 +32,23 @@ impl CacheRules {
         };
         let path = ["zones", &self.zone, "rulesets", &ruleset.id, "rules"];
         let request = match desired.held(&ruleset)? {
-            Some((id, rule)) if *rule == (Rule { id: Some(id.to_owned()), ..desired.clone() }) => return Ok(CacheRule { id: id.to_owned(), revision: ruleset.version }),
+            Some((id, rule)) if *rule == (Rule { id: Some(id.to_owned()), ..desired.clone() }) => return Ok(Submission::new(id, None)),
             Some((id, _)) => self.client.request(Method::PATCH, path.into_iter().chain([id]))?,
             None => self.client.request(Method::POST, path)?,
         };
         let applied = self.client.write::<Ruleset>(request.json(&desired)).await?;
         let id = applied.rules.into_iter().find(|rule| rule.belongs_with(&desired)).and_then(|rule| rule.id);
-        Ok(CacheRule { id: id.ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("the cache rule for {host}")).unconfirmed())?, revision: applied.version })
+        id.map(|id| Submission::new(id, None)).ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("the cache rule for {host}")).unconfirmed())
     }
 
-    pub async fn delete(&self, host: &str, owner: &str) -> Result<(), ProviderError> {
+    pub async fn delete(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
         let rule = Rule::respect_origin(host, owner);
         let Some(ruleset) = self.ruleset().await? else { return Ok(()) };
         let Some((id, _)) = rule.held(&ruleset)? else { return Ok(()) };
-        match self.client.write::<IgnoredAny>(self.client.request(Method::DELETE, ["zones", &self.zone, "rulesets", &ruleset.id, "rules", id])?).await {
-            Err(error) if error.status() != Some(StatusCode::NOT_FOUND) => Err(error),
-            _ => Ok(()),
-        }
+        self.client.delete(["zones", &self.zone, "rulesets", &ruleset.id, "rules", id]).await
     }
 
-    async fn ruleset(&self) -> Result<Option<Ruleset>, ProviderError> {
-        match self.client.read::<Ruleset>(self.client.request(Method::GET, ["zones", &self.zone, "rulesets", "phases", PHASE, "entrypoint"])?).await {
-            Ok(ruleset) => Ok(Some(ruleset)),
-            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
+    async fn ruleset(&self) -> Result<Option<Ruleset>, ProviderError> { self.client.find(["zones", &self.zone, "rulesets", "phases", PHASE, "entrypoint"]).await }
 
     async fn create_ruleset(&self) -> Result<Ruleset, ProviderError> {
         let request = self.client.request(Method::POST, ["zones", &self.zone, "rulesets"])?.json(&json!({ "name": "Cache rules", "kind": "zone", "phase": PHASE, "rules": [] }));
@@ -71,7 +62,6 @@ impl CacheRules {
 #[derive(Deserialize)]
 struct Ruleset {
     id: String,
-    version: String,
     #[serde(default)]
     rules: Vec<Rule>,
 }
@@ -91,14 +81,13 @@ struct Rule {
 }
 
 impl Rule {
-    fn respect_origin(host: &str, owner: &str) -> Self {
-        let domain = host.to_ascii_lowercase();
-        let hostname = domain.trim_end_matches('.');
-        let quoted = Value::from(hostname);
+    fn respect_origin(host: &str, owner: Uuid) -> Self {
+        let hostname = hostname(host);
+        let quoted = Value::from(hostname.clone());
         Self {
             id: None,
-            reference: Some(hostname.to_owned()),
-            description: Some(owner.to_owned()),
+            reference: Some(hostname),
+            description: Some(format!("{}={owner}", Owner::KEY)),
             expression: format!("http.host eq {quoted}"),
             action: "set_cache_settings".to_owned(),
             action_parameters: json!({
@@ -117,7 +106,7 @@ impl Rule {
         let matches = |rule: &&Self| {
             rule.reference.as_deref().zip(self.reference.as_deref()).is_some_and(|(found, expected)| found.eq_ignore_ascii_case(expected)) || rule.expression.eq_ignore_ascii_case(&self.expression)
         };
-        let refused = |reason| PROVIDER.refuse(format_args!("the cache rule for {}", self.reference.as_deref().unwrap_or_default()), reason);
+        let refused = |reason| PROVIDER.refuse(format_args!("the cache rule for {}", self.reference.as_deref().unwrap_or_default()), Refusal::State(reason));
         match ruleset.rules.iter().filter(matches).collect::<Vec<_>>().as_slice() {
             [] => Ok(None),
             [rule] if rule.belongs_with(self) => rule.id.as_deref().map(|id| Some((id, *rule))).ok_or_else(|| refused("the held rule has no ID")),

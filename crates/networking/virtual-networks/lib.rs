@@ -1,9 +1,8 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod internet_access;
-pub mod nat_gateways;
 pub mod networks;
-pub mod peerings;
-pub mod routes;
+pub mod resources;
+pub mod topology;
 
-pub use networks::{Networks, Outcome};
+pub use networks::Networks;
+pub use topology::Topology;

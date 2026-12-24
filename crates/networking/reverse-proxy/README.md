@@ -1,36 +1,49 @@
 # [REVERSE_PROXY]
 
-`zirbana-reverse-proxy` turns routes into the file a Traefik file provider reads, and proves that a running proxy loaded them.
+`zirbana-reverse-proxy` runs the routes of a Traefik proxy: it installs them, proves that the proxy loaded them, moves traffic to new backends, restores the previous routes and drains the old backends.
+
+## [01]-[USE]
+
+`traefik::Host` reads and writes files, fetches a URL and lists open connections where the proxy runs. Implement it over a container engine, SSH or the local machine.
 
 ```rust
-use std::net::SocketAddr;
+use core::net::SocketAddr;
+use core::time::Duration;
 
 use nonempty_collections::NEBTreeSet;
-use zirbana_reverse_proxy::traefik::Routes;
-use zirbana_reverse_proxy::{Listener, Route, RouteError};
+use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
+use zirbana_reverse_proxy::{Listener, Route};
 
-fn orders(backend: SocketAddr) -> Result<Vec<u8>, RouteError> {
+pub async fn release<H: Host>(proxy: &Proxy<H>, backend: SocketAddr) -> Result<(), H::Error> {
     let route = Route {
         host: "orders.example.com",
-        path: Some("/api"),
+        path: None,
         listener: Listener::Https { entry_point: "websecure", resolver: "letsencrypt" },
         backends: &NEBTreeSet::new(backend),
         response_timeout: None,
     };
-    Routes::new([route])?.render()
+    let (routes, within) = (Routes::new([route])?, Duration::from_secs(30));
+    let change = proxy.prepare("orders", &routes).await?;
+    if let Err(error) = proxy.switch(&change, &routes, within).await {
+        proxy.restore(&change, &routes, within).await?;
+        return Err(error);
+    }
+    proxy.drain(&change, within).await.map(drop)
 }
 ```
 
-- Start Traefik with `traefik::startup::Startup::arguments`, which names its entry points and ACME resolver
-- Read Traefik's API from inside its own network namespace, where it answers on the loopback address
-- Traefik requests a certificate once, as it loads a route. Publish the route's DNS records before writing its file
-- `traefik::runtime::LoadedConfiguration` decodes `Administration::configuration_url`. Traffic moves once `Routes::are_loaded` holds
+- Start Traefik with `traefik::startup::Startup::arguments`, which names its entry points, health endpoint and ACME resolver
+- `prepare` names one file of routes, which changes as a whole. Give hostnames that change independently their own files
+- `Switch` records the previous routes of the file and the backends that lose traffic. Store it before calling `switch`
+- `switch` returns once the proxy serves the new routes and none it replaced. Empty `Routes` remove the file
+- `drain` waits until no connection to a retired backend remains, or until the time ends
+- `Proxy::install` writes any other file of routers, middlewares and services from `traefik::configuration`
 - `Routes::with_upstreams` moves every backend to another address and keeps its scheme, path and query
-- `traefik::configuration` holds the file's own types for routers, middlewares and services beyond a route
+- Traefik requests a certificate once, as it loads a route. Publish the route's DNS records before `switch`
 
-## [01]-[CERTIFICATE_READINESS]
+## [02]-[CERTIFICATE_READINESS]
 
-Pass the full response from `Administration::certificates_url`, DNS host names and an observation time to `traefik::certificates::Certificate::cover`. Each host keeps its spelling and maps to the selected certificate's SHA-256 fingerprint. One missing, ambiguous or unusable selection returns `None` for all hosts.
+`Proxy::certificates` waits for a certificate that covers every given hostname. `traefik::certificates::Certificate::cover` judges a response of `Administration::certificates_url` at a given time. Each host keeps its spelling and maps to the selected certificate's SHA-256 fingerprint. One missing, ambiguous or unusable selection returns `None` for all hosts.
 
 Traefik ranks matching certificates by their complete sorted names, including common names. An expired exact match can hide a valid wildcard. Different fingerprints for the winning name list leave selection ambiguous.
 

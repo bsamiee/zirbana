@@ -11,13 +11,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 use uuid::Uuid;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::{Identity, Lookup, Operation, Progress, ProviderError, Submission};
-use zirbana_edge::Tunnel;
 use zirbana_state::records::Revision;
-use zirbana_virtual_networks::Outcome;
-use zirbana_virtual_networks::nat_gateways::NatGateway;
-use zirbana_virtual_networks::networks::Network;
-use zirbana_virtual_networks::peerings::Peering;
-use zirbana_virtual_networks::routes::{IpForwarding, Route, TableAttachment, TableIdentity};
 
 use crate::DeploymentError;
 use crate::journal::{self, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
@@ -37,41 +31,10 @@ pub(crate) trait Resource: Serialize {
     fn failure(&self) -> Option<&str> { None }
 }
 
-macro_rules! identified {
-    ($($resource:ty => |$held:ident| ($id:expr, $immutable:expr)),+ $(,)?) => {$(
-        impl Resource for $resource {
-            fn identity(&self) -> Identity {
-                let $held = self;
-                Identity { id: $id.clone(), immutable: $immutable.clone() }
-            }
-        }
-    )+};
-}
-
-identified! {
-    IpForwarding => |held| (held.interface, held.interface),
-    NatGateway => |held| (held.id, held.id),
-    Network => |held| (held.id, held.identity),
-    Route => |held| (held.id, held.identity),
-    TableAttachment => |held| (held.table, held.identity),
-    TableIdentity => |held| (held.id, held.identity),
-}
-
 impl<T: Serialize> Resource for zirbana_accounts::Observation<T> {
     fn identity(&self) -> Identity { self.identity.clone() }
 
     fn failure(&self) -> Option<&str> { self.failure.as_deref() }
-}
-
-impl Resource for Tunnel<Uuid> {
-    fn identity(&self) -> Identity { Identity { id: self.id.to_string(), immutable: self.id.to_string() } }
-}
-
-impl Resource for Peering {
-    fn identity(&self) -> Identity {
-        let id = self.identities.first().cloned().unwrap_or_default();
-        Identity { immutable: id.clone(), id }
-    }
 }
 
 pub(crate) struct Steps<Read, Reached, Send, Status> {
@@ -186,6 +149,10 @@ impl Provisioning<'_> {
         pending.unwrap_or_else(|| OperationId { revision: self.revision, target: target.clone(), action })
     }
 
+    pub(crate) fn latest(&self, id: &OperationId) -> OperationId {
+        self.state().journal().latest_where(&id.target, |held, _| held.action == id.action).map_or_else(|| id.clone(), |(held, _)| held.clone())
+    }
+
     pub(crate) async fn ensure<T: Resource>(
         &self,
         (target, acquisition, replaces): (&OperationTarget, OperationAction, bool),
@@ -240,7 +207,7 @@ impl Provisioning<'_> {
     ) -> Result<OperationId, DeploymentError> {
         let id = self.operation(target, OperationAction::Retire);
         match self.converge(&id, steps).await? {
-            Poll::Ready(_) => Ok(id),
+            Poll::Ready(_) => Ok(self.latest(&id)),
             Poll::Pending => Err(refused(target, "removal is pending")),
         }
     }
@@ -252,11 +219,12 @@ impl Provisioning<'_> {
         let stored = self.state();
         let recorded = stored.journal();
         let children = recorded.iter().filter_map(|(id, _)| match (target, &id.target) {
-            (OperationTarget::VirtualNetwork(parent), OperationTarget::InternetAccess(network) | OperationTarget::Subnet { network, .. })
-                if parent == network && recorded.current(&id.target).is_some_and(|(latest, _)| latest == id) =>
-                Some(&id.target),
+            (OperationTarget::VirtualNetwork(parent), OperationTarget::InternetAccess(network) | OperationTarget::Subnet { network, .. } | OperationTarget::SubnetRouteTable { network, .. }) =>
+                (parent == network).then_some(id),
+            (OperationTarget::Subnet { network, subnet }, OperationTarget::SubnetRouteTable { network: held, subnet: prefix }) => ((network, subnet) == (held, prefix)).then_some(id),
             _ => None,
         });
+        let children = children.filter(|id| recorded.current(&id.target).is_some_and(|(latest, _)| latest == *id)).map(|id| &id.target);
         let removals = children.chain([target]).map(|held| self.operation(held, OperationAction::Retire)).collect::<Vec<_>>();
         self.claim
             .update(|state| {
@@ -329,7 +297,8 @@ impl Provisioning<'_> {
         let state = self.state();
         let existing = state.journal().get(id);
         let settled = existing.is_some_and(|entry| entry.outcome().is_some());
-        let (request, mut evidence) = self.begin(id, machine, intent).await?;
+        let (id, request, mut evidence) = self.begin(id, machine, intent).await?;
+        let id = &id;
         let held = allocation(&self.state(), &id.target)?.ok_or_else(|| refused(&id.target, "has no active operation"))?;
         let creates = matches!(id.action, OperationAction::Create | OperationAction::Capture);
         let once = !repeats && (creates || precondition.is_some());
@@ -339,11 +308,11 @@ impl Provisioning<'_> {
         loop {
             let insisting = evidence.submission().is_some() && insists.take_if(|at| Instant::now() >= *at).is_some();
             pending = pending.filter(|_| !insisting);
-            let mut stated = None;
+            let (mut stated, mut has_advanced) = (None, false);
             if let Some(operation) = pending.filter(|_| !settled) {
                 match status(operation).await? {
                     Progress::Pending { after } => stated = after,
-                    Progress::Finished | Progress::Expired => pending = None,
+                    Progress::Finished | Progress::Expired => (pending, has_advanced) = (None, true),
                     Progress::Awaiting(step) => return Err(refused(&id.target, step)),
                     Progress::Failed { reason } => {
                         if !creates || read(Some(identified.lookup())).await?.is_none() {
@@ -395,10 +364,10 @@ impl Provisioning<'_> {
                         return Err(refused(&id.target, "has an unresolved creation request with no visible resource. Recover the original request before ordering another")),
                     Dispatch::Sending if once => false,
                     Dispatch::Prepared | Dispatch::Sending => !creates || repeats || found.is_none(),
-                    Dispatch::Submitted(_) => insisting || repeats && observed != evidence.observed,
+                    Dispatch::Submitted(_) => insisting || repeats && (has_advanced || observed != evidence.observed),
                 };
                 if due {
-                    if once {
+                    if once || matches!(evidence.dispatch, Dispatch::Prepared) {
                         evidence.dispatch = Dispatch::Sending;
                         self.claim.receive(id, evidence.receipt(request)?).await?;
                     } else {
@@ -419,9 +388,9 @@ impl Provisioning<'_> {
         }
     }
 
-    pub(crate) async fn prepare(&self, id: &OperationId, intent: Value) -> Result<Uuid, DeploymentError> { self.begin(id, None, intent).await.map(|(request, _)| request) }
+    pub(crate) async fn prepare(&self, id: &OperationId, intent: Value) -> Result<Uuid, DeploymentError> { self.begin(id, None, intent).await.map(|(_, request, _)| request) }
 
-    async fn begin(&self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(Uuid, Evidence), DeploymentError> {
+    async fn begin(&self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(OperationId, Uuid, Evidence), DeploymentError> {
         let stored = self.state();
         let journal = stored.journal();
         if let Some(entry) = journal.get(id) {
@@ -429,10 +398,20 @@ impl Provisioning<'_> {
                 return Err(refused(&id.target, reason));
             }
             let recorded = Evidence::of(entry)?.unwrap_or_else(|| Evidence { intent: intent.clone(), owner: None, dispatch: Dispatch::Prepared, observed: None });
-            if recorded.intent != intent {
-                return Err(refused(&id.target, "was requested with settings that differ from the declared ones"));
-            }
-            return Ok((entry.request(), recorded));
+            return match recorded.dispatch {
+                _ if recorded.intent == intent => Ok((id.clone(), entry.request(), recorded)),
+                Dispatch::Prepared if entry.outcome().is_none() => {
+                    let (next, corrected) = (OperationId { revision: self.revision, ..id.clone() }, Evidence { intent, ..recorded });
+                    let replace = |state: &mut Snapshot| {
+                        let request = state.journal_mut().replace(id, &next, Timestamp::now(), machine)?;
+                        state.journal_mut().receive(&next, corrected.receipt(request)?)?;
+                        Ok::<_, DeploymentError>(request)
+                    };
+                    let request = self.claim.update(replace).await?;
+                    Ok((next, request, corrected))
+                }
+                _ => Err(refused(&id.target, "was requested with settings that differ from the declared ones, and the provider may hold that request")),
+            };
         }
         let held = allocation(&self.state(), &id.target)?;
         let evidence = Evidence { intent, owner: held.as_ref().map(|held| held.owner), dispatch: Dispatch::Prepared, observed: held.and_then(|held| Some((held.identity?, held.observed))) };
@@ -441,7 +420,7 @@ impl Provisioning<'_> {
                 let (draft, now) = (state.journal_mut(), Timestamp::now());
                 let request = draft.intend(id, now, machine)?;
                 draft.receive(id, evidence.receipt(request)?)?;
-                Ok((request, evidence))
+                Ok((id.clone(), request, evidence))
             })
             .await
     }
@@ -457,13 +436,6 @@ impl Provisioning<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn sent<T: Resource>(outcome: Outcome<T>) -> Submission {
-    match outcome {
-        Outcome::Ready(resource) => submission(resource.identity().id, None),
-        Outcome::Pending { resource, operation } => submission(resource, Some(operation)),
-    }
-}
 
 pub(crate) fn intent<T: DeserializeOwned>(state: &Snapshot, id: &OperationId) -> Result<Option<T>, DeploymentError> { state.journal().get(id).map(requested).transpose().map(Option::flatten) }
 
@@ -498,6 +470,10 @@ pub(crate) fn refused(target: &OperationTarget, reason: impl Into<String>) -> De
 
 pub(crate) fn origin<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state journal::Operation)> {
     active_operations(state, target).into_iter().find(|(id, _)| ACQUISITIONS.contains(&id.action))
+}
+
+pub(crate) fn intents<T: DeserializeOwned>(state: &Snapshot, target: &OperationTarget) -> Result<Vec<T>, DeploymentError> {
+    active_operations(state, target).into_iter().filter_map(|(_, entry)| requested(entry).transpose()).collect()
 }
 
 fn active_operations<'state>(state: &'state Snapshot, target: &OperationTarget) -> Vec<(&'state OperationId, &'state journal::Operation)> {

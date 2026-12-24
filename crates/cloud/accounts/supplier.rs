@@ -35,11 +35,11 @@ pub trait Resource: Debug + Send + Sync + Sized + 'static {
 pub trait Scope: Debug + Send + Sync {
     fn provider(&self) -> Provider;
 
-    fn location(&self) -> &Location;
+    fn location(&self) -> &Location { const { &Location { region: None, zone: None } } }
 
     async fn account(&self) -> Result<Option<String>, ProviderError>;
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError>;
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }
 }
 
 #[async_trait]

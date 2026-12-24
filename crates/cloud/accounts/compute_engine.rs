@@ -1,5 +1,4 @@
 use core::error;
-use std::collections::HashMap;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -38,7 +37,7 @@ pub struct Path<'path> {
 }
 
 #[async_trait]
-pub trait Mutation: Sized {
+pub trait Mutation: Sized + Send {
     #[must_use]
     fn identified(self, _: Uuid) -> Self { self }
 
@@ -47,7 +46,20 @@ pub trait Mutation: Sized {
 
 #[async_trait]
 pub trait Native: Sized + Send {
-    fn path<'path>(_: &'path Project, _: &'path resource::Location, name: &'path str) -> Result<Path<'path>, ProviderError> { Ok(Path { place: "", name }) }
+    const COLLECTION: &'static str;
+    const MARKS: bool;
+
+    fn place<'place>(_: &'place Project, _: &'place resource::Location) -> Result<&'place str, ProviderError> { Ok("") }
+
+    fn path<'path>(project: &'path Project, location: &'path resource::Location, id: &'path str) -> Result<Path<'path>, ProviderError> {
+        let is_own = |held: &str, collection: &str| held == project.id && collection == Self::COLLECTION;
+        match *resource_path(id).split('/').collect::<Vec<_>>() {
+            [name] => Ok(Path { place: Self::place(project, location)?, name }),
+            ["projects", held, "global", collection, name] if is_own(held, collection) => Ok(Path { place: "", name }),
+            ["projects", held, "regions" | "zones", place, collection, name] if is_own(held, collection) => Ok(Path { place, name }),
+            _ => Err(PROVIDER.refuse(id, "it is in another project or of another kind")),
+        }
+    }
 
     fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError>;
 
@@ -57,7 +69,7 @@ pub trait Native: Sized + Send {
 
     fn insert(self, path: Path<'_>) -> impl Mutation;
 
-    fn mark(self, path: Path<'_>, owner: Uuid) -> impl Mutation;
+    fn mark(self, path: Path<'_>, owner: Uuid) -> Result<impl Mutation, ProviderError>;
 
     fn delete(path: Path<'_>) -> impl Mutation;
 }
@@ -88,7 +100,8 @@ impl<T: Kind> Supplier<T> for Project {
                 Some(native) => T::observe(self, native).await.map(Some),
                 None => Ok(None),
             },
-            Err(_) => lookup.select(PROVIDER, observations(self, Some(format!("name = {name:?}")))).await,
+            Err(_) if !name.contains('/') => lookup.select(PROVIDER, observations(self, Some(format!("name = {name:?}")))).await,
+            Err(error) => Err(error),
         }
     }
 
@@ -101,9 +114,11 @@ impl<T: Kind> Supplier<T> for Project {
         Ok(Submission::new(name, operation))
     }
 
+    fn marks(&self) -> bool { T::Native::MARKS }
+
     async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (path, native) = current::<T::Native, _>(self, found).await?;
-        native.mark(path, owner).submit(self, owner).await.map(Some)
+        native.mark(path, owner)?.submit(self, owner).await.map(Some)
     }
 
     async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -151,23 +166,49 @@ macro_rules! listing {
     }};
 }
 
+macro_rules! owned {
+    ($module:ident $name:ident [$($field:ident)?] $labels:ident on $labeled:ident) => {
+        const MARKS: bool = true;
+
+        fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
+            let owner = Owner::among(self.labels.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+            observation(self.name.as_deref(), (self.name.as_deref(), self.id), location!(self $($field)?), owner, ready, observed)
+        }
+
+        fn mark(self, path: Path<'_>, owner: Uuid) -> Result<impl Mutation, ProviderError> {
+            let body = model::$labels::new().set_or_clear_label_fingerprint(self.label_fingerprint).set_labels(self.labels.into_iter().chain(marks(owner)));
+            Ok(model::$module::SetLabelsRequest::new().${concat(set_, $labeled)}(path.name).set_body(body)$(.${concat(set_, $field)}(path.place))?)
+        }
+    };
+    ($module:ident $name:ident [$($field:ident)?]) => {
+        const MARKS: bool = false;
+
+        fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
+            observation(self.name.as_deref(), (self.self_link.as_deref().map(resource_path), self.id), location!(self $($field)?), described(self.description.as_deref()), ready, observed)
+        }
+
+        fn mark(self, path: Path<'_>, _: Uuid) -> Result<impl Mutation, ProviderError> { Err::<model::$module::InsertRequest, _>(PROVIDER.unmarkable(path.name)) }
+    };
+}
+
+macro_rules! location {
+    ($native:ident $($field:ident)?) => { resource::Location { $($field: last($native.$field.as_deref()),)? ..resource::Location::default() } };
+}
+
 macro_rules! resources {
-    ($($client:ident $module:ident $native:ident $name:ident $place:tt [$($field:ident)?] $labels:ident on $labeled:ident { $($call:ident $request:ident),* })+) => {$(
+    ($($client:ident $module:ident $native:ident $name:ident $place:tt [$($field:ident)?] ($($labels:ident on $labeled:ident $($labeling:ident)?)?) { $($call:ident $request:ident),* })+) => {$(
         $(mutation!($client $module $place $call $request id);)*
         mutation!($client $module $place insert InsertRequest id);
         mutation!($client $module $place delete DeleteRequest id);
-        mutation!($client $module $place set_labels SetLabelsRequest $(${ignore($field)} id)?);
+        $(mutation!($client $module $place set_labels SetLabelsRequest $($labeling)?);)?
 
         #[async_trait]
         impl Native for model::$native {
-            $(fn path<'path>(project: &'path Project, location: &'path resource::Location, name: &'path str) -> Result<Path<'path>, ProviderError> {
-                Ok(Path { place: ${concat($field, _of)}(project, location)?, name })
-            })?
+            const COLLECTION: &'static str = stringify!($module);
 
-            fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
-                let location = resource::Location { $($field: last(self.$field.as_deref()),)? ..resource::Location::default() };
-                observation(self.name.as_deref(), self.id, location, &self.labels, ready, observed)
-            }
+            owned!($module $name [$($field)?] $($labels on $labeled)?);
+
+            $(fn place<'place>(project: &'place Project, location: &'place resource::Location) -> Result<&'place str, ProviderError> { ${concat($field, _of)}(project, location) })?
 
             fn list(project: &Project, filter: Option<String>) -> BoxStream<'_, Result<Self, ProviderError>> {
                 let listed = async move {
@@ -184,25 +225,24 @@ macro_rules! resources {
 
             fn insert(self, path: Path<'_>) -> impl Mutation { model::$module::InsertRequest::new().set_body(self.set_name(path.name))$(.${concat(set_, $field)}(path.place))? }
 
-            fn mark(self, path: Path<'_>, owner: Uuid) -> impl Mutation {
-                let body = model::$labels::new().set_or_clear_label_fingerprint(self.label_fingerprint).set_labels(self.labels.into_iter().chain(marks(owner)));
-                model::$module::SetLabelsRequest::new().${concat(set_, $labeled)}(path.name).set_body(body)$(.${concat(set_, $field)}(path.place))?
-            }
-
             fn delete(path: Path<'_>) -> impl Mutation { model::$module::DeleteRequest::new().${concat(set_, $name)}(path.name)$(.${concat(set_, $field)}(path.place))? }
         }
     )+};
 }
 
 resources! {
-    Addresses addresses Address address (Region region) [region] RegionSetLabelsRequest on resource {}
-    Disks disks Disk disk (Zone zone) [zone] ZoneSetLabelsRequest on resource { resize ResizeRequest }
-    Images images Image image (Global) [] GlobalSetLabelsRequest on resource {}
-    Instances instances Instance instance (Zone zone) [zone] InstancesSetLabelsRequest on instance {
+    Addresses addresses Address address (Region region) [region] (RegionSetLabelsRequest on resource id) {}
+    Disks disks Disk disk (Zone zone) [zone] (ZoneSetLabelsRequest on resource id) { resize ResizeRequest }
+    Firewalls firewalls Firewall firewall (Global) [] () { update UpdateRequest }
+    Images images Image image (Global) [] (GlobalSetLabelsRequest on resource) {}
+    Instances instances Instance instance (Zone zone) [zone] (InstancesSetLabelsRequest on instance id) {
         add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest,
-        set_disk_auto_delete SetDiskAutoDeleteRequest, set_machine_type SetMachineTypeRequest, start StartRequest, stop StopRequest
+        set_disk_auto_delete SetDiskAutoDeleteRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest
     }
-    Snapshots snapshots Snapshot snapshot (Global) [] GlobalSetLabelsRequest on resource {}
+    Networks networks Network network (Global) [] () { add_peering AddPeeringRequest, remove_peering RemovePeeringRequest }
+    Routes routes Route route (Global) [] () {}
+    Snapshots snapshots Snapshot snapshot (Global) [] (GlobalSetLabelsRequest on resource) {}
+    Subnetworks subnetworks Subnetwork subnetwork (Region region) [region] () {}
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -235,11 +275,10 @@ pub fn resource_path(link: &str) -> &str {
     ["https://compute.googleapis.com/compute/v1/", "https://www.googleapis.com/compute/v1/"].into_iter().find_map(|prefix| link.strip_prefix(prefix)).unwrap_or(link)
 }
 
-fn observation<T>(name: Option<&str>, id: Option<u64>, location: resource::Location, labels: &HashMap<String, String>, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
-    let (name, id) = name.zip(id).ok_or_else(|| ProviderError::incomplete(PROVIDER, name.unwrap_or("a Compute Engine resource")))?;
+fn observation<T>(name: Option<&str>, identity: (Option<&str>, Option<u64>), location: resource::Location, owner: Option<Owner>, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
+    let (name, (id, immutable)) = name.zip(identity.0.zip(identity.1)).ok_or_else(|| ProviderError::incomplete(PROVIDER, name.unwrap_or("a Compute Engine resource")))?;
     let location = resource::Location { region: region(&location).map(str::to_owned), ..location };
-    let owner = Owner::among(labels.iter().map(|(key, value)| (key.as_str(), value.as_str())));
-    Ok(Observation { name: Some(name.to_owned()), location, ..Observation::new(name, id.to_string(), owner, ready, observed) })
+    Ok(Observation { name: Some(name.to_owned()), location, ..Observation::new(id, immutable.to_string(), owner, ready, observed) })
 }
 
 fn observations<T: Kind>(project: &Project, filter: Option<String>) -> Discovery<'_, T> {
@@ -257,7 +296,8 @@ where Held: Sync {
 #[must_use]
 pub fn marks(owner: Uuid) -> [(String, String); 1] { [(Owner::KEY.to_owned(), owner.to_string())] }
 
-// --- [PLACES]
+#[must_use]
+pub fn described(description: Option<&str>) -> Option<Owner> { description?.parse().ok().map(Owner::Request) }
 
 pub fn zone_of<'place>(project: &'place Project, location: &'place resource::Location) -> Result<&'place str, ProviderError> {
     location.zone.as_deref().or(project.location.zone.as_deref()).ok_or_else(|| PROVIDER.refuse(&project.id, "the resource needs a zone"))

@@ -12,128 +12,25 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Client, Resource, Revision, resource_url};
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::azure::{Resource, ResourceType, Revision, Subscription};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Discovery, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
 
 use super::{Visibility, Zone, ZoneProvider, named};
-use crate::changes::{Capabilities, ObservedRecord, RecordChange, observations, sequence};
+use crate::changes::{Capabilities, Record, RecordChange, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
-use crate::records::{RecordKey, RecordSet, Ttl, absolute, is_supported, relative};
+use crate::records::{RecordKey, RecordSet, Ttl, relative};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Azure;
 
-const DNS_API: &str = "2018-05-01";
+const ZONES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "dnsZones", version: "2018-05-01" };
 
 const UNSUPPORTED: [RecordType; 2] = [RecordType::HTTPS, RecordType::SVCB];
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct Zones {
-    pub client: Client,
-    pub subscription: String,
-    pub resource_group: String,
-}
-
-#[async_trait]
-impl ZoneProvider for Zones {
-    fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, unsupported: &UNSUPPORTED, ..Capabilities::default() } }
-
-    async fn read(&self, domain: &str) -> Result<Option<(Zone, Option<Uuid>)>, DnsError> {
-        let url = self.url(domain, &[])?;
-        let Some(found) = self.client.find::<Resource<ZoneProperties>>(&url).await? else { return Ok(None) };
-        named(domain, PROVIDER, found.name.as_deref().unwrap_or_default())?;
-        let request = found.tag("operation").and_then(|value| value.parse().ok());
-        let properties = found.properties.ok_or_else(|| ProviderError::incomplete(PROVIDER, &url))?;
-        let visibility = match properties.zone_type.as_deref() {
-            Some("Public") => Some(Visibility::Public),
-            Some("Private") => Some(Visibility::Private),
-            _ => None,
-        };
-        let zone = Zone::new(domain, Some(PROVIDER), url.path().to_ascii_lowercase(), properties.name_servers);
-        Ok(Some((Zone { visibility, ..zone }, request)))
-    }
-
-    async fn create(&self, domain: &str, request: Uuid) -> Result<(Zone, Option<Operation>), DnsError> {
-        let body = json!({ "location": "global", "tags": { "operation": request }, "properties": { "zoneType": "Public" } });
-        let operation = self.client.change(Method::Put, &self.url(domain, &[])?, Some(Revision::New), request, Some(&body)).await?;
-        let made = self.read(domain).await.map_err(|source| ProviderError::sdk(PROVIDER, "read the new DNS zone")(source).unconfirmed())?;
-        made.map(|(zone, _)| (zone, operation)).ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed().into())
-    }
-
-    async fn records(&self, zone: &Zone, keys: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError> {
-        let apex = zone.apex()?;
-        let rows = if keys.iter().any(|key| key.kind == RecordType::CNAME) {
-            self.client.list::<Resource<RecordProperties>>(self.url(&zone.domain, &["all"])?).try_collect::<Vec<_>>().await?
-        } else {
-            let names = keys.iter().map(|key| relative(&key.name, &apex).map(|name| (key.kind, name))).collect::<Result<BTreeSet<_>, _>>()?;
-            let aliases = names.iter().filter(|(_, name)| name != "@").map(|(_, name)| (RecordType::CNAME, name.clone()));
-            let lookups = names.iter().cloned().chain(aliases).collect::<BTreeSet<_>>();
-            let found = join_all(lookups.iter().map(async |(kind, name)| self.client.find::<Resource<RecordProperties>>(&self.url(&zone.domain, &[(*kind).into(), name])?).await))
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?;
-            found.into_iter().flatten().collect()
-        };
-        observations(
-            rows,
-            keys,
-            |row| {
-                let missing = || ProviderError::incomplete(PROVIDER, &zone.domain);
-                let kind = row.kind.as_deref().and_then(|kind| kind.rsplit('/').next()).ok_or_else(missing)?;
-                let name = match row.name.as_deref().ok_or_else(missing)? {
-                    "@" => apex.clone(),
-                    name => absolute(&format!("{name}.{apex}"))?,
-                };
-                Ok(RecordKey { name, kind: kind.parse().unwrap_or(RecordType::Unknown(0)) })
-            },
-            |row, key| {
-                let properties = row.properties.as_ref().ok_or_else(|| ProviderError::incomplete(PROVIDER, key))?;
-                let is_plain = properties.target_resource.as_ref().is_none_or(|target| target.as_object().is_some_and(Map::is_empty));
-                let value = (is_plain && is_supported(key.kind)).then(|| properties.decode(key)).transpose()?;
-                Ok((value, properties.metadata.get("owner").cloned(), json!({ "etag": row.etag, "metadata": properties.metadata })))
-            },
-        )
-    }
-
-    async fn change(&self, zone: &Zone, changes: &[RecordChange], held: &[ObservedRecord], owner: &str) -> Result<Vec<Operation>, DnsError> {
-        let apex = zone.apex()?;
-        let requests = changes.iter().sorted_by_key(|change| change.desired().is_some()).map(|change| {
-            let key = change.key();
-            let current = held.iter().find(|row| row.key == *key).map(|row| Native::deserialize(&row.native)).transpose();
-            let current = current.map_err(ProviderError::sdk(PROVIDER, "read the held record set"))?;
-            let metadata = current.as_ref().map_or_default(|native| native.metadata.clone());
-            let mark = (key.kind != RecordType::TXT || current.is_none()).then(|| ("owner".to_owned(), owner.to_owned()));
-            let body = change.desired().map(|set| encode(set, &metadata.into_iter().chain(mark).collect())).transpose()?;
-            Ok((key, self.url(&zone.domain, &[key.kind.into(), &relative(&key.name, &apex)?])?, current.map(|native| native.etag), body))
-        });
-        sequence(
-            requests
-                .collect::<Result<Vec<_>, DnsError>>()?
-                .into_iter()
-                .map(async |(key, url, etag, body)| {
-                    let method = body.as_ref().map_or(Method::Delete, |_| Method::Put);
-                    let revision = etag.as_deref().map_or(Revision::New, Revision::Match);
-                    let answer = self.client.change(method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await;
-                    answer.map_err(|source| if source.status() == Some(StatusCode::PRECONDITION_FAILED) { DnsError::Stale(key.to_string()) } else { source.into() })
-                })
-                .collect(),
-        )
-        .await
-    }
-
-    async fn status(&self, _: &Zone, operation: &Operation) -> Result<Progress, DnsError> { Ok(self.client.status(operation).await?) }
-}
-
-impl Zones {
-    fn url(&self, domain: &str, record: &[&str]) -> Result<Url, ProviderError> {
-        let zone = ["resourceGroups", &self.resource_group, "providers", "Microsoft.Network", "dnsZones", domain];
-        resource_url(&self.subscription, &zone.iter().chain(record).copied().collect::<Vec<_>>(), DNS_API)
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,12 +38,6 @@ struct ZoneProperties {
     zone_type: Option<String>,
     #[serde(default)]
     name_servers: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Native {
-    etag: String,
-    metadata: BTreeMap<String, String>,
 }
 
 #[serde_as]
@@ -189,6 +80,95 @@ impl RecordProperties {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[async_trait]
+impl Kind<Subscription> for Zone {
+    const ENDPOINT: ResourceType = ZONES;
+
+    fn id(_: &Subscription, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
+
+    async fn observe(_: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
+        let (id, properties) = (id.to_ascii_lowercase(), native.decode::<ZoneProperties>()?);
+        let visibility = match properties.zone_type.as_deref() {
+            Some("Public") => Some(Visibility::Public),
+            Some("Private") => Some(Visibility::Private),
+            _ => None,
+        };
+        let name = native.name.as_deref().ok_or_else(|| native.incomplete())?;
+        let zone = Self { visibility, ..Self::new(name, Some(PROVIDER), &properties.name_servers) };
+        Ok(Some(Observation { revision: native.etag.clone(), ..Observation::new(&id, &id, native.owner(), true, zone) }))
+    }
+
+    async fn create(account: &Subscription, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
+        account.put::<Self>(domain, owner, json!({ "location": "global", "tags": { (Owner::KEY): owner }, "properties": { "zoneType": "Public" } })).await
+    }
+}
+
+#[async_trait]
+impl ZoneProvider for Subscription {
+    fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, unsupported: &UNSUPPORTED, ..Capabilities::default() } }
+
+    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> { if self.group.is_some() { named(self, domain) } else { Supplier::<Zone>::list(self) } }
+
+    async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
+        let (client, id, domain, apex) = (&self.client, &zone.identity.id, &zone.observed.domain, zone.observed.apex()?);
+        let direct = keys.filter(|wanted| wanted.iter().all(|key| key.kind != RecordType::CNAME));
+        let rows = if let Some(direct) = direct {
+            let names = direct.iter().map(|key| relative(&key.name, &apex).map(|name| (key.kind, name))).collect::<Result<BTreeSet<_>, _>>()?;
+            let aliases = names.iter().filter(|(_, name)| name != "@").map(|(_, name)| (RecordType::CNAME, name.clone()));
+            let lookups = names.iter().cloned().chain(aliases).collect::<BTreeSet<_>>();
+            let found = join_all(lookups.iter().map(async |(kind, name)| client.find::<Resource<RecordProperties>>(&url(self, id, &[(*kind).into(), name])?).await))
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            found.into_iter().flatten().collect()
+        } else {
+            client.list::<Resource<RecordProperties>>(url(self, id, &["all"])?).try_collect::<Vec<_>>().await?
+        };
+        let observe = |row: Resource<RecordProperties>| {
+            let missing = || ProviderError::incomplete(PROVIDER, domain);
+            let kind = row.kind.as_deref().and_then(|kind| kind.rsplit('/').next()).ok_or_else(missing)?;
+            let key = RecordKey::within(&apex, row.name.as_deref().ok_or_else(missing)?, kind)?;
+            let properties = row.properties.ok_or_else(|| ProviderError::incomplete(PROVIDER, &key))?;
+            let is_plain = properties.target_resource.as_ref().is_none_or(|target| target.as_object().is_some_and(Map::is_empty));
+            let owner = Owner::among(properties.metadata.iter().map(|(field, mark)| (field.as_str(), mark.as_str())));
+            let value = is_plain.then(|| properties.decode(&key));
+            Ok(Observation { owner, revision: row.etag, ..Record::observe(key, row.id, value, json!(properties.metadata)) })
+        };
+        rows.into_iter().map(observe).collect()
+    }
+
+    async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], owner: Uuid) -> Result<Vec<Operation>, DnsError> {
+        let apex = zone.observed.apex()?;
+        let requests = changes.iter().sorted_by_key(|change| change.desired().is_some()).map(|change| {
+            let key = change.key();
+            let current = held.iter().find(|row| row.observed.key == *key);
+            let metadata = current.map(|row| BTreeMap::<String, String>::deserialize(&row.observed.native)).transpose().map_err(ProviderError::sdk(PROVIDER, "read the held record set"))?;
+            let mark = (key.kind != RecordType::TXT || current.is_none()).then(|| (Owner::KEY.to_owned(), owner.to_string()));
+            let body = change.desired().map(|set| encode(set, &metadata.into_iter().flatten().chain(mark).collect())).transpose()?;
+            Ok((key, url(self, &zone.identity.id, &[key.kind.into(), &relative(&key.name, &apex)?])?, current.and_then(|row| row.revision.as_deref()), body))
+        });
+        sequence(
+            requests
+                .collect::<Result<Vec<_>, DnsError>>()?
+                .into_iter()
+                .map(async |(key, url, etag, body)| {
+                    let method = body.as_ref().map_or(Method::Delete, |_| Method::Put);
+                    let revision = etag.map_or(Revision::New, Revision::Match);
+                    let answer = self.client.change(method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await;
+                    answer.map_err(|source| if source.status() == Some(StatusCode::PRECONDITION_FAILED) { DnsError::Stale(key.to_string()) } else { source.into() })
+                })
+                .collect(),
+        )
+        .await
+    }
+}
+
+fn url(account: &Subscription, zone: &str, record: &[&str]) -> Result<Url, ProviderError> {
+    let mut url = account.url(ZONES, zone)?;
+    url.path_segments_mut().map_err(|()| ProviderError::incomplete(PROVIDER, zone))?.extend(record);
+    Ok(url)
+}
 
 fn layout(key: &RecordKey) -> Result<(&'static str, &'static str), DnsError> {
     match key.kind {

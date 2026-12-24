@@ -76,7 +76,7 @@ impl Propagation {
 
 impl ZoneClient {
     pub async fn private_resolution(&self, resolver: SocketAddr, records: &RecordSet, limit: Duration) -> Result<Answer, DnsError> {
-        let zone = self.zone();
+        let zone = &self.zone.observed;
         let key = records.key();
         let apex = zone.holding(key)?;
         let unresolved = "resolve a private DNS record";
@@ -88,27 +88,25 @@ impl ZoneClient {
     }
 }
 
-pub async fn propagation(zone: &Zone, records: &RecordSet, limit: Duration) -> Result<Propagation, DnsError> {
-    let key = records.key();
-    let apex = zone.holding(key)?;
+pub async fn propagation(zone: &Zone, sets: &[RecordSet], limit: Duration) -> Result<Vec<Propagation>, DnsError> {
+    let Some(first) = sets.first() else { return Ok(Vec::new()) };
+    let apex = zone.holding(first.key())?;
+    sets.iter().try_for_each(|set| zone.holding(set.key()).map(drop))?;
     (zone.visibility != Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&zone.domain, "public name servers do not serve a private zone"))?;
-    let resolver = resolver()?;
+    let (resolver, deadline) = (resolver()?, deadline(limit)?);
     let names = zone.name_servers.iter().map(|name| absolute(name)).collect::<Result<BTreeSet<_>, _>>()?;
-    let deadline = deadline(limit)?;
     let (delegated, glue) = match delegation(resolver, &apex, deadline).await {
         Ok((delegated, glue)) => (Ok(delegated), glue),
         Err(reason) => (Err(reason), HashMap::new()),
     };
-    let synthesized = zone.provider == Some(Provider::Cloudflare) && (records.is_proxied() || key.kind == RecordType::CNAME && key.name == apex);
     let concurrent = resolver.options().num_concurrent_reqs.max(1);
-    let name_servers = stream::iter(names.into_iter().map(|server| {
-        let addresses = glue.get(&server);
-        sample(resolver, server, addresses, &apex, records, synthesized, deadline)
-    }))
-    .buffered(concurrent)
-    .collect()
-    .await;
-    Ok(Propagation { delegated, name_servers })
+    let served = stream::iter(sets).then(async |records| {
+        let key = records.key();
+        let synthesized = zone.provider == Some(Provider::Cloudflare) && (records.is_proxied() || key.kind == RecordType::CNAME && key.name == apex);
+        let answered = names.iter().map(|server| sample(resolver, server.clone(), glue.get(server), &apex, records, synthesized, deadline));
+        Propagation { delegated: delegated.clone(), name_servers: stream::iter(answered).buffered(concurrent).collect().await }
+    });
+    Ok(served.collect().await)
 }
 
 async fn sample(resolver: &TokioResolver, server: Name, glue: Option<&BTreeSet<IpAddr>>, apex: &Name, records: &RecordSet, synthesized: bool, deadline: Instant) -> NameServerAnswers {
@@ -146,7 +144,7 @@ async fn query(ip: IpAddr, apex: &Name, records: &RecordSet, synthesized: bool, 
     }
 }
 
-fn deadline(limit: Duration) -> Result<Instant, DnsError> { Instant::now().checked_add(limit).ok_or_else(|| DnsError::refused("the DNS query deadline", "it exceeds the host clock range")) }
+pub(crate) fn deadline(limit: Duration) -> Result<Instant, DnsError> { Instant::now().checked_add(limit).ok_or_else(|| DnsError::refused("the DNS query deadline", "it exceeds the host clock range")) }
 
 fn answer(apex: &Name, records: &RecordSet, synthesized: bool, require_authority: bool, responses: Vec<DnsResponse>) -> Answer {
     let declined = responses.iter().find_map(|answer| {

@@ -1,5 +1,6 @@
 use core::num::NonZero;
 
+use derive_more::Deref;
 use futures::{TryStreamExt, stream};
 use itertools::Itertools;
 use reqwest::{Method, RequestBuilder};
@@ -12,17 +13,20 @@ use crate::provider::Provider;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deref)]
 pub struct Client(http::Client);
 
 impl Client {
     pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(Provider::Cloudflare, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self) }
 
-    pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> { self.0.request(method, path) }
-
     pub async fn read<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>
     where T: DeserializeOwned {
         self.answered(request).await.map(|(value, _)| value)
+    }
+
+    pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
+    where T: DeserializeOwned {
+        http::present(self.read(self.request(Method::GET, path)?).await)
     }
 
     pub async fn write<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>

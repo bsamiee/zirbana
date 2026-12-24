@@ -34,7 +34,7 @@ use zirbana_deployment::inspection::repair;
 use zirbana_deployment::journal::{Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_deployment::plan::Proposal;
 use zirbana_deployment::rollout::Applied;
-use zirbana_deployment::state::ClaimStore;
+use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_deployment::{Cancel, DeploymentError};
 use zirbana_state::Files;
 
@@ -198,12 +198,18 @@ impl Studio {
         Ok(report.operations)
     }
 
-    async fn recorded(&self) -> Result<(OperationId, Operation), Box<dyn Error>> {
+    async fn state(&self) -> Result<Snapshot, Box<dyn Error>> {
         let store = ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Directory(Directory::Store))), &self.project.document().backend, None);
-        let state = store.read(&self.environment).await?;
+        Ok(store.read(&self.environment).await?)
+    }
+
+    async fn recorded(&self) -> Result<(OperationId, Operation), Box<dyn Error>> {
+        let state = self.state().await?;
         let (id, operation) = state.journal().latest_where(&self.disk, |_, _| true).ok_or("missing disk request")?;
         Ok((id.clone(), operation.clone()))
     }
+
+    async fn settled(&self, id: &OperationId) -> Result<Operation, Box<dyn Error>> { Ok(self.state().await?.journal().require(id)?.clone()) }
 
     async fn pending(&self, id: &OperationId, request: &Operation) -> Result<(), Box<dyn Error>> {
         assert_matches!(self.repair().await?.as_slice(), [(reported, Err(_))] if reported == id, "{id}");
@@ -256,39 +262,46 @@ fn unconfirmed(result: Result<Applied, DeploymentError>, target: &OperationTarge
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_prepared_order_keeps_its_capacity_until_creation_finishes() -> Result<(), Box<dyn Error>> {
+async fn a_corrected_plan_replaces_an_order_that_was_never_sent() -> Result<(), Box<dyn Error>> {
     #[derive(Deserialize)]
     struct Resize {
         config: Config,
     }
 
-    let studio = Studio::new()?;
+    let mut studio = Studio::new()?;
     let (id, prepared) = studio.interrupt(|peer| &mut peer.volume).await?;
     assert_eq!((id.action, prepared.outcome()), (OperationAction::Create, None));
     assert_eq!(studio.peer().writes, [], "request {} has not left the controller", prepared.request());
 
-    studio.peer().volume = Reply::Absent;
-    let revised = Studio::project(&studio.host.home, "37GiB")?;
-    let changed = studio.apply(&revised).await;
-    assert_eq!(studio.peer().writes, [], "prepared request {} was for 20 GiB", prepared.request());
-    assert_matches!(failure(changed, &studio.disk)?, DeploymentError::Resource { .. });
-    assert_eq!(studio.recorded().await?, (id.clone(), prepared.clone()), "the changed declaration leaves the prepared request intact");
+    let interrupted = mem::take(&mut *studio.peer());
+    assert_eq!(interrupted.writes, []);
+    let original = mem::replace(&mut studio.project, Studio::project(&studio.host.home, "37GiB")?);
+    unconfirmed(studio.apply(&studio.project).await, &studio.disk)?;
+    let planned = format!("volume-{}", prepared.request().simple());
+    assert!(studio.peer().sought.remove(&planned), "the plan looks for {planned} while its request is open");
+    let (replacement, sent, disk) = studio.order().await?;
+    assert_ne!((&replacement, sent.request()), (&id, prepared.request()), "the corrected plan has a request of its own");
+    assert_eq!((disk.content_type.as_str(), disk.config.size.parse::<ByteSize>()?), ("block", ByteSize::gib(37)));
+    let replaced = studio.settled(&id).await?;
+    assert_eq!((replaced.request(), replaced.receipts()), (prepared.request(), prepared.receipts()), "the first request keeps its ID and intent");
+    assert_matches!(replaced.outcome(), Some(OperationOutcome::Rejected { .. }));
 
-    let (resumed, sent, disk) = studio.lost_reply().await?;
-    assert_eq!((resumed, sent.request(), disk.content_type.as_str(), disk.config.size.parse::<ByteSize>()?), (id.clone(), prepared.request(), "block", ByteSize::gib(20)));
+    let reverted = studio.apply(&original).await;
+    assert_matches!(failure(reverted, &studio.disk)?, DeploymentError::Resource { .. });
+    assert_eq!(studio.recorded().await?, (replacement.clone(), sent.clone()), "a sent order holds against another plan");
+    assert_eq!(studio.peer().writes.len(), 1);
 
     studio.peer().volume = disk.visible(CREATED);
-    assert_eq!(studio.repair().await?, [(id, Ok(OperationOutcome::Applied))]);
-    unconfirmed(studio.apply(&revised).await, &studio.disk)?;
+    assert_eq!(studio.repair().await?, [(replacement, Ok(OperationOutcome::Applied))]);
+    unconfirmed(studio.apply(&Studio::project(&studio.host.home, "53GiB")?).await, &studio.disk)?;
     let (growth, growing) = studio.recorded().await?;
     assert_eq!((growth.action, growing.outcome()), (OperationAction::Grow, None));
-    assert_ne!(growing.request(), prepared.request());
     let peer = studio.peer();
     let resized = match peer.writes.as_slice() {
         [_, (Method::PUT, at, body)] if at == format!("{VOLUMES}/{}?project=studio", disk.name).as_str() => Ok(read::<Resize>(body)?.config),
         writes => Err(format!("expected a resize on {}, got {writes:?}", disk.name)),
     }?;
-    assert_eq!((resized.owner, resized.size.parse::<ByteSize>()?), (prepared.request(), ByteSize::gib(37)));
+    assert_eq!((resized.owner, resized.size.parse::<ByteSize>()?), (sent.request(), ByteSize::gib(53)));
     Ok(())
 }
 

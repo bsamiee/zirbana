@@ -226,8 +226,6 @@ impl Recovery<'_> {
                 OperationTarget::VirtualNetwork(_)
                 | OperationTarget::InternetAccess(_)
                 | OperationTarget::Subnet { .. }
-                | OperationTarget::SubnetRoute { .. }
-                | OperationTarget::SubnetRouteAttachment { .. }
                 | OperationTarget::SubnetRouteTable { .. }
                 | OperationTarget::Gateway(_)
                 | OperationTarget::GuestForwarding(_)

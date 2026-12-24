@@ -5,8 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::IpNet;
 use reqwest::{Method, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
@@ -15,9 +14,9 @@ use serde_json::json;
 use serde_with::{DefaultOnNull, serde_as};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use zirbana_accounts::{Provider, ProviderError, http};
+use zirbana_accounts::{Discovery, Observation, Provider, ProviderError, Scope, http};
 
-use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, MeshProvider, Peer, Scope};
+use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, member};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -50,13 +49,13 @@ impl Client {
     pub fn connect(credential: Credential<'_>) -> Result<Self, ProviderError> {
         let api = http::Client::hosted(PROVIDER, "https://api.tailscale.com/api/v2/")?;
         match credential {
-            Credential::AccessToken(token) => api.authorized("Basic", &STANDARD.encode(format!("{token}:"))).map(|authorized| Self { api: authorized, oauth: None }),
+            Credential::AccessToken(token) => api.authorized("Bearer", token).map(|authorized| Self { api: authorized, oauth: None }),
             Credential::OauthClient { id, secret } => Ok(Self { api, oauth: Some(Arc::new(OauthClient { id: id.to_owned(), secret: secret.into(), grant: Mutex::default() })) }),
         }
     }
 
     #[must_use]
-    pub fn tailnet(&self, name: &str) -> Tailnet { Tailnet { client: self.clone(), scope: Scope { provider: PROVIDER, network: name.to_owned() } } }
+    pub fn tailnet(&self, name: &str) -> Tailnet { Tailnet { client: self.clone(), name: name.to_owned() } }
 
     async fn call<T>(&self, request: impl AsyncFnOnce(http::Client) -> Result<T, ProviderError>) -> Result<T, ProviderError> {
         let Some(oauth) = &self.oauth else { return request(self.api.clone()).await };
@@ -96,17 +95,25 @@ impl OauthClient {
 #[derive(Debug, Clone)]
 pub struct Tailnet {
     client: Client,
-    scope: Scope,
+    name: String,
 }
 
 impl Tailnet {
-    pub async fn routes(&self, peer: &Peer) -> Result<Routes, ProviderError> {
-        let id = self.scope.resource(&peer.scope, &peer.id)?;
+    fn member<'id>(&self, network: &str, id: &'id str) -> Result<&'id str, ProviderError> { member(PROVIDER, &self.name, network, id) }
+
+    fn observe(&self, device: Device) -> Observation<Peer> {
+        let id = device.node_id.filter(|id| !id.is_empty()).unwrap_or(device.id);
+        let peer = Peer { network: self.name.clone(), addresses: device.addresses, connected: device.connected_to_control };
+        Observation { name: Some(device.hostname), ..Observation::new(&id, &id, None, peer.connected != Some(false), peer) }
+    }
+
+    pub async fn routes(&self, peer: &Observation<Peer>) -> Result<Routes, ProviderError> {
+        let id = self.member(&peer.observed.network, &peer.identity.id)?;
         self.client.call(async |api| api.get(["device", id, "routes"], &[]).await).await
     }
 
-    pub async fn enable_routes(&self, peer: &Peer, enabled: &BTreeSet<IpNet>) -> Result<Routes, ProviderError> {
-        let id = self.scope.resource(&peer.scope, &peer.id)?;
+    pub async fn enable_routes(&self, peer: &Observation<Peer>, enabled: &BTreeSet<IpNet>) -> Result<Routes, ProviderError> {
+        let id = self.member(&peer.observed.network, &peer.identity.id)?;
         let path = ["device", id, "routes"];
         let routes = enabled.iter().map(IpNet::trunc).collect::<BTreeSet<_>>();
         self.client
@@ -119,25 +126,30 @@ impl Tailnet {
 }
 
 #[async_trait]
-impl MeshProvider for Tailnet {
-    async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
+impl Scope for Tailnet {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.name.clone())) }
+}
+
+#[async_trait]
+impl Peers for Tailnet {
+    fn discover(&self) -> Discovery<'_, Peer> {
         #[derive(Deserialize)]
         struct Listing {
             devices: Vec<Device>,
         }
-        let listed = self.client.call(async |api| api.get::<Listing>(["tailnet", &self.scope.network, "devices"], &[]).await).await?;
-        let peer = |device: Device| Peer {
-            name: device.hostname,
-            id: device.node_id.filter(|id| !id.is_empty()).unwrap_or(device.id),
-            addresses: device.addresses,
-            connected: device.connected_to_control,
-            scope: self.scope.clone(),
-        };
-        Ok(listed.devices.into_iter().map(peer).collect())
+        let listed = stream::once(self.client.call(async |api| api.get::<Listing>(["tailnet", &self.name, "devices"], &[]).await));
+        listed.map_ok(|listing| stream::iter(listing.devices.into_iter().map(|device| Ok(self.observe(device))))).try_flatten().boxed()
     }
 
-    async fn delete(&self, peer: &Peer) -> Result<(), ProviderError> {
-        let id = self.scope.resource(&peer.scope, &peer.id)?;
+    async fn read(&self, id: &str) -> Result<Option<Observation<Peer>>, ProviderError> {
+        let found = self.client.call(async |api| api.find::<Device>(["device", id]).await).await?;
+        Ok(found.map(|device| self.observe(device)))
+    }
+
+    async fn delete(&self, peer: &Observation<Peer>) -> Result<(), ProviderError> {
+        let id = self.member(&peer.observed.network, &peer.identity.id)?;
         self.client.call(async |api| api.delete(["device", id]).await).await
     }
 
@@ -145,12 +157,12 @@ impl MeshProvider for Tailnet {
         let tags = spec.groups.iter().map(|tag| format!("tag:{}", tag.strip_prefix("tag:").unwrap_or(tag))).collect::<BTreeSet<_>>();
         let device = json!({ "ephemeral": spec.ephemeral, "preauthorized": true, "reusable": false, "tags": tags });
         let body = json!({ "description": spec.description, "expirySeconds": spec.seconds(PROVIDER)?, "capabilities": { "devices": { "create": device } } });
-        self.client.call(async |api| api.write::<IssuedKey>(Method::POST, ["tailnet", &self.scope.network, "keys"], &body).await).await.map(|key| key.issued(&self.scope))
+        self.client.call(async |api| api.write::<IssuedKey>(Method::POST, ["tailnet", &self.name, "keys"], &body).await).await.map(|key| key.issued(&self.name))
     }
 
     async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError> {
-        let id = self.scope.resource(&key.scope, &key.id)?;
-        self.client.call(async |api| api.delete(["tailnet", &self.scope.network, "keys", id]).await).await
+        let id = self.member(&key.network, &key.id)?;
+        self.client.call(async |api| api.delete(["tailnet", &self.name, "keys", id]).await).await
     }
 }
 

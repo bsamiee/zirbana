@@ -135,7 +135,7 @@ impl Resources<'_> {
                 (described, attached)
             }
             OperationTarget::ManagedDatabase(_) => (crate::hosted::find(self.accounts, state, target).await?.map(|server| server.identity.id), None),
-            OperationTarget::Tunnel { .. } => (crate::ingress::edge::find(self.recorded, self.accounts, state, target).await?.map(|(_, tunnel)| tunnel.id.to_string()), None),
+            OperationTarget::Tunnel { .. } => (crate::ingress::edge::find(self.recorded, self.accounts, state, target).await?.map(|(_, tunnel)| tunnel.identity.id), None),
             _ => (self.topology().find(state, target).await?, None),
         };
         Ok(match (resource, attached) {

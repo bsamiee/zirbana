@@ -3,19 +3,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use zirbana::errors::grouped;
 use zirbana::names::Name;
-use zirbana::network::{Subnet, Vpc};
+use zirbana::network::Vpc;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::{Identity, Progress};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_machine::Machine;
 use zirbana_machine::sysctl::{self, forwarding_key};
-use zirbana_virtual_networks::routes::IpForwarding;
+use zirbana_virtual_networks::topology;
 
-use super::{Topology, keep, refuse, routes, segment, settled};
+use super::group::{Goal, Group};
+use super::{Topology, refuse};
 use crate::DeploymentError;
-use crate::journal::{Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use crate::provisioning::{Provisioning, Resource, Steps, recorded, submission};
-use crate::state::{Claim, Snapshot};
+use crate::journal::{Operation, OperationAction, OperationOutcome, OperationTarget};
+use crate::provisioning::{Provisioning, Resource, Steps, allocation, recorded, submission};
+use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -51,10 +52,10 @@ pub(super) async fn reconcile_guests(
     Ok(())
 }
 
-pub(super) async fn repair_guest(topology: &Topology<'_>, ssh: &zirbana_ssh::Client, claim: &Claim, id: &OperationId, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
+pub(super) async fn repair_guest(topology: &Topology<'_>, ssh: &zirbana_ssh::Client, run: &Provisioning<'_>, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
     let mut networks = topology.environment.networks.iter().filter(|network| network.provider.is_some());
     let Some((network, keys)) = networks.find_map(|network| Some((network, forwarded(network).remove(machine)?))) else { return Ok(false) };
-    forward_guest(topology, (network, machine, keys), ssh, &Provisioning { claim, revision: id.revision, deadline: None }).await
+    forward_guest(topology, (network, machine, keys), ssh, run).await
 }
 
 async fn forward_guest(
@@ -76,7 +77,7 @@ async fn forward_guest(
         async |_| read().await,
         |found, _| found.is_some(),
         async |_, _| {
-            sysctl::reconcile(&host, &topology.owner(network.id.name()), &settings).await?;
+            sysctl::reconcile(&host, &topology.owner(network.id.name()).simple().to_string(), &settings).await?;
             Ok(submission(None, None))
         },
         async |_| Ok(Progress::Finished),
@@ -95,62 +96,23 @@ fn native(state: &Snapshot, name: &Name) -> Result<String, DeploymentError> {
 
 // --- [INTERFACES]
 
-pub(super) async fn reconcile_interfaces(topology: &Topology<'_>, attachments: &BTreeMap<Name, NetworkAttachment>, enabled: bool, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
-    let mut failures = Vec::new();
-    for network in &topology.environment.networks {
-        for (subnet, member) in network.subnets.iter().flat_map(|subnet| subnet.machines.iter().map(move |member| (subnet, member))) {
-            let Some(attachment) = attachments.get(member.name()).filter(|attachment| attachment.ip_forwarding == enabled) else { continue };
-            let reconciled = Box::pin(forward_interface(topology, (network, subnet, member), Some(attachment), enabled, run)).await;
-            keep(&mut failures, network.id.name(), reconciled)?;
-        }
-    }
-    settled(failures)
-}
-
-pub(super) async fn repair_interface(topology: &Topology<'_>, claim: &Claim, id: &OperationId, member: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
-    let mut placed = topology.environment.networks.iter().flat_map(|network| network.subnets.iter().map(move |subnet| (network, subnet)));
-    let Some((network, subnet)) = placed.find(|(network, subnet)| network.provider.is_some() && subnet.machines.contains(member)) else { return Ok(false) };
-    let run = Provisioning { claim, revision: id.revision, deadline: None };
-    forward_interface(topology, (network, subnet, member), None, id.action == OperationAction::Attach, &run).await
-}
-
-async fn forward_interface(
-    topology: &Topology<'_>,
-    (network, subnet, member): (&Vpc, &Subnet, &Id<{ Kind::Machine }>),
-    attachment: Option<&NetworkAttachment>,
-    enabled: bool,
-    run: &Provisioning<'_>,
-) -> Result<bool, DeploymentError> {
+pub(super) async fn reconcile_interface(scope: &Topology<'_>, native: &topology::Topology, member: &Id<{ Kind::Machine }>, enabled: bool, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
     let (name, target) = (member.name(), OperationTarget::Gateway(member.clone()));
     let action = if enabled { OperationAction::Attach } else { OperationAction::Detach };
-    let pending = run.state().journal().unsettled_for(&target, action).is_some();
-    if !enabled && !pending && recorded::<IpForwarding>(&run.state(), &target)?.is_none_or(|recorded| !recorded.enabled) {
+    let is_pending = run.state().journal().unsettled_for(&target, action).is_some();
+    if !enabled && !is_pending && allocation(&run.state(), &target)?.is_none() {
         return Ok(true);
     }
-    let Some(vpc) = topology.open(network).await? else { return Ok(false) };
-    let (parent, gateway) = segment(&run.state(), network.id.name(), subnet.cidr)?;
-    attachment.is_none_or(|attachment| attachment.network == parent.id && attachment.subnet == gateway.id).ok_or_else(|| refuse(name, "the gateway subnet changed after provisioning"))?;
-    let interfaces = vpc.subnet(&parent, subnet).routes(&gateway);
-    let servers = run.state().contents.servers.clone();
-    let machine = routes::machine(topology.environment, &servers, name)?;
-    let observed = interfaces.ip_forwarding(machine).await?;
-    if !pending && observed.as_ref().is_none_or(|observed| observed.enabled == enabled) {
+    let goal = if enabled { Goal::Stated } else { Goal::Absent };
+    let group = Group { topology: native, keys: scope.keys(native, &target), identity: None, goal };
+    if !is_pending && group.is_reached(group.read().await?.as_ref()) {
         return Ok(true);
     }
-    let created = servers.get(name).and_then(|allocation| allocation.operation.as_ref()).is_some_and(|operation| {
-        let state = run.state();
+    let state = run.state();
+    let created = state.contents.servers.get(name).and_then(|allocation| allocation.operation.as_ref()).is_some_and(|operation| {
         let outcome = state.journal().get(operation).and_then(Operation::outcome);
         operation.action == OperationAction::Create && !matches!(outcome, Some(OperationOutcome::Rejected { .. }))
     });
     created.ok_or_else(|| refuse(name, "the engine cannot change forwarding on a borrowed interface"))?;
-    let steps = Steps::of(
-        async |_| Ok(interfaces.ip_forwarding(machine).await?),
-        |found, _| found.is_some_and(|found| found.enabled == enabled),
-        async |found, _| {
-            let found = found.ok_or_else(|| refuse(name, "the gateway interface is gone"))?;
-            Ok(submission(interfaces.set_ip_forwarding(machine, found, enabled).await?.interface, None))
-        },
-        async |_| Ok(Progress::Finished),
-    );
-    Ok(run.converge(&run.operation(&target, action), Steps { machine: Some(member.clone()), ..steps }).await?.is_ready())
+    Ok(run.converge(&run.operation(&target, action), Steps { machine: Some(member.clone()), ..group.steps() }).await?.is_ready())
 }

@@ -19,8 +19,9 @@ name = "backup"
 path = "../../../tests/crates/storage/backup/main.rs"
 
 [dependencies]
+aws-lc-rs.workspace = true
 aws-sdk-s3.workspace = true
-fs-err = { workspace = true, features = ["tokio"] }
+fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
@@ -28,8 +29,9 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["rt"] }
 uuid = { workspace = true, features = ["serde", "std"] }
+zirbana-accounts.workspace = true
 zirbana-object-storage = { workspace = true, features = ["transfers"] }
 
 [dev-dependencies]

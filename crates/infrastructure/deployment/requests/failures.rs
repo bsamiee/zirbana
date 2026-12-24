@@ -2,7 +2,7 @@ use std::io::{self, ErrorKind};
 
 use http::StatusCode;
 use serde::Serialize;
-use zirbana_accounts::Refusal;
+use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_configuration::ProjectError;
@@ -10,7 +10,6 @@ use zirbana_docker::DockerError;
 use zirbana_leases::LeaseError;
 use zirbana_machine::MachineError;
 use zirbana_monitoring::storage::WebhookError;
-use zirbana_object_storage::StorageError;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
@@ -104,7 +103,7 @@ impl DeploymentError {
             Self::Delivery(error) => delivery(error),
             Self::Notification { source: WebhookError::Status(status), .. } => Some(*status).into(),
             Self::Store(error) => state(error),
-            Self::Repository(RepositoryError::Storage(source)) | Self::ObjectStorage(source) => storage(source),
+            Self::Repository(RepositoryError::Storage(source)) => provider(source),
             Self::Configuration(ProjectError::Unread { source, .. }) => source.as_ref().into(),
             Self::Telemetry(StoreError::Query(_))
             | Self::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
@@ -188,13 +187,7 @@ fn state(error: &StateFailure) -> FailureClass {
     }
 }
 
-fn storage(error: &StorageError) -> FailureClass {
-    match error {
-        StorageError::Rejected { status, .. } => (*status).into(),
-        StorageError::Input { .. } | StorageError::Refused { .. } => FailureClass::Refused,
-        _ => FailureClass::Unavailable,
-    }
-}
+fn provider(error: &ProviderError) -> FailureClass { if error.refusal().is_some() { FailureClass::Refused } else { error.status().into() } }
 
 const fn ssh(error: &SshError) -> FailureClass {
     match error {

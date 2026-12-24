@@ -1,78 +1,92 @@
 # [VIRTUAL_NETWORKS]
 
-`zirbana-virtual-networks` manages private networks at cloud providers: networks and subnets, route tables and routes, peerings, NAT gateways and firewalls. Every resource it creates carries its owner (a subnet at Azure through a tag on its network). A change or deletion refuses a resource that another owner holds or that changed since it was read.
+`zirbana-virtual-networks` finds, adopts, creates, changes and removes private networks at cloud providers: networks, subnets, firewalls, peerings, NAT gateways, IP forwarding and route tables.
 
-Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. `Networks` also holds any other `NetworkProvider`.
+Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. A feature implements `Networks` for the account type of `zirbana-accounts`. Implement it for a type of your own to add another provider. Each account is also a `Supplier<Network>`. AWS and Google Cloud supply a `Subnet` the same way, and DigitalOcean a `Peering` and a `NatGateway`.
 
-| [INDEX] | [RESOURCE]  | [AWS] | [AZURE] | [DIGITALOCEAN] | [GOOGLE_CLOUD] |
-| :-----: | :---------- | :---: | :-----: | :------------: | :------------: |
-|  [01]   | Network     |   ●   |    ●    |       ●        |       ●        |
-|  [02]   | Subnet      |   ●   |    ●    |       ●        |       ●        |
-|  [03]   | Route table |   ●   |    ●    |                |                |
-|  [04]   | Route       |   ●   |    ●    |       ●        |       ●        |
-|  [05]   | Peering     |   ●   |    ●    |       ●        |       ●        |
-|  [06]   | Ingress     |   ●   |    ●    |       ●        |       ●        |
-|  [07]   | NAT gateway |       |         |       ●        |                |
+| [INDEX] | [RESOURCE]    | [AWS] | [AZURE] | [DIGITALOCEAN] | [GOOGLE_CLOUD] |
+| :-----: | :------------ | :---: | :-----: | :------------: | :------------: |
+|  [01]   | Network       |  Yes  |   Yes   |      Yes       |      Yes       |
+|  [02]   | Subnet        |  Yes  |   Yes   |      Yes       |      Yes       |
+|  [03]   | Firewall      |  Yes  |   Yes   |      Yes       |      Yes       |
+|  [04]   | Peering       |  Yes  |   Yes   |      Yes       |      Yes       |
+|  [05]   | NAT gateway   |  No   |   No    |      Yes       |       No       |
+|  [06]   | IP forwarding |  Yes  |   Yes   |     Always     |  At creation   |
+|  [07]   | Route table   |  Yes  |   Yes   |     Routes     | Tagged routes  |
 
 ## [01]-[USE]
 
 ```toml
 [dependencies]
-uuid = { version = "1", features = ["v4"] }
-zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
-zirbana-virtual-networks = { version = "0.0.0", features = ["digitalocean"] }
+ipnet = "2"
+uuid = "1"
+zirbana-accounts = { version = "0.0.0", features = ["aws"] }
+zirbana-virtual-networks = { version = "0.0.0", features = ["aws"] }
 ```
 
 ```rust
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use ipnet::IpNet;
 use uuid::Uuid;
 use zirbana_accounts::ProviderError;
-use zirbana_accounts::digitalocean::Client;
-use zirbana_virtual_networks::Outcome;
-use zirbana_virtual_networks::networks::{Network, NetworkSpec, Networks, digitalocean};
+use zirbana_accounts::aws::Account;
+use zirbana_virtual_networks::Topology;
+use zirbana_virtual_networks::resources::{IngressRule, Protocol};
+use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Source, SubnetSpec};
 
-pub async fn network(token: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
-    let networks = Networks::from(digitalocean::Networks { client: Client::connect(token)?, region: "fra1".to_owned() });
-    let spec = NetworkSpec { prefixes: vec!["10.20.0.0/16".parse().map_err(ProviderError::sdk(networks.provider(), "read the range"))?], subnets: Vec::new() };
-    networks.create(&spec, "shop", request).await
+pub async fn shop(account: Account, owner: Uuid, request: Uuid, office: IpNet) -> Result<Observed, ProviderError> {
+    let range = |text: &str| text.parse::<IpNet>().map_err(ProviderError::sdk(zirbana_accounts::Provider::Aws, "read the range"));
+    let web = IngressRule { protocol: Protocol::Tcp, ports: 443.into(), source: range("0.0.0.0/0")? };
+    let ssh = IngressRule { protocol: Protocol::Tcp, ports: 22.into(), source: office };
+    let network = NetworkSpec {
+        owner,
+        source: Source::Create,
+        prefixes: BTreeSet::from([range("10.20.0.0/16")?]),
+        subnets: BTreeMap::from([(range("10.20.1.0/24")?, SubnetSpec { location: Some("us-west-2a".to_owned()), ..SubnetSpec::default() })]),
+        peers: BTreeSet::new(),
+        ingress: Some(BTreeSet::from([web, ssh])),
+    };
+    let topology = Topology::new([("shop".to_owned(), Arc::new(account) as _, network)], BTreeMap::new())?;
+    topology.reconcile(None, request, Duration::from_mins(5)).await
 }
 ```
 
-## [02]-[INTERNET_ACCESS]
+`reconcile` creates what is missing, opens rules before it closes others and removes what `previous` declared and the new `Topology` dropped. Call it again with the same values after an interruption.
 
-New networks at AWS, Azure and Google Cloud refuse traffic from outside, and AWS gives them no gateway. DigitalOcean admits every address until the first call below. Read what a network admits with `Networks::internet_access`, then call `Networks::enable_internet_access` with every rule it should admit, and again until it returns no operation:
+## [02]-[OWNERSHIP]
 
-```rust
-use std::collections::BTreeSet;
+- `NetworkSpec::owner` identifies the caller. Tags record it on AWS and Azure, descriptions on Google Cloud and names on DigitalOcean
+- Names also record it on Azure subnets and on Azure and Google Cloud peerings
+- `Source::Create` makes the resource, `Source::Read` uses one that exists and `Source::Adopt` takes over its management
+- DigitalOcean, Google Cloud and Azure subnets keep no mark on an adopted resource. Record the adoption yourself
+- Every change and removal refuses a resource with another owner
+- `Networks::discover` streams every resource of the account and location, including those of other owners. `adopt` and `remove` take one of them
 
-use uuid::Uuid;
-use zirbana_accounts::{Operation, ProviderError};
-use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
-use zirbana_virtual_networks::networks::{Network, NetworkSpec, Networks};
+## [03]-[STEPS]
 
-pub async fn open(networks: &Networks, network: &Network, spec: &NetworkSpec, office: ipnet::IpNet) -> Result<Option<Operation>, ProviderError> {
-    let everyone = ipnet::IpNet::V4(ipnet::Ipv4Net::default());
-    let ingress = BTreeSet::from([(22, office), (443, everyone)].map(|(port, source)| IngressRule { protocol: Protocol::Tcp, port, source }));
-    match networks.internet_access(Some(network), spec, "shop").await?.matches(&ingress) {
-        true => Ok(None),
-        false => networks.enable_internet_access(network, spec, &ingress, "shop", Uuid::new_v4()).await,
-    }
-}
-```
+Callers that record each step use one `ResourceKey` at a time:
+- `keys` lists the resources of the `Topology` in creation order, and `dependencies` names what each one needs first
+- `observe` reads a set of keys with their dependencies, and `plan` returns the changes that remain with what each one waits for
+- `apply` sends one change and `status` follows its operation. Repeat both until `action` returns nothing
+- `closings` lists firewall rules to close. Remove them once their traffic moved
+- `delete` removes one resource, and `is_absent` answers whether anything of it remains
+- `ProviderError::rejected` is false after a lost reply. Read the key again before sending the change again
 
-- AWS attaches an internet gateway with a `0.0.0.0/0` route, admits the rules in the default security group and gives every subnet public addresses
-- Azure admits the rules in a network security group of every subnet that has none
-- Google Cloud admits the rules and traffic between machines of the network through firewall rules, one per source
-- DigitalOcean admits the rules, private addresses and all outbound traffic through a cloud firewall on the tag `vpc:<ID>`
-- Droplets take that tag from `enable_internet_access`, or at creation from `zirbana-compute`
-- `unmanaged` holds rules of another owner, which every change leaves in place. `Networks::delete` removes what `enable_internet_access` made
+## [04]-[FIREWALLS]
 
-## [03]-[CHANGES]
+- `Firewall::ingress` holds rules of the owner, and `unmanaged` holds rules of others. A wider rule of another owner satisfies a request
+- `undecoded` describes each rule the package cannot compare. It can open more than the listed rules
+- AWS attaches an internet gateway with a default route, writes to the default security group and gives subnets public addresses
+- Azure writes to one network security group and attaches it to subnets that have none
+- Google Cloud writes one firewall rule per source, with another for traffic inside the network
+- DigitalOcean writes to a cloud firewall on the tag `vpc:<ID>`. Droplets take the tag from `apply`, or at creation from `zirbana-compute`
 
-- `Outcome::Pending` holds the provider's operation. Store it, then pass it to `status` to learn whether the change is pending, finished or expired
-- `create`, `create_subnet` and `create_table` return what their owner already holds. A held network or subnet of another address range is refused
-- After Azure reports an asynchronous subnet deletion complete, `forget_subnet` removes its ownership tag from the virtual network
-- `ProviderError::rejected` is false after a lost reply. Read the resource by its owner before creating it again
-- Google Cloud changes and AWS route tables also continue under the same request ID
-- AWS has no request ID for networks or subnets, and a new one can take time to appear under its owner
-- `routes::Routes` covers route tables on AWS and Azure, tagged static routes on Google Cloud and routes of a DigitalOcean subnet
-- `peerings::Peerings::between` connects a pair of networks of one provider across accounts and regions, and requests, accepts and removes both sides
+## [05]-[ROUTES]
+
+- `SubnetSpec::routes` maps a destination to the machine that forwards it, and `None` removes the route to that destination
+- Pass each forwarding machine to `Topology::new` once it exists. Its routes wait until then
+- NAT gateways and peerings route themselves where the provider needs a route
+- DigitalOcean records no owner on a route. State a dropped destination as `None`, or pass the previous `Topology` to `reconcile`

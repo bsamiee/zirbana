@@ -11,6 +11,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Kind, Segment};
+use zirbana_accounts::Observation;
 use zirbana_compute::offers::{Availability, Storage};
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_placement::placement::{Candidates, Placement};
@@ -37,7 +38,7 @@ impl Demand {
 
 pub(crate) fn evidence<'observed>(
     hosts: impl IntoIterator<Item = (&'observed Name, &'observed ssh::Observation)>,
-    peers: impl IntoIterator<Item = &'observed Peer>,
+    peers: impl IntoIterator<Item = &'observed Observation<Peer>>,
 ) -> (Evidence, BTreeMap<Name, Vec<String>>) {
     let hosts = hosts.into_iter().collect::<BTreeMap<_, _>>();
     let shared = shared(&hosts);
@@ -50,7 +51,7 @@ pub(crate) fn evidence<'observed>(
         let processes = host.containers().into_iter().flatten().filter(|(_, held)| held.running).filter_map(|(_, held)| held.process.as_ref());
         processes.counts().into_iter().map(move |(process, copies)| (Address::from(process), [(name.clone(), copies)]))
     });
-    let peers = peers.into_iter().into_group_map_by(|peer| peer.name.as_str());
+    let peers = peers.into_iter().filter_map(|peer| Some((peer.name.as_deref()?, &peer.observed))).into_group_map();
     let overlay_addresses = addresses.iter().filter_map(|(name, addresses)| {
         let peer = peers.get(name.as_ref())?.iter().exactly_one().ok().filter(|peer| peer.connected != Some(false))?;
         let common = addresses.intersection(&peer.addresses).copied().collect::<BTreeSet<_>>();

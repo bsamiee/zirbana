@@ -1,10 +1,12 @@
 #![feature(once_cell_try)]
-#![cfg_attr(feature = "google-compute", feature(macro_metavar_expr, macro_metavar_expr_concat))]
+#![cfg_attr(feature = "google-compute", feature(macro_metavar_expr_concat))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "aws")]
 pub mod aws;
+#[cfg(feature = "aws-sdk")]
+pub mod aws_sdk;
 #[cfg(feature = "azure")]
 pub mod azure;
 #[cfg(any(feature = "azure", feature = "google"))]

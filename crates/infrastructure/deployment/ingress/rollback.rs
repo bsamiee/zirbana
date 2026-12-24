@@ -8,7 +8,7 @@ use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Docker, Project};
 use zirbana_state::records::Revision;
 
-use super::gateway::{Gateway, retained_proxy};
+use super::gateway::{Gateway, retained_proxy, serving};
 use super::publication::{Publication, Release, backend_locations};
 use super::{observation_deadline, refused};
 use crate::DeploymentError;
@@ -91,11 +91,11 @@ pub(crate) async fn rollback(
         .ok()?;
     let backends = backend_locations(owner.name(), resolved.iter().map(|(_, live)| live))?;
     let addresses = resolved.into_iter().map(|(archived, (live, _))| (archived, live)).collect();
-    let routes = prior.release.routes()?.with_upstreams(&addresses)?;
-    let release = Release { configuration: routes.render()?, backends, names: prior.release.names, domains: BTreeSet::new() };
+    let configuration = prior.release.configuration.with_upstreams(&addresses)?;
+    let release = Release { configuration, backends, names: prior.release.names, domains: BTreeSet::new() };
     let id = OperationId { revision: transition, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
-    if !release.names.is_empty() && gateway.certificates(&proxy, release.names.iter()).await?.is_none() {
+    if !release.names.is_empty() && serving(gateway.docker, &proxy).certificates(&release.names.iter().map(ToString::to_string).collect(), Duration::ZERO).await?.is_none() {
         return Err(refused(owner.name(), "the retained routes have no current certificates"));
     }
-    gateway.switch(proxy, release, Some(&current.release.routes()?), (claim, id), (observation_deadline(within)?, within, bound), async |_, _| Ok(())).await
+    gateway.switch(proxy, release, Some(&current.release.configuration), (claim, id), (observation_deadline(within)?, within, bound), async |_, _| Ok(())).await
 }

@@ -31,6 +31,11 @@ impl Account {
         self.regions().map_ok(|regions| stream::iter(regions).map(Ok)).try_flatten_stream().map_ok(regional).try_flatten_unordered(None).boxed()
     }
 
+    pub async fn tag<T: Sync>(&self, found: &Observation<T>, owner: Uuid) -> Result<(), ProviderError> {
+        let call = self.client(&found.location).create_tags().resources(&found.identity.id).tags(tag(Owner::KEY, owner));
+        call.send().await.map(drop).map_err(write_error("tag the EC2 resource with its owner"))
+    }
+
     async fn regions(&self) -> Result<Vec<String>, ProviderError> {
         match &self.location().region {
             Some(region) => Ok(vec![region.clone()]),
@@ -70,10 +75,7 @@ impl<T: Kind> Supplier<T> for Account {
         created.map(|id| Submission::new(id, None)).ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("the resource created for {owner}")).unconfirmed())
     }
 
-    async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let call = self.client(&found.location).create_tags().resources(&found.identity.id).tags(tag(Owner::KEY, owner));
-        call.send().await.map(|_| None).map_err(write_error("tag the EC2 resource with its owner"))
-    }
+    async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.tag(found, owner).await.map(|()| None) }
 
     async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         T::apply(self, &self.client(&found.location), found, change).await.map(|()| None)
@@ -85,18 +87,29 @@ impl<T: Kind> Supplier<T> for Account {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn observations<'scope, T: Kind>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> Discovery<'scope, T> {
-    let filters = lookup.map(|lookup| match lookup {
-        Lookup::Id(id) => vec![Filter::builder().name(T::FILTER).values(id).build()],
-        Lookup::Owner(owner) => vec![Filter::builder().name(format!("tag:{}", Owner::KEY)).values(owner).build()],
-    });
+    let filters = lookup.map(|lookup| vec![selection(T::FILTER, lookup)]);
     account.discover(move |config| T::list(account, Client::new(&config), filters.clone()))
 }
 
 pub fn observation<T>(id: Option<&str>, tags: &[Tag], ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
     let id = id.ok_or_else(|| ProviderError::incomplete(PROVIDER, "an EC2 resource"))?;
-    let marks = || tags.iter().filter_map(|tag| tag.key().zip(tag.value()));
-    let name = marks().find(|(key, name)| *key == "Name" && !name.is_empty()).map(|(_, name)| name.to_owned());
-    Ok(Observation { name, ..Observation::new(id, id, Owner::among(marks()), ready, observed) })
+    let name = marks(tags).find(|(key, name)| *key == "Name" && !name.is_empty()).map(|(_, name)| name.to_owned());
+    Ok(Observation { name, ..Observation::new(id, id, owner(tags), ready, observed) })
+}
+
+fn marks(tags: &[Tag]) -> impl Iterator<Item = (&str, &str)> { tags.iter().filter_map(|tag| tag.key().zip(tag.value())) }
+
+#[must_use]
+pub fn owner(tags: &[Tag]) -> Option<Owner> { Owner::among(marks(tags)) }
+
+pub fn filter(name: &str, value: impl Into<String>) -> Filter { Filter::builder().name(name).values(value).build() }
+
+#[must_use]
+pub fn selection(name: &str, lookup: Lookup<'_>) -> Filter {
+    match lookup {
+        Lookup::Id(id) => filter(name, id),
+        Lookup::Owner(owner) => filter(&format!("tag:{}", Owner::KEY), owner),
+    }
 }
 
 pub fn tag(key: &str, value: impl Into<String>) -> Tag { Tag::builder().key(key).value(value).build() }

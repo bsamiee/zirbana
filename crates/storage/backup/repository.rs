@@ -1,23 +1,23 @@
 use core::cmp::Reverse;
-use core::error::Error;
 use core::marker::PhantomData;
 use core::num::NonZero;
 use std::fs::File;
-use std::io;
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::Path;
 
-use aws_sdk_s3::operation::get_object::GetObjectError;
-use aws_sdk_s3::primitives::ByteStream;
+use aws_lc_rs::digest::{Context, SHA256};
+use aws_sdk_s3::primitives::DateTime;
 use futures::{StreamExt, TryStreamExt, stream};
+use jiff::Timestamp;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::io::AsyncReadExt;
+use tokio::task::spawn_blocking;
 use uuid::Uuid;
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::objects::ObjectVersion;
 use zirbana_object_storage::transfers::Upload;
 
-use crate::archives::{Archive, ArchiveFormat, Subject};
+use crate::archives::{Archive, ArchiveFormat, DIGEST, Subject, timestamp};
 use crate::errors::RepositoryError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -58,60 +58,48 @@ impl<M> Repository<M> {
         Ok(archives)
     }
 
-    pub async fn discard_unfinished(&self, subject: &Subject, select: impl Fn(Uuid) -> bool) -> Result<(), RepositoryError> {
+    pub async fn discard_unfinished(&self, subject: &Subject, select: impl Fn(Uuid, Timestamp) -> bool) -> Result<(), RepositoryError> {
         let prefix = format!("{}{}", self.prefix, subject.path());
-        Ok(self
-            .storage
-            .abort_uploads(&self.bucket, &prefix, |key| {
-                let pending = key.strip_prefix(&self.prefix).and_then(Subject::from_key);
-                pending.is_some_and(|(source, id)| source == *subject && select(id))
-            })
-            .await?)
+        let abandoned = self.storage.abort_uploads(&self.bucket, &prefix, |upload| {
+            let source = upload.key().and_then(|key| key.strip_prefix(&self.prefix)).and_then(Subject::from_key);
+            source.zip(upload.initiated().and_then(timestamp)).is_some_and(|((source, id), started)| source == *subject && select(id, started))
+        });
+        Ok(abandoned.await?)
     }
 }
 
 impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
     pub async fn find(&self, subject: &Subject, id: Uuid) -> Result<Option<Archive>, RepositoryError> {
         let found = self.read(subject, id).await?;
-        found.map(|(archive, metadata, _)| metadata.map(|_| archive).ok_or_else(|| missing(subject, id))).transpose()
+        found.map(|(archive, contents, _)| contents.map(|_| archive).ok_or_else(|| missing(subject, id))).transpose()
     }
 
-    pub async fn save(&self, subject: &Subject, id: Uuid, metadata: &M, file: &Path) -> Result<Archive, RepositoryError> {
+    pub async fn save(&self, subject: &Subject, id: Uuid, metadata: &M, file: &Path, retain_until: Option<Timestamp>) -> Result<Archive, RepositoryError> {
         let key = self.key(subject, id);
-        let bytes = fs_err::tokio::metadata(file).await?.len();
+        let archived = fs_err::File::open(file)?.into_parts().0;
+        let bytes = archived.metadata()?.len();
+        let digest = digest(archived).await?;
         let mut json = serde_json::Serializer::new(Vec::new());
         serde_path_to_error::serialize(metadata, &mut json).map_err(|source| RepositoryError::Metadata { key: key.clone(), source })?;
-        let fields = [(self.format.metadata_name, String::from_utf8_lossy(&json.into_inner()).into_owned())];
-        let upload = Upload { content_type: self.format.content_type, metadata: &fields, create_only: true };
-        let conflict = || RepositoryError::Conflict { subject: subject.clone(), id };
-        let Err(upload) = self.storage.upload(&self.bucket, &key, file, upload).await else {
-            let (archive, held, _) = self.read(subject, id).await?.ok_or_else(|| missing(subject, id))?;
-            return (archive.bytes == bytes && held.as_ref() == Some(metadata)).then_some(archive).ok_or_else(conflict);
-        };
-        let observed = async {
-            let object = match self.storage.s3().get_object().bucket(&self.bucket).key(&key).send().await {
-                Ok(object) => object,
-                Err(source) if source.as_service_error().is_some_and(GetObjectError::is_no_such_key) => return Ok(None),
-                Err(source) => return Err(Box::<dyn Error + Send + Sync>::from(source)),
-            };
-            let archive = Archive::new(subject, id, object.last_modified(), object.content_length())?;
-            let held = self.format.decode(&key, object.content_type(), object.metadata())?;
-            let equal = archive.bytes == bytes && held.as_ref() == Some(metadata) && same_content(object.body, file, bytes).await?;
-            Ok(Some((archive, equal)))
-        }
-        .await;
-        match observed {
-            Ok(Some((archive, true))) => Ok(archive),
-            Ok(Some((_, false))) => Err(conflict()),
-            Ok(None) => Err(upload.into()),
-            Err(source) => Err(RepositoryError::Recovery { upload: Box::new(upload), source }),
+        let fields = [(self.format.metadata_name, String::from_utf8_lossy(&json.into_inner()).into_owned()), (DIGEST, digest.clone())];
+        let upload = Upload { content_type: self.format.content_type, metadata: &fields, create_only: true, retain_until: retain_until.map(instant) };
+        let uploaded = self.storage.upload(&self.bucket, &key, file, upload).await;
+        match (self.read(subject, id).await, uploaded) {
+            (Ok(Some((archive, Some((held, stored)), _))), _) if archive.bytes == bytes && held == *metadata && stored == digest => Ok(archive),
+            (Ok(Some(_)), _) => Err(RepositoryError::Conflict { subject: subject.clone(), id }),
+            (Ok(None), Ok(())) => Err(missing(subject, id)),
+            (Ok(None), Err(refused)) => Err(refused.into()),
+            (Err(_), Err(refused)) => Err(refused.unconfirmed().into()),
+            (Err(error), Ok(())) => Err(error),
         }
     }
 
     pub async fn open(&self, subject: &Subject, id: Uuid, file: File) -> Result<M, RepositoryError> {
         let key = self.key(subject, id);
+        let written = file.try_clone()?;
         let object = self.storage.download(&self.bucket, &key, file).await?.ok_or_else(|| missing(subject, id))?;
-        self.format.decode(&key, object.content_type.as_deref(), Some(&object.metadata))?.ok_or_else(|| missing(subject, id))
+        let (metadata, stored) = self.format.decode(&key, object.content_type.as_deref(), Some(&object.metadata))?.ok_or_else(|| missing(subject, id))?;
+        (digest(written).await? == stored).then_some(metadata).ok_or_else(|| RepositoryError::Conflict { subject: subject.clone(), id })
     }
 
     pub async fn retain(&self, subject: &Subject, keep: NonZero<usize>, concurrency: NonZero<usize>) -> Result<(), RepositoryError> {
@@ -119,7 +107,7 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         let complete = stream::iter(archives)
             .map(async |Archive { id, .. }| {
                 let found = self.read(subject, id).await?;
-                Ok::<_, RepositoryError>(found.and_then(|(_, metadata, version)| metadata.map(|_| ObjectVersion { key: self.key(subject, id), version })))
+                Ok::<_, RepositoryError>(found.and_then(|(_, contents, version)| contents.map(|_| ObjectVersion { key: self.key(subject, id), version })))
             })
             .buffered(concurrency.get())
             .try_collect::<Vec<_>>()
@@ -128,32 +116,32 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         self.storage.delete_objects(&self.bucket, &expired, concurrency).await.into_iter().next().map_or(Ok(()), |failure| Err(failure.into()))
     }
 
-    async fn read(&self, subject: &Subject, id: Uuid) -> Result<Option<(Archive, Option<M>, Option<String>)>, RepositoryError> {
+    async fn read(&self, subject: &Subject, id: Uuid) -> Result<Option<(Archive, Option<(M, String)>, Option<String>)>, RepositoryError> {
         let key = self.key(subject, id);
         let Some(object) = self.storage.head_object(&self.bucket, &key).await? else { return Ok(None) };
-        let metadata = self.format.decode(&key, object.content_type(), object.metadata())?;
-        Ok(Some((Archive::new(subject, id, object.last_modified(), object.content_length())?, metadata, object.version_id)))
+        let contents = self.format.decode(&key, object.content_type(), object.metadata())?;
+        Ok(Some((Archive::new(subject, id, object.last_modified(), object.content_length())?, contents, object.version_id)))
     }
 }
 
 fn missing(subject: &Subject, id: Uuid) -> RepositoryError { RepositoryError::Missing { subject: subject.clone(), id } }
 
-async fn same_content(mut body: ByteStream, path: &Path, mut remaining: u64) -> io::Result<bool> {
-    let mut file = fs_err::tokio::File::open(path).await?;
-    let mut buffer = Vec::new();
-    while let Some(chunk) = body.try_next().await.map_err(io::Error::other)? {
-        remaining =
-            remaining.checked_sub(u64::try_from(chunk.len()).map_err(io::Error::other)?).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the object body exceeds its stated length"))?;
-        for expected in chunk.chunks(64 * 1024) {
-            buffer.resize(expected.len(), 0);
-            file.read_exact(&mut buffer).await?;
-            if buffer != expected {
-                return Ok(false);
+fn instant(at: Timestamp) -> DateTime { DateTime::from_nanos(at.as_nanosecond()).unwrap_or_else(|_| DateTime::from_secs(at.as_second())) }
+
+async fn digest(mut file: File) -> io::Result<String> {
+    let hashed = spawn_blocking(move || {
+        let mut hash = Context::new(&SHA256);
+        file.rewind()?;
+        let mut contents = BufReader::with_capacity(1024 * 1024, file);
+        loop {
+            let read = contents.fill_buf()?;
+            if read.is_empty() {
+                return Ok(hex::encode(hash.finish()));
             }
+            hash.update(read);
+            let count = read.len();
+            contents.consume(count);
         }
-    }
-    match remaining {
-        0 => Ok(file.read(&mut [0]).await? == 0),
-        _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the object body ends before its stated length")),
-    }
+    });
+    hashed.await.map_err(io::Error::other)?
 }

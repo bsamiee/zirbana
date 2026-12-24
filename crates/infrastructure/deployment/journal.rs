@@ -109,8 +109,6 @@ pub enum OperationTarget {
     Nat { network: Name, subnet: IpNet },
     #[display("route table for {network}/{subnet}")]
     SubnetRouteTable { network: Name, subnet: IpNet },
-    #[display("route table attachment for {network}/{subnet}")]
-    SubnetRouteAttachment { network: Name, subnet: IpNet },
     #[display("disk {_0}")]
     Disk(Name),
     #[display("snapshot {_0}")]
@@ -119,8 +117,6 @@ pub enum OperationTarget {
     Address(Name),
     #[display("machine image {_0}")]
     Image(Name),
-    #[display("route to {destination} from {network}/{subnet}")]
-    SubnetRoute { network: Name, subnet: IpNet, destination: IpNet },
     #[display("backup of {instance}/{database}")]
     Backup { instance: Name, database: String },
     #[display("service {_0}")]
@@ -388,11 +384,21 @@ impl Journal {
             None => {
                 let open = self.unsettled().find(|(prior, _)| id.is_exclusive() && prior.is_exclusive() && prior.target == id.target);
                 open.map_or(Ok(()), |(prior, held)| Err(conflict(id, format_args!("must wait. Recover pending request {} for {prior} first", held.request))))?;
-                let sequence = self.0.last_key_value().map_or(NonZero::<usize>::MIN, |(last, _)| last.saturating_add(1));
-                self.0.insert(sequence, (id.clone(), Operation { request: Uuid::new_v4(), sequence, at, machine, receipts: Vec::new(), settlement: None }));
+                self.open(id, at, machine);
             }
         }
         self.record(id, receipt, None)
+    }
+
+    pub(crate) fn replace(&mut self, id: &OperationId, next: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>) -> Result<Uuid, StateFailure> {
+        self.finish(id, OperationOutcome::Rejected { reason: "a corrected plan replaced it before anything was sent".to_owned() }, at)?;
+        Ok(self.open(next, at, machine))
+    }
+
+    fn open(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>) -> Uuid {
+        let (request, sequence) = (Uuid::new_v4(), self.0.last_key_value().map_or(NonZero::<usize>::MIN, |(last, _)| last.saturating_add(1)));
+        self.0.insert(sequence, (id.clone(), Operation { request, sequence, at, machine, receipts: Vec::new(), settlement: None }));
+        request
     }
 
     pub fn receive(&mut self, id: &OperationId, receipt: NativeReceipt) -> Result<(), StateFailure> { self.record(id, Some(receipt), None).map(drop) }

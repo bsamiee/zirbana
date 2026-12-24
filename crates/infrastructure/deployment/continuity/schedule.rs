@@ -9,7 +9,7 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use uuid::{Builder, Version};
+use uuid::Builder;
 use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::names::Name;
 use zirbana::provider::Store;
@@ -127,8 +127,7 @@ pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store,
     let lifetime = &lifetime.within(Some(schedule.every));
     let started = Timestamp::now();
     let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
-    let cutoff = started.saturating_sub(*schedule.every.as_ref()).map_err(std::io::Error::other)?.as_millisecond().max(0).cast_unsigned();
-    let expired = Builder::from_unix_timestamp_millis(cutoff, &[0; 10]).into_uuid();
+    let abandoned = started.saturating_sub(*schedule.every.as_ref()).map_err(std::io::Error::other)?;
     lifetime
         .bounded(async || {
             let socket = Path::new(SYSTEM_SOCKET);
@@ -138,7 +137,7 @@ pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store,
             let project = project(&backend, &environment);
             let archived = saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), NonZero::<usize>::MIN, async |database| {
                 let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
-                storage.discard_unfinished(&database.subject(), |pending| pending.get_version() == Some(Version::SortRand) && pending < expired).await?;
+                storage.discard_unfinished(&database.subject(), |_, initiated| initiated < abandoned).await?;
                 archive(target, &storage, database, lifetime.deadline(), async || Ok(id)).await
             });
             Box::pin(archived).await

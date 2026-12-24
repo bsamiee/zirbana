@@ -262,6 +262,7 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
         },
         topology.observe(state.as_ref(), named.public_ingress(&placement.routes), bound),
     );
+    let networks = inventory.settle(&named.id, networks).unwrap_or_default();
     inventory.connectivity = networks.into_iter().filter_map(|(name, result)| inventory.settle(Address::from(Segment::Network(name.clone())), result).map(|network| (name, network))).collect();
     inventory.assets = assets.into_iter().filter_map(|(key, found)| inventory.settle(key.clone(), found).map(|resource| (key, resource))).collect();
     let apps = apps.into_iter().map(|(id, image)| (id, image.whole())).collect();

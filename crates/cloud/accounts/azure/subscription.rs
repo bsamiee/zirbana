@@ -33,7 +33,9 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    pub fn url(&self, kind: ResourceType, id: &str) -> Result<Url, ProviderError> { identified_url(&self.id, id, kind.namespace, kind.name, kind.version) }
+    pub fn url(&self, kind: ResourceType, id: &str) -> Result<Url, ProviderError> {
+        if id.contains('/') { identified_url(&self.id, id, kind.namespace, kind.name, kind.version) } else { self.named_url(kind, id) }
+    }
 
     pub fn region(&self) -> Result<&str, ProviderError> { self.location.region.as_deref().ok_or_else(|| PROVIDER.refuse("an Azure resource", "creating it needs a region")) }
 
@@ -79,14 +81,23 @@ impl Resource<Value> {
 
     pub fn observe<T>(self, immutable: Option<String>, state: Option<&PollerStatus>, observed: T) -> Result<Option<Observation<T>>, ProviderError> {
         let (id, immutable) = self.id.clone().zip(immutable).ok_or_else(|| self.incomplete())?;
-        let owner = self.tag(Owner::KEY).map(|mark| mark.to_owned().into());
-        let failure = matches!(state, Some(PollerStatus::Failed | PollerStatus::Canceled)).then(|| format!("its provisioning ended as {state:?}"));
+        let owner = self.owner();
         let location = Location { region: self.location, zone: self.zones.into_iter().flatten().next() };
-        Ok(Some(Observation { name: self.name, location, revision: self.etag, failure, ..Observation::new(id, immutable, owner, state == Some(&PollerStatus::Succeeded), observed) }))
+        Ok(Some(Observation { name: self.name, location, revision: self.etag, failure: failure(state), ..Observation::new(id, immutable, owner, state == Some(&PollerStatus::Succeeded), observed) }))
     }
+}
+
+impl<P> Resource<P> {
+    #[must_use]
+    pub fn owner(&self) -> Option<Owner> { self.tag(Owner::KEY).map(|mark| mark.to_owned().into()) }
 
     #[must_use]
     pub fn incomplete(&self) -> ProviderError { ProviderError::incomplete(PROVIDER, self.id.as_deref().or(self.name.as_deref()).unwrap_or("an Azure resource")) }
+}
+
+#[must_use]
+pub fn failure(state: Option<&PollerStatus>) -> Option<String> {
+    state.filter(|state| matches!(state, PollerStatus::Failed | PollerStatus::Canceled)).map(|state| format!("its provisioning ended as {state:?}"))
 }
 
 #[async_trait]

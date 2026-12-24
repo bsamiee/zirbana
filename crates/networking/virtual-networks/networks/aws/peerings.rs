@@ -1,98 +1,62 @@
-use async_trait::async_trait;
-use aws_sdk_ec2::types::{ResourceType, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode, VpcPeeringConnectionVpcInfo};
-use futures::future::join;
-use itertools::Itertools;
+use aws_sdk_ec2::Client;
+use aws_sdk_ec2::types::{ResourceType, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode as Code};
+use futures::TryStreamExt;
 use uuid::Uuid;
-use zirbana_accounts::aws::{account_id, read_error, write_error};
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::aws::write_error;
+use zirbana_accounts::ec2::{filter, observation, once, owner_tags};
+use zirbana_accounts::{Observation, Owner, ProviderError, Submission};
 
-use super::{Networks, PROVIDER, filter, is_owned, missing, owner_tags, refused};
-use crate::networks::{Network, Outcome};
-use crate::peerings::{Pair, PeeringLink, PeeringProvider, PeeringState};
+use super::{PROVIDER, Request, missing};
+use crate::resources::{Network, Peering, Resource, State};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
-impl PeeringProvider for Pair<Networks> {
-    async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError> { self.find().await?.map(|(native, ..)| self.link(&native)).transpose().map(|link| vec![link]) }
+pub(super) async fn read(client: &Client, request: &Request<'_>, remote: &str, accepts: bool) -> Result<Option<Observation<Resource>>, ProviderError> {
+    let network = request.network_id();
+    let (requester, accepter) = if accepts { (remote, network) } else { (network, remote) };
+    let found = super::vpc_peerings(client, Some(vec![filter("requester-vpc-info.vpc-id", requester), filter("accepter-vpc-info.vpc-id", accepter)])).try_collect::<Vec<_>>().await?;
+    PROVIDER.unique(request.lookup(), found.into_iter().filter(is_live))?.map(|native| peering(&native, accepts.then_some(request.owner))).transpose()
+}
 
-    async fn connect(&self, _: usize, pending: Option<&PeeringLink>, request: Uuid) -> Result<Outcome<PeeringLink>, ProviderError> {
-        let native = match self.find().await? {
-            Some((native, _, accepter)) => {
-                let current = self.link(&native)?;
-                match pending {
-                    Some(held) if held.identity != current.identity => return Err(refused(&self.name, "the VPC peering changed before it could be accepted")),
-                    Some(_) if current.state == PeeringState::PendingAcceptance =>
-                        accepter.client.accept_vpc_peering_connection().vpc_peering_connection_id(&current.identity).send().await.map_err(write_error("accept VPC peering"))?.vpc_peering_connection,
-                    Some(_) => return Ok(Outcome::Ready(current)),
-                    None if current.owned => return Ok(Outcome::Ready(current)),
-                    None => return Err(refused(&self.name, "the VPC peering has another owner")),
-                }
-            }
-            None if pending.is_some() => return Err(refused(&self.name, "the VPC peering disappeared before it could be accepted")),
-            None => {
-                let [(requester, local), (accepter, remote)] = &self.sides;
-                let creation = requester.once.create_vpc_peering_connection().vpc_id(&local.id).peer_vpc_id(&remote.id).peer_region(self.region(accepter)?);
-                let creation = creation.peer_owner_id(account_id(&accepter.config).await?).tag_specifications(owner_tags(&self.name, ResourceType::VpcPeeringConnection, request));
-                creation.send().await.map_err(write_error("request the VPC peering"))?.vpc_peering_connection
-            }
-        };
-        native.ok_or_else(|| missing(&self.name)).and_then(|native| self.link(&native)).map(Outcome::Ready).map_err(ProviderError::unconfirmed)
-    }
-
-    async fn disconnect(&self, _: usize, link: &PeeringLink, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match self.find().await? {
-            Some((native, requester, _)) if native.vpc_peering_connection_id() == Some(&link.identity) =>
-                requester.client.delete_vpc_peering_connection().vpc_peering_connection_id(&link.identity).send().await.map(|_| None).map_err(write_error("delete the VPC peering")),
-            Some(_) => Err(refused(&self.name, "the VPC peering changed before it could be deleted")),
-            None => Ok(None),
+pub(super) async fn put(client: &Client, request: &Request<'_>, (remote, network): (&str, &Network), accepts: bool, found: Option<&Observation<Resource>>) -> Result<Submission, ProviderError> {
+    let answered = match found {
+        Some(found) if accepts => {
+            let acceptance = client.accept_vpc_peering_connection().vpc_peering_connection_id(&found.identity.id).send().await;
+            acceptance.map_err(write_error("accept the VPC peering"))?.vpc_peering_connection
         }
-    }
+        None if !accepts => {
+            let region = network.region.as_deref().ok_or_else(|| PROVIDER.refuse(remote, "a peering needs the region of both networks"))?;
+            let creation = client.create_vpc_peering_connection().vpc_id(request.network_id()).peer_vpc_id(remote).peer_region(region).set_peer_owner_id(network.account.clone());
+            creation
+                .tag_specifications(owner_tags(ResourceType::VpcPeeringConnection, request.owner))
+                .customize()
+                .config_override(once())
+                .send()
+                .await
+                .map_err(write_error("request the VPC peering"))?
+                .vpc_peering_connection
+        }
+        _ => return Ok(Submission { id: None, operation: None }),
+    };
+    let id = answered.and_then(|native| native.vpc_peering_connection_id).ok_or_else(|| missing(request.owner).unconfirmed())?;
+    Ok(Submission::new(id, None))
 }
 
-impl Pair<Networks> {
-    fn link(&self, native: &VpcPeeringConnection) -> Result<PeeringLink, ProviderError> {
-        let state = match native.status().and_then(|status| status.code()) {
-            Some(VpcPeeringConnectionStateReasonCode::Active) => PeeringState::Active,
-            Some(VpcPeeringConnectionStateReasonCode::PendingAcceptance) => PeeringState::PendingAcceptance,
-            Some(VpcPeeringConnectionStateReasonCode::Provisioning | VpcPeeringConnectionStateReasonCode::InitiatingRequest) => PeeringState::Provisioning,
-            Some(VpcPeeringConnectionStateReasonCode::Deleting) => PeeringState::Deleting,
-            _ => PeeringState::Unknown,
-        };
-        let identity = native.vpc_peering_connection_id().ok_or_else(|| missing(&self.name))?.to_owned();
-        Ok(PeeringLink { identity, state, owned: is_owned(native.tags(), &self.name) })
-    }
-
-    async fn find(&self) -> Result<Option<(VpcPeeringConnection, &Networks, &Networks)>, ProviderError> {
-        let [left, right] = &self.sides;
-        let (forward, reverse) = join(self.requested(left, right), self.requested(right, left)).await;
-        let found = forward?.into_iter().map(|native| (native, &left.0, &right.0)).chain(reverse?.into_iter().map(|native| (native, &right.0, &left.0)));
-        found.at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, &self.name))
-    }
-
-    async fn requested(&self, (requester, local): &(Networks, Network), (accepter, remote): &(Networks, Network)) -> Result<Vec<VpcPeeringConnection>, ProviderError> {
-        let (source, target) = (self.region(requester)?, self.region(accepter)?);
-        let is_end = |info: Option<&VpcPeeringConnectionVpcInfo>, network: &Network, region: &str| {
-            info.is_some_and(|info| info.vpc_id() == Some(&network.id) && info.region().is_none_or(|actual| actual == region))
-        };
-        let request = requester.client.describe_vpc_peering_connections().filters(filter("requester-vpc-info.vpc-id", &local.id)).filters(filter("accepter-vpc-info.vpc-id", &remote.id));
-        let mut found: Vec<VpcPeeringConnection> = request.into_paginator().items().send().try_collect().await.map_err(read_error("read VPC peerings"))?;
-        found.retain(|native| {
-            let is_ended = matches!(
-                native.status().and_then(|status| status.code()),
-                Some(
-                    VpcPeeringConnectionStateReasonCode::Deleted
-                        | VpcPeeringConnectionStateReasonCode::Rejected
-                        | VpcPeeringConnectionStateReasonCode::Expired
-                        | VpcPeeringConnectionStateReasonCode::Failed
-                )
-            );
-            !is_ended && is_end(native.requester_vpc_info(), local, source) && is_end(native.accepter_vpc_info(), remote, target)
-        });
-        Ok(found)
-    }
-
-    fn region<'networks>(&self, networks: &'networks Networks) -> Result<&'networks str, ProviderError> {
-        networks.config.region().map(AsRef::as_ref).ok_or_else(|| refused(&self.name, "a peering needs the region of both networks"))
-    }
+pub(super) fn peering(native: &VpcPeeringConnection, accepter: Option<Uuid>) -> Result<Observation<Resource>, ProviderError> {
+    let ends = [native.requester_vpc_info(), native.accepter_vpc_info()].map(|end| end.and_then(|end| end.vpc_id()).unwrap_or_default().to_owned());
+    let [network, remote] = ends;
+    let (network, remote) = if accepter.is_some() { (remote, network) } else { (network, remote) };
+    let state = match code(native) {
+        Some(Code::Active) => State::Active,
+        Some(Code::PendingAcceptance | Code::Provisioning | Code::InitiatingRequest) => State::Pending,
+        Some(Code::Deleting) => State::Deleting,
+        code => State::Other(code.map_or_default(|code| code.as_str().to_owned())),
+    };
+    let ready = state == State::Active;
+    let found = observation(native.vpc_peering_connection_id(), native.tags(), ready, Peering { network, remote, state }.into())?;
+    Ok(Observation { owner: found.owner.or(accepter.map(Owner::Request)), ..found })
 }
+
+pub(super) fn is_live(native: &VpcPeeringConnection) -> bool { !matches!(code(native), Some(Code::Deleted | Code::Rejected | Code::Expired | Code::Failed)) }
+
+fn code(native: &VpcPeeringConnection) -> Option<&Code> { native.status().and_then(|status| status.code()) }

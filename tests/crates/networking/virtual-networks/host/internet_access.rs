@@ -1,50 +1,72 @@
 use core::error::Error;
-use std::collections::BTreeSet;
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use aws_sdk_ec2::types::{IpPermission, IpRange};
 use uuid::Uuid;
-use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
-use zirbana_virtual_networks::networks::{Lookup, NetworkSpec, Networks, SubnetSpec, aws};
+use zirbana_virtual_networks::resources::{IngressRule, Protocol};
+use zirbana_virtual_networks::topology::{Action, NetworkSpec, Observed, Part, ResourceKey, SubnetSpec};
+use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::cloud::{ready, started};
+use crate::cloud::started;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const OWNER: &str = "shop";
+const NETWORK: &str = "shop";
+const SETTLES: Duration = Duration::from_secs(30);
 
-fn rule(port: u16, source: &str) -> Result<IngressRule, ipnet::AddrParseError> { Ok(IngressRule { protocol: Protocol::Tcp, port, source: source.parse()? }) }
+fn rule(port: u16, source: &str) -> Result<IngressRule, ipnet::AddrParseError> { Ok(IngressRule { protocol: Protocol::Tcp, ports: port.into(), source: source.parse()? }) }
+
+fn topology(networks: &Arc<dyn Networks>, owner: Uuid, ingress: &BTreeSet<IngressRule>) -> Result<Topology, Box<dyn Error>> {
+    let subnet = SubnetSpec { location: Some("us-west-2a".to_owned()), ..SubnetSpec::default() };
+    let spec = NetworkSpec {
+        owner,
+        source: Default::default(),
+        prefixes: BTreeSet::from(["10.20.0.0/16".parse()?]),
+        subnets: BTreeMap::from([("10.20.1.0/24".parse()?, subnet)]),
+        peers: BTreeSet::new(),
+        ingress: Some(ingress.clone()),
+    };
+    Ok(Topology::new([(NETWORK.to_owned(), Arc::clone(networks), spec)], BTreeMap::new())?)
+}
+
+fn admitted(observed: &Observed) -> Result<(&BTreeSet<IngressRule>, &BTreeSet<IngressRule>), &'static str> {
+    let key = ResourceKey { part: Part::Firewall, network: NETWORK.to_owned() };
+    let firewall = observed.get(&key).and_then(|found| found.observed.try_as_firewall_ref()).ok_or("the network has no firewall")?;
+    Ok((&firewall.ingress, &firewall.unmanaged))
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_owner() -> Result<(), Box<dyn Error>> {
-    let config = started().await?;
-    let client = aws_sdk_ec2::Client::new(&config);
-    let networks = Networks::from(aws::Networks::new(config));
-    let spec = NetworkSpec { prefixes: vec!["10.20.0.0/16".parse()?], subnets: vec!["10.20.1.0/24".parse()?] };
-    let network = ready(networks.create(&spec, OWNER, Uuid::new_v4()).await?)?;
-    let subnet_spec = SubnetSpec { parent: &network, prefix: "10.20.1.0/24".parse()?, location: Some("us-west-2a") };
-    let subnet = ready(networks.create_subnet(&subnet_spec, "shop-1", Uuid::new_v4()).await?)?;
-    let access = async || networks.internet_access(Some(&network), &spec, OWNER).await;
-    let open = async |ingress: &BTreeSet<IngressRule>| networks.enable_internet_access(&network, &spec, ingress, OWNER, Uuid::new_v4()).await;
-
+    let account = started().await?;
+    let client = aws_sdk_ec2::Client::new(account.config());
+    let networks = Arc::new(account) as Arc<dyn Networks>;
+    let (owner, request) = (Uuid::new_v4(), Uuid::new_v4());
     let first = BTreeSet::from([rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?]);
-    assert!(!access().await?.matches(&first), "a new network refuses the internet");
-    open(&first).await?;
-    assert!(access().await?.matches(&first), "every stated rule is admitted");
+    let wanted = topology(&networks, owner, &first)?;
+    assert_eq!(wanted.plan(None, &wanted.observe(wanted.keys()).await?)?.len(), 5, "a network, its subnet, its firewall and both rules are new");
+    let observed = wanted.reconcile(None, request, SETTLES).await?;
+    assert_eq!(admitted(&observed)?, (&first, &BTreeSet::new()), "every stated rule is admitted");
+    assert_eq!(wanted.plan(None, &observed)?, [], "a settled network needs no change");
 
     let by_hand = rule(5432, "198.51.100.0/24")?;
     let groups = client.describe_security_groups().send().await?;
-    let group = groups.security_groups().iter().find(|group| group.vpc_id() == Some(&network.id)).and_then(|group| group.group_id());
+    let network = observed.get(&ResourceKey { part: Part::Network, network: NETWORK.to_owned() }).ok_or("the network is missing")?;
+    let group = groups.security_groups().iter().find(|group| group.vpc_id() == Some(&network.identity.id)).and_then(|group| group.group_id());
     let permission = IpPermission::builder().ip_protocol("tcp").from_port(5432).to_port(5432).ip_ranges(IpRange::builder().cidr_ip(by_hand.source.to_string()).build()).build();
     client.authorize_security_group_ingress().set_group_id(group.map(str::to_owned)).ip_permissions(permission).send().await?;
     let moved = BTreeSet::from([rule(22, "203.0.113.9/32")?]);
-    open(&moved).await?;
-    let changed = access().await?;
-    assert_eq!((&changed.ingress, &changed.unmanaged), (&moved, &BTreeSet::from([by_hand])), "rules without a reason close, and another owner's stay");
+    let changed = topology(&networks, owner, &moved)?;
+    let planned = changed.plan(Some(&wanted), &changed.observe(changed.keys()).await?)?;
+    assert_eq!(planned.iter().map(|change| change.action).collect::<Vec<_>>(), [Action::Create, Action::Delete, Action::Delete], "a rule opens before those it replaces close");
+    let observed = changed.reconcile(Some(&wanted), request, SETTLES).await?;
+    assert_eq!(admitted(&observed)?, (&moved, &BTreeSet::from([by_hand])), "rules without a reason close, and another owner's stay");
 
-    networks.delete_subnet(&subnet_spec, &subnet, "shop-1", Uuid::new_v4()).await?;
-    networks.delete(&network, OWNER, Uuid::new_v4()).await?;
-    assert_eq!(networks.read(Lookup::Owner(OWNER)).await?, None, "the network leaves with its gateway");
+    let nothing = Topology::new([], BTreeMap::new())?;
+    nothing.reconcile(Some(&changed), request, SETTLES).await?;
+    assert_eq!(changed.observe(changed.keys()).await?, Observed::default(), "the network leaves with its subnet, firewall and gateway");
     Ok(())
 }
