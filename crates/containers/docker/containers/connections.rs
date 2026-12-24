@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::iter;
 #[cfg(feature = "ssh")]
 use core::net::Ipv4Addr;
@@ -8,7 +9,8 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerCreateBody, EndpointSettings, ExecConfig, HostConfig};
-use futures::{StreamExt, stream};
+use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt, stream};
 use ipnet::IpNet;
 use itertools::Itertools;
 use procfs_core::net::{TcpNetEntries, TcpNetEntry, TcpState};
@@ -58,25 +60,14 @@ pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Durat
 
 struct Tunnel {
     port: NonZero<u16>,
-    #[cfg(feature = "ssh")]
-    forward: Option<zirbana_ssh::forwarding::Forward>,
-}
-
-impl Tunnel {
-    async fn close(self) -> Result<(), DockerError> {
-        #[cfg(feature = "ssh")]
-        if let Some(forward) = self.forward {
-            forward.close().await?;
-        }
-        Ok(())
-    }
+    closing: BoxFuture<'static, Result<(), DockerError>>,
 }
 
 impl Docker {
     pub async fn with_loopback<T, E: From<DockerError>>(&self, port: NonZero<u16>, run: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, E> {
         let tunnel = self.open_tunnel(port).await?;
         let result = run(tunnel.port).await;
-        match tunnel.close().await {
+        match tunnel.closing.await {
             Err(error) if result.is_ok() => Err(error.into()),
             closed => {
                 closed.unwrap_or_else(|error| tracing::warn!(%error, "could not close the forwarded port"));
@@ -91,13 +82,9 @@ impl Docker {
             #[cfg(feature = "ssh")]
             Host::Ssh(connection) => {
                 let forward = connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, port.get())).into()).await?;
-                Tunnel { port: forward.port(), forward: Some(forward) }
+                Tunnel { port: forward.port(), closing: async move { Ok(forward.close().await?) }.boxed() }
             }
-            Host::Socket(_) | Host::VirtualMachine(_) => Tunnel {
-                port,
-                #[cfg(feature = "ssh")]
-                forward: None,
-            },
+            Host::Socket(_) | Host::VirtualMachine(_) => Tunnel { port, closing: ready(Ok(())).boxed() },
         })
     }
 }

@@ -30,7 +30,7 @@ impl Trial {
 
     fn name(&self, name: &str) -> String { self.project.container_name(name) }
 
-    fn spec(&self, name: &str, revision: &str, ready: bool) -> Result<ContainerSpec, Box<dyn Error>> {
+    fn spec(&self, name: &str, revision: &str, ready: bool) -> ContainerSpec {
         let body = ContainerCreateBody {
             entrypoint: Some(["sleep", "300"].map(str::to_owned).into()),
             env: Some(vec![format!("REVISION={revision}")]),
@@ -39,10 +39,10 @@ impl Trial {
         };
         let check = Check::Command(NEVec::new(if ready { "true" } else { "false" }.to_owned()));
         let probe = Probe { check: Some(check), within: Duration::from_secs(5) };
-        Ok(ContainerSpec { project: self.project.clone(), identity: self.name(name), name: self.name(name), image: IMAGES.curl.clone(), body, probe, drain: Duration::ZERO, .. })
+        ContainerSpec { project: self.project.clone(), identity: self.name(name), name: self.name(name), image: IMAGES.curl.clone(), body, probe, drain: Duration::ZERO, .. }
     }
 
-    async fn first(&self, name: &str) -> Result<String, Box<dyn Error>> { self.docker.converge(&self.spec(name, "first", true)?).await.map_err(shown) }
+    async fn first(&self, name: &str) -> Result<String, Box<dyn Error>> { self.docker.converge(&self.spec(name, "first", true)).await.map_err(shown) }
 
     async fn replace(&self, spec: ContainerSpec, predecessor: &str) -> Result<String, NEVec<DockerError>> {
         self.docker.replace(nev![Member { spec, predecessor: Some(predecessor.to_owned()), .. }]).await.map(|installed| installed.concat())
@@ -67,9 +67,9 @@ fn running<const N: usize>(held: [(String, &String); N]) -> BTreeMap<String, (St
 async fn a_replacement_removes_its_predecessor_and_a_refused_one_leaves_it_serving() -> Result<(), Box<dyn Error>> {
     Box::pin(Trial::run("refused", async |trial| {
         let first = trial.first("web").await?;
-        let second = trial.replace(trial.spec("web", "second", true)?, &first).await.map_err(shown)?;
+        let second = trial.replace(trial.spec("web", "second", true), &first).await.map_err(shown)?;
         assert_eq!(trial.held().await?, running([(trial.name("web"), &second)]));
-        assert!(trial.replace(trial.spec("web", "third", false)?, &second).await.is_err(), "the candidate never became ready");
+        assert!(trial.replace(trial.spec("web", "third", false), &second).await.is_err(), "the candidate never became ready");
         assert_eq!(trial.held().await?, running([(trial.name("web"), &second)]));
         Ok(())
     }))
@@ -84,12 +84,12 @@ async fn a_replacement_removes_its_predecessor_and_a_refused_one_leaves_it_servi
 async fn a_kept_predecessor_stays_until_its_handover_is_settled(#[case] purpose: &str, #[case] handover: Handover) -> Result<(), Box<dyn Error>> {
     Box::pin(Trial::run(purpose, async |trial| {
         let web = trial.name("web");
-        let keep = |revision| trial.spec("web", revision, true).map(|spec| ContainerSpec { retention: Retention::Keep, ..spec });
+        let keep = |revision| ContainerSpec { retention: Retention::Keep, ..trial.spec("web", revision, true) };
         let first = trial.first("web").await?;
-        let second = trial.replace(keep("second")?, &first).await.map_err(shown)?;
+        let second = trial.replace(keep("second"), &first).await.map_err(shown)?;
         trial.docker.recover_replacements(&trial.project).await.map_err(shown)?;
         assert_eq!(trial.docker.predecessors(&trial.project, &web).await?, core::slice::from_ref(&first), "recovery leaves a kept predecessor");
-        assert!(trial.replace(keep("third")?, &second).await.is_err(), "an unsettled handover blocks the next replacement");
+        assert!(trial.replace(keep("third"), &second).await.is_err(), "an unsettled handover blocks the next replacement");
         trial.docker.settle(&trial.project, &web, handover).await.map_err(shown)?;
         let archived = (handover == Handover::Archive).then(|| (format!("{}.retained.{first}", trial.project.namespace), (first.clone(), false)));
         let serving = if handover == Handover::RollBack { &first } else { &second };
@@ -110,7 +110,7 @@ async fn an_interrupted_replacement_goes_forward_only_with_a_named_and_ready_can
         let staged = |stage: &str| format!("{}.replacement.key-token-false.{stage}.0.{web}", trial.project.namespace);
         let first = trial.first("web").await?;
         trial.docker.rename(&first, &staged("running")).await?;
-        let mut spec = trial.spec("web", "second", ready)?;
+        let mut spec = trial.spec("web", "second", ready);
         spec.body.labels = Some(HashMap::from([(trial.project.namespace.key(Label::Replacement), "key-token-false.0".to_owned())]));
         let second = trial.docker.create(&spec).await?;
         trial.docker.api().start_container(&second, None).await?;
@@ -128,11 +128,11 @@ async fn an_interrupted_replacement_goes_forward_only_with_a_named_and_ready_can
 async fn a_set_is_replaced_whole_or_returned_whole() -> Result<(), Box<dyn Error>> {
     Box::pin(Trial::run("set", async |trial| {
         let (web, pool) = (trial.first("web").await?, trial.first("pool").await?);
-        let member = |name: &str, predecessor: &str, ready| trial.spec(name, "second", ready).map(|spec| Member { spec, predecessor: Some(predecessor.to_owned()), .. });
-        let refused = nev![member("web", &web, true)?, member("pool", &pool, false)?];
+        let member = |name: &str, predecessor: &str, ready| Member { spec: trial.spec(name, "second", ready), predecessor: Some(predecessor.to_owned()), .. };
+        let refused = nev![member("web", &web, true), member("pool", &pool, false)];
         assert!(trial.docker.replace(refused).await.is_err(), "the second member never became ready");
         assert_eq!(trial.held().await?, running([(trial.name("web"), &web), (trial.name("pool"), &pool)]));
-        let installed = trial.docker.replace(nev![member("web", &web, true)?, member("pool", &pool, true)?]).await.map_err(shown)?;
+        let installed = trial.docker.replace(nev![member("web", &web, true), member("pool", &pool, true)]).await.map_err(shown)?;
         let [first, second] = installed.as_slice() else { return Err(format!("two installed members, got {installed:?}").into()) };
         assert_eq!(trial.held().await?, running([(trial.name("web"), first), (trial.name("pool"), second)]));
         Ok(())

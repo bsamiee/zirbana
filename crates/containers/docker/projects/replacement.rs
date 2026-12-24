@@ -66,7 +66,7 @@ impl Docker {
         let ContainerSpec { project, name, .. } = &members.first().spec;
         if let Some(earlier) = self.transactions(project).await?.into_iter().find(|transaction| transaction.concerns(name)) {
             (!earlier.is_kept()).ok_or_else(|| earlier.conflict(ConflictOwner::Replacement))?;
-            self.settled(project, &earlier, Handover::Resume).await?;
+            Box::pin(self.settled(project, &earlier, Handover::Resume)).await?;
         }
         let retention = *members.nonempty_iter().map(|member| &member.spec.retention).max();
         let resolved =
@@ -178,7 +178,7 @@ impl Docker {
     async fn settle_each(&self, project: &Project, handover: Handover, selects: impl Fn(&Transaction) -> bool) -> Result<(), NEVec<DockerError>> {
         let mut failures = Vec::new();
         for transaction in self.transactions(project).await?.iter().filter(|transaction| selects(transaction)) {
-            failures.extend(self.settled(project, transaction, handover).await.err().into_iter().flatten());
+            failures.extend(Box::pin(self.settled(project, transaction, handover)).await.err().into_iter().flatten());
         }
         all(failures)
     }
