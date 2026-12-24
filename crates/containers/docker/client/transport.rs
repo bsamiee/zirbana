@@ -1,10 +1,9 @@
 use core::fmt;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bollard::errors::Error;
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
@@ -60,13 +59,13 @@ impl Connection for Stream {
 #[derive(Debug, Clone)]
 pub(super) struct Dialer {
     pub(super) host: Host,
-    uses_command: Arc<AtomicBool>,
+    is_direct: Arc<OnceLock<bool>>,
 }
 
 impl Dialer {
-    pub(super) fn new(host: Host) -> Self { Self { host, uses_command: Arc::default() } }
+    pub(super) fn new(host: Host) -> Self { Self { host, is_direct: Arc::default() } }
 
-    pub(super) fn allows_idle(&self) -> bool { !self.uses_command.load(Ordering::Relaxed) }
+    pub(super) fn allows_idle(&self) -> bool { self.is_direct.get() != Some(&false) }
 
     pub(super) async fn dial(&self) -> Result<Stream, DockerError> {
         match &self.host {
@@ -78,8 +77,12 @@ impl Dialer {
             Host::Ssh(client) => {
                 if self.allows_idle() {
                     match client.direct(Target::Unix(SYSTEM_SOCKET.into())).await {
-                        Err(source @ SshError::ChannelOpen { .. }) if !source.is_resource_shortage() => self.uses_command.store(true, Ordering::Relaxed),
-                        opened => return Ok(Stream { io: Box::new(opened?), reusable: true }),
+                        Err(source @ SshError::ChannelOpen { .. }) if !source.is_resource_shortage() && !self.is_direct.get_or_init(|| false) => (),
+                        opened => {
+                            let io = Box::new(opened?);
+                            self.is_direct.get_or_init(|| true);
+                            return Ok(Stream { io, reusable: true });
+                        }
                     }
                 }
                 let process = client.process(["docker", "system", "dial-stdio"]).await?;
