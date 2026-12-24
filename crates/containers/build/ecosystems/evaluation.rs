@@ -45,7 +45,7 @@ pub struct Evaluator {
 
 impl Evaluator {
     #[must_use]
-    pub fn new(folder: PathBuf, namespace: Namespace) -> Self { Self { cache: Cache::new(folder), namespace } }
+    pub const fn new(folder: PathBuf, namespace: Namespace) -> Self { Self { cache: Cache::new(folder), namespace } }
 
     pub async fn prune(&self, oldest: Timestamp) -> Result<usize, BuildError> { Ok(self.cache.prune(oldest).await?) }
 

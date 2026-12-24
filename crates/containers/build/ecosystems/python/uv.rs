@@ -103,7 +103,7 @@ where E: From<EcosystemError> {
     let (listed, exported) = match stated {
         Ok(Pyproject { project: Project { name } }) => {
             let list = run(evaluate(read.clone(), &LIST));
-            let export = run(evaluate(read, &["uv", "export", "--package", &name, "--frozen", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"]));
+            let export = run(evaluate(read, &["uv", "export", "--package", &name, "--frozen", "--no-dev", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"]));
             let (listed, locked) = future::join(list, export).await;
             (listed?, locked.map(|bytes| (name, bytes)))
         }

@@ -193,7 +193,7 @@ pub(crate) fn literal_file(text: &str, instruction: impl FnOnce(&str) -> String)
     format!("{}\n{text}{ending}{delimiter}", instruction(&delimiter))
 }
 
-fn cache_mount(target: &str, scope: &Digest, locked: bool) -> String {
+pub(crate) fn cache_mount(target: &str, scope: &Digest, locked: bool) -> String {
     let path = if target.chars().any(|character| character.is_whitespace() || matches!(character, ',' | '"' | '\'' | '\\' | '$')) {
         let escaped = target.replace('\\', r"\\").replace('$', r"\$").replace('\'', r"\'").replace('"', r#"\"""#);
         format!(r#""target={escaped}""#)

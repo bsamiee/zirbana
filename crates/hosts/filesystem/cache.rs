@@ -1,13 +1,12 @@
-use std::collections::BTreeMap;
 use std::fs::FileType;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use tokio::{sync, task};
+use tokio::task;
 
+use crate::locks::{Access, Lock};
 use crate::replacement;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -21,16 +20,20 @@ pub enum Entry {
 #[derive(Debug)]
 pub struct Cache {
     folder: PathBuf,
-    writers: Mutex<BTreeMap<String, Weak<sync::Mutex<()>>>>,
 }
 
 impl Cache {
     #[must_use]
-    pub fn new(folder: PathBuf) -> Self { Self { folder, writers: Mutex::default() } }
+    pub const fn new(folder: PathBuf) -> Self { Self { folder } }
 
     pub async fn get_or_insert<E: From<io::Error>>(&self, key: &str, produce: impl AsyncFnOnce() -> Result<Vec<u8>, E>) -> Result<Vec<u8>, E> {
         let stored = self.folder.join(key);
-        let writing = self.writer(key).lock_owned().await;
+        match fs_err::tokio::read(&stored).await {
+            Err(absent) if absent.kind() == ErrorKind::NotFound => (),
+            read => return Ok(read?),
+        }
+        let lock = self.folder.with_added_extension("locks").join(key);
+        let writing = task::spawn_blocking(move || Lock::acquire(&lock, Access::Exclusive)).await.map_err(io::Error::from)??;
         match fs_err::tokio::read(&stored).await {
             Err(absent) if absent.kind() == ErrorKind::NotFound => {
                 let produced = produce().await?;
@@ -47,17 +50,6 @@ impl Cache {
     pub async fn prune(&self, oldest: Timestamp) -> io::Result<usize> {
         let (removed, failed) = prune(self.folder.clone(), oldest, |_, kind| Ok::<_, io::Error>(kind.is_file().then_some(Entry::Aging))).await?;
         failed.into_iter().next().map_or(Ok(removed), Err)
-    }
-
-    fn writer(&self, key: &str) -> Arc<sync::Mutex<()>> {
-        let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-        writers.retain(|_, writer| writer.strong_count() != 0);
-        let slot = writers.entry(key.to_owned()).or_default();
-        slot.upgrade().unwrap_or_else(|| {
-            let writer = Arc::new(sync::Mutex::new(()));
-            *slot = Arc::downgrade(&writer);
-            writer
-        })
     }
 }
 

@@ -70,6 +70,8 @@ struct Graph<'graph> {
 
 fn is_host(path: &str) -> bool { matches!(Path::new(path).file_name().and_then(OsStr::to_str), Some("global.json" | "NuGet.Config" | "NuGet.config" | "nuget.config" | "Directory.Build.rsp")) }
 
+fn is_import(path: &str) -> bool { matches!(Path::new(path).extension().and_then(OsStr::to_str), Some("props" | "targets" | "projitems")) }
+
 fn imports(preprocessed: &str) -> impl Iterator<Item = &str> {
     preprocessed.split("<!--").skip(1).filter_map(|opened| {
         let (record, _) = opened.split_once("-->")?;
@@ -83,7 +85,7 @@ fn imports(preprocessed: &str) -> impl Iterator<Item = &str> {
 
 pub(super) fn is_msbuild(path: &str) -> bool {
     let [file, extension] = [Path::new(path).file_name(), Path::new(path).extension()].map(|part| part.and_then(OsStr::to_str).unwrap_or_default());
-    is_host(path) || matches!(extension, "props" | "targets" | "projitems") || extension.ends_with("proj") || file.starts_with("packages.") && file.ends_with(".lock.json")
+    is_host(path) || is_import(path) || extension.ends_with("proj") || file.starts_with("packages.") && file.ends_with(".lock.json")
 }
 
 fn folder(path: &str) -> &str { Path::new(path).parent().and_then(Path::to_str).unwrap_or_default() }
@@ -184,19 +186,21 @@ sed -n '/^[[:space:]]*<!--[[:space:]]*$/,/^[[:space:]]*-->[[:space:]]*$/p' "$tmp
     projects.contains(&project).then_some(()).ok_or_else(|| EcosystemError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(root) })?;
     let sources = projects.iter().map(|member| folder(member).to_owned()).collect::<BTreeSet<_>>();
     let ancestors = sources.iter().flat_map(|path| Path::new(path).ancestors()).collect::<BTreeSet<_>>();
-    let (hosted, candidates): (BTreeSet<_>, BTreeSet<_>) =
-        evaluated.keys().copied().filter(|path| !projects.contains(*path)).partition(|path| is_host(path) && ancestors.contains(Path::new(folder(path))));
+    let hosted = evaluated.keys().copied().filter(|&path| is_host(path) && ancestors.contains(Path::new(folder(path)))).collect::<BTreeSet<_>>();
+    let candidates = evaluated.keys().copied().filter(|&path| !projects.contains(path) && is_import(path)).collect::<BTreeSet<_>>();
     let locks = projects
         .iter()
         .flat_map(|member| {
             let name = Path::new(member).file_stem().and_then(OsStr::to_str);
             iter::chain([join(folder(member), "packages.lock.json")], name.map(|name| join(folder(member), &format!("packages.{name}.lock.json"))))
         })
-        .filter(|path| package_files.contains_key(path));
+        .filter(|path| package_files.contains_key(path))
+        .collect::<BTreeSet<_>>();
     let imported = if candidates.is_empty() {
         BTreeSet::new()
     } else {
-        let printed = run(evaluation(images.builder, evaluated, root, PREPROCESS, projects.iter().map(|member| in_repository(member)))).await?;
+        let inputs = evaluated.into_iter().filter(|&(path, _)| projects.contains(path) || hosted.contains(path) || candidates.contains(path) || locks.contains(path)).collect();
+        let printed = run(evaluation(images.builder, inputs, root, PREPROCESS, projects.iter().map(|member| in_repository(member)))).await?;
         let text = str::from_utf8(&printed).map_err(|source| EcosystemError::malformed(Input::Preprocessed(PathBuf::from(root)), source))?;
         imports(text).filter_map(|line| held(&repo, line)).filter(|path| candidates.contains(path.as_str())).collect()
     };

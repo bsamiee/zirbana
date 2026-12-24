@@ -59,7 +59,7 @@ fn uv(command: &[String]) -> Option<&'static str> {
     const MEMBERS: &str = "/repo/services\n/repo/services/apps/ingest\n/repo/services/apps/web\n/repo/services/packages/lib\n/repo/services/packages/other\n";
     match command.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["uv", "workspace", "list", "--paths"] => Some(MEMBERS),
-        ["uv", "export", "--package", package, "--frozen", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"] => match *package {
+        ["uv", "export", "--package", package, "--frozen", "--no-dev", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"] => match *package {
             "ingest" => Some(include_str!("fixtures/uv-ingest.pylock.toml")),
             "web" => Some(include_str!("fixtures/uv-web.pylock.toml")),
             _ => None,
@@ -385,7 +385,7 @@ importers:
         "services/packages/other/pyproject.toml",
         "services/pyproject.toml",
         "services/uv.lock",
-    ][..]))
+    ][..], &[][..]))
 )]
 #[case::dotnet_restore_graph_excludes_paths_in_property_values(
     project("./apps/api/Api.csproj"),
@@ -393,7 +393,11 @@ importers:
     sdk,
     "",
     [set(&["Directory.Build.props", "build/common.targets", "global.json"]), set(&["apps/api/Api.csproj", "libs/Shared/Shared.csproj"]), set(&["apps/api", "libs/Shared"]), set(&[])],
-    Some(("/repo", &["Directory.Build.props", "apps/api/Api.csproj", "build/common.targets", "build/unrelated.targets", "global.json", "libs/Other/Other.csproj", "libs/Shared/Shared.csproj"][..]))
+    Some((
+        "/repo",
+        &["Directory.Build.props", "apps/api/Api.csproj", "build/common.targets", "build/unrelated.targets", "global.json", "libs/Shared/Shared.csproj"][..],
+        &["libs/Other/Other.csproj"][..],
+    ))
 )]
 fn closure_of_an_app_is_its_root_files_every_manifest_and_the_source_it_reaches(
     #[case] ecosystem: Ecosystem,
@@ -401,12 +405,12 @@ fn closure_of_an_app_is_its_root_files_every_manifest_and_the_source_it_reaches(
     #[case] answer: fn(&[String]) -> Option<&'static str>,
     #[case] root: &str,
     #[case] paths: [BTreeSet<String>; 4],
-    #[case] container: Option<(&str, &[&str])>,
+    #[case] container: Option<(&str, &[&str], &[&str])>,
 ) -> Result<(), Read> {
     let (read, offered) = read(ecosystem, &snapshot, answer)?;
     let expected = (root.to_owned(), paths);
     assert_eq!((read.root.clone(), [read.files, read.manifests, read.sources, read.placeholders]), expected, "root, root files, manifests, sources, and stubs");
-    let wanted = container.into_iter().flat_map(|(workdir, held)| iter::repeat_n((workdir.to_owned(), set(held)), 2)).collect::<Vec<_>>();
+    let wanted = container.into_iter().flat_map(|(workdir, held, initial)| [(workdir.to_owned(), &set(held) | &set(initial)), (workdir.to_owned(), set(held))]).collect::<Vec<_>>();
     assert_eq!(offered, wanted, "native evaluation sees only restore inputs, once for each tool operation");
     Ok(())
 }

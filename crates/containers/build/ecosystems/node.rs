@@ -8,7 +8,7 @@ use nodejs_semver::{Range, Version, VersionParts};
 use oci_spec::distribution::Reference;
 use serde::Deserialize;
 
-use crate::definition::{Steps, Workspace, packaged};
+use crate::definition::{Steps, Workspace, cache_mount, hash, packaged};
 use crate::ecosystems::{BuildInputs, EcosystemError, IMAGES, Input, Tool, decode, in_repository, join};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -109,13 +109,18 @@ fn exact(text: &str) -> Option<Version> {
 }
 
 pub(crate) fn steps(Workspace { folder, member, root }: Workspace<'_>, inputs: &BuildInputs) -> Result<Steps, shlex::QuoteError> {
+    const NPM: &str = "/root/.npm";
     const OUT: &str = "/out";
     const STORE: &str = "/store";
     let filter = if member.is_empty() { ".".to_owned() } else { shlex::try_quote(&format!("./{member}"))?.into_owned() };
     let standalone = member.is_empty() && !inputs.files.contains(&join(&inputs.root, "pnpm-workspace.yaml"));
     let package = if standalone { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
+    let prelude = inputs.images.package_manager.as_ref().map(|manager| {
+        let mount = cache_mount(NPM, &hash(inputs.images.builder.as_bytes()), false);
+        format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nRUN {mount} npm install --global pnpm@{manager}")
+    });
     Ok(Steps {
-        prelude: inputs.images.package_manager.as_ref().map(|manager| format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nRUN npm install --global pnpm@{manager}")),
+        prelude,
         install: Some(format!("pnpm fetch --prefer-offline --store-dir {STORE}")),
         prepare: Some(format!("pnpm install --prefer-offline --frozen-lockfile --store-dir {STORE}")),
         stores: &[STORE],

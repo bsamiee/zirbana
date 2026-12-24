@@ -20,7 +20,7 @@ path = "../../../tests/crates/hosts/filesystem/main.rs"
 required-features = ["cache", "downloads"]
 
 [features]
-cache = ["dep:itertools", "dep:jiff", "dep:tokio"]
+cache = ["dep:itertools", "dep:jiff", "dep:tokio", "fs-err/tokio"]
 downloads = ["dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:rustix", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:tokio"]
 
 [dependencies]
