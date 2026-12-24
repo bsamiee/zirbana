@@ -1,20 +1,65 @@
 use core::assert_matches;
 use core::error::Error;
-use core::net::Ipv4Addr;
+use core::future::pending;
+use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use core::time::Duration;
 use std::io;
+use std::sync::Arc;
 
+use axum::serve::Listener;
+use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::metrics::v1::{ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse};
 use prost::Message;
+use rcgen::{CertifiedKey, generate_simple_self_signed};
 use reqwest::StatusCode;
+use tempfile::TempDir;
 use tiny_http::{Method, Response, Server};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+use tokio_rustls::server::TlsStream;
 use tonic::{Code, Status};
 use tonic_types::{ErrorDetails, StatusExt};
 use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations};
-use zirbana_telemetry::{Batch, OtlpExporter, Protocol};
+use zirbana_telemetry::receive::Limits;
+use zirbana_telemetry::storage::Query;
+use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, TelemetryStore};
 
 use crate::fixtures::{DEADLINE, PROTOBUF, gauge, header, media, request_header};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+struct Secured(TcpListener, TlsAcceptor);
+
+impl Listener for Secured {
+    type Addr = SocketAddr;
+    type Io = TlsStream<TcpStream>;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            if let Ok((stream, address)) = self.0.accept().await
+                && let Ok(secured) = self.1.accept(stream).await
+            {
+                break (secured, address);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> { self.0.local_addr() }
+}
+
+async fn exported(store: &TelemetryStore, endpoint: String, variables: &[(&str, &str)]) -> Result<Result<Delivery, DeliveryError>, Box<dyn Error>> {
+    let destinations = Destinations { timeout: DEADLINE, ..Destination { endpoint: endpoint.parse()?, protocol: Some(Protocol::Grpc) }.into() };
+    let exporter = OtlpExporter::new(&destinations, variables.iter().map(|&(name, value)| (name.into(), value.into())))?;
+    let delivered = exporter.send(&Batch::Metrics(gauge("cart", [(1_000_000_000, 5)]))).await;
+    let held = store.batches(&Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, Timestamp::now()).await?;
+    assert_eq!(held.records.len(), usize::from(delivered.is_ok()), "{delivered:?}");
+    Ok(delivered)
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -127,4 +172,48 @@ fn a_batch_is_refused_unless_its_receiver_can_take_it_later() {
     for (status, is_refused) in answers {
         assert_eq!(DeliveryError::from(status.clone()).refuses_batch(), is_refused, "{status}");
     }
+}
+
+#[tokio::test]
+async fn grpc_exports_reach_a_receiver_with_and_without_compression() -> Result<(), Box<dyn Error>> {
+    for variables in [&[][..], &[("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip")]] {
+        let directory = TempDir::new()?;
+        let store = TelemetryStore::new(&directory.path().join("events.sqlite"));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let receiver = OtlpReceiver::new(store.clone(), Limits::default());
+        let _serving = JoinSet::from_iter([receiver.serve(listener, pending())]);
+        assert_matches!(exported(&store, endpoint, variables).await?, Ok(Delivery::Accepted { warning: None }));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn grpc_exports_trust_the_stated_authority_alone() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(["localhost".to_owned()])?;
+    let authority = directory.path().join("authority.pem");
+    fs_err::write(&authority, cert.pem())?;
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_no_client_auth();
+    let mut config = config.with_single_cert(vec![cert.der().clone()], PrivateKeyDer::try_from(signing_key.serialize_der())?)?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let endpoint = format!("https://localhost:{}", listener.local_addr()?.port());
+    let store = TelemetryStore::new(&directory.path().join("events.sqlite"));
+    let router = OtlpReceiver::new(store.clone(), Limits::default()).router();
+    let _serving = JoinSet::from_iter([axum::serve(Secured(listener, TlsAcceptor::from(Arc::new(config))), router).into_future()]);
+    let short = [("OTEL_EXPORTER_OTLP_TIMEOUT", "300")];
+    assert_matches!(exported(&store, endpoint.clone(), &short).await?, Err(DeliveryError::Grpc(_) | DeliveryError::Deadline(_)));
+    let trusted = [("OTEL_EXPORTER_OTLP_CERTIFICATE", authority.to_str().ok_or("a UTF-8 path")?)];
+    assert_matches!(exported(&store, endpoint, &trusted).await?, Ok(Delivery::Accepted { warning: None }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreachable_grpc_receiver_is_retried_until_its_deadline() -> Result<(), Box<dyn Error>> {
+    let destinations = Destinations { timeout: Duration::from_millis(300), ..Destination { endpoint: "http://127.0.0.1:1".parse()?, protocol: Some(Protocol::Grpc) }.into() };
+    let failed = OtlpExporter::new(&destinations, [])?.send(&Batch::Metrics(gauge("cart", [(1, 5)]))).await;
+    assert_matches!(failed, Err(DeliveryError::Grpc(status)) if status.code() == Code::Unavailable);
+    Ok(())
 }

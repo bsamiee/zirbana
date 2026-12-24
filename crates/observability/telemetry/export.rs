@@ -5,27 +5,28 @@ use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use backon::{ExponentialBuilder, Retryable};
 use flate2::bufread::GzEncoder;
+use http::Uri;
 use http::uri::PathAndQuery;
+use http_body_util::BodyExt;
 use jiff::Timestamp;
 use percent_encoding::percent_decode_str;
 use prost::Message;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, USER_AGENT};
 use reqwest::redirect::Policy;
-use reqwest::{Client, ClientBuilder, RequestBuilder, StatusCode, Url};
+use reqwest::{Body, Certificate, Client, ClientBuilder, Identity, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, PickFirst, serde_as};
 use tokio::time::{Instant, timeout};
 use tonic::client::Grpc;
 use tonic::codec::CompressionEncoding;
-use tonic::metadata::MetadataMap;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
-use tonic::{Code, Extensions, Request};
+use tonic::{Code, Request};
 use tonic_prost::ProstCodec;
 use tonic_types::StatusExt;
+use tower::service_fn;
 
 use crate::http::read_body;
 use crate::signals::{Batch, Protocol, Signal, decode_json, read};
@@ -82,17 +83,14 @@ pub enum Delivery {
 }
 
 struct Route {
-    transport: Transport,
+    client: Client,
+    endpoint: Url,
+    protocol: Protocol,
     headers: HeaderMap,
     timeout: Duration,
     request_bytes: usize,
     response_bytes: usize,
     compression: Option<CompressionEncoding>,
-}
-
-enum Transport {
-    Grpc { endpoint: Box<Endpoint>, channel: OnceLock<Channel> },
-    Http { client: Client, url: Url, protocol: Protocol },
 }
 
 struct Environment(HashMap<String, OsString>);
@@ -231,6 +229,23 @@ impl Route {
                 environment.0.contains_key(&scoped(signal, "ENDPOINT")),
             ),
         };
+        let protocol = protocol.unwrap_or_default();
+        let invalid = |key| move |source| DeliveryError::Setting { name: scoped(signal, key), source };
+        let (standard, path) = match protocol {
+            Protocol::Grpc => ("http://localhost:4317", signal.grpc_path().to_owned()),
+            Protocol::HttpProtobuf | Protocol::HttpJson => ("http://localhost:4318", if is_scoped { String::new() } else { format!("/v1/{signal}") }),
+        };
+        let address = address.unwrap_or_else(|| standard.to_owned());
+        let address = match protocol {
+            Protocol::Grpc if address.parse::<Uri>().is_ok_and(|uri| uri.scheme().is_none()) => {
+                let is_insecure = environment.read(signal, "INSECURE", |text| Ok(text.to_ascii_lowercase().parse::<bool>()?))?.unwrap_or_default();
+                format!("{}://{address}", if is_insecure { "http" } else { "https" })
+            }
+            _ => address,
+        };
+        let endpoint = address.parse::<Url>().map_err(|source| invalid("ENDPOINT")(source.into()))?;
+        let mut endpoint = Some(endpoint).filter(|url| matches!(url.scheme(), "http" | "https")).ok_or_else(|| invalid("ENDPOINT")(unsupported(&address)))?;
+        (!path.is_empty()).then(|| endpoint.set_path(&format!("{}{path}", endpoint.path().trim_end_matches('/'))));
         let compression = environment.read(signal, "COMPRESSION", |text| match text.to_ascii_lowercase().as_str() {
             "none" => Ok(None),
             "gzip" => Ok(Some(CompressionEncoding::Gzip)),
@@ -241,44 +256,21 @@ impl Route {
         let mut headers = HeaderMap::from_iter([(USER_AGENT, agent)]);
         headers.extend(destinations.headers.clone());
         headers.extend(environment.read(signal, "HEADERS", header_list)?.unwrap_or_default());
-        let file = |key| environment.read(signal, key, |path| Ok(fs_err::read(path)?));
-        let invalid = |key| move |source| DeliveryError::Setting { name: scoped(signal, key), source };
-        let authority = file("CERTIFICATE")?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(protocol.content_type()));
+        let file = |key| environment.read(signal, key, |name| Ok(fs_err::read(name)?));
         let identity = match (file("CLIENT_CERTIFICATE")?, file("CLIENT_KEY")?) {
-            (Some(certificate), Some(key)) => Some((certificate, key)),
+            (Some(certificate), Some(key)) => Some(Identity::from_pem(&[certificate, key].join(&b'\n'))?),
             (None, None) => None,
             (Some(_), None) => return Err(invalid("CLIENT_KEY")("required with CLIENT_CERTIFICATE".into())),
             (None, Some(_)) => return Err(invalid("CLIENT_CERTIFICATE")("required with CLIENT_KEY".into())),
         };
-        let protocol = protocol.unwrap_or_default();
-        let transport = match protocol {
-            Protocol::HttpProtobuf | Protocol::HttpJson => {
-                let text = address.as_deref().unwrap_or("http://localhost:4318");
-                let url = text.parse::<Url>().map_err(|source| invalid("ENDPOINT")(source.into()))?;
-                let mut url = Some(url).filter(|url| matches!(url.scheme(), "http" | "https")).ok_or_else(|| invalid("ENDPOINT")(unsupported(text)))?;
-                (!is_scoped).then(|| url.set_path(&format!("{}/v1/{signal}", url.path().trim_end_matches('/'))));
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static(protocol.content_type()));
-                headers.extend(compression.flatten().map(|_| (CONTENT_ENCODING, HeaderValue::from_static("gzip"))));
-                let roots = authority.as_deref().map(reqwest::Certificate::from_pem_bundle).transpose()?.unwrap_or_default();
-                let held = identity.as_ref().map(|(certificate, key)| reqwest::Identity::from_pem(&[certificate.as_slice(), key.as_slice()].join(&b'\n'))).transpose()?;
-                let client = held.into_iter().fold(Client::builder().redirect(Policy::none()).tls_certs_merge(roots), ClientBuilder::identity).build()?;
-                Transport::Http { client, url, protocol }
-            }
-            Protocol::Grpc => {
-                let is_insecure = environment.read(signal, "INSECURE", |text| Ok(text.to_ascii_lowercase().parse::<bool>()?))?.unwrap_or_default();
-                let roots = ClientTlsConfig::new().with_enabled_roots().ca_certificates(authority.map(Certificate::from_pem));
-                let tls = identity.into_iter().fold(roots, |tls, (certificate, key)| tls.identity(Identity::from_pem_vec(certificate, key)));
-                let endpoint = Endpoint::from_shared(address.unwrap_or_else(|| "http://localhost:4317".to_owned())).and_then(|target| match target.uri().scheme_str() {
-                    Some("https") => target.tls_config(tls),
-                    Some(_) => Ok(target),
-                    None if is_insecure => Endpoint::from_shared(format!("http://{}", target.uri())),
-                    None => Endpoint::from_shared(format!("https://{}", target.uri()))?.tls_config(tls),
-                });
-                Transport::Grpc { endpoint: Box::new(endpoint.map_err(|source| invalid("ENDPOINT")(source.into()))?), channel: OnceLock::new() }
-            }
-        };
+        let roots = file("CERTIFICATE")?.as_deref().map(Certificate::from_pem_bundle).transpose()?.unwrap_or_default();
+        let client = identity.into_iter().fold(Client::builder().redirect(Policy::none()).tls_certs_merge(roots), ClientBuilder::identity);
+        let client = if protocol == Protocol::Grpc { client.http2_prior_knowledge() } else { client };
         Ok(Self {
-            transport,
+            client: client.build()?,
+            endpoint,
+            protocol,
             headers,
             timeout: if timeout.is_zero() { Duration::MAX } else { timeout },
             request_bytes: destinations.request_bytes.get(),
@@ -306,41 +298,42 @@ fn header_list(text: &str) -> Result<HeaderMap, Box<dyn Error + Send + Sync>> {
 
 impl Route {
     async fn attempt(&self, batch: &Batch) -> Result<Receipt, DeliveryError> {
-        let sendable = |bytes| (bytes <= self.request_bytes).ok_or(DeliveryError::RequestSize { limit: self.request_bytes });
-        let reply = match &self.transport {
-            Transport::Grpc { endpoint, channel } => {
-                sendable(batch.encoded_len())?;
-                let channel = channel.get_or_init(|| endpoint.connect_lazy()).clone();
-                match batch {
-                    Batch::Metrics(request) => self.call(channel, batch.signal(), request.clone()).await,
-                    Batch::Logs(request) => self.call(channel, batch.signal(), request.clone()).await,
-                    Batch::Traces(request) => self.call(channel, batch.signal(), request.clone()).await,
-                }?
-            }
-            Transport::Http { client, url, protocol } => {
-                let plain = batch.encode(protocol.encoding()).map_err(io::Error::from)?;
-                sendable(plain.len())?;
-                let body = match self.compression {
-                    Some(_) => read(GzEncoder::new(plain.as_slice(), flate2::Compression::default()))?,
-                    None => plain,
-                };
-                sendable(body.len())?;
-                self.post(client.post(url.clone()).body(body), *protocol).await?
-            }
+        let reply = match (self.protocol, batch) {
+            (Protocol::Grpc, Batch::Metrics(request)) => self.call(batch.signal(), request.clone()).await,
+            (Protocol::Grpc, Batch::Logs(request)) => self.call(batch.signal(), request.clone()).await,
+            (Protocol::Grpc, Batch::Traces(request)) => self.call(batch.signal(), request.clone()).await,
+            (Protocol::HttpProtobuf | Protocol::HttpJson, _) => self.post(batch).await,
         };
-        Ok(reply.partial_success.unwrap_or_default())
+        Ok(reply?.partial_success.unwrap_or_default())
     }
 
-    async fn call<Export: Message + 'static>(&self, channel: Channel, signal: Signal, export: Export) -> Result<Reply, tonic::Status> {
-        let client = Grpc::new(channel).max_encoding_message_size(self.request_bytes).max_decoding_message_size(self.response_bytes).accept_compressed(CompressionEncoding::Gzip);
+    fn sendable(&self, bytes: usize) -> Result<(), DeliveryError> { (bytes <= self.request_bytes).ok_or(DeliveryError::RequestSize { limit: self.request_bytes }) }
+
+    async fn call<Export: Message + 'static>(&self, signal: Signal, export: Export) -> Result<Reply, DeliveryError> {
+        self.sendable(export.encoded_len())?;
+        let transport = service_fn(async |request: http::Request<tonic::body::Body>| {
+            let (parts, body) = request.into_parts();
+            let sent = self.client.post(self.endpoint.clone()).headers(self.headers.clone()).headers(parts.headers).body(body.collect().await?.to_bytes()).send().await;
+            sent.map(http::Response::<Body>::from).map_err(|error| {
+                let mut unavailable = tonic::Status::unavailable("no answer from the receiver");
+                unavailable.set_source(Arc::new(error.without_url()));
+                unavailable
+            })
+        });
+        let client = Grpc::new(transport).max_encoding_message_size(self.request_bytes).max_decoding_message_size(self.response_bytes).accept_compressed(CompressionEncoding::Gzip);
         let mut client = self.compression.into_iter().fold(client, Grpc::send_compressed);
-        client.ready().await.map_err(|source| tonic::Status::from_error(source.into()))?;
-        let request = Request::from_parts(MetadataMap::from_headers(self.headers.clone()), Extensions::default(), export);
-        Ok(client.unary(request, PathAndQuery::from_static(signal.grpc_path()), ProstCodec::default()).await?.into_inner())
+        Ok(client.unary(Request::new(export), PathAndQuery::from_static(signal.grpc_path()), ProstCodec::default()).await?.into_inner())
     }
 
-    async fn post(&self, request: RequestBuilder, protocol: Protocol) -> Result<Reply, DeliveryError> {
-        let answer = request.headers(self.headers.clone()).send().await.map_err(reqwest::Error::without_url)?;
+    async fn post(&self, batch: &Batch) -> Result<Reply, DeliveryError> {
+        let plain = batch.encode(self.protocol.encoding()).map_err(io::Error::from)?;
+        self.sendable(plain.len())?;
+        let request = self.client.post(self.endpoint.clone()).headers(self.headers.clone());
+        let request = match self.compression {
+            Some(_) => request.header(CONTENT_ENCODING, "gzip").body(read(GzEncoder::new(plain.as_slice(), flate2::Compression::default()))?),
+            None => request.body(plain),
+        };
+        let answer = request.send().await.map_err(reqwest::Error::without_url)?;
         let (status, headers) = (answer.status(), answer.headers().clone());
         let reply = read_body(answer, self.response_bytes).await.map_err(DeliveryError::from).and_then(|reply| reply.ok_or(DeliveryError::ResponseSize { limit: self.response_bytes }));
         if !status.is_success() {
@@ -351,7 +344,7 @@ impl Route {
             _ if body.is_empty() => Ok(Reply::default()),
             Some(Protocol::HttpProtobuf) => Reply::decode(body).map_err(Into::into),
             Some(Protocol::HttpJson) => decode_json(&body).map_err(Into::into),
-            Some(Protocol::Grpc) | None => Err(format!("content type {media:?} in place of {}", protocol.content_type()).into()),
+            Some(Protocol::Grpc) | None => Err(format!("content type {media:?} in place of {}", self.protocol.content_type()).into()),
         };
         decoded.map_err(DeliveryError::Response)
     }
