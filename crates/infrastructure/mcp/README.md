@@ -17,7 +17,7 @@ Await `serve_stdio` from Tokio's main future or `Runtime::block_on`. `Server::se
 - Tool names replace spaces in command names with hyphens (`state-repair` for `state repair`)
 - Set `out` on `plan`, `rollback` or `destroy` to save the plan to a project file
 - Pass that path to `apply` as `plan` and omit `environment`. Pass it again to resume a deployment
-- Call `daemon` with `action` set to `status` or `restart` and the daemon's `name`. Set `environment` and `machine` to select a named host
+- Clients can run `daemon-status` without approval. `daemon-restart` asks the supervisor to restart the unit
 - Set `directory` to a project path relative to the server's project or an absolute path. Set `within` to bound an operation
 - Operations that change something run as tasks for clients that support tasks
 - Failures include the class, causes, definition positions, any recovery tool and any partial result

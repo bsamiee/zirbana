@@ -62,7 +62,7 @@ pub struct Logs {
     #[arg(long, short, help = "Continue until the container stops or you interrupt the command")]
     #[serde(skip)]
     pub follow: bool,
-    #[arg(long, help = "Show only the last N lines before following")]
+    #[arg(long, help = "Show only the last N lines of each container before following")]
     pub tail: Option<usize>,
     #[arg(long, help = "Include the recorded timestamp of each line")]
     #[serde(default)]
@@ -75,7 +75,7 @@ pub struct Logs {
 
 impl Logs {
     pub const NAME: &'static str = "logs";
-    pub const ABOUT: &'static str = "Read a deployed app or service's standard output and errors";
+    pub const ABOUT: &'static str = "Read the standard output and errors of every container of an app, process or service";
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

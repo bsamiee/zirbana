@@ -55,7 +55,7 @@ checkout_duration_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scop
     assert_eq!(offers, vec![(Method::Get, "/custom/metrics?view=cart".to_owned(), true, true); 2]);
     assert_matches!(refused, Err(ScrapeError::Size(limit)) if limit == bytes - 1);
 
-    let Batch::Metrics(request) = accepted? else { return Err(io::Error::other("scrape produced a non-metric signal").into()) };
+    let Batch::Metrics(request) = accepted?.batch else { return Err(io::Error::other("scrape produced a non-metric signal").into()) };
     let [group] = request.resource_metrics.as_slice() else { return Err(io::Error::other("expected one scraped resource").into()) };
     let [scope] = group.scope_metrics.as_slice() else { return Err(io::Error::other("expected one scraped instrumentation scope").into()) };
     let [metric] = scope.metrics.as_slice() else { return Err(io::Error::other("expected one scraped histogram").into()) };

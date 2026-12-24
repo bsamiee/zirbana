@@ -1,4 +1,5 @@
 use core::fmt::{self, Display, Formatter};
+use core::marker::ConstParamTy;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -29,9 +30,7 @@ use crate::{DeploymentError, inventory, remote};
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
-pub struct Daemon {
-    #[arg(value_enum, help = "Read process state or restart an installed daemon")]
-    pub action: DaemonAction,
+pub struct Daemon<const ACTION: DaemonAction> {
     #[arg(help = "The daemon's address, such as daemon:sync")]
     pub name: Id<{ Kind::Daemon }>,
     #[arg(default_value = LOCAL, help = "The environment")]
@@ -41,7 +40,8 @@ pub struct Daemon {
     pub machine: Option<Id<{ Kind::Machine }>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ConstParamTy, derive_more::Display)]
+#[display(rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum DaemonAction {
     Status,
@@ -93,17 +93,26 @@ pub enum DaemonError {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait(?Send)]
-impl Request for Daemon {
-    const NAME: &'static str = "daemon";
-    const ABOUT: &'static str = "Read the state of an installed project daemon or restart it";
-    const EFFECT: Effect = Effect::Run;
+impl<const ACTION: DaemonAction> Request for Daemon<ACTION> {
+    const NAME: &'static str = match ACTION {
+        DaemonAction::Status => "daemon status",
+        DaemonAction::Restart => "daemon restart",
+    };
+    const ABOUT: &'static str = match ACTION {
+        DaemonAction::Status => "Read the supervisor's state of an installed daemon",
+        DaemonAction::Restart => "Ask the supervisor to restart an installed daemon",
+    };
+    const EFFECT: Effect = match ACTION {
+        DaemonAction::Status => Effect::Read,
+        DaemonAction::Restart => Effect::Run,
+    };
 
     async fn answer(self, runtime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(runtime, host, async |run, definition| {
             let document = definition.document();
             let named = self.environment.environment(document)?;
             let environment = named.map_or(LOCAL, |named| named.id.name().as_ref());
-            let mut report = DaemonReport { action: self.action, name: self.name.name(), environment, machine: self.machine.as_ref().map(Id::name), instances: Vec::new() };
+            let mut report = DaemonReport { action: ACTION, name: self.name.name(), environment, machine: self.machine.as_ref().map(Id::name), instances: Vec::new() };
             let failures = match named {
                 Some(named) => self.named(run, (document, named, host), &mut report).await?,
                 None => self.local(run, document, host, &mut report).await?,
@@ -114,11 +123,11 @@ impl Request for Daemon {
     }
 }
 
-impl Daemon {
+impl<const ACTION: DaemonAction> Daemon<ACTION> {
     async fn local(&self, run: &mut Run, document: &Document, host: &Host, report: &mut DaemonReport<'_>) -> Result<Option<DeploymentError>, DeploymentError> {
         self.machine.is_none().then_some(()).ok_or(DaemonError::LocalMachine)?;
         let ownership = checkout(&document.backend, &host.root);
-        let _holding = match self.action {
+        let _holding = match ACTION {
             DaemonAction::Status => None,
             DaemonAction::Restart => Some(run.bounded(async || host.register(&ownership).await).await?),
         };
@@ -131,7 +140,7 @@ impl Daemon {
         let target = named.id.name();
         let inputs = run.bounded(async || Ok::<_, DeploymentError>(inventory::access_inputs(document, named, host).await)).await?;
         let storage = run.bounded(async || remote::environment_store(document, host, &inputs.0).await).await?;
-        match self.action {
+        match ACTION {
             DaemonAction::Status => run.bounded(async || self.remote(context, &storage.read(target).await?, inputs, report).await).await,
             DaemonAction::Restart => {
                 let holder = host.claimant(format_args!("daemon restart {}", self.name));
@@ -181,9 +190,9 @@ impl Daemon {
 
     async fn complete(&self, report: &mut DaemonReport<'_>, found: Vec<Result<Installation, DeploymentError>>) -> Result<Option<DeploymentError>, DeploymentError> {
         let (units, failures): (Vec<_>, Vec<_>) = found.into_iter().partition_result();
-        match self.action {
+        match ACTION {
             DaemonAction::Status => {
-                let observed = stream::iter(units).map(async |unit| unit.answer(self.action).await).buffered(processors()?.get()).collect::<Vec<_>>().await;
+                let observed = stream::iter(units).map(async |unit| unit.answer(ACTION).await).buffered(processors()?.get()).collect::<Vec<_>>().await;
                 let (instances, unavailable): (Vec<_>, Vec<_>) = observed.into_iter().partition_result();
                 report.instances = instances;
                 Ok(DeploymentError::all(failures.into_iter().chain(unavailable)).err())
@@ -197,7 +206,7 @@ impl Daemon {
                         _ => DaemonError::Ambiguous { name: self.name.clone(), locations },
                     }
                 })?;
-                report.instances.push(unit.answer(self.action).await?);
+                report.instances.push(unit.answer(ACTION).await?);
                 Ok(None)
             }
         }

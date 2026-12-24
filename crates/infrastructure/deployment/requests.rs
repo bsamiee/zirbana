@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
 use uuid::Uuid;
 use zirbana::quantities::Duration;
-use zirbana_monitoring::objectives::AlertRule;
 use zirbana_monitoring::probes::ProbeIdentity;
 
 use crate::host::{Host, Run};
@@ -33,7 +32,7 @@ pub use failures::FailureClass;
 pub(crate) use releases::deployed;
 pub use releases::{Apply, Delivery, Destroy, Generate, Plan, Review, Rollback};
 pub use state::{Adopt, Inspect, Repair, Revisions, Unlock};
-pub use telemetry::{BillingPeriod, Cost, History, Metrics, Objective, Probe, Query, ReleaseImport};
+pub use telemetry::{BillingPeriod, Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -111,21 +110,6 @@ impl FromStr for ArchiveId {
     }
 }
 
-#[derive(Debug, Clone, Copy, DeserializeFromStr, JsonSchema)]
-#[schemars(with = "String", description = "An alert budget, short window and long window as budget:short:long")]
-pub struct AlertArgument(pub AlertRule);
-
-impl FromStr for AlertArgument {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let mut parts = text.split(':');
-        let (Ok([budget, short, long]), None) = (parts.next_chunk(), parts.next()) else { return Err("expected budget:short-window:long-window, such as 0.02:5m:1h".to_owned()) };
-        let window = |stated: &str| stated.parse::<Duration>().map(core::time::Duration::from).map_err(|error| error.to_string());
-        Ok(Self(AlertRule { budget: budget.parse::<f64>().map_err(|error| error.to_string())?, short: window(short)?, long: window(long)? }))
-    }
-}
-
 #[derive(Debug, Clone, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "String", description = "An HTTP request header as name:value")]
 pub struct HeaderArgument(pub http::HeaderName, pub http::HeaderValue);
@@ -170,7 +154,8 @@ pub fn each(visitor: &mut impl Visitor) {
     visitor.visit::<Apply>();
     visitor.visit::<Rollback>();
     visitor.visit::<Destroy>();
-    visitor.visit::<Daemon>();
+    visitor.visit::<Daemon<{ DaemonAction::Status }>>();
+    visitor.visit::<Daemon<{ DaemonAction::Restart }>>();
     visitor.visit::<Inspect>();
     visitor.visit::<Revisions>();
     visitor.visit::<Repair>();
@@ -185,6 +170,7 @@ pub fn each(visitor: &mut impl Visitor) {
     visitor.visit::<Probe>();
     visitor.visit::<Objective>();
     visitor.visit::<ReleaseImport>();
+    visitor.visit::<Retention>();
     visitor.visit::<Cost>();
 }
 

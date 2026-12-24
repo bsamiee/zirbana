@@ -69,8 +69,8 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
     let tools = listing.pointer("/result/tools").and_then(Value::as_array).ok_or(ErrorKind::InvalidData)?;
     let tool = |name: &str| tools.iter().find(|item| item.get("name").and_then(Value::as_str) == Some(name));
     assert_eq!(
-        ["state-inspect", "exec", "connect", "backup-list", "backup-test", "destroy", "mcp", "leases", "outbox-relay"].map(|name| tool(name).is_some()),
-        [true, true, true, true, true, true, false, false, false],
+        ["state-inspect", "daemon-status", "daemon-restart", "telemetry-retention", "mcp", "leases", "outbox-relay"].map(|name| tool(name)?.pointer("/annotations/readOnlyHint")?.as_bool()),
+        [Some(true), Some(true), Some(false), Some(false), None, None, None],
         "{listing}"
     );
     assert!(listing.pointer("/result/nextCursor").is_none_or(Value::is_null), "{listing}");

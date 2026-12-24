@@ -20,8 +20,8 @@ use zirbana::quantities::Duration;
 use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_placement::resources::Os;
-use zirbana_state::Holder;
 use zirbana_registry::AuthConfig;
+use zirbana_state::Holder;
 
 use crate::accounts::credentials::Secret;
 use crate::host::paths::{EngineHome, Location};
@@ -200,7 +200,7 @@ impl Run {
     }
 
     pub(crate) async fn cancelled(&self) -> DeploymentError {
-        let cancel = stop(self.cancellation.as_ref(), None, self.budget()).await;
+        let cancel = stop(self.cancellation.as_ref(), None, None).await;
         DeploymentError::Ended { command: self.command, cancel }
     }
 

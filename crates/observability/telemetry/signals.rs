@@ -2,6 +2,8 @@ use core::error::Error;
 
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
+#[cfg(feature = "storage")]
+use opentelemetry_proto::tonic::common::v1::AnyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValue};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
@@ -12,19 +14,30 @@ use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::SCHEMA_URL;
 use prost::Message;
 use serde::{Deserialize, Serialize};
+#[cfg(any(feature = "export", feature = "receive"))]
+use strum::VariantArray;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 macro_rules! signals {
-    ($($module:ident: $signal:ident($request:ident) $groups:ident: $group:ident, $scopes:ident: $scope:ident, $records:ident: $record:ident),+ $(,)?) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::IntoStaticStr, strum::Display, strum::EnumString)]
+    ($($module:ident: $signal:ident($request:ident, $service:literal) $groups:ident: $group:ident, $scopes:ident: $scope:ident, $records:ident: $record:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::IntoStaticStr, strum::Display, strum::EnumString, strum::VariantArray)]
         #[serde(rename_all = "snake_case")]
         #[strum(serialize_all = "snake_case")]
         pub enum Signal { $($signal),+ }
 
+        #[cfg(any(feature = "export", feature = "receive"))]
+        impl Signal {
+            pub(crate) const fn grpc_path(self) -> &'static str { match self { $(Self::$signal => concat!("/opentelemetry.proto.collector.", stringify!($module), ".v1.", $service, "/Export")),+ } }
+        }
+
         #[derive(Debug, Clone, Serialize)]
         #[serde(tag = "signal", content = "data", rename_all = "snake_case")]
         pub enum Batch { $($signal($module::v1::$request)),+ }
+
+        $(impl From<$module::v1::$request> for Batch {
+            fn from(request: $module::v1::$request) -> Self { Self::$signal(request) }
+        })+
 
         impl Batch {
             #[must_use]
@@ -54,19 +67,21 @@ macro_rules! signals {
             })+
 
             #[cfg(feature = "storage")]
-            pub(crate) fn resources(&self, received: Timestamp) -> Vec<crate::storage::ResourceRecord> {
-                let mut positions = 0_u64..;
-                match self { $(Self::$signal(request) => request.$groups.iter().map(|group| {
-                    let records = group.$scopes.iter().flat_map(|scope| &scope.$records).zip(positions.by_ref());
-                    crate::storage::ResourceRecord::new(described(group.resource.as_ref()), records, received)
-                }).collect()),+ }
+            pub(crate) fn index<'batch>(&'batch self, rows: &mut crate::storage::Rows<'batch>) {
+                match self { $(Self::$signal(request) => request.$groups.iter().for_each(|group| {
+                    group.$scopes.iter().flat_map(|scope| &scope.$records).for_each(|record| crate::storage::Record::index(record, rows));
+                    rows.describe(described(group.resource.as_ref()));
+                })),+ }
             }
 
             #[cfg(feature = "storage")]
-            pub(crate) fn retain(&mut self, describes: impl Fn(&[KeyValue]) -> bool, selection: &crate::storage::Selection, received: Timestamp, mut trace: impl FnMut(&[u8]) -> bool) -> bool {
-                use crate::storage::{Record, retain};
-                match self { $(Self::$signal(request) => retain(&mut request.$groups, |group| {
-                    describes(described(group.resource.as_ref())) && retain(&mut group.$scopes, |scope| retain(&mut scope.$records, |record| record.narrow(selection, received, &mut trace)))
+            pub(crate) fn retain(&mut self, mut held: impl FnMut() -> bool) {
+                match self { $(Self::$signal(request) => request.$groups.retain_mut(|group| {
+                    group.$scopes.retain_mut(|scope| {
+                        scope.$records.retain_mut(|record| crate::storage::Record::retain(record, &mut held));
+                        !scope.$records.is_empty()
+                    });
+                    !group.$scopes.is_empty()
                 })),+ }
             }
         }
@@ -83,45 +98,67 @@ macro_rules! signals {
 }
 
 signals!(
-    metrics: Metrics(ExportMetricsServiceRequest) resource_metrics: ResourceMetrics, scope_metrics: ScopeMetrics, metrics: Metric,
-    logs: Logs(ExportLogsServiceRequest) resource_logs: ResourceLogs, scope_logs: ScopeLogs, log_records: LogRecord,
-    trace: Traces(ExportTraceServiceRequest) resource_spans: ResourceSpans, scope_spans: ScopeSpans, spans: Span,
+    metrics: Metrics(ExportMetricsServiceRequest, "MetricsService") resource_metrics: ResourceMetrics, scope_metrics: ScopeMetrics, metrics: Metric,
+    logs: Logs(ExportLogsServiceRequest, "LogsService") resource_logs: ResourceLogs, scope_logs: ScopeLogs, log_records: LogRecord,
+    trace: Traces(ExportTraceServiceRequest, "TraceService") resource_spans: ResourceSpans, scope_spans: ScopeSpans, spans: Span,
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
-#[strum(ascii_case_insensitive, const_into_str)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
-    #[strum(serialize = "application/x-protobuf")]
     Protobuf,
-    #[strum(serialize = "application/json")]
     Json,
 }
 
-impl Encoding {
-    #[must_use]
-    pub fn from_content_type(value: &str) -> Option<Self> { value.split(';').next()?.trim().parse().ok() }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum::Display, strum::EnumString, strum::VariantArray)]
+#[strum(ascii_case_insensitive)]
+pub enum Protocol {
+    #[strum(serialize = "grpc")]
+    Grpc,
+    #[default]
+    #[strum(serialize = "http/protobuf")]
+    HttpProtobuf,
+    #[strum(serialize = "http/json")]
+    HttpJson,
+}
 
-    #[must_use]
-    pub const fn content_type(self) -> &'static str { self.into_str() }
+#[cfg(any(feature = "export", feature = "receive"))]
+impl Protocol {
+    pub(crate) const fn content_type(self) -> &'static str {
+        match self {
+            Self::Grpc => "application/grpc",
+            Self::HttpProtobuf => "application/x-protobuf",
+            Self::HttpJson => "application/json",
+        }
+    }
+
+    pub(crate) const fn encoding(self) -> Encoding {
+        match self {
+            Self::Grpc | Self::HttpProtobuf => Encoding::Protobuf,
+            Self::HttpJson => Encoding::Json,
+        }
+    }
+
+    pub(crate) fn from_content_type(value: &str) -> Option<Self> {
+        let media = value.split([';', '+']).next()?.trim();
+        Self::VARIANTS.iter().copied().find(|protocol| media.eq_ignore_ascii_case(protocol.content_type()))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 macro_rules! metric_points {
     ($data:expr, $metric:ident => $points:expr) => {
-$crate::signals::metric_points!($data, $metric => $points, $metric => $points)
-    };
-    ($data:expr, $metric:ident => $points:expr, $summary:pat => $quantiles:expr) => {
         match $data {
             opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge($metric) => $points,
             opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum($metric) => $points,
             opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram($metric) => $points,
             opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram($metric) => $points,
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::Summary($summary) => $quantiles,
+            opentelemetry_proto::tonic::metrics::v1::metric::Data::Summary($metric) => $points,
         }
     };
 }
 
+#[cfg(any(feature = "prometheus", feature = "storage"))]
 pub(crate) use metric_points;
 
 impl Batch {
@@ -151,6 +188,20 @@ pub(crate) fn decode_json<'text, T: Deserialize<'text>>(text: &'text [u8]) -> Re
 
 pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes Value> {
     attributes.iter().find(|candidate| candidate.key == key)?.value.as_ref()?.value.as_ref()
+}
+
+#[cfg(feature = "storage")]
+pub(crate) fn json(value: &AnyValue) -> serde_json::Value {
+    match &value.value {
+        None | Some(Value::StringValueStrindex(_)) => serde_json::Value::Null,
+        Some(Value::StringValue(text)) => text.as_str().into(),
+        Some(Value::BoolValue(flag)) => (*flag).into(),
+        Some(Value::IntValue(number)) => (*number).into(),
+        Some(Value::DoubleValue(number)) => (*number).into(),
+        Some(Value::ArrayValue(array)) => array.values.iter().map(json).collect(),
+        Some(Value::KvlistValue(list)) => list.values.iter().map(|entry| (entry.key.clone(), entry.value.as_ref().map_or_default(json))).collect(),
+        Some(Value::BytesValue(bytes)) => hex::encode(bytes).into(),
+    }
 }
 
 #[must_use]

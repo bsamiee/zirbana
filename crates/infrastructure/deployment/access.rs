@@ -1,4 +1,4 @@
-
+use core::fmt;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -6,8 +6,8 @@ use std::ffi::OsString;
 
 use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, ExecConfig};
 use bollard::query_parameters::LogsOptions;
-use futures::{StreamExt, stream};
-use itertools::Itertools;
+use futures::{StreamExt, TryStreamExt, stream};
+use itertools::{ExactlyOneError, Itertools};
 use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -101,16 +101,16 @@ impl Container {
     }
 }
 
-impl Destination {
-    fn choice(&self) -> String {
+impl fmt::Display for Destination {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Machine { machine, .. } => format!("{}:{machine}", Kind::Machine),
-            Self::Container(container) => format!("{}:{}/{}", Kind::Machine, container.machine, container.target),
+            Self::Machine { machine, .. } => write!(out, "{}:{machine}", Kind::Machine),
+            Self::Container(container) => write!(out, "{}:{}/{}", Kind::Machine, container.machine, container.target),
         }
     }
 }
 
-async fn resolve(address: &Address, document: &Document, target: &Target, host: &Host, intent: Intent) -> Result<(Destination, Record), DeploymentError> {
+async fn resolve(address: &Address, document: &Document, target: &Target, host: &Host, intent: Intent) -> Result<(NEVec<Destination>, Record), DeploymentError> {
     let environment = target.environment(document)?;
     let (selected, subject) = match address.segments() {
         [Segment::Machine(machine), subject @ ..] => (Some(machine), subject),
@@ -149,7 +149,7 @@ async fn resolve(address: &Address, document: &Document, target: &Target, host: 
             if let Some(peer) = selected.filter(|_| subject.is_empty()) {
                 let (machine, opened) = connections.next().ok_or_else(|| missing(peer))?;
                 let connection = opened?;
-                return Ok((Destination::Machine { machine, connection }, state.contents.record));
+                return Ok((NEVec::new(Destination::Machine { machine, connection }), state.contents.record));
             }
             let engines = connections.map(|(name, connection)| (name, connection.and_then(|connection| Ok(Docker::connect(zirbana_docker::Host::from(&connection))?)))).collect();
             (project(&document.backend, named.id.name()), engines, state)
@@ -185,22 +185,18 @@ async fn resolve(address: &Address, document: &Document, target: &Target, host: 
         .collect::<Vec<_>>()
         .await;
     let (found, unread): (Vec<_>, Vec<_>) = listed.into_iter().partition_result();
-    match found.into_iter().flatten().exactly_one() {
-        Ok(destination) => {
+    match NEVec::try_from_vec(found.into_iter().flatten().collect()) {
+        Some(destinations) => {
             unread.into_iter().for_each(|(machine, error)| {
                 tracing::warn!(%machine, error = %Report::new(error), "could not inspect the requested resource on this machine");
             });
-            Ok((destination, state.contents.record))
+            Ok((destinations, state.contents.record))
         }
-        Err(choices) => {
-            let choices = choices.map(|choice| choice.choice()).sorted().join(", ");
-            match (choices.is_empty(), NEVec::try_from_vec(unread), services) {
-                (false, _, _) => Err(unavailable(address, format!("choose one of {choices}"))),
-                (true, _, Err(error)) => Err(error),
-                (true, Some(unread), Ok(_)) => Err(DeploymentError::Machines(unread)),
-                (true, None, Ok(_)) => Err(unavailable(address, format!("no matching deployed resource in {project}"))),
-            }
-        }
+        None => match (NEVec::try_from_vec(unread), services) {
+            (_, Err(error)) => Err(error),
+            (Some(unread), Ok(_)) => Err(DeploymentError::Machines(unread)),
+            (None, Ok(_)) => Err(unavailable(address, format!("no matching deployed resource in {project}"))),
+        },
     }
 }
 
@@ -323,7 +319,7 @@ impl Connect {
     pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let channel = run.bounded(async || self.channel(definition.document(), host).await).await?;
-            run.bounded(async || channel.attach(&self.command, Console::stdio()?).await).await
+            run.interruptible(async || channel.attach(&self.command, Console::stdio()?).await).await
         })
         .await
     }
@@ -349,8 +345,9 @@ impl Connect {
     }
 
     async fn channel(&self, document: &Document, host: &Host) -> Result<Channel, DeploymentError> {
-        let (destination, record) = resolve(&self.name, document, &self.environment, host, Intent::Connect).await?;
-        match destination {
+        let (destinations, record) = resolve(&self.name, document, &self.environment, host, Intent::Connect).await?;
+        let choose = |choices: ExactlyOneError<_>| unavailable(&self.name, format!("choose one of {}", choices.map(|choice: Destination| choice.to_string()).sorted().format(", ")));
+        match destinations.into_iter().exactly_one().map_err(choose)? {
             Destination::Machine { connection, .. } => Ok(Channel::Machine(connection)),
             Destination::Container(container) => {
                 let execution = match self.command.as_slice() {
@@ -380,9 +377,14 @@ impl Logs {
             tail: tail.map_or_else(|| LogsOptions::default().tail, |lines| lines.to_string()),
         };
         defined(lifetime, host, async |run, definition| {
-            let (destination, _) = run.bounded(async || resolve(name, definition.document(), environment, host, Intent::Logs).await).await?;
-            let Destination::Container(container) = destination else { return Err(unavailable(name, "choose a workload on the machine")) };
-            let print = async || terminal::print(container.docker.api().logs(&container.id, Some(options)), output).await;
+            let (destinations, _) = run.bounded(async || resolve(name, definition.document(), environment, host, Intent::Logs).await).await?;
+            let several = destinations.len() > NonZero::<usize>::MIN;
+            let messages = destinations.iter().filter_map(|destination| {
+                let Destination::Container(container) = destination else { return None };
+                let source = several.then(|| destination.to_string());
+                Some(container.docker.api().logs(&container.id, Some(options.clone())).map_ok(move |line| terminal::attributed(source.as_deref(), line)).boxed_local())
+            });
+            let print = async || terminal::print(stream::select_all(messages), output).await;
             if *follow { run.held(print).await } else { run.bounded(print).await }
         })
         .await

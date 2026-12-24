@@ -12,7 +12,7 @@ use zirbana::app::process::Ready;
 use zirbana::quantities::{Duration, Size};
 use zirbana_deployment::continuity::schedule;
 use zirbana_deployment::host::STARTED;
-use zirbana_deployment::requests::{Connect, Exec, History, Logs, Request, Visitor, each};
+use zirbana_deployment::requests::{Connect, Exec, Logs, Request, Visitor, each};
 use zirbana_deployment::worker;
 use zirbana_telemetry::receive::Limits;
 
@@ -97,6 +97,7 @@ pub(crate) struct Requested(pub(crate) Box<dyn FnOnce(Project) -> Result<ExitCod
 impl Subcommand for Requested {
     fn augment_subcommands(command: clap::Command) -> clap::Command {
         let groups = [
+            ("daemon", "Inspect and restart installed daemons"),
             ("state", "Inspect and recover named deployment state"),
             ("backup", "Archive PostgreSQL databases and test their recovery"),
             ("telemetry", "Collect, query and explore deployment telemetry"),
@@ -158,15 +159,15 @@ pub(crate) struct Report<R: Args> {
 
 #[derive(Debug, Args)]
 pub(crate) struct Serve {
-    #[command(flatten)]
-    pub(crate) history: History,
+    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
+    pub(crate) history: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:4318")]
     pub(crate) bind: SocketAddr,
     #[arg(long, default_value_t = Limits::default().body_bytes, value_parser = body_size, help = "Maximum encoded and decoded OTLP body size")]
     pub(crate) request_bytes: NonZero<u32>,
     #[arg(long, default_value_t = Limits::default().requests, help = "Maximum concurrent ingestion and query requests")]
     pub(crate) in_flight: NonZero<u16>,
-    #[arg(long, help = "Time for one exporter to send its request body")]
+    #[arg(long, help = "Time to receive and store one request")]
     pub(crate) request_timeout: Option<Duration>,
     #[command(flatten)]
     pub(crate) format: Format,

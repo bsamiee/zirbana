@@ -230,6 +230,8 @@ impl Saved {
 
     async fn apply(self, run: &mut Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         match self {
+            Self::Rollback(_) | Self::Removal(_) if parallel.is_some() =>
+                Err(DeploymentError::Destination { name: "parallel".into(), reason: "only a deployment takes a limit of concurrent operations".into() }),
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(run, document, host, parallel)).await, reply),
             Self::Rollback(plan) => reply.send(&plan.restore(run, document, host).await?),
             Self::Removal(plan) => reply.send_partial(plan.apply(run, document, host).await?, |applied| applied.partial().then_some(DeploymentError::Unresolved("removals"))),
