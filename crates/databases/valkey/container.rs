@@ -8,8 +8,7 @@ use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::{ContainerSpec, ImageReference, Project};
 
-use crate::access_control::password_hash;
-use crate::connection::ADMINISTRATOR;
+use crate::server::{ADMINISTRATOR, password_hash};
 
 // --- [VALUES] --------------------------------------------------------------------------
 

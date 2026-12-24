@@ -53,7 +53,7 @@ impl Schema {
         Ok(sqlx::query_scalar(self.sql("SELECT jobs.complete($1, $2)")).bind(id).bind(delivery).fetch_one(executor).await?)
     }
 
-    pub async fn step(&self, executor: impl PgExecutor<'_>, lease: &Lease, name: &str, result: Option<&RawValue>) -> Recorded {
+    pub async fn step(&self, executor: impl PgExecutor<'_>, lease: &Lease, name: &str, result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, JobsError> {
         let operation = Operation { kind: OperationKind::Step, name: name.to_owned() };
         self.record_step(executor, &StepRequest { lease: lease.clone(), position: None, operation, result: result.map(ToOwned::to_owned), delay: None }).await
     }

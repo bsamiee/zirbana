@@ -295,7 +295,7 @@ impl WorkerState {
             }
             Input::Updated { deadline, result: Ok(statuses) } => {
                 self.next_update = Some(now);
-                self.lease_again(now);
+                statuses.iter().any(|(_, change, _)| *change != DeliveryChange::Renew).then(|| self.lease_again(now));
                 let next = (deadline - self.config.lease.get() / 2, retry);
                 answers.extend(statuses.into_iter().filter_map(|(lease, change, status)| self.held.iter_mut().find(|held| held.lease == lease)?.updated(change, status, deadline, next)));
             }

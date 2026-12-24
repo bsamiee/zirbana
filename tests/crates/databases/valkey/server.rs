@@ -121,8 +121,11 @@ async fn a_matching_user_changes_nothing(#[case] flags: &str) -> Result<(), Box<
 #[tokio::test]
 async fn a_changed_user_returns_to_its_scope_and_reaches_no_command_without_keys(#[case] drift: fn(String) -> String) -> Result<(), Box<dyn Error>> {
     let line = drift(format!("user {USER} {}", granted(USER)));
-    let (requests, _) = reconciled(&[&line], &[(USER, true)], b"*2\r\n+OK\r\n+OK\r\n").await?;
-    assert_eq!(requests, ["MULTI".to_owned(), format!("ACL SETUSER {USER} reset {}", granted(USER)), "ACL SAVE".to_owned(), "EXEC".to_owned()]);
+    let (requests, _) = reconciled(&[&line], &[(USER, true)], b"*3\r\n+OK\r\n+OK\r\n+OK\r\n").await?;
+    let ends_sessions = line.contains("#e3b0") || line.contains("nopass");
+    let ended = ends_sessions.then(|| format!("CLIENT KILL USER {USER} SKIPME yes"));
+    let expected = [Some("MULTI".to_owned()), Some(format!("ACL SETUSER {USER} reset {}", granted(USER))), ended, Some("ACL SAVE".to_owned()), Some("EXEC".to_owned())];
+    assert_eq!(requests, expected.into_iter().flatten().collect::<Vec<_>>(), "a dropped password ends the sessions it opened");
     Ok(())
 }
 

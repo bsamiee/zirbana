@@ -4,7 +4,7 @@ use redis::{Cmd, cmd, parse_redis_value};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy};
 
-use crate::connection::{ADMINISTRATOR, ValkeyError};
+use crate::server::{ADMINISTRATOR, ValkeyError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
