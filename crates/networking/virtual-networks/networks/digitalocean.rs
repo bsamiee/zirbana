@@ -1,30 +1,29 @@
-use core::any::Any;
-use core::fmt;
+use core::future::ready;
+use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::sync::Arc;
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
+use futures::future::join_all;
+use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::Client;
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::digitalocean::Team;
+use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Scope, Submission};
 
-use self::routes::SubnetRoutes;
-use super::{Lookup, Network, NetworkProvider, NetworkSpec, Outcome, SubnetSpec};
-use crate::nat_gateways::{NatGateway, NatGatewayProvider, NatGateways, NatSpec, NatState, Placement, TimeoutSeconds};
-use crate::peerings::{Pair, PeeringProvider};
-use crate::routes::RouteProvider;
+use super::{Capability, Desired, NAME, NetworkProvider, Request, named_owner};
+use crate::resources::{IpForwarding, NatGateway, Network, NextHop, Peering, Placement, Resource, State, Subnet, TimeoutSeconds};
+use crate::topology::{NatSpec, NetworkSpec};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod internet_access;
-mod peerings;
+mod firewall;
 mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -33,102 +32,137 @@ const PROVIDER: Provider = Provider::Digitalocean;
 
 const DROPLET: &str = "do:droplet:";
 
-const SUBNET_RANGE: &str = "a subnet needs a private IPv4 range between /16 and /28";
+const NAT_GATEWAYS: &str = "vpc_nat_gateways";
 
-const NAT_PATH: &str = "vpc_nat_gateways";
+const PEERINGS: &str = "vpc_peerings";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [NETWORKS]
+#[derive(Debug, Clone, derive_more::From)]
+pub struct Networks(pub Team);
 
-#[derive(Debug, Clone)]
-pub struct Networks {
-    pub client: Client,
-    pub region: String,
+#[async_trait]
+impl Scope for Networks {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    fn location(&self) -> &Location { self.0.location() }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.0.account().await }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.firewall_progress(operation).await }
 }
 
 #[async_trait]
 impl NetworkProvider for Networks {
-    fn provider(&self) -> Provider { PROVIDER }
-
-    fn matches(&self, spec: &NetworkSpec, network: &Network) -> bool { !network.prefixes.is_empty() && network.prefixes.iter().all(|prefix| spec.prefixes.iter().any(|range| range.contains(prefix))) }
+    fn has(&self, capability: Capability) -> bool { matches!(capability, Capability::RoutesNat | Capability::SubnetsHoldRanges) }
 
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
-        default_prefix(spec)?;
-        let is_usable = spec.subnets.iter().copied().all(|range| subnet_prefix(range).is_some());
-        is_usable.ok_or_else(|| refused(spec.subnets.iter().format(", "), SUBNET_RANGE))
+        let ranges = spec.subnets.keys().chain(&spec.prefixes);
+        let is_usable = default_range(spec).is_some() && spec.subnets.keys().copied().all(|range| private_range(range).is_some());
+        is_usable.ok_or_else(|| PROVIDER.refuse(ranges.format(", "), Refusal::Unsupported("a subnet needs a private IPv4 range between /16 and /28")))
     }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.firewall_progress(operation).await }
+    fn discover(&self) -> Discovery<'_, Resource> {
+        let client = &self.0.client;
+        let networks = client.rows::<Vpc>(["vpcs"], []).and_then(async |vpc| {
+            let id = vpc.id.clone();
+            let listed = client.list::<Vpc>(["vpcs", &id, "subnets"], []).await?;
+            let routes = join_all(listed.iter().map(|subnet| self.routes(&id, &subnet.id))).await;
+            let tables = iter::zip(&listed, routes).map(|(subnet, routes)| Ok(routes::table(&id, &subnet.id, None, routes?)));
+            let subnets = listed.iter().map(|subnet| Ok(subnet.subnet(&id, None)));
+            Ok(stream::iter(iter::once(Ok(vpc.network())).chain(subnets).chain(tables).collect_vec()))
+        });
+        let firewalls = stream::once(self.firewalls()).map_ok(|found| stream::iter(found.into_iter().map(|native| Ok(native.observe())))).try_flatten();
+        let gateways = client.rows::<NativeGateway>([NAT_GATEWAYS], []).map_ok(NativeGateway::observe);
+        let peerings = client.rows::<NativePeering>([PEERINGS], []).map_ok(|native| native.observe(false));
+        let is_here = |found: &Observation<Resource>| self.location().contains(PROVIDER, &found.location);
+        stream::select_all([networks.try_flatten().boxed(), firewalls.boxed(), gateways.boxed(), peerings.boxed()]).try_filter(move |found| ready(is_here(found))).boxed()
+    }
 
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
-        let found = match lookup {
-            Lookup::Id(id) => self.client.find::<Single>(["vpcs", id]).await?.map(|answer| answer.vpc),
-            Lookup::Owner(owner) => {
-                let found = unique(owner, self.client.list::<Vpc>(["vpcs"], []).await?.into_iter().filter(|vpc| vpc.name == owner))?;
-                let is_foreign = found.as_ref().is_some_and(|vpc| vpc.description.as_deref().and_then(|text| text.lines().next()) != Some(owner));
-                (!is_foreign).then_some(found).ok_or_else(|| refused(owner, "the network with the matching name has another owner"))?
+    async fn read(&self, request: &Request<'_>) -> Result<Option<Observation<Resource>>, ProviderError> {
+        let (client, lookup, network) = (&self.0.client, request.lookup(), request.network_id());
+        let name = lookup.name(NAME);
+        let found = match &request.desired {
+            Desired::Network(_) => match lookup {
+                Lookup::Id(id) => client.find::<Single>(["vpcs", id]).await?.map(|answer| answer.vpc),
+                Lookup::Owner(_) => PROVIDER.unique(lookup, client.list::<Vpc>(["vpcs"], []).await?.into_iter().filter(|vpc| vpc.name == name))?,
             }
-        };
-        found.map(|vpc| self.network(vpc)).transpose()
-    }
-
-    async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
-        let body = json!({ "name": owner, "description": format!("{owner}\n{request}"), "region": self.region, "ip_range": default_prefix(spec)? });
-        let created: Single = self.client.write(Method::POST, ["vpcs"], &body).await?;
-        self.network(created.vpc).map(Outcome::Ready).map_err(ProviderError::unconfirmed)
-    }
-
-    async fn delete(&self, network: &Network, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(["vpcs", &network.id]).await.map(|()| None) }
-
-    fn is_default_subnet(&self, spec: &SubnetSpec<'_>) -> bool { spec.parent.prefixes.contains(&spec.prefix) }
-
-    async fn read_subnet(&self, spec: &SubnetSpec<'_>, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
-        let path = ["vpcs", spec.parent.id.as_str(), "subnets"];
-        let found = match lookup {
-            Lookup::Id(id) => self.client.find::<SingleSubnet>(path.into_iter().chain([id])).await?.map(|answer| answer.vpc_subnet),
-            Lookup::Owner(owner) => {
-                let is_default = self.is_default_subnet(spec);
-                let is_owned = |subnet: &Vpc| {
-                    if is_default {
-                        subnet.ip_range == spec.prefix && subnet.default != Some(false)
-                    } else {
-                        subnet.name.strip_prefix(owner).and_then(|name| name.strip_prefix('-')).is_some_and(is_request)
-                    }
+            .map(Vpc::network),
+            Desired::Subnet { prefix, .. } => {
+                let is_default = |subnet: &Vpc| subnet.default == Some(true) && subnet.ip_range == *prefix;
+                let is_asked = |subnet: &Vpc| match lookup {
+                    Lookup::Id(id) => subnet.id == id,
+                    Lookup::Owner(_) => subnet.name == name || is_default(subnet),
                 };
-                unique(owner, self.client.list::<Vpc>(path, []).await?.into_iter().filter(is_owned))?
+                let found = PROVIDER.unique(lookup, client.list::<Vpc>(["vpcs", network, "subnets"], []).await?.into_iter().filter(is_asked))?;
+                found.map(|native| native.subnet(network, Some(Owner::Request(request.owner))))
             }
+            Desired::NatGateway { .. } => match lookup {
+                Lookup::Id(id) => client.find::<GatewayAnswer>([NAT_GATEWAYS, id]).await?.map(|answer| answer.vpc_nat_gateway),
+                Lookup::Owner(_) => PROVIDER.unique(lookup, client.list::<NativeGateway>([NAT_GATEWAYS], []).await?.into_iter().filter(|gateway| gateway.name == name))?,
+            }
+            .map(NativeGateway::observe),
+            Desired::Peering { remote, accepts, .. } => {
+                let connects = |peering: &NativePeering| [network, *remote].iter().all(|end| peering.vpc_ids.iter().any(|id| id == end));
+                let found = client.list::<NativePeering>([PEERINGS], []).await?.into_iter().filter(connects);
+                PROVIDER.unique(lookup, found)?.map(|native| native.observe(*accepts))
+            }
+            Desired::Firewall { .. } => return self.firewall(network, request.owner).await.map(Some),
+            Desired::IpForwarding { machine, .. } => {
+                let id = &machine.identity.id;
+                let forwarding = IpForwarding { network: network.to_owned(), enabled: true, next_hops: BTreeSet::from([NextHop::Machine(id.clone())]) };
+                Some(Observation::new(id, &machine.identity.immutable, None, true, forwarding.into()))
+            }
+            Desired::RouteTable { subnet, .. } => Some(routes::table(network, subnet, Some(request.owner), self.routes(network, subnet).await?)),
+            Desired::Ingress { .. } => None,
         };
-        found.map(|subnet| self.network(subnet)).transpose()
+        found.as_ref().is_none_or(|found| self.location().contains(PROVIDER, &found.location)).ok_or_else(|| PROVIDER.refuse(lookup, "it is outside the selected region"))?;
+        Ok(found)
     }
 
-    async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
-        (!self.is_default_subnet(spec)).ok_or_else(|| refused(owner, "the default subnet is created with its network"))?;
-        let prefix = subnet_prefix(spec.prefix).ok_or_else(|| refused(owner, SUBNET_RANGE))?;
-        let body = json!({ "name": format!("{owner}-{:.20}", request.simple().to_string()), "ip_range": prefix });
-        let created: SingleSubnet = self.client.write(Method::POST, ["vpcs", &spec.parent.id, "subnets"], &body).await?;
-        self.network(created.vpc_subnet).map(Outcome::Ready).map_err(ProviderError::unconfirmed)
+    async fn put(&self, request: &Request<'_>, found: Option<&Observation<Resource>>, _: Uuid) -> Result<Submission, ProviderError> {
+        let (client, network) = (&self.0.client, request.network_id());
+        let name = request.lookup().name(NAME);
+        match &request.desired {
+            Desired::Network(spec) if found.is_none() => {
+                let body = json!({ "name": name, "region": self.0.region()?, "ip_range": default_range(spec) });
+                client.write::<Single>(Method::POST, ["vpcs"], &body).await.map(|created| Submission::new(created.vpc.id, None))
+            }
+            Desired::Subnet { prefix, .. } if found.is_none() => {
+                let created = client.write::<SingleSubnet>(Method::POST, ["vpcs", network, "subnets"], &json!({ "name": name, "ip_range": prefix })).await?;
+                Ok(Submission::new(created.vpc_subnet.id, None))
+            }
+            Desired::NatGateway { subnet, spec } => self.put_nat(&name, (network, subnet), spec, found).await,
+            Desired::Peering { remote, accepts: false, .. } if found.is_none() => {
+                let created = client.write::<PeeringAnswer>(Method::POST, [PEERINGS], &json!({ "name": name, "vpc_ids": [network, remote] })).await?;
+                Ok(Submission::new(created.vpc_peering.id, None))
+            }
+            Desired::Peering { .. } | Desired::IpForwarding { .. } => Ok(Submission { id: None, operation: None }),
+            Desired::Firewall { .. } => self.put_firewall(network, request.owner).await,
+            Desired::Ingress { firewall, rule } => self.change_rule(Method::POST, firewall, *rule).await,
+            Desired::RouteTable { subnet, routes, .. } => self.put_routes((network, subnet), routes, found).await,
+            Desired::Network(_) | Desired::Subnet { .. } => Err(PROVIDER.refuse(name, Refusal::Unsupported("its address range cannot change"))),
+        }
     }
 
-    async fn delete_subnet(&self, spec: &SubnetSpec<'_>, subnet: &Network, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.delete(["vpcs", &spec.parent.id, "subnets", &subnet.id]).await.map(|()| None)
+    async fn delete(&self, found: &Observation<Resource>, _: Uuid) -> Result<Submission, ProviderError> {
+        let (client, id) = (&self.0.client, found.identity.id.as_str());
+        match &found.observed {
+            Resource::Network(_) => client.delete(["vpcs", id]).await,
+            Resource::Subnet(subnet) => client.delete(["vpcs", &subnet.network, "subnets", id]).await,
+            Resource::NatGateway(_) => client.delete([NAT_GATEWAYS, id]).await,
+            Resource::Peering(_) => client.delete([PEERINGS, id]).await,
+            Resource::Firewall(_) if found.identity.id == found.identity.immutable => Ok(()),
+            Resource::Firewall(_) => client.delete([firewall::PATH, id]).await,
+            Resource::Ingress(rule) => return self.change_rule(Method::DELETE, id, *rule).await,
+            Resource::RouteTable(table) => self.delete_routes(table).await,
+            Resource::IpForwarding(_) => Err(PROVIDER.refuse(id, Refusal::Unsupported("a machine always forwards traffic"))),
+        }
+        .map(|()| Submission::new(id, None))
     }
-
-    fn nat_gateways(&self) -> Option<NatGateways> { Some(self.clone().into()) }
-
-    fn routes(&self, network: &Network, subnet: &Network, _: &str) -> Arc<dyn RouteProvider> {
-        Arc::new(SubnetRoutes { networks: self.clone(), network: network.id.clone(), subnet: subnet.id.clone() })
-    }
-
-    fn peering(&self, name: &str, local: &Network, remote: (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> { Pair::of(name, (self, local), remote) }
 }
 
-impl Networks {
-    fn network(&self, found: Vpc) -> Result<Network, ProviderError> {
-        (found.region == self.region).ok_or_else(|| refused(&found.id, "the resource belongs to another region"))?;
-        Ok(Network { id: found.id.clone(), identity: found.id, revision: None, prefixes: [found.ip_range].into(), ready: true })
-    }
-}
+// --- [NETWORKS]
 
 #[derive(Deserialize)]
 struct Single {
@@ -146,143 +180,74 @@ struct Vpc {
     name: String,
     region: String,
     ip_range: IpNet,
-    description: Option<String>,
     default: Option<bool>,
+}
+
+impl Vpc {
+    fn network(self) -> Observation<Resource> {
+        let network = Network { prefixes: [self.ip_range].into(), account: None, region: Some(self.region.clone()) };
+        observed((&self.id, &self.name, Some(&self.region)), true, network.into())
+    }
+
+    fn subnet(&self, network: &str, holder: Option<Owner>) -> Observation<Resource> {
+        let default = self.default == Some(true);
+        let subnet = Subnet { network: network.to_owned(), prefixes: [self.ip_range].into(), location: Some(self.region.clone()), default };
+        let found = observed((&self.id, &self.name, Some(&self.region)), true, subnet.into());
+        Observation { owner: found.owner.clone().or_else(|| holder.filter(|_| default)), ..found }
+    }
+}
+
+// --- [PEERINGS]
+
+#[derive(Deserialize)]
+struct PeeringAnswer {
+    vpc_peering: NativePeering,
+}
+
+#[derive(Deserialize)]
+struct NativePeering {
+    id: String,
+    name: String,
+    vpc_ids: Vec<String>,
+    status: String,
+}
+
+impl NativePeering {
+    fn observe(self, accepts: bool) -> Observation<Resource> {
+        let state = match self.status.as_str() {
+            "PROVISIONING" => State::Pending,
+            "ACTIVE" => State::Active,
+            "DELETING" => State::Deleting,
+            _ => State::Other(self.status),
+        };
+        let (first, second) = self.vpc_ids.into_iter().collect_tuple().unwrap_or_default();
+        let (network, remote) = if accepts { (second, first) } else { (first, second) };
+        observed((&self.id, &self.name, None), state == State::Active, Peering { network, remote, state }.into())
+    }
 }
 
 // --- [NAT_GATEWAYS]
 
-#[async_trait]
-impl NatGatewayProvider for Networks {
-    fn provider(&self) -> Provider { PROVIDER }
-
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<NatGateway>, ProviderError> {
-        let found = match lookup {
-            Lookup::Id(id) => self.client.find::<NatAnswer>([NAT_PATH, id]).await?.map(|answer| answer.vpc_nat_gateway),
-            Lookup::Owner(owner) => {
-                let listed = self.client.list::<NatResource>([NAT_PATH], []).await?;
-                unique(owner, listed.into_iter().filter(|gateway| gateway.name == owner))?
-            }
-        };
-        found.as_ref().is_none_or(|gateway| gateway.region == self.region).ok_or_else(|| refused(lookup.subject(), "the NAT gateway belongs to another region"))?;
-        Ok(found.map(NatGateway::from))
-    }
-
-    async fn create(&self, spec: &NatSpec) -> Result<NatGateway, ProviderError> {
-        let egresses = spec.public_ip.map_or_else(|| json!({}), |ip| json!({ "public_gateways": [{ "ip": ip }] }));
-        let vpcs = [NatPlacement::from(&spec.placement)];
-        let body = NatRequest { settings: json!({ "region": self.region, "type": "PUBLIC", "egresses": egresses }), name: &spec.name, size: spec.size, vpcs: &vpcs, timeouts: spec.timeouts.into() };
-        self.client.write::<NatAnswer>(Method::POST, [NAT_PATH], &body).await.map(|created| created.vpc_nat_gateway.into())
-    }
-
-    async fn update(&self, current: &NatGateway, size: NonZero<u64>, timeouts: TimeoutSeconds) -> Result<NatGateway, ProviderError> {
-        let vpcs = current.placements.iter().map(NatPlacement::from).collect::<Vec<_>>();
-        let body = NatRequest { settings: json!({}), name: &current.name, size, vpcs: &vpcs, timeouts: timeouts.into() };
-        self.client.write::<NatAnswer>(Method::PUT, [NAT_PATH, &current.id], &body).await.map(|updated| updated.vpc_nat_gateway.into())
-    }
-
-    async fn delete(&self, current: &NatGateway) -> Result<(), ProviderError> { self.client.delete([NAT_PATH, &current.id]).await }
-}
-
-#[derive(Serialize)]
-struct NatRequest<'spec> {
-    #[serde(flatten)]
-    settings: serde_json::Value,
-    name: &'spec str,
-    size: NonZero<u64>,
-    vpcs: &'spec [NatPlacement],
-    #[serde(flatten)]
-    timeouts: WireTimeouts,
-}
-
 #[derive(Deserialize)]
-struct NatAnswer {
-    vpc_nat_gateway: NatResource,
+struct GatewayAnswer {
+    vpc_nat_gateway: NativeGateway,
 }
 
 #[serde_as]
 #[derive(Deserialize)]
-struct NatResource {
+struct NativeGateway {
     id: String,
     name: String,
     region: String,
-    state: NatResourceState,
-    size: NonZero<u64>,
-    vpcs: Vec<NatPlacement>,
+    state: String,
+    size: Option<NonZero<u64>>,
+    #[serde(default)]
+    vpcs: BTreeSet<Placement>,
     #[serde(flatten)]
-    timeouts: WireTimeouts,
+    timeouts: TimeoutSeconds,
     #[serde(default)]
     #[serde_as(as = "DefaultOnNull")]
     egresses: Egresses,
-}
-
-impl From<NatResource> for NatGateway {
-    fn from(native: NatResource) -> Self {
-        Self {
-            id: native.id,
-            name: native.name,
-            state: match native.state {
-                NatResourceState::New | NatResourceState::Provisioning => NatState::Provisioning,
-                NatResourceState::Active => NatState::Active,
-                NatResourceState::Deleting => NatState::Deleting,
-                NatResourceState::Error | NatResourceState::Invalid => NatState::Failed,
-                NatResourceState::Unknown => NatState::Unknown,
-            },
-            size: native.size,
-            placements: native.vpcs.into_iter().map(Placement::from).collect(),
-            public_ips: native.egresses.public_gateways.into_iter().flat_map(|gateway| gateway.ipv4.into_iter().chain(gateway.ip)).collect(),
-            timeouts: native.timeouts.into(),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum NatResourceState {
-    New,
-    Provisioning,
-    Active,
-    Deleting,
-    Error,
-    Invalid,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Serialize, Deserialize)]
-struct NatPlacement {
-    #[serde(rename = "vpc_uuid")]
-    network: String,
-    #[serde(rename = "subnet_uuid", skip_serializing_if = "Option::is_none")]
-    subnet: Option<String>,
-    #[serde(default)]
-    default_gateway: bool,
-}
-
-impl From<NatPlacement> for Placement {
-    fn from(native: NatPlacement) -> Self { Self { network: native.network, subnet: native.subnet, default_gateway: native.default_gateway } }
-}
-
-impl From<&Placement> for NatPlacement {
-    fn from(placement: &Placement) -> Self { Self { network: placement.network.clone(), subnet: placement.subnet.clone(), default_gateway: placement.default_gateway } }
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireTimeouts {
-    #[serde(rename = "tcp_timeout_seconds", skip_serializing_if = "Option::is_none")]
-    tcp: Option<NonZero<u64>>,
-    #[serde(rename = "udp_timeout_seconds", skip_serializing_if = "Option::is_none")]
-    udp: Option<NonZero<u64>>,
-    #[serde(rename = "icmp_timeout_seconds", skip_serializing_if = "Option::is_none")]
-    icmp: Option<NonZero<u64>>,
-}
-
-impl From<WireTimeouts> for TimeoutSeconds {
-    fn from(WireTimeouts { tcp, udp, icmp }: WireTimeouts) -> Self { Self { tcp, udp, icmp } }
-}
-
-impl From<TimeoutSeconds> for WireTimeouts {
-    fn from(TimeoutSeconds { tcp, udp, icmp }: TimeoutSeconds) -> Self { Self { tcp, udp, icmp } }
 }
 
 #[serde_as]
@@ -299,22 +264,66 @@ struct PublicGateway {
     ipv4: Option<Ipv4Addr>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn default_prefix(spec: &NetworkSpec) -> Result<Ipv4Net, ProviderError> {
-    let ranges = if spec.subnets.is_empty() { &spec.prefixes } else { &spec.subnets };
-    ranges.iter().copied().filter_map(subnet_prefix).min().ok_or_else(|| refused(ranges.iter().format(", "), SUBNET_RANGE))
+impl NativeGateway {
+    fn observe(self) -> Observation<Resource> {
+        let state = match self.state.as_str() {
+            "NEW" | "PROVISIONING" => State::Pending,
+            "ACTIVE" => State::Active,
+            "DELETING" => State::Deleting,
+            _ => State::Other(self.state),
+        };
+        let addresses = self.egresses.public_gateways.into_iter().flat_map(|gateway| gateway.ipv4.into_iter().chain(gateway.ip)).collect();
+        let ready = state == State::Active;
+        let gateway = NatGateway { state, size: self.size, placements: self.vpcs, addresses, timeouts: self.timeouts };
+        observed((&self.id, &self.name, Some(&self.region)), ready, gateway.into())
+    }
 }
 
-fn subnet_prefix(range: IpNet) -> Option<Ipv4Net> {
+impl Networks {
+    async fn put_nat(&self, name: &str, (network, subnet): (&str, &str), spec: &NatSpec, found: Option<&Observation<Resource>>) -> Result<Submission, ProviderError> {
+        let client = &self.0.client;
+        if let Some((id, gateway)) = found.and_then(|found| Some((&found.identity.id, found.observed.try_as_nat_gateway_ref()?))) {
+            let is_placed = gateway.placements.iter().any(|placement| placement.network == network && placement.subnet.as_deref() == Some(subnet)) && spec.addresses.is_subset(&gateway.addresses);
+            is_placed.ok_or_else(|| PROVIDER.refuse(name, Refusal::State("the NAT gateway belongs to another subnet or fixed address")))?;
+            let name = found.and_then(|found| found.name.as_deref()).unwrap_or(name);
+            let body = gateway_body(name, spec.size.or(gateway.size), &gateway.placements, spec.timeouts.or(gateway.timeouts));
+            return client.submit(Method::PUT, [NAT_GATEWAYS, id], Some(&body)).await.map(|()| Submission::new(id, None));
+        }
+        let address = spec.addresses.iter().at_most_one().map_err(|_| PROVIDER.refuse(name, Refusal::Unsupported("a NAT gateway takes one fixed address")))?;
+        let size = spec.size.ok_or_else(|| PROVIDER.refuse(name, "a new NAT gateway needs a size"))?;
+        let egresses = address.map_or_else(|| json!({}), |ip| json!({ "public_gateways": [{ "ip": ip }] }));
+        let placements = BTreeSet::from([Placement { network: network.to_owned(), subnet: Some(subnet.to_owned()), default_gateway: false }]);
+        let mut body = gateway_body(name, Some(size), &placements, spec.timeouts);
+        body.as_object_mut()
+            .into_iter()
+            .for_each(|body| body.extend([("region", json!(self.0.location.region)), ("type", json!("PUBLIC")), ("egresses", egresses.clone())].map(|(field, value)| (field.to_owned(), value))));
+        client.write::<GatewayAnswer>(Method::POST, [NAT_GATEWAYS], &body).await.map(|created| Submission::new(created.vpc_nat_gateway.id, None))
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn gateway_body(name: &str, size: Option<NonZero<u64>>, placements: &BTreeSet<Placement>, timeouts: TimeoutSeconds) -> Value {
+    let vpcs = placements.iter().map(|Placement { network, subnet, default_gateway }| json!({ "vpc_uuid": network, "subnet_uuid": subnet, "default_gateway": default_gateway })).collect_vec();
+    json!({
+        "name": name, "size": size, "vpcs": vpcs,
+        "tcp_timeout_seconds": timeouts.tcp, "udp_timeout_seconds": timeouts.udp, "icmp_timeout_seconds": timeouts.icmp
+    })
+}
+
+fn observed((id, name, region): (&str, &str, Option<&str>), ready: bool, resource: Resource) -> Observation<Resource> {
+    let location = Location { region: region.map(str::to_owned), zone: None };
+    Observation { name: Some(name.to_owned()), location, ..Observation::new(id, id, named_owner(name), ready, resource) }
+}
+
+fn default_range(spec: &NetworkSpec) -> Option<Ipv4Net> {
+    let subnets = spec.subnets.keys().copied().filter_map(private_range).min();
+    subnets.or_else(|| spec.prefixes.iter().copied().filter_map(private_range).min())
+}
+
+fn private_range(range: IpNet) -> Option<Ipv4Net> {
     match range {
         IpNet::V4(prefix) if (16..=28).contains(&prefix.prefix_len()) && prefix.network().is_private() => Some(prefix),
         IpNet::V4(_) | IpNet::V6(_) => None,
     }
 }
-
-fn is_request(suffix: &str) -> bool { suffix.len() == 20 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) }
-
-fn unique<T>(resource: impl fmt::Display, found: impl Iterator<Item = T>) -> Result<Option<T>, ProviderError> { found.at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, resource)) }
-
-fn refused(resource: impl fmt::Display, reason: &'static str) -> ProviderError { PROVIDER.refuse(resource, reason) }

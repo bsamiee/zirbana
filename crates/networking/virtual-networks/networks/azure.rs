@@ -1,174 +1,202 @@
-use core::any::Any;
+use core::future::ready;
+use core::iter;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use azure_core::http::poller::PollerStatus;
 use azure_core::http::{Method, Url};
+use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::IpNet;
+use itertools::Itertools;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Client, NETWORK_API, Reference, ResourceId, Revision, is_pending, resource_url};
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::azure::{NETWORK_API, Reference, Resource as Native, ResourceId, ResourceType, Revision, Subscription, is_pending, resource_url};
+use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Scope, Submission};
 
-use self::routes::SubnetRoutes;
-use super::{Lookup, Network, NetworkProvider, NetworkSpec, Outcome, SubnetSpec};
-use crate::peerings::{Pair, PeeringProvider};
-use crate::routes::RouteProvider;
+use self::firewall::SecurityGroup;
+use self::routes::Table;
+use super::{Capability, Desired, NAME, NetworkProvider, Request, named_owner, rule_name};
+use crate::resources::{Network, Peering, Resource, State, Subnet};
+use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod internet_access;
-mod peerings;
+mod firewall;
 mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Azure;
 
+const NETWORKS: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "virtualNetworks", version: NETWORK_API };
+const SECURITY_GROUPS: ResourceType = ResourceType { name: "networkSecurityGroups", ..NETWORKS };
+const ROUTE_TABLES: ResourceType = ResourceType { name: "routeTables", ..NETWORKS };
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Networks {
-    pub client: Client,
-    pub subscription: String,
-    pub resource_group: String,
-    pub region: String,
+#[derive(Debug, Clone, derive_more::From)]
+pub struct Networks(pub Subscription);
+
+#[async_trait]
+impl Scope for Networks {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    fn location(&self) -> &Location { self.0.location() }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.0.account().await }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.0.status(operation).await }
 }
 
 #[async_trait]
 impl NetworkProvider for Networks {
-    fn provider(&self) -> Provider { PROVIDER }
+    fn has(&self, capability: Capability) -> bool { matches!(capability, Capability::HoldsTables | Capability::Serial) }
 
-    fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> { if spec.prefixes.is_empty() { Err(refused("a virtual network", "creating it needs an address range")) } else { Ok(()) } }
+    fn marks(&self, resource: &Resource) -> bool { matches!(resource, Resource::Network(_) | Resource::Firewall(_) | Resource::RouteTable(_)) }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
-
-    // --- [NETWORKS]
-
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
-        let subject = lookup.subject();
-        let url = self.network_url(subject)?;
-        let Some(found) = self.client.resource::<VirtualNetwork>(&url).await? else { return Ok(None) };
-        let is_foreign = matches!(lookup, Lookup::Owner(owner) if found.tag("owner") != Some(owner));
-        let is_here = found.location.as_ref().is_some_and(|region| region.eq_ignore_ascii_case(&self.region));
-        (!is_foreign && is_here).ok_or_else(|| refused(subject, "the network with the matching name has another owner or region"))?;
-        let properties = found.properties.ok_or_else(|| missing(subject))?;
-        let identity = properties.resource_guid.ok_or_else(|| missing(subject))?.to_ascii_lowercase();
-        let prefixes = properties.address_space.ok_or_else(|| missing(subject))?.address_prefixes;
-        Ok(Some(Network { id: canonical(&url), identity, revision: found.etag, prefixes, ready: is_ready(subject, properties.provisioning_state.as_ref())? }))
-    }
-
-    async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
-        let body = json!({ "location": self.region, "tags": { "owner": owner, "request": request }, "properties": { "addressSpace": { "addressPrefixes": spec.prefixes } } });
-        let operation = self.submit(&self.network_url(owner)?, Some(&body), Revision::New, request).await?;
-        outcome(owner, operation, async || self.read(Lookup::Owner(owner)).await).await
-    }
-
-    async fn delete(&self, network: &Network, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.submit(&self.network_url(&network.id)?, None, matching(network)?, request).await }
-
-    // --- [SUBNETS]
-
-    async fn read_subnet(&self, spec: &SubnetSpec<'_>, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
-        let subject = lookup.subject();
-        let url = self.subnet_url(&spec.parent.id, subject)?;
-        let Some(found) = self.client.resource::<Subnet>(&url).await? else { return Ok(None) };
-        if let Lookup::Owner(owner) = lookup {
-            self.subnet_metadata(spec, owner).await?.ok_or_else(|| refused(owner, "the subnet with the matching name has another owner"))?;
-        }
-        let properties = found.properties.ok_or_else(|| missing(subject))?;
-        let ready = is_ready(subject, properties.provisioning_state.as_ref())?;
-        let id = canonical(&url);
-        Ok(Some(Network { id: id.clone(), identity: id, revision: found.etag, prefixes: properties.address_prefix.into_iter().chain(properties.address_prefixes).collect(), ready }))
-    }
-
-    async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
-        self.client.tag(&self.network_url(&spec.parent.id)?, "Merge", &json!({ owner: "subnet" }), request).await?;
-        let body = json!({ "properties": { "addressPrefix": spec.prefix } });
-        let operation = self.submit(&self.subnet_url(&spec.parent.id, owner)?, Some(&body), Revision::New, request).await?;
-        outcome(owner, operation, async || self.read_subnet(spec, Lookup::Owner(owner)).await).await
-    }
-
-    async fn delete_subnet(&self, spec: &SubnetSpec<'_>, subnet: &Network, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.submit(&self.subnet_url(&spec.parent.id, &subnet.id)?, None, matching(subnet)?, request).await
-    }
-
-    async fn subnet_metadata(&self, spec: &SubnetSpec<'_>, owner: &str) -> Result<Option<String>, ProviderError> {
-        let url = self.network_url(&spec.parent.id)?;
-        let Some(network) = self.client.resource::<VirtualNetwork>(&url).await? else { return Ok(None) };
-        if network.tag(owner) != Some("subnet") {
-            return Ok(None);
-        }
-        let identity = network.properties.as_ref().and_then(|properties| properties.resource_guid.as_deref()).ok_or_else(|| missing(owner))?;
-        identity.eq_ignore_ascii_case(&spec.parent.identity).ok_or_else(|| refused(owner, "the parent network has another identity"))?;
-        self.subnet_url(&spec.parent.id, owner).map(|subnet| Some(canonical(&subnet)))
-    }
-
-    async fn forget_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<(), ProviderError> {
-        if self.subnet_metadata(spec, owner).await?.is_none() {
-            return Ok(());
-        }
-        let url = self.network_url(&spec.parent.id)?;
-        let subnet = self.subnet_url(&spec.parent.id, owner)?;
-        self.client.resource::<Subnet>(&subnet).await?.is_none().ok_or_else(|| refused(owner, "the subnet still exists"))?;
-        match self.client.tag(&url, "Delete", &json!({ owner: "subnet" }), request).await {
-            Err(error) if error.status().is_some_and(|status| status.as_u16() == 404) => Ok(()),
-            outcome => outcome,
+    fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
+        match () {
+            () if spec.prefixes.is_empty() => Err(PROVIDER.refuse("a virtual network", "creating it needs an address range")),
+            () if spec.subnets.values().any(|subnet| subnet.nat.is_some()) => Err(PROVIDER.refuse("a subnet", Refusal::Unsupported("NAT gateways are deployed through DigitalOcean"))),
+            () => Ok(()),
         }
     }
 
-    // --- [CAPABILITIES]
+    fn discover(&self) -> Discovery<'_, Resource> {
+        let networks = self.0.list::<VirtualNetwork>(NETWORKS).map_ok(|native| stream::iter(contents(&native))).try_flatten().boxed();
+        let groups = self.0.list::<SecurityGroup>(SECURITY_GROUPS).map(|native| firewall::group(&native?, None, &[])).boxed();
+        let tables = self.0.list::<Table>(ROUTE_TABLES).map(|native| routes::table(&native?)).boxed();
+        let is_here = |found: &Observation<Resource>| self.location().contains(PROVIDER, &found.location);
+        stream::select_all([networks, groups, tables]).try_filter(move |found| ready(is_here(found))).boxed()
+    }
 
-    fn routes(&self, _: &Network, subnet: &Network, owner: &str) -> Arc<dyn RouteProvider> { Arc::new(SubnetRoutes { networks: self.clone(), subnet: subnet.id.clone(), owner: owner.to_owned() }) }
+    async fn read(&self, request: &Request<'_>) -> Result<Option<Observation<Resource>>, ProviderError> {
+        let id = self.id(request)?;
+        match &request.desired {
+            Desired::Network(_) => {
+                let found = self.find::<VirtualNetwork>(&id).await?.map(|found| network(&found)).transpose()?;
+                found.as_ref().is_none_or(|found| self.location().contains(PROVIDER, &found.location)).ok_or_else(|| PROVIDER.refuse(&id, "it is outside the selected region"))?;
+                Ok(found)
+            }
+            Desired::Subnet { .. } => self.find::<NativeSubnet>(&id).await?.map(|found| subnet(&found)).transpose(),
+            Desired::Peering { .. } => self.find::<NativePeering>(&id).await?.map(|found| peering(&found)).transpose(),
+            Desired::Firewall { .. } => self.firewall(request, &id).await,
+            Desired::RouteTable { .. } => self.find::<Table>(&id).await?.map(|found| routes::table(&found)).transpose(),
+            Desired::IpForwarding { subnet, machine } => self.ip_forwarding(request.network_id(), subnet, machine).await.map(Some),
+            Desired::Ingress { .. } | Desired::NatGateway { .. } => Ok(None),
+        }
+    }
 
-    fn peering(&self, name: &str, local: &Network, remote: (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> { Pair::of(name, (self, local), remote) }
+    async fn put(&self, request: &Request<'_>, found: Option<&Observation<Resource>>, attempt: Uuid) -> Result<Submission, ProviderError> {
+        let id = self.id(request)?;
+        let revision = found.map_or(Ok(Revision::New), matching)?;
+        let operation = match &request.desired {
+            Desired::Network(spec) => {
+                let held = found.and_then(|found| found.observed.try_as_network_ref()).map_or_default(|network| network.prefixes.clone());
+                held.is_subset(&spec.prefixes).ok_or_else(|| PROVIDER.refuse(&id, Refusal::State("its owner holds a network of other address ranges")))?;
+                match found {
+                    Some(_) => self.edit(&id, "addressSpace", json!({ "addressPrefixes": spec.prefixes }), attempt).await?,
+                    None => {
+                        let body = json!({ "location": self.0.region()?, "tags": { (Owner::KEY): request.owner }, "properties": { "addressSpace": { "addressPrefixes": spec.prefixes } } });
+                        self.submit(&id, Some(&body), revision, attempt).await?
+                    }
+                }
+            }
+            Desired::Subnet { prefix, .. } if found.is_none() => self.submit(&id, Some(&json!({ "properties": { "addressPrefix": prefix } })), revision, attempt).await?,
+            Desired::Peering { remote, .. } => {
+                let body = json!({ "properties": { "remoteVirtualNetwork": { "id": remote }, "allowVirtualNetworkAccess": true } });
+                self.submit(&id, Some(&body), revision, attempt).await?
+            }
+            Desired::Firewall { subnets } => self.put_firewall(request, &id, subnets, found, attempt).await?,
+            Desired::Ingress { firewall, rule } => self.open(request.owner, firewall, *rule, attempt).await?,
+            Desired::RouteTable { subnet, routes, .. } => self.put_routes(request, &id, subnet, routes, found, attempt).await?,
+            Desired::IpForwarding { machine, .. } => return Err(PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("a machine forwards traffic from its creation alone"))),
+            Desired::Subnet { .. } | Desired::NatGateway { .. } => return Err(PROVIDER.refuse(&id, Refusal::Unsupported("its address range cannot change"))),
+        };
+        Ok(Submission::new(id, operation))
+    }
+
+    async fn mark(&self, found: &Observation<Resource>, owner: Uuid, attempt: Uuid) -> Result<Submission, ProviderError> {
+        let id = &found.identity.id;
+        self.0.client.tag(&self.url(id)?, "Merge", &json!({ (Owner::KEY): owner }), attempt).await.map(|()| Submission::new(id, None))
+    }
+
+    async fn delete(&self, found: &Observation<Resource>, attempt: Uuid) -> Result<Submission, ProviderError> {
+        let id = &found.identity.id;
+        let operation = match &found.observed {
+            Resource::Ingress(rule) => match found.owner {
+                Some(Owner::Request(owner)) => self.submit(&format!("{id}/securityrules/{}", rule_name(owner, rule)), None, Revision::Match("*"), attempt).await?,
+                _ => return Err(PROVIDER.refuse(id, Refusal::Foreign)),
+            },
+            Resource::Firewall(_) => self.detach::<SecurityGroup>(id, "networkSecurityGroup", |group| &group.subnets, attempt).await?,
+            Resource::RouteTable(_) => self.detach::<Table>(id, "routeTable", |table| &table.subnets, attempt).await?,
+            Resource::Network(_) | Resource::Subnet(_) | Resource::Peering(_) => self.submit(id, None, matching(found)?, attempt).await?,
+            Resource::IpForwarding(_) | Resource::NatGateway(_) => return Err(PROVIDER.refuse(id, Refusal::Unsupported("it changes with its machine alone"))),
+        };
+        Ok(Submission::new(id, operation))
+    }
 }
+
+// --- [REQUESTS]
 
 impl Networks {
-    fn network_url(&self, network: &str) -> Result<Url, ProviderError> { self.url("virtualNetworks", network, None) }
-
-    fn subnet_url(&self, network: &str, subnet: &str) -> Result<Url, ProviderError> { self.url("virtualNetworks", network, Some(("subnets", subnet))) }
-
-    fn url(&self, kind: &str, resource: &str, child: Option<(&str, &str)>) -> Result<Url, ProviderError> {
-        let resource_name = ResourceId::parse(resource).map_or(resource, |id| id.name);
-        let child_name = child.map(|(_, value)| ResourceId::parse(value).map_or(value, |id| id.name));
-        let path = ["resourceGroups", &self.resource_group, "providers", "Microsoft.Network", kind, resource_name];
-        let parent = resource_url(&self.subscription, &path, NETWORK_API)?;
-        let children = child.iter().map(|(child_kind, _)| *child_kind).chain(child_name);
-        let url = resource_url(&self.subscription, &path.into_iter().chain(children).collect::<Vec<_>>(), NETWORK_API)?;
-        let is_at = |id: &str, expected: &Url| !id.starts_with('/') || id.eq_ignore_ascii_case(expected.path());
-        (is_at(resource, &parent) && child.is_none_or(|(_, id)| is_at(id, &url))).ok_or_else(|| refused(resource, "the resource is in another subscription, resource group or network"))?;
-        Ok(url)
-    }
-
-    async fn submit(&self, url: &Url, body: Option<&Value>, revision: Revision<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.change("change the network resource", body.map_or(Method::Delete, |_| Method::Put), url, Some(revision), request, body).await
-    }
-
-    async fn subnet_reference(&self, url: &Url, field: &'static str, previous: Option<&str>, desired: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let mut body = self.client.get::<Value>(url.clone()).await?;
-        let etag = body.get("etag").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| missing(url.path()))?;
-        let properties = body.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| missing(url.path()))?;
-        let current = properties.get(field).and_then(|reference| reference.get("id")).and_then(Value::as_str);
-        let matches = |expected: Option<&str>| match (current, expected) {
-            (Some(current), Some(expected)) => current.eq_ignore_ascii_case(expected),
-            (None, None) => true,
-            _ => false,
+    fn id(&self, request: &Request<'_>) -> Result<String, ProviderError> {
+        let name = request.lookup().name(NAME);
+        let child = |kind: &str| Ok(format!("{}/{kind}/{name}", request.network_id()));
+        let sibling = |kind: ResourceType| {
+            let group = self.0.group.as_deref().ok_or_else(|| PROVIDER.refuse(&*name, "naming it needs a resource group"))?;
+            Ok(format!("/subscriptions/{}/resourcegroups/{group}/providers/{}/{}/{name}", self.0.id, kind.namespace, kind.name))
         };
-        match () {
-            () if matches(desired) => Ok(None),
-            () if matches(previous) => {
-                match desired {
-                    Some(id) => drop(properties.insert(field.to_owned(), json!({ "id": id }))),
-                    None => drop(properties.remove(field)),
-                }
-                self.submit(url, Some(&body), Revision::Match(&etag), request).await
-            }
-            () => Err(refused(url.path(), "the subnet association changed before the request")),
+        let id = match &request.desired {
+            _ if name.starts_with('/') => Ok(name.clone().into_owned()),
+            Desired::Subnet { .. } => child("subnets"),
+            Desired::Peering { .. } => child("virtualnetworkpeerings"),
+            Desired::Firewall { .. } | Desired::Ingress { .. } => sibling(SECURITY_GROUPS),
+            Desired::RouteTable { .. } => sibling(ROUTE_TABLES),
+            Desired::Network(_) | Desired::NatGateway { .. } | Desired::IpForwarding { .. } => sibling(NETWORKS),
+        };
+        id.map(|id| id.to_ascii_lowercase())
+    }
+
+    fn url(&self, id: &str) -> Result<Url, ProviderError> {
+        match id.split('/').collect_vec().as_slice() {
+            ["", subscriptions, subscription, rest @ ..] if subscriptions.eq_ignore_ascii_case("subscriptions") && subscription.eq_ignore_ascii_case(&self.0.id) =>
+                resource_url(&self.0.id, rest, NETWORK_API),
+            _ => Err(PROVIDER.refuse(id, "it is in another subscription")),
+        }
+    }
+
+    async fn find<P: DeserializeOwned>(&self, id: &str) -> Result<Option<Native<P>>, ProviderError> { self.0.client.resource(&self.url(id)?).await }
+
+    async fn submit(&self, id: &str, body: Option<&Value>, revision: Revision<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let attempt = Uuid::new_v5(&attempt, id.as_bytes());
+        self.0.client.change("change the network resource", body.map_or(Method::Delete, |_| Method::Put), &self.url(id)?, Some(revision), attempt, body).await
+    }
+
+    async fn edit(&self, id: &str, field: &str, value: Value, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let mut body = self.0.client.get::<Value>(self.url(id)?).await?;
+        let etag = body.get("etag").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| missing(id))?;
+        let properties = body.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| missing(id))?;
+        if value.is_null() {
+            properties.remove(field)
+        } else {
+            properties.insert(field.to_owned(), value)
+        };
+        self.submit(id, Some(&body), Revision::Match(&etag), attempt).await
+    }
+
+    async fn detach<P: DeserializeOwned>(&self, id: &str, field: &str, subnets: fn(&P) -> &[Reference], attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let Some(found) = self.find::<P>(id).await? else { return Ok(None) };
+        match found.properties.as_ref().map(subnets).and_then(<[_]>::first).and_then(|subnet| subnet.id.as_deref()) {
+            Some(subnet) => self.edit(subnet, field, Value::Null, attempt).await,
+            None => self.submit(id, None, Revision::Match(found.etag.as_deref().ok_or_else(|| missing(id))?), attempt).await,
         }
     }
 }
+
+// --- [WIRE]
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -176,6 +204,10 @@ struct VirtualNetwork {
     provisioning_state: Option<PollerStatus>,
     resource_guid: Option<String>,
     address_space: Option<AddressSpace>,
+    #[serde(default)]
+    subnets: Vec<Native<NativeSubnet>>,
+    #[serde(default, rename = "virtualNetworkPeerings")]
+    peerings: Vec<Native<NativePeering>>,
 }
 
 #[derive(Deserialize)]
@@ -187,37 +219,77 @@ struct AddressSpace {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Subnet {
+struct NativeSubnet {
     provisioning_state: Option<PollerStatus>,
     address_prefix: Option<IpNet>,
     #[serde(default)]
-    address_prefixes: Vec<IpNet>,
-    route_table: Option<Reference>,
+    address_prefixes: BTreeSet<IpNet>,
     network_security_group: Option<Reference>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativePeering {
+    remote_virtual_network: Option<Reference>,
+    peering_state: Option<String>,
+    provisioning_state: Option<PollerStatus>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn outcome<T>(resource: &str, operation: Option<Operation>, read: impl AsyncFnOnce() -> Result<Option<T>, ProviderError>) -> Result<Outcome<T>, ProviderError> {
-    match operation {
-        Some(operation) => Ok(Outcome::Pending { resource: resource.to_owned(), operation }),
-        None => read().await.and_then(|found| found.ok_or_else(|| missing(resource))).map(Outcome::Ready).map_err(ProviderError::unconfirmed),
-    }
+fn contents(native: &Native<VirtualNetwork>) -> Vec<Result<Observation<Resource>, ProviderError>> {
+    let held = native.properties.as_ref();
+    let subnets = held.into_iter().flat_map(|network| &network.subnets).map(subnet);
+    let peerings = held.into_iter().flat_map(|network| &network.peerings).map(peering);
+    iter::once(network(native)).chain(subnets).chain(peerings).collect()
 }
 
-fn canonical(url: &Url) -> String { url.path().to_ascii_lowercase() }
-
-fn matching(network: &Network) -> Result<Revision<'_>, ProviderError> { network.revision.as_deref().map(Revision::Match).ok_or_else(|| missing(&network.id)) }
-
-fn is_ready(resource: &str, state: Option<&PollerStatus>) -> Result<bool, ProviderError> {
-    match state {
-        Some(PollerStatus::Succeeded) => Ok(true),
-        Some(state) if is_pending(state) => Ok(false),
-        Some(_) => Err(refused(resource, "the provider reported an unhealthy provisioning state")),
-        None => Err(missing(resource)),
-    }
+fn network(native: &Native<VirtualNetwork>) -> Result<Observation<Resource>, ProviderError> {
+    let (id, properties) = parts(native)?;
+    let prefixes = properties.address_space.as_ref().map_or_default(|space| space.address_prefixes.clone());
+    let network = Network { prefixes, account: None, region: native.location.clone() };
+    observed(native, &id, properties.resource_guid.as_deref(), properties.provisioning_state.as_ref(), network.into())
 }
 
-fn missing(resource: &str) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
+fn subnet(native: &Native<NativeSubnet>) -> Result<Observation<Resource>, ProviderError> {
+    let (id, properties) = parts(native)?;
+    let prefixes = properties.address_prefix.into_iter().chain(properties.address_prefixes.iter().copied()).collect();
+    let subnet = Subnet { network: parent(&id, "subnets")?, prefixes, location: None, default: false };
+    observed(native, &id, None, properties.provisioning_state.as_ref(), subnet.into())
+}
 
-fn refused(resource: &str, reason: &'static str) -> ProviderError { PROVIDER.refuse(resource, reason) }
+fn peering(native: &Native<NativePeering>) -> Result<Observation<Resource>, ProviderError> {
+    let (id, properties) = parts(native)?;
+    let remote = properties.remote_virtual_network.as_ref().and_then(|network| network.id.as_deref()).ok_or_else(|| missing(&id))?.to_ascii_lowercase();
+    let state = match (properties.peering_state.as_deref(), &properties.provisioning_state) {
+        (_, Some(PollerStatus::UnknownValue(state))) if state.eq_ignore_ascii_case("Deleting") => State::Deleting,
+        (Some("Connected"), Some(PollerStatus::Succeeded)) => State::Active,
+        (Some("Initiated"), _) => State::Pending,
+        (_, Some(state)) if is_pending(state) => State::Pending,
+        (state, _) => State::Other(state.unwrap_or_default().to_owned()),
+    };
+    let ready = state == State::Active;
+    let found = observed(native, &id, None, Some(&PollerStatus::Succeeded), Peering { network: parent(&id, "virtualNetworkPeerings")?, remote, state }.into())?;
+    Ok(Observation { ready, ..found })
+}
+
+fn parts<P>(native: &Native<P>) -> Result<(String, &P), ProviderError> {
+    let id = native.id.as_deref().ok_or_else(|| missing("a network resource"))?.to_ascii_lowercase();
+    let properties = native.properties.as_ref().ok_or_else(|| missing(&id))?;
+    Ok((id, properties))
+}
+
+fn observed<P>(native: &Native<P>, id: &str, guid: Option<&str>, state: Option<&PollerStatus>, resource: Resource) -> Result<Observation<Resource>, ProviderError> {
+    let state = state.ok_or_else(|| missing(id))?;
+    let failure = matches!(state, PollerStatus::Failed | PollerStatus::Canceled).then(|| format!("its provisioning ended as {state:?}"));
+    let owner = native.owner().or_else(|| named_owner(ResourceId::parse(id)?.name));
+    let location = Location { region: native.location.clone(), zone: None };
+    let immutable = guid.map_or_else(|| id.to_owned(), str::to_ascii_lowercase);
+    Ok(Observation { name: native.name.clone(), location, revision: native.etag.clone(), failure, ..Observation::new(id, immutable, owner, *state == PollerStatus::Succeeded, resource) })
+}
+
+fn parent(id: &str, child: &str) -> Result<String, ProviderError> { ResourceId::parse(id).and_then(|id| id.parent(NETWORKS.name, child)).map(str::to_owned).ok_or_else(|| missing(id)) }
+
+fn matching(found: &Observation<Resource>) -> Result<Revision<'_>, ProviderError> { found.revision.as_deref().map(Revision::Match).ok_or_else(|| missing(&found.identity.id)) }
+
+fn missing(resource: impl core::fmt::Display) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }

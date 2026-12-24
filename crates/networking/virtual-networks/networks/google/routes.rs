@@ -1,169 +1,172 @@
-use core::net::IpAddr;
+use std::collections::{BTreeMap, BTreeSet};
 
-use async_trait::async_trait;
 use futures::TryStreamExt;
 use futures::future::join_all;
 use google_cloud_compute_v1::client;
 use google_cloud_compute_v1::model::instance::Status;
 use google_cloud_compute_v1::model::route::{RouteStatus, RouteType};
 use google_cloud_compute_v1::model::{self, Instance, NetworkInterface, Tags};
-use google_cloud_gax::options::RequestOptionsBuilder;
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, resource_path};
 use zirbana_accounts::google::items;
-use zirbana_accounts::{Operation, Provider, ProviderError};
+use zirbana_accounts::{Observation, Operation, Owner, ProviderError, Refusal};
 
-use super::{Networks, PROVIDER, missing, refused};
-use crate::networks::{Network, Outcome};
-use crate::routes::{Machine, NextHop, Route, RouteProvider, RouteTable, TableAttachment, TableIdentity, gateway_prefix};
+use super::{NAME, Networks, PROVIDER, Request, missing, rule_name, submit};
+use crate::networks::Machine;
+use crate::resources::{IpForwarding, NextHop, Resource, Route, RouteTable};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DEFAULT_PRIORITY: u32 = 1_000;
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[derive(Debug)]
-pub(super) struct SubnetRoutes {
-    pub networks: Networks,
-    pub network: String,
-    pub subnet: String,
-    pub owner: String,
-    pub tag: String,
-}
+impl Networks {
+    async fn routes(&self) -> Result<client::Routes, ProviderError> { self.0.client.open(client::Routes::builder()).await }
 
-#[async_trait]
-impl RouteProvider for SubnetRoutes {
-    fn provider(&self) -> Provider { PROVIDER }
+    async fn instances(&self) -> Result<client::Instances, ProviderError> { self.0.client.open(client::Instances::builder()).await }
 
-    fn subnet(&self) -> &str { &self.subnet }
+    pub(super) async fn native_routes(&self) -> Result<Vec<model::Route>, ProviderError> {
+        let listed = items(self.routes().await?.list().set_project(&self.0.id).by_item()).try_collect().await;
+        listed.map_err(ProviderError::sdk(PROVIDER, "list VPC routes"))
+    }
 
-    async fn read(&self) -> Result<RouteTable, ProviderError> {
-        let groups = self.candidates().await?.into_iter().map(|(route, _)| (route.destination, route)).into_group_map();
-        let routes = groups.into_values().flat_map(|group| match group.as_slice() {
-            [first, second] if first.managed && second.managed => vec![Route { ready: false, ..first.clone() }],
-            _ => group,
+    // --- [TABLES]
+
+    async fn candidates(&self, request: &Request<'_>, tag: &str) -> Result<Vec<(Route, u32)>, ProviderError> {
+        let listed = self.native_routes().await?.into_iter().filter(|native| network_of(native) == request.network_id() && native.tags.iter().any(|held| held == tag));
+        let candidates = listed.filter_map(|native| Some((route(&native, Some(request.owner))?, native.priority.unwrap_or(DEFAULT_PRIORITY))));
+        Ok(candidates.sorted_by(|(left, first), (right, second)| (!left.ready, first, &left.id).cmp(&(!right.ready, second, &right.id))).collect())
+    }
+
+    pub(super) async fn route_table(&self, request: &Request<'_>, subnet: &str, members: &[&Machine]) -> Result<Observation<Resource>, ProviderError> {
+        let tag = request.lookup().name(NAME).into_owned();
+        let held = self.candidates(request, &tag).await?.into_iter().map(|(route, _)| (route.destination, route)).into_group_map();
+        let routes = held.into_values().flat_map(|held| match held.as_slice() {
+            [first, second, ..] if first.owned && second.owned => vec![Route { ready: false, ..first.clone() }],
+            _ => held,
         });
-        Ok(RouteTable { routes: routes.collect(), ..RouteTable::default() })
+        let untagged = self.untagged(&tag, subnet, members).await?;
+        let table = RouteTable {
+            network: request.network_id().to_owned(),
+            subnets: untagged.is_empty().then(|| subnet.to_owned()).into_iter().collect(),
+            routes: routes.collect(),
+            inherited: BTreeSet::new(),
+        };
+        Ok(Observation::new(&tag, &tag, Some(Owner::Request(request.owner)), true, table.into()))
     }
 
-    // --- [ROUTES]
-
-    async fn put(&self, _: Option<&TableIdentity>, _: Option<&Route>, destination: IpNet, next_hop: &NextHop, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let NextHop::Address(address) = next_hop else { return Err(self.refused("a static route needs the address of its next hop")) };
-        let held = self.candidates().await?.into_iter().filter(|(route, _)| route.destination == destination).collect::<Vec<_>>();
-        let (replacements, replaced): (Vec<_>, Vec<_>) = held.iter().partition(|(route, _)| route.next_hop.as_ref() == Some(next_hop));
-        match (replacements.as_slice(), replaced.as_slice()) {
-            ([(replacement, _)], [(previous, _)]) if replacement.ready => self.delete(previous, request).await,
-            ([], [] | [_]) => {
-                let priority = if replaced.first().is_some_and(|(_, priority)| *priority == DEFAULT_PRIORITY) { DEFAULT_PRIORITY - 1 } else { DEFAULT_PRIORITY };
-                let body = model::Route::new()
-                    .set_name(format!("{}{:.20}", self.name_prefix(destination), request.simple().to_string()))
-                    .set_description(&self.owner)
-                    .set_network(&self.network)
-                    .set_dest_range(destination.to_string())
-                    .set_tags([&self.tag])
-                    .set_next_hop_ip(address.to_string())
-                    .set_priority(priority);
-                let call = self.routes().await?.insert().set_project(&self.networks.project).set_request_id(request.to_string()).with_idempotency(true).set_body(body);
-                self.networks.submitted(&Location::Global, call.send().await, "create a static route")
+    pub(super) async fn put_routes(&self, request: &Request<'_>, routes: &BTreeMap<IpNet, Option<NextHop>>, members: &[&Machine], attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let tag = request.lookup().name(NAME).into_owned();
+        let refused = |reason| Err(PROVIDER.refuse(&*tag, Refusal::State(reason)));
+        let held = self.candidates(request, &tag).await?;
+        let stale = held.iter().filter(|(route, _)| route.owned).map(|(route, _)| (route.destination, None));
+        let wanted = BTreeMap::from_iter(stale.chain(routes.iter().map(|(destination, hop)| (*destination, hop.as_ref()))));
+        for (destination, hop) in wanted {
+            let (current, other): (Vec<_>, Vec<_>) = held.iter().filter(|(route, _)| route.destination == destination).partition(|(route, _)| hop.is_some() && route.next_hop.as_ref() == hop);
+            match (hop, current.as_slice(), other.as_slice()) {
+                (_, _, others) if others.iter().any(|(route, _)| !route.owned) => return refused("a route to the destination has another owner"),
+                (None, _, []) => {}
+                (Some(_), [(route, _)], []) if route.ready => {}
+                (None, _, [(previous, _), ..]) => return self.delete_route(&previous.id, attempt).await.map(Some),
+                (Some(_), [(route, _)], [(previous, _), ..]) if route.ready => return self.delete_route(&previous.id, attempt).await.map(Some),
+                (Some(NextHop::Address(address)), [], [] | [_]) => {
+                    let priority = if other.first().is_some_and(|(_, priority)| *priority == DEFAULT_PRIORITY) { DEFAULT_PRIORITY - 1 } else { DEFAULT_PRIORITY };
+                    let body = model::Route::new()
+                        .set_name(rule_name(request.owner, format_args!("{destination} via {address} at {priority}")))
+                        .set_description(request.owner.to_string())
+                        .set_network(request.network_id())
+                        .set_dest_range(destination.to_string())
+                        .set_tags([&tag])
+                        .set_next_hop_ip(address.to_string())
+                        .set_priority(priority);
+                    let attempt = Uuid::new_v5(&attempt, destination.to_string().as_bytes());
+                    return submit!(self, Location::Global, self.routes().await?.insert().set_body(body), attempt, "create the static route").map(Some);
+                }
+                (Some(NextHop::Address(_)), ..) => return refused("the static routes of one destination are not ready"),
+                (Some(_), ..) => return Err(PROVIDER.refuse(&*tag, Refusal::Unsupported("a static route needs the address of its next hop"))),
             }
-            _ => Err(self.refused("the static routes of this destination are not ready or have more than one next hop")),
         }
-        .map(Some)
+        self.tag(&tag, members, attempt).await
     }
 
-    async fn remove(&self, _: Option<&TableIdentity>, route: &Route, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.delete(route, request).await.map(Some) }
-
-    // --- [NETWORK_TAGS]
-
-    async fn attachment(&self, _: &RouteTable, machines: &[Machine<'_>]) -> Result<Option<TableAttachment>, ProviderError> {
-        let tagged = join_all(machines.iter().map(async |machine| self.member(*machine).await.map(|(instance, _)| instance.tags.is_some_and(|tags| tags.items.contains(&self.tag))))).await;
-        let tagged = tagged.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok((tagged.is_empty() || tagged.contains(&true)).then(|| self.tagged(!tagged.contains(&false))))
+    pub(super) async fn delete_route(&self, name: &str, attempt: Uuid) -> Result<Operation, ProviderError> {
+        let attempt = Uuid::new_v5(&attempt, name.as_bytes());
+        submit!(self, Location::Global, self.routes().await?.delete().set_route(name), attempt, "delete the static route")
     }
 
-    async fn attach(&self, _: Option<&TableIdentity>, machines: &[Machine<'_>], request: Uuid) -> Result<Outcome<TableAttachment>, ProviderError> {
-        for &machine in machines {
-            let (instance, zone) = self.member(machine).await?;
-            let tags = instance.tags.ok_or_else(|| missing(machine.id))?;
-            if tags.items.contains(&self.tag) {
+    // --- [MEMBERS]
+
+    async fn untagged(&self, tag: &str, subnet: &str, members: &[&Machine]) -> Result<Vec<String>, ProviderError> {
+        let read = members.iter().map(async |machine| {
+            let instance = self.instance(machine).await?;
+            interface(&instance, subnet).ok_or_else(|| PROVIDER.refuse(&machine.identity.id, "it needs one network interface in the subnet"))?;
+            let is_tagged = instance.tags.is_some_and(|tags| tags.items.iter().any(|held| held == tag));
+            Ok((!is_tagged).then(|| machine.identity.id.clone()))
+        });
+        join_all(read).await.into_iter().filter_map(Result::transpose).collect()
+    }
+
+    async fn tag(&self, tag: &str, members: &[&Machine], attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+        for machine in members {
+            let instance = self.instance(machine).await?;
+            let tags = instance.tags.ok_or_else(|| missing(&machine.identity.id))?;
+            if tags.items.iter().any(|held| held == tag) {
                 continue;
             }
-            let body = Tags::new().set_or_clear_fingerprint(tags.fingerprint).set_items(tags.items.into_iter().chain([self.tag.clone()]));
-            let call = self.instances().await?.set_tags().set_project(&self.networks.project).set_zone(zone).set_instance(machine.id).set_body(body);
-            let answer = call.set_request_id(Uuid::new_v5(&request, machine.identity.as_bytes()).to_string()).with_idempotency(true).send().await;
-            let operation = self.networks.submitted(&Location::Zone(zone.to_owned()), answer, "set the subnet's network tag")?;
-            return Ok(Outcome::Pending { resource: machine.id.to_owned(), operation });
+            let zone = machine.zone.as_deref().unwrap_or_default();
+            let body = Tags::new().set_or_clear_fingerprint(tags.fingerprint).set_items(tags.items.into_iter().chain([tag.to_owned()]));
+            let call = self.instances().await?.set_tags().set_zone(zone).set_instance(&machine.identity.id).set_body(body);
+            let attempt = Uuid::new_v5(&attempt, machine.identity.immutable.as_bytes());
+            return submit!(self, Location::Zone(zone.to_owned()), call, attempt, "tag the machine for its subnet's routes").map(Some);
         }
-        Ok(Outcome::Ready(self.tagged(true)))
+        Ok(None)
     }
 
-    // --- [NEXT_HOPS]
+    pub(super) async fn ip_forwarding(&self, network: &str, subnet: &str, machine: &Machine) -> Result<Observation<Resource>, ProviderError> {
+        let id = &machine.identity.id;
+        let instance = self.instance(machine).await?;
+        let held = interface(&instance, subnet).ok_or_else(|| PROVIDER.refuse(id, "it needs one network interface in the subnet"))?;
+        let addresses = held.network_ip.iter().chain(&held.ipv_6_address).map(|address| address.parse().map(NextHop::Address));
+        let next_hops = addresses.collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "decode the machine's addresses"))?;
+        let forwarding = IpForwarding { network: network.to_owned(), enabled: instance.can_ip_forward == Some(true), next_hops };
+        Ok(Observation::new(id, &machine.identity.immutable, None, instance.status == Some(Status::Running), forwarding.into()))
+    }
 
-    async fn next_hop(&self, machine: Machine<'_>, gateway: &Network, destination: IpNet) -> Result<NextHop, ProviderError> {
-        let prefix = gateway_prefix(self, machine, gateway, destination)?;
-        let (instance, _) = self.instance(machine).await?;
-        (instance.can_ip_forward == Some(true) && instance.status == Some(Status::Running)).ok_or_else(|| refused(machine.id, "the gateway VM must run and be created with IP forwarding"))?;
-        let interface = Self::interface(&instance, &gateway.id, machine)?;
-        let address = if prefix.addr().is_ipv4() { interface.network_ip.as_deref() } else { interface.ipv_6_address.as_deref() };
-        let address: IpAddr = address.ok_or_else(|| missing(machine.id))?.parse().map_err(ProviderError::sdk(PROVIDER, "decode the gateway address"))?;
-        prefix.contains(&address).then_some(NextHop::Address(address)).ok_or_else(|| refused(machine.id, "the gateway IP does not belong to this subnet"))
+    async fn instance(&self, machine: &Machine) -> Result<Instance, ProviderError> {
+        let id = &machine.identity.id;
+        let zone = machine.zone.as_deref().ok_or_else(|| PROVIDER.refuse(id, "a machine is identified within its zone"))?;
+        let answer = self.instances().await?.get().set_project(&self.0.id).set_zone(zone).set_instance(id).send().await;
+        let found = answer.map_err(ProviderError::sdk(PROVIDER, "read the subnet's machine"))?;
+        found.id.is_some_and(|held| held.to_string() == machine.identity.immutable).then_some(found).ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))
     }
 }
 
-impl SubnetRoutes {
-    async fn candidates(&self) -> Result<Vec<(Route, u32)>, ProviderError> {
-        let call = self.routes().await?.list().set_project(&self.networks.project);
-        let listed = items(call.by_item()).try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(PROVIDER, "list VPC routes"))?;
-        let of_subnet = listed.into_iter().filter(|native| {
-            native.network.as_deref().is_some_and(|link| resource_path(link) == self.network) && (native.tags.contains(&self.tag) || native.description.as_ref() == Some(&self.owner))
-        });
-        let candidates = of_subnet.map(|native| self.candidate(native)).collect::<Result<Vec<_>, _>>()?;
-        Ok(candidates.into_iter().sorted_by(|(left, first), (right, second)| (!left.ready, first, &left.id).cmp(&(!right.ready, second, &right.id))).collect())
-    }
+pub(super) fn tables(routes: Vec<model::Route>) -> Vec<Result<Observation<Resource>, ProviderError>> {
+    let networks = routes.into_iter().into_group_map_by(|native| network_of(native).to_owned());
+    let described = networks.into_iter().map(|(network, held)| {
+        let table = RouteTable { network: network.clone(), subnets: BTreeSet::new(), routes: held.iter().filter_map(|native| route(native, None)).collect(), inherited: BTreeSet::new() };
+        Ok(Observation::new(&network, &network, None, true, table.into()))
+    });
+    described.collect()
+}
 
-    fn candidate(&self, native: model::Route) -> Result<(Route, u32), ProviderError> {
-        let destination = native.dest_range.as_deref().ok_or_else(|| missing(&self.owner))?.parse().map_err(ProviderError::sdk(PROVIDER, "decode a route's range"))?;
-        let (id, identity) = native.name.zip(native.id).ok_or_else(|| missing(&self.owner))?;
-        let managed = id.starts_with(&self.name_prefix(destination)) && native.description.as_ref() == Some(&self.owner) && native.tags == [self.tag.as_str()];
-        let ready = native.route_status.is_none_or(|status| status == RouteStatus::Active) && native.route_type.is_none_or(|kind| kind == RouteType::Static) && native.warnings.is_empty();
-        let next_hop = native.next_hop_ip.map(|address| address.parse().map(NextHop::Address)).transpose().map_err(ProviderError::sdk(PROVIDER, "decode a route's next hop address"))?;
-        let route = Route { destination, id, identity: identity.to_string(), revision: native.creation_timestamp, next_hop, managed, ready };
-        Ok((route, native.priority.unwrap_or(DEFAULT_PRIORITY)))
-    }
+fn route(native: &model::Route, owner: Option<Uuid>) -> Option<Route> {
+    let marked = native.description.as_deref().and_then(|text| text.parse().ok());
+    let is_active = native.route_status.as_ref().is_none_or(|status| *status == RouteStatus::Active) && native.route_type.as_ref().is_none_or(|kind| *kind == RouteType::Static);
+    Some(Route {
+        destination: native.dest_range.as_deref()?.parse().ok()?,
+        id: native.name.clone()?,
+        next_hop: native.next_hop_ip.as_deref().and_then(|address| address.parse().ok()).map(NextHop::Address),
+        owned: owner.is_some() && marked == owner,
+        ready: is_active && native.warnings.is_empty(),
+    })
+}
 
-    async fn delete(&self, route: &Route, request: Uuid) -> Result<Operation, ProviderError> {
-        let request = Uuid::new_v5(&request, route.identity.as_bytes()).to_string();
-        let answer = self.routes().await?.delete().set_project(&self.networks.project).set_route(&route.id).set_request_id(request).with_idempotency(true).send().await;
-        self.networks.submitted(&Location::Global, answer, "delete the static route")
-    }
+fn network_of(native: &model::Route) -> &str { native.network.as_deref().map_or_default(resource_path) }
 
-    fn name_prefix(&self, destination: IpNet) -> String { format!("rt-{}-", Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{}/{destination}", self.owner).as_bytes()).simple()) }
-
-    fn tagged(&self, ready: bool) -> TableAttachment { TableAttachment { identity: self.subnet.clone(), table: self.tag.clone(), ready } }
-
-    async fn member<'machine>(&self, machine: Machine<'machine>) -> Result<(Instance, &'machine str), ProviderError> {
-        let (instance, zone) = self.instance(machine).await?;
-        Self::interface(&instance, &self.subnet, machine)?;
-        Ok((instance, zone))
-    }
-
-    async fn instance<'machine>(&self, machine: Machine<'machine>) -> Result<(Instance, &'machine str), ProviderError> {
-        let zone = machine.zone.ok_or_else(|| refused(machine.id, "a VM is identified within its zone"))?;
-        let answer = self.instances().await?.get().set_project(&self.networks.project).set_zone(zone).set_instance(machine.id).send().await;
-        let found = answer.map_err(ProviderError::sdk(PROVIDER, "read the subnet member"))?;
-        found.id.is_some_and(|id| id.to_string() == machine.identity).then_some((found, zone)).ok_or_else(|| refused(machine.id, "the VM changed since it was recorded"))
-    }
-
-    fn interface<'instance>(instance: &'instance Instance, subnet: &str, machine: Machine<'_>) -> Result<&'instance NetworkInterface, ProviderError> {
-        let matching = instance.network_interfaces.iter().filter(|interface| interface.subnetwork.as_deref().is_some_and(|link| resource_path(link) == subnet));
-        matching.exactly_one().map_err(|_| refused(machine.id, "one interface in this subnet is required"))
-    }
-
-    async fn routes(&self) -> Result<client::Routes, ProviderError> { self.networks.client.open(client::Routes::builder()).await }
-
-    async fn instances(&self) -> Result<client::Instances, ProviderError> { self.networks.client.open(client::Instances::builder()).await }
+fn interface<'instance>(instance: &'instance Instance, subnet: &str) -> Option<&'instance NetworkInterface> {
+    instance.network_interfaces.iter().filter(|interface| interface.subnetwork.as_deref().is_some_and(|link| resource_path(link) == subnet)).exactly_one().ok()
 }

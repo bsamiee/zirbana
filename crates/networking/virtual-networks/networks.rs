@@ -1,18 +1,16 @@
-use core::any::Any;
-use core::fmt::Debug;
-use std::collections::BTreeSet;
+use core::future::ready;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Discovery, Identity, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Recorded, Refusal, Scope, Submission};
 
-use crate::internet_access::IngressProvider;
-use crate::nat_gateways::NatGateways;
-use crate::peerings::PeeringProvider;
-use crate::routes::RouteProvider;
+use crate::resources::{IngressRule, Network, NextHop, Resource};
+use crate::topology::{NatSpec, NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -25,101 +23,93 @@ pub mod digitalocean;
 #[cfg(feature = "google")]
 pub mod google;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+#[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
+const NAME: &str = "network";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [MODEL]
+// --- [REQUESTS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    HoldsTables,
+    RoutesNat,
+    RoutesPeerings,
+    Serial,
+    SubnetsHoldRanges,
+    TagsMembers,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Network {
-    pub id: String,
-    pub identity: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
-    pub prefixes: BTreeSet<IpNet>,
-    pub ready: bool,
+pub struct Machine {
+    pub identity: Identity,
+    pub zone: Option<String>,
 }
 
-impl Network {
-    pub(crate) fn is_same(&self, other: &Self) -> bool { (&self.id, &self.identity, &self.prefixes) == (&other.id, &other.identity, &other.prefixes) }
+#[derive(Debug, Clone)]
+pub struct Request<'request> {
+    pub owner: Uuid,
+    pub source: &'request Source,
+    pub network: Option<&'request Observation<Resource>>,
+    pub desired: Desired<'request>,
+    pub(crate) is_known: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NetworkSpec {
-    pub prefixes: Vec<IpNet>,
-    pub subnets: Vec<IpNet>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct SubnetSpec<'network> {
-    pub parent: &'network Network,
-    pub prefix: IpNet,
-    pub location: Option<&'network str>,
-}
-
-#[derive(Debug)]
-pub enum Outcome<T> {
-    Ready(T),
-    Pending { resource: String, operation: Operation },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum Lookup<'network> {
-    Id(&'network str),
-    Owner(&'network str),
-}
-
-impl<'network> Lookup<'network> {
+impl Request<'_> {
     #[must_use]
-    pub const fn subject(self) -> &'network str {
-        let (Self::Id(subject) | Self::Owner(subject)) = self;
-        subject
+    pub fn lookup(&self) -> Lookup<'_> {
+        match self.source {
+            Source::Create => Lookup::Owner(self.owner),
+            Source::Read(id) | Source::Adopt(id) => Lookup::Id(id),
+        }
     }
+
+    #[must_use]
+    pub fn network_id(&self) -> &str { self.network.map_or_default(|network| network.identity.id.as_str()) }
+}
+
+#[derive(Debug, Clone)]
+pub enum Desired<'request> {
+    Network(&'request NetworkSpec),
+    Subnet { prefix: IpNet, location: Option<&'request str> },
+    Firewall { subnets: BTreeMap<IpNet, &'request str> },
+    Ingress { firewall: &'request str, rule: IngressRule },
+    NatGateway { subnet: &'request str, spec: &'request NatSpec },
+    Peering { remote: &'request str, network: &'request Network, accepts: bool },
+    IpForwarding { subnet: &'request str, machine: &'request Machine },
+    RouteTable { subnet: &'request str, routes: BTreeMap<IpNet, Option<NextHop>>, members: Vec<&'request Machine> },
 }
 
 // --- [PROVIDERS]
 
 #[async_trait]
-pub trait NetworkProvider: IngressProvider + Any + Debug + Send + Sync {
-    fn provider(&self) -> Provider;
-
-    fn routes_peerings(&self) -> bool { false }
-
-    fn matches(&self, spec: &NetworkSpec, network: &Network) -> bool { spec.prefixes.iter().copied().collect::<BTreeSet<_>>() == network.prefixes }
+pub trait NetworkProvider: Scope {
+    fn has(&self, capability: Capability) -> bool;
 
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError>;
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError>;
+    fn discover(&self) -> Discovery<'_, Resource>;
 
-    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError>;
+    async fn read(&self, request: &Request<'_>) -> Result<Option<Observation<Resource>>, ProviderError>;
 
-    async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError>;
+    async fn put(&self, request: &Request<'_>, found: Option<&Observation<Resource>>, id: Uuid) -> Result<Submission, ProviderError>;
 
-    async fn delete(&self, network: &Network, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+    fn marks(&self, _: &Resource) -> bool { false }
 
-    fn is_default_subnet(&self, _: &SubnetSpec<'_>) -> bool { false }
+    async fn mark(&self, found: &Observation<Resource>, _: Uuid, _: Uuid) -> Result<Submission, ProviderError> {
+        Err(self.provider().refuse(&found.identity.id, Refusal::Unsupported("the provider records no owner on it")))
+    }
 
-    async fn read_subnet(&self, spec: &SubnetSpec<'_>, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError>;
-
-    async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError>;
-
-    async fn delete_subnet(&self, spec: &SubnetSpec<'_>, subnet: &Network, request: Uuid) -> Result<Option<Operation>, ProviderError>;
-
-    async fn subnet_metadata(&self, _: &SubnetSpec<'_>, _: &str) -> Result<Option<String>, ProviderError> { Ok(None) }
-
-    async fn forget_subnet(&self, _: &SubnetSpec<'_>, _: &str, _: Uuid) -> Result<(), ProviderError> { Ok(()) }
-
-    fn nat_gateways(&self) -> Option<NatGateways> { None }
-
-    fn routes(&self, network: &Network, subnet: &Network, owner: &str) -> Arc<dyn RouteProvider>;
-
-    fn peering(&self, _: &str, _: &Network, _: (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> { None }
+    async fn delete(&self, found: &Observation<Resource>, id: Uuid) -> Result<Submission, ProviderError>;
 }
 
 #[derive(Debug, Clone)]
 pub struct Networks(pub(crate) Arc<dyn NetworkProvider>);
 
 impl<P> From<P> for Networks
-where P: NetworkProvider
+where P: NetworkProvider + 'static
 {
     fn from(provider: P) -> Self { Self(Arc::new(provider)) }
 }
@@ -128,82 +118,52 @@ impl Networks {
     #[must_use]
     pub fn provider(&self) -> Provider { self.0.provider() }
 
-    #[must_use]
-    pub fn routes_peerings(&self) -> bool { self.0.routes_peerings() }
+    pub fn discover(&self) -> Discovery<'_, Resource> { self.0.discover() }
 
-    #[must_use]
-    pub fn matches(&self, spec: &NetworkSpec, network: &Network) -> bool { self.0.matches(spec, network) }
+    pub async fn read(&self, identity: &Identity) -> Result<Option<Observation<Resource>>, ProviderError> {
+        self.discover().try_filter(|found| ready(found.is(self.provider(), identity))).try_next().await
+    }
 
-    pub fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> { self.0.check(spec) }
+    pub async fn adopt(&self, held: &Recorded, request: Uuid) -> Result<Submission, ProviderError> {
+        let (id, owner) = (&held.identity.id, self.owner(held)?);
+        match self.read(&held.identity).await?.ok_or_else(|| self.provider().refuse(id, Refusal::Absent))? {
+            found if found.is_owned_by(owner) => Ok(Submission::new(id, None)),
+            found if found.owner.is_none() && self.0.marks(&found.observed) => self.0.mark(&found, owner, request).await,
+            found if found.owner.is_none() => Ok(Submission::new(id, None)),
+            _ => Err(self.provider().refuse(id, Refusal::Foreign)),
+        }
+    }
+
+    pub async fn delete(&self, held: &Recorded, request: Uuid) -> Result<Submission, ProviderError> {
+        let owner = self.owner(held)?;
+        match self.read(&held.identity).await? {
+            Some(found) if found.is_owned_by(owner) || found.owner.is_none() && !self.0.marks(&found.observed) => self.0.delete(&found, request).await,
+            Some(_) => Err(self.provider().refuse(&held.identity.id, Refusal::Foreign)),
+            None => Ok(Submission { id: None, operation: None }),
+        }
+    }
 
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.0.status(operation).await }
 
-    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> { self.0.read(lookup).await }
-
-    pub async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
-        match self.read(Lookup::Owner(owner)).await? {
-            Some(held) if self.matches(spec, &held) => Ok(Outcome::Ready(held)),
-            Some(_) => Err(self.provider().refuse(owner, "its owner holds a network of other address ranges")),
-            None => self.0.create(spec, owner, request).await,
-        }
+    pub(crate) fn held(&self, owner: Uuid, source: &Source, found: Observation<Resource>) -> Observation<Resource> {
+        let is_granted = matches!(source, Source::Adopt(_)) || matches!(found.observed, Resource::IpForwarding(_));
+        let is_unmarked = found.owner.is_none() && is_granted && !self.0.marks(&found.observed);
+        let owner = if is_unmarked { Some(Owner::Request(owner)) } else { found.owner };
+        Observation { owner, ..found }
     }
 
-    pub async fn delete(&self, expected: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let Some(current) = self.unchanged(self.read(Lookup::Owner(owner)).await?, expected, owner)? else { return Ok(None) };
-        match self.0.close(&current, owner, request).await? {
-            None if current.revision.is_some() => match self.unchanged(self.read(Lookup::Owner(owner)).await?, &Network { revision: None, ..current }, owner)? {
-                Some(current) => self.0.delete(&current, request).await,
-                None => Ok(None),
-            },
-            None => self.0.delete(&current, request).await,
-            closing => Ok(closing),
-        }
-    }
-
-    #[must_use]
-    pub fn is_default_subnet(&self, spec: &SubnetSpec<'_>) -> bool { self.0.is_default_subnet(spec) }
-
-    pub async fn read_subnet(&self, spec: &SubnetSpec<'_>, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> { self.0.read_subnet(spec, lookup).await }
-
-    pub async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
-        match self.read_subnet(spec, Lookup::Owner(owner)).await? {
-            Some(held) if held.prefixes.contains(&spec.prefix.trunc()) => Ok(Outcome::Ready(held)),
-            Some(_) => Err(self.provider().refuse(owner, "its owner holds a subnet of another address range")),
-            None => self.0.create_subnet(spec, owner, request).await,
-        }
-    }
-
-    pub async fn delete_subnet(&self, spec: &SubnetSpec<'_>, expected: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        (!self.is_default_subnet(spec)).ok_or_else(|| self.provider().refuse(owner, "the network's default subnet is deleted with it"))?;
-        let operation = match self.unchanged(self.read_subnet(spec, Lookup::Owner(owner)).await?, expected, owner)? {
-            Some(current) => self.0.delete_subnet(spec, &current, request).await?,
-            None => None,
-        };
-        match operation {
-            Some(operation) => Ok(Some(operation)),
-            None => self.forget_subnet(spec, owner, request).await.map(|()| None),
-        }
-    }
-
-    pub async fn subnet_metadata(&self, spec: &SubnetSpec<'_>, owner: &str) -> Result<Option<String>, ProviderError> { self.0.subnet_metadata(spec, owner).await }
-
-    pub async fn forget_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<(), ProviderError> { self.0.forget_subnet(spec, owner, request).await }
-
-    fn unchanged(&self, current: Option<Network>, expected: &Network, owner: &str) -> Result<Option<Network>, ProviderError> {
-        unchanged(self.provider(), owner, current, |current| current.is_same(expected) && (expected.revision.is_none() || current.revision == expected.revision))
-    }
+    fn owner(&self, held: &Recorded) -> Result<Uuid, ProviderError> { held.owner.ok_or_else(|| self.provider().refuse(&held.identity.id, "changing it needs its recorded owner")) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn unchanged<T>(provider: Provider, resource: &str, current: Option<T>, is_same: impl FnOnce(&T) -> bool) -> Result<Option<T>, ProviderError> {
-    current.as_ref().is_none_or(is_same).then_some(current).ok_or_else(|| provider.refuse(resource, "it changed after it was read"))
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+fn listed<T>(found: Result<impl IntoIterator<Item = T>, ProviderError>, describe: impl Fn(T) -> Result<Observation<Resource>, ProviderError>) -> Vec<Result<Observation<Resource>, ProviderError>> {
+    found.map_or_else(|error| vec![Err(error)], |found| found.into_iter().map(describe).collect())
 }
 
-#[must_use]
-pub fn prefix_name(owner: &str, prefix: IpNet) -> String {
-    match prefix {
-        IpNet::V4(prefix) => format!("{owner}-{:x}-{}", prefix.network().to_bits(), prefix.prefix_len()),
-        IpNet::V6(prefix) => format!("{owner}-{:x}-{}", prefix.network().to_bits(), prefix.prefix_len()),
-    }
-}
+#[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
+fn named_owner(name: &str) -> Option<Owner> { name.strip_prefix(NAME)?.strip_prefix('-')?.parse().ok().map(Owner::Request) }
+
+#[cfg(any(feature = "azure", feature = "google"))]
+fn rule_name(owner: Uuid, rule: impl core::fmt::Display) -> String { Lookup::Owner(Uuid::new_v5(&owner, rule.to_string().as_bytes())).name(NAME).into_owned() }
