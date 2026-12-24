@@ -23,6 +23,8 @@ const UV: &str = "ghcr.io/astral-sh/uv:0.14.0-trixie-slim@sha256:0b87012c8205662
 
 const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
 
+const PATCHED: &str = "packages:\n  - apps/*\n  - packages/*\npatchedDependencies:\n  left-pad@1.3.0: patches/left-pad@1.3.0.patch\n";
+
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
@@ -317,7 +319,7 @@ snapshots:
 #[rstest]
 #[case::pnpm_links_through_dev_dependencies_and_leaves_dependents_out(
     node("./apps/portfolio"),
-    stated(workspace(), &[("pnpm-workspace.yaml", "packages:\n  - apps/*\n  - packages/*\npatchedDependencies:\n  left-pad@1.3.0: patches/left-pad@1.3.0.patch\n"), (".npmrc", "auto-install-peers=true\n")]),
+    stated(workspace(), &[("pnpm-workspace.yaml", PATCHED), (".npmrc", "auto-install-peers=true\n")]),
     ran,
     "",
     [

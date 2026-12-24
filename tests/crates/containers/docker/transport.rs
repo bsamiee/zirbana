@@ -175,7 +175,7 @@ async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_id
         let replies = [
             (404, r#"{"message":"No such image"}"#.to_owned()),
             (200, "{\"status\":\"Pull complete\"}\n".to_owned()),
-            (200, json!({"Id": format!("sha256:{}", "1".repeat(64)), "RepoDigests": [IMAGE]}).to_string()),
+            (200, json!({"Id": IMAGE.split_once('@').map(|(_, digest)| digest), "RepoDigests": [IMAGE]}).to_string()),
         ];
         replies
             .into_iter()

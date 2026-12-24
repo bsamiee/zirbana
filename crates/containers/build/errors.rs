@@ -16,7 +16,7 @@ pub enum BuildError {
     Source(#[from] SourceError),
     #[error(transparent)]
     Ecosystem(#[from] EcosystemError),
-    #[error("BuildKit failed to build `{name}`{}{}", step.as_ref().map_or_default(|step| format!(" at {step}")), fmt::from_fn(|out| if output.is_empty() { Ok(()) } else { write!(out, "\n{output}") }))]
+    #[error("BuildKit failed to build `{name}`{}{}{output}", fmt::from_fn(|out| step.iter().try_for_each(|step| write!(out, " at {step}"))), if output.is_empty() { "" } else { "\n" })]
     Solve { name: String, step: Option<String>, output: Box<str>, source: Box<tonic::Status> },
     #[error("could not connect to BuildKit")]
     Connection(#[from] hyper::Error),

@@ -80,9 +80,10 @@ impl From<&Credential> for RegistryAuth {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq)]
 pub struct HostCredential {
     pub host: Host,
+    #[debug(skip)]
     pub credential: Credential,
 }
 
