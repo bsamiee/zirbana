@@ -1,13 +1,10 @@
 use std::collections::BTreeMap;
-use std::io;
 use std::path::PathBuf;
 
 use bollard::models::{ContainerCreateBody, HostConfig};
 use hmac_sha256::Hash;
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use oci_spec::image::Platform;
-use validated::Validated;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::helpers::HelperContainer;
@@ -51,35 +48,24 @@ impl Evaluator {
 
     pub async fn prune(&self, oldest: Timestamp) -> Result<usize, BuildError> { Ok(self.cache.prune(oldest).await?) }
 
-    pub async fn run(&self, docker: &Docker, platform: &Platform, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<BuildError>> {
-        let key = evaluation.key(platform);
-        self.cache.get_or_insert(&key, async || self.evaluate(docker, platform, evaluation).await.map_err(Failures)).await.map_err(|Failures(failures)| failures)
+    pub async fn run(&self, docker: &Docker, platform: &Platform, evaluation: Evaluation<'_>) -> Result<Vec<u8>, BuildError> {
+        self.cache.get_or_insert(&evaluation.key(platform), async || self.evaluate(docker, platform, evaluation).await).await
     }
 
-    async fn evaluate(&self, docker: &Docker, platform: &Platform, Evaluation { image, files, folder, command }: Evaluation<'_>) -> Result<Vec<u8>, NEVec<BuildError>> {
+    async fn evaluate(&self, docker: &Docker, platform: &Platform, Evaluation { image, files, folder, command }: Evaluation<'_>) -> Result<Vec<u8>, BuildError> {
         let invocation = shlex::try_join(command.iter().map(String::as_str)).map_err(EcosystemError::from)?;
-        let image = PinnedImage::parse(image).map_err(BuildError::from)?.with_credentials(&self.credentials).await.map_err(BuildError::from)?;
-        let id = docker.acquire(&image, Some(platform)).await.map_err(BuildError::from)?.id;
+        let image = PinnedImage::parse(image)?.with_credentials(&self.credentials).await?;
         let body = ContainerCreateBody {
-            image: Some(id.to_string()),
+            image: Some(docker.acquire(&image, Some(platform)).await?.id.to_string()),
             working_dir: Some(folder),
             host_config: Some(HostConfig { network_mode: Some("none".to_owned()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let container = HelperContainer::start(docker, &self.namespace, body, Some(platform)).await.map_err(BuildError::from)?;
-        let evaluated = async {
+        let evaluated = HelperContainer::start(docker, &self.namespace, body, Some(platform)).await?.scoped(async |container| {
             let uploads = files.into_iter().map(|(path, content)| Upload { path: in_repository(path), bytes: content.to_vec().into(), mode: 0o644, .. });
             docker.upload(container.id(), &uploads.collect::<Vec<_>>()).await?;
             container.run(command, Limits { .. }).await?.success(container.id(), invocation)
-        }
-        .await;
-        let closed = container.close().await;
-        Validated::from(evaluated.map_err(BuildError::from)).map2(Validated::from(closed.map_err(BuildError::from)), |output, ()| output).ok()
+        });
+        Ok(evaluated.await?)
     }
-}
-
-struct Failures(NEVec<BuildError>);
-
-impl From<io::Error> for Failures {
-    fn from(source: io::Error) -> Self { Self(BuildError::from(source).into()) }
 }

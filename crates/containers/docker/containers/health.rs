@@ -143,7 +143,9 @@ impl Waiting<'_> {
         let mut pauses = pin!(pauses(longest, self.changes(id, since)));
         let waiting = async {
             while let Some(reason) = self.attempt(id).await? {
-                self.last = Some(reason).filter(|reason| *reason != NotReady::Unprobed).unwrap_or_else(|| self.last.clone());
+                if reason != NotReady::Unprobed {
+                    self.last = reason;
+                }
                 pauses.next().await;
             }
             Ok(())

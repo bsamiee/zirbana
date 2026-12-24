@@ -9630,7 +9630,6 @@ dependencies = [
  "tower-service",
  "tracing",
  "uuid",
- "validated",
  "zirbana-docker",
  "zirbana-filesystem",
  "zirbana-registry",

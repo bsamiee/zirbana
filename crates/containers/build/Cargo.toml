@@ -59,7 +59,6 @@ tonic-health.workspace = true
 tower-service.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
-validated.workspace = true
 zirbana-docker.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-registry = { workspace = true, features = ["layout"] }

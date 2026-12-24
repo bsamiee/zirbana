@@ -59,7 +59,7 @@ Images live in the containerd store. `Docker::daemon` refuses an engine that sti
 - `remove_scope` removes the containers, networks and volumes that hold a home, engine and session label
 - `reaper` starts one container per scope. It holds the engine's socket and removes the scope once the engine closes its caller's connection
 - `Reaper::lost` returns the failure that ended the reaper. Dropping a `Reaper` removes its scope
-- `HelperContainer` owns a helper container that runs commands. The engine removes it once its owner drops it or is killed, whatever its commands do
+- `HelperContainer` runs commands in a container of its own, and `scoped` removes it after the work. The engine removes it once its owner drops it or is killed, whatever its commands do
 - `Docker::api` returns the Bollard client for any other Engine operation
 
 | [INDEX] | [FEATURE]       | [ADDS]                                                 |

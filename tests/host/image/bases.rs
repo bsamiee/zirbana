@@ -233,8 +233,7 @@ async fn a_failed_evaluation_names_its_exit_and_what_it_said_and_keeps_no_readin
     let failed = Evaluator::new(home.path().to_owned(), namespace.clone(), AuthConfig::default()).run(&docker, &platform, failing).await;
     assert_matches!(
         &failed,
-        Err(failures) if matches!(failures.split_first(), (BuildError::Docker(DockerError::Exited { command, status: 3, stderr, .. }), [])
-            if command == &format!("sh -c '{script}'") && stderr == &format!("{marker}\n")),
+        Err(BuildError::Docker(DockerError::Exited { command, status: 3, stderr, .. })) if command == &format!("sh -c '{script}'") && stderr == &format!("{marker}\n"),
         "exit 3 reports the evaluation command and standard error"
     );
     assert_matches!(evaluator_container(&docker, &namespace).await?, None, "Docker keeps no container for the failed evaluation");

@@ -139,8 +139,10 @@ impl Capture {
         if let Some(image) = registry.find(target).await.map_err(BuildError::from)? {
             return Ok(image);
         }
-        let files = FileTree::read(&self.source).await?;
-        self.publish(registry, build.repository).await?;
+        let (files, packed, capture) = (FileTree::read(&self.source).await?, self.pack().await?, part(target, CAPTURE));
+        if registry.find(&capture).await.map_err(BuildError::from)?.is_none() {
+            registry.publish(&packed, &capture).await.map_err(BuildError::from)?;
+        }
         let tag = |platform: &Platform| part(target, &platforms::display(platform).to_string());
         let attempted = future::join_all(self.definition.platforms.iter().map(async |platform| {
             let (tag, definition) = (tag(platform), self.definition.clone().on(NEVec::new(platform.clone())));
@@ -164,10 +166,10 @@ impl Capture {
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)?;
         let named = async {
             let image = registry.join(target, &digests).await?;
-            registry.attach(&image, &self.pack().await?).await?;
-            Ok::<_, BuildError>(registry.copy(&image, target).await?)
+            registry.attach(&image, &packed).await?;
+            registry.copy(&image, target).await
         };
-        Ok(named.await?)
+        Ok(named.await.map_err(BuildError::from)?)
     }
 
     // --- [ENGINES]
