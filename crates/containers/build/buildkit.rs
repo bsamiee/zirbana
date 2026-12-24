@@ -121,7 +121,8 @@ impl Builder {
     pub(crate) async fn image(&self, name: &str, definition: &ImageDefinition, files: FileTree, build: &Build<'_>) -> Result<Digest, BuildError> {
         let (session, platform, tree) = (identifier(), definition.platforms.iter().map(platforms::display).join(","), definition.tree.to_string());
         let pushed = matches!(build.destination, Destination::Registry(_));
-        let exporter = [("name", name), ("oci-mediatypes", "true"), ("rewrite-timestamp", "true"), ("unpack", "false"), ("push", flag(pushed)), ("store", flag(!pushed))];
+        let exporter =
+            [("oci-mediatypes", "true"), ("rewrite-timestamp", "true"), ("unpack", "false"), ("push", flag(pushed)), ("store", flag(!pushed))].into_iter().chain(pushed.then_some(("name", name)));
         let named = [("build-arg", &definition.arguments), ("label", &definition.labels)];
         let named = named.into_iter().flat_map(|(kind, stated)| stated.iter().map(move |(key, value)| (format!("{kind}:{key}"), value.clone())));
         let frontend = [(format!("context:{CONTEXT}"), format!("input:{CONTEXT}")), ("build-arg:SOURCE_DATE_EPOCH".to_owned(), "0".to_owned()), ("platform".to_owned(), platform.clone())];

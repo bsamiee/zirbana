@@ -31,15 +31,15 @@ Runners without a checkout or a builder start the result with `Docker::acquire`.
 
 `WorkingTree::capture` selects the files a build reads and adds generated files to them. Python, .NET and Rust ask uv, MSBuild and Cargo through an `Evaluator`, which reuses results. The `Capture` holds those files and this definition, which serializes as JSON:
 
-| [INDEX] | [FIELD]      | [CONTENT]                                                       |
-| :-----: | :----------- | :-------------------------------------------------------------- |
-|  [01]   | `tree`       | Git tree of the selected and generated files                    |
+| [INDEX] | [FIELD]      | [CONTENT]                                                        |
+| :-----: | :----------- | :--------------------------------------------------------------- |
+|  [01]   | `tree`       | Git tree of the selected and generated files                     |
 |  [02]   | `dockerfile` | Steps derived from the application and its base images by digest |
-|  [03]   | `arguments`  | Values the build embeds                                         |
-|  [04]   | `secrets`    | Names of the secrets its steps read                             |
-|  [05]   | `labels`     | Labels of the image                                             |
-|  [06]   | `cross`      | Whether any builder can produce every platform                  |
-|  [07]   | `platforms`  | Target platforms                                                |
+|  [03]   | `arguments`  | Values the build embeds                                          |
+|  [04]   | `secrets`    | Names of the secrets its steps read                              |
+|  [05]   | `labels`     | Labels of the image                                              |
+|  [06]   | `cross`      | Whether any builder can produce every platform                   |
+|  [07]   | `platforms`  | Target platforms                                                 |
 
 `ImageDefinition::digest` covers every field. Captures with equal inputs share it across checkouts, commits and folders of a repository. Environments that embed different `arguments` have different digests and cannot share an image. `ImageDefinition::published_in` gives the tag of that digest in a repository.
 

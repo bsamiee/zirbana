@@ -118,7 +118,11 @@ impl Capture {
         }
         let digest = match held.pop().filter(|_| held.len() + 1 == self.definition.platforms.len().get()) {
             Some(held) => held.id,
-            None => Builder::docker(docker).await?.image(&name, &self.definition, FileTree::read(&self.source).await?, build).await?,
+            None => {
+                let digest = Builder::docker(docker).await?.image(&name, &self.definition, FileTree::read(&self.source).await?, build).await?;
+                docker.tag_image(digest.as_ref(), &name).await?;
+                digest
+            }
         };
         Ok(PinnedImage::new(target, digest, None))
     }
