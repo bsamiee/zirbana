@@ -1,4 +1,4 @@
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
 use core::str::FromStr;
 use core::{fmt, iter};
@@ -12,13 +12,19 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Url;
 
+use crate::app::App;
 use crate::environment::Environment;
 use crate::errors::{InvalidValue, Refusal, Site, listed, repeated};
 use crate::machine::{Capacity, Machine, ProviderLocation, ProviderScope};
 use crate::names::{Name, VariableName};
 use crate::project::index;
 use crate::reference::{Id, Kind};
+use crate::route::Ingress;
 use crate::schema::{Annotation, builder};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub const INTERNET: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), IpNet::new_assert(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,6 +68,16 @@ pub struct Vpc {
     pub operators: Vec<IpNet>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<Provider>,
+}
+
+impl Vpc {
+    pub(crate) fn contains(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.subnets.iter().any(|subnet| subnet.machines.contains(machine)) }
+
+    pub fn ingress_ports(&self, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
+        let direct = ingress.filter(|gateway| self.contains(&gateway.machine));
+        let tls = direct.and_then(|gateway| gateway.certificates.as_ref());
+        iter::chain(direct.map(|_| Ingress::HTTP_PORT), tls.map(|_| Ingress::HTTPS_PORT))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -229,7 +245,34 @@ impl fmt::Display for Mesh {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check(environment_at: &Site, environment: &Environment) -> Vec<Refusal> {
+#[must_use]
+pub fn check_operators(root: &Site, environment: &Environment, ingress: Option<&Ingress>) -> Vec<Refusal> {
+    environment
+        .networks
+        .iter()
+        .enumerate()
+        .flat_map(|(index, network)| {
+            let at = || root.key("networks").index(index).key("operators");
+            let managed = network.provider.as_ref().is_some_and(|provider| provider.existing().is_none());
+            let public = network.ingress_ports(ingress);
+            match (managed, network.operators.as_slice()) {
+                (false, [_, ..]) => vec![at().refuse("public SSH ranges require a provider network this environment creates")],
+                (true, []) if environment.public_ssh_ports(network).next().is_some() => vec![at().refuse("a machine in this network exposes SSH. State the source ranges that reach it")],
+                (true, [_, ..]) if public.clone().next().is_some() && IpNet::aggregate(&network.operators) != INTERNET => environment
+                    .public_ssh(network)
+                    .filter(|(_, _, port)| public.clone().contains(&port.get()))
+                    .map(|(position, machine, port)| {
+                        let field = root.key("machines").index(position).declaration(&machine.id).keys(&["server", "existing", "port"]);
+                        field.refuse(format!("public ingress opens TCP port {port} to every address on `{}`, beyond the declared SSH operator ranges", network.name))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn check(environment_at: &Site, environment: &Environment, apps: &[App]) -> Vec<Refusal> {
     let list = environment_at.key("networks");
     let machines = &index(environment.machines.iter().map(|machine| (&machine.id, machine)));
     let topology = &index(environment.networks.iter().map(|network| (&network.name, network)));
@@ -238,16 +281,9 @@ pub(crate) fn check(environment_at: &Site, environment: &Environment) -> Vec<Ref
         network.peers.iter().enumerate().map(move |(index, peer)| (((&network.name).min(peer), (&network.name).max(peer)), peers.index(index)))
     });
     let peered = repeated(peered, |(network, peer)| format!("the peering of `{network}` and `{peer}` is stated more than once"));
+    let ingress = environment.ingress.as_ref().and_then(|_| environment.public_ingress(environment.addressed_routes(apps).0.iter().map(|(_, route)| route)));
     let networks = environment.networks.iter().enumerate().flat_map(|(position, network)| {
         let root = list.index(position);
-        let provider = network.provider.as_ref();
-        let managed = provider.is_some_and(|provider| provider.existing().is_none());
-        let access = match (managed, network.operators.as_slice()) {
-            (false, [_, ..]) => Some("public SSH ranges require a provider network this environment creates"),
-            (true, []) if environment.public_ssh_ports(network).next().is_some() => Some("a machine in this network exposes SSH. State the source ranges that reach it"),
-            _ => None,
-        };
-        let access = access.map(|reason| root.key("operators").refuse(reason));
         let ranges = |field: &str, ranges: &[IpNet]| ranges.iter().enumerate().map(|(index, &range)| (range, root.key(field).index(index))).collect_vec();
         let (blocks, operators) = (ranges("blocks", network.blocks.as_ref()), ranges("operators", &network.operators));
         let subnets = network.subnets.iter().enumerate().map(|(index, subnet)| (subnet.cidr, root.key("subnets").index(index).key("cidr"))).collect_vec();
@@ -257,9 +293,9 @@ pub(crate) fn check(environment_at: &Site, environment: &Environment) -> Vec<Ref
             peer_faults(network, peer, topology).into_iter().map(move |reason| at.clone().refuse(reason)).collect_vec()
         });
         let members = network.subnets.iter().enumerate().flat_map(|(index, subnet)| check_subnet(network, subnet, &root.key("subnets").index(index), machines));
-        access.into_iter().chain(spelled).chain(disjoint(&blocks)).chain(disjoint(&subnets)).chain(peers).chain(members).collect_vec()
+        spelled.into_iter().chain(disjoint(&blocks)).chain(disjoint(&subnets)).chain(peers).chain(members).collect_vec()
     });
-    listed(&list, environment.networks.iter().map(|network| &network.name)).into_iter().chain(networks).chain(peered).collect()
+    listed(&list, environment.networks.iter().map(|network| &network.name)).into_iter().chain(check_operators(environment_at, environment, ingress)).chain(networks).chain(peered).collect()
 }
 
 fn canonical(range: IpNet, at: &Site) -> Option<Refusal> { (range != range.trunc()).then(|| at.clone().refuse(format!("`{range}` has host bits set. Use `{}`", range.trunc()))) }

@@ -2,10 +2,12 @@ use core::fmt;
 use core::num::NonZero;
 use std::collections::BTreeSet;
 
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::IpNet;
 use itertools::Itertools;
 use serde::Serialize;
 use zirbana::names::Name;
+use zirbana::network::INTERNET;
+use zirbana::route::Ingress;
 use zirbana_compute::Observation;
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
@@ -47,15 +49,14 @@ impl fmt::Display for InternetAccess {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, instance: Option<&networks::Network>) -> Result<Option<InternetAccess>, DeploymentError> {
+pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, instance: Option<&networks::Network>, ingress: Option<&Ingress>) -> Result<Option<InternetAccess>, DeploymentError> {
     if vpc.existing().is_some() {
         return Ok(None);
     }
     let observed = vpc.networks.internet_access(instance.filter(|instance| instance.ready), &vpc.spec, &vpc.owner).await?;
     let ssh = topology.environment.public_ssh_ports(vpc.declared).map(NonZero::get).collect::<BTreeSet<_>>();
     let operators = if ssh.is_empty() { BTreeSet::new() } else { vpc.declared.operators.iter().map(IpNet::trunc).collect() };
-    let everyone = [IpNet::V4(Ipv4Net::default()), IpNet::V6(Ipv6Net::default())];
-    let public = crate::ingress::public_ports(topology.environment, vpc.declared).into_iter().cartesian_product(everyone);
+    let public = vpc.declared.ingress_ports(ingress).cartesian_product(INTERNET);
     let desired = ssh.iter().copied().cartesian_product(operators.iter().copied()).chain(public).map(|(port, source)| IngressRule { protocol: Protocol::Tcp, port, source });
     let desired = desired.collect();
     Ok(Some(InternetAccess { operators, desired, observed }))

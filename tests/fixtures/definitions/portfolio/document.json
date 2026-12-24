@@ -15,7 +15,7 @@
                 "jobs": "queue",
                 "uploads": { "receive": { "queue": { "queue": { "name": "uploads" } } } }
             },
-            "settings": { "apiUrl": { "setting": "<url>" }, "logLevel": { "setting": "info" }, "stripeKey": "secret" },
+            "settings": { "apiUrl": "<url>", "logLevel": "info", "stripeKey": { "secret": {} } },
             "processes": {
                 "web": {
                     "entry": ["dist/server.js"],

@@ -9,9 +9,12 @@ use zirbana::resource::connection::{Connection, Encoding, Field, Property};
 
 use crate::variables::{RESOURCES_HEADING, SettingBinding, Variables, fixture, form, formatted, malformed, record, records, unread, unset};
 
+#[cfg(feature = "postgres")]
+pub(crate) mod queries;
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
+pub(crate) fn render(app: &App, variables: Variables<'_>, queries: Option<python::Tokens>) -> String {
     let dataclass = &quote!(@$(python::import("dataclasses", "dataclass"))(frozen=True, slots=True, kw_only=True));
     let field = &python::import("dataclasses", "field");
     let fixed = &python::import("typing", "Final");
@@ -206,6 +209,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>) -> String {
                 )
             )
         })
+        $(if let Some(statements) = queries => $['\n']$statements)
     };
     format!("# {RESOURCES_HEADING}\n\n{}", formatted(&tokens))
 }

@@ -18,10 +18,6 @@ const alternatives = new Intl.ListFormat('en', { type: 'disjunction' });
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-declare const spoken: unique symbol;
-
-export type Distinct<Word extends string> = String & { readonly [spoken]: Word };
-
 export type Attached<Rows, Reference> = {
     readonly [Key in keyof Rows]: Rows[Key] & { readonly [reference]: Reference };
 };
@@ -80,10 +76,6 @@ export function written<Value>(value: Value, role?: string | { readonly field: s
             return held(selected) && reference in selected ? selected[reference] : implied;
         },
     });
-}
-
-export function distinct<Word extends string>(word: Word): Distinct<Word> {
-    return new Object(word) as Distinct<Word>;
 }
 
 export function named<Word extends string>(word: Word, name: string, builder: string, part: string): `${Word}:${string}` {

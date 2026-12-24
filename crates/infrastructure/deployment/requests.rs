@@ -18,6 +18,7 @@ use crate::{Definition, DeploymentError};
 
 mod access;
 mod backups;
+mod daemons;
 mod failures;
 mod releases;
 mod state;
@@ -25,6 +26,7 @@ mod telemetry;
 
 pub use access::{Connect, Exec, Logs};
 pub use backups::{BackupCreate, BackupList, BackupTest};
+pub use daemons::{Daemon, DaemonAction, DaemonError, DaemonInstance, DaemonReport};
 pub use failures::FailureClass;
 pub use releases::{Apply, ApplyPlan, Delivery, Destroy, Generate, Plan, Proposal, Review, Rollback};
 pub use state::{Adopt, Inspect, Repair, Revisions, Unlock};

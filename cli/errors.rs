@@ -59,7 +59,7 @@ impl program::Failure for CliError {
             Self::Worker(failure) => match failure.code() {
                 Some(ErrorCode::Unavailable | ErrorCode::LeaseExpired) => FailureClass::Retry,
                 None if matches!(failure, JobsError::WorkerStopped { .. } | JobsError::UnexpectedReply) => FailureClass::Defect,
-                None if matches!(failure, JobsError::CommitUnknown { .. }) => FailureClass::Unavailable,
+                None if matches!(failure, JobsError::CommitUnknown { .. } | JobsError::IncompleteShutdown { .. }) => FailureClass::Unavailable,
                 _ => FailureClass::Refused,
             },
             Self::Deployment(error) => error.class(),

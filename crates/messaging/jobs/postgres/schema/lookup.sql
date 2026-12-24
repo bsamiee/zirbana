@@ -65,17 +65,17 @@ create or replace function jobs.notify_relay(remote_queue text) returns void lan
     select pg_notify(jobs.channel(null), notify_relay.remote_queue)
 $$;
 
-create or replace function jobs.define_queue(name text, stream boolean, retention interval, senders text[], remote_app text default null, partition_size bigint default 200000, max_bytes bigint default null) returns void language plpgsql as $$
+create or replace function jobs.define_queue(name text, stream boolean, retention interval, senders text[], remote_app text default null, partition_size bigint default 200000, max_bytes bigint default null, remote_database jsonb default null) returns void language plpgsql as $$
 #variable_conflict use_column
 declare
     held jobs.queue;
 begin
-    insert into jobs.queue (name, stream, retention, senders, remote_app)
-        values (define_queue.name, define_queue.stream, coalesce(define_queue.retention, '7 days'), define_queue.senders, define_queue.remote_app)
+    insert into jobs.queue (name, stream, retention, senders, remote_app, remote_database)
+        values (define_queue.name, define_queue.stream, coalesce(define_queue.retention, '7 days'), define_queue.senders, define_queue.remote_app, define_queue.remote_database)
         on conflict (name) do nothing;
     if not found then
         select * into held from jobs.queue q where q.name = define_queue.name for update;
-        if (held.stream, held.remote_app) is distinct from (define_queue.stream, define_queue.remote_app) then
+        if (held.stream, held.remote_app, held.remote_database) is distinct from (define_queue.stream, define_queue.remote_app, define_queue.remote_database) then
             if held.pruned_through > held.receipts_pruned_through
                or exists (select from jobs.job j where j.queue = held.name and (not held.retired or j.state <> 'done'))
                or exists (select from jobs.outbox o where o.queue = held.name)
@@ -95,7 +95,8 @@ begin
             end if;
         end if;
         update jobs.queue q set stream = define_queue.stream, retention = coalesce(define_queue.retention, q.retention), senders = define_queue.senders,
-                                remote_app = define_queue.remote_app, retired = false, last_scheduled_at = held.last_scheduled_at where q.name = held.name;
+                                remote_app = define_queue.remote_app, remote_database = define_queue.remote_database, retired = false,
+                                last_scheduled_at = held.last_scheduled_at where q.name = held.name;
     end if;
     insert into jobs.stream (name, partition_size, max_bytes)
         select define_queue.name, define_queue.partition_size, define_queue.max_bytes where define_queue.stream and define_queue.remote_app is null

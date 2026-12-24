@@ -25,7 +25,7 @@ use crate::project::{Document, cycles};
 use crate::provider::{DnsZone, ExistingBucket};
 use crate::quantities::Duration;
 use crate::reference::{Id, Kind, ProcessReference};
-use crate::route::{Address, Ingress, Route, Target};
+use crate::route::{Address, Ingress, Route, Target, Visibility};
 use crate::schema::Annotation;
 use crate::{hosting, literal, network, route};
 
@@ -130,9 +130,13 @@ impl Environment {
         self.networks.iter().flat_map(move |network| network.subnets.iter().filter(move |subnet| subnet.machines.contains(machine)).map(move |subnet| (network, subnet)))
     }
 
-    pub fn public_ssh_ports<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = NonZero<u16>> + 'environment {
-        let members = self.machines.iter().filter(|machine| network.subnets.iter().any(|subnet| subnet.machines.contains(&machine.id)));
-        members.filter_map(Machine::server_connection).filter(|connection| !connection.private).map(|connection| connection.port)
+    pub fn public_ssh_ports<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = NonZero<u16>> + 'environment { self.public_ssh(network).map(|(_, _, port)| port) }
+
+    pub(crate) fn public_ssh<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = (usize, &'environment Machine, NonZero<u16>)> {
+        self.machines.iter().enumerate().filter(|(_, machine)| network.contains(&machine.id)).filter_map(|(index, machine)| {
+            let connection = machine.server_connection()?;
+            (!connection.private).then_some((index, machine, connection.port))
+        })
     }
 
     pub(crate) fn runs(&self, app: &Id<{ Kind::App }>) -> bool { self.apps.as_ref().is_none_or(|runs| runs.contains(app)) }
@@ -176,6 +180,38 @@ impl Environment {
             })
             .transpose()
     }
+
+    #[must_use]
+    pub fn addressed_routes(&self, apps: &[App]) -> (Vec<(Site, AddressedRoute)>, Vec<Refusal>) {
+        let list = Site::from(&self.id).key("routes");
+        let stated = self.routes.iter().enumerate().map(|(index, route)| (list.index(index), route.clone()));
+        let derived = apps.iter().filter(|app| self.runs(&app.id)).filter_map(|app| {
+            let (process, _) = app.processes().filter(|(_, process)| app.serving_port(process).is_some()).exactly_one().ok()?;
+            let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
+            Some((Site::from(Subject::Process(reference.clone())), Route { target: Target::Process(reference), .. }))
+        });
+        let resolve = |(at, route): (Site, Route)| match self.route_address(&route) {
+            Ok(address) => Ok(address.map(|address| (at, AddressedRoute { address, route }))),
+            Err(invalid) => Err(at.refuse(invalid.to_string())),
+        };
+        let (stated, unnamed): (Vec<_>, Vec<_>) = stated.map(resolve).partition_result();
+        let (derived, unaddressed): (Vec<_>, Vec<_>) = derived.map(resolve).partition_result();
+        let stated = stated.into_iter().flatten().collect_vec();
+        let hosts = stated.iter().map(|(_, route)| &route.address.fqdn).collect::<BTreeSet<_>>();
+        let derived = derived.into_iter().flatten().filter(|(_, route)| !hosts.contains(&route.address.fqdn)).collect_vec();
+        let same = repeated(derived.iter().map(|(at, route)| (&route.address.fqdn, at.clone())), |host| format!("`{host}` is the derived address of more than one app. State a route for each"));
+        (iter::chain(stated, derived).collect(), iter::chain(unnamed, unaddressed).chain(same).collect())
+    }
+
+    pub fn public_ingress<'route>(&self, routes: impl IntoIterator<Item = &'route AddressedRoute>) -> Option<&Ingress> {
+        self.ingress.as_ref().filter(|_| routes.into_iter().any(|entry| entry.route.visibility == Visibility::Public && entry.route.edge.is_none()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressedRoute {
+    pub address: Address,
+    pub route: Route,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
@@ -395,7 +431,7 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
         .chain(machine_faults)
         .chain(check_jumps(&machines, environment))
         .chain(environment.machine_assets.check(root, environment))
-        .chain(network::check(root, environment))
+        .chain(network::check(root, environment, &document.apps))
         .chain(hosting::check(root, environment, &document.apps, declared))
         .chain(listed(&overrides, environment.settings.iter().map(|row| &row.app)))
         .chain(environment.settings.iter().enumerate().flat_map(|(index, row)| check_override(environment, declared, &overrides.index(index), row)))
@@ -411,7 +447,7 @@ fn check_override(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App
     let refused = found.into_iter().flat_map(|stated| values.keys().map(move |key| (stated, key))).filter_map(|(stated, key)| {
         let reason = match stated.settings.get(key) {
             Some(Setting::Plain(_)) => return None,
-            Some(Setting::Secret) => format!("`{key}` is a secret, never written in code"),
+            Some(Setting::Secret {}) => format!("`{key}` is a secret, never written in code"),
             None => format!("`{app}` has no setting `{key}`"),
         };
         Some(at.key("values").key(key).refuse(reason))

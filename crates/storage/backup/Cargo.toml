@@ -14,6 +14,10 @@ test = false
 doctest = false
 bench = false
 
+[[test]]
+name = "backup"
+path = "../../../tests/crates/storage/backup/main.rs"
+
 [dependencies]
 aws-sdk-s3.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
@@ -27,6 +31,17 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 uuid = { workspace = true, features = ["serde", "std"] }
 zirbana-object-storage = { workspace = true, features = ["transfers"] }
+
+[dev-dependencies]
+derive_more = { workspace = true, features = ["debug"] }
+hmac-sha256.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+rstest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt"] }
 
 [lints]
 workspace = true

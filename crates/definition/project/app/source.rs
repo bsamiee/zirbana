@@ -168,7 +168,7 @@ pub struct Package {
     #[schemars(description = "Build environment variables mapped to plain app settings by setting key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>", transform = Annotation::Key { field: "settings", tag: None })]
+    #[schemars(with = "BTreeMap<String, String>")]
     pub env: BTreeMap<VariableName, Key>,
 }
 
@@ -191,7 +191,7 @@ pub struct Dotnet {
     #[schemars(description = "Build environment variables mapped to plain app settings by setting key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>", transform = Annotation::Key { field: "settings", tag: None })]
+    #[schemars(with = "BTreeMap<String, String>")]
     pub env: BTreeMap<VariableName, Key>,
 }
 
@@ -217,7 +217,7 @@ pub struct Crate {
     #[schemars(description = "Build environment variables mapped to plain app settings by setting key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>", transform = Annotation::Key { field: "settings", tag: None })]
+    #[schemars(with = "BTreeMap<String, String>")]
     pub env: BTreeMap<VariableName, Key>,
 }
 

@@ -1,6 +1,7 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
+use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
 use futures::TryStreamExt;
 use hmac_sha256::Hash;
 use oci_spec::image::Digest;
@@ -11,15 +12,17 @@ use zirbana::machine::Capacity;
 use zirbana::names::Name;
 use zirbana::project::{Document, Version};
 use zirbana::reference::ProcessReference;
+use zirbana_docker::Project;
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_placement::postgres::POOLER;
 use zirbana_state::environment::{Snapshot, StateBasis, digest};
 use zirbana_state::journal::{NativeReceipt, OperationOutcome, OperationTarget};
 
 use super::{Deployment, Proposal, Review, environment, observe};
 use crate::application::container::process_name;
 use crate::host::{Host, Run, processors};
-use crate::inventory::ssh::Docker;
-use crate::ownership::project;
+use crate::inventory::ssh::{Docker, current};
+use crate::ownership::{project, unit};
 use crate::record::Deployed;
 use crate::report::{Plan, Schema};
 use crate::rollout::Applied;
@@ -48,6 +51,7 @@ struct Machine {
     engine: String,
     containers: BTreeMap<String, String>,
     services: BTreeMap<Name, Service>,
+    units: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -91,16 +95,28 @@ impl Executable {
         {
             return Ok(None);
         }
+        let project = project(&plan.backend, &plan.environment);
         let machines = inventory
             .machines
             .iter()
             .map(|(name, machine)| {
                 let observation = machine.host.as_ref()?;
                 let Docker::Available { id: Some(engine), .. } = &observation.docker else { return None };
-                let containers = observation.containers.as_ref()?.iter().filter(|(_, container)| container.application).map(|(unit, container)| (unit.clone(), container.id.clone())).collect();
+                let observed = observation.containers.as_ref()?;
+                let units = machine
+                    .services
+                    .keys()
+                    .flat_map(|id| [None, Some(POOLER)].map(|role| unit(&project, id, role).ok()))
+                    .map(|candidate| {
+                        let unit = candidate?;
+                        let id = observed.get(&unit).map(|held| held.id.clone());
+                        Some((unit, id))
+                    })
+                    .collect::<Option<_>>()?;
+                let containers = observed.iter().filter(|(_, container)| container.application).map(|(unit, container)| (unit.clone(), container.id.clone())).collect();
                 let services = machine.services.iter().map(|(id, service)| (id.clone(), Service { image: service.image.clone(), volume: service.volume.clone(), created: service.created })).collect();
                 let key = deployment.machines.get(name)?.host_key().to_openssh().ok()?;
-                Some((name.clone(), Machine { host: key, engine: engine.clone(), containers, services }))
+                Some((name.clone(), Machine { host: key, engine: engine.clone(), containers, services, units }))
             })
             .collect::<Option<BTreeMap<_, _>>>();
         let Some(machines) = machines else { return Ok(None) };
@@ -158,6 +174,18 @@ impl Executable {
         self.machines.get(machine).is_some_and(|held| Some(held.engine.as_str()) == identity).ok_or_else(|| self.stale(format_args!("the Docker engine on {machine} changed")))
     }
 
+    pub(crate) fn running_services(&self, machine: &Name, project: &Project, containers: &[ContainerSummary]) -> Result<BTreeMap<String, String>, DeploymentError> {
+        let expected = &self.machines.get(machine).ok_or_else(|| self.stale(format_args!("machine {machine} is missing")))?.units;
+        let running = current(project, containers)
+            .filter(|(name, held)| expected.contains_key(name.as_ref()) && held.state == Some(ContainerSummaryStateEnum::RUNNING))
+            .filter_map(|(name, held)| Some((name.into_owned(), held.id.clone()?)))
+            .collect::<BTreeMap<_, _>>();
+        if let Some(name) = expected.keys().find(|name| !running.contains_key(*name)) {
+            return Err(self.stale(format_args!("{name} on {machine} is missing or stopped")));
+        }
+        Ok(running)
+    }
+
     pub(super) fn compare(&self, plan: &Plan, state: &Snapshot<Deployed>) -> Result<Digest, DeploymentError> {
         let current = plan.executable.as_deref().ok_or_else(|| self.stale("the observed deployment cannot be saved"))?;
         let identity = digest(self)?;
@@ -193,13 +221,31 @@ impl Executable {
                     return Err(self.stale(format_args!("the image or data volume of {id} on {name} changed")));
                 }
             }
+            let observed = plan
+                .inventory()
+                .and_then(|inventory| inventory.machines.get(name)?.host.as_ref()?.containers.as_ref())
+                .ok_or_else(|| self.stale(format_args!("containers on {name} are unobserved")))?;
+            if !resuming && reviewed.units != live.units {
+                return Err(self.stale(format_args!("the service containers on {name} changed")));
+            }
+            if resuming && state.pending().is_none() {
+                let require_running = |unit: &str| observed.get(unit).is_some_and(|container| container.running).ok_or_else(|| self.stale(format_args!("{unit} on {name} is missing or stopped")));
+                for (unit, observed_id) in &live.units {
+                    require_running(unit)?;
+                    if state.contents.service_containers.get(unit) != observed_id.as_ref() {
+                        return Err(self.stale(format_args!("{unit} on {name} was replaced")));
+                    }
+                }
+                for unit in live.containers.keys() {
+                    require_running(unit)?;
+                }
+            }
             let mut expected = reviewed.containers.clone();
             if let Some(release) = state.releases().next().filter(|_| resuming) {
                 let operations = || state.journal().for_revision(release.revision);
                 if operations().any(|(operation, entry)| matches!(&operation.target, OperationTarget::Machine(id) if id.name() == name) && entry.outcome() == Some(&OperationOutcome::Applied)) {
                     expected.clear();
                 }
-                let containers = plan.inventory().and_then(|inventory| inventory.machines.get(name)?.host.as_ref()?.containers.as_ref());
                 for (operation, entry) in operations() {
                     let OperationTarget::Process { machine, app, process, replica } = &operation.target else { continue };
                     if machine.name() != name {
@@ -208,7 +254,7 @@ impl Executable {
                     let unit = process_name(&project, app.name(), process, *replica);
                     let deployed = match entry.receipts().last() {
                         Some(NativeReceipt::Process { id, .. }) => Some(id),
-                        None => containers.and_then(|held| held.get(&unit)).filter(|held| held.release == Some(release.revision.id)).map(|held| &held.id),
+                        None => observed.get(&unit).filter(|held| held.release == Some(release.revision.id)).map(|held| &held.id),
                         _ => None,
                     };
                     if let Some(id) = deployed {

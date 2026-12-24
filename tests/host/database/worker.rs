@@ -24,7 +24,7 @@ use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
 use zirbana_jobs::postgres::OutboxRelay;
-use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema, StreamStorage};
+use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::{
     CancellationReason, DeadLetter, DeadLetterCause, ErrorCode, HandlerResponse, InitialPosition, JobsError, NewJob, Outcome, Poll, PositiveDuration, Postgres, Replay, ScheduleError, Shutdown,
     Worker, WorkerConfig, WorkerEvent,
@@ -111,7 +111,11 @@ impl Served {
             let location = QueueLocation::Local { retention, senders: senders.iter().map(|&sender| sender.to_owned()).collect() };
             QueueDefinition { name: name.to_owned(), stream, location }
         });
-        let remote = remote.iter().map(|&(name, app, stream)| QueueDefinition { name: name.to_owned(), stream, location: QueueLocation::Remote { app: app.to_owned(), senders: Vec::new() } });
+        let remote = remote.iter().map(|&(name, app, stream)| QueueDefinition {
+            name: name.to_owned(),
+            stream,
+            location: QueueLocation::Remote { destination: RemoteQueue { app: app.to_owned(), database: None }, senders: Vec::new() },
+        });
         for queue in local.chain(remote) {
             schema.define(&pool, &queue).await?;
         }

@@ -8,6 +8,7 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use petgraph::algo::toposort;
 use petgraph::graph::DiGraph;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -32,7 +33,7 @@ use crate::remote::server::located;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 struct Host {
     identity: Identity,
     owner: Option<Uuid>,
@@ -154,9 +155,12 @@ impl<'definition> AssetWork<'definition> {
     fn intent(&self, action: OperationAction) -> Result<Value, DeploymentError> {
         let identity = (self.location(), &self.placement, self.asset.scope(), self.asset.dependency(), self.native_id());
         Ok(match (action, self.asset) {
-            (OperationAction::Create, Asset::Address(address)) if let AddressSource::Allocate { family } = &address.source => serde_json::to_value((identity, family)),
-            (OperationAction::Attach | OperationAction::Detach, Asset::Disk(disk)) => serde_json::to_value((identity, &disk.attachment)),
-            (OperationAction::Assign | OperationAction::Detach, Asset::Address(address)) => serde_json::to_value((identity, &address.attachment)),
+            (OperationAction::Create, Asset::Disk(disk)) => serde_json::to_value((identity, disk.source.size(), &self.source)),
+            (OperationAction::Capture, Asset::Snapshot(_)) => serde_json::to_value((identity, &self.source)),
+            (OperationAction::Capture, Asset::Image(_)) if let Provider::Images(_, machine) = &self.provider => serde_json::to_value((identity, machine)),
+            (OperationAction::Create, Asset::Address(address)) if let AddressSource::Allocate { family } = &address.source => serde_json::to_value((identity, family, &self.holder)),
+            (OperationAction::Attach | OperationAction::Detach, Asset::Disk(disk)) => serde_json::to_value((identity, &disk.attachment, &self.holder)),
+            (OperationAction::Assign | OperationAction::Detach, Asset::Address(address)) => serde_json::to_value((identity, &address.attachment, &self.holder)),
             (OperationAction::Grow, Asset::Disk(disk)) => serde_json::to_value((identity, disk.source.size())),
             _ => serde_json::to_value(identity),
         }?)

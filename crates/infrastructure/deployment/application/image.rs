@@ -23,7 +23,7 @@ use crate::DeploymentError;
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
-use crate::plan::pulls;
+use crate::plan::resolve_images;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -93,10 +93,11 @@ pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'
         .locate_all(apps)
         .await
         .map_err(|errors| DeploymentError::Resources(errors.into_nonempty_iter().map(|(name, error)| (name, rewrite_error(error, &view_root, &canonical_root))).collect()))?;
+    let rendered = Box::pin(crate::configuration::render(host, &view_root, located, bound)).await?;
     drop(view);
-    let generated = located.iter().map(|(app, file)| {
-        let path = file.path.to_str().ok_or_else(|| io::Error::new(ErrorKind::InvalidFilename, file.path.display().to_string()))?;
-        Ok((app.id.clone(), (path.to_owned(), file.render(app))))
+    let generated = rendered.into_iter().map(|(app, file, text)| {
+        let path = file.into_os_string().into_string().map_err(|value| io::Error::new(ErrorKind::InvalidFilename, value.display().to_string()))?;
+        Ok((app.id.clone(), (path, text)))
     });
     Ok(BuildInput { working, generated: generated.collect::<io::Result<_>>()?, evaluator: evaluator(home) })
 }
@@ -164,7 +165,7 @@ pub(crate) async fn image(
             let reference = source.reference();
             let image = match planned {
                 Some(images) => images.get(reference).cloned(),
-                None => pulls([reference], host.auth_config.as_ref(), bound).await?.remove(reference),
+                None => resolve_images((docker, platform), [reference], host.auth_config.as_ref(), bound).await?.remove(reference),
             };
             return Ok(docker.acquire(&image.ok_or_else(|| missing(reference.to_string()))?, Some(platform)).await?.into());
         }

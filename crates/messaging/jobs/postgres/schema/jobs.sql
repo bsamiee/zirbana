@@ -81,6 +81,7 @@ begin
         perform jobs.enqueue_outbox(made, send.name, send.message, send.headers, send.key, null, send.delay);
         return made;
     end if;
+    perform send.message::jsonb;
     if named.stream then
         insert into jobs.stream_buffer (id, stream, key, payload, headers, sent_at) values (made, send.name, send.key, send.message, send.headers, clock_timestamp()) on conflict do nothing;
         perform jobs.notify_relay(null);

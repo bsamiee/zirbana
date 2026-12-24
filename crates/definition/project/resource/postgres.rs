@@ -39,6 +39,11 @@ pub struct Postgres {
     #[schemars(schema_with = "folder_or_structure")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structure: Option<Structure>,
+    #[schemars(description = "Folder of named SQL statements relative to the Node or Python app. Generation describes them in an isolated PostgreSQL database.")]
+    #[schemars(with = "Option<String>")]
+    #[serde_as(deserialize_as = "Option<TryFromInto<PathBuf>>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queries: Option<Folder> = None,
     #[schemars(description = "Limits for this database's use of its PostgreSQL server.")]
     #[serde(default, skip_serializing_if = "super::is_default")]
     pub limits: Limits = Limits { .. },

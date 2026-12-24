@@ -78,7 +78,7 @@ zirbana-docker = { workspace = true, features = ["opentelemetry"] }
 zirbana-edge = { workspace = true, features = ["cloudflare"] }
 zirbana.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache", "downloads"] }
-zirbana-configuration.workspace = true
+zirbana-configuration = { workspace = true, features = ["postgres"] }
 zirbana-build.workspace = true
 zirbana-machine = { workspace = true, features = ["opentelemetry"] }
 zirbana-monitoring = { workspace = true, features = ["opentelemetry", "storage"] }
@@ -104,6 +104,7 @@ zirbana-virtual-networks = { workspace = true, features = ["aws", "azure", "digi
 zirbana-compute = { workspace = true, features = ["aws", "azure", "digitalocean", "google", "hostinger", "incus"] }
 
 [dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
 proptest.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rstest.workspace = true

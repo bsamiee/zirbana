@@ -2,7 +2,7 @@ use core::fmt;
 use core::net::IpAddr;
 use std::collections::BTreeSet;
 
-use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NS, PTR, SRV, SVCB};
+use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NS, PTR, SRV, SVCB, TXT};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ pub(crate) mod fields;
 #[cfg(any(feature = "aws", feature = "google"))]
 pub(crate) mod native;
 pub(crate) mod presentation;
+mod storage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,6 +38,7 @@ impl Ttl {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RecordKey {
+    #[serde(serialize_with = "storage::name")]
     pub name: Name,
     pub kind: RecordType,
 }
@@ -50,6 +52,7 @@ pub struct RecordSet {
     key: RecordKey,
     ttl: Ttl,
     proxied: bool,
+    #[serde(serialize_with = "storage::values")]
     values: BTreeSet<RData>,
 }
 
@@ -60,7 +63,7 @@ impl<'de> Deserialize<'de> for RecordSet {
             key: RecordKey,
             ttl: Ttl,
             proxied: bool,
-            values: BTreeSet<RData>,
+            values: Vec<RData>,
         }
 
         let Fields { key, ttl, proxied, values } = Fields::deserialize(decoder)?;
@@ -83,16 +86,20 @@ impl RecordSet {
 
     pub fn new(name: Name, ttl: Ttl, values: impl IntoIterator<Item = RData>) -> Result<Self, DnsError> {
         let name = rooted(name)?;
-        let values = values.into_iter().map(absolute_data).collect::<Result<BTreeSet<_>, _>>()?;
-        let kind = values.first().ok_or_else(|| DnsError::refused(&name, "a record set needs a value"))?.record_type();
+        let mut values = values.into_iter().peekable();
+        let kind = values.peek().ok_or_else(|| DnsError::refused(&name, "a record set needs a value"))?.record_type();
         let key = RecordKey { name, kind };
-        values.iter().all(|value| value.record_type() == kind).ok_or_else(|| DnsError::refused(&key, "its values conflict"))?;
-        match kind {
-            RecordType::CNAME if values.len() != 1 => Err(DnsError::refused(&key, "its values conflict")),
-            RecordType::TXT if values.iter().any(|value| matches!(value, RData::TXT(chars) if chars.txt_data.is_empty())) => Err(DnsError::unsupported(&key)),
-            kind if is_supported(kind) => Ok(()),
-            _ => Err(DnsError::unsupported(&key)),
-        }?;
+        is_supported(kind).ok_or_else(|| DnsError::unsupported(&key))?;
+        let conflict = || DnsError::refused(&key, "its values conflict");
+        let member = |value: RData| match value {
+            value if value.record_type() != kind => Err(conflict()),
+            RData::Unknown { .. } | RData::Update0(_) => Err(DnsError::unsupported(&key)),
+            RData::TXT(text) if text.txt_data.is_empty() => Err(DnsError::unsupported(&key)),
+            RData::TXT(text) => TXT::try_new(text.txt_data.into_iter()).map(RData::TXT).map_err(DnsError::protocol("decode DNS TXT data")),
+            value => absolute_data(value),
+        };
+        let values = values.map(member).collect::<Result<BTreeSet<_>, _>>()?;
+        (kind != RecordType::CNAME || values.len() == 1).ok_or_else(conflict)?;
         Ok(Self { key, ttl, proxied: false, values })
     }
 

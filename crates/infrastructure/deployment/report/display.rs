@@ -34,7 +34,7 @@ impl fmt::Display for Plan {
         self.instances.iter().try_for_each(|service| service.fmt(f))?;
         self.containers.iter().try_for_each(|unit| write!(f, "container {unit}"))?;
         self.daemons.iter().try_for_each(|unit| write!(f, "daemon {unit}"))?;
-        if let Scope::Named { scheduling, routes, images, inventory, basis, source_tree, schemas, ingress, private_paths, backup, backup_policy } = &self.scope {
+        if let Scope::Named { scheduling, routes, images, inventory, basis, source_tree, schemas, ingress, private_paths, backup, backup_policy, backup_coverage } = &self.scope {
             writeln!(f, "Scheduling {scheduling}")?;
             if let Some(basis) = basis {
                 writeln!(f, "State revision {basis}")?;
@@ -79,11 +79,27 @@ impl fmt::Display for Plan {
                 }
                 writeln!(f)?;
             }
-            match (backup, backup_policy) {
-                (Some(bucket), Some(policy)) => writeln!(f, "Backups to {} every {}, retain {}", bucket.name(), policy.every, policy.keep)?,
-                (Some(bucket), None) => writeln!(f, "Backups to {}", bucket.name())?,
-                (None, Some(policy)) => writeln!(f, "Backup policy every {}, retain {} (no bucket)", policy.every, policy.keep)?,
-                (None, None) => {}
+            if let Some(bucket) = backup {
+                writeln!(f, "PostgreSQL archive bucket {}", bucket.name())?;
+            }
+            match (backup_policy, backup, self.backup_unavailable()) {
+                (Some(_), None, _) => writeln!(f, "Scheduled backups require an archive bucket")?,
+                (Some(policy), Some(_), false) => writeln!(f, "Archive each covered database every {}, retain {} per database", policy.every, policy.keep)?,
+                _ => {}
+            }
+            if let Some(coverage) = backup_coverage {
+                if coverage.databases.is_empty() {
+                    match backup_policy {
+                        Some(_) => writeln!(f, "Scheduled backups require a host-managed PostgreSQL database")?,
+                        None => writeln!(f, "No host-managed PostgreSQL databases to archive")?,
+                    }
+                }
+                for database in &coverage.databases {
+                    writeln!(f, "  Archive {database}")?;
+                }
+                for share in &coverage.excluded {
+                    writeln!(f, "  Outside archive coverage, {share}")?;
+                }
             }
             for Route { name, to, visibility, timeout, edge } in routes {
                 write!(f, "{visibility} route {name} to {to}")?;

@@ -16,7 +16,7 @@ use crate::schema::{Field, SchemaNode, SchemaType};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const LANGUAGE: Language = Language { header: "# --- [DECLARATIONS] --------------------------------------------------------------------\n\n", modules };
+pub(crate) const LANGUAGE: Language = Language { header: "# --- [DECLARATIONS] ---------------------------------------------------------------------\n\n", modules };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -130,7 +130,7 @@ fn value(scope: &Scope<'_, '_>, positional: &[Argument<'_, '_>], options: &[Argu
     }
 
     match &scope.built.made {
-        Made::Word(word) => quote!($(value_import(scope.module, "written"))($(quoted(*word)))),
+        Made::Word(word) => quote!($(quoted(*word))),
         Made::Record { tag, fields } => {
             let declarations = scope.built.declarations().collect::<Vec<_>>();
             let grouped = (!declarations.is_empty()).then(|| {
@@ -429,11 +429,19 @@ fn typed(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_>>, n
     annotation(read, module, owner, node, referred, name, true)
 }
 
+fn is_text<'read, 'description>(read: &'read Bindings<'description>, mut node: &'read SchemaNode<'description>) -> bool {
+    let mut read_shapes = BTreeSet::new();
+    while let SchemaType::Named { name, .. } = node.shape {
+        let Some((_, shape)) = read.shapes.get(name).filter(|_| !read.identities.contains_key(name) && read_shapes.insert(name)) else { return false };
+        node = shape;
+    }
+    node.shape == SchemaType::String
+}
+
 fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_>>, node: &SchemaNode<'_>, referred: bool, name: &str, role: bool) -> python::Tokens {
     let inner = |item, referring, suffix| typed(read, module, owner, item, referring, &format!("{name}{suffix}"));
     let row = |reference: &str| quote!($(value_import(module, "Row"))[$(named(module, read.home(reference), reference.to_owned()))]);
-    let passed = role.then(|| read.valued(node)).flatten();
-    match (&node.shape, passed) {
+    match &node.shape {
         _ if role
             && referred
             && let Some(builders) = read.uncalled(node) =>
@@ -441,7 +449,7 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
             let callable = python::import("collections.abc", "Callable");
             quote!($(for uncalled in builders join ($[' ']|$[' ']) => $(&callable)[..., $(returned(read, module, uncalled.builder))]))
         }
-        (shape, _)
+        shape
             if !matches!(shape, SchemaType::Map(_))
                 && role
                 && let Some(builder) = read.keyed_builder(node) =>
@@ -449,13 +457,13 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
             let narrowed = returned(read, module, builder);
             quote!($(annotation(read, module, owner, node, false, name, false)) | $narrowed)
         }
-        (SchemaType::Map(_), _)
+        SchemaType::Map(_)
             if role
                 && !referred
                 && let Some(Annotation::Attach { reference, .. }) = node.role =>
             quote!($(python::import("collections.abc", "Mapping"))[str, $(row(reference))]),
-        (SchemaType::Map(item), passed) => {
-            let extra = role.then(|| read.keyed_builder(node)).flatten().map(|builder| returned(read, module, builder)).or_else(|| passed.map(|value| inner(value, false, "Value")));
+        SchemaType::Map(item) => {
+            let extra = role.then(|| read.keyed_builder(node)).flatten().map(|builder| returned(read, module, builder));
             let values = iter::chain((extra.is_none() || !referred).then(|| inner(item, false, "Value")), extra);
             let projected = referred.then(|| read.projected_map(node)).into_iter().flatten().filter_map(|reference| {
                 let parent = read.attached.get(reference)?.parent;
@@ -463,23 +471,26 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
             });
             quote!($(python::import("collections.abc", "Mapping"))[str, $(for value in values join ($[' ']|$[' ']) => $value)$(for arm in projected => $[' ']| $arm)])
         }
-        (_, Some(passed)) => {
-            let narrowed = inner(passed, false, "");
-            if referred { narrowed } else { quote!($(annotation(read, module, owner, node, false, name, false)) | $narrowed) }
+        SchemaType::Null => quote!(None),
+        SchemaType::String => quote!(str),
+        SchemaType::Integer => quote!(int),
+        SchemaType::Number => quote!(float),
+        SchemaType::Boolean => quote!(bool),
+        SchemaType::Word(word) => literal([*word]),
+        SchemaType::List { item, .. } => {
+            let annotation = inner(item, referred, "Item");
+            if is_text(read, item) {
+                quote!($(python::import("collections.abc", "MutableSequence"))[$(&annotation)] | tuple[$annotation, ...])
+            } else {
+                quote!($(python::import("collections.abc", "Sequence"))[$annotation])
+            }
         }
-        (SchemaType::Null, None) => quote!(None),
-        (SchemaType::String, None) => quote!(str),
-        (SchemaType::Integer, None) => quote!(int),
-        (SchemaType::Number, None) => quote!(float),
-        (SchemaType::Boolean, None) => quote!(bool),
-        (SchemaType::Word(word), None) => literal([*word]),
-        (SchemaType::List { item, .. }, None) => quote!($(python::import("collections.abc", "Sequence"))[$(inner(item, referred, "Item"))]),
-        (SchemaType::Record(_), None) => named(module, owner, name.to_owned()),
-        (SchemaType::Union(members), None) => {
+        SchemaType::Record(_) => named(module, owner, name.to_owned()),
+        SchemaType::Union(members) => {
             let said = members
                 .iter()
                 .map(|member| match &member.shape {
-                    SchemaType::Word(word) if (!referred || read.uncalled(member).is_none()) && read.valued(member).is_none() && read.keyed_builder(member).is_none() => Some(*word),
+                    SchemaType::Word(word) if (!referred || read.uncalled(member).is_none()) && read.keyed_builder(member).is_none() => Some(*word),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -491,7 +502,7 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
             });
             quote!($(for member in printed join ($[' ']|$[' ']) => $member))
         }
-        (SchemaType::Named { name: shape, required }, None) => match (read.attached.get(*shape), read.identities.get(*shape)) {
+        SchemaType::Named { name: shape, required } => match (read.attached.get(*shape), read.identities.get(*shape)) {
             (Some(attach), _) if referred => quote!($(row(shape)) | $(named(module, read.home(attach.parent), attach.parent.to_owned()))),
             (_, Some(kind)) if referred => named(module, read.home(kind.shape), kind.shape.to_owned()),
             (_, Some(kind)) => named(module, read.home(kind.shape), identity(kind.word)),

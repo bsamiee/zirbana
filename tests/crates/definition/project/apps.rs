@@ -115,9 +115,8 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
     "apps[0].resources.jobs.receive.queue",
     "missing field `name`"
 )]
-#[case::setting_of_no_default(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":"setting"}"#, "apps[0].settings.logLevel.setting", "invalid type: unit variant")]
-#[case::setting_value_holding_a_nul(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":{"setting":"in\u0000fo"}}"#, "apps[0].settings.logLevel.setting", "`in\0fo` is not text")]
-#[case::secret_holding_a_value(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":{"secret":null}}"#, "apps[0].settings.logLevel.secret", "invalid type: map")]
+#[case::setting_value_holding_a_nul(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":"in\u0000fo"}"#, "apps[0].settings.logLevel", "`in\0fo` is not text")]
+#[case::secret_holding_a_value(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":{"secret":{"value":"visible"}}}"#, "apps[0].settings.logLevel.secret.value", "unknown field `value`")]
 #[case::process_entry_word_holding_a_nul(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"entry":["serve","a\u0000b"]}}"#, "apps[0].processes.web.entry[1]", "`a\0b` is not text")]
 #[case::process_keep_of_a_start(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"keep":{"start":"manual"}}}"#, "apps[0].processes.web.keep.start", "unknown field `start`")]
 #[case::process_keep_as_a_list(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"keep":[null,{}]}}"#, "apps[0].processes.web.keep", "invalid type: sequence")]
@@ -183,11 +182,11 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), DocumentE
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","STRIPE_KEY":"stripeKey","SOURCE":"eventsApp"}}},
          "resources":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{"from":"cache"}},"cache":"cache","jobs":"queue",
                   "imports":{"queue":{"database":"warehouse"}},"uploads":{"queue":{"name":"uploads","retention":"3d","from":"db"}}},
-         "settings":{"db":{"setting":"main"},"eventsApp":{"setting":"3d"},"Cache":{"setting":"on"},"stripeKey":"secret"},
+         "settings":{"db":"main","eventsApp":"3d","Cache":"on","stripeKey":{"secret":{}}},
          "processes":{"seed":{"once":{"seed":{"database":"cache"}},"keep":{"ready":"notify"}}}},
         {"id":"app:resize","source":{"files":{"folder":"dist","from":{"node":{"folder":"./apps/resize","env":{"SOURCE_DATE_EPOCH":"epoch"}}}}},
          "resources":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}},"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}}},
-         "settings":{"epoch":{"setting":"0"}}},
+         "settings":{"epoch":"0"}},
         {"id":"app:tiler","source":{"rust":{"folder":"./apps/tiler"}},
          "resources":{"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}},"orders":{"queue":{"name":"orders"}}}}
     ]"#,
@@ -220,14 +219,14 @@ fn work_declarations_keep_each_publishing_and_receiving_database() -> Result<(),
         {"id":"app:pg-admin","source":{"files":{"folder":"./apps/pg-admin"}}},
         {"id":"app:pooled","source":{"node":{"folder":"./apps/pooled","env":{"API_URL":"apiUrl","source":"apiUrl","SOURCE_DATE":"apiUrl"}}},
          "resources":{"db":{"postgres":{}},"events":{"stream":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"7d"}}}},"thumbs":{"queue":{"name":"thumbs","retention":"7d"}}},
-         "settings":{"dbPool":{"setting":"8"},"uploadsUrl":{"setting":"<url>"},"apiUrl":{"setting":"<url>"}}},
+         "settings":{"dbPool":"8","uploadsUrl":"<url>","apiUrl":"<url>"}},
         {"id":"app:resize","source":{"dotnet":{"project":"./apps/resize/Resize.csproj","env":{"API_URL":"apiUrl"}}},
          "resources":{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"queue":{"name":"uploads","from":"warehouse"}},
                   "events":{"stream":{"from":"warehouse"}},"history":{"stream":{}},
                   "thumbs":{"receive":{"queue":{"queue":{"name":"thumbs","retention":"168h"}},"database":"ledger"}},"imports":{"queue":{"database":"warehouse"}}},
-         "settings":{"dbUrl":{"setting":"<url>"},"db":{"setting":"main"},"apiUrl":{"setting":""}}},
+         "settings":{"dbUrl":"<url>","db":"main","apiUrl":""}},
         {"id":"app:docs","source":{"files":{"folder":"dist","from":{"python":{"folder":"./apps/docs","env":{"API_URL":"apiUrl"}}}}},
-         "resources":{"events":{"stream":{}},"outbox":{"queue":{"name":"uploads"}},"thumbs":{"queue":{"name":"thumbs","retention":"P7D"}}},"settings":{"apiUrl":{"setting":"<url>"}}}
+         "resources":{"events":{"stream":{}},"outbox":{"queue":{"name":"uploads"}},"thumbs":{"queue":{"name":"thumbs","retention":"P7D"}}},"settings":{"apiUrl":"<url>"}}
     ]"#;
     let document = decode(&document(apps))?;
     let assigned = document

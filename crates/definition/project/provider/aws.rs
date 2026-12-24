@@ -41,7 +41,7 @@ pub struct Launch {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "AwsRds", description = "Amazon RDS for PostgreSQL in an AWS region, available for planning.")]
+#[schemars(rename = "AwsRds", description = "Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable.")]
 pub struct Rds {
     #[schemars(description = "The AWS region.")]
     pub region: String,

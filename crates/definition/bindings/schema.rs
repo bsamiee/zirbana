@@ -78,6 +78,7 @@ impl<'description> TryFrom<Keywords<'description>> for SchemaNode<'description> 
             (_, Some(properties), ..) => SchemaType::Record(properties.into_iter().map(|(name, node)| (name, Field::new(required.contains(name), node))).collect()),
             (_, _, Some(variants), _) => SchemaType::union(variants),
             (_, _, _, Some(item)) => SchemaType::List { item, non_empty: min_items > 0 },
+            _ if matches!(types.as_slice(), [Json::Object]) && patterns.is_none() && matches!(additional, Some(Additional::Allowed(false))) => SchemaType::Record(BTreeMap::new()),
             _ => match (word, words, patterns.into_iter().flat_map(BTreeMap::into_values).next().map(Box::new).or(additional.and_then(Additional::each)), types.as_slice()) {
                 (Some(word), ..) => SchemaType::Word(word),
                 (_, Some(words), ..) => SchemaType::Union(words.into_iter().map(SchemaType::Word).map(Self::bare).collect()),
@@ -221,14 +222,14 @@ struct Forbidden<'description> {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Additional<'description> {
-    Closed(#[expect(dead_code, reason = "Closed records state no value shape")] bool),
+    Allowed(bool),
     Each(#[serde(borrow)] Box<SchemaNode<'description>>),
 }
 
 impl<'description> Additional<'description> {
     fn each(self) -> Option<Box<SchemaNode<'description>>> {
         match self {
-            Self::Closed(_) => None,
+            Self::Allowed(_) => None,
             Self::Each(item) => Some(item),
         }
     }

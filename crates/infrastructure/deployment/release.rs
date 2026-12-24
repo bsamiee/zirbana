@@ -58,7 +58,7 @@ impl<'definition> Release<'definition> {
         let secrets = assigned(document, runs)
             .flat_map(|app| {
                 app.settings.iter().filter_map(|(key, setting)| match setting {
-                    Setting::Secret => {
+                    Setting::Secret {} => {
                         let key = app_variable(&app.id, key);
                         let value = names.get(key.as_ref()).map(ExposeSecret::expose_secret);
                         Some((key, value))

@@ -14,6 +14,7 @@ pub mod pgbouncer;
 pub mod roles;
 pub mod schema;
 pub mod server;
+pub mod statements;
 pub mod statistics;
 pub mod template_databases;
 pub mod tools;

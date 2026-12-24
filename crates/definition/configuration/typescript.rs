@@ -12,6 +12,9 @@ use zirbana::resource::connection::{Connection, Encoding};
 
 use crate::variables::{RESOURCES_HEADING, Variables, fixture, form, formatted, record, unread};
 
+#[cfg(feature = "postgres")]
+pub(crate) mod queries;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Field {
@@ -82,7 +85,7 @@ fn json_type(value: &Value) -> js::Tokens {
     }
 }
 
-pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool) -> String {
+pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool, queries: Option<js::Tokens>) -> String {
     let browser = matches!(app.source, Source::Files(_));
     let environment = quote!(Readonly<Record<string, string | undefined>>);
     let resources = variables
@@ -143,6 +146,7 @@ pub(crate) fn render(app: &App, variables: &Variables<'_>, typed: bool) -> Strin
     let values = quote!(values$(if typed { : $(&environment) })$(if !browser { $[' ']= process.env }));
     let tokens: js::Tokens = quote! {
         $(format!("// {RESOURCES_HEADING}"))
+        $(if let Some(statements) = queries => $['\n']$statements)
         $(if typed && !browser && has_values => $['\n']declare const process: { readonly env: $(&environment) };)
         $(if hidden =>
             $['\n']

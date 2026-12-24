@@ -136,6 +136,11 @@ pub struct Ingress {
     pub certificates: Option<Acme>,
 }
 
+impl Ingress {
+    pub const HTTP_PORT: u16 = 80;
+    pub const HTTPS_PORT: u16 = 443;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Annotation::Builder { name: "acme", module: "zirbana", positional: vec!["email"] })]

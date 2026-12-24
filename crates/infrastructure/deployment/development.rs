@@ -38,6 +38,7 @@ use crate::{DeploymentError, Exchange};
 pub mod cleanup;
 pub mod fixtures;
 pub mod guest;
+pub mod queries;
 pub mod sessions;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -167,7 +168,7 @@ pub(crate) async fn started(
         .collect::<Result<_, zirbana_placement::PlanError>>()?;
     OptionFuture::from(daemons.as_ref().map(|daemons| supervisor.apply(daemons, bound))).await.transpose()?;
     if let Some((docker, ..)) = &runtime {
-        work.retain(docker, &record, bound).await?;
+        work.retain(docker, &record, bound, |_| true).await?;
     }
     let work = work.start(&record)?;
     let launched = OptionFuture::from(

@@ -2,6 +2,7 @@ use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
+use bollard::models::ContainerSummary;
 use futures::future::join_all;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
@@ -212,17 +213,18 @@ async fn reconciled(
     Ok(join_all(launching).await.into_iter().flatten().partition_result())
 }
 
-pub(crate) async fn promote(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> {
+pub(crate) async fn promote(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<Vec<ContainerSummary>, DeploymentError> {
     let handovers = stream::iter(launched.iter().filter(|launch| launch.continuous())).map(async |launch| docker.archive_handover(project, &launch.name).await);
     let failures = handovers.buffer_unordered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await;
     NEVec::try_from_vec(failures.into_iter().flatten().collect()).map_or(Ok(()), |failures: NEVec<DockerError>| Err(DeploymentError::from(failures)))?;
     retire(docker, project, launched, true, bound).await
 }
 
-async fn retire(docker: &Docker, project: &Project, launched: &[Launch], retain: bool, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+async fn retire(docker: &Docker, project: &Project, launched: &[Launch], retain: bool, bound: NonZero<usize>) -> Result<Vec<ContainerSummary>, DeploymentError> {
     let wanted = launched.iter().filter(|launch| launch.continuous()).map(|launch| launch.name.as_str()).collect::<BTreeSet<_>>();
     let owner = project.labels();
-    let obsolete = docker.project_containers(project).await?.into_iter().filter(|held| {
+    let containers = docker.project_containers(project).await?;
+    let obsolete = containers.iter().filter(|held| {
         let labels = held.labels.as_ref();
         labelled(labels, WorkloadLabel::Application).is_some()
             && has_same_owner(labels, Some(&owner))
@@ -231,20 +233,20 @@ async fn retire(docker: &Docker, project: &Project, launched: &[Launch], retain:
     });
     let removed = stream::iter(obsolete)
         .map(async |held| {
-            let id = held.id.ok_or_else(|| DockerError::Missing { subject: project.to_string() })?;
+            let id = held.id.as_ref().ok_or_else(|| DockerError::Missing { subject: project.to_string() })?;
             if retain {
                 let name = labelled(held.labels.as_ref(), zirbana_docker::Label::Name).ok_or_else(|| DockerError::Missing { subject: id.clone() })?;
                 docker.archive_handover(project, name).await?;
-                Ok::<_, NEVec<DockerError>>(docker.retain(project, &id).await?)
+                Ok::<_, NEVec<DockerError>>(docker.retain(project, id).await?)
             } else {
-                Ok(docker.stop_and_remove(&id).await?)
+                Ok(docker.stop_and_remove(id).await?)
             }
         })
         .buffer_unordered(bound.get())
         .filter_map(async |result| result.err())
         .collect::<Vec<_>>()
         .await;
-    NEVec::try_from_vec(removed.into_iter().flatten().collect()).map_or(Ok(()), |failures: NEVec<DockerError>| Err(failures.into()))
+    NEVec::try_from_vec(removed.into_iter().flatten().collect()).map_or(Ok(containers), |failures: NEVec<DockerError>| Err(failures.into()))
 }
 
 pub(crate) fn fingerprint(value: &impl serde::Serialize) -> Result<String, DeploymentError> { Ok(hex::encode(hmac_sha256::Hash::hash(&serde_jcs::to_vec(value)?))) }

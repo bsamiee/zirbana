@@ -60,7 +60,7 @@ fn systemd_keeps_the_declared_limits_readiness_and_stop_behavior() -> Result<(),
     let sync = jobs.get("sync").copied().ok_or(Failure::Missing("the sync daemon"))?;
     let net = jobs.get("net").copied().ok_or(Failure::Missing("the net daemon"))?;
     assert_eq!(sync.scope, Scope::System);
-    assert_eq!(sync.command.program, "/opt/sync/sync".parse()?);
+    assert_eq!(sync.command.program, "sync".parse()?);
     assert_eq!(sync.command.arguments, ["--watch"]);
     assert_eq!(sync.binary, Binary::File("./bin/sync".to_owned()));
     assert_eq!(sync.cwd, Some("/srv/sync".parse()?));

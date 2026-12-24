@@ -259,7 +259,7 @@ impl Connectivity {
                 let bindings = resolver
                     .connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &BTreeMap::new())
                     .map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(crate::DriverError::from).collect()))?;
-                let secret = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret));
+                let secret = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {}));
                 let settings = secret.filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_variable(&app.id, key).as_ref())?.clone())));
                 Ok(bindings.into_iter().chain(settings).collect())
             });

@@ -250,7 +250,8 @@ async fn deploy(
                 Box::pin(crate::storage::prepare(named, &accounts, plan.assets(), revision, claim, (bound, rollout.deadline))).await?;
                 let networks = &inventory.connectivity;
                 let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
-                let (attachments, peerings) = topology.prepare(networks, &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) }, bound).await?;
+                let (attachments, peerings) =
+                    topology.prepare(networks, named.public_ingress(&placement.routes), &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) }, bound).await?;
                 failures.extend(Box::pin(server::provision(rollout, plan, &attachments, &mut machines, claim)).await?);
                 let provisioning = &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) };
                 if let Err(error) = Box::pin(topology.reconcile_routes(networks, &attachments, &machines, provisioning)).await {
@@ -359,7 +360,8 @@ async fn deploy(
             }
         }
     }
-    let record = &claim.state().contents.record;
+    let deployed = &claim.state().contents;
+    let record = &deployed.record;
     let secrets = rollout.secrets;
     let root = &rollout.host.root;
     let finished = stream::iter(staged)
@@ -372,7 +374,7 @@ async fn deploy(
                     crate::application::ready_bridge(&outcome.docker, project).await?;
                 }
                 if let Some((resolved, installed)) = entry {
-                    workers.retain(&outcome.docker, record, bound).await?;
+                    workers.retain(&outcome.docker, record, bound, |instance| deployed.volumes.get(instance) == Some(id.name())).await?;
                     let mover = match installed.as_deref() {
                         Some(version) => workers.daemon(id, record, version)?,
                         None => None,
@@ -574,6 +576,7 @@ async fn deploy(
             }
         }
     }
+    let mut service_containers = BTreeMap::new();
     if failures.is_empty() {
         let published = if approved.is_some() {
             Ok(())
@@ -602,12 +605,16 @@ async fn deploy(
                         if let Some(reviewed) = approved {
                             reviewed.require_machine(id.name(), Some(&native))?;
                         }
-                        crate::application::promote(&outcome.docker, project, &report.processes, bound).await?;
-                        if approved.is_none() {
-                            let kept = targets.get(id.name()).into_iter().flat_map(|resident| resident.containers.iter().map(|container| &container.id)).collect();
-                            container_scope(id.name()).completed(&outcome.docker, project, &kept).await?;
-                        }
-                        Ok::<_, DeploymentError>(native)
+                        let active = crate::application::promote(&outcome.docker, project, &report.processes, bound).await?;
+                        let running = match approved {
+                            Some(reviewed) => reviewed.running_services(id.name(), project, &active)?,
+                            None => {
+                                let kept = targets.get(id.name()).into_iter().flat_map(|resident| resident.containers.iter().map(|container| &container.id)).collect();
+                                container_scope(id.name()).completed(&outcome.docker, project, &kept).await?;
+                                BTreeMap::new()
+                            }
+                        };
+                        Ok::<_, DeploymentError>((native, running))
                     }
                     .await;
                     (id, result)
@@ -618,7 +625,10 @@ async fn deploy(
                 let mut completed = Vec::new();
                 for (id, result) in promoted {
                     match result {
-                        Ok(native) => completed.push((id, native)),
+                        Ok((native, running)) => {
+                            service_containers.extend(running);
+                            completed.push((id, native));
+                        }
                         Err(error) => failed(id.name(), error, &mut failures)?,
                     }
                 }
@@ -642,7 +652,12 @@ async fn deploy(
         }
     }
     if failures.is_empty() {
-        claim.update(|state| state.commit_release(&operation, guard, Timestamp::now())).await?;
+        claim
+            .update(|state| {
+                state.contents.service_containers = service_containers;
+                state.commit_release(&operation, guard, Timestamp::now())
+            })
+            .await?;
     }
     failures.sort_by(|(left, _), (right, _)| left.cmp(right));
     Ok((release.identity, ready, failures))

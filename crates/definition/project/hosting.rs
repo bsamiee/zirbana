@@ -113,13 +113,13 @@ pub enum HostedService {
     #[schemars(transform = builder(&[]))]
     DigitaloceanPostgres(digitalocean::Postgres),
     #[serde(rename = "aws.objectStorage")]
-    #[schemars(description = "Amazon S3 for app object storage in an AWS region.", transform = builder(&[]))]
+    #[schemars(description = "Amazon S3 for app object storage. Provisioning is unavailable.", transform = builder(&[]))]
     AwsObjectStorage(ObjectStorage),
     #[serde(rename = "digitalocean.spaces")]
-    #[schemars(description = "DigitalOcean Spaces for app object storage in a DigitalOcean region.", transform = builder(&[]))]
+    #[schemars(description = "DigitalOcean Spaces for app object storage. Provisioning is unavailable.", transform = builder(&[]))]
     DigitaloceanSpaces(ObjectStorage),
     #[serde(rename = "cloudflare.r2")]
-    #[schemars(description = "Cloudflare R2 for app object storage.", transform = builder(&[]))]
+    #[schemars(description = "Cloudflare R2 for app object storage. Provisioning is unavailable.", transform = builder(&[]))]
     CloudflareR2,
     #[serde(rename = "doppler.project")]
     #[schemars(description = "A Doppler project named for the backend with one config per environment.", transform = builder(&[]))]

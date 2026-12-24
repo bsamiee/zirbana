@@ -1,4 +1,4 @@
-# --- [DECLARATIONS] --------------------------------------------------------------------
+# --- [DECLARATIONS] ---------------------------------------------------------------------
 
 from types import EllipsisType
 from typing import Literal, TypedDict, overload
@@ -14,7 +14,7 @@ EdgeCloudflareTunnel = TypedDict("EdgeCloudflareTunnel", {"cloudflare.tunnel": _
 
 @overload
 def r2() -> Literal["cloudflare.r2"]:
-    """Cloudflare R2 for app object storage."""
+    """Cloudflare R2 for app object storage. Provisioning is unavailable."""
 @overload
 def r2(bucket: str, /, *, credential: str | None | EllipsisType = ...) -> zirbana.BucketCloudflareR2:
     ...

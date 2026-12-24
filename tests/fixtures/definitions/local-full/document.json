@@ -22,7 +22,7 @@
         "daemons": [
             {
                 "id": "daemon:sync",
-                "command": ["/opt/sync/sync", "--watch"],
+                "command": ["sync", "--watch"],
                 "binary": { "file": "./bin/sync" },
                 "scope": "system",
                 "env": { "LOG": "warn" },

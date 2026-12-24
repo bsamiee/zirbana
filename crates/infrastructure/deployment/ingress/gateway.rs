@@ -9,7 +9,7 @@ use bollard::models::{
 use jiff::Timestamp;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Id, Kind};
-use zirbana::route::Acme;
+use zirbana::route::{Acme, Ingress};
 use zirbana_docker::images::ImageReference;
 use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
@@ -49,8 +49,8 @@ impl Entry {
         match self {
             Self::Private => 8081,
             Self::Edge => 8082,
-            Self::Public => 80,
-            Self::Tls => 443,
+            Self::Public => Ingress::HTTP_PORT,
+            Self::Tls => Ingress::HTTPS_PORT,
         }
     }
 }

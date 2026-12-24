@@ -65,7 +65,8 @@ pub(crate) trait InitSystem: Sync {
     async fn resume(&self, manager: &ServiceManager, id: &ServiceId, paths: &BTreeSet<PathBuf>, active: bool) -> Result<(), ServiceError>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
 pub enum Manager {
     #[display("launchd")]
     Launchd,

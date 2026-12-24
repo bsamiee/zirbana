@@ -1,5 +1,5 @@
-use zirbana_jobs::postgres::schema::{Definition, Schema};
-use zirbana_postgres::schema::comparison::{SchemaObjects, is_current, reconcile};
+use zirbana_jobs::postgres::schema::Schema;
+use zirbana_postgres::schema::comparison::{is_current, reconcile};
 
 use super::worker::{Failed, leased, on, stored};
 
@@ -9,8 +9,8 @@ use super::worker::{Failed, leased, on, stored};
 async fn a_declared_schema_repairs_drift_without_reissuing_jobs_or_deliveries() -> Result<(), Failed> {
     on("comparison", async |server| {
         stored(server, "schema", async |pool| {
-            let Definition { name, objects, indexes, routines, rows } = Schema::default().definition();
-            let declared = SchemaObjects { name: &name, objects: &objects, indexes: &indexes, routines: &routines, rows: &rows, .. };
+            let definition = Schema::default().definition();
+            let declared = definition.schema_objects();
             let mut connection = pool.acquire().await?;
             reconcile(&mut connection, &declared).await?;
             sqlx::query(r#"SELECT jobs.send('uploads', '{"n":3}')"#).execute(pool).await?;

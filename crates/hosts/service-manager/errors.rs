@@ -49,6 +49,8 @@ pub enum ServiceError {
     NotReady { service: String, within: Duration, source: Box<CheckError> },
     #[error("{manager} answered exit {exit} and no status of `{service}`: {output}")]
     Status { manager: Manager, service: String, exit: u32, output: String },
+    #[error("`{service}` is not a name `{prefix}` owns. Follow the prefix with a lowercase letter, then lowercase letters, digits or hyphens")]
+    Unowned { service: String, prefix: String },
     #[error("other files override {service}: {}", .paths.iter().map(|path| path.display()).format(", "))]
     Overridden { service: ServiceId, paths: NEVec<PathBuf> },
     #[error("these services start after each other: {}", .services.iter().format(", "))]

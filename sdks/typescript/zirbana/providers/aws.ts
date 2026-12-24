@@ -1,4 +1,4 @@
-// --- [DECLARATIONS] -------------------------------------------------------------------
+// --- [DECLARATIONS] --------------------------------------------------------------------
 
 import {named, written} from "#/values";
 
@@ -9,19 +9,21 @@ function s3(bucket: string, options: Omit<import("#/definition").AwsS3, "bucket"
     return written({ "aws.s3": { ...options, bucket: bucket } });
 }
 
+/** An EC2 instance type in an AWS region. */
 function ec2(options: import("#/definition").AwsEc2): {
     readonly "aws.ec2": import("#/definition").AwsEc2;
 } {
     return written({ "aws.ec2": { ...options } });
 }
 
+/** Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable. */
 function rds(options: import("#/definition").AwsRds): {
     readonly "aws.rds": import("#/definition").AwsRds;
 } {
     return written({ "aws.rds": { ...options } });
 }
 
-/** Amazon S3 for app object storage in an AWS region. */
+/** Amazon S3 for app object storage. Provisioning is unavailable. */
 function objectStorage(options: import("#/definition").ObjectStorage): {
     readonly "aws.objectStorage": import("#/definition").ObjectStorage;
 } {
@@ -41,7 +43,11 @@ function vpc(region: string, options: {
     return written({ "aws.vpc": { ...options, region: region } });
 }
 
-/** @param user The SSH login provided by the selected AMI. */
+/**
+ * Provision an EC2 instance in the selected subnet from the specified AMI.
+ *
+ * @param user The SSH login provided by the selected AMI.
+ */
 function instance(ami: string, user: import("#/definition").UserName, options: Omit<import("#/definition").AwsLaunch, "ami" | "user"> = {}): {
     readonly "aws.instance": import("#/definition").AwsLaunch;
 } {

@@ -1,4 +1,4 @@
-// --- [DECLARATIONS] -------------------------------------------------------------------
+// --- [DECLARATIONS] --------------------------------------------------------------------
 
 import {named, written} from "#/values";
 
@@ -8,7 +8,7 @@ export type Edge = {
 
 type R2Options = Omit<import("#/definition").AccountBucket, "bucket">;
 
-/** Cloudflare R2 for app object storage. */
+/** Cloudflare R2 for app object storage. Provisioning is unavailable. */
 function r2(): "cloudflare.r2";
 /**
  * Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials.

@@ -38,7 +38,7 @@ use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSI
 use crate::host::{Engine, processors};
 use crate::machines::bootstrap::{current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of, service_prefix};
-use crate::ownership::{NAMESPACE, home_identity};
+use crate::ownership::{CheckoutDocker, CheckoutError, NAMESPACE, home_identity};
 use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -157,7 +157,7 @@ async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Proj
     let home = EngineHome::User(folder);
     let path = home.path(Location::CheckoutLock { project: &project.name });
     let locking = task::spawn_blocking(move || Lock::try_acquire(&path, Access::Exclusive)).await.map_err(|failure| DriverError::from(io::Error::from(failure)))?;
-    let Some(_holding) = locking.map_err(DriverError::from)? else { return Ok(()) };
+    let Some(holding) = locking.map_err(DriverError::from)? else { return Ok(()) };
     let root = match fs_err::tokio::read(home.path(Location::CheckoutFolder { project: &project.name })).await {
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(()),
         read => PathBuf::from(OsString::from_vec(read.map_err(DriverError::from)?)),
@@ -172,18 +172,48 @@ async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Proj
         services.apply(&services.plan(&prefix, &[], &services.observe(&prefix, &[], bound).await?)?, bound).await
     };
     removed.await.map_err(drivers)?;
-    let Some(docker) = docker else { return Ok(()) };
-    let observed = docker.observe_project(project, bound).await.map_err(drivers)?;
-    let plan = zirbana_docker::projects::plan::Plan::new(project, &[], &[], &observed).map_err(DriverError::from)?;
-    docker.apply_plan(project, plan, Vec::new(), &BTreeSet::new(), bound).await.map_err(drivers)?;
-    match observed.volumes.as_slice() {
-        [] => fs_err::tokio::remove_dir_all(records).await.map_err(|failure| DriverError::from(failure).into()),
-        volumes => {
-            let volumes = volumes.iter().format_with(" ", |volume, write| write(&volume.name)).to_string();
-            tracing::warn!(folder = %root.display(), volumes, "the checkout is gone and its volumes remain until `docker volume rm` removes them");
+    let owner = CheckoutDocker::read(records).await.map_err(DriverError::from)?;
+    if matches!(owner, CheckoutDocker::Empty) {
+        return forget_checkout(records, holding).await;
+    }
+    let Some(docker) = docker else { return owner.require(&root, None).map_err(|failure| DriverError::from(failure).into()) };
+    let incomplete = |source| DriverError::from(CheckoutError::Cleanup { root: root.clone(), source: Box::new(source) });
+    let native = docker.api().info().await.map_err(|source| incomplete(DriverError::from(source).into()))?;
+    owner.require(&root, native.id.as_deref()).map_err(DriverError::from)?;
+    let inspection = async {
+        let observed = docker.observe_project(project, bound).await?;
+        let plan = zirbana_docker::projects::plan::Plan::new(project, &[], &[], &observed).map_err(DriverError::from)?;
+        docker.apply_plan(project, plan, Vec::new(), &BTreeSet::new(), bound).await?;
+        Ok::<_, DeploymentError>(observed)
+    };
+    let observed = inspection.await.map_err(incomplete)?;
+    if !observed.volumes.is_empty() {
+        let volumes = observed.volumes.iter().format_with(" ", |volume, write| write(&volume.name)).to_string();
+        tracing::warn!(folder = %root.display(), volumes, "the checkout is gone and its volumes remain until `docker volume rm` removes them");
+    }
+    if !observed.volumes_complete {
+        return Err(DriverError::from(CheckoutError::Volumes { root, records: records.to_owned() }).into());
+    }
+    match (owner, observed.volumes.as_slice()) {
+        (CheckoutDocker::Bound { legacy: false, .. }, []) => forget_checkout(records, holding).await,
+        (CheckoutDocker::Legacy | CheckoutDocker::Bound { legacy: true, .. }, []) => {
+            tracing::warn!(folder = %root.display(), records = %records.display(), "legacy checkout records remain. Recover data from its original Docker daemon before discarding the records");
             Ok(())
         }
+        (_, [_, ..]) | (CheckoutDocker::Empty, []) => Ok(()),
     }
+}
+
+async fn forget_checkout(records: &Path, holding: Lock) -> Result<(), NEVec<DriverError>> {
+    let directory = records.to_owned();
+    task::spawn_blocking(move || {
+        let _holding = holding;
+        fs_err::remove_dir_all(directory)
+    })
+    .await
+    .map_err(io::Error::from)
+    .and_then(core::convert::identity)
+    .map_err(|source| DriverError::from(source).into())
 }
 
 fn drivers<E>(failures: NEVec<E>) -> NEVec<DriverError>

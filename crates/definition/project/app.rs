@@ -5,12 +5,14 @@ use std::path::{Component, PathBuf};
 
 use itertools::Itertools;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_with::{MapPreventDuplicates, serde_as};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Error, IntoDeserializer, MapAccess};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
 
 use crate::app::process::{HttpPath, IMPLIED, Once, Process};
-use crate::app::source::{Files, SOURCE, SOURCE_DATE_EPOCH, Source};
-use crate::decoding::Text;
+use crate::app::source::{Base, Files, SOURCE, SOURCE_DATE_EPOCH, Source};
+use crate::decoding::{ExternallyTagged, Tagged, Text};
 use crate::environment::Environment;
 use crate::errors::{Refusal, Site, Subject, grouped, listed, repeated};
 use crate::names::{Key, Name, VariableName};
@@ -102,26 +104,62 @@ impl App {
     pub fn connections(&self) -> impl ExactSizeIterator<Item = (&Key, Connection<'_>)> { self.resources.iter().map(move |(key, request)| (key, Connection::new(key, request, &self.source))) }
 
     #[must_use]
+    pub fn fixture(&self, postgres: &Postgres) -> Postgres { Postgres { structure: self.structure(postgres), queries: None, ..postgres.clone() } }
+
+    #[must_use]
     pub fn structure(&self, postgres: &Postgres) -> Option<Structure> {
         let structure = postgres.structure.clone()?;
         Some(Structure { folder: self.source.folder().map_or_else(|| structure.folder.clone(), |root| root.join(&structure.folder)), ..structure })
     }
 
-    pub fn exposed_settings(&self) -> impl Iterator<Item = (&Key, &Setting)> { self.settings.iter().filter(|(_, setting)| !matches!((&self.source, setting), (Source::Files(_), Setting::Secret))) }
+    pub fn exposed_settings(&self) -> impl Iterator<Item = (&Key, &Setting)> { self.settings.iter().filter(|(_, setting)| !matches!((&self.source, setting), (Source::Files(_), Setting::Secret {}))) }
 }
 
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[schemars(description = "Application setting supplied as a plain value or retrieved from the secret store.")]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Setting {
-    #[schemars(description = "Plain default value that an environment can override.")]
-    #[serde(rename = "setting")]
-    #[schemars(transform = Annotation::Builder { name: "setting", module: "zirbana", positional: vec!["setting"] })]
-    Plain(#[serde_as(deserialize_as = "Text")] String),
     #[schemars(description = "Value resolved from the environment's secret store.")]
     #[schemars(transform = Annotation::Builder { name: "secret", module: "zirbana", positional: vec![] })]
-    Secret,
+    #[expect(clippy::empty_enum_variants_with_brackets, reason = "A unit variant serializes to the plain setting value \"secret\".")]
+    Secret {},
+    #[schemars(description = "Plain default value that an environment can override.")]
+    #[serde(untagged)]
+    Plain(String),
+}
+
+struct Secret;
+
+impl<'de> Tagged<'de> for Secret {
+    const EXPECTED: &'static str = "an empty object for a secret reference";
+
+    fn entries<A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        match map.next_key::<String>()? {
+            Some(field) => Err(A::Error::unknown_field(&field, &[])),
+            None => Ok(Self),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Setting {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { ExternallyTagged::<Self>::deserialize_as(deserializer) }
+}
+
+impl<'de> Tagged<'de> for Setting {
+    const EXPECTED: &'static str = "a plain string or a secret reference";
+
+    fn word<E: Error>(word: &str) -> Result<Self, E> { Text::deserialize_as(word.into_deserializer()).map(Self::Plain) }
+
+    fn entries<A: MapAccess<'de>>(map: A) -> Result<Self, A::Error> {
+        #[serde_as]
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reference {
+            #[serde_as(deserialize_as = "ExternallyTagged<Secret>")]
+            secret: Secret,
+        }
+        Reference::deserialize(MapAccessDeserializer::new(map)).map(|Reference { secret: Secret }| Self::Secret {})
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -158,7 +196,9 @@ pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
             let ready = process.keep.ready.as_ref().map(|_| at.keys(&["keep", "ready"]).refuse("a task is ready when it exits"));
             [unseeded, port, ready].into_iter().flatten()
         });
-        let callbacks = app.resources.iter().filter_map(|(key, request)| match request {
+        let requests = app.resources.iter().filter_map(|(key, request)| match request {
+            Request::Postgres(Postgres { queries: Some(_), .. }) if !matches!(&app.source, Source::Base(Base::Node(_) | Base::Python(_))) =>
+                Some(request_at(key).keys(&["postgres", "queries"]).refuse("named SQL queries require a Node or Python application")),
             Request::Identity(identity) if identity.callback.as_ref().is_some_and(HttpPath::has_query) =>
                 Some(request_at(key).keys(&["identity", "callback"]).refuse("a callback path holds no query string")),
             _ => None,
@@ -166,9 +206,9 @@ pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
         let unpublished = app
             .settings
             .iter()
-            .filter(|(_, value)| matches!((&app.source, value), (Source::Files(_), Setting::Secret)))
+            .filter(|(_, value)| matches!((&app.source, value), (Source::Files(_), Setting::Secret {})))
             .map(|(key, _)| setting(key).refuse("a file server only publishes public settings"));
-        variables.into_iter().chain(keys).chain(check_build_variables(&root, app)).chain(databases).chain(tasks).chain(callbacks).chain(unpublished).collect_vec()
+        variables.into_iter().chain(keys).chain(check_build_variables(&root, app)).chain(databases).chain(tasks).chain(requests).chain(unpublished).collect_vec()
     });
     listed(&Site::from(Subject::Backend).key("apps"), apps.iter().map(|app| &app.id)).into_iter().chain(within).chain(sharing(declarations, &Subject::Backend)).chain(folders).collect()
 }
@@ -186,7 +226,7 @@ fn check_build_variables<'app>(root: &Site, app: &'app App) -> impl Iterator<Ite
             let owned = [SOURCE, SOURCE_DATE_EPOCH].contains(&name.as_ref()).then_some("the engine sets this variable in every build".to_owned());
             let unread = match app.settings.get(setting) {
                 None => Some(format!("`{}` has no setting `{setting}`", app.id)),
-                Some(Setting::Secret) => Some(format!("`{setting}` is a secret, never written into a build")),
+                Some(Setting::Secret {}) => Some(format!("`{setting}` is a secret, never written into a build")),
                 Some(Setting::Plain(_)) => None,
             };
             let at = env.key(name);

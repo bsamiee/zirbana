@@ -290,6 +290,8 @@ insta = { version = "1.49.0", default-features = false, features = ["glob", "jso
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 rstest = { version = "0.29.1", default-features = false }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
 tiny_http = { version = "0.12.0", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
 

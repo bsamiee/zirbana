@@ -285,7 +285,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     let document = decode(
         r#"{"schema":"<version>","backend":"tools","apps":[
         {"id":"app:web","source":{"node":{"folder":"./web"}},
-         "resources":{"db":{"postgres":{}},"messages":{"queue":{"name":"inbox"}}},"settings":{"private":"secret","banner":{"setting":"value withheld"}},
+         "resources":{"db":{"postgres":{}},"messages":{"queue":{"name":"inbox"}}},"settings":{"private":{"secret":{}},"banner":"value withheld"},
          "processes":{"web":{"port":4000,"keep":{"ready":{"http":"/ready"}}}}},
         {"id":"app:jobs","source":{"python":{"folder":"./jobs"}},"resources":{"db":{"postgres":{}},"messages":{"receive":{"queue":{"queue":{"name":"inbox"}}}}}}
     ]}"#,
@@ -377,7 +377,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         r#"{{"schema":"<version>","backend":"studio","hosted":["doppler.project","cloudflare.r2"],
         "apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},
             "resources":{{"db":{{"postgres":{{"extensions":[{{"name":"vector","version":"0.8.7"}}],"settings":{{"statement_timeout":"2s","jit":false}}}}}},"files":{{"bucket":{{}}}}}},
-            "settings":{{"banner":{{"setting":"base banner"}}}},
+            "settings":{{"banner":"base banner"}},
             "processes":{{"web":{{"port":3000,"memory":"512MiB","cpus":2}},"work":{{"entry":["node","dist/work.js","--queue","mail jobs"],"once":true,"gpus":1}}}}}}],
         "environments":[{{"id":"environment:production","label":"prod","zone":{{"cloudflare.zone":{{"id":"zone:example.com"}}}},"hosted":["cloudflare.r2"],
             "settings":[{{"app":"app:portfolio","values":{{"banner":"environment banner"}}}}],

@@ -180,7 +180,7 @@ impl<'definition, P> Bindings<'definition, P> {
     }
 
     #[must_use]
-    pub fn work_database(&self, owner: &Owner) -> Option<&'definition Share> { self.homes.get(owner).map(|&(_, share)| share) }
+    pub fn work_database(&self, owner: &Owner) -> Option<(&'definition Instance<P>, &'definition Share)> { self.homes.get(owner).copied() }
 
     #[must_use]
     pub fn transfer_counts(&self) -> BTreeMap<&'definition Owner, usize> {
@@ -230,7 +230,7 @@ impl<'definition, P> Bindings<'definition, P> {
                         .map_err(|refused| PlanError::Refused(NEVec::new(refused)))?
                         .flatten()
                         .map(|key| Owner::App { app: app.id.clone(), key: key.clone() });
-                    let (database, role) = match (sends, sender.as_ref(), self.work_database(&named).map(|share| &share.owner)) {
+                    let (database, role) = match (sends, sender.as_ref(), self.work_database(&named).map(|(_, share)| &share.owner)) {
                         (true, Some(database), Some(_)) => Ok((database, database)),
                         (true, None, Some(home)) => Ok((home, &owner)),
                         (false, _, Some(home)) => Ok((home, home)),

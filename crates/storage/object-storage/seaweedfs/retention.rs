@@ -4,6 +4,7 @@ use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, ObjectVersion, Tag, Tagging};
 
+use crate::buckets::ObjectLock;
 use crate::client::ObjectStorage;
 use crate::errors::{StorageError, has_code, input_error, read_error, write_error};
 
@@ -13,11 +14,27 @@ const RETAINED_DAYS: &str = "object-lock-retained-days";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl ObjectLock {
+    pub(super) fn needs_retention(&self, requested: Option<u32>) -> bool {
+        let mode = self.mode.as_deref().map(ObjectLockRetentionMode::from);
+        match (requested, mode) {
+            (None, Some(ObjectLockRetentionMode::Governance)) => true,
+            (None, _) => false,
+            (Some(days), Some(ObjectLockRetentionMode::Compliance)) => self.days.or_else(|| self.years.map(|years| years.saturating_mul(365))).is_none_or(|minimum| minimum < days),
+            (Some(days), Some(ObjectLockRetentionMode::Governance)) => self.days != Some(days),
+            (Some(_), _) => true,
+        }
+    }
+}
+
 impl ObjectStorage {
     pub(super) async fn set_default_retention(&self, bucket: &str, days: Option<u32>) -> Result<(), StorageError> {
         const OPERATION: &str = "PutObjectLockConfiguration";
-        let days = days.map(i32::try_from).transpose().map_err(input_error(OPERATION, bucket))?;
         let current = self.object_lock(bucket).await?;
+        if !current.needs_retention(days) {
+            return Ok(());
+        }
+        let days = days.map(i32::try_from).transpose().map_err(input_error(OPERATION, bucket))?;
         let mode = current.mode.as_deref().map_or(ObjectLockRetentionMode::Governance, ObjectLockRetentionMode::from);
         if current.enabled {
             self.mark_retention(bucket, None).await?;

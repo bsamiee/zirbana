@@ -1,0 +1,470 @@
+use core::error::Error;
+use core::future::pending;
+use core::net::Ipv4Addr;
+use core::num::NonZero;
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+
+use bollard::models::ContainerSummaryStateEnum::{EXITED, RUNNING};
+use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, EndpointSettings, NetworkingConfig};
+use bollard::query_parameters::CreateContainerOptions;
+use itertools::Itertools;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rstest::rstest;
+use russh::keys::ssh_key::LineEnding;
+use russh::keys::{Algorithm, PrivateKey};
+use secrecy::ExposeSecret;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqlx::{ConnectOptions, PgConnection};
+use sysexits::ExitCode;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::process::Command;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use zirbana::decoding::read;
+use zirbana::names::Name;
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::ownership::{WorkloadLabel, labelled, project, unit};
+use zirbana_deployment::record::Deployed;
+use zirbana_docker::{Docker, Host, Label, Project};
+use zirbana_placement::catalog::{Generated, ServiceEngine};
+use zirbana_placement::postgres::{POOLER, POOLER_PORT, PORT};
+use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot, StateBasis};
+
+use crate::support::cleanup::Cleanup;
+use crate::support::endpoint::{docker_host, local_docker};
+use crate::support::services::{recorded_port, secret};
+use crate::support::{home, unique};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const MACHINE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd
+";
+const ENTRY: [&str; 2] = ["sleep", "infinity"];
+const WITHIN: Duration = Duration::from_mins(2);
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [MACHINE]
+
+struct Machine {
+    writes: UnboundedReceiver<String>,
+    holding: watch::Sender<bool>,
+    port: u16,
+}
+
+impl Machine {
+    async fn start(docker: &Docker, container: &str, folder: &Path, [host, login]: [&PrivateKey; 2]) -> Result<(Self, impl Future<Output = io::Result<()>> + use<>), Box<dyn Error>> {
+        let engine = match docker.host() {
+            Host::Socket(path) => Ok(path.to_path_buf()),
+            other => Err(format!("the staged machine needs a local Docker socket, found {other:?}")),
+        }?;
+        fs_err::write(folder.join("host_key"), host.to_openssh(LineEnding::LF)?)?;
+        fs_err::write(folder.join("authorized_keys"), login.public_key().to_openssh()?)?;
+        let socket = folder.join("docker.sock");
+        let (api, ssh) = (UnixListener::bind(&socket)?, TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?);
+        native(&["build", "--quiet", "--tag", container, "-"], MACHINE).await?;
+        let keys = format!("--volume={}:/etc/release:ro", folder.display());
+        let relay_socket = format!("--volume={}:/var/run/docker.sock", socket.display());
+        native(&["run", "--detach", "--init", "--network=host", "--name", container, &keys, &relay_socket, container, "sleep", "infinity"], "").await?;
+        let (seen, writes) = unbounded_channel();
+        let (holding, held) = watch::channel(false);
+        let (port, container, endpoint) = (ssh.local_addr()?.port(), container.to_owned(), docker_host()?);
+        let serve = async move {
+            let mut sessions = JoinSet::new();
+            loop {
+                tokio::select! {
+                    incoming = api.accept() => sessions.spawn(relay(incoming?.0, engine.clone(), held.clone(), seen.clone())),
+                    incoming = ssh.accept() => sessions.spawn(login_session(incoming?.0, container.clone(), endpoint.clone())),
+                };
+            }
+        };
+        Ok((Self { writes, holding, port }, serve))
+    }
+
+    async fn application_create(&mut self) -> Result<(), Box<dyn Error>> {
+        while !creates_application(&self.writes.recv().await.ok_or("the machine's Docker relay ended")?) {}
+        Ok(())
+    }
+
+    fn written(&mut self) -> Vec<String> { core::iter::from_fn(|| self.writes.try_recv().ok()).collect() }
+}
+
+fn creates_application(request: &str) -> bool { request.starts_with("POST ") && request.contains("/containers/create?") && request.contains(".app.") }
+
+async fn relay(client: UnixStream, engine: PathBuf, holding: watch::Receiver<bool>, seen: UnboundedSender<String>) -> io::Result<()> {
+    let mut client = BufReader::new(client);
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if client.read_until(b'\n', &mut head).await? == 0 {
+            return Ok(());
+        }
+    }
+    head.truncate(head.len() - 2);
+    let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    let request = String::from_utf8_lossy(head.split(|&byte| byte == b'\r').next().unwrap_or_default()).into_owned();
+    let observes = request.starts_with("GET ") || request.starts_with("HEAD ") || request.contains("/exec");
+    let withheld = *holding.borrow() && creates_application(&request);
+    if !observes {
+        seen.send(request).map_err(io::Error::other)?;
+    }
+    if withheld {
+        return pending().await;
+    }
+    let ending: &[u8] = if text.contains("\r\nupgrade:") { b"\r\n" } else { b"Connection: close\r\n\r\n" };
+    let mut engine = UnixStream::connect(engine).await?;
+    engine.write_all(&[head.as_slice(), ending].concat()).await?;
+    copy_bidirectional(&mut client, &mut engine).await.map(drop)
+}
+
+async fn login_session(mut client: TcpStream, container: String, endpoint: String) -> io::Result<()> {
+    let mut daemon = Command::new("docker")
+        .args(["exec", "--interactive", &container, "/usr/sbin/sshd", "-i", "-h", "/etc/release/host_key"])
+        .args(["-o", "AuthorizedKeysFile=/etc/release/authorized_keys", "-o", "StrictModes=no", "-o", "UsePAM=no"])
+        .env("DOCKER_HOST", endpoint)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let (output, input) = daemon.stdout.take().zip(daemon.stdin.take()).ok_or_else(|| io::Error::other("the SSH daemon opened no streams"))?;
+    copy_bidirectional(&mut client, &mut tokio::io::join(output, input)).await.map(drop)
+}
+
+// --- [TRIAL]
+
+#[derive(Deserialize)]
+struct Report {
+    release: DeploymentIdentity,
+    machines: BTreeMap<String, Value>,
+    failures: Vec<Value>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Workload {
+    id: String,
+    state: ContainerSummaryStateEnum,
+    release: Option<String>,
+    volumes: BTreeSet<String>,
+}
+
+struct Deployment {
+    release: DeploymentIdentity,
+    basis: StateBasis,
+    workloads: BTreeMap<String, Workload>,
+    database: Name,
+    cluster: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Change {
+    Removed,
+    Stopped,
+    Replaced,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Role {
+    Replica(usize),
+    Postgres,
+    Pooler,
+}
+
+struct Trial {
+    docker: Docker,
+    machine: Machine,
+    project: Project,
+    environment: Name,
+    store: ClaimStore,
+    folder: TempDir,
+    author: TempDir,
+    runner: TempDir,
+    key: String,
+}
+
+impl Trial {
+    fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
+
+    fn plan_command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
+        command
+            .env_clear()
+            .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
+            .env("HOME", self.path("home"))
+            .env("DOCKER_HOST", format!("unix://{}", self.path("absent.sock").display()))
+            .env("ZIRBANA_MACHINE_WEB_KEY", &self.key)
+            .current_dir(checkout)
+            .args(arguments)
+            .arg(self.path("release.json"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn review(&self) -> Result<(), Box<dyn Error>> { succeeded(timeout(WITHIN, self.plan_command(&self.author, &["plan", self.environment.as_ref(), "--out"]).output()).await??).map(drop) }
+
+    fn applying(&self, checkout: &TempDir) -> Command { self.plan_command(checkout, &["apply", "--json", "--plan"]) }
+
+    async fn apply(&self, checkout: &TempDir) -> Result<Output, Box<dyn Error>> { Ok(timeout(WITHIN, self.applying(checkout).output()).await??) }
+
+    async fn applied(&self, checkout: &TempDir) -> Result<(Report, Snapshot<Deployed>), Box<dyn Error>> {
+        let report: Report = read(&succeeded(self.apply(checkout).await?)?)?;
+        let state = self.state().await?;
+        assert_eq!((report.failures.as_slice(), state.pending(), state.applied()), ([].as_slice(), None, Some(&report.release)), "apply of {} from {}", self.project, checkout.path().display());
+        Ok((report, state))
+    }
+
+    async fn state(&self) -> Result<Snapshot<Deployed>, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
+
+    fn name(&self, role: Role, database: &Name) -> Result<String, Box<dyn Error>> {
+        Ok(match role {
+            Role::Replica(number) => self.project.container_name(format_args!("app.web.serve.{number}")),
+            Role::Postgres => self.project.container_name(database),
+            Role::Pooler => unit(&self.project, database, Some(POOLER))?,
+        })
+    }
+
+    async fn workloads(&self) -> Result<BTreeMap<String, Workload>, Box<dyn Error>> {
+        self.docker
+            .project_containers(&self.project)
+            .await?
+            .into_iter()
+            .map(|container| {
+                let name = container.names?.into_iter().next()?.trim_start_matches('/').to_owned();
+                let release = labelled(container.labels.as_ref(), WorkloadLabel::Release).map(str::to_owned);
+                let volumes = container.mounts.into_iter().flatten().filter_map(|mount| mount.name).collect();
+                Some((name, Workload { id: container.id?, state: container.state?, release, volumes }))
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| "Docker omitted a container's name, ID or state".into())
+    }
+
+    async fn database(&self, port: NonZero<u16>) -> Result<PgConnection, Box<dyn Error>> {
+        let record = self.state().await?.contents.record;
+        let instance = record.instances.into_values().exactly_one().map_err(|held| format!("{} services recorded for one database", held.len()))?;
+        let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(recorded_port(&instance, port)?.get()).username("postgres");
+        Ok(options.password(secret(&instance, Generated::Password)?.expose_secret()).database("web_db").ssl_mode(PgSslMode::Disable).connect().await?)
+    }
+
+    async fn insert(&self) -> Result<i64, Box<dyn Error>> {
+        let mut database = self.database(PORT).await?;
+        sqlx::query("CREATE TABLE sentinel (project text NOT NULL)").execute(&mut database).await?;
+        Ok(sqlx::query_scalar("INSERT INTO sentinel VALUES ($1) RETURNING (SELECT system_identifier FROM pg_control_system())").bind(&self.project.name).fetch_one(&mut database).await?)
+    }
+
+    async fn pooled_rows(&self) -> Result<Vec<(i64, String)>, Box<dyn Error>> {
+        Ok(sqlx::query_as("SELECT system_identifier, project FROM pg_control_system() CROSS JOIN sentinel").fetch_all(&mut self.database(POOLER_PORT).await?).await?)
+    }
+
+    async fn completed(&mut self) -> Result<Deployment, Box<dyn Error>> {
+        let (applied, state) = self.applied(&self.author).await?;
+        let first = self.machine.written();
+        assert!(first.iter().any(|write| creates_application(write)), "the relay must see the initial creates, got {first:?}");
+        let database = assigned(&state)?;
+        let workloads = self.workloads().await?;
+        let expected = [Role::Replica(1), Role::Replica(2), Role::Postgres, Role::Pooler].into_iter().map(|role| self.name(role, database).map(|name| (name, RUNNING)));
+        assert_eq!(states(&workloads), expected.collect::<Result<_, _>>()?, "initial deployment of {}", self.project);
+        Ok(Deployment { release: applied.release, basis: state.basis()?, workloads, database: database.clone(), cluster: self.insert().await? })
+    }
+
+    async fn recreate(&self, name: &str) -> Result<String, Box<dyn Error>> {
+        let api = self.docker.api();
+        let held = api.inspect_container(name, None).await?;
+        let config = held.config.ok_or("Docker omitted the container's configuration")?;
+        let networks = held.network_settings.and_then(|settings| settings.networks).ok_or("Docker omitted the container's networks")?;
+        let endpoints = networks.into_iter().map(|(network, endpoint)| (network, EndpointSettings { aliases: endpoint.aliases, ..EndpointSettings::default() })).collect();
+        let body = ContainerCreateBody {
+            image: config.image,
+            entrypoint: Some(ENTRY.map(str::to_owned).into()),
+            env: config.env,
+            labels: config.labels,
+            host_config: held.host_config,
+            networking_config: Some(NetworkingConfig { endpoints_config: Some(endpoints) }),
+            ..ContainerCreateBody::default()
+        };
+        self.docker.remove(name).await?;
+        let created = api.create_container(Some(CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() }), body).await?;
+        api.start_container(&created.id, None).await?;
+        Ok(created.id)
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn assigned(state: &Snapshot<Deployed>) -> Result<&Name, Box<dyn Error>> {
+    let (database, machine) = state.contents.volumes.iter().exactly_one().map_err(|held| format!("{} assignments for one volume", held.len()))?;
+    assert_eq!(machine.as_ref(), "web", "machine holding {database}");
+    Ok(database)
+}
+
+fn states(workloads: &BTreeMap<String, Workload>) -> BTreeMap<String, ContainerSummaryStateEnum> { workloads.iter().map(|(name, held)| (name.clone(), held.state)).collect() }
+
+async fn native(arguments: &[&str], input: &str) -> Result<(), Box<dyn Error>> {
+    let mut child = Command::new("docker").args(arguments).env("DOCKER_HOST", docker_host()?).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+    child.stdin.take().ok_or("Docker opened no stdin")?.write_all(input.as_bytes()).await?;
+    succeeded(child.wait_with_output().await?).map(drop)
+}
+
+fn succeeded(output: Output) -> Result<Vec<u8>, Box<dyn Error>> {
+    let Output { status, stdout, stderr } = output;
+    status.success().ok_or_else(|| format!("{status}\n{}\n{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))?;
+    Ok(stdout)
+}
+
+async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    let (docker, folder) = (local_docker().await?, home()?);
+    let (author, runner) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
+    let (backend, environment) = (Name::try_new(unique(case))?, Name::try_new("production")?);
+    let project = project(&backend, &environment);
+    let machine_name = unique("release-machine");
+    let machine_cleanup = Cleanup::named(&docker, vec![machine_name.clone()], Vec::new(), Vec::new(), vec![machine_name.clone()]);
+    let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
+    ["home", "machine"].into_iter().try_for_each(|name| fs_err::create_dir(folder.path().join(name)))?;
+    let [host, login] = [PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?, PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?];
+    let (machine, serve) = Machine::start(&docker, &machine_name, &folder.path().join("machine"), [&host, &login]).await?;
+    let definition = json!({
+        "schema": env!("CARGO_PKG_VERSION"),
+        "backend": backend,
+        "apps": [{
+            "id": "app:web",
+            "source": { "image": { "reference": ServiceEngine::Traefik.image().to_string() } },
+            "resources": { "db": { "postgres": {} } },
+            "processes": { "serve": { "entry": ENTRY } }
+        }],
+        "environments": [{
+            "id": format!("environment:{environment}"),
+            "machines": [{
+                "id": "machine:web",
+                "capacity": { "ssh": { "host": "127.0.0.1", "port": machine.port } },
+                "connection": { "host": { "hostKey": host.public_key().to_openssh()? } }
+            }],
+            "place": [{ "workload": { "app": "app:web", "process": "serve" }, "on": "machine:web", "replicas": 2 }]
+        }]
+    });
+    [&author, &runner].into_iter().try_for_each(|checkout| fs_err::write(checkout.path().join("backend.ts"), format!("export default {definition};\n")))?;
+    let store = ClaimStore::File { store: EngineHome::User(&folder.path().join("home")).path(Location::Directory(Directory::Store)), backend };
+    let key = login.to_openssh(LineEnding::LF)?.to_string();
+    let mut trial = Trial { docker, machine, project, environment, store, folder, author, runner, key };
+    let outcome = tokio::select! {
+        result = async { trial.review().await?; Box::pin(run(&mut trial)).await } => result,
+        ended = serve => ended.map_err(Into::into),
+    };
+    let (project_cleanup, host_cleanup) = tokio::join!(Box::pin(cleanup.closed()), Box::pin(machine_cleanup.closed()));
+    outcome?;
+    Ok(project_cleanup.and(host_cleanup)?)
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [REPLAY]
+
+#[tokio::test]
+async fn a_completed_release_replays_from_another_checkout_without_touching_the_machine() -> Result<(), Box<dyn Error>> {
+    staged("release-replay", async |trial| {
+        let Deployment { release, basis, workloads, cluster, .. } = trial.completed().await?;
+        let (replayed, state) = trial.applied(&trial.runner).await?;
+        assert_eq!((replayed.release, replayed.machines), (release, BTreeMap::new()), "replay of {}", trial.project);
+        assert_eq!((trial.machine.written(), trial.workloads().await?, state.basis()?), (Vec::new(), workloads, basis), "Docker writes, workloads and state on replay");
+        assert_eq!(trial.pooled_rows().await?, [(cluster, trial.project.name.clone())], "original cluster and row through PgBouncer");
+        Ok(())
+    })
+    .await
+}
+
+#[rstest]
+#[case::replica_copied_under_a_new_id(Role::Replica(2), Change::Replaced)]
+#[case::missing_replica(Role::Replica(2), Change::Removed)]
+#[case::stopped_replica(Role::Replica(2), Change::Stopped)]
+#[case::missing_postgres(Role::Postgres, Change::Removed)]
+#[case::stopped_postgres(Role::Postgres, Change::Stopped)]
+#[case::missing_pooler(Role::Pooler, Change::Removed)]
+#[case::stopped_pooler(Role::Pooler, Change::Stopped)]
+#[case::pooler_displaced_by_a_running_namesake(Role::Pooler, Change::Replaced)]
+#[tokio::test]
+async fn a_changed_workload_requires_a_new_review_before_recovery(#[case] role: Role, #[case] change: Change) -> Result<(), Box<dyn Error>> {
+    staged("release-change", async |trial| {
+        let Deployment { basis, mut workloads, database, cluster, .. } = trial.completed().await?;
+        let serving = workloads.keys().cloned().collect::<BTreeSet<_>>();
+        let name = trial.name(role, &database)?;
+        let original = workloads.remove(&name).ok_or_else(|| format!("missing {name} before {change:?}"))?;
+        let changed = match change {
+            Change::Removed => {
+                trial.docker.remove(&original.id).await?;
+                None
+            }
+            Change::Stopped => {
+                trial.docker.stop(&original.id).await?;
+                Some(Workload { state: EXITED, ..original })
+            }
+            Change::Replaced => {
+                let id = trial.recreate(&name).await?;
+                assert_ne!(id, original.id, "replacement of {name}");
+                Some(Workload { id, ..original })
+            }
+        };
+        workloads.extend(changed.map(|held| (name.clone(), held)));
+        assert_eq!(trial.workloads().await?, workloads, "only {name} changed before replay");
+
+        let refused = trial.apply(&trial.runner).await?;
+        assert_eq!(
+            (ExitCode::try_from(refused.status), refused.stdout.len(), trial.machine.written()),
+            (Ok(ExitCode::DataErr), 0, Vec::new()),
+            "{change:?} {name}, {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert_eq!((trial.workloads().await?, trial.state().await?.basis()?), (workloads, basis), "refusal preserved {change:?} {name}, its neighbors and the release");
+
+        trial.review().await?;
+        let (restored, _) = trial.applied(&trial.runner).await?;
+        let running = trial.workloads().await?.into_iter().filter_map(|(unit, held)| (held.state == RUNNING).then_some(unit)).collect::<BTreeSet<_>>();
+        assert_eq!(running, serving, "release {} after {change:?} {name}", restored.release.revision);
+        assert_eq!(trial.pooled_rows().await?, [(cluster, trial.project.name.clone())], "cluster and row through PgBouncer after {change:?} {name}");
+        Ok(())
+    })
+    .await
+}
+
+// --- [INTERRUPTION]
+
+#[tokio::test]
+async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it_created() -> Result<(), Box<dyn Error>> {
+    staged("release-resume", async |trial| {
+        trial.machine.holding.send_replace(true);
+        let mut controller = trial.applying(&trial.author).spawn()?;
+        tokio::select! {
+            created = timeout(WITHIN, trial.machine.application_create()) => created??,
+            ended = controller.wait() => return Err(format!("the controller ended before it created an application: {}", ended?).into()),
+        }
+        let cluster = trial.insert().await?;
+        controller.kill().await?;
+        trial.machine.holding.send_replace(false);
+        let state = trial.state().await?;
+        let pending = state.pending().ok_or("the interrupted release is not pending")?;
+        let database = assigned(&state)?;
+        let services = trial.workloads().await?;
+        let expected = [trial.name(Role::Postgres, database)?, trial.name(Role::Pooler, database)?].map(|name| (name, RUNNING));
+        assert_eq!((state.applied(), states(&services)), (None, BTreeMap::from(expected)), "only PostgreSQL and PgBouncer run before resumption");
+
+        let (resumed, _) = trial.applied(&trial.runner).await?;
+        assert_eq!(&resumed.release, pending, "the same plan completes the pending release");
+        let mut workloads = trial.workloads().await?;
+        let replicas = [trial.name(Role::Replica(1), database)?, trial.name(Role::Replica(2), database)?].map(|name| workloads.remove(&name).map(|held| held.state));
+        assert_eq!((replicas, workloads), ([Some(RUNNING); 2], services), "each replica runs once beside the original services");
+        assert_eq!(trial.pooled_rows().await?, [(cluster, trial.project.name.clone())], "resumption kept the cluster and row through PgBouncer");
+        Ok(())
+    })
+    .await
+}

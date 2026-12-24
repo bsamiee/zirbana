@@ -55,6 +55,8 @@ pub struct StateRecord {
     pub servers: BTreeMap<Name, Allocation>,
     pub hosts: BTreeMap<Name, String>,
     pub volumes: BTreeMap<Name, Name>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_containers: BTreeMap<String, String>,
     pub instances: BTreeMap<Name, Instance>,
     pub journal: Journal,
 }
@@ -73,7 +75,7 @@ impl StateRecord {
         let basis = state.basis()?;
         let journal = state.journal().clone();
         let (pending, applied) = (state.pending().cloned(), state.applied().cloned());
-        let Deployed { servers, hosts, volumes, record, declared: _ } = state.contents;
+        let Deployed { servers, hosts, volumes, service_containers, record, .. } = state.contents;
         let instances = record
             .instances
             .into_iter()
@@ -82,7 +84,7 @@ impl StateRecord {
                 (name, Instance { ports, system_identifier, volume_created_at, ownership })
             })
             .collect();
-        Ok(Self { basis, holder, revisions, pending, applied, servers, hosts, volumes, instances, journal })
+        Ok(Self { basis, holder, revisions, pending, applied, servers, hosts, volumes, service_containers, instances, journal })
     }
 }
 
@@ -105,6 +107,7 @@ impl fmt::Display for Inspection {
         }
         recorded.hosts.keys().try_for_each(|name| writeln!(out, "Machine {name} has a recorded SSH identity"))?;
         recorded.volumes.iter().try_for_each(|(instance, machine)| writeln!(out, "Instance {instance} on {machine}"))?;
+        recorded.service_containers.iter().try_for_each(|(unit, id)| writeln!(out, "Service container {unit} uses {id}"))?;
         for (id, operation) in recorded.journal.iter().sorted_by_key(|(_, operation)| operation.at()) {
             write!(out, "{} {id} · {} · ", operation.at(), operation.request())?;
             match operation.outcome() {

@@ -8,7 +8,6 @@ use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{IdentityCache, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
-use aws_sdk_s3::types::ObjectLockRetentionMode;
 use aws_types::SdkConfig;
 use futures::{StreamExt, future, stream};
 use nonempty_collections::NEVec;
@@ -176,13 +175,7 @@ impl BucketConfiguration {
         let expiration_days = spec.and_then(|wanted| wanted.expiration_days);
         let locked = spec.is_some_and(|wanted| wanted.append_only);
         let retention = spec.and_then(BucketSpec::retention_days);
-        let held = &self.object_lock;
-        let compliance = held.mode.as_deref() == Some(ObjectLockRetentionMode::Compliance.as_str());
-        let change_default = match (retention, compliance) {
-            (Some(days), true) => held.days.is_some_and(|held| held < days) || held.years.is_some_and(|years| years.saturating_mul(366) < days),
-            (Some(days), false) => held.days != Some(days) || held.mode.as_deref() != Some(ObjectLockRetentionMode::Governance.as_str()),
-            (None, _) => spec.is_some() && held.mode.as_deref() == Some(ObjectLockRetentionMode::Governance.as_str()),
-        };
+        let change_default = spec.is_some() && self.object_lock.needs_retention(retention);
         let versioned = (locked && !self.object_lock.enabled).then(|| TenantChange::PutBucketVersioning { bucket: bucket.to_owned() });
         let retained = change_default.then(|| TenantChange::PutObjectLockConfiguration { bucket: bucket.to_owned(), retention_days: retention });
         let versions = retention.filter(|days| change_default || self.retained_days != Some(*days)).map(|days| TenantChange::RetainVersions { bucket: bucket.to_owned(), days });

@@ -180,7 +180,7 @@ fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_inst
 #[rstest]
 #[case::process_and_settings(
     r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},
-        "resources":{},"settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000}}}]}"#,
+        "resources":{},"settings":{"logLevel":"info","stripeKey":{"secret":{}}},"processes":{"web":{"port":3000}}}]}"#,
     &[]
 )]
 #[case::local_container_alone(r#"{"schema":"<version>","backend":"studio","local":{"containers":[{"id":"container:search","image":"busybox:1.37.0"}]}}"#, &["container:search"])]

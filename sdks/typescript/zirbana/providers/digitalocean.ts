@@ -1,4 +1,4 @@
-// --- [DECLARATIONS] -------------------------------------------------------------------
+// --- [DECLARATIONS] --------------------------------------------------------------------
 
 import {named, written} from "#/values";
 
@@ -9,13 +9,14 @@ function server(options: import("#/definition").DigitaloceanServer): {
     return written({ "digitalocean.server": { ...options } });
 }
 
+/** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
 function postgres(options: import("#/definition").DigitaloceanPostgres): {
     readonly "digitalocean.postgres": import("#/definition").DigitaloceanPostgres;
 } {
     return written({ "digitalocean.postgres": { ...options } });
 }
 
-/** DigitalOcean Spaces for app object storage in a DigitalOcean region. */
+/** DigitalOcean Spaces for app object storage. Provisioning is unavailable. */
 function spaces(options: import("#/definition").ObjectStorage): {
     readonly "digitalocean.spaces": import("#/definition").ObjectStorage;
 } {

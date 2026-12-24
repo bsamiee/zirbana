@@ -13,12 +13,13 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::ExistingBucket;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Id, Kind, Owner};
 use zirbana_backup::{ArchiveFormat, Repository, RepositoryError, Subject};
 use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
-use zirbana_placement::services::{Hosting, Instance, ShareKind};
+use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
 use zirbana_postgres::backup::VerifiedRestore;
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, Revision};
@@ -60,6 +61,31 @@ impl fmt::Display for Database {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}.{}", self.instance, self.name) }
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct Coverage {
+    pub databases: BTreeSet<Database>,
+    pub excluded: BTreeSet<Exclusion>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[display("{resource} on {instance} ({reason})")]
+pub struct Exclusion {
+    pub resource: Owner,
+    pub instance: Name,
+    pub reason: ExclusionReason,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExclusionReason {
+    #[display("provider-hosted PostgreSQL")]
+    HostedPostgres,
+    #[display("durable key-value storage")]
+    KeyValue,
+    #[display("object storage")]
+    ObjectStorage,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Archive {
@@ -86,6 +112,8 @@ impl fmt::Display for Archives {
 pub struct Backups {
     pub archives: Vec<Archive>,
     pub failures: Vec<Failure>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub excluded: BTreeSet<Exclusion>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,7 +125,8 @@ pub struct Failure {
 impl fmt::Display for Backups {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.archives.iter().try_for_each(|archive| writeln!(formatter, "{archive}"))?;
-        self.failures.iter().try_for_each(|failure| writeln!(formatter, "{}: {}", failure.database, failure.reason))
+        self.failures.iter().try_for_each(|failure| writeln!(formatter, "{}: {}", failure.database, failure.reason))?;
+        self.excluded.iter().try_for_each(|share| writeln!(formatter, "Outside archive coverage, {share}"))
     }
 }
 
@@ -136,15 +165,26 @@ pub struct Recovery {
     pub database: String,
     pub captured: Timestamp,
     pub source_system: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Name>,
     pub restored: VerifiedRestore,
 }
 
 impl fmt::Display for Recovery {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Restored `{}.{}` as captured on cluster {} at {}", self.instance, self.database, self.source_system, self.captured)?;
+        if let Some(archive) = &self.archive {
+            write!(formatter, " from archive {archive}")?;
+        }
+        formatter.write_str(" in an isolated PostgreSQL instance")?;
+        if let Some(machine) = &self.machine {
+            write!(formatter, " on {machine}")?;
+        }
         writeln!(
-            formatter,
-            "Restored `{}.{}` from cluster {} at {} in an isolated PostgreSQL instance. {} relations, {} rows and {} large objects agreed with the source snapshot.",
-            self.instance, self.database, self.source_system, self.captured, self.restored.relations, self.restored.rows, self.restored.large_objects,
+            formatter, ". Inventory matched for {} relations, {} rows and {} large objects. PostgreSQL consistency checks passed.",
+            self.restored.relations, self.restored.rows, self.restored.large_objects,
         )
     }
 }
@@ -168,13 +208,13 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
     let (requested, held, native, store, storage) = run
         .bounded(async || {
             let instances = placement(document, named)?.resources.instances;
-            let mut requested = databases(instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Machine { .. })));
-            match selected {
-                Some(database) if requested.contains(database) => requested = BTreeSet::from([database.clone()]),
+            let coverage = Coverage::of(&instances);
+            let requested = match selected {
+                Some(database) if coverage.databases.contains(database) => Coverage { databases: BTreeSet::from([database.clone()]), ..Coverage::default() },
                 Some(database) => return Err(BackupError::Database(database.clone()).into()),
-                None if requested.is_empty() => return Err(BackupError::NoDatabases(environment.clone()).into()),
-                None => (),
-            }
+                None if coverage.databases.is_empty() => return Err(BackupError::NoDatabases(environment.clone()).into()),
+                None => coverage,
+            };
             let (held, native) = inputs(document, named, host).await;
             let accounts = Accounts::new(&held.names, native);
             let storage = storage(document, named, &accounts).await?;
@@ -196,14 +236,14 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
 }
 
 async fn saved(
-    requested: BTreeSet<Database>,
+    Coverage { databases, excluded }: Coverage,
     storage: &Repository<Metadata>,
     policy: Option<BackupPolicy>,
     mut save: impl AsyncFnMut(&Database) -> Result<zirbana_backup::Archive, DeploymentError>,
 ) -> Result<Backups, DeploymentError> {
     let bound = processors()?;
-    let mut report = Backups { archives: Vec::with_capacity(requested.len()), failures: Vec::new() };
-    for database in requested {
+    let mut report = Backups { archives: Vec::with_capacity(databases.len()), failures: Vec::new(), excluded };
+    for database in databases {
         let failure = match save(&database).await {
             Ok(saved) => {
                 let expired = futures::future::OptionFuture::from(policy.map(|policy| storage.retain(&saved.subject, policy.keep, bound))).await.transpose();
@@ -261,7 +301,9 @@ pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host
                 Docker::connect(zirbana_docker::Host::from(&connection))?
             }
         };
-        postgres::restore(&docker, database, &metadata, &file, deadline, held.docker_auth_config.as_ref().or(host.auth_config.as_ref())).await
+        postgres::restore(&docker, database, &metadata, &file, deadline, held.docker_auth_config.as_ref().or(host.auth_config.as_ref()))
+            .await
+            .map(|restored| Recovery { archive: Some(id), machine: machine.cloned(), ..restored })
     })
     .await
 }
@@ -312,17 +354,30 @@ impl ArchiveSource<'_> {
     }
 }
 
-fn databases<'declared, P: 'declared>(instances: impl IntoIterator<Item = &'declared Instance<P>>) -> BTreeSet<Database> {
-    instances
-        .into_iter()
-        .filter(|instance| instance.category == ServiceKind::RelationalDatabase)
-        .flat_map(|instance| {
-            instance.shares.iter().filter_map(move |share| match share.kind {
-                ShareKind::Database { .. } => Some(Database { instance: instance.name().clone(), name: share.native_name.clone() }),
-                _ => None,
-            })
-        })
-        .collect()
+impl Coverage {
+    pub(crate) fn of(instances: &[Instance<impl ServicePlacement>]) -> Self {
+        let excluded = instances.iter().flat_map(|instance| instance.shares.iter().filter_map(move |share| exclusion(instance, share))).collect();
+        Self { databases: databases(instances), excluded }
+    }
+}
+
+fn databases(instances: &[Instance<impl ServicePlacement>]) -> BTreeSet<Database> {
+    instances.iter().flat_map(|instance| instance.shares.iter().filter_map(move |share| database(instance, share))).collect()
+}
+
+fn database(instance: &Instance<impl ServicePlacement>, share: &Share) -> Option<Database> {
+    (instance.placed.engine() == Some(ServiceEngine::Postgres) && matches!(share.kind, ShareKind::Database { .. }))
+        .then(|| Database { instance: instance.name().clone(), name: share.native_name.clone() })
+}
+
+fn exclusion(instance: &Instance<impl ServicePlacement>, share: &Share) -> Option<Exclusion> {
+    let reason = match (&share.kind, instance.category) {
+        (ShareKind::Database { .. }, _) if instance.placed.provider().is_some() => ExclusionReason::HostedPostgres,
+        (ShareKind::Bucket(_), _) => ExclusionReason::ObjectStorage,
+        (ShareKind::Prefix, ServiceKind::KeyValue) => ExclusionReason::KeyValue,
+        _ => return None,
+    };
+    Some(Exclusion { resource: share.owner.clone(), instance: instance.name().clone(), reason })
 }
 
 pub(super) fn placement(
@@ -357,13 +412,13 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
     let deadline = run.deadline();
     run.bounded(async || {
         let home = EngineHome::User(&host.home);
-        let (docker, project, database, record, auth) = match target.environment(document)? {
+        let (docker, project, database, record, auth, machine) = match target.environment(document)? {
             None => {
                 let resources = crate::plan::local_resources(document)?;
                 let database = selected(document, &resources.instances, request)?;
                 let project = checkout(&document.backend, &host.root);
                 let record = zirbana_state::file::read(&host.records(&project), &document.backend).await?;
-                (guest::connect(home).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?, project, database, record, host.auth_config.clone())
+                (guest::connect(home).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?, project, database, record, host.auth_config.clone(), None)
             }
             Some(named) => {
                 let placement = placement(document, named)?;
@@ -378,23 +433,25 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 let project = project(&document.backend, named.id.name());
                 let connection = remote::server::observe(&Connections::new(&project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
                 let auth = held.docker_auth_config.or_else(|| host.auth_config.clone());
-                (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, auth)
+                (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, auth, Some(machine.clone()))
             }
         };
         let service = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: processors()? };
         let (captured, file) = Box::pin(postgres::capture(service, &database.name, deadline)).await?;
-        postgres::restore(&docker, &database, &captured, &file, deadline, auth.as_ref()).await
+        postgres::restore(&docker, &database, &captured, &file, deadline, auth.as_ref()).await.map(|restored| Recovery { machine, ..restored })
     })
     .await
 }
 
-fn selected<P>(document: &Document, instances: &[Instance<P>], subject: &str) -> Result<Database, DeploymentError> {
-    let missing = || DeploymentError::Destination { name: subject.to_owned(), reason: "choose a deployed PostgreSQL need by app and key".to_owned() };
+fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>], subject: &str) -> Result<Database, DeploymentError> {
+    let missing = || DeploymentError::Destination { name: subject.to_owned(), reason: "choose a deployed PostgreSQL resource by app and key".to_owned() };
     let (app, key) = subject.split_once('.').ok_or_else(missing)?;
     let app = document.apps.iter().find(|declared| declared.id.name().as_ref() == app).ok_or_else(missing)?;
     let key = key.parse().map_err(|_| missing())?;
     match Bindings::new(instances).get(app, &key).map_err(DriverError::from)?.ok_or_else(missing)? {
-        Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) => Ok(Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() }),
+        Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) => database(binding.instance, binding.share).ok_or_else(|| {
+            BackupError::Database(Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() }).into()
+        }),
         _ => Err(missing()),
     }
 }

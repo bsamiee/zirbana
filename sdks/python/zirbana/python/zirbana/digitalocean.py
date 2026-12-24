@@ -1,4 +1,4 @@
-# --- [DECLARATIONS] --------------------------------------------------------------------
+# --- [DECLARATIONS] ---------------------------------------------------------------------
 
 from types import EllipsisType
 import zirbana
@@ -17,10 +17,16 @@ def server(*, credential: str | None | EllipsisType = ..., region: str | None | 
     return zirbana._values.written({"digitalocean.server": {**({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), **({"region": region} if not (isinstance(region, EllipsisType)) else {}), "size": size}})
 
 def postgres(*, credential: str | None | EllipsisType = ..., region: str, size: str) -> zirbana.HostedServiceDigitaloceanPostgres:
+    """DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams.
+
+    Args:
+        region: The DigitalOcean region slug.
+        size: The database plan size slug.
+    """
     return zirbana._values.written({"digitalocean.postgres": {**({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "region": region, "size": size}})
 
 def spaces(*, credential: str | None | EllipsisType = ..., region: str) -> zirbana.HostedServiceDigitaloceanSpaces:
-    """DigitalOcean Spaces for app object storage in a DigitalOcean region.
+    """DigitalOcean Spaces for app object storage. Provisioning is unavailable.
 
     Args:
         credential: Credential variable prefix for the provider account.

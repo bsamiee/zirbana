@@ -31,8 +31,9 @@ use self::local::{Effects, effects, observed};
 use crate::accounts::credentials::app_variable;
 use crate::application::container::ProcessSettings;
 use crate::application::image::BuildInput;
+use crate::continuity::Coverage;
 use crate::inventory::Inventory;
-use crate::services::postgres::queues::{queue_definitions, roles};
+use crate::services::postgres::queues::roles;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::readiness;
 
@@ -75,6 +76,8 @@ pub enum Scope {
         backup: Option<Box<ExistingBucket>>,
         #[serde(rename = "backupPolicy", skip_serializing_if = "Option::is_none")]
         backup_policy: Option<BackupPolicy>,
+        #[serde(rename = "backupCoverage", skip_serializing_if = "Option::is_none")]
+        backup_coverage: Option<Coverage>,
         routes: Vec<Route>,
         images: Vec<ResolvedImage>,
         #[serde(flatten)]
@@ -285,7 +288,12 @@ impl Plan {
         (match &self.scope {
             Scope::Local { apply, .. } => apply.daemons.iter().chain(&apply.engine).any(|effect| effect.change == local::Action::Blocked),
             Scope::Named { inventory, .. } => inventory.partial(),
-        }) || self.applications.values().any(|app| app.resources.values().any(|need| need.unresolved.is_some()) || app.processes.values().any(|process| process.unavailable.is_some()))
+        }) || self.backup_unavailable()
+            || self.applications.values().any(|app| app.resources.values().any(|need| need.unresolved.is_some()) || app.processes.values().any(|process| process.unavailable.is_some()))
+    }
+
+    pub(crate) fn backup_unavailable(&self) -> bool {
+        matches!(&self.scope, Scope::Named { backup_policy: Some(_), backup_coverage, .. } if backup_coverage.as_ref().is_none_or(|coverage| coverage.databases.is_empty()))
     }
 
     pub(crate) fn record_inputs(&mut self, state: Option<StateBasis>, input: Option<&BuildInput>, definitions: &SchemaInputs) {
@@ -387,7 +395,7 @@ impl Plan {
         Self::project(document, environment, placement, images, inventory, |_| None, |_| BTreeMap::new())
     }
 
-    fn project<'image, M, P>(
+    fn project<'image, M: Eq, P>(
         document: &Document,
         environment: &Environment,
         placement: &Placement<M, P>,
@@ -469,6 +477,7 @@ impl Plan {
             schemas: Vec::new(),
             backup: environment.backup.clone().map(Box::new),
             backup_policy: environment.backup_policy,
+            backup_coverage: environment.backup.as_ref().map(|_| Coverage::of(&placement.resources.instances)),
         };
         Self { backend: document.backend.clone(), executable: None, environment: environment.id.name().clone(), applications, instances, containers, daemons, scope }
     }
@@ -509,7 +518,7 @@ fn application<'app, P>(app: &'app App, processes: BTreeMap<Name, Process>, bind
         .iter()
         .map(|(key, setting)| {
             let reference = match setting {
-                zirbana::app::Setting::Secret => SettingReference { source: "input", input: Some(app_variable(&app.id, key)) },
+                zirbana::app::Setting::Secret {} => SettingReference { source: "input", input: Some(app_variable(&app.id, key)) },
                 zirbana::app::Setting::Plain(_) if overrides.is_some_and(|set| set.values.contains_key(key)) => SettingReference { source: "environment", input: None },
                 zirbana::app::Setting::Plain(_) => SettingReference { source: "declaration", input: None },
             };
@@ -590,9 +599,8 @@ fn owned(share: &Share, postgres: bool) -> Owned {
             if postgres {
                 let read = engine_role(native_name, EngineRole::Reader);
                 let migration = structure.as_ref().map(|_| vec![engine_role(native_name, EngineRole::Migrator)]);
-                let (queues, _) = queue_definitions(native_name, queues, streams);
                 roles_by_use.extend([Some(("writer", vec![native_name.clone()])), Some(("reader", vec![read])), migration.map(|roles| ("migration", roles))].into_iter().flatten());
-                let mut roles = roles(native_name, &queues);
+                let mut roles = roles(share);
                 roles_by_use.extend(roles.next().map(|mover| ("mover", vec![mover])));
                 let senders = roles.collect::<Vec<_>>();
                 roles_by_use.extend((!senders.is_empty()).then_some(("senders", senders)));

@@ -101,7 +101,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
 
 fn app_secrets(app: &App) -> impl Iterator<Item = (Secret, Subject)> {
     app.exposed_settings()
-        .filter(|(_, setting)| matches!(setting, Setting::Secret))
+        .filter(|(_, setting)| matches!(setting, Setting::Secret {}))
         .map(|(key, _)| (Secret::Named(app_variable(&app.id, key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))
 }
 

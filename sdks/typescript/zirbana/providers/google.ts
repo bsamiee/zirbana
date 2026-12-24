@@ -1,13 +1,15 @@
-// --- [DECLARATIONS] -------------------------------------------------------------------
+// --- [DECLARATIONS] --------------------------------------------------------------------
 
 import {named, written} from "#/values";
 
+/** A Compute Engine machine type in a Google Cloud project and zone. */
 function compute(options: import("#/definition").GoogleCompute): {
     readonly "google.compute": import("#/definition").GoogleCompute;
 } {
     return written({ "google.compute": { ...options } });
 }
 
+/** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
 function cloudSql(options: import("#/definition").GoogleCloudSql): {
     readonly "google.cloudSql": import("#/definition").GoogleCloudSql;
 } {
@@ -28,6 +30,8 @@ function vpc(project: string, options: {
 }
 
 /**
+ * Provision a Compute Engine instance and boot disk on a selected network.
+ *
  * @param image The source image resource path for the boot disk.
  * @param user The SSH user enrolled through instance metadata.
  */

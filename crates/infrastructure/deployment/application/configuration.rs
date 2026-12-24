@@ -32,7 +32,7 @@ pub(crate) fn plain<'written>(app: &'written App, environment: Option<&'written 
     let stated = environment.and_then(|environment| environment.settings.iter().find(|setting| setting.app == app.id));
     let written = app.settings.iter().filter_map(|(key, setting)| match setting {
         Setting::Plain(default) => Some((key, stated.and_then(|stated| stated.values.get(key)).map_or(default.as_str(), String::as_str))),
-        Setting::Secret => None,
+        Setting::Secret {} => None,
     });
     written.collect()
 }
@@ -42,7 +42,7 @@ pub(crate) fn deployed(app: &App, environment: &Environment, provided: Vec<(Vari
         return Ok(Configuration { variables: BTreeMap::new(), site: Some(site_configuration(app, Some(environment), provided)?) });
     }
     let provided = provided.into_iter().collect::<BTreeMap<_, _>>();
-    let missing = app.settings.iter().filter(|(key, setting)| matches!(setting, Setting::Secret) && !provided.contains_key(&VariableName::from(*key))).map(|(key, _)| unstated(app, key));
+    let missing = app.settings.iter().filter(|(key, setting)| matches!(setting, Setting::Secret {}) && !provided.contains_key(&VariableName::from(*key))).map(|(key, _)| unstated(app, key));
     NEVec::try_from_vec(missing.collect()).map_or(Ok(()), |missing| Err(DeploymentError::Unset(missing)))?;
     let stated = plain(app, Some(environment)).into_iter().map(|(key, value)| (VariableName::from(key), value.to_owned()));
     Ok(Configuration::from_variables(iter::chain(provided.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())), stated)))
@@ -73,7 +73,7 @@ pub(crate) fn settings(app: &App) -> Result<BTreeMap<VariableName, OsString>, De
     for (key, setting) in &app.settings {
         let value = match setting {
             Setting::Plain(value) => Some(OsString::from(value)),
-            Setting::Secret => std::env::var_os(app_variable(&app.id, key).as_ref()),
+            Setting::Secret {} => std::env::var_os(app_variable(&app.id, key).as_ref()),
         };
         match value {
             Some(value) => drop(values.insert(VariableName::from(key), value)),
@@ -86,7 +86,7 @@ pub(crate) fn settings(app: &App) -> Result<BTreeMap<VariableName, OsString>, De
 fn unstated(app: &App, key: &Key) -> Refusal { unset(&Secret::Named(app_variable(&app.id, key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })) }
 
 pub fn site_configuration(app: &App, environment: Option<&Environment>, values: impl IntoIterator<Item = (VariableName, SecretString)>) -> Result<Vec<u8>, DeploymentError> {
-    if let Some((key, _)) = app.settings.iter().find(|(_, setting)| matches!(setting, Setting::Secret)) {
+    if let Some((key, _)) = app.settings.iter().find(|(_, setting)| matches!(setting, Setting::Secret {})) {
         return Err(DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("cannot publish the secret setting `{key}` from a file server") });
     }
     let public = app.connections().flat_map(|(_, connection)| connection.fields.into_iter().filter_map(|field| (!field.confidential).then_some(field.variable))).collect::<BTreeSet<_>>();

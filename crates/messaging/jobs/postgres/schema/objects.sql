@@ -21,6 +21,7 @@ with declarations (position, kind, entries) as (
                 name                  text primary key,
                 stream                boolean not null default false,
                 remote_app            text,
+                remote_database       jsonb,
                 retention             interval not null default '7 days',
                 remote_restore_window interval not null default '0',
                 visible_from          timestamptz not null default '-infinity',

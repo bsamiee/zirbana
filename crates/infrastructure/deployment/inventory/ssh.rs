@@ -52,6 +52,7 @@ pub struct Observation {
 pub(crate) struct Container {
     pub(crate) id: String,
     pub(crate) application: bool,
+    pub(crate) running: bool,
     pub(crate) release: Option<uuid::Uuid>,
     bridge: Option<IpAddr>,
     ports: Vec<(u16, SocketAddr)>,
@@ -78,7 +79,7 @@ impl Container {
             .collect();
         let application = labelled(native.labels.as_ref(), WorkloadLabel::Application).is_some();
         let release = labelled(native.labels.as_ref(), WorkloadLabel::Release).and_then(|release| release.parse().ok());
-        Some(Self { id, application, release, bridge, ports })
+        Some(Self { id, application, running: native.state == Some(ContainerSummaryStateEnum::RUNNING), release, bridge, ports })
     }
 
     pub(crate) fn endpoint(&self, origin: Option<IpAddr>, port: u16) -> Option<SocketAddr> {
@@ -278,27 +279,31 @@ impl fmt::Display for Observation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn current<'inventory>(project: &'inventory Project, containers: &'inventory [ContainerSummary]) -> impl Iterator<Item = (Cow<'inventory, str>, &'inventory ContainerSummary)> + Clone {
+    containers.iter().filter_map(move |native| {
+        let labels = native.labels.as_ref();
+        let name = labelled(labels, Label::Name)?;
+        let name = name.parse::<Id<{ Kind::Container }>>().map_or(Cow::Borrowed(name), |container| Cow::Owned(project.container_name(container.name())));
+        let canonical = project.runs_currently(native) && labelled(labels, Label::Session).is_none() && native.names.iter().flatten().any(|actual| actual.trim_start_matches('/') == name.as_ref());
+        canonical.then_some((name, native))
+    })
+}
+
 pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project, workloads: &GpuWorkloads<'_>, bound: NonZero<usize>) -> Result<Observation, DeploymentError> {
     let engine = zirbana_docker::Docker::connect(zirbana_docker::Host::from(connection));
     let active = async {
         let engine = engine.as_ref().map_err(|error| Report::new(error).to_string())?;
         let containers = engine.project_containers(project).await.map_err(|error| Report::new(error).to_string())?;
-        let containers = containers.iter().filter_map(|native| {
-            let labels = native.labels.as_ref();
-            let name = labelled(labels, Label::Name)?;
-            let name = name.parse::<Id<{ Kind::Container }>>().map_or(Cow::Borrowed(name), |container| Cow::Owned(project.container_name(container.name())));
-            let canonical = project.runs_currently(native) && labelled(labels, Label::Session).is_none() && native.names.iter().flatten().any(|actual| actual.trim_start_matches('/') == name.as_ref());
-            canonical.then_some((native, name, labels))
-        });
+        let containers = current(project, &containers);
         let running = containers
             .clone()
-            .filter(|(native, _, _)| native.id.is_some() && native.state == Some(ContainerSummaryStateEnum::RUNNING))
-            .filter_map(|(_, _, labels)| ProcessReference::from_hostname(labelled(labels, WorkloadLabel::Application)?).ok())
+            .filter(|(_, native)| native.id.is_some() && native.state == Some(ContainerSummaryStateEnum::RUNNING))
+            .filter_map(|(_, native)| ProcessReference::from_hostname(labelled(native.labels.as_ref(), WorkloadLabel::Application)?).ok())
             .counts()
             .into_iter()
             .collect();
         let bridge = project.network().name;
-        let identities = containers.filter_map(|(native, name, _)| Some((name.into_owned(), Container::read(native, &bridge)?))).collect();
+        let identities = containers.filter_map(|(name, native)| Some((name.into_owned(), Container::read(native, &bridge)?))).collect();
         Ok::<_, String>((running, identities))
     };
     let (host, running) = tokio::join!(collect(connection, engine.as_ref(), project, workloads, bound), active);

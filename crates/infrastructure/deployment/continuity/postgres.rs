@@ -10,7 +10,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
-use zirbana_docker::{Docker, DockerError};
+use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::PORT;
@@ -18,6 +18,7 @@ use zirbana_postgres::backup::{self, DIRECTORY, Snapshot};
 use zirbana_postgres::{Endpoints, PostgresError};
 
 use super::{BackupError, Database, Recovery};
+use crate::application::image::registry_client;
 use crate::containers::with_loopback;
 use crate::record::draw;
 use crate::services::ServiceTarget;
@@ -85,8 +86,8 @@ pub(crate) async fn restore(
         Some(found) => found,
         None => {
             let reference = portable_reference(image)?;
-            let resolved = crate::plan::pulls([&reference], auth, NonZero::<usize>::MIN).await?.remove(&reference).ok_or_else(|| DockerError::Missing { subject: image.clone() })?;
-            docker.acquire(&resolved, Some(&platform)).await?
+            let resolved = registry_client(auth)?.inspect(&reference, None, NonZero::<usize>::MIN).await?;
+            docker.acquire(&resolved.image, Some(&platform)).await?
         }
     };
     let password = draw(Generated::Password, &mut UnwrapErr(SysRng));
@@ -94,7 +95,15 @@ pub(crate) async fn restore(
         let file = tokio::fs::File::from_std(file.reopen()?);
         docker.upload_archive(helper.id, WORKING_DIRECTORY, file).await?;
         let restored = backup::restore(helper.administrator("127.0.0.1", "postgres", &password), &database.name).await?;
-        Ok(Recovery { instance: database.instance.clone(), database: database.name.clone(), captured: metadata.captured, source_system: metadata.source_system, restored })
+        Ok(Recovery {
+            instance: database.instance.clone(),
+            database: database.name.clone(),
+            captured: metadata.captured,
+            source_system: metadata.source_system,
+            archive: None,
+            machine: None,
+            restored,
+        })
     })
     .await
     .map_err(DeploymentError::from)

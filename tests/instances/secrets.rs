@@ -45,7 +45,7 @@ fn workload(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try
             {
                 "id": "app:portfolio",
                 "source": { "node": { "folder": "./apps/portfolio" } },
-                "settings": { "logLevel": { "setting": "info" }, "stripeKey": "secret" },
+                "settings": { "logLevel": "info", "stripeKey": {"secret":{}} },
                 "processes": { "web": {} }
             }
         ],
@@ -72,7 +72,7 @@ fn workload(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try
         "network": {"tailscale.tailnet":{"tailnet":"example.org"}},
         "hosted": [{"digitalocean.spaces":{"region":"sfo3","credential":"MEDIA"}}],
         "apps": [
-            { "id": "app:portfolio", "source": { "node": { "folder": "./apps/portfolio" } }, "settings": { "stripeKey": "secret" }, "processes": { "web": {} } },
+            { "id": "app:portfolio", "source": { "node": { "folder": "./apps/portfolio" } }, "settings": { "stripeKey": {"secret":{}} }, "processes": { "web": {} } },
             { "id": "app:worker", "source": { "node": { "folder": "./apps/worker" } }, "processes": { "work": {} }, "resources": {"assets":{"bucket":{}}} }
         ],
         "environments": [

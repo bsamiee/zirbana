@@ -19,6 +19,10 @@ pub enum PostgresError {
     SessionOptions,
     #[error("PostgreSQL {subject} {reason}")]
     Refused { subject: String, reason: String },
+    #[error("schema `{schema}` already exists without the installation identity required by this declaration")]
+    UnmanagedSchema { schema: String },
+    #[error("schema `{schema}` differs from this installation. Reconcile it explicitly as the schema owner")]
+    SchemaChanged { schema: String },
     #[error("database `{database}` requires approval of {}", hazards.iter().format(", "))]
     Hazards { database: String, hazards: NEVec<Hazard> },
     #[error("PostgreSQL's session of `{role}` on database `{database}` failed")]

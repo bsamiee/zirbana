@@ -5,6 +5,8 @@ mod errors;
 mod files;
 mod location;
 mod python;
+#[cfg(feature = "postgres")]
+pub mod queries;
 mod rust;
 mod typescript;
 mod variables;

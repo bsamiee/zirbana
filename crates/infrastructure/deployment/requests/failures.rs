@@ -92,7 +92,7 @@ impl DeploymentError {
             Self::Applications(errors) => most(errors.iter().map(|failure| failure.source.class())),
             Self::Resources(errors) => most(errors.iter().map(|(_, error)| project(error))),
             Self::Driver(errors) => most(errors.iter().map(driver)),
-            Self::Cleanup { source, .. } => source.class(),
+            Self::Cleanup { source, .. } | Self::QueryFiles { source, .. } => source.class(),
             Self::Definition(error) => match error.as_ref() {
                 DefinitionError::Read(source) | DefinitionError::Workspace(source) => source.into(),
                 DefinitionError::Start { .. } => FailureClass::Unavailable,
@@ -119,6 +119,8 @@ impl DeploymentError {
             Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
             Self::Encode(_) | Self::Undrawn { .. } => FailureClass::Defect,
             Self::Backup(BackupError::Independent(_) | BackupError::Repository(_))
+            | Self::DescribeStatement(zirbana_postgres::statements::DescribeError::Unavailable { .. })
+            | Self::FixtureConnection
             | Self::Metrics(_)
             | Self::NoDocker { .. }
             | Self::PartialMetrics
@@ -213,7 +215,9 @@ fn docker(error: &DockerError) -> FailureClass {
 fn driver(error: &DriverError) -> FailureClass {
     match error {
         DriverError::SchemaApply { source, .. } | DriverError::HelperCleanup { source, .. } => driver(source),
-        DriverError::Io(source)
+        DriverError::Checkout(crate::ownership::CheckoutError::Cleanup { source, .. }) => source.class(),
+        DriverError::Checkout(crate::ownership::CheckoutError::Record { source, .. })
+        | DriverError::Io(source)
         | DriverError::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
         | DriverError::Machine(MachineError::Io(source))
         | DriverError::Postgres(PostgresError::Io(source)) => source.into(),
@@ -221,7 +225,8 @@ fn driver(error: &DriverError) -> FailureClass {
         DriverError::Registry(source) => registry(source),
         DriverError::Machine(MachineError::Ssh(source)) => ssh(source),
         DriverError::Machine(MachineError::Timeout { .. }) => FailureClass::Retry,
-        DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_))
+        DriverError::Checkout(crate::ownership::CheckoutError::Daemon { .. } | crate::ownership::CheckoutError::Identity { .. } | crate::ownership::CheckoutError::Legacy { .. })
+        | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_))
         | DriverError::Plan(_)
         | DriverError::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
         | DriverError::Record(_)

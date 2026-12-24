@@ -13,8 +13,8 @@ filter       = "test(/^commands::(emit|session)::/)"
 slow-timeout = { period = "15s", terminate-after = 2 }
 
 [profile.host]
-default-filter = "binary(host) & not test(/^(account|remote|platform)::/)"
+default-filter = "binary(host) & not test(/^(account|remote::build|platform)::/)"
 
 [[profile.host.overrides]]
-filter       = "test(/^(app|database|image)::/)"
+filter       = "test(/^(app|database|image|remote::release)::/)"
 slow-timeout = { period = "120s", terminate-after = 5 }

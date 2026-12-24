@@ -64,7 +64,7 @@ with extension_members as (
            jsonb_build_array(pg_get_functiondef(p.oid), (select bool_or(a.grantee = 0 and a.privilege_type = 'EXECUTE')
                 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a))::text,
            jsonb_build_array(p.prorettype::regtype, pg_get_function_result(p.oid))::text,
-           format('drop function %I.%I(%s)', $1, p.proname, pg_get_function_identity_arguments(p.oid))
+           case when p.proowner = n.nspowner then format('drop function %I.%I(%s)', $1, p.proname, pg_get_function_identity_arguments(p.oid)) end
     from pg_proc p join pg_namespace n on n.oid = p.pronamespace
     where n.nspname = $1 and p.prokind = 'f'
       and not exists (select from extension_members m where m.classid = 'pg_proc'::regclass and m.objid = p.oid)
@@ -73,4 +73,6 @@ with extension_members as (
     from managed t join pg_trigger g on g.tgrelid = t.oid where not g.tgisinternal
       and not exists (select from extension_members m where m.classid = 'pg_trigger'::regclass and m.objid = g.oid)
 )
-select kind, parent, name, definition, added, removed from parts
+select kind, parent, name, definition, added, removed,
+       case when kind = 'column' then definition::jsonb ->> 0 end as data_type
+from parts

@@ -15,7 +15,6 @@ use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::{Domain, Name};
-use zirbana::network::Vpc;
 use zirbana::project::Document;
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Id, Kind, ProcessReference};
@@ -113,12 +112,6 @@ struct Ingress<'deployment> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [PLANNING]
-
-pub(crate) fn public_ports(environment: &Environment, network: &Vpc) -> BTreeSet<u16> {
-    let serves = environment.routes.iter().any(|route| route.visibility == Visibility::Public && route.edge.is_none());
-    let ingress = environment.ingress.as_ref().filter(|ingress| serves && network.subnets.iter().any(|subnet| subnet.machines.contains(&ingress.machine)));
-    ingress.into_iter().flat_map(|ingress| [Some(Entry::Public), ingress.certificates.as_ref().map(|_| Entry::Tls)]).flatten().map(Entry::port).collect()
-}
 
 pub(crate) fn preflight(environment: &Environment, placement: &Placement) -> Result<(), DeploymentError> {
     let Some(owner) = placement.ingress.as_ref() else {

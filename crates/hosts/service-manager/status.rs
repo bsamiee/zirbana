@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use futures::{StreamExt, future, stream};
 use nonempty_collections::NEVec;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use validated::Validated;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
@@ -16,7 +16,8 @@ use crate::transaction;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
 pub enum ProcessState {
     #[default]
     NotLoaded,
@@ -31,8 +32,9 @@ pub enum ProcessState {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
 pub enum ActiveState {
     Active,
     Activating,
@@ -45,7 +47,7 @@ pub enum ActiveState {
     Other,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ServiceStatus {
     pub process: ProcessState,
     pub active: Option<ActiveState>,

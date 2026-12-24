@@ -84,7 +84,7 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
     let bindings = Bindings::new(&instances);
     let movers = [named("uploads")?, named("transcoded")?, named("invoices")?, of("api", "events")?, of("billing", "events")?, of("shop", "events")?, of("api", "archive")?];
     assert_eq!(
-        movers.map(|work| bindings.work_database(&work).map(|share| share.native_name.as_str())),
+        movers.map(|work| bindings.work_database(&work).map(|(_, share)| share.native_name.as_str())),
         [Some("media_uploads"), Some("api_db"), Some("billing_ledger"), Some("api_events"), Some("billing_events"), Some("shop_events"), None],
     );
     let bound = definition

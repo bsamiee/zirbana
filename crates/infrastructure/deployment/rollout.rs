@@ -30,7 +30,7 @@ use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
-use crate::ownership::{WorkloadLabel, checkout, labelled, session};
+use crate::ownership::{CheckoutDocker, WorkloadLabel, checkout, labelled, session};
 use crate::plan::{Mode, Target, local, local_workloads};
 use crate::record::{Record, Replaced, assign_ports};
 use crate::report::outcomes::ErrorReport;
@@ -140,9 +140,15 @@ pub(crate) async fn applied_services(
     let store = host.records(project);
     let names = services.names().cloned().collect::<Vec<_>>();
     let owner = session(EngineHome::User(&host.home), &host.engine.version, &project.name)?;
+    let mut ownership = CheckoutDocker::read(&store).await?;
+    ownership.require(&host.root, daemon.info.id.as_deref())?;
+    let requested = !containers.is_empty() || !instances.is_empty() || plan.is_none() && !document.apps.is_empty();
     let mut replaced = BTreeMap::new();
     let (record, failed) = apply_with_ports((docker, daemon, project), &names, bound, services.reserved_ports(), Record::default(), async |engine, host_daemon, refused, previous| {
         let mut observed = engine.observe_project(project, bound).await?;
+        let belongs = |labels| labelled(labels, Label::Project) == Some(project.name.as_str());
+        let found = !observed.containers.is_empty() || observed.networks.iter().any(|network| belongs(network.labels.as_ref())) || observed.volumes.iter().any(|volume| belongs(Some(&volume.labels)));
+        ownership.bind((&store, &host.root), (engine, host_daemon.info.id.as_deref()), (requested, found))?;
         observed.home = Some(owner.home.clone());
         plan.iter_mut().for_each(|plan| plan.observe_local(&observed));
         let publishing = published(&observed.containers);
@@ -182,7 +188,7 @@ pub(crate) async fn applied_services(
             let revision = Revision::new(host.started);
             let claim = tokio::sync::Mutex::new(claim);
             let recording = async |instance: &Name, created: &BTreeSet<String>| seeds::intend(document, instances, instance, created, revision, None, *claim.lock().await).await;
-            let (created, failures) = services.reconcile(docker, &record, recording).await?;
+            let (created, failures) = services.reconcile(docker, &record, &BTreeSet::new(), recording).await?;
             let acknowledged = seeds::acknowledge((docker, project), document, instances, (&created, failures.is_none()), None, claim.into_inner()).await;
             DeploymentError::all(failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()))
         })

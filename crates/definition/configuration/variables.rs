@@ -30,7 +30,7 @@ pub(crate) struct Variables<'app> {
 impl<'app> From<&'app App> for Variables<'app> {
     fn from(app: &'app App) -> Self {
         let resources = app.connections().collect::<Vec<_>>();
-        let settings = app.exposed_settings().map(|(key, setting)| SettingBinding { key, variable: VariableName::from(key), hidden: matches!(setting, Setting::Secret) }).collect::<Vec<_>>();
+        let settings = app.exposed_settings().map(|(key, setting)| SettingBinding { key, variable: VariableName::from(key), hidden: matches!(setting, Setting::Secret {}) }).collect::<Vec<_>>();
         let encodings = resources.iter().flat_map(|(_, need)| &need.fields).map(|field| if field.encoding == Encoding::Store { Encoding::Text } else { field.encoding });
         let readers = encodings.chain(settings.first().map(|_| Encoding::Text)).collect();
         Self { resources, settings, readers }
@@ -68,10 +68,7 @@ fn is_public(need: &Connection<'_>) -> bool { properties(need.kind).iter().any(|
 pub(crate) fn fixture(app: &App, need: &Connection<'_>) -> Option<serde_json::Value> {
     match (&app.source, need.request) {
         (zirbana::app::source::Source::Files(_), _) => None,
-        (_, Request::Postgres(postgres)) => {
-            let request = Request::Postgres(zirbana::resource::postgres::Postgres { structure: app.structure(postgres), ..postgres.clone() });
-            Some(serde_json::json!(request))
-        }
+        (_, Request::Postgres(postgres)) => Some(serde_json::json!(Request::Postgres(app.fixture(postgres)))),
         _ => None,
     }
 }

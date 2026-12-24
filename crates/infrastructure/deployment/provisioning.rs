@@ -448,6 +448,18 @@ pub(crate) fn requested<T: DeserializeOwned>(operation: &journal::Operation) -> 
     Ok(evidence.map(|evidence| serde_path_to_error::deserialize(&evidence.intent)).transpose()?)
 }
 
+pub(crate) fn pending(operation: &journal::Operation) -> String {
+    match Evidence::of(operation) {
+        Ok(Some(evidence)) => match evidence.dispatch {
+            Dispatch::Prepared => "the request is recorded. Resume the deployment to submit it".to_owned(),
+            Dispatch::Sending => "the provider may have received the request. Its outcome is unknown".to_owned(),
+            Dispatch::Submitted(_) => "the provider accepted the request. Run `state repair` again to observe its result".to_owned(),
+        },
+        Ok(None) => "the operation has no confirmed outcome".to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
 pub(crate) fn dispatched(operation: &journal::Operation) -> Result<bool, DeploymentError> { Ok(Evidence::of(operation)?.is_some_and(|evidence| !matches!(evidence.dispatch, Dispatch::Prepared))) }
 
 pub(crate) fn submission(id: impl Into<Option<String>>, operation: Option<Operation>) -> Submission { Submission { id: id.into(), operation } }

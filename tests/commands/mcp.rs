@@ -11,7 +11,7 @@ use super::{Process, Project, bounded, receive, until};
 
 const DEFINITION: &str = r#"export default {
     schema: "<version>", backend: "agent",
-    apps: [{ id: "app:web", source: { node: { folder: "./web" } }, settings: { greeting: { setting: "from declaration" } } }]
+    apps: [{ id: "app:web", source: { node: { folder: "./web" } }, settings: { greeting: "from declaration" } }]
 };"#;
 
 struct Client {

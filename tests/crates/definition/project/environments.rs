@@ -20,7 +20,7 @@ fn backend(local: Option<&str>, environments: &str) -> String {
     const ROOT: &str = r#""hosted":["cloudflare.r2"]"#;
     const APPS: &str = r#"[
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"resources":{"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}},
-         "settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000},"work":{}}},
+         "settings":{"logLevel":"info","stripeKey":{"secret":{}}},"processes":{"web":{"port":3000},"work":{}}},
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}}
     ]"#;
     const HELD: [(&str, &str); 4] = [

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytesize::{GIB, MIB};
-use futures::future;
+use futures::{TryStreamExt, future};
 use google_cloud_compute_v1::client::{MachineTypes, Projects, Zones};
 use google_cloud_compute_v1::model::deprecation_status::State;
 use google_cloud_compute_v1::model::zone::Status;
@@ -14,8 +14,7 @@ use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use zirbana_accounts::google::{Client, optional};
 use zirbana_accounts::{Provider, ProviderError};
-use zirbana_costs::prices::Sku;
-use zirbana_costs::prices::google::Skus;
+use zirbana_costs::prices::google::{CatalogEntry, Skus};
 
 use super::{Availability, Charge, Location, LocationKind, Offer, Period, Price, Storage};
 use crate::hardware::{Hardware, architecture};
@@ -29,15 +28,30 @@ const CURRENCY: &str = "USD";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct Catalog(Arc<[Sku]>);
-
-struct Rate<'catalog> {
+struct Meter<'catalog> {
     subject: &'catalog str,
     group: &'catalog str,
-    dimension: &'catalog str,
-    amount: Decimal,
-    units: Decimal,
+    entry: &'catalog CatalogEntry,
+}
+
+impl Meter<'_> {
+    fn measures(&self, unit: &str) -> bool { self.entry.sku.prices.last().is_none_or(|price| price.base_unit == unit && price.unit.rsplit('.').next() == Some("h")) }
+
+    fn hourly_cost(&self, quantity: Decimal) -> Result<Decimal, String> {
+        let sku = &self.entry.sku;
+        let unknown = |reason: &str| format!("{} ({}): {reason}", sku.description, sku.id);
+        let price = sku.prices.last().ok_or_else(|| self.entry.price_error.as_ref().map_or_else(|| unknown("missing price"), ToString::to_string))?;
+        let tiers = &price.tiers;
+        let last = tiers.last().ok_or_else(|| unknown("missing rates"))?;
+        let ordered = tiers.iter().is_sorted_by(|left, right| left.usage_start < right.usage_start);
+        let flat = tiers.iter().skip_while(|tier| tier.unit_price.is_zero()).all(|tier| tier.unit_price == last.unit_price);
+        (ordered && flat && tiers.iter().all(|tier| tier.currency == CURRENCY && tier.usage_start >= Decimal::ZERO))
+            .then_some(())
+            .ok_or_else(|| unknown("usage tiers have no single public USD rate"))?;
+        let hour = Decimal::from(Duration::from_hours(1).as_secs());
+        let units = price.base_units_per_unit.and_then(|factor| factor.checked_div(hour)).ok_or_else(|| unknown("missing unit conversion"))?;
+        last.unit_price.checked_mul(quantity).and_then(|cost| cost.checked_div(units)).ok_or_else(|| unknown("hourly cost out of range"))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -97,7 +111,7 @@ pub(crate) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
     let availability = if availability == Availability::Offered && !found.accelerators.is_empty() && !failures.is_empty() { Availability::Unknown } else { availability };
     let (prices, price_warnings) = match price {
         Ok(price) => (price.into_iter().collect(), Vec::new()),
-        Err(error) => (Vec::new(), vec![error.to_string()]),
+        Err(warning) => (Vec::new(), vec![warning]),
     };
     let warnings = zone
         .as_ref()
@@ -131,44 +145,40 @@ pub(crate) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
     })
 }
 
-async fn price(client: &Client, machine: &MachineType, hardware: &Hardware, region: &str) -> Result<Price, ProviderError> {
+async fn price(client: &Client, machine: &MachineType, hardware: &Hardware, region: &str) -> Result<Price, String> {
     let name = machine.name.as_deref().unwrap_or_default();
-    let unpriced = |reason| ProviderError::configuration(Provider::Google, name, reason);
+    let unpriced = |reason: &str| format!("{name} in {region}: {reason}");
     if machine.bundled_local_ssds.as_ref().and_then(|disks| disks.partition_count).is_some_and(|count| count > 0) {
         return Err(unpriced("the billed capacity of the bundled local SSDs is unknown"));
     }
-    let Catalog(skus) = client.cached(COMPUTE_ENGINE, async || Skus { client: client.clone() }.list(COMPUTE_ENGINE, None, CURRENCY).await.map(|skus| Catalog(skus.into()))).await?;
-    let rates = skus
+    let catalog = async || {
+        let entries = Skus { client: client.clone() }.entries(COMPUTE_ENGINE, None, CURRENCY).await?;
+        entries.try_collect::<Vec<_>>().await.map(Arc::<[_]>::from)
+    };
+    let skus = client.cached(COMPUTE_ENGINE, catalog).await.map_err(|error| error.to_string())?;
+    let meters = skus
         .iter()
-        .filter(|sku| sku.usage.as_deref() == Some("OnDemand") && sku.family.as_deref() == Some("Compute") && sku.regions.iter().any(|id| id == region))
-        .filter_map(|sku| {
+        .filter_map(|entry| {
+            let sku = &entry.sku;
+            (sku.usage.as_deref() == Some("OnDemand") && sku.family.as_deref() == Some("Compute") && entry.covers(region)).then_some(())?;
             let (subject, _) = sku.description.split_once(" running in ")?;
-            let price = sku.prices.iter().max_by_key(|price| price.effective)?;
-            let rate = price.tiers.iter().max_by_key(|tier| tier.usage_start)?;
-            let units = price.base_units_per_unit?.checked_div(Duration::from_hours(1).as_secs().into())?;
-            (rate.currency == CURRENCY && price.unit.rsplit('.').next() == Some("h")).then_some(Rate {
-                subject,
-                group: sku.group.as_deref()?,
-                dimension: &price.base_unit,
-                amount: rate.unit_price,
-                units,
-            })
+            Some(Meter { subject, group: sku.group.as_deref()?, entry })
         })
         .collect::<Vec<_>>();
-    let parts = charges(&rates, name, machine, hardware).ok_or_else(|| unpriced("the regional catalog has no unique on-demand price for every part of the machine"))?;
-    let product = format!("{name} ({}, {region})", parts.iter().map(|(subject, _)| subject).format(", "));
-    Ok(Price::public(product, CURRENCY.to_owned(), parts.iter().map(|(_, amount)| amount).sum(), Charge::Usage, Period::Hour))
+    let parts = components(&meters, name, machine, hardware).ok_or_else(|| unpriced("the regional catalog has no unique on-demand price for every part of the machine"))?;
+    let amount = parts.iter().try_fold(Decimal::ZERO, |total, (meter, quantity)| total.checked_add(meter.hourly_cost(*quantity)?).ok_or_else(|| unpriced("the hourly cost is out of range")))?;
+    let product = format!("{name} ({}, {region})", parts.iter().map(|(meter, _)| meter.subject).format(", "));
+    Ok(Price::public(product, CURRENCY.to_owned(), amount, Charge::Usage, Period::Hour))
 }
 
-fn charges<'catalog>(rates: &[Rate<'catalog>], name: &str, machine: &MachineType, hardware: &Hardware) -> Option<Vec<(&'catalog str, Decimal)>> {
-    let cost = |rate: &Rate<'catalog>, quantity: Decimal| Some((rate.subject, rate.amount.checked_mul(quantity)?.checked_div(rate.units)?));
-    let billed = |unit: &str, quantity, select: &dyn Fn(&Rate<'_>) -> bool| {
-        let rate = rates.iter().filter(|rate| rate.dimension == unit && select(rate)).exactly_one().ok()?;
-        cost(rate, quantity)
+fn components<'catalog>(meters: &'catalog [Meter<'catalog>], name: &str, machine: &MachineType, hardware: &Hardware) -> Option<Vec<(&'catalog Meter<'catalog>, Decimal)>> {
+    let billed = |unit: &str, quantity, select: &dyn Fn(&Meter<'_>) -> bool| {
+        let meter = meters.iter().filter(|meter| meter.measures(unit) && select(meter)).exactly_one().ok()?;
+        Some((meter, quantity))
     };
     if matches!(name, "f1-micro" | "g1-small") {
         let group = name.replace('-', "");
-        return Some(vec![billed("s", Decimal::ONE, &|rate| rate.group.eq_ignore_ascii_case(&group))?]);
+        return Some(vec![billed("s", Decimal::ONE, &|meter| meter.group.eq_ignore_ascii_case(&group))?]);
     }
     let cores = match shared_cores(name) {
         Some(fraction) => fraction,
@@ -200,26 +210,26 @@ fn charges<'catalog>(rates: &[Rate<'catalog>], name: &str, machine: &MachineType
         fixed.then_some(0)
     };
     let piece = |unit: &str, suffix: &str, quantity| {
-        let matches = rates.iter().filter(|rate| rate.dimension == unit).filter_map(|rate| Some((family(rate.subject.strip_suffix(suffix)?)?, rate)));
-        let (specificity, rate) = matches.max_set_by_key(|(specificity, _)| *specificity).into_iter().exactly_one().ok()?;
-        Some((specificity, cost(rate, quantity)?))
+        let matches = meters.iter().filter(|meter| meter.measures(unit)).filter_map(|meter| Some((family(meter.subject.strip_suffix(suffix)?)?, meter)));
+        let (specificity, meter) = matches.max_set_by_key(|(specificity, _)| *specificity).into_iter().exactly_one().ok()?;
+        Some((specificity, (meter, quantity)))
     };
     let (cpu_series, cpu) = piece("s", " Core", cores)?;
     let (ram_series, ram) = piece("By.s", " Ram", normal)?;
     (cpu_series == ram_series).then_some(())?;
     let mut parts = vec![cpu, ram];
     if memory > normal {
-        parts.push(billed("By.s", memory - normal, &|rate| rate.subject == "Custom Extended Instance Ram")?);
+        parts.push(billed("By.s", memory - normal, &|meter| meter.subject == "Custom Extended Instance Ram")?);
     }
     if series == "m2" {
-        parts.push(billed("s", cores, &|rate| rate.subject == "Memory Optimized Upgrade Premium for Memory-optimized Instance Core")?);
-        parts.push(billed("By.s", memory, &|rate| rate.subject == "Memory Optimized Upgrade Premium for Memory-optimized Instance Ram")?);
+        parts.push(billed("s", cores, &|meter| meter.subject == "Memory Optimized Upgrade Premium for Memory-optimized Instance Core")?);
+        parts.push(billed("By.s", memory, &|meter| meter.subject == "Memory Optimized Upgrade Premium for Memory-optimized Instance Ram")?);
     }
     let model = |text: &str| text.to_ascii_lowercase().split(['-', ' ']).filter(|word| !matches!(*word, "tesla" | "gpu" | "")).map(str::to_owned).collect::<BTreeSet<_>>();
     for unit in &machine.accelerators {
         let wanted = model(unit.guest_accelerator_type.as_deref()?);
         let count = u32::try_from(unit.guest_accelerator_count?).ok()?;
-        parts.push(billed("s", count.into(), &|rate| rate.group == "GPU" && model(rate.subject) == wanted)?);
+        parts.push(billed("s", count.into(), &|meter| meter.group == "GPU" && model(meter.subject) == wanted)?);
     }
     Some(parts)
 }

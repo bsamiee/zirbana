@@ -60,7 +60,7 @@ pub enum Request {
     #[schemars(description = "Receive and process jobs from a named queue. Exactly one app can receive from each named queue.")]
     #[schemars(transform = Annotation::Builder { name: "receive", module: "zirbana", positional: vec!["queue"] })]
     Receive(Receive),
-    #[schemars(description = "Access to the environment's identity provider. An app can validate tokens and register a client for sign-in.")]
+    #[schemars(description = "Request sign-in for an app or native client. Identity provider deployment is unavailable.")]
     #[schemars(transform = Annotation::Builder { name: "identity", module: "zirbana", positional: vec![] })]
     Identity(Identity),
     #[schemars(untagged)]
@@ -178,7 +178,7 @@ pub const fn shared(request: &Request) -> Option<&Name> {
 
 pub(crate) const fn database_reference() -> Annotation<'static> {
     _ = core::mem::offset_of!(crate::app::App, resources);
-    Annotation::Key { field: stringify!(resources), tag: Some(RequestTag::Postgres.into_str()) }
+    Annotation::Key { field: stringify!(resources), tag: RequestTag::Postgres.into_str() }
 }
 
 fn queue_without_options(schema: &mut Schema) {

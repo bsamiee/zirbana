@@ -79,33 +79,20 @@ impl Resources<'_> {
 
     pub(super) async fn discover(&self, state: &Snapshot<Deployed>, hosted: &BTreeSet<Name>, data: &BTreeSet<String>) -> Result<(Vec<(OperationTarget, Effect)>, Vec<Outcome>), DeploymentError> {
         let (mut effects, mut outcomes, mut defaults) = (Vec::new(), Vec::new(), Vec::new());
-        for target in &undeclared(state, self.named, hosted, self.accounts, self.project).await? {
-            let kept = |reason: String| Outcome::Kept { target: target.clone(), reason };
-            if self.is_default_subnet(state, target) {
-                defaults.push(target.clone());
+        for target in undeclared(state, self.named, hosted, self.accounts, self.project).await? {
+            if self.is_default_subnet(state, &target) {
+                defaults.push(target);
                 continue;
             }
-            match self.effect(state, target, data).await {
-                Ok(Ok(effect)) => effects.push((target.clone(), effect)),
-                Ok(Err(reason)) => outcomes.push(kept(reason)),
+            match self.effect(state, &target, data, &outcomes).await {
+                Ok(Ok(effect)) => effects.push((target, effect)),
+                Ok(Err(reason)) => outcomes.push(Outcome::Kept { target, reason }),
                 Err(error @ DeploymentError::Store(_)) => return Err(error),
-                Err(error) => outcomes.push(unavailable(Location::Native(target.clone()), error)),
+                Err(error) => outcomes.push(unavailable(Location::Native(target), error)),
             }
         }
-        let holding = |held: &OperationTarget, target: &OperationTarget| matches!((held, target), (OperationTarget::Subnet { network, .. }, OperationTarget::VirtualNetwork(name)) if network == name);
-        let held = outcomes.iter().filter_map(|outcome| match outcome {
-            Outcome::Kept { target, .. } | Outcome::Unavailable { location: Location::Native(target), .. } => Some(target.clone()),
-            _ => None,
-        });
-        let held = held.collect::<Vec<_>>();
-        let (effects, blocked): (Vec<_>, Vec<_>) = effects.into_iter().partition(|(target, _)| !held.iter().any(|held| holding(held, target)));
-        outcomes.extend(blocked.into_iter().map(|(target, _)| Outcome::Kept { target, reason: "one of its subnets stays".to_owned() }));
-        outcomes.extend(
-            defaults
-                .into_iter()
-                .filter(|subnet| !effects.iter().any(|(target, _)| holding(subnet, target)))
-                .map(|target| Outcome::Kept { target, reason: "the default subnet belongs to its network".to_owned() }),
-        );
+        let retained = defaults.into_iter().filter(|subnet| !effects.iter().any(|(target, _)| depends_on(subnet, target)));
+        outcomes.extend(retained.map(|target| Outcome::Kept { target, reason: "the default subnet belongs to its network".to_owned() }));
         let unknown = data.iter().filter(|name| !effects.iter().any(|(target, _)| target.to_string() == **name)).join(", ");
         if !unknown.is_empty() {
             let reason = format!(
@@ -117,7 +104,7 @@ impl Resources<'_> {
         Ok((effects, outcomes))
     }
 
-    async fn effect(&self, state: &Snapshot<Deployed>, target: &OperationTarget, data: &BTreeSet<String>) -> Result<Result<Effect, String>, DeploymentError> {
+    async fn effect(&self, state: &Snapshot<Deployed>, target: &OperationTarget, data: &BTreeSet<String>, outcomes: &[Outcome]) -> Result<Result<Effect, String>, DeploymentError> {
         let Some((id, created)) = origin(state, target) else { return Ok(Err("it has no recorded origin".to_owned())) };
         if created.outcome().is_none() {
             return Ok(Err("the provider has not confirmed its creation or adoption".to_owned()));
@@ -128,8 +115,13 @@ impl Resources<'_> {
         if let Some(machine) = self.occupant(state, target) {
             return Ok(Err(format!("machine {machine} runs in it")));
         }
+        let mut held = outcomes.iter().filter_map(|outcome| match outcome {
+            Outcome::Kept { target: retained, .. } | Outcome::Unavailable { location: Location::Native(retained), .. } => Some(retained),
+            _ => None,
+        });
         let is_data = matches!(target, OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::ManagedDatabase(_));
         let (resource, attached) = match target {
+            OperationTarget::VirtualNetwork(_) if let Some(dependent) = held.find(|retained| depends_on(retained, target)) => return Ok(Err(format!("{dependent} remains"))),
             OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::Address(_) => {
                 let found = crate::storage::find(self.recorded, self.accounts, state, target).await?;
                 if matches!(found.as_ref().map(|asset| &asset.observed), Some(AssetDetails::Address(address)) if !address.release_supported) {
@@ -179,6 +171,14 @@ impl Resources<'_> {
             OperationTarget::Tunnel { .. } => crate::ingress::edge::remove((self.recorded, self.project), self.accounts, dockers, target, run).await,
             _ => Box::pin(self.topology().remove(target, run)).await,
         }
+    }
+}
+
+fn depends_on(resource: &OperationTarget, target: &OperationTarget) -> bool {
+    match (resource, target) {
+        (OperationTarget::Subnet { network, .. }, OperationTarget::VirtualNetwork(name)) => network == name,
+        (OperationTarget::Peering { network, peer }, OperationTarget::VirtualNetwork(name)) => network == name || peer == name,
+        _ => false,
     }
 }
 

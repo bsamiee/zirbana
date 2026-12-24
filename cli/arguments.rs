@@ -11,7 +11,7 @@ use zirbana::quantities::{Duration, Size};
 use zirbana_deployment::continuity::schedule;
 use zirbana_deployment::host::STARTED;
 use zirbana_deployment::requests::{
-    Adopt, Apply, BackupCreate, BackupList, BackupTest, Connect, Cost, Delivery, Destroy, Exec, Generate, History, Inspect, Logs, Metrics, Objective, Plan, Probe, Query, ReleaseImport, Repair,
+    Adopt, Apply, BackupCreate, BackupList, BackupTest, Connect, Cost, Daemon, Delivery, Destroy, Exec, Generate, History, Inspect, Logs, Metrics, Objective, Plan, Probe, Query, ReleaseImport, Repair,
     Request, Review, Revisions, Rollback, Unlock,
 };
 use zirbana_deployment::worker;
@@ -94,6 +94,8 @@ pub(crate) enum Command {
     Connect(Connect),
     #[command(about = Logs::ABOUT)]
     Logs(Logs),
+    #[command(about = Daemon::ABOUT)]
+    Daemon(Report<Daemon>),
     #[command(about = Exec::ABOUT)]
     Exec(Exec),
     #[command(subcommand, about = "Inspect and recover named deployment state")]

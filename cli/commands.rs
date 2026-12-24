@@ -79,6 +79,7 @@ fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
         Command::Backup(Backup::List(report)) => project.answer(report),
         Command::Backup(Backup::Test(report)) => project.answer(report),
         Command::Delivery(report) => project.answer(report),
+        Command::Daemon(report) => project.answer(report),
         Command::Metrics(report) => project.answer(report),
         Command::Cost(report) => project.answer(report),
         Command::Telemetry(Telemetry::Query(report)) => project.answer(report),

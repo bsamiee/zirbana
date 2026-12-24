@@ -1,6 +1,6 @@
 """Two apps whose queues are homed in different databases."""
 
-from zirbana import app, aws, azure, backend, cloudflare, environment, instance, local, machine, node, place, postgres, queue, receive, route, setting
+from zirbana import app, aws, azure, backend, cloudflare, environment, instance, local, machine, node, place, postgres, queue, receive, route
 
 orders = postgres()
 invoices = queue("invoices", from_=orders)
@@ -12,13 +12,11 @@ billing = app(
     resources={"ledger": ledger, "warehouse": warehouse, "invoices": receive(invoices, database=ledger), "imports": queue(database=warehouse)},
     processes={"work": {"entry": ["work.js"]}},
 )
-label = setting("standard")
-default_label = setting("standard")
 shop = app(
     "shop",
-    node("./apps/shop", env={"MODE": label, "DEFAULT_MODE": default_label}),
+    node("./apps/shop", env={"MODE": "chosen", "DEFAULT_MODE": "other"}),
     resources={"db": orders, "invoices": invoices},
-    settings={"chosen": label, "other": default_label},
+    settings={"chosen": "standard", "other": "standard"},
     processes={"web": {"port": 3000}},
 )
 primary = machine("primary", aws.ec2(instance_type="c8g.large", region="us-east-1", zone="us-east-1a"))

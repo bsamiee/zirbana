@@ -37,10 +37,10 @@ async fn up_serves_a_built_app_exec_reuses_its_database_and_interrupt_releases_t
     let sdk = Url::from_file_path(repository.join("sdks/typescript/zirbana/definition.ts")).map_err(|()| "cannot form the SDK module URL")?;
     let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
     let definition = format!(
-        r#"import {{ app, backend, node, postgres, setting }} from "{sdk}";
+        r#"import {{ app, backend, node, postgres }} from "{sdk}";
 export default backend("{backend}", app("portfolio", node("./portfolio"), {{
     resources: {{ db: postgres() }},
-    settings: {{ logLevel: setting("notice") }},
+    settings: {{ logLevel: "notice" }},
     processes: {{
         web: {{ entry: ["node", "server.js"], port: {port}, memory: "64MiB", cpus: 1, keep: {{ ready: {{ http: "/ready" }} }} }},
         work: {{ entry: ["node", "--input-type=module", "-e", "import {{ resources }} from './zirbana/resources.ts'; process.exitCode = resources().logLevel === 'notice' ? 0 : 23"], once: true }}

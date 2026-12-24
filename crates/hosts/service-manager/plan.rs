@@ -89,12 +89,13 @@ impl ServiceManager {
     pub fn plan(&self, prefix: &str, services: &[Service], observation: &Observation) -> Result<Plan, NEVec<ServiceError>> {
         let Observation { files: held, services: loaded, digests, offline, interrupted, .. } = observation;
         let refused = services.iter().flat_map(|service| self.manager.native().refused(self, service, observation).into_iter().map(|(field, found)| self.unsupported(&service.id.name, field, found)));
+        let unowned = services.iter().filter(|service| !is_owned(prefix, &service.id.name)).map(|service| ServiceError::Unowned { service: service.id.name.clone(), prefix: prefix.to_owned() });
         let duplicates = services.iter().map(|service| &service.id.name).duplicates().map(|name| ServiceError::Duplicate { service: name.clone() });
         let (wanted, failed): (BTreeMap<_, _>, Vec<_>) = services.iter().map(|service| self.files(service).map(|files| (service.id.name.as_str(), UnitSpec { service, files }))).partition_result();
-        NEVec::try_from_vec(refused.chain(failed).chain(duplicates).collect()).map_or(Ok(()), Err)?;
+        NEVec::try_from_vec(unowned.chain(refused).chain(failed).chain(duplicates).collect()).map_or(Ok(()), Err)?;
 
         let timers = self.timers(prefix, held);
-        let mut overrides = wanted.iter().filter_map(|(&name, wanted)| Some((name, self.overrides(wanted, loaded, &timers)?))).collect::<BTreeMap<_, _>>();
+        let mut overrides = wanted.iter().filter_map(|(&name, wanted)| Some((name, self.overrides(wanted, observation, &timers)?))).collect::<BTreeMap<_, _>>();
         let mut removals = self.removals(prefix, &wanted, observation, |id| overrides.contains_key(id.name.as_str()) || timers.contains_key(id));
 
         let graph = dependencies(&wanted)?;
@@ -135,11 +136,16 @@ impl ServiceManager {
     }
 
     fn owner(&self, prefix: &str, path: &Path) -> Option<(ServiceId, FileKind)> {
+        let kind = FileKind::of(path)?;
         let name = path.file_stem()?.to_str()?;
         let parent = path.parent()?;
         let scope = Scope::ALL.into_iter().find(|&scope| parent == self.units(scope) || parent == self.folders(scope).state)?;
-        let id = is_label(name.strip_prefix(prefix)?).then(|| ServiceId::new(name.to_owned(), scope))?;
-        self.service_paths(&id).values().any(|owned| owned == path).then_some(id).zip(FileKind::of(path))
+        let id = is_owned(prefix, name).then(|| ServiceId::new(name.to_owned(), scope))?;
+        let owned = match kind {
+            FileKind::Service | FileKind::PropertyList => [Start::Login, Start::Manual].into_iter().any(|start| self.unit_path(&id, start) == path),
+            FileKind::Timer | FileKind::Environment => self.associated_paths(&id, true).any(|owned| owned == path),
+        };
+        owned.then_some((id, kind))
     }
 
     fn timers(&self, prefix: &str, held: &BTreeMap<PathBuf, Vec<u8>>) -> BTreeMap<ServiceId, PathBuf> {
@@ -151,9 +157,9 @@ impl ServiceManager {
             .collect()
     }
 
-    fn overrides(&self, UnitSpec { service, files }: &UnitSpec<'_>, loaded: &BTreeMap<ServiceId, ServiceStatus>, timers: &BTreeMap<ServiceId, PathBuf>) -> Option<NEVec<PathBuf>> {
+    fn overrides(&self, UnitSpec { service, files }: &UnitSpec<'_>, observation: &Observation, timers: &BTreeMap<ServiceId, PathBuf>) -> Option<NEVec<PathBuf>> {
         let unit = self.unit_path(&service.id, service.start);
-        let native = native_overrides(&service.id, loaded.get(&service.id), &unit, |path| files.contains_key(path));
+        let native = native_overrides(&service.id, observation, &unit, |path| files.contains_key(path));
         NEVec::try_from_vec(native.into_iter().chain(timers.get(&service.id).cloned()).unique().collect())
     }
 
@@ -162,7 +168,7 @@ impl ServiceManager {
             let (id, kind) = self.owner(prefix, path)?;
             (kind != FileKind::Timer).then(|| (id, Some(path.clone())))
         });
-        let listed = observation.services.keys().filter(|id| id.name.strip_prefix(prefix).is_some_and(is_label)).map(|id| (id.clone(), None));
+        let listed = observation.services.keys().filter(|id| is_owned(prefix, &id.name)).map(|id| (id.clone(), None));
         let present = grouped::<_, _, BTreeSet<PathBuf>>(filed.chain(listed));
         grouped(present.into_iter().filter(|(id, _)| !kept(id)).filter_map(|(id, paths)| {
             let own = wanted.get(id.name.as_str()).filter(|wanted| wanted.service.id.scope == id.scope);
@@ -170,7 +176,7 @@ impl ServiceManager {
             (own.is_none() || !stray.is_empty()).then(|| {
                 let unit = self.unit_path(&id, Start::Login);
                 let manual = self.unit_path(&id, Start::Manual);
-                let overrides = native_overrides(&id, observation.services.get(&id), &unit, |path| path == &unit || path == &manual);
+                let overrides = native_overrides(&id, observation, &unit, |path| path == &unit || path == &manual);
                 let action = NEVec::try_from_vec(overrides).map_or_else(|| Action::Remove(stray.into_iter().chain(self.associated_paths(&id, false)).collect()), Action::Overridden);
                 (id.name.clone(), [Change { service: id, action, upload: None, readiness: None }])
             })
@@ -178,11 +184,13 @@ impl ServiceManager {
     }
 }
 
-fn native_overrides(id: &ServiceId, status: Option<&ServiceStatus>, unit: &Path, owns: impl Fn(&PathBuf) -> bool) -> Vec<PathBuf> {
+fn native_overrides(id: &ServiceId, observation: &Observation, unit: &Path, owns: impl Fn(&PathBuf) -> bool) -> Vec<PathBuf> {
+    let status = observation.services.get(id);
+    let masked = status.is_some_and(|status| status.masked) || (FileKind::of(unit) == Some(FileKind::Service) && observation.files.get(unit).is_some_and(Vec::is_empty));
     let drop_in = format!("{}.service.d", id.name);
     let fragments = status.into_iter().filter_map(|status| status.fragment.as_ref()).filter(|path| !owns(path));
     let drop_ins = status.into_iter().flat_map(|status| &status.drop_ins).filter(|path| path.parent().and_then(Path::file_name).is_some_and(|name| name == drop_in.as_str()));
-    drop_ins.chain(fragments).cloned().chain(status.filter(|status| status.masked).map(|_| unit.to_owned())).unique().collect()
+    drop_ins.chain(fragments).cloned().chain(masked.then(|| unit.to_owned())).unique().collect()
 }
 
 fn dependencies<'service>(wanted: &BTreeMap<&'service str, UnitSpec<'service>>) -> Result<DiGraphMap<&'service str, ()>, ServiceError> {
@@ -220,4 +228,6 @@ pub(crate) fn action(start: Start, loaded: Option<bool>, changed: bool, files: B
     }
 }
 
-fn is_label(text: &str) -> bool { text.starts_with(|first: char| first.is_ascii_lowercase()) && text.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) }
+fn is_owned(prefix: &str, name: &str) -> bool {
+    matches!(name.strip_prefix(prefix).map(str::as_bytes), Some([b'a'..=b'z', rest @ ..]) if rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')))
+}

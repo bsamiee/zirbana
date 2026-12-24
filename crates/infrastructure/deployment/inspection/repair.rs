@@ -24,7 +24,7 @@ use crate::machines::connections::{Connections, enrolled};
 use crate::ownership::project;
 use crate::record::Deployed;
 use crate::remote::{environment_store, server};
-use crate::{DeploymentError, application, ingress, network, retirement, storage};
+use crate::{DeploymentError, application, ingress, network, provisioning, retirement, storage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -260,9 +260,12 @@ impl Recovery<'_> {
             _ => return receipts::settle(self.project, claim, docker, id, entry).await,
         };
         Ok(isolated(recovered)?.and_then(|proved| {
-            proved.then(|| claim.state().journal().get(id).and_then(Operation::outcome).cloned()).flatten().ok_or_else(|| match id.action {
-                OperationAction::Retire => "its owner still holds it. The next `destroy` looks again and removes it".to_owned(),
-                _ => "its owner holds no finished result of it. The next `apply` looks again and sends what is absent".to_owned(),
+            proved.then(|| claim.state().journal().get(id).and_then(Operation::outcome).cloned()).flatten().ok_or_else(|| {
+                let latest = claim.state().journal().get(id).unwrap_or(entry);
+                match id.action {
+                    OperationAction::Retire => "removal is unconfirmed. Run `destroy` again to review what remains".to_owned(),
+                    _ => provisioning::pending(latest),
+                }
             })
         }))
     }

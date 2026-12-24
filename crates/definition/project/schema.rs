@@ -27,8 +27,7 @@ pub enum Annotation<'text> {
     },
     Key {
         field: &'text str,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tag: Option<&'text str>,
+        tag: &'text str,
     },
     Attach {
         reference: &'text str,

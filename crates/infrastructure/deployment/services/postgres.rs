@@ -34,6 +34,7 @@ use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget, ShareRequest, raised};
 use crate::containers::write_file;
 use crate::record::{Instance, InstanceRecord};
+use crate::worker::QueueActivity;
 use crate::{DeploymentError, DriverError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -103,7 +104,7 @@ impl Service for Postgres {
         shares: ServiceShares<'_>,
         before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
     ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
-        reconcile(target, &shares.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>(), before).await
+        reconcile(target, &shares.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>(), shares.queue_activity, before).await
     }
 }
 
@@ -180,9 +181,10 @@ fn created<'change>(changes: impl IntoIterator<Item = &'change DatabaseChange>) 
 pub(crate) async fn reconcile(
     target: ServiceTarget<'_>,
     desired: &[DatabaseRequest<'_>],
+    activity: &BTreeMap<String, QueueActivity>,
     before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
 ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
-    let (plan, work, mut refused) = match review(target, desired).await {
+    let (plan, work, mut refused) = match review(target, desired, activity).await {
         Ok(reviewed) => reviewed,
         Err(failures) => return Ok((BTreeSet::new(), failures.into_iter().collect())),
     };
@@ -192,7 +194,11 @@ pub(crate) async fn reconcile(
     Ok((created, refused))
 }
 
-async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>]) -> Result<(ServerPlan, BTreeMap<String, QueuePlan>, Vec<DriverError>), NEVec<DriverError>> {
+async fn review(
+    target: ServiceTarget<'_>,
+    desired: &[DatabaseRequest<'_>],
+    activity: &BTreeMap<String, QueueActivity>,
+) -> Result<(ServerPlan, BTreeMap<String, QueuePlan>, Vec<DriverError>), NEVec<DriverError>> {
     let ServiceTarget { stored, bound, .. } = target;
     let server = server(endpoints(stored).map_err(DriverError::from)?, bound);
     let (open_files, free_bytes) = tokio::join!(open_files(target), free_bytes(target));
@@ -208,8 +214,11 @@ async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>]) -> R
         let recorded_relay = roles.additional.first().is_some_and(|relay| stored.instance.share_secret(relay, Generated::Password).is_some());
         (!wanted.is_empty() || recorded_relay && held.is_some_and(|state| state.is_marked)).then_some((database, roles, wanted, held.is_some()))
     });
+    let empty = &QueueActivity::default();
     let queueing = stream::iter(homes)
-        .map(async |(database, roles, wanted, exists)| queues::plan(&server, roles, wanted, exists).await.map(|work| (database, roles, work)).map_err(|source| Box::new((database.clone(), source))))
+        .map(async |(database, roles, wanted, exists)| {
+            queues::plan(&server, roles, wanted, exists, activity.get(database).unwrap_or(empty)).await.map(|work| (database, roles, work)).map_err(|source| Box::new((database.clone(), source)))
+        })
         .buffered(bound.get())
         .collect::<Vec<_>>();
     let (work, unread): (Vec<_>, Vec<_>) = queueing.await.into_iter().partition_result();

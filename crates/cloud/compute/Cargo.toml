@@ -15,6 +15,11 @@ doctest = false
 bench = false
 
 [[test]]
+name = "google"
+path = "../../../tests/crates/cloud/compute/google.rs"
+required-features = ["google"]
+
+[[test]]
 name = "host"
 path = "../../../tests/crates/cloud/compute/host/main.rs"
 test = false
@@ -58,7 +63,9 @@ zirbana-accounts.workspace = true
 zirbana-costs = { workspace = true, optional = true }
 
 [dev-dependencies]
-aws-sdk-ec2.workspace = true
+google-cloud-billing-v1.workspace = true
+rstest.workspace = true
+serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 

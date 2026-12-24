@@ -18,6 +18,9 @@ bench   = false
 name = "configuration"
 path = "../../../tests/crates/definition/configuration/main.rs"
 
+[features]
+postgres = ["dep:zirbana-postgres"]
+
 [dependencies]
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
@@ -36,6 +39,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "s
 toml.workspace = true
 zirbana.workspace = true
 zirbana-filesystem.workspace = true
+zirbana-postgres = { workspace = true, optional = true }
 zirbana-resources.workspace = true
 
 [dev-dependencies]

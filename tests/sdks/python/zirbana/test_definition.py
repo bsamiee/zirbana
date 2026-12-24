@@ -56,15 +56,15 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                     from collections import UserList
                     from types import MappingProxyType
                     from zirbana import app, backend, container, daemon, ephemeral, files, local, node, secret
-                    primary, fallback = secret(), secret()
-                    build = node("./catalog", env={"PRIMARY": primary, "FALLBACK": fallback})
+
+                    build = node("./catalog", env={"MODE": "mode"})
                     shop = app(
                         "shop",
                         files("dist", build),
                         processes={"web": {"entry": ("node", "serve.js"), "port": 8080}},
-                        settings={"catalogToken": primary, "spareToken": fallback},
+                        settings={"mode": "secret"},
                     )
-                    preview = app("preview", build, resources={"catalog": shop["processes"]["web"]}, settings={"previewToken": primary, "previewFallback": fallback})
+                    preview = app("preview", build, resources={"catalog": shop["processes"]["web"]}, settings={"mode": "preview", "catalogToken": secret()})
                     ingest = daemon("ingest", command=("import-feed", "daily"), env={})
                     finish = daemon("finish", command=("publish-feed",), after=UserList([ingest]))
                     env = MappingProxyType({"MODE": ""})
@@ -80,15 +80,15 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                 "apps": [
                     {
                         "id": "app:shop",
-                        "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./catalog", "env": {"PRIMARY": "catalogToken", "FALLBACK": "spareToken"}}}}},
+                        "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./catalog", "env": {"MODE": "mode"}}}}},
                         "processes": {"web": {"entry": ["node", "serve.js"], "port": 8080}},
-                        "settings": {"catalogToken": "secret", "spareToken": "secret"},
+                        "settings": {"mode": "secret"},
                     },
                     {
                         "id": "app:preview",
-                        "source": {"node": {"folder": "./catalog", "env": {"PRIMARY": "previewToken", "FALLBACK": "previewFallback"}}},
+                        "source": {"node": {"folder": "./catalog", "env": {"MODE": "mode"}}},
                         "resources": {"catalog": {"app": "app:shop", "process": "web"}},
-                        "settings": {"previewToken": "secret", "previewFallback": "secret"},
+                        "settings": {"mode": "preview", "catalogToken": {"secret": {}}},
                     },
                 ],
                 "local": {
@@ -107,6 +107,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                 (("apps", 0, "processes", "web"), "backend.py", 6),
                 (("apps", 1), "backend.py", 12),
                 (("apps", 1, "source"), "backend.py", 5),
+                (("apps", 1, "settings", "catalogToken"), "backend.py", 12),
                 (("local",), "backend.py", 19),
                 (("local", "containers", 0), "backend.py", 17),
                 (("local", "containers", 1), "backend.py", 18),

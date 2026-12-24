@@ -66,10 +66,6 @@ class Row[R](_Written):
                 raise _refused(builder, field, "a row", row)
 
 
-class _Word(str):
-    __slots__ = ()
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Accepted:
     """Values a builder argument takes as a reference."""
@@ -110,15 +106,13 @@ def _listed(items: Sequence[str], /) -> str:
 
 
 def written[V](value: V, kind: type[_Written] = _Written, /, *, target: tuple[str, object] | None = None, declaration: str | None = None) -> V:
-    """Hold the line that wrote a record or a word."""
+    """Hold the line that wrote a record."""
     match value:
         case dict():
             record = kind(value)
             record.target = target
             record.declaration = declaration
             return cast("V", record)
-        case str():
-            return cast("V", _Word(value))
         case _:
             return value
 
@@ -215,7 +209,7 @@ def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequen
 
     def at(held: object, path: Sequence[str | None]) -> object:
         match path:
-            case [] if isinstance(held, _Written | _Word):
+            case [] if isinstance(held, _Written):
                 match names[id(held)]:
                     case [name]:
                         return name

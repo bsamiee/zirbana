@@ -4,6 +4,7 @@ import { app, backend, environment, machine, node, postgres, ssh } from 'zirbana
 
 const db = postgres({
     structure: './sql',
+    queries: './queries',
     extensions: ['pg_stat_statements', 'pg_trgm'],
     settings: { statement_timeout: '3s', jit: false },
 });

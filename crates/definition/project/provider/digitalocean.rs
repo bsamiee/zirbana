@@ -21,7 +21,7 @@ pub struct Server {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "DigitaloceanPostgres", description = "DigitalOcean Managed PostgreSQL. The engine can provision databases without schema, queue, or stream reconciliation.")]
+#[schemars(rename = "DigitaloceanPostgres", description = "DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams.")]
 pub struct Postgres {
     #[schemars(description = "The DigitalOcean region slug.")]
     pub region: String,

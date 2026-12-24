@@ -1,13 +1,15 @@
-// --- [DECLARATIONS] -------------------------------------------------------------------
+// --- [DECLARATIONS] --------------------------------------------------------------------
 
 import {named, written} from "#/values";
 
+/** An Azure virtual machine size in a subscription and location. */
 function virtualMachine(options: import("#/definition").AzureVirtualMachine): {
     readonly "azure.virtualMachine": import("#/definition").AzureVirtualMachine;
 } {
     return written({ "azure.virtualMachine": { ...options } });
 }
 
+/** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
 function flexibleServer(options: import("#/definition").AzureFlexibleServer): {
     readonly "azure.flexibleServer": import("#/definition").AzureFlexibleServer;
 } {
@@ -29,7 +31,11 @@ function virtualNetwork(subscription: string, resourceGroup: string, region: str
     return written({ "azure.virtualNetwork": { ...options, subscription: subscription, resourceGroup: resourceGroup, region: region } });
 }
 
-/** @param user Administrator username required by Azure for the VM. */
+/**
+ * Provision a virtual machine with a caller-selected image.
+ *
+ * @param user Administrator username required by Azure for the VM.
+ */
 function vm(resourceGroup: string, image: import("#/definition").AzureVmImage, user: import("#/definition").UserName, options: Omit<import("#/definition").AzureLaunch, "resourceGroup" | "image" | "user"> = {}): {
     readonly "azure.vm": import("#/definition").AzureLaunch;
 } {

@@ -42,6 +42,9 @@ pub struct Deployed {
     pub hosts: BTreeMap<Name, String>,
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, DisplayFromStr>")]
     pub volumes: BTreeMap<Name, Name>,
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_containers: BTreeMap<String, String>,
     pub record: Record,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared: Option<Box<Environment>>,
@@ -54,8 +57,13 @@ impl Deployed {
         let sources = prior.machine_assets.0.iter().filter(|asset| live(asset.key().into())).filter_map(Asset::dependency).collect::<Vec<_>>();
         let missing = |key: &AssetKey| current.machine_assets.0.iter().all(|asset| asset.key() != *key);
         let assets = prior.machine_assets.0.into_iter().filter(|asset| missing(&asset.key()) && (live(asset.key().into()) || sources.contains(&asset.key()))).collect::<Vec<_>>();
-        let scopes = |id: &Id<{ Kind::Machine }>| assets.iter().any(|asset| asset.scope() == Some(id) || asset.attachment() == Some(id));
-        let machines = prior.machines.into_iter().filter(|machine| scopes(&machine.id) && current.machines.iter().all(|held| held.id != machine.id)).collect::<Vec<_>>();
+        let needed = |id: &Id<{ Kind::Machine }>| {
+            live(OperationTarget::Machine(id.clone()))
+                || self.hosts.contains_key(id.name())
+                || self.servers.contains_key(id.name())
+                || assets.iter().any(|asset| asset.scope() == Some(id) || asset.attachment() == Some(id))
+        };
+        let machines = prior.machines.into_iter().filter(|machine| needed(&machine.id) && current.machines.iter().all(|held| held.id != machine.id)).collect::<Vec<_>>();
         let networks = prior.networks.into_iter().filter(|network| live(OperationTarget::VirtualNetwork(network.name.clone())) && current.networks.iter().all(|held| held.name != network.name));
         let zoned = current.routes.iter().map(|route| Route { zone: route.zone.clone().or_else(|| current.zone.clone()), ..route.clone() }).collect::<Vec<_>>();
         let published = journal.iter().any(|(id, _)| matches!(id.target, OperationTarget::Route(_) | OperationTarget::Tunnel { .. }) && live(id.target.clone()));

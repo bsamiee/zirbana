@@ -21,7 +21,7 @@ use zirbana_placement::postgres::PORT;
 use zirbana_placement::services::Instance;
 use zirbana_service_manager::{Schedule, ScheduledService, Scope, ServiceId};
 
-use super::{Backups, Database, databases, postgres, repository, saved};
+use super::{BackupError, Backups, Coverage, Database, databases, postgres, repository, saved};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::credentials::Secret;
@@ -52,9 +52,10 @@ struct Scheduled {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn required<'declared, P>(named: &'declared Environment, instances: &[Instance<P>]) -> Option<(&'declared ExistingBucket, BackupPolicy, BTreeSet<Database>)> {
-    let databases = Some(databases(instances)).filter(|databases| !databases.is_empty())?;
-    Some((named.backup.as_ref()?, named.backup_policy?, databases))
+pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[Instance]) -> Option<(&'declared ExistingBucket, BackupPolicy, BTreeSet<Database>)> {
+    let (bucket, policy) = (named.backup.as_ref()?, named.backup_policy?);
+    let databases = databases(instances);
+    (!databases.is_empty()).then_some((bucket, policy, databases))
 }
 
 pub(crate) async fn schedule(
@@ -126,6 +127,9 @@ async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Pr
 
 pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, DeploymentError> {
     let Scheduled { backend, environment, bucket, policy, databases, record, credentials } = zirbana::decoding::read(encoded.as_bytes())?;
+    if databases.is_empty() {
+        return Err(BackupError::NoDatabases(environment).into());
+    }
     lifetime.bound(Some(policy.every));
     let deadline = lifetime.deadline();
     let started = Timestamp::now();
@@ -139,7 +143,7 @@ pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, Deploymen
             let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
             let storage = repository((&backend, &environment), &bucket, &accounts).await?;
             let project = project(&backend, &environment);
-            let archived = saved(databases, &storage, Some(policy), async |database| {
+            let archived = saved(Coverage { databases, ..Coverage::default() }, &storage, Some(policy), async |database| {
                 let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
                 let subject = database.subject();
                 storage.discard_unfinished(&subject, |pending| pending.get_version() == Some(Version::SortRand) && pending < expired).await?;

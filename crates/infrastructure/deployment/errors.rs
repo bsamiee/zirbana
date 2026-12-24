@@ -98,6 +98,10 @@ impl RecordError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DriverError {
+    #[error(transparent)]
+    Checkout(#[from] crate::ownership::CheckoutError),
+    #[error("{queue} has no receiving database on the same machine as {database}")]
+    MissingReceiver { queue: Owner, database: String },
     #[error("{owner} requests a {category} without a provisioning driver")]
     Unshared { owner: Owner, category: ServiceKind },
     #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
@@ -182,6 +186,8 @@ pub enum DeploymentError {
     Unplaced { environment: Name },
     #[error("cannot select `{name}`: {reason}")]
     Destination { name: String, reason: String },
+    #[error(transparent)]
+    Daemon(Box<crate::requests::DaemonError>),
     #[error("Docker is unavailable for project `{backend}`")]
     NoDocker { backend: Name },
     #[error(transparent)]
@@ -242,6 +248,14 @@ pub enum DeploymentError {
     FileState { backend: Name },
     #[error("this engine makes no fixture of a {category} yet")]
     Unfixed { category: ServiceKind },
+    #[error("cannot generate SQL for app `{app}`")]
+    Queries { app: Name, source: Box<zirbana_configuration::queries::QueryError> },
+    #[error("cannot describe queries for `{app}.{resource}` in `{}`", .directory.display())]
+    QueryFiles { app: Name, resource: zirbana::names::Key, directory: std::path::PathBuf, source: Box<Self> },
+    #[error("the PostgreSQL fixture returned no direct application connection")]
+    FixtureConnection,
+    #[error(transparent)]
+    DescribeStatement(#[from] zirbana_postgres::statements::DescribeError),
     #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
     Cleanup { source: Box<Self>, cleanup: Box<Self> },
     #[error(fmt = stranger)]
@@ -420,6 +434,8 @@ macro_rules! converted {
 
 converted! {
     CollectionError => |value| Self::Metrics(Box::new(value)),
+    crate::ownership::CheckoutError => |value| DriverError::from(value).into(),
+    crate::requests::DaemonError => |value| Self::Daemon(Box::new(value)),
     DefinitionError => |value| Self::Definition(Box::new(value)),
     DeliveryError => |value| Self::Delivery(Box::new(value)),
     PlanError => |value| DriverError::from(value).into(),

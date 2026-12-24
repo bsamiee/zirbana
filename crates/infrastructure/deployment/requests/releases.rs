@@ -88,7 +88,8 @@ impl Request for Plan {
                     Some(executable) => save(host, &path, &executable),
                     None => Err(DeploymentError::Unsupported {
                         target: plan.environment,
-                        reason: "saving a deployment requires a named environment with existing SSH machines, digest-pinned apps and PostgreSQL, without builds, infrastructure or traffic changes"
+                        reason: "saving a plan requires existing SSH machines, digest-pinned apps and PostgreSQL. \
+                                 Builds, queues, streams, extra containers, daemons, backups, infrastructure and traffic changes require a fresh plan"
                             .into(),
                     }),
                 },

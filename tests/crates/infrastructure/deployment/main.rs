@@ -21,6 +21,11 @@ use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Re
 use zirbana_deployment::{DeploymentError, RecordError, site_configuration};
 use zirbana_placement::catalog::Generated;
 
+mod incus;
+mod peering;
+mod provisioning;
+mod retirement;
+
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 const ONE: &str = "q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP";
@@ -287,12 +292,12 @@ fn a_file_server_publishes_no_password_and_refuses_a_secret_setting() -> Result<
         read::<Document>(text.as_bytes())
     };
     let values = || Ok::<_, InvalidValue>([("ZIRBANA_DB_HOST".parse()?, "db.internal".into()), ("ZIRBANA_DB_PASSWORD".parse()?, ONE.into()), ("ZIRBANA_DB_URL".parse()?, ONE.into())]);
-    let open = declared(r#""title":{"setting":"public website"}"#)?;
+    let open = declared(r#""title":"public website""#)?;
     let app = open.apps.first().ok_or("the docs app")?;
     let published = read::<BTreeMap<String, String>>(&site_configuration(app, None, values()?)?)?;
     assert_eq!(published, BTreeMap::from([("ZIRBANA_DB_HOST".to_owned(), "db.internal".to_owned()), ("ZIRBANA_TITLE".to_owned(), "public website".to_owned())]));
 
-    let closed = declared(r#""privateKey":"secret""#)?;
+    let closed = declared(r#""privateKey":{"secret":{}}"#)?;
     let refused = closed.apps.first().ok_or("the docs app")?;
     assert_matches!(site_configuration(refused, None, values()?), Err(DeploymentError::AppOption { app: named, .. }) if named.as_ref() == "docs");
     Ok(())

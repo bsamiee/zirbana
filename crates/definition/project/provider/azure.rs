@@ -48,7 +48,7 @@ pub enum Image {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "AzureFlexibleServer", description = "Azure Database for PostgreSQL Flexible Server, available for planning.")]
+#[schemars(rename = "AzureFlexibleServer", description = "Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable.")]
 pub struct FlexibleServer {
     #[schemars(description = "The Azure subscription ID.")]
     pub subscription: String,

@@ -1,4 +1,4 @@
-import { app, backend, environment, instance, local, machine, node, place, postgres, queue, receive, route, setting } from 'zirbana';
+import { app, backend, environment, instance, local, machine, node, place, postgres, queue, receive, route } from 'zirbana';
 import { aws } from 'zirbana/aws';
 import { azure } from 'zirbana/azure';
 import { cloudflare } from 'zirbana/cloudflare';
@@ -15,11 +15,9 @@ const billing = app('billing', node('./apps/billing'), {
     resources: { ledger, warehouse, invoices: receive(invoices, { database: ledger }), imports: queue({ database: warehouse }) },
     processes: { work: { entry: ['work.js'] } },
 });
-const label = setting('standard');
-const defaultLabel = setting('standard');
-const shop = app('shop', node('./apps/shop', { env: { MODE: label, DEFAULT_MODE: defaultLabel } }), {
+const shop = app('shop', node('./apps/shop', { env: { MODE: 'chosen', DEFAULT_MODE: 'other' } }), {
     resources: { db: orders, invoices },
-    settings: { chosen: label, other: defaultLabel },
+    settings: { chosen: 'standard', other: 'standard' },
     processes: { web: { port: 3000 } },
 });
 const primary = machine('primary', aws.ec2({ instanceType: 'c8g.large', region: 'us-east-1', zone: 'us-east-1a' }));

@@ -19,7 +19,7 @@ impl SourceTree<'_> {
         self.write_rendered(located.iter().map(|(app, file)| (app.id.name(), file.path.as_path(), file.render(app)))).await
     }
 
-    pub async fn write_rendered<'file>(&self, files: impl IntoIterator<Item = (&'file Name, &'file Path, String)>) -> io::Result<Vec<PathBuf>> {
+    pub async fn write_rendered<'file>(&self, files: impl IntoIterator<Item = (&'file Name, impl AsRef<Path>, String)>) -> io::Result<Vec<PathBuf>> {
         let root = fs_err::tokio::canonicalize(self.root()).await?;
         let mut destinations = BTreeSet::new();
         let mut rendered = Vec::new();

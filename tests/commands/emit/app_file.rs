@@ -33,7 +33,7 @@ fn main() -> Result<(), resources::Unset> {
 "#;
 
 fn app(source: &str) -> String {
-    format!(r#"export default {{ schema: "<version>", backend: "tools", apps: [{{ id: "app:shop", source: {source}, settings: {{ logLevel: {{ setting: "info" }} }} }}] }};"#)
+    format!(r#"export default {{ schema: "<version>", backend: "tools", apps: [{{ id: "app:shop", source: {source}, settings: {{ logLevel: "info" }} }}] }};"#)
 }
 
 #[track_caller]
@@ -106,11 +106,11 @@ fn rust_binding_is_available_to_the_selected_crate_root(#[case] source: &str, #[
 #[test]
 fn built_files_app_reads_the_published_configuration_without_credentials() -> Result<(), Box<dyn core::error::Error>> {
     const DEFINITION: &str = r#"
-import { app, backend, files, identity, node, postgres, setting } from "zirbana";
+import { app, backend, files, identity, node, postgres } from "zirbana";
 
 export default backend("studio", app("docs", files("dist", node("./docs")), {
     resources: { auth: identity({ callback: "/login" }), db: postgres() },
-    settings: { title: setting("public website") },
+    settings: { title: "public website" },
 }));
 "#;
     const READ: &str = r#"
@@ -251,8 +251,8 @@ fn two_apps_cannot_claim_the_same_binding_through_a_directory_alias() -> io::Res
         (
             "backend.ts",
             r#"export default { schema: "<version>", backend: "tools", apps: [
-            { id: "app:shop", source: { node: { folder: "./shared" } }, settings: { shopLabel: { setting: "north" } } },
-            { id: "app:admin", source: { node: { folder: "./alias" } }, settings: { adminLabel: { setting: "south" } } },
+            { id: "app:shop", source: { node: { folder: "./shared" } }, settings: { shopLabel: "north" } },
+            { id: "app:admin", source: { node: { folder: "./alias" } }, settings: { adminLabel: "south" } },
         ] };"#,
         ),
         ("shared/package.json", "{}"),

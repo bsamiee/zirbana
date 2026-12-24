@@ -13,6 +13,7 @@ use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
+use zirbana::route::Ingress;
 use zirbana_accounts::Provider;
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_state::environment::{Claim, Snapshot};
@@ -86,14 +87,14 @@ impl<'deployment> Topology<'deployment> {
 
     // --- [OBSERVATION]
 
-    pub(crate) async fn observe(&self, state: Option<&Snapshot<Deployed>>, bound: NonZero<usize>) -> BTreeMap<Name, Result<Network, DeploymentError>> {
-        stream::iter(&self.environment.networks).map(async |declared| (declared.name.clone(), self.observe_network(declared, state).await)).buffer_unordered(bound.get()).collect().await
+    pub(crate) async fn observe(&self, state: Option<&Snapshot<Deployed>>, ingress: Option<&Ingress>, bound: NonZero<usize>) -> BTreeMap<Name, Result<Network, DeploymentError>> {
+        stream::iter(&self.environment.networks).map(async |declared| (declared.name.clone(), self.observe_network(declared, state, ingress).await)).buffer_unordered(bound.get()).collect().await
     }
 
-    async fn observe_network(&self, declared: &'deployment Vpc, state: Option<&Snapshot<Deployed>>) -> Result<Network, DeploymentError> {
+    async fn observe_network(&self, declared: &'deployment Vpc, state: Option<&Snapshot<Deployed>>, ingress: Option<&Ingress>) -> Result<Network, DeploymentError> {
         let Some(vpc) = Box::pin(self.open(declared)).await? else { return Ok(Network::default()) };
         let instance = vpc.read().await?;
-        let policies = tokio::join!(nat::observe(self, &vpc), Box::pin(peering::observe(self, &vpc, instance.as_ref(), state)), internet_access::observe(self, &vpc, instance.as_ref()));
+        let policies = tokio::join!(nat::observe(self, &vpc), Box::pin(peering::observe(self, &vpc, instance.as_ref(), state)), internet_access::observe(self, &vpc, instance.as_ref(), ingress));
         let policies = Validated::from(policies.0).map3(policies.1.into(), policies.2.into(), |nat, peerings, internet_access| (nat, peerings, internet_access));
         let (nat, peerings, internet_access) = policies.ok().map_err(DeploymentError::observations)?;
         let retirements = state.map_or_default(|state| routes::undeclared(self.environment, &vpc, state));
@@ -121,10 +122,11 @@ impl<'deployment> Topology<'deployment> {
     pub(crate) async fn prepare(
         &self,
         planned: &BTreeMap<Name, Network>,
+        ingress: Option<&Ingress>,
         run: &mut Provisioning<'_, '_>,
         bound: NonZero<usize>,
     ) -> Result<(BTreeMap<Name, NetworkAttachment>, BTreeSet<(Name, Name)>), DeploymentError> {
-        for (name, observed) in self.observe(Some(run.state()), bound).await {
+        for (name, observed) in self.observe(Some(run.state()), ingress, bound).await {
             (planned.get(&name) == Some(&observed?)).ok_or_else(|| refuse(&name, "the provider's network changed after planning"))?;
         }
         let provided = self.environment.networks.iter().filter(|network| network.provider.is_some());

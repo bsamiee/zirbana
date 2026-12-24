@@ -16,7 +16,6 @@ use zirbana::app::process::{Ready, Restart, Start, Supervision};
 use zirbana::container::Container;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
-use zirbana::reference::Owner;
 use zirbana::resource::postgres::Setting;
 use zirbana_docker::images::ImageReference;
 use zirbana_docker::projects::Observation;
@@ -31,13 +30,14 @@ use zirbana_registry::PinnedImage;
 use self::containers::{ServiceContainer, ServiceInstance, ServiceLifetime, specs};
 use self::ports::{Operations, Volume};
 use self::postgres::DatabaseRequest;
-use self::postgres::queues::{QueueRequest, queue_definitions, roles};
+use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
 use crate::containers::pinned;
 use crate::host::Host;
 use crate::ingress::ContainerScope;
 use crate::plan::container_plan;
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
+use crate::worker::{QueueActivity, queue_activity};
 use crate::{DeploymentError, DriverError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -115,6 +115,7 @@ impl<'target> ServiceTarget<'target> {
 struct ServiceShares<'shares> {
     requests: &'shares [ShareRequest<'shares>],
     overwritable: &'shares [(Name, String)],
+    queue_activity: &'shares BTreeMap<String, QueueActivity>,
 }
 
 struct ShareRequest<'definition> {
@@ -138,7 +139,7 @@ impl ShareRequest<'_> {
         };
         let reader = matches!(self.share.kind, ShareKind::Database { .. }).then_some(EngineRole::Reader);
         let migrator = self.schema.as_ref().map(|_| EngineRole::Migrator);
-        let generated = reader.into_iter().chain(migrator).map(|role| engine_role(native_name, role)).chain(roles(native_name, &self.queues.definitions));
+        let generated = reader.into_iter().chain(migrator).map(|role| engine_role(native_name, role)).chain(roles(self.share));
         iter::once((native_name.clone(), owner)).chain(generated.map(|role| (role, CredentialKind::Login)))
     }
 }
@@ -198,14 +199,16 @@ impl<'definition> Services<'definition> {
         bound: NonZero<usize>,
         inputs: &SchemaInputs,
     ) -> Result<Self, DeploymentError> {
-        let transfers = Bindings::new(instances).transfer_counts();
+        let bindings = Bindings::new(instances);
+        let transfers = bindings.transfer_counts();
         let mut failures = Vec::new();
         let entries = instances
             .iter()
             .map(|source| {
                 let (category, engine, instance) = (source.category, source.placed, source.name());
                 let runtime = ServiceRuntime::new(category, engine)?;
-                let (requests, errors): (Vec<_>, Vec<_>) = source.shares.iter().map(|share| request(source, share, inputs, &transfers)).partition_result();
+                let (requests, errors): (Vec<_>, Vec<_>) =
+                    source.shares.iter().map(|share| request(source, share, inputs, &bindings, transfers.get(&share.owner).copied().unwrap_or_default())).partition_result();
                 failures.extend(errors);
                 let installation = source.postgres_installation().map_err(postgres::invalid(instance))?;
                 let volume = runtime.requirements.volume.map(|_| project.container_name(instance));
@@ -305,9 +308,11 @@ impl<'definition> Services<'definition> {
         &self,
         docker: &Docker,
         record: &Record,
+        omitted_receivers: &BTreeSet<String>,
         before: impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
     ) -> Result<(BTreeSet<(Name, String)>, Option<NEVec<DriverError>>), DeploymentError> {
-        crate::worker::check_moves(self.entries.iter().map(|plan| plan.source), record, self.bound).await?;
+        let activity = &queue_activity(self.entries.iter().map(|plan| plan.source), record, omitted_receivers, self.bound).await?;
+        let empty = &BTreeMap::new();
         let before = &before;
         let mut failures = Vec::new();
         let mut proxies = Vec::new();
@@ -328,7 +333,7 @@ impl<'definition> Services<'definition> {
             .map(async |plan| {
                 let name = plan.source.name();
                 let target = ServiceTarget { docker, project: self.project, stored: record.stored(name)?, bound: self.bound };
-                let shares = ServiceShares { requests: &plan.requests, overwritable: &[] };
+                let shares = ServiceShares { requests: &plan.requests, overwritable: &[], queue_activity: activity.get(name).unwrap_or(empty) };
                 let (created, errors) = plan.runtime.provider.reconcile(target, shares, async |created| before(name, created).await).await?;
                 Ok::<_, DeploymentError>((name, created, errors))
             })
@@ -347,7 +352,7 @@ impl<'definition> Services<'definition> {
             if enabled.len() == retained.len() {
                 continue;
             }
-            let shares = ServiceShares { requests: &plan.requests, overwritable: &enabled };
+            let shares = ServiceShares { requests: &plan.requests, overwritable: &enabled, queue_activity: empty };
             let (_, errors) = plan.runtime.provider.reconcile(target, shares, async |_| Ok(())).await?;
             failures.extend(errors);
         }
@@ -357,13 +362,18 @@ impl<'definition> Services<'definition> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn request<'definition>(source: &Instance, share: &'definition Share, inputs: &SchemaInputs, transfers: &BTreeMap<&Owner, usize>) -> Result<ShareRequest<'definition>, DriverError> {
+fn request<'definition>(
+    source: &Instance,
+    share: &'definition Share,
+    inputs: &SchemaInputs,
+    bindings: &Bindings<'_, ServiceEngine>,
+    relay_targets: usize,
+) -> Result<ShareRequest<'definition>, DriverError> {
     let (instance, owner) = (source.name(), &share.owner);
     match &share.kind {
         ShareKind::Database { structure, queues, streams, .. } => {
             let captured = |requested| inputs.get(instance, owner, requested).ok_or_else(|| std::io::Error::other(format!("no matching captured schema for {owner} on {instance}")));
-            let (definitions, producers) = queue_definitions(&share.native_name, queues, streams);
-            let queued = QueueRequest { definitions, relay_targets: transfers.get(owner).copied().unwrap_or_default(), producers };
+            let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings, relay_targets)?;
             Ok(ShareRequest { share, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
         }
         ShareKind::Identity(_) => Err(DriverError::Unshared { owner: owner.clone(), category: source.category }),

@@ -194,9 +194,9 @@ impl Target {
     pub fn render(&self, app: &App) -> String {
         let variables = Variables::from(app);
         match self {
-            Self::TypeScript => crate::typescript::render(app, &variables, true),
-            Self::JavaScript => crate::typescript::render(app, &variables, false),
-            Self::Python => crate::python::render(app, variables),
+            Self::TypeScript => crate::typescript::render(app, &variables, true, None),
+            Self::JavaScript => crate::typescript::render(app, &variables, false, None),
+            Self::Python => crate::python::render(app, variables, None),
             Self::Rust { library } => crate::rust::render(app, &variables, *library),
             Self::CSharp { namespace, library } => crate::csharp::render(app, &variables, namespace, *library),
         }

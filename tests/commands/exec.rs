@@ -15,7 +15,7 @@ const DEFINITION: &str = r#"export default {
     schema: "<version>", backend: "tools",
     apps: [
         { id: "app:web", source: { node: { folder: "./web" } },
-          settings: { logLevel: { setting: "info" }, stripeKey: "secret" } },
+          settings: { logLevel: "info", stripeKey: {"secret":{}} } },
         { id: "app:worker", source: { node: { folder: "./worker" } } }
     ]
 };"#;

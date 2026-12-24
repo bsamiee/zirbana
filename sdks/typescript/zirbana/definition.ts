@@ -1,6 +1,6 @@
-// --- [DECLARATIONS] -------------------------------------------------------------------
+// --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {attach, compose, distinct, keyed, named, project, refer, reference, shared, version, written} from "#/values";
+import {attach, compose, keyed, named, project, refer, reference, shared, version, written} from "#/values";
 
 /** Existing bucket located by name in the provider account. */
 export type AccountBucket = {
@@ -88,7 +88,7 @@ export type AwsLaunch = {
     readonly user: UserName;
 };
 
-/** Amazon RDS for PostgreSQL in an AWS region, available for planning. */
+/** Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable. */
 export type AwsRds = {
     /** The RDS database instance class. */
     readonly class: string;
@@ -113,7 +113,7 @@ export type AzureDnsZone = {
     readonly subscription: string;
 };
 
-/** Azure Database for PostgreSQL Flexible Server, available for planning. */
+/** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
 export type AzureFlexibleServer = {
     readonly credential?: string | null;
     /** The Azure location name. */
@@ -252,7 +252,7 @@ export type Crate = {
     /** Cache directories relative to the repository root, preserved between builds. */
     readonly cache?: ReadonlyArray<string>;
     /** Build environment variables mapped to plain app settings by setting key. */
-    readonly env?: { readonly [key: string]: string | Setting };
+    readonly env?: { readonly [key: string]: string };
     /** Crate directory relative to the repository root. */
     readonly folder: string;
 };
@@ -289,7 +289,7 @@ export type Daemon = {
 /** Positive duration in whole 24-hour days, for policies such as bucket expiration. */
 export type Days = string;
 
-/** DigitalOcean Managed PostgreSQL. The engine can provision databases without schema, queue, or stream reconciliation. */
+/** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
 export type DigitaloceanPostgres = {
     readonly credential?: string | null;
     /** The DigitalOcean region slug. */
@@ -409,7 +409,7 @@ export type Dotnet = {
     /** Cache directories relative to the repository root, preserved between builds. */
     readonly cache?: ReadonlyArray<string>;
     /** Build environment variables mapped to plain app settings by setting key. */
-    readonly env?: { readonly [key: string]: string | Setting };
+    readonly env?: { readonly [key: string]: string };
     /** Project file path relative to the repository root. */
     readonly project: string;
 };
@@ -512,7 +512,7 @@ export type GitHubDelivery = {
     readonly runner?: string | null;
 };
 
-/** Cloud SQL for PostgreSQL in a Google Cloud project and region, available for planning. */
+/** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
 export type GoogleCloudSql = {
     readonly credential?: string | null;
     /** The Google Cloud project ID. */
@@ -880,7 +880,7 @@ export type Package = {
     /** Cache directories relative to the repository root, preserved between builds. */
     readonly cache?: ReadonlyArray<string>;
     /** Build environment variables mapped to plain app settings by setting key. */
-    readonly env?: { readonly [key: string]: string | Setting };
+    readonly env?: { readonly [key: string]: string };
     /** Package directory relative to the repository root. */
     readonly folder: string;
 };
@@ -901,6 +901,8 @@ export type Postgres = {
     readonly extensions?: ReadonlyArray<Extension>;
     /** Limits for this database's use of its PostgreSQL server. */
     readonly limits?: PostgresLimits;
+    /** Folder of named SQL statements relative to the Node or Python app. Generation describes them in an isolated PostgreSQL database. */
+    readonly queries?: string | null;
     /** Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration. */
     readonly settings?: { readonly [key: string]: PostgresSetting };
     /** Desired schema, specified by a SQL folder path or a schema configuration with allowed changes. */
@@ -1141,8 +1143,8 @@ export type Server = {
 
 /** Application setting supplied as a plain value or retrieved from the secret store. */
 export type Setting = {
-    readonly setting: string;
-} | import("#/values").Distinct<"secret">;
+    readonly secret: Record<string, never>;
+} | string;
 
 /** Shutdown signal name without the `SIG` prefix. */
 export type Signal = "HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "WINCH";
@@ -1378,7 +1380,7 @@ export function app(name: string, source: Source, options: Omit<App, "id" | "sou
     readonly resources?: { readonly [key: string]: Request | ((Process | App) & { readonly [reference]: ProcessReference }) };
 } = {}): App {
     const { processes: _0, resources: _1, ..._options } = options;
-    return written({ ..._options, id: named("app", name, "app", "name"), source: keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { processes: attach(keyed(_0, options.resources, [[null, "once", "seed", "database"]]), (key): ProcessReference => ({ app: named("app", name, "app", "name"), process: key }), "app", "processes") }), ...(_1 !== undefined && { resources: keyed(project(_1), options.resources, [[null, "stream", "from"], [null, "queue", "database"], [null, "queue", "from"], [null, "receive", "database"]]) }) }, { field: "processes", implied: { app: named("app", name, "app", "name"), process: "web" } });
+    return written({ ..._options, id: named("app", name, "app", "name"), source: source, ...(_0 !== undefined && { processes: attach(keyed(_0, options.resources, [[null, "once", "seed", "database"]]), (key): ProcessReference => ({ app: named("app", name, "app", "name"), process: key }), "app", "processes") }), ...(_1 !== undefined && { resources: keyed(project(_1), options.resources, [[null, "stream", "from"], [null, "queue", "database"], [null, "queue", "from"], [null, "receive", "database"]]) }) }, { field: "processes", implied: { app: named("app", name, "app", "name"), process: "web" } });
 }
 
 /** @param scope Machine declaration identifying the disk's provider and location. Disk lifetime is independent of the machine. */
@@ -1413,10 +1415,7 @@ export function machineImage(name: string, machine: Machine): {
  *
  * @param folder Package directory relative to the repository root.
  */
-export function node(folder: string, options: Omit<Package, "folder" | "env"> & {
-    /** Build environment variables mapped to plain app settings by setting key. */
-    readonly env?: { readonly [key: string]: Setting };
-} = {}): {
+export function node(folder: string, options: Omit<Package, "folder"> = {}): {
     readonly node: Package;
 } {
     return written({ node: { ...options, folder: folder } });
@@ -1427,10 +1426,7 @@ export function node(folder: string, options: Omit<Package, "folder" | "env"> & 
  *
  * @param folder Package directory relative to the repository root.
  */
-export function python(folder: string, options: Omit<Package, "folder" | "env"> & {
-    /** Build environment variables mapped to plain app settings by setting key. */
-    readonly env?: { readonly [key: string]: Setting };
-} = {}): {
+export function python(folder: string, options: Omit<Package, "folder"> = {}): {
     readonly python: Package;
 } {
     return written({ python: { ...options, folder: folder } });
@@ -1441,10 +1437,7 @@ export function python(folder: string, options: Omit<Package, "folder" | "env"> 
  *
  * @param project Project file path relative to the repository root.
  */
-export function dotnet(project: string, options: Omit<Dotnet, "project" | "env"> & {
-    /** Build environment variables mapped to plain app settings by setting key. */
-    readonly env?: { readonly [key: string]: Setting };
-} = {}): {
+export function dotnet(project: string, options: Omit<Dotnet, "project"> = {}): {
     readonly dotnet: Dotnet;
 } {
     return written({ dotnet: { ...options, project: project } });
@@ -1455,10 +1448,7 @@ export function dotnet(project: string, options: Omit<Dotnet, "project" | "env">
  *
  * @param folder Crate directory relative to the repository root.
  */
-export function rust(folder: string, options: Omit<Crate, "folder" | "env"> & {
-    /** Build environment variables mapped to plain app settings by setting key. */
-    readonly env?: { readonly [key: string]: Setting };
-} = {}): {
+export function rust(folder: string, options: Omit<Crate, "folder"> = {}): {
     readonly rust: Crate;
 } {
     return written({ rust: { ...options, folder: folder } });
@@ -1768,7 +1758,7 @@ export function receive(queue: {
     return written({ receive: { ...options, queue: shared(queue, "queue", "from") } });
 }
 
-/** Access to the environment's identity provider. An app can validate tokens and register a client for sign-in. */
+/** Request sign-in for an app or native client. Identity provider deployment is unavailable. */
 export function identity(options: Identity = {}): {
     readonly identity: Identity;
 } {
@@ -1833,16 +1823,11 @@ export function existing(id: string, options: {
     return written({ existing: { ...options, id: id } });
 }
 
-/** Plain default value that an environment can override. */
-export function setting(setting: string): {
-    readonly setting: string;
-} {
-    return written({ setting: setting });
-}
-
 /** Value resolved from the environment's secret store. */
-export function secret(): import("#/values").Distinct<"secret"> {
-    return distinct("secret");
+export function secret(): {
+    readonly secret: Record<string, never>;
+} {
+    return written({ secret: { } });
 }
 
 export function copyDisk(disk: string): {

@@ -34,6 +34,13 @@ enum Request {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+async fn emit(output: &mut Writer, event: &WorkerEvent) -> Result<(), CliError> {
+    let mut message = serde_json::to_vec(event).map_err(JobsError::from)?;
+    message.retain(|byte| !matches!(byte, b'\r' | b'\n'));
+    message.push(b'\n');
+    output.write_all(&message).await.map_err(|source| CliError::Io { action: Action::Worker, source })
+}
+
 pub(super) async fn run() -> Result<(), CliError> {
     let mut input = BufReader::new(Reader::stdin()?).lines();
     let mut output = Writer::stdout()?;
@@ -46,7 +53,7 @@ pub(super) async fn run() -> Result<(), CliError> {
     let mut settling = pin!(Fuse::terminated());
     let mut active = None::<Active>;
     let (mut connected, mut stopping) = (true, false);
-    loop {
+    let result = loop {
         let slots = u16::from(!stopping && active.is_none());
         tokio::select! {
             biased;
@@ -55,10 +62,15 @@ pub(super) async fn run() -> Result<(), CliError> {
                 worker.shutdown(Shutdown::default());
             }
             settled = &mut settling => {
-                active = None;
+                let cancelled = active.take().is_some_and(|held| held.cancelled);
                 match settled {
-                    Err(error) if error.code() == Some(ErrorCode::LeaseExpired) => (),
+                    Err(error) if error.code() == Some(ErrorCode::LeaseExpired) => {
+                        if !cancelled {
+                            break Err(error);
+                        }
+                    }
                     Err(JobsError::WorkerStopped { source: None }) if stopping => (),
+                    Err(error @ JobsError::IncompleteShutdown { .. }) => break Err(error),
                     settled => settled?,
                 }
             }
@@ -86,22 +98,23 @@ pub(super) async fn run() -> Result<(), CliError> {
                 }
             }
             event = worker.poll(Poll { slots }) => {
-                let event = event?;
+                let event = match event {
+                    Err(error @ JobsError::IncompleteShutdown { .. }) => break Err(error),
+                    other => other?,
+                };
                 match &event {
                     WorkerEvent::Work(job) => active = Some(Active { lease: job.lease.clone(), cancelled: false }),
                     WorkerEvent::Cancel(cancel) => active.iter_mut().filter(|held| held.lease == cancel.lease).for_each(|held| held.cancelled = true),
-                    WorkerEvent::Shutdown => (),
+                    WorkerEvent::Shutdown => break Ok(()),
                 }
                 if connected {
-                    let mut message = serde_json::to_vec(&event).map_err(JobsError::from)?;
-                    message.retain(|byte| !matches!(byte, b'\r' | b'\n'));
-                    message.push(b'\n');
-                    output.write_all(&message).await.map_err(failure)?;
-                }
-                if matches!(event, WorkerEvent::Shutdown) {
-                    return Ok(());
+                    emit(&mut output, &event).await?;
                 }
             }
         }
+    };
+    if connected {
+        emit(&mut output, &WorkerEvent::Shutdown).await?;
     }
+    Ok(result?)
 }
