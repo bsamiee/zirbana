@@ -26,7 +26,7 @@ base64.workspace = true
 bollard.workspace = true
 bytesize.workspace = true
 clap.workspace = true
-derive_more = { workspace = true, features = ["add", "display", "from_str"] }
+derive_more = { workspace = true, features = ["add", "debug", "display", "from_str"] }
 enum_dispatch.workspace = true
 erased-serde.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }

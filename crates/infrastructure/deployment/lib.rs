@@ -1,4 +1,16 @@
-#![feature(adt_const_params, array_try_map, default_field_values, deref_patterns, error_reporter, exit_status_error, once_cell_try, try_blocks, type_changing_struct_update)]
+#![feature(
+    adt_const_params,
+    array_try_map,
+    default_field_values,
+    deref_patterns,
+    error_reporter,
+    exit_status_error,
+    nonpoison_mutex,
+    once_cell_try,
+    sync_nonpoison,
+    try_blocks,
+    type_changing_struct_update
+)]
 
 mod access;
 pub mod accounts;
@@ -45,4 +57,5 @@ pub use definition::{Definition, DefinitionError, DefinitionOutput};
 pub use delivery::errors::DeliveryError;
 pub use delivery::github::GitHubError;
 pub use delivery::preview::PreviewError;
-pub use errors::{Cancel, DeploymentError, Exchange, Operation, RecordError, Recovery};
+pub use errors::class::FailureClass;
+pub use errors::{Cancel, DeploymentError, Exchange, Foreign, RecordError, Recovery};

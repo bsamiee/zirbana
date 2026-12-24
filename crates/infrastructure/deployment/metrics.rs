@@ -183,12 +183,12 @@ impl Sampling {
 
     async fn within<T, E>(&self, operation: &'static str, work: impl Future<Output = Result<T, E>>) -> Result<T, DeploymentError>
     where DeploymentError: From<E> {
-        Ok(timeout_at(self.deadline(), work).await.map_err(|source| DeploymentError::Elapsed { operation, source })??)
+        Ok(timeout_at(self.deadline(), work).await.map_err(|_| elapsed(operation))??)
     }
 
     async fn slot(&self) -> Result<SemaphorePermit<'_>, DeploymentError> {
         let waiting = OptionFuture::from(self.until.map(|until| timeout_at(until, self.slots.acquire()))).await.transpose();
-        let waited = waiting.map_err(|source| DeploymentError::Elapsed { operation: "acquire a container sampling slot", source })?;
+        let waited = waiting.map_err(|_| elapsed("acquire a container sampling slot"))?;
         let slot = match waited {
             Some(slot) => slot,
             None => self.slots.acquire().await,
@@ -198,6 +198,8 @@ impl Sampling {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn elapsed(operation: &str) -> DeploymentError { DeploymentError::Reported(format!("metrics deadline elapsed while attempting to {operation}")) }
 
 pub async fn collect(run: &Run, document: &Document, target: &Target, host: &Host) -> Result<Collection, DeploymentError> {
     let unlimited = run.unlimited();

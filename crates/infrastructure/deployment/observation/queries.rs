@@ -1,20 +1,17 @@
 use core::fmt;
-use std::path::Path;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::SignedDuration;
 use serde::Serialize;
+use zirbana_telemetry::Batch;
 use zirbana_telemetry::metrics::{Reading, points};
 use zirbana_telemetry::signals::{record_time, timestamp};
-use zirbana_telemetry::storage::{Latency, LatencyChange, Page, Query, QueryKind, QueryResult, Sample};
-use zirbana_telemetry::{Batch, TelemetryStore};
-
-use crate::DeploymentError;
+use zirbana_telemetry::storage::{Latency, LatencyChange, Page, QueryResult, Sample};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
-pub struct QueryReport(QueryResult);
+pub struct QueryReport(pub QueryResult);
 
 impl fmt::Display for QueryReport {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -69,14 +66,6 @@ impl fmt::Display for QueryReport {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub async fn search(file: &Path, kind: QueryKind, query: &Query, now: Timestamp) -> Result<QueryReport, DeploymentError> {
-    let kind = match (kind, &query.baseline) {
-        (QueryKind::Batches, Some(_)) => QueryKind::Services,
-        _ => kind,
-    };
-    Ok(QueryReport(TelemetryStore::new(file).search(kind, query, now).await?))
-}
 
 fn number(value: Option<f64>) -> impl fmt::Display {
     fmt::from_fn(move |out| match value {

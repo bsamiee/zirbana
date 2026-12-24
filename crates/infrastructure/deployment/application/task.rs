@@ -103,8 +103,7 @@ pub(crate) async fn run<I: Borrow<Runnable>>(
     }
     let (image, configuration) = prepare.await?;
     let settings = ProcessSettings::new(app, (name, process))?;
-    let ProcessContainer { mut spec, .. } =
-        ProcessContainer::new((project, daemon), app, (name, process, settings), (Mode::Task(device), None, 1), image.borrow(), &configuration)?;
+    let ProcessContainer { mut spec, .. } = ProcessContainer::new((project, daemon), app, (name, process, settings), (Mode::Task(device), None, 1), image.borrow(), &configuration)?;
     let unique = attempt.name.get_or_insert_with(|| format!("{}.{}", spec.name, Uuid::new_v4().simple())).clone();
     spec.name.clone_from(&unique);
     spec.identity.clone_from(&unique);

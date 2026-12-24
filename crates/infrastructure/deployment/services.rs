@@ -1,7 +1,8 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
 
 use bollard::models::Volume;
 use enum_dispatch::enum_dispatch;
@@ -41,7 +42,7 @@ use crate::ingress::ContainerScope;
 use crate::record::{self, CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::state::Claim;
 use crate::worker::{draining_receivers, exchanges};
-use crate::{DeploymentError, RecordError};
+use crate::{DeploymentError, FailureClass, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -261,7 +262,8 @@ impl<'definition> Services<'definition> {
                 let (name, category, engine) = (plan.source.name(), plan.source.category, plan.source.placed);
                 let stored = record.stored(name).map_err(DeploymentError::from)?;
                 let undrawn = plan.requirements.secrets.iter().filter(|secret| !stored.instance.secrets.contains_key(secret)).copied().collect();
-                NEVec::try_from_vec(undrawn).map_or(Ok(()), |secrets| Err(DeploymentError::Undrawn { instance: name.clone(), secrets }))?;
+                NEVec::try_from_vec(undrawn)
+                    .map_or(Ok(()), |secrets| Err(DeploymentError::foreign(FailureClass::Defect, RecordError::Missing { instance: name.clone(), field: secrets.iter().format(", ").to_string() })))?;
                 let (image, installation, containers) = match (&plan.installation, &plan.provider) {
                     (Some(requested), _) => {
                         let (unit, invalid) = (self.project.container_name(name), postgres::invalid(name));
@@ -364,11 +366,11 @@ impl<'definition> Services<'definition> {
                         let undeclared = Mutex::new(Vec::new());
                         let finished = async |database: &str, result: Result<(), DeploymentError>| match plan.requests.iter().find(|request| request.share.object() == database) {
                             Some(request) => settled((name, database), &request.share.owner, result).await,
-                            None => undeclared.lock().unwrap_or_else(PoisonError::into_inner).extend(result.err()),
+                            None => undeclared.lock().extend(result.err()),
                         };
                         let reconciled = postgres::reconcile(target, (&databases, &self.unselected), draining.get(name).unwrap_or(empty), async |created| before(name, created).await, finished).await;
                         let left = DeploymentError::contained(reconciled)?.unwrap_or_else(|error| vec![error]);
-                        left.into_iter().chain(undeclared.into_inner().unwrap_or_else(PoisonError::into_inner)).collect()
+                        left.into_iter().chain(undeclared.into_inner()).collect()
                     }
                 };
                 Ok::<_, DeploymentError>((plan, errors))

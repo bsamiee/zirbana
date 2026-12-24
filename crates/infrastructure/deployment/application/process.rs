@@ -17,8 +17,8 @@ use zirbana_docker::projects::plan::{Change, Plan, Resource};
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Project};
 
-use super::configuration::Configuration;
 use super::application;
+use super::configuration::Configuration;
 use super::container::{Mode, ProcessContainer, ProcessSettings};
 use super::image::Runnable;
 use crate::DeploymentError;

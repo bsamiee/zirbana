@@ -52,7 +52,10 @@ pub async fn publish(run: &Run, report: &Collection, document: &Document, target
         if otlp {
             let Export { failures, refused, .. } =
                 deliver(&store, target.environment(document)?.and_then(|environment| environment.telemetry.as_ref()).or(document.telemetry.as_ref()), &destination).await?;
-            let failures = failures.into_iter().map(|ExportFailure { error, .. }| error.into()).chain(refused.into_iter().map(DeploymentError::RefusedBatch));
+            let failures = failures
+                .into_iter()
+                .map(|ExportFailure { error, .. }| error.into())
+                .chain(refused.into_iter().map(|batch| DeploymentError::Reported(format!("the collector refused {} records of {}: {}", batch.records, batch.signal, batch.reason))));
             DeploymentError::all(failures)?;
         }
         Ok(())

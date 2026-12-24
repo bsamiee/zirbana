@@ -10,19 +10,19 @@ use tokio::task;
 use zirbana::literal;
 use zirbana::reference::LOCAL;
 use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::{Docker, DockerError, Host as Endpoint, Project};
+use zirbana_docker::{Docker, Host as Endpoint, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_state::Scope;
 
 use super::cleanup::entries;
-use crate::DeploymentError;
 use crate::application::image::is_built_for;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::NAMESPACE;
 use crate::state::{Claim, ClaimStore};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,10 +46,12 @@ pub enum CheckoutError {
     Daemon { root: PathBuf, expected: String, socket: String, observed: String },
     #[error("the Docker daemon for checkout `{}` did not report its native ID. Select a socket reporting an ID before changing Docker workloads", .root.display())]
     Identity { root: PathBuf },
-    #[error("could not finish Docker cleanup for checkout `{}`. Rerun `zirbana prune` with the original Docker socket selected by DOCKER_HOST", .root.display())]
-    Cleanup { root: PathBuf, source: Box<DeploymentError> },
     #[error("incomplete Docker volume list for `{}`. Records remain at `{}`. Restore the original daemon and rerun `zirbana prune`", .root.display(), .records.display())]
     Volumes { root: PathBuf, records: PathBuf },
+}
+
+impl CheckoutError {
+    pub(crate) const fn class(&self) -> FailureClass { if matches!(self, Self::Volumes { .. }) { FailureClass::Unavailable } else { FailureClass::Refused } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -133,8 +135,9 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
     manager(Machine::Local, folder).reconcile(&service_prefix(project), &[], bound).await?;
     if checkout.docker.is_some() {
         let Some(docker) = docker else { return Ok(checkout.require(None)?) };
-        let incomplete = |source| CheckoutError::Cleanup { root: root.clone(), source: Box::new(source) };
-        let native = docker.api().info().await.map_err(|source| incomplete(DockerError::from(source).into()))?;
+        let incomplete =
+            |source: DeploymentError| source.during(format!("finish Docker cleanup for checkout `{}`. Rerun `zirbana prune` with the original Docker socket selected by DOCKER_HOST", root.display()));
+        let native = docker.api().info().await.map_err(|source| incomplete(source.into()))?;
         checkout.require(native.id.as_deref())?;
         let removing = async {
             let observed = docker.observe_project(project, bound).await?;

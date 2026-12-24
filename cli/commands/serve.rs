@@ -7,7 +7,6 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::SignalKind;
 use zirbana::app::process::Stop;
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::observation::history_path;
 use zirbana_mcp::Server;
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::{OtlpReceiver, TelemetryStore};
@@ -33,7 +32,7 @@ pub(crate) fn telemetry(project: Project, Serve { history, bind, request_bytes, 
     let host = project.host()?;
     serving(async {
         let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
-        let store = TelemetryStore::new(&history_path(&host, history));
+        let store = TelemetryStore::new(&history.path(&host));
         store.expire(Timestamp::now()).await.map_err(DeploymentError::from)?;
         let listening = |source| CliError::Io { action: Action::Listen, source };
         let listener = TcpListener::bind(bind).await.map_err(listening)?;

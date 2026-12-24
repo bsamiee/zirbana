@@ -73,7 +73,9 @@ impl QueueRequest {
                         (stream, QueueLocation::Local { retention, senders: producers.iter().map(|(role, _)| role.clone()).sorted().collect() }, producers)
                     }
                     DeliveryMode::Forwarded(app) => {
-                        let (instance, share) = bindings.work_database(name).ok_or_else(|| DeploymentError::MissingReceiver { queue: name.clone(), database: database.to_owned() })?;
+                        let (instance, share) = bindings
+                            .work_database(name)
+                            .ok_or_else(|| DeploymentError::Resource { address: Box::new(name.clone()), reason: format!("has no receiving database on the same machine as {database}") })?;
                         let home = RemoteDatabase { instance: instance.name().to_string(), name: share.native_name.clone() };
                         let destination = RemoteQueue { app: app.name().to_string(), database: Some(home) };
                         (stream, QueueLocation::Remote { destination, senders: vec![database.to_owned()] }, Vec::new())

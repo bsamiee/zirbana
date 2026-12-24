@@ -26,7 +26,7 @@ use zirbana_state::Holder;
 
 use crate::host::paths::{EngineHome, Location};
 use crate::state::Claim;
-use crate::{Cancel, DeploymentError, Operation};
+use crate::{Cancel, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -119,7 +119,7 @@ impl Run {
     pub fn with_parallel(&self, limit: Option<NonZero<usize>>) -> Self { Self { parallel: limit.unwrap_or(self.parallel), ..self.clone() } }
 
     pub fn with_signals(self) -> Result<Self, DeploymentError> {
-        let signals = [SignalKind::interrupt(), SignalKind::terminate()].try_map(signal).map_err(|source| DeploymentError::Io { operation: Operation::Signal, source })?;
+        let signals = [SignalKind::interrupt(), SignalKind::terminate()].try_map(signal).map_err(|source| DeploymentError::from(source).during("listen for signals"))?;
         Ok(Self { signals: Some(Arc::new(Mutex::new(signals))), ..self })
     }
 

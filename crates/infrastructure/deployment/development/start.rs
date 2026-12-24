@@ -2,7 +2,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::future::{OptionFuture, join_all};
 use itertools::Either;
@@ -145,15 +145,15 @@ impl<'run> Starting<'run> {
             Some(Launch::completed(reference, name, image.get()?.reference.digest.clone()))
         });
         let mut processes = released.collect::<Vec<_>>();
-        processes.extend(apps.into_values().flat_map(|state| state.launched.into_inner().unwrap_or_else(PoisonError::into_inner)));
+        processes.extend(apps.into_values().flat_map(|state| state.launched.into_inner()));
         Session {
             held: lease.into_inner().map(tokio::sync::Mutex::into_inner),
-            relays: relays.into_inner().unwrap_or_else(PoisonError::into_inner),
+            relays: relays.into_inner(),
             home: environment.host.home.clone(),
-            files: files.into_inner().unwrap_or_else(PoisonError::into_inner),
+            files: files.into_inner(),
             processes,
             ports,
-            moved: moved.into_inner().unwrap_or_else(PoisonError::into_inner),
+            moved: moved.into_inner(),
             record,
             outcome: Outcome::unfinished(failed, withheld, ended),
         }
@@ -207,7 +207,7 @@ impl<'run> Starting<'run> {
         let LocalEnvironment { project, bound, .. } = self.environment;
         let Some(Engine { docker, daemon, observed, .. }) = self.engine.get() else { return Ok(()) };
         let services = self.environment.resolved(&self.inputs).0;
-        let unread = core::mem::take(&mut *self.unread.lock().unwrap_or_else(PoisonError::into_inner));
+        let unread = core::mem::take(&mut *self.unread.lock());
         unread.into_iter().for_each(|(owner, error)| settle(step, &owner, Err(error)));
         let prepare = async |taken: &BTreeSet<NonZero<u16>>, owners: Option<&BTreeSet<Address>>| {
             let observed = match owners {
@@ -223,7 +223,7 @@ impl<'run> Starting<'run> {
                 Ok::<_, DeploymentError>(())
             };
             self.claim.update(drawing).await?;
-            let mut moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut moved = self.moved.lock();
             replaced.into_iter().for_each(|(port, was)| _ = moved.entry(port).or_insert(was));
             Ok((record, operations))
         };
@@ -258,7 +258,7 @@ impl<'run> Starting<'run> {
         let mut relay = routes(&resources.instances, &document.backend)?;
         relay.retain((&self.engine()?.docker, project), &record, *bound).await?;
         let started = relay.start(&record).await?;
-        *self.relays.lock().unwrap_or_else(PoisonError::into_inner) = Some(started);
+        *self.relays.lock() = Some(started);
         Ok(())
     }
 
@@ -274,7 +274,7 @@ impl<'run> Starting<'run> {
                     let apps = document.apps.iter().collect::<Vec<_>>();
                     let sources = self.sources.get_or_try_init(async || Sources::open(host, &apps, *bound).await).await?;
                     let written = sources.write(app).await?;
-                    self.files.lock().unwrap_or_else(PoisonError::into_inner).extend(written);
+                    self.files.lock().extend(written);
                     Some(sources.capture(&self.project, app, &nev![(docker, &daemon.platform)]).await?)
                 }
             };
@@ -296,7 +296,7 @@ impl<'run> Starting<'run> {
         let (Engine { docker, daemon, settled, .. }, (image, configuration)) = (self.engine()?, self.configured(state)?);
         let (launched, failed) =
             Launcher { docker, observed: settled, desired: &self.processes }.replicas((&self.project, daemon), (state.app, name, &[None], Mode::Session), (image, &configuration)).await?;
-        state.launched.lock().unwrap_or_else(PoisonError::into_inner).extend(launched);
+        state.launched.lock().extend(launched);
         DeploymentError::all(failed)
     }
 
@@ -332,11 +332,11 @@ impl<'run> Starting<'run> {
         let docker = &self.engine()?.docker;
         let listed = docker.project_containers(&self.project).await?;
         let state = self.app(app)?;
-        let launched = core::mem::take(&mut *state.launched.lock().unwrap_or_else(PoisonError::into_inner));
+        let launched = core::mem::take(&mut *state.launched.lock());
         let kept = launched.iter().collect::<Vec<_>>();
         let retired =
             retire(docker, &self.project, &kept, listed.iter().filter(|held| application(held).is_some_and(|held| state.app.names().any(|name| *name == held))), false, self.environment.bound).await;
-        *state.launched.lock().unwrap_or_else(PoisonError::into_inner) = launched;
+        *state.launched.lock() = launched;
         retired
     }
 

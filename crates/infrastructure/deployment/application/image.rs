@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -23,7 +23,8 @@ use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Des
 use zirbana_configuration::{GeneratedFile, ProjectError, SourceTree};
 use zirbana_docker::images::Image;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
-use zirbana_registry::{AuthConfig, Client, PinnedImage, platforms};
+use zirbana_filesystem::Cache;
+use zirbana_registry::{Client, PinnedImage, platforms};
 
 use crate::DeploymentError;
 use crate::containers::resolve_images;
@@ -77,12 +78,19 @@ impl Sources {
         };
         let located = located.into_iter().map(|(app, file)| (app.id.name().clone(), (file, OnceCell::new()))).collect();
         let failed = failed.into_iter().map(|(name, error)| (name, rewrite_error(error, view_root, canonical_root))).collect();
-        Ok(Self { host: host.clone(), working, evaluator: evaluator(home, host.registries(None)), view, located, failed: Mutex::new(failed) })
+        Ok(Self {
+            host: host.clone(),
+            working,
+            evaluator: Evaluator::new(Cache::new(home.path(Location::Directory(Directory::Readings)), host.root.clone()), NAMESPACE, host.registries(None)),
+            view,
+            located,
+            failed: Mutex::new(failed),
+        })
     }
 
     async fn generated(&self, app: &App) -> Result<Option<&(String, String)>, DeploymentError> {
         let name = app.id.name();
-        let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner).remove(name);
+        let failed = self.failed.lock().remove(name);
         failed.map_or(Ok(()), |error| Err(DeploymentError::from((name.clone(), error))))?;
         let rendering = self.located.get(name).map(|(file, generated)| {
             generated.get_or_try_init(async || {
@@ -277,8 +285,6 @@ impl From<Image> for Runnable {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn evaluator(home: EngineHome<'_>, credentials: AuthConfig) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE, credentials) }
 
 fn rewrite_path(path: PathBuf, from: &Path, to: &Path) -> PathBuf {
     match path.strip_prefix(from) {

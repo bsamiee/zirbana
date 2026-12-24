@@ -2,8 +2,7 @@ use std::io;
 
 use sysexits::ExitCode;
 use tracing_subscriber::filter::ParseError;
-use zirbana_deployment::DeploymentError;
-use zirbana_deployment::requests::FailureClass;
+use zirbana_deployment::{DeploymentError, FailureClass};
 use zirbana_jobs::bindings::ServeError;
 use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_mcp::TransportError;
