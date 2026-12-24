@@ -45,8 +45,20 @@ impl Request {
             Self::Confirmed | Self::Removed => Some(Ok(Outputs { values: BTreeMap::from([("object".to_owned(), object)]), ..Outputs::default() })),
             Self::Refused => Some(Err("peering limit".to_owned())),
         };
-        let request =
-            record::Request { id, at, action, work: Value::Null, inputs: Outputs::default(), dependencies: BTreeSet::new(), scope: None, protected: false, basis: None, receipt: None, outcome, ended: None };
+        let request = record::Request {
+            id,
+            at,
+            action,
+            work: Value::Null,
+            inputs: Outputs::default(),
+            dependencies: BTreeSet::new(),
+            scope: None,
+            protected: false,
+            basis: None,
+            receipt: None,
+            outcome,
+            ended: None,
+        };
         if self == Self::Confirmed { Record { standing: Some(request), latest: None } } else { Record { standing: None, latest: Some(request) } }
     }
 }

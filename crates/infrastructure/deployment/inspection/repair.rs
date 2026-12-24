@@ -15,6 +15,7 @@ use zirbana_provisioning::execution::{ChangeError, Execution, Failure, Fault};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::{Record, Request};
 
+use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::application::task::Attempt;
 use crate::host::{Host, Run};
@@ -25,7 +26,6 @@ use crate::operator::Operator;
 use crate::release::Running;
 use crate::state::{Claim, DeploymentIdentity};
 use crate::suppliers::{Suppliers, change};
-use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -50,9 +50,7 @@ pub struct RepairReport {
 
 impl RepairReport {
     #[must_use]
-    pub fn partial(&self) -> bool {
-        (self.machine.is_none() && self.pending.is_some()) || self.machines.values().any(Result::is_err) || self.resources.values().any(Result::is_err)
-    }
+    pub fn partial(&self) -> bool { (self.machine.is_none() && self.pending.is_some()) || self.machines.values().any(Result::is_err) || self.resources.values().any(Result::is_err) }
 }
 
 impl fmt::Display for RepairReport {
@@ -143,7 +141,8 @@ async fn settle(
         let is_workload = matches!(address.segments(), [Segment::App(_) | Segment::Container(_), ..]);
         let ran_on = |name: &Name| {
             let attempted = state.record(address).and_then(Attempt::latest).and_then(|attempt| attempt.machine).is_some_and(|machine| machine.name() == name);
-            let runs = || state.record(address).and_then(Record::open).and_then(|open| Running::read(open).ok()?).is_some_and(|running| running.containers.values().any(|replica| replica.machine == *name));
+            let runs =
+                || state.record(address).and_then(Record::open).and_then(|open| Running::read(open).ok()?).is_some_and(|running| running.containers.values().any(|replica| replica.machine == *name));
             attempted || address.kind() == Kind::Release && runs()
         };
         is_workload == engines.is_some() && selected.is_none_or(|name| is_machine(name) || is_used(name) || is_workload && ran_on(name))

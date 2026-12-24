@@ -1,8 +1,8 @@
 # [RELEASES]
 
-Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes named releases, previews and promotion, and is the target for local apply, rollback and removal.
+Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes named releases, previews, promotion and rollback, and is the target for local apply and removal.
 
-Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub. [Named apply](../../crates/infrastructure/deployment/README.md#01-named_apply) runs one graph of changes. Local apply, rollback and removal through that graph, app selection, claims below the environment, weighted and blue-green rollout, artifact promotion and other code hosts define the target.
+Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub. [Named apply](../../crates/infrastructure/deployment/README.md#01-named_apply) runs one graph of changes. Local apply and removal through that graph, app selection, claims below the environment, weighted and blue-green rollout, artifact promotion and other code hosts define the target.
 
 ## [01]-[PLANS]
 
@@ -65,7 +65,7 @@ Required ports, writable volumes and devices can prevent concurrent versions. Th
 
 ## [05]-[ROLLBACK_AND_PROMOTION]
 
-Rollback selects a recorded compatible release and plans the same workload and traffic operations without rebuilding. It leaves committed database writes and external effects in place. Superseded task outcomes remain visible. If an older release requires removed objects, incompatible credentials or data a later release already transformed, the plan names the incompatibility. Restoring data uses the [restore contract](backup-and-movement.md).
+Rollback selects a release of the environment, or one release of an app, and runs a named apply of its recorded contents. The record of an app holds its definition, placement rules, overrides, routes, schema digests, image digests and containers. Machines, networks and services follow the current definition. Nothing is built again. Committed database writes and external effects stay in place. Rollback refuses an app with another schema in that release, or with a release task that ran since. An image comes from the declared `registry` or from the machine that still holds it. The plan names an app without either. Restoring data uses the [restore contract](backup-and-movement.md).
 
 Promotion reuses an accepted artifact set and resolves the destination's settings and service bindings. A build that embeds destination values cannot be promoted as the same artifact. Environment order follows the source ref and release ancestry. An explicit rollback or promotion provides a new desired release. A delayed event cannot replace it merely by arriving later.
 

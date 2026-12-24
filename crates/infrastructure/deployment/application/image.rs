@@ -167,14 +167,18 @@ impl Builds<'_> {
         app: &Name,
         images: &BTreeMap<Name, Digest>,
     ) -> Result<(), DeploymentError> {
-        let named = |repository: &Reference, digest: &Digest| PinnedImage::new(repository, digest.clone(), None);
+        let named = |repository: &Reference, digest: &Digest| {
+            let reference = Reference::with_digest(repository.registry().to_owned(), repository.repository().to_owned(), digest.to_string());
+            PinnedImage::new(&reference, digest.clone(), None)
+        };
         let mut restored = BTreeMap::new();
         for (machine, engine) in engines {
             let digest = images.get(machine).or_else(|| images.values().next()).ok_or_else(|| missing(app))?;
-            let places = [Some(local(self.backend, app)), self.repository.cloned()].into_iter().flatten().map(|repository| named(&repository, digest)).collect::<Vec<_>>();
+            let held = PinnedImage { reference: digest.to_string(), digest: digest.clone(), credential: None };
+            let places = [Some(held), Some(named(&local(self.backend, app), digest)), self.repository.map(|repository| named(repository, digest))];
             let mut found = None;
-            for (place, (docker, platform)) in places.iter().filter_map(|place| Some((place, engine?))) {
-                found = found.or(docker.image(&place.reference, Some(platform)).await?.filter(|held| held.has_digest(digest)).map(|_| place.clone()));
+            for (place, (docker, platform)) in places.iter().flatten().filter_map(|place| Some((place, engine?))) {
+                found = found.or(docker.image(&place.reference, Some(platform)).await?.filter(|image| image.has_digest(digest)).map(|_| place.clone()));
             }
             let image = match (found, self.repository) {
                 (Some(image), _) => image,

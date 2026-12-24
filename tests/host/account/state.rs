@@ -18,7 +18,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana_deployment::state::{ClaimStore, DeploymentIdentity};
+use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Holder, StateFailure, StateKey};
 
@@ -78,7 +78,7 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         for revision in revisions {
             let fingerprint = Fingerprint::of(&revision)?;
             previous.update(|draft| draft.begin_release(DeploymentIdentity { revision, fingerprint, source: None })).await?;
-            previous.update(|draft| draft.commit_release()).await?;
+            previous.update(Snapshot::commit_release).await?;
         }
         assert_matches!(opened(StateKey::generate().expose_secret())?.read(&environment).await, Err(StateFailure::Key { .. }));
 

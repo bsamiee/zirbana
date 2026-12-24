@@ -82,7 +82,8 @@ impl ReleaseRecord {
     pub(super) async fn complete(&self, claim: &Claim, outputs: Outputs) -> Result<(), DeploymentError> {
         let receipt = serde_json::to_value(&*self.running.lock().await)?;
         let settling = claim.record(&self.address, |held| {
-            if held.open().is_some() || held.outputs() != Some(&outputs) {
+            let is_recorded = held.open().is_none() && held.outputs() == Some(&outputs) && held.standing.as_ref().is_some_and(|standing| standing.work == self.work);
+            if !is_recorded {
                 held.intend(self.action, self.work.clone(), receipt);
                 held.complete(outputs);
             }
@@ -176,7 +177,7 @@ impl<'run> Deploying<'run> {
         let (launched, failed) = deployed(target, (self.operator.document, self.named, self.host), row, (image, &configuration), (observed, &self.desired), &running).await?;
         let images = state.runnable.get().into_iter().flatten().map(|(machine, (_, digest))| (machine.clone(), digest.clone())).collect::<BTreeMap<_, _>>();
         let placed = launched.iter().filter_map(|launch| Some((launch.name.clone(), replica(on.name(), launch)?))).collect::<Vec<_>>();
-                let advancing = state.record.advance(self.claim, |held| {
+        let advancing = state.record.advance(self.claim, |held| {
             if placed.iter().any(|(name, replica)| held.containers.get(name) != Some(replica)) {
                 held.containers.extend(placed);
                 held.images = images;
@@ -269,12 +270,7 @@ impl<'run> Deploying<'run> {
         Ok(Outputs::default().with(ROUTES, &publication)?)
     }
 
-    async fn publish(
-        &self,
-        owner: &Address,
-        backends: &[(Name, Backend)],
-        held: (Published, impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>),
-    ) -> Result<Publication, DeploymentError> {
+    async fn publish(&self, owner: &Address, backends: &[(Name, Backend)], held: (Published, impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>)) -> Result<Publication, DeploymentError> {
         let engine = |name: &Name| -> Result<(&'run Docker, Option<IpAddr>), DeploymentError> {
             let host = self.host(name)?;
             Ok((&host.ready()?.docker, self.paths(|paths| origin(paths, &host.machine.id))?))

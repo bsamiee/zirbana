@@ -10,7 +10,6 @@ use zirbana_accounts::Provider;
 use zirbana_compute::machines::PowerState;
 use zirbana_dns::records::RecordSet;
 
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Target {

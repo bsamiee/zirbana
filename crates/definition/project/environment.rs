@@ -181,6 +181,8 @@ impl Environment {
     #[must_use]
     pub fn route_zone<'zone>(&'zone self, route: &'zone Route) -> Option<&'zone DnsZone> { route.zone.as_ref().or(self.zone.as_ref()) }
 
+    pub fn public_zones(&self) -> impl Iterator<Item = &DnsZone> { self.routes.iter().filter(|route| route.visibility == Visibility::Public).filter_map(|route| self.route_zone(route)) }
+
     pub fn route_address(&self, route: &Route) -> Result<Option<Hostname>, InvalidValue> {
         self.route_zone(route)
             .map(|zone| {

@@ -439,7 +439,11 @@ impl Deploying<'_> {
     }
 
     pub(super) fn undeclared(&self, state: &Snapshot) -> Result<BTreeMap<Name, ReleaseRecord>, DeploymentError> {
-        let recorded = state.records.iter().filter(|(_, record)| !record.is_vacant()).filter_map(|(address, _)| if let [Segment::App(name), Segment::Release] = address.segments() { Some(name.clone()) } else { None });
+        let recorded = state
+            .records
+            .iter()
+            .filter(|(_, record)| !record.is_vacant())
+            .filter_map(|(address, _)| if let [Segment::App(name), Segment::Release] = address.segments() { Some(name.clone()) } else { None });
         let undeclared = self.running_apps().into_keys().chain(recorded).filter(|name| !self.apps.contains_key(name)).collect::<BTreeSet<_>>();
         undeclared.into_iter().map(|name| ReleaseRecord::new(&Segment::App(name.clone()).into(), None, state).map(|record| (name, record))).collect()
     }

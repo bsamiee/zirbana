@@ -171,14 +171,23 @@ impl<'definition> Release<'definition> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn rules(named: &Environment, app: &Address) -> Result<BTreeMap<String, Vec<Value>>, DeploymentError> {
+pub(crate) fn without_apps(named: &Environment) -> Environment {
+    let is_app = |address: &Address| matches!(address.segments(), [Segment::App(_), ..]);
+    let place = named.place.iter().filter(|rule| !matches!(&rule.workload, Workload::Declared(address) if is_app(address))).cloned().collect();
+    let routes = named.routes.iter().filter(|route| !matches!(&route.target, Target::Declared(address) if is_app(address))).cloned().collect();
+    Environment { apps: None, overrides: Vec::new(), place, routes, ..named.clone() }
+}
+
+fn rules(named: &Environment, app: &Address) -> Result<BTreeMap<String, Vec<Value>>, DeploymentError> {
     let place = named.place.iter().filter(|rule| matches!(&rule.workload, Workload::Declared(address) if app.contains(address))).map(serde_json::to_value);
     let overrides = named.overrides.iter().filter(|stated| Address::from(&stated.app) == *app).map(serde_json::to_value);
     let routes = named.routes.iter().filter(|route| matches!(&route.target, Target::Declared(address) if app.contains(address))).map(serde_json::to_value);
-    Ok(BTreeMap::from([("place".to_owned(), place.collect::<Result<_, _>>()?), ("overrides".to_owned(), overrides.collect::<Result<_, _>>()?), ("routes".to_owned(), routes.collect::<Result<_, _>>()?)]))
+    Ok(BTreeMap::from([
+        ("place".to_owned(), place.collect::<Result<_, _>>()?),
+        ("overrides".to_owned(), overrides.collect::<Result<_, _>>()?),
+        ("routes".to_owned(), routes.collect::<Result<_, _>>()?),
+    ]))
 }
-
-// --- [RECORDS]
 
 pub(crate) fn evidence<T: DeserializeOwned>(request: &Request<Address>, name: &str) -> Result<Option<T>, DeploymentError> {
     let held = match &request.outcome {

@@ -337,9 +337,7 @@ async fn observe<'project>(run: &Run, document: &'project Document, named: &'pro
             inventory.settle(Segment::App(app.id.name().clone()), restored);
         }
         let built = built.filter(|app| !recorded.contains_key(app.id.name()));
-        let engines = |app: &App| {
-            NEVec::try_from_vec(hosts(app).into_iter().map(|(_, engine)| engine).collect::<Option<Vec<_>>>()?)
-        };
+        let engines = |app: &App| NEVec::try_from_vec(hosts(app).into_iter().map(|(_, engine)| engine).collect::<Option<Vec<_>>>()?);
         let host = Host { auth_config: operator.held.docker_auth_config.clone().or_else(|| host.auth_config.clone()), ..host.clone() };
         let reviewed = |app: &Name| if let Review::Execute(saved) = review { saved.capture_of(app) } else { None };
         let saves = matches!(review, Review::Capture { saves: true });

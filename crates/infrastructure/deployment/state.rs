@@ -339,6 +339,8 @@ fn named(held: &Secrets, name: &str) -> Option<SecretString> {
 pub(crate) async fn local(host: &Host, project: &Project, backend: &Name) -> Result<Snapshot, StateFailure> { ClaimStore::checkout(host, project, backend).read(&literal!(Name, LOCAL)).await }
 
 fn joined(state: &zirbana_state::Snapshot<Address, Snapshot>) -> Snapshot {
-    let requests = state.releases().flat_map(|release| release.addresses.iter().filter_map(|app| Some((app.clone(), [release.values.get(&app.child(Segment::Release))?.records.values().next()?.standing.clone()?]))));
+    let requests = state
+        .releases()
+        .flat_map(|release| release.addresses.iter().filter_map(|app| Some((app.clone(), [release.values.get(&app.child(Segment::Release))?.records.values().next()?.standing.clone()?]))));
     state.iter().fold(Snapshot { released: grouped(requests), ..Snapshot::default() }, |held, (_, part)| held.with(part.clone()))
 }

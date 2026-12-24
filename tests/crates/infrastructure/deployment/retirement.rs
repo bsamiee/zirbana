@@ -18,7 +18,7 @@ use zirbana::machine::{Capacity, Retirement, StorageDisposition};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::incus::{Endpoint, Machine};
-use zirbana::reference::{Address, Id};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
@@ -203,7 +203,7 @@ fn assert_report(outcomes: &[Outcome], completed: Option<&report::Target>, unava
 #[tokio::test]
 async fn only_confirmed_instance_absence_completes_the_original_delete(#[case] receipt: Option<Uuid>, #[case] unknown: Instance) -> Result<(), Box<dyn Error>> {
     let fleet = Fleet::start(receipt).await?;
-    let worker = Id::parse_name("worker")?;
+    let worker = Id::<{ Kind::Machine }>::parse_name("worker")?;
     let mut owned = fleet.state().await?.contents;
     let first = fleet.checkout("first")?;
     assert_report(&fleet.apply(&fleet.plan(&first).await?, &first).await?.outcomes, None, &["worker", "spare"]);

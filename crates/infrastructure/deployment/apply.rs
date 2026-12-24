@@ -411,7 +411,7 @@ async fn begin<'run>(
             (instance.name(), instance.placed.major, location, inventory.managed.get(instance.name()).map(|change| &change.configuration))
         });
         let services = serde_json::to_value(services.collect::<Vec<_>>())?;
-        let declared = (&document.schema, &document.backend, &document.hosted, &document.network, &document.telemetry, named);
+        let declared = (&document.schema, &document.backend, &document.hosted, &document.network, &document.telemetry, crate::release::without_apps(named));
         let stated = (declared, services, &placement.ingress, &schemas, &images);
         state.contents.declared = Some(Box::new(state.contents.declaration(&state.records, named)));
         let release = Release::begin(host, apps, (named, placement, &schemas), (&stated, source), built, state)?;
