@@ -378,7 +378,7 @@ fn request<'definition>(
             let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings, relay_targets)?;
             Ok(ShareRequest { share, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
         }
-        ShareKind::Identity(_) => Err(Site::from(Subject::Owner(owner.clone())).refuse(format!("requests a {} without a provisioning driver", source.category)).into()),
+        ShareKind::Identity(_) => Err(Site::from(owner.clone()).refuse(format!("requests a {} without a provisioning driver", source.category)).into()),
         ShareKind::Bucket(_) | ShareKind::Prefix => Ok(ShareRequest { share, schema: None, queues: QueueRequest::default() }),
     }
 }

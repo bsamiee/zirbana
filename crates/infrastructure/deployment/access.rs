@@ -16,7 +16,7 @@ use serde_with::DeserializeFromStr;
 use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, Owner, ProcessReference};
+use zirbana::reference::{Id, Kind, ProcessReference, Segment};
 use zirbana::resource::Request;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
@@ -183,7 +183,7 @@ impl Subject {
             Self::Name(name) | Self::Instance(name) => {
                 let explicit = matches!(self, Self::Instance(_));
                 matches.extend(instances.iter().filter_map(|instance| {
-                    let share = instance.shares.iter().find(|share| matches!(&share.owner, Owner::Backend { name: owner } if owner == name));
+                    let share = instance.shares.iter().find(|share| matches!(share.owner.segments(), [Segment::Bucket(owner)] if owner.as_ref() == name.as_ref()));
                     let selected = instance.name() == name || !explicit && share.is_some();
                     let account = share.map(|share| (Cow::Borrowed(share.native_name.as_str()), share.native_name.as_str()));
                     selected.then(|| (instance, account, format!("{}:{}", Kind::Instance, instance.name())))
@@ -310,7 +310,7 @@ impl Address {
             }
             Err(choices) => {
                 let choices = choices.map(|choice| choice.choice()).sorted().join(", ");
-                match (choices.is_empty(), DeploymentError::each(Kind::Machine, unread), services) {
+                match (choices.is_empty(), DeploymentError::each(Segment::Machine, unread), services) {
                     (false, _, _) => Err(unavailable(&self.written, format!("choose one of {choices}"))),
                     (true, _, Err(error)) if explicit_resource => Err(error),
                     (true, Err(unread), _) => Err(unread),

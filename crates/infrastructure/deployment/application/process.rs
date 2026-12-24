@@ -12,7 +12,7 @@ use oci_spec::image::Digest;
 use tokio::sync::{OnceCell, Semaphore};
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana::reference::{Kind, ProcessReference};
+use zirbana::reference::{ProcessReference, Segment};
 use zirbana_docker::containers::health::probe_image;
 use zirbana_docker::containers::ports::bindings;
 use zirbana_docker::containers::{id_of, is_completed, is_running, labels};
@@ -267,7 +267,7 @@ async fn is_recorded(receipt: Option<&(PathBuf, String)>) -> std::io::Result<boo
 fn unrecovered(reference: &ProcessReference, failure: DeploymentError, recovery: Result<(), DeploymentError>) -> DeploymentError {
     match recovery {
         Ok(()) => failure,
-        Err(recovery) => failure.cleanup(recovery).at((Kind::App, reference.app.name().clone())),
+        Err(recovery) => failure.cleanup(recovery).at(Segment::App(reference.app.name().clone())),
     }
 }
 

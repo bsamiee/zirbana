@@ -217,8 +217,8 @@ fn scope(document: &mut Document, production: &Name, template: &Name, preview: P
     let original = crate::plan::environment(document, template)?;
     let placement = crate::plan::placement(document, original)?;
     let feasible = original.scheduling == Scheduling::Machine
-        && original.machines.iter().all(|machine| machine.uses_ssh() && machine.provisioning().is_none())
-        && original.machine_assets.0.is_empty()
+        && original.machines.iter().all(|machine| machine.uses_ssh() && !machine.capacity.launches())
+        && original.assets().next().is_none()
         && original.retire_machines.is_empty()
         && original.networks.is_empty()
         && original.backup.is_none()

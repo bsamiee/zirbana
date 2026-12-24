@@ -103,7 +103,18 @@ impl Fleet {
         let home = TempDir::new_in("/tmp")?;
         let socket = home.path().join("incus.sock");
         let retire = |name, project: &str| {
-            let capacity = Capacity::Incus(Machine { endpoint: Endpoint::Unix(socket.clone()), project: project.to_owned(), cpus: None, memory_bytes: None, credential: None });
+            let capacity = Capacity::Incus(Machine {
+                endpoint: Endpoint::Unix(socket.clone()),
+                project: project.to_owned(),
+                cpus: None,
+                memory_bytes: None,
+                image: None,
+                remote: None,
+                pool: None,
+                network: None,
+                profiles: Vec::new(),
+                credential: None,
+            });
             Ok::<_, Box<dyn Error>>(Retirement { machine: Id::parse_name(name)?, capacity, provider_id: "build-03".to_owned(), storage: StorageDisposition::Delete })
         };
         let worker = retire("worker", "fleet")?;

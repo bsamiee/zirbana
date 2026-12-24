@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use zirbana::app::App;
-use zirbana::app::process::{Once, Process};
+use zirbana::app::process::{Process, Trigger};
 use zirbana::literal;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, LOCAL, ProcessReference};
+use zirbana::reference::{Id, Kind, LOCAL, ProcessReference, Segment};
 use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
@@ -133,7 +133,7 @@ pub(crate) async fn acknowledge(
     for (known, owner) in pending {
         failures.extend(DeploymentError::contained(repair(docker, project, claim, &known).await)?.err().map(|source| (owner, source)));
     }
-    DeploymentError::each(Kind::App, failures)
+    DeploymentError::each(Segment::App, failures)
 }
 
 pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
@@ -242,9 +242,9 @@ pub(crate) fn check_cluster(record: &Record, instance: &Name, native_name: &str,
 
 fn requests(document: &Document) -> impl Iterator<Item = (&App, Name, &Process, &Key)> {
     document.apps.iter().flat_map(|app| {
-        app.processes().filter_map(move |(name, process)| match &process.once {
-            Once::Seed { database } => Some((app, name.clone(), process, database)),
-            Once::Continuous | Once::Release => None,
+        app.processes().filter_map(move |(name, process)| match &process.run {
+            Trigger::Seed(database) => Some((app, name.clone(), process, database)),
+            Trigger::Continuous | Trigger::Release => None,
         })
     })
 }

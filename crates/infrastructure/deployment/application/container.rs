@@ -79,7 +79,7 @@ impl ProcessContainer {
         let ProcessSettings { port, published, entry, ready } = settings;
         let app_name = app.id.name();
         let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
-        let once = stated.once.is_task();
+        let once = stated.run.is_task();
         let invalid = |reason: &str| DeploymentError::Unsupported { target: app_name.clone(), reason: format!("{reference} {reason}") };
         let memory = stated
             .memory

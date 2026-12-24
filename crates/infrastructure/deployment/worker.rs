@@ -16,7 +16,7 @@ use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY, Scope};
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind, Owner};
+use zirbana::reference::{Id, Kind, Segment};
 use zirbana_docker::Docker;
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::{RelayWork, RemoteDatabase, RemoteQueue, Schema};
@@ -131,8 +131,8 @@ pub(crate) fn unobserved_receivers(record: &Record, unavailable: impl Fn(&Name, 
         .iter()
         .flat_map(|(instance, held)| {
             held.shares.keys().filter_map(move |name| {
-                let Owner::App { app, .. } = held.share_owner(name)? else { return None };
-                (unavailable(instance, name) && held.share_secret(&engine_role(name, EngineRole::Mover), Generated::Password).is_some()).then(|| app.name().to_string())
+                let [Segment::App(app), ..] = held.share_owner(name)?.segments() else { return None };
+                (unavailable(instance, name) && held.share_secret(&engine_role(name, EngineRole::Mover), Generated::Password).is_some()).then(|| app.to_string())
             })
         })
         .collect()
@@ -210,9 +210,8 @@ fn receiver<'held>(
 ) -> Option<&'held Database> {
     let unread = destination.database.is_none() && unavailable.contains(&destination.app);
     let receivers = observed.iter().filter_map(|(home, state)| {
-        let Owner::App { app, .. } = record.instances.get(&home.instance)?.share_owner(&home.name)? else { return None };
-        (home != source && destination.database.as_ref().is_none_or(|database| home.matches(database)) && app.name().as_ref() == destination.app && state.as_ref()?.receivers.contains(queue))
-            .then_some(home)
+        let [Segment::App(app), ..] = record.instances.get(&home.instance)?.share_owner(&home.name)?.segments() else { return None };
+        (home != source && destination.database.as_ref().is_none_or(|database| home.matches(database)) && app.as_ref() == destination.app && state.as_ref()?.receivers.contains(queue)).then_some(home)
     });
     (!unread).then(|| receivers.exactly_one().ok()).flatten()
 }

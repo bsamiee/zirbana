@@ -19,7 +19,6 @@ use zirbana::app::process::{Ready, Signal};
 use zirbana::errors::{Site, Subject};
 use zirbana::names::Name;
 use zirbana::project::Version;
-use zirbana::provider::ExistingBucket;
 use zirbana::quantities::Duration;
 use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, Lock};
@@ -224,7 +223,7 @@ impl Run {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn store(backend: &Name, bucket: &ExistingBucket, held: &std::collections::BTreeMap<String, SecretString>) -> Result<Store, DeploymentError> {
+pub(crate) async fn store(backend: &Name, bucket: &zirbana::provider::Store, held: &std::collections::BTreeMap<String, SecretString>) -> Result<Store, DeploymentError> {
     if !bucket.supports_conditional_writes() {
         return Err(StateFailure::Unconditional { bucket: bucket.name().to_owned() }.into());
     }

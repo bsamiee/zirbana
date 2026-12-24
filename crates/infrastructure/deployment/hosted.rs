@@ -363,8 +363,6 @@ impl Cluster<'_> {
 pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<String> {
     match &instance.placed.hosting {
         Hosting::Machine { .. } => None,
-        Hosting::Provider(HostedService::DigitaloceanPostgres(_)) if instance.placed.r#move.is_some() =>
-            Some(format!("{} needs a supported data transfer before changing its PostgreSQL placement", instance.name())),
         Hosting::Provider(HostedService::DigitaloceanPostgres(_)) => instance.shares.iter().find_map(|share| match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } if structure.is_none() && queues.is_empty() && streams.is_empty() => None,
             _ => Some(format!("{} cannot apply the schema, queues or streams declared for {} on managed PostgreSQL", instance.name(), share.owner)),

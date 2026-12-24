@@ -132,14 +132,14 @@ impl Queues {
     }
 }
 
-fn uploads() -> Value { json!({"queue":{"name":"uploads","retention":"3d"}}) }
+fn uploads() -> Value { json!({"name":"uploads","retention":"3d"}) }
 
 async fn place(case: &LocalServices, receiver: Option<(&str, &str)>) -> Result<(), Box<dyn Error>> {
     let database = || json!({"postgres":{}});
     let inbox = |app| receiver.filter(|(selected, _)| *selected == app).map(|(_, key)| ("inbox", json!({"receive":{"queue":uploads(), "database":key}})));
     let copies = |key| ("copies", json!({"queue":{"retention":"3d", "database":key}}));
     let apps = json!({
-        "api":Value::from_iter(once(("db", database())).chain(receiver.map(|_| ("uploads", uploads())))),
+        "api":Value::from_iter(once(("db", database())).chain(receiver.map(|_| ("uploads", json!({"queue":uploads()}))))),
         "media":Value::from_iter([("db", database()), ("spare", database()), copies("spare")].into_iter().chain(inbox("media"))),
         "archive":Value::from_iter([("db", database()), copies("db")].into_iter().chain(inbox("archive")))
     });
@@ -158,9 +158,9 @@ async fn until(pool: &PgPool, condition: &'static str) -> Result<(), Box<dyn Err
 async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_destination() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-queue").await?;
     let apps = json!({
-        "api":{"db":{"postgres":{}}, "uploads":uploads(), "events":{"stream":{"retention":"5d"}}},
+        "api":{"db":{"postgres":{}}, "uploads":{"queue":uploads()}, "events":{"stream":{"retention":"5d"}}},
         "media":{"inbox":{"receive":{"queue":uploads()}}},
-        "notify":{"uploads":uploads()}
+        "notify":{"uploads":{"queue":uploads()}}
     });
     case.apply(apps, shared(ResourceKind::Postgres, &[])).await?;
     let held = case.stored(ServiceKind::RelationalDatabase).await?;

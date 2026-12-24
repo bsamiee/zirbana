@@ -4,7 +4,7 @@ use core::num::NonZero;
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use shlex::Quoter;
-use zirbana::app::process::{Once, Probe, Ready};
+use zirbana::app::process::{Probe, Ready, Trigger};
 use zirbana_placement::network::PathKind;
 
 use super::{Application, Destination, Limits, ObservedContainer, Owned, Plan, Policy, Process, ResolvedImage, Route, Scope, Service, SharePolicy, Unit};
@@ -34,7 +34,7 @@ impl fmt::Display for Plan {
         self.instances.iter().try_for_each(|service| service.fmt(f))?;
         self.containers.iter().try_for_each(|unit| write!(f, "container {unit}"))?;
         self.daemons.iter().try_for_each(|unit| write!(f, "daemon {unit}"))?;
-        if let Scope::Named { scheduling, routes, images, inventory, basis, source_tree, schemas, ingress, private_paths, backup, backup_policy, backup_coverage } = &self.scope {
+        if let Scope::Named { scheduling, routes, images, inventory, basis, source_tree, schemas, ingress, private_paths, backup, backup_coverage } = &self.scope {
             writeln!(f, "Scheduling {scheduling}")?;
             if let Some(basis) = basis {
                 writeln!(f, "State revision {basis}")?;
@@ -79,17 +79,16 @@ impl fmt::Display for Plan {
                 }
                 writeln!(f)?;
             }
-            if let Some(bucket) = backup {
-                writeln!(f, "PostgreSQL archive bucket {}", bucket.name())?;
+            if let Some(backups) = backup {
+                writeln!(f, "PostgreSQL archive bucket {}", backups.store.name())?;
             }
-            match (backup_policy, backup, self.backup_unavailable()) {
-                (Some(_), None, _) => writeln!(f, "Scheduled backups require an archive bucket")?,
-                (Some(policy), Some(_), false) => writeln!(f, "Archive each covered database every {}, retain {} per database", policy.every, policy.keep)?,
-                _ => {}
+            let schedule = backup.as_ref().and_then(|backups| backups.schedule);
+            if let Some(schedule) = schedule.filter(|_| !self.backup_unavailable()) {
+                writeln!(f, "Archive each covered database every {}, retain {} per database", schedule.every, schedule.keep)?;
             }
             if let Some(coverage) = backup_coverage {
                 if coverage.databases.is_empty() {
-                    match backup_policy {
+                    match schedule {
                         Some(_) => writeln!(f, "Scheduled backups require a host-managed PostgreSQL database")?,
                         None => writeln!(f, "No host-managed PostgreSQL databases to archive")?,
                     }
@@ -189,10 +188,10 @@ impl fmt::Display for Process {
         }
         let command = self.entry.as_ref().map(|words| Quoter::new().allow_nul(true).join(words.iter().map(String::as_str))).transpose().map_err(|_| fmt::Error)?;
         write!(f, "runs {} ", command.as_deref().unwrap_or("its image entry"))?;
-        match &self.once {
-            Once::Continuous => f.write_str("continuously")?,
-            Once::Release => f.write_str("once per release")?,
-            Once::Seed { database } => write!(f, "when database {database} is created")?,
+        match &self.run {
+            Trigger::Continuous => f.write_str("continuously")?,
+            Trigger::Release => f.write_str("once per release")?,
+            Trigger::Seed(database) => write!(f, "when database {database} is created")?,
         }
         if !self.on.is_empty() {
             let placement = self.on.iter().format_with(", ", |(machine, copies), line| line(&format_args!("{machine} ({copies})")));
@@ -217,9 +216,6 @@ impl fmt::Display for Service {
         }
         if let Some(offering) = &self.offering {
             write!(f, " at {offering}")?;
-        }
-        if let Some(movement) = self.r#move {
-            write!(f, ", {movement} move")?;
         }
         if !self.bridge.is_empty() {
             write!(f, ", bridge {}", self.bridge.iter().format_with(", ", |(port, host), line| line(&format_args!("{host}:{port}"))))?;

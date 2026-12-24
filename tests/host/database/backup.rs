@@ -60,8 +60,8 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
     let record = Record { instances: BTreeMap::from([(name.clone(), held)]) };
     let scheduled = json!({"archive": {
         "backend": case.backend, "environment": environment,
-        "bucket": {"s3.compatible": {"bucket": "archives", "endpoint": endpoint, "region": "us-east-1"}},
-        "policy": {"every": "5m", "keep": 2},
+        "store": {"s3Compatible": {"bucket": "archives", "endpoint": endpoint, "region": "us-east-1"}},
+        "schedule": {"every": "5m", "keep": 2},
         "databases": [{"instance": name, "name": "docs_db"}],
         "record": record,
         "credentials": {"S3_ACCESS_KEY_ID": KEY.id, "S3_SECRET_ACCESS_KEY": KEY.secret},

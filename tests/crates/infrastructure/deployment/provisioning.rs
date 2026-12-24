@@ -24,6 +24,7 @@ use zirbana::decoding::read;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project, Version};
+use zirbana::reference::Segment;
 use zirbana_accounts::{Provider, ProviderError};
 use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
@@ -136,13 +137,12 @@ impl Studio {
     fn project(home: &Path, size: &str) -> Result<Project, DocumentError> {
         let web = json!({
             "id": "machine:web",
-            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio"}},
-            "server": {"incus.instance": {"image": "debian/13", "pool": "fast"}},
+            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
             "connection": {"identity": {"sshAgent": {}}},
         });
-        let data = json!({"disk": {"name": "data", "scope": "machine:web", "source": {"newDisk": {"size": size}}}});
-        let first = json!({"diskSnapshot": {"name": "first", "source": {"copyDisk": {"disk": "data"}}}});
-        let production = json!({"id": "environment:production", "machines": [web], "machineAssets": [data, first]});
+        let data = json!({"id": "disk:data", "on": "machine:web", "detached": true, "size": size});
+        let first = json!({"id": "snapshot:first", "source": "disk:data"});
+        let production = json!({"id": "environment:production", "machines": [web], "disks": [data], "snapshots": [first]});
         Project::from_json(json!({"schema": Version::VERSION, "backend": "tools", "environments": [production]}).to_string().as_bytes())
     }
 
@@ -230,7 +230,12 @@ impl Studio {
 fn failure(result: Result<Applied, DeploymentError>, target: &OperationTarget) -> Result<DeploymentError, Box<dyn Error>> {
     match result {
         Err(DeploymentError::At { subject, source }) => {
-            assert_eq!(subject, target.clone().into(), "{source:?}");
+            let resource = match subject.segments() {
+                [Segment::Disk(name)] => OperationTarget::Disk(name.clone()),
+                [Segment::Snapshot(name)] => OperationTarget::Snapshot(name.clone()),
+                _ => return Err(format!("{subject} is neither a disk nor a snapshot").into()),
+            };
+            assert_eq!(&resource, target, "{source:?}");
             Ok(*source)
         }
         other => Err(format!("expected a failure for {target}, got {other:?}").into()),

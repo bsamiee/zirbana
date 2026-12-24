@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::time::Instant;
 use uuid::Uuid;
-use zirbana::environment::{BackupPolicy, Environment};
+use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::errors::Site;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::provider::ExistingBucket;
-use zirbana::reference::{Id, Kind, Owner};
+use zirbana::provider::Store;
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_backup::{Archive, ArchiveFormat, Repository, Subject};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
@@ -68,7 +68,7 @@ pub struct Coverage {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[display("{resource} on {instance} ({reason})")]
 pub struct Exclusion {
-    pub resource: Owner,
+    pub resource: Address,
     pub instance: Name,
     pub reason: ExclusionReason,
 }
@@ -163,7 +163,10 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     let storage = run.bounded(async || storage(&operator, named).await).await?;
     Box::pin(operator.claimed(run, format_args!("backup create {environment}"), async |claim| {
-        Box::pin(saved(requested, &storage, named.backup_policy, run.parallel, async |database| Box::pin(recorded(run, &operator, &storage, database, claim)).await)).await
+        Box::pin(saved(requested, &storage, named.backup.as_ref().and_then(|backups| backups.schedule), run.parallel, async |database| {
+            Box::pin(recorded(run, &operator, &storage, database, claim)).await
+        }))
+        .await
     }))
     .await
 }
@@ -171,7 +174,7 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
 async fn saved(
     Coverage { databases, excluded }: Coverage,
     storage: &Repository<Metadata>,
-    policy: Option<BackupPolicy>,
+    schedule: Option<BackupSchedule>,
     bound: NonZero<usize>,
     mut save: impl AsyncFnMut(&Database) -> Result<Archive, DeploymentError>,
 ) -> Result<Backups, DeploymentError> {
@@ -179,7 +182,7 @@ async fn saved(
     for database in databases {
         let failure = match DeploymentError::contained(save(&database).await)? {
             Ok(saved) => {
-                let expired = OptionFuture::from(policy.map(|policy| storage.retain(&saved.subject, policy.keep, bound))).await.transpose();
+                let expired = OptionFuture::from(schedule.map(|schedule| storage.retain(&saved.subject, schedule.keep, bound))).await.transpose();
                 report.archives.push(saved);
                 expired.err().map(DeploymentError::from)
             }
@@ -266,11 +269,11 @@ fn exclusion(instance: &Instance<impl ServicePlacement>, share: &Share) -> Optio
 }
 
 async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository<Metadata>, DeploymentError> {
-    let bucket = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no backup destination"))?;
-    repository((&operator.document.backend, named.id.name()), bucket, &operator.accounts).await
+    let backups = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no backup destination"))?;
+    repository((&operator.document.backend, named.id.name()), &backups.store, &operator.accounts).await
 }
 
-async fn repository((backend, environment): (&Name, &Name), bucket: &ExistingBucket, accounts: &Accounts) -> Result<Repository<Metadata>, DeploymentError> {
+async fn repository((backend, environment): (&Name, &Name), bucket: &Store, accounts: &Accounts) -> Result<Repository<Metadata>, DeploymentError> {
     Ok(Repository::new(accounts.bucket_storage(bucket).await?, bucket.name().to_owned(), format!("{backend}/{environment}/backups/"), FORMAT))
 }
 

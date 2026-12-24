@@ -1,57 +1,76 @@
-use core::fmt;
-use std::borrow::Cow;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::de::{Error, IgnoredAny, MapAccess, Unexpected};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::json;
-use serde_with::DeserializeAs;
-
-use crate::decoding::{ExternallyTagged, Tagged};
 use crate::errors::InvalidValue;
 use crate::names::{Key, Name};
 use crate::quantities::Duration;
-use crate::resource::{RETENTION, RequestTag, database_reference, is_default_retention};
+use crate::reference::ResourceOptions;
+use crate::resource::{RETENTION, is_default_retention, retention};
 use crate::schema::Annotation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, try_from = "QueueOptions")]
+#[schemars(!try_from)]
 pub enum Queue {
-    Private { retention: Duration, database: Option<Key> },
-    Named { queue: Named, from: Option<Key> },
+    Named(Named),
+    Private(Private),
 }
 
 impl Default for Queue {
-    fn default() -> Self { Self::Private { retention: RETENTION, database: None } }
+    fn default() -> Self { Self::Private(Private { .. }) }
 }
 
-impl JsonSchema for Queue {
-    fn schema_name() -> Cow<'static, str> { stringify!(Queue).into() }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema { Stated::<Name, Key>::json_schema(generator) }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "NamedQueue", deny_unknown_fields, description = "Named queue for sending jobs to the app that receives it.")]
+pub struct Named {
+    #[schemars(description = "Name shared by sending and receiving apps.", transform = Annotation::Named("queue"))]
+    pub name: Name,
+    #[schemars(description = "Retention of completed and dead-letter jobs. Defaults to 7 days.")]
+    #[serde(default = "retention", skip_serializing_if = "is_default_retention")]
+    pub retention: Duration = RETENTION,
+    #[schemars(description = "PostgreSQL request for transactional sending. Specify it when the sending app has more than one PostgreSQL request.", transform = Annotation::Key("postgres"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<Key> = None,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-impl Serialize for Queue {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let fields = match self {
-            Self::Private { retention, database } => Stated { name: None, retention: Some(*retention).filter(|duration| !is_default_retention(duration)), database: database.as_ref(), from: None },
-            Self::Named { queue, from } => queue.fields(from.as_ref()),
-        };
-        fields.serialize(serializer)
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "PrivateQueue", deny_unknown_fields, description = "Queue its app alone sends to and receives from.")]
+pub struct Private {
+    #[schemars(description = "Retention of completed and dead-letter jobs. Defaults to 7 days.")]
+    #[serde(default = "retention", skip_serializing_if = "is_default_retention")]
+    pub retention: Duration = RETENTION,
+    #[schemars(description = "PostgreSQL request that stores the queue.", transform = Annotation::Key("postgres"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<Key> = None,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-impl<'de> Deserialize<'de> for Queue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        let Stated { name, retention, database, from } = Stated::<Name, Key>::deserialize(deserializer)?;
-        match (name, retention, database, from) {
-            (None, None, None, None) => Err(D::Error::custom(InvalidValue::new("a queue with a `name`, a `retention`, a private `database`, or a named sender's `from`", "{}"))),
-            (Some(name), _, Some(_), _) => Err(D::Error::custom(homed_elsewhere(&name))),
-            (Some(name), retention, None, from) => Ok(Self::Named { queue: Named { name, retention: retention.unwrap_or(RETENTION) }, from }),
-            (None, retention, database, None) => Ok(Self::Private { retention: retention.unwrap_or(RETENTION), database }),
-            (None, _, _, Some(_)) => Err(D::Error::missing_field("name")),
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueOptions {
+    name: Option<Name>,
+    #[serde(default = "retention")]
+    retention: Duration,
+    database: Option<Key>,
+    from: Option<Key>,
+    #[serde(flatten)]
+    options: ResourceOptions,
+}
+
+impl TryFrom<QueueOptions> for Queue {
+    type Error = InvalidValue;
+
+    fn try_from(QueueOptions { name, retention, database, from, options }: QueueOptions) -> Result<Self, Self::Error> {
+        match (name, database, from) {
+            (Some(name), None, from) => Ok(Self::Named(Named { name, retention, from, options })),
+            (None, database, None) => Ok(Self::Private(Private { retention, database, options })),
+            (Some(name), Some(_), _) => Err(InvalidValue::new("a queue its app alone holds. The receiving app chooses the `database` of a named queue", name.to_string())),
+            (None, _, Some(from)) => Err(InvalidValue::new("the sender of a named queue. State the queue's `name` beside `from`", from.to_string())),
         }
     }
 }
@@ -68,94 +87,21 @@ pub enum Role {
 #[schemars(description = "Receiver for a named queue. Jobs run in the app's chosen PostgreSQL database.")]
 #[serde(deny_unknown_fields)]
 pub struct Receive {
-    #[schemars(description = "Named queue this app receives from.")]
-    #[schemars(transform = Annotation::Shared { tag: RequestTag::Queue.into_str(), omit: "from" })]
-    pub queue: Named,
+    #[schemars(description = "Named queue this app receives from.", transform = Annotation::Copied("queue"))]
+    pub queue: Received,
     #[schemars(description = "This app's PostgreSQL request for processing jobs. Specify it when the app has more than one PostgreSQL request.")]
-    #[schemars(transform = database_reference())]
+    #[schemars(transform = Annotation::Key("postgres"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<Key> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Named {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "ReceivedQueue", description = "Identity and options a named queue's sending and receiving apps agree on.")]
+pub struct Received {
     pub name: Name,
-    pub retention: Duration,
+    #[serde(default = "retention", skip_serializing_if = "is_default_retention")]
+    pub retention: Duration = RETENTION,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
-
-impl Named {
-    #[must_use]
-    pub const fn new(name: Name) -> Self { Self { name, retention: RETENTION } }
-
-    fn fields<'queue>(&'queue self, from: Option<&'queue Key>) -> Stated<&'queue Name, &'queue Key> {
-        Stated { name: Some(&self.name), retention: Some(self.retention).filter(|duration| !is_default_retention(duration)), database: None, from }
-    }
-}
-
-impl JsonSchema for Named {
-    fn inline_schema() -> bool { true }
-
-    fn schema_name() -> Cow<'static, str> { "Named".into() }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let mut queue = generator.subschema_for::<Queue>();
-        queue.insert("required".to_owned(), json!(["name"]));
-        json_schema!({ "type": "object", "properties": { "queue": queue }, "required": ["queue"], "additionalProperties": false })
-    }
-}
-
-impl<'de> Tagged<'de> for Named {
-    const EXPECTED: &'static str = "a named queue, one key `queue` holding its `name`";
-
-    fn entries<A>(mut map: A) -> Result<Self, A::Error>
-    where A: MapAccess<'de> {
-        match map.next_key::<RequestTag>()? {
-            Some(RequestTag::Queue) => {
-                let Stated { name, retention, database, from: _ } = map.next_value::<Stated<Name, IgnoredAny>>()?;
-                match (name, database) {
-                    (Some(name), None) => Ok(Self { name, retention: retention.unwrap_or(RETENTION) }),
-                    (Some(name), Some(_)) => Err(A::Error::custom(homed_elsewhere(&name))),
-                    (None, _) => Err(A::Error::missing_field("name")),
-                }
-            }
-            None => Err(A::Error::invalid_length(0, &Self::EXPECTED)),
-            Some(_) => Err(A::Error::invalid_type(Unexpected::Map, &Self::EXPECTED)),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Named {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { ExternallyTagged::<Self>::deserialize_as(deserializer) }
-}
-
-impl Serialize for Named {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        serializer.collect_map([(RequestTag::Queue.into_str(), self.fields(None))])
-    }
-}
-
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields, bound(deserialize = "N: Deserialize<'de>, K: Deserialize<'de>"))]
-#[schemars(rename = "Queue", bound = "", extend("minProperties" = 1, "not" = { "required": ["name", "database"] }, "dependentRequired" = { "from": ["name"] }))]
-#[schemars(description = "Job queue options, including identity, retention, and transactional database selection.")]
-struct Stated<N, K> {
-    #[schemars(description = "Name shared by sending and receiving apps. Omit for an app-private queue.", with = "Name")]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
-    name: Option<N>,
-    #[schemars(description = "Retention of completed and dead-letter jobs. Defaults to 7 days.", with = "Duration")]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
-    retention: Option<Duration>,
-    #[schemars(description = "PostgreSQL request used by a private queue. For a named queue, configure the receiving database on `receive`.")]
-    #[schemars(with = "Key", transform = database_reference())]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
-    database: Option<K>,
-    #[schemars(description = "PostgreSQL request for transactional sending. Specify it when the sending app has more than one PostgreSQL request. The receiver chooses its database separately.")]
-    #[schemars(with = "Key", transform = database_reference())]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
-    from: Option<K>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn homed_elsewhere(name: &Name) -> impl fmt::Display { fmt::from_fn(move |out| write!(out, "the queue `{name}` takes its `database` from the app receiving it")) }

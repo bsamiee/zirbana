@@ -83,7 +83,7 @@ impl Backend {
         let postgres = instance(ServiceKind::RelationalDatabase);
         let source = format!(
             "import {{ app, backend, instance, local, node, postgres, queue, receive }} from 'zirbana';
-export default backend('{backend}', {apps}, local(instance(postgres, '{postgres}')));"
+export default backend('{backend}', {apps}, local(instance('postgres', '{postgres}')));"
         );
         let host = self.host();
         fs_err::write(host.root.join("backend.ts"), source)?;

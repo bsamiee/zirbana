@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Kind, LOCAL};
+use zirbana::reference::{LOCAL, Segment};
 use zirbana_machine::Machine;
 use zirbana_service_manager::{Control, Manager, ProcessState, Scope, ServiceId, ServiceManager, ServiceStatus, Start};
 use zirbana_state::environment::Snapshot;
@@ -263,7 +263,7 @@ impl Installation {
 
 fn on_machine(machine: Option<&Name>, error: DeploymentError) -> DeploymentError {
     match machine {
-        Some(name) => error.at((Kind::Machine, name.clone())),
+        Some(name) => error.at(Segment::Machine(name.clone())),
         None => error,
     }
 }

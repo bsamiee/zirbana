@@ -78,7 +78,7 @@ async fn logged(port: NonZero<u16>, user: &str, password: &SecretString) -> Resu
 async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine: ServiceEngine, #[case] selection: Option<SelfHostedService>) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-cache").await?;
     let [owner, peer] = ["portfolio_cache", "shop_cache"];
-    let grant = async |apps: &[&str]| case.apply(apps.iter().map(|app| ((*app).to_owned(), json!({"cache": "cache"}))).collect(), shared(ResourceKind::Cache, selection.as_slice())).await;
+    let grant = async |apps: &[&str]| case.apply(apps.iter().map(|app| ((*app).to_owned(), json!({"cache": { "cache": {} }}))).collect(), shared(ResourceKind::Cache, selection.as_slice())).await;
     let both = ["portfolio", "shop"];
     grant(&both).await?;
     let held = case.stored(ServiceKind::Cache).await?;
@@ -216,7 +216,7 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
     let case = LocalServices::new("host-key-value").await?;
     let user = "portfolio_sessions";
     let key = format!("{user}:lock");
-    let apply = async || case.apply(json!({"portfolio": {"sessions": "kv"}}), shared(ResourceKind::Kv, selection.as_slice())).await;
+    let apply = async || case.apply(json!({"portfolio": {"sessions": { "kv": {} }}}), shared(ResourceKind::Kv, selection.as_slice())).await;
     apply().await?;
     let held = case.stored(ServiceKind::KeyValue).await?;
     let port = recorded_port(&held, REDIS)?;

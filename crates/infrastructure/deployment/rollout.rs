@@ -11,7 +11,7 @@ use zirbana::container::Container;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Kind, LOCAL};
+use zirbana::reference::{LOCAL, Segment};
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::{Daemon, Docker, Label};
@@ -91,7 +91,7 @@ impl ApplyReport {
     #[must_use]
     pub fn into_failure(self) -> Option<DeploymentError> {
         match self {
-            Self::Applied(applied) => DeploymentError::each(Kind::Machine, applied.failures).err(),
+            Self::Applied(applied) => DeploymentError::each(Segment::Machine, applied.failures).err(),
             Self::PartialPlan(plan) => Some(DeploymentError::PartialPlan(plan)),
         }
     }

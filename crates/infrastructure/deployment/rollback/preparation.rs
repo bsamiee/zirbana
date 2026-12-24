@@ -10,7 +10,7 @@ use uuid::Uuid;
 use zirbana::app::process::Ready;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::Kind;
+use zirbana::reference::Segment;
 use zirbana_docker::containers::labels;
 use zirbana_docker::projects::replacement::must_stop_before;
 use zirbana_docker::{Conflict, ConflictOwner, Docker, DockerError, Label, Project};
@@ -197,7 +197,7 @@ pub(super) async fn gathered<'name, T, U>(
 ) -> Result<Vec<U>, DeploymentError> {
     let answered = stream::iter(items).map(async |(name, item)| operation(name, item).await.map_err(|error| (name.clone(), error))).buffered(bound.get()).collect::<Vec<_>>().await;
     let (found, failed): (_, Vec<_>) = answered.into_iter().partition_result();
-    DeploymentError::each(Kind::Machine, failed).map(|()| found)
+    DeploymentError::each(Segment::Machine, failed).map(|()| found)
 }
 
 pub(super) fn engine<'engines>(engines: &'engines BTreeMap<Name, Docker>, name: &Name) -> Result<&'engines Docker, RestoreError> {

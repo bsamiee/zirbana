@@ -43,4 +43,4 @@ pub use definition::{Definition, DefinitionError, DefinitionOutput};
 pub use delivery::errors::DeliveryError;
 pub use delivery::github::GitHubError;
 pub use delivery::preview::PreviewError;
-pub use errors::{Cancel, DeploymentError, Exchange, FailedSubject, Operation, RecordError, Recovery};
+pub use errors::{Cancel, DeploymentError, Exchange, Operation, RecordError, Recovery};

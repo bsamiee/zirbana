@@ -11,10 +11,10 @@ use tokio::time::error::Elapsed;
 use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
-use zirbana::errors::{InvalidValue, Refusal, Subject};
+use zirbana::errors::{InvalidValue, Refusal};
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Kind, Owner, reserved};
+use zirbana::reference::{Address, Kind, Segment, reserved};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
@@ -100,26 +100,10 @@ impl RecordError {
     pub(crate) fn retained(reasons: impl IntoIterator<Item = String>) -> Result<(), Self> { NEVec::try_from_vec(reasons.into_iter().collect()).map_or(Ok(()), |reasons| Err(Self::Retained(reasons))) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display, derive_more::From)]
-pub enum FailedSubject {
-    #[display("{_0}")]
-    Declaration(Subject),
-    #[display("{_0}")]
-    Resource(Box<OperationTarget>),
-}
-
-impl From<(Kind, Name)> for FailedSubject {
-    fn from((kind, name): (Kind, Name)) -> Self { Self::Declaration(Subject::Named { kind, name }) }
-}
-
-impl From<OperationTarget> for FailedSubject {
-    fn from(target: OperationTarget) -> Self { Self::Resource(Box::new(target)) }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum DeploymentError {
     #[error("{subject}")]
-    At { subject: FailedSubject, source: Box<Self> },
+    At { subject: Address, source: Box<Self> },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Failed(NEVec<Self>),
     #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
@@ -167,7 +151,7 @@ pub enum DeploymentError {
     #[error("no running container of `{instance}` holds its {secret}")]
     Unexposed { instance: Name, secret: Generated },
     #[error("{queue} has no receiving database on the same machine as {database}")]
-    MissingReceiver { queue: Owner, database: String },
+    MissingReceiver { queue: Address, database: String },
     #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
         [] => String::new(),
         names => format!(" after applying {}", names.iter().format(", ")),
@@ -318,9 +302,11 @@ impl DeploymentError {
 
     pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
 
-    pub(crate) fn each(kind: Kind, failures: impl IntoIterator<Item = (Name, Self)>) -> Result<(), Self> { Self::all(failures.into_iter().map(|(name, error)| error.at((kind, name)))) }
+    pub(crate) fn each(segment: impl Fn(Name) -> Segment, failures: impl IntoIterator<Item = (Name, Self)>) -> Result<(), Self> {
+        Self::all(failures.into_iter().map(|(name, error)| error.at(segment(name))))
+    }
 
-    pub(crate) fn at(self, subject: impl Into<FailedSubject>) -> Self { Self::At { subject: subject.into(), source: Box::new(self) } }
+    pub(crate) fn at(self, subject: impl Into<Address>) -> Self { Self::At { subject: subject.into(), source: Box::new(self) } }
 
     pub(crate) fn contained<T>(result: Result<T, Self>) -> Result<Result<T, Self>, Self> {
         match result {
@@ -379,7 +365,7 @@ converted! {
     InvalidValue => |value| Self::from(Refusal::from(value)),
     PreviewError => |value| DeliveryError::from(value).into(),
     Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
-    (Name, ProjectError) => |value| Self::from(value.1).at((Kind::App, value.0)),
+    (Name, ProjectError) => |value| Self::from(value.1).at(Segment::App(value.0)),
     ProviderError => |value| AccountError::from(value).into(),
     SourceError => |value| BuildError::from(value).into(),
 }

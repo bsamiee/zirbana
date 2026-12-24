@@ -148,7 +148,7 @@ impl<'placement> GpuWorkloads<'placement> {
                 .filter_map(|(run, copies)| Some((run, copies, run.gpus?)))
                 .flat_map(|(run, copies, count)| {
                     (1..=copies.get()).filter_map(NonZero::new).map(move |replica| {
-                        let replica = (!run.once.is_task()).then_some(replica);
+                        let replica = (!run.trigger.is_task()).then_some(replica);
                         let name = process_name(project, run.process.app.name(), &run.process.process, replica);
                         (name, GpuWorkload { process: &run.process, replica, count })
                     })

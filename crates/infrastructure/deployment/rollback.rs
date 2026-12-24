@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::reference::{Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::is_running;
 use zirbana_docker::projects::replacement::must_stop_before;
 use zirbana_docker::{Docker, DockerError};
@@ -101,7 +101,7 @@ impl Rollback {
                     .await;
                 let (succeeded, failed): (Vec<_>, Vec<_>) = restaged.into_iter().partition_result();
                 let rollback_undo = succeeded.into_iter().flatten().collect::<Vec<_>>();
-                if let Err(failed) = DeploymentError::each(Kind::Machine, failed) {
+                if let Err(failed) = DeploymentError::each(Segment::Machine, failed) {
                     let undone = undo_restaged(&rollback_undo, prepared.bound).await;
                     return DeploymentError::cleaned(Err(failed), undone);
                 }
