@@ -98,6 +98,9 @@ jobs:
         permissions:
             contents: read
         env:
+            CARGO_RESOLVER_FEATURE_UNIFICATION: selected
+            CARGO_UNSTABLE_BUILD_STD: std,panic_abort
+            CARGO_UNSTABLE_BUILD_STD_FEATURES: optimize_for_size
             SOURCE_DATE_EPOCH: ${{ needs.version.outputs.source-date }}
             MATURIN_PEP517_ARGS: --target ${{ matrix.target }} ${{ matrix.wheel }}
         steps:
