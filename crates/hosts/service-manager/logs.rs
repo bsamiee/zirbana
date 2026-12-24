@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use nonempty_collections::NEVec;
 use tokio::task::spawn_blocking;
 use validated::Validated;
+use zirbana_filesystem::existing;
 use zirbana_machine::files::Entry;
 
 use crate::errors::ServiceError;
@@ -33,7 +34,7 @@ impl ServiceManager {
             let owned = generations(&folder).map_err(ServiceError::from)?.into_iter().filter(|(name, _)| name.starts_with(&prefix));
             let settled = owned.map(|(name, files)| match limits.get(&name) {
                 Some(limits) => limits.settle(&files),
-                None => files.values().try_for_each(|file| ignore_missing(fs_err::remove_file(file))),
+                None => files.values().try_for_each(|file| existing(fs_err::remove_file(file)).map(drop)),
             });
             settled.map(|settled| settled.map_err(ServiceError::from)).collect::<Validated<(), _>>().ok()
         });
@@ -49,13 +50,13 @@ impl Logs {
 
     fn settle(&self, files: &BTreeMap<u32, PathBuf>) -> io::Result<()> {
         let kept = self.max_files.get();
-        files.range(kept..).try_for_each(|(_, file)| ignore_missing(fs_err::remove_file(file)))?;
+        files.range(kept..).try_for_each(|(_, file)| existing(fs_err::remove_file(file)).map(drop))?;
         let Some(live) = files.get(&0) else { return Ok(()) };
         if fs_err::metadata(live)?.len() <= self.max_size.get() {
             return Ok(());
         }
         let archive = |generation: u32| live.with_added_extension(generation.to_string());
-        files.iter().rev().filter(|&(generation, _)| (1..kept - 1).contains(generation)).try_for_each(|(&generation, file)| ignore_missing(fs_err::rename(file, archive(generation + 1))))?;
+        files.iter().rev().filter(|&(generation, _)| (1..kept - 1).contains(generation)).try_for_each(|(&generation, file)| existing(fs_err::rename(file, archive(generation + 1))).map(drop))?;
         let mut open = fs_err::OpenOptions::new().read(true).write(true).open(live)?;
         if kept > 1 {
             zirbana_filesystem::replace(&archive(1), open.metadata()?.permissions().mode() & 0o777, &mut open)?;
@@ -65,10 +66,7 @@ impl Logs {
 }
 
 fn generations(folder: &Path) -> io::Result<BTreeMap<String, BTreeMap<u32, PathBuf>>> {
-    let files = match fs_err::read_dir(folder) {
-        Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        files => files?.map(|file| file.map(|file| file.path())).collect::<io::Result<Vec<_>>>()?,
-    };
+    let files = existing(fs_err::read_dir(folder))?.into_iter().flatten().map(|file| file.map(|file| file.path())).collect::<io::Result<Vec<_>>>()?;
     let numbered = files.into_iter().filter_map(|file| {
         let (name, suffix) = file.file_name()?.to_str()?.rsplit_once(".log")?;
         let generation = match suffix.strip_prefix('.') {
@@ -79,5 +77,3 @@ fn generations(folder: &Path) -> io::Result<BTreeMap<String, BTreeMap<u32, PathB
     });
     Ok(grouped(numbered))
 }
-
-fn ignore_missing(removal: io::Result<()>) -> io::Result<()> { removal.or_else(|error| (error.kind() == ErrorKind::NotFound).ok_or(error)) }
