@@ -10,6 +10,7 @@ use rustix::fs::{CWD, RenameFlags, renameat_with};
 use tar::Archive;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::task;
+use walkdir::WalkDir;
 
 use crate::{directories, replacement};
 
@@ -144,7 +145,10 @@ fn unpack(root: &Path, executable: &Path, digest: [u8; 32], mut archive: std::fs
     Archive::new(GzDecoder::new(BufReader::new(archive))).unpack(staged.path())?;
     executable_in(staged.path(), executable)?.ok_or(missing)?;
     replacement::replace(&staged.path().join(".sha256"), 0o644, digest.as_slice())?;
-    sync_tree(staged.path())?;
+    WalkDir::new(staged.path()).contents_first(true).into_iter().try_for_each(|entry| match entry? {
+        held if held.file_type().is_dir() || held.file_type().is_file() => directories::sync(held.path()),
+        _ => Ok(()),
+    })?;
     match fs_err::rename(staged.path(), &root) {
         Ok(()) => drop(staged.keep()),
         Err(error) if matches!(error.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists) => {
@@ -170,16 +174,3 @@ fn executable_in(root: &Path, executable: &Path) -> io::Result<bool> {
 }
 
 fn runnable(metadata: &std::fs::Metadata) -> bool { metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 }
-
-fn sync_tree(folder: &Path) -> io::Result<()> {
-    for item in fs_err::read_dir(folder)? {
-        let item = item?;
-        let (path, kind) = (item.path(), item.file_type()?);
-        match (kind.is_dir(), kind.is_file()) {
-            (true, _) => sync_tree(&path)?,
-            (_, true) => fs_err::File::open(path)?.sync_all()?,
-            _ => (),
-        }
-    }
-    directories::sync(folder)
-}
