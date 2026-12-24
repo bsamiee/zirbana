@@ -30,7 +30,6 @@ use zirbana_telemetry::{Signal, TelemetryStore};
 use super::{HeaderArgument, History, Moment, ProbeArguments, Reply, declared};
 use crate::errors::class::FailureClass;
 use crate::host::{Host, Run};
-use crate::observation::queries::QueryReport;
 use crate::{DeploymentError, metrics, observation, plan};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -268,7 +267,7 @@ pub(super) async fn query(request: Query, run: &Run, client: &Host, reply: &mut 
     let step = step.map(|step| SignedDuration::try_from(core::time::Duration::from(step)).unwrap_or(SignedDuration::MAX));
     let filter = storage::Query { signal, since, until, namespace, environment, service, host, deployment, baseline, trace, severity, contains, metric, step, before, limit };
     let kind = if kind == QueryKind::Batches && filter.baseline.is_some() { QueryKind::Services } else { kind };
-    run.bounded(async || reply.send(&QueryReport(TelemetryStore::new(&history.path(client)).search(kind, &filter, Timestamp::now()).await?))).await
+    run.bounded(async || reply.send(&TelemetryStore::new(&history.path(client)).search(kind, &filter, Timestamp::now()).await?)).await
 }
 
 pub(super) async fn probe(request: Probe, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {

@@ -55,7 +55,6 @@ pub mod cleanup;
 pub mod fixtures;
 mod graph;
 pub mod guest;
-pub mod queries;
 pub mod sessions;
 mod start;
 

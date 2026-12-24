@@ -34,7 +34,7 @@ use crate::accounts::requirements::{input_variables, unheld};
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering, Secrets};
 use crate::host::Host;
 use crate::machines::servers::Access;
-use crate::report::outcomes::ErrorReport;
+use crate::report::ErrorReport;
 
 // --- [MODELS] --------------------------------------------------------------------------
 

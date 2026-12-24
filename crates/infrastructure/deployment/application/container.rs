@@ -28,7 +28,7 @@ use super::{AppHost, Runtime};
 use crate::DeploymentError;
 use crate::containers::spec;
 use crate::host::paths::RESOURCE_PREFIX;
-use crate::observation::telemetry::{Instrumentation, RESOURCE_ATTRIBUTES, release_attributes};
+use crate::observation::{Instrumentation, RESOURCE_ATTRIBUTES, release_attributes};
 use crate::ownership::{NAMESPACE, WorkloadLabel};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -98,7 +98,6 @@ impl Workload<'_> {
                 environment: environment.id.name().as_ref(),
                 service: app.id.name().as_ref(),
                 instance: &name,
-                revision: None,
                 process: Some(&address),
                 settings: environment.telemetry.as_ref().or(document.telemetry.as_ref()),
             };

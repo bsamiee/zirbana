@@ -19,7 +19,7 @@ use super::{Answer, Reply, declared};
 use crate::host::{Host, Run};
 use crate::plan::{Executable, Target};
 use crate::retirement::{Retirement, Selection};
-use crate::rollout::{Applied, ApplyReport};
+use crate::rollout::Applied;
 use crate::{DeploymentError, delivery, inspection, report, rollback};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -261,4 +261,9 @@ async fn sealing(environment: Option<&Name>, run: &Run, document: &Document, hos
     OptionFuture::from(environment.map(|environment| inspection::readers(run, document, host, environment))).await.transpose().map(Option::flatten)
 }
 
-pub(crate) fn deployed(result: Result<Applied, DeploymentError>, reply: &mut dyn Reply) -> Result<(), DeploymentError> { reply.send_partial(ApplyReport::of(result)?, ApplyReport::into_failure) }
+pub(crate) fn deployed(result: Result<Applied, DeploymentError>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    match result {
+        Err(DeploymentError::PartialPlan(plan)) => reply.send_partial(plan, |plan| [DeploymentError::PartialPlan(plan)]),
+        result => reply.send_partial(result?, |applied| applied.outcome.failures),
+    }
+}

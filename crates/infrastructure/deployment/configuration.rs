@@ -11,7 +11,7 @@ use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain};
 use zirbana_postgres::schema::read;
 
 use crate::development::checkouts::register;
-use crate::development::queries::describe;
+use crate::development::fixtures::describe;
 use crate::host::{Host, processors};
 use crate::ownership::checkout;
 use crate::{DeploymentError, FailureClass};

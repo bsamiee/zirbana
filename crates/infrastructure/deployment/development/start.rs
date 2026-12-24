@@ -156,7 +156,7 @@ impl<'run> Starting<'run> {
         let reached = if needs { Some(guest::docker(home).await?) } else { guest::observe(home).await? };
         let Some((docker, daemon)) = reached else { return Ok(()) };
         let (id, checkout) = (daemon.info.id.as_deref(), self.claim.state().contents.checkout.clone());
-        checkout.as_ref().map_or(Ok(()), |checkout| checkout.require(id))?;
+        let rebound = checkout.clone().map(|checkout| checkout.bound(&docker, id)).transpose()?.filter(|next| checkout.as_ref() != Some(next));
         if *lifetime != Lifetime::Kept {
             #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
             let label = LeaseKey::try_new(&project.name).expect("a project's text");
@@ -166,7 +166,6 @@ impl<'run> Starting<'run> {
             docker.recover_replacements(&self.project, |_| true).await?;
             docker.ensure_network(&project.namespace, self.project.network()).await?;
         }
-        let rebound = checkout.clone().map(|checkout| checkout.bound(&docker, id)).transpose()?.filter(|next| checkout.as_ref() != Some(next));
         let binding = rebound.map(|next| {
             self.claim.update(|state| {
                 state.contents.checkout = Some(next);

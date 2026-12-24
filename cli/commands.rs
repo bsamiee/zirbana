@@ -14,7 +14,7 @@ use zirbana_machine::docker::{GROUP, with_group};
 use zirbana_terminal::program::{Runtime, log};
 
 use crate::arguments::{Arguments, Command, Project, Report, Requested};
-use crate::errors::{Action, CliError};
+use crate::errors::CliError;
 use crate::output::{Output, print};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -28,7 +28,7 @@ impl Project {
     fn host(self) -> Result<Host, CliError> {
         let credential = |name| env::var(name).ok().filter(|value| !value.is_empty()).map(SecretString::from);
         Ok(Host {
-            root: fs_err::canonicalize(self.directory.unwrap_or_else(|| ".".into())).map_err(|source| CliError::Io { action: Action::Directory, source })?,
+            root: fs_err::canonicalize(self.directory.unwrap_or_else(|| ".".into())).map_err(CliError::during("resolve the project directory"))?,
             home: self.home.ok_or(CliError::MissingHome)?.components().collect(),
             path: self.path,
             engine: engine()?,
@@ -58,7 +58,7 @@ pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }
     log(verbosity.tracing_level_filter(), directives.as_deref())?;
     let started = project.started.unwrap_or_else(Timestamp::now);
     match dispatch(command, Project { started: Some(started), ..project }) {
-        Err(CliError::Deployment(DeploymentError::Regroup)) => Err(CliError::Io { action: Action::Regroup, source: regroup(started) }),
+        Err(CliError::Deployment(DeploymentError::Regroup)) => Err(CliError::during("restart under the Docker group")(regroup(started))),
         finished => finished,
     }
 }
@@ -86,9 +86,9 @@ fn up(project: Project) -> Result<ExitCode, CliError> {
     })
 }
 
-fn blocked<T>(work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> { Runtime::Current.block_on(work).map_err(|source| CliError::Io { action: Action::Runtime, source })? }
+fn blocked<T>(work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> { Runtime::Current.block_on(work).map_err(CliError::during("start a runtime"))? }
 
-fn engine() -> Result<Engine, CliError> { env::current_exe().and_then(Engine::read).map_err(|source| CliError::Io { action: Action::Engine, source }) }
+fn engine() -> Result<Engine, CliError> { env::current_exe().and_then(Engine::read).map_err(CliError::during("locate the engine executable")) }
 
 #[expect(clippy::disallowed_methods, reason = "The process restarts with the arguments it was given")]
 fn regroup(started: Timestamp) -> io::Error {

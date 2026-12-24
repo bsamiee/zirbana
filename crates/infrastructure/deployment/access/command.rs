@@ -20,7 +20,7 @@ use zirbana_terminal::pty;
 use crate::accounts::credentials::is_app_variable;
 use crate::development::{Lifetime, LocalEnvironment, Session};
 use crate::host::{Host, Run};
-use crate::observation::telemetry::{EXPORT_PREFIX, Instrumentation};
+use crate::observation::{EXPORT_PREFIX, Instrumentation};
 use crate::ownership::checkout;
 use crate::plan::local_resources;
 use crate::requests::access::Exec;
@@ -96,15 +96,8 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
         Err(errors) => return session.finish(Err(errors.into())).await,
     };
     let service = app.id.name().as_ref();
-    let observed = Instrumentation {
-        namespace: document.backend.as_ref(),
-        environment: LOCAL,
-        service,
-        instance: &format!("{service}.{}", process::id()),
-        revision: None,
-        process: None,
-        settings: document.telemetry.as_ref(),
-    };
+    let observed =
+        Instrumentation { namespace: document.backend.as_ref(), environment: LOCAL, service, instance: &format!("{service}.{}", process::id()), process: None, settings: document.telemetry.as_ref() };
     let mut spawned = Command::new(program);
     let exports = |name: &OsStr| name.as_encoded_bytes().starts_with(EXPORT_PREFIX.as_bytes());
     env::vars_os().map(|(name, _)| name).filter(|name| is_app_variable(name) || exports(name)).for_each(|name| {

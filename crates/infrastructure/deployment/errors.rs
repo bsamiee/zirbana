@@ -44,7 +44,6 @@ use self::class::FailureClass;
 use crate::accounts::AccountError;
 use crate::continuity::Database;
 use crate::definition::DefinitionError;
-use crate::definition::packages::PackageError;
 use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
@@ -236,11 +235,6 @@ impl DeploymentError {
             Self::At { source, .. } | Self::During { source, .. } | Self::Cleanup { source, .. } | Self::QueryFiles { source, .. } => source.class(),
             Self::Foreign(Foreign { class, .. }) => *class,
             Self::Terminal(TerminalError { source, .. }) => source.into(),
-            Self::Definition(error) => match error.as_ref() {
-                DefinitionError::Read(source) | DefinitionError::Workspace(source) => source.into(),
-                DefinitionError::Start { .. } => FailureClass::Unavailable,
-                _ => FailureClass::Refused,
-            },
             Self::Store(error) => class::state(error),
             Self::Ssh(error) => class::ssh(error),
             Self::Account(error) => class::account(error),
@@ -396,7 +390,6 @@ foreign! {
     DockerError => class::docker,
     LimaError => |_| FailureClass::Unavailable,
     MachineError => class::machine,
-    PackageError => |_| FailureClass::Refused,
     ProjectError => |error: &_| match error {
         ProjectError::Unread { source, .. } => source.as_ref().into(),
         ProjectError::Unavailable { .. } => FailureClass::Unavailable,

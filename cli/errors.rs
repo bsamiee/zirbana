@@ -10,26 +10,8 @@ use zirbana_terminal::{TerminalError, program};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-pub(crate) enum Action {
-    #[display("start a runtime")]
-    Runtime,
-    #[display("resolve the project directory")]
-    Directory,
-    #[display("locate the engine executable")]
-    Engine,
-    #[display("restart under the Docker group")]
-    Regroup,
-    #[display("listen for telemetry")]
-    Listen,
-    #[display("serve the telemetry receiver")]
-    Serve,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CliError {
-    #[error("could not {action}")]
-    Io { action: Action, source: io::Error },
     #[error("a home directory is required through `HOME` or `--home`")]
     MissingHome,
     #[error("`ZIRBANA_LOG` holds no filter of events")]
@@ -42,6 +24,10 @@ pub(crate) enum CliError {
     Deployment(#[from] DeploymentError),
 }
 
+impl CliError {
+    pub(crate) fn during(operation: &'static str) -> impl Fn(io::Error) -> Self + Copy { move |source| DeploymentError::from(source).during(operation).into() }
+}
+
 impl From<TerminalError> for CliError {
     fn from(value: TerminalError) -> Self { Self::Deployment(value.into()) }
 }
@@ -50,7 +36,7 @@ impl program::Failure for CliError {
     fn exit_code(&self) -> ExitCode {
         let class = match self {
             Self::MissingHome | Self::Log(_) => return ExitCode::Usage,
-            Self::Io { source, .. } | Self::Worker(ServeError::Connection { source }) => source.into(),
+            Self::Worker(ServeError::Connection { source }) => source.into(),
             Self::Transport(TransportError::Serve(source)) if source.is_panic() => FailureClass::Defect,
             Self::Transport(_) => FailureClass::Unavailable,
             Self::Worker(ServeError::Worker(failure)) => match failure.code() {

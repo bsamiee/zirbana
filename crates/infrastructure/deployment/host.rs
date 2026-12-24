@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::{io, thread};
 
-use futures::future::{LocalBoxFuture, OptionFuture};
+use futures::future::OptionFuture;
 use jiff::{SignedDuration, Timestamp};
 use secrecy::SecretString;
 use tokio::signal::unix::{self, SignalKind, signal};
@@ -32,7 +32,7 @@ use crate::{Cancel, DeploymentError};
 
 pub mod paths;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 pub const STARTED: &str = "ZIRBANA_STARTED";
 
@@ -41,7 +41,7 @@ pub const SYSTEM: Os = cfg_select! {
     target_os = "linux" => Os::Linux,
 };
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Engine {
@@ -91,8 +91,6 @@ impl Host {
     pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
 }
 
-// --- [SERVICES] ------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub struct Run {
     pub parallel: NonZero<usize>,
@@ -130,14 +128,10 @@ impl Run {
 
     pub async fn bounded<T, E>(&self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where E: From<DeploymentError> {
-        self.raced(Box::pin(async { work().await })).await.unwrap_or_else(|cancel| Err(self.ended(cancel).into()))
-    }
-
-    async fn raced<T>(&self, work: LocalBoxFuture<'_, T>) -> Result<T, Cancel> {
         tokio::select! {
             biased;
-            cancel = self.interrupted() => Err(cancel),
-            done = work => Ok(done),
+            cancel = self.interrupted() => Err(self.ended(cancel).into()),
+            done = Box::pin(work()) => done,
         }
     }
 

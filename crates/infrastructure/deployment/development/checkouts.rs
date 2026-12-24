@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -68,6 +67,7 @@ impl Checkout {
     }
 
     pub(crate) fn bound(self, docker: &Docker, id: Option<&str>) -> Result<Self, CheckoutError> {
+        self.require(id)?;
         let socket = match docker.host() {
             Endpoint::Socket(path) | Endpoint::VirtualMachine(path) => format!("unix://{}", path.display()),
             _ => "an unidentified socket".to_owned(),
@@ -100,17 +100,17 @@ pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Chec
     Ok(ClaimStore::checkout(home, project).read(&literal!(Name, LOCAL)).await?.contents.checkout)
 }
 
-async fn backends(folder: &Path) -> Result<BTreeSet<String>, DeploymentError> {
-    let mut backends = BTreeSet::new();
-    for (path, _) in entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await? {
-        let Some((project, (backend, _))) = path.file_name().and_then(|name| name.to_str()).and_then(|name| Some((name, name.split_once('.')?))) else { continue };
+async fn is_abandoned(folder: &Path, backend: &str) -> Result<bool, DeploymentError> {
+    let listed = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;
+    let projects = listed.iter().filter_map(|(path, _)| path.file_name()?.to_str()).filter(|project| project.split_once('.').is_some_and(|(held, _)| held == backend));
+    for project in projects {
         if let Some(checkout) = registered(folder, project).await?
             && fs_err::tokio::try_exists(&checkout.folder).await?
         {
-            backends.insert(backend.to_owned());
+            return Ok(false);
         }
     }
-    Ok(backends)
+    Ok(true)
 }
 
 // --- [REMOVAL]
@@ -143,7 +143,7 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
             let observed = docker.observe_project(project, bound).await?;
             docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
             if let Some((backend, _)) = project.name.split_once('.')
-                && !backends(folder).await?.contains(backend)
+                && is_abandoned(folder, backend).await?
             {
                 docker.prune_images(|held| !is_built_for(backend, held), bound).await?;
             }

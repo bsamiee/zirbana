@@ -17,8 +17,7 @@ use crate::application::process::Launch;
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run};
 use crate::plan::{Apps, Target};
-use crate::report::Plan;
-use crate::report::outcomes::ErrorReport;
+use crate::report::{ErrorReport, Plan};
 use crate::state::{DeploymentIdentity, ReleaseSource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -78,40 +77,6 @@ pub struct PublishedService {
 pub struct Promotion {
     pub source: Option<ReleaseSource>,
     pub expected: Option<Fingerprint>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub enum ApplyReport {
-    Applied(Box<Applied>),
-    PartialPlan(Box<Plan>),
-}
-
-impl ApplyReport {
-    pub fn of(result: Result<Applied, DeploymentError>) -> Result<Self, DeploymentError> {
-        match result {
-            Ok(applied) => Ok(Self::Applied(Box::new(applied))),
-            Err(DeploymentError::PartialPlan(plan)) => Ok(Self::PartialPlan(plan)),
-            Err(error) => Err(error),
-        }
-    }
-
-    #[must_use]
-    pub fn into_failure(self) -> Option<DeploymentError> {
-        match self {
-            Self::Applied(applied) => DeploymentError::all(applied.outcome.failures).err(),
-            Self::PartialPlan(plan) => Some(DeploymentError::PartialPlan(plan)),
-        }
-    }
-}
-
-impl fmt::Display for ApplyReport {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Applied(applied) => write!(out, "{applied}"),
-            Self::PartialPlan(plan) => write!(out, "{plan}"),
-        }
-    }
 }
 
 impl fmt::Display for Applied {
