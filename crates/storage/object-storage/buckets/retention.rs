@@ -17,6 +17,11 @@ pub(super) const RETAINED_DAYS: &str = "object-lock-retained-days";
 
 pub(super) fn is_enabled(lock: Option<&ObjectLockConfiguration>) -> bool { lock.and_then(ObjectLockConfiguration::object_lock_enabled) == Some(&ObjectLockEnabled::Enabled) }
 
+pub(super) fn enabled(retention: Option<DefaultRetention>) -> ObjectLockConfiguration {
+    let rule = retention.map(|retention| ObjectLockRule::builder().default_retention(retention).build());
+    ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build()
+}
+
 pub(super) fn default_retention(lock: Option<&ObjectLockConfiguration>) -> Option<&DefaultRetention> { lock?.rule()?.default_retention() }
 
 pub(super) fn needs_retention(lock: Option<&ObjectLockConfiguration>, requested: Option<u32>) -> bool {
@@ -36,10 +41,8 @@ pub(super) fn needs_retention(lock: Option<&ObjectLockConfiguration>, requested:
 
 impl ObjectStorage {
     pub(super) async fn object_lock(&self, bucket: &str) -> Result<Option<ObjectLockConfiguration>, ProviderError> {
-        match self.s3.get_object_lock_configuration().bucket(bucket).send().await {
-            Err(error) if has_code(&error, "ObjectLockConfigurationNotFoundError") => Ok(None),
-            answer => answer.map(|answer| answer.object_lock_configuration).map_err(self.read_error("read the bucket's object lock")),
-        }
+        let answer = self.s3.get_object_lock_configuration().bucket(bucket).send().await;
+        Ok(self.setting(answer, "ObjectLockConfigurationNotFoundError", "read the bucket's object lock")?.and_then(|answer| answer.object_lock_configuration))
     }
 
     pub(super) async fn set_default_retention(&self, bucket: &str, days: Option<u32>) -> Result<(), ProviderError> {
@@ -53,18 +56,15 @@ impl ObjectStorage {
         if is_enabled(current.as_ref()) {
             self.tag(bucket, RETAINED_DAYS, None).await?;
         }
-        let rule = days.map(|days| ObjectLockRule::builder().default_retention(DefaultRetention::builder().mode(mode.clone()).days(days).build()).build());
-        let configuration = ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build();
+        let configuration = enabled(days.map(|days| DefaultRetention::builder().mode(mode.clone()).days(days).build()));
         self.s3.put_object_lock_configuration().bucket(bucket).object_lock_configuration(configuration).send().await.map(drop).map_err(self.write_error(WRITE))
     }
 
     // --- [TAGS]
 
     pub(super) async fn tags(&self, bucket: &str) -> Result<Vec<Tag>, ProviderError> {
-        match self.s3.get_bucket_tagging().bucket(bucket).send().await {
-            Err(error) if has_code(&error, "NoSuchTagSet") => Ok(Vec::new()),
-            answer => answer.map(|answer| answer.tag_set).map_err(self.read_error("read the bucket's tags")),
-        }
+        let answer = self.s3.get_bucket_tagging().bucket(bucket).send().await;
+        Ok(self.setting(answer, "NoSuchTagSet", "read the bucket's tags")?.map_or_default(|answer| answer.tag_set))
     }
 
     pub(super) async fn tag(&self, bucket: &str, key: &str, value: Option<String>) -> Result<(), ProviderError> {

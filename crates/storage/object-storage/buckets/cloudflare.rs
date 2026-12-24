@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule};
+use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockRetentionMode};
 use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -11,7 +11,8 @@ use zirbana_accounts::http::pages;
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Progress, Provider, ProviderError, Refusal, Replay, Resource, Scope, Submission, Supplier};
 
 use super::access::Access;
-use super::{Bucket, BucketChange, BucketSpec, CONCURRENT_READS, planned};
+use super::retention::enabled;
+use super::{Bucket, BucketChange, BucketSpec, CONCURRENT_READS, claimed, planned};
 use crate::client::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -71,9 +72,8 @@ impl Supplier<Bucket> for Buckets {
     fn replay(&self) -> Replay { Replay::Name }
 
     async fn create(&self, (name, _): (&str, BucketSpec), _: Uuid) -> Result<Submission, ProviderError> {
-        self.read::<Native>(&[name]).await?.is_none().ok_or_else(|| PROVIDER.refuse(name, Refusal::State("the account already has a bucket with the name")))?;
-        let created = self.client.write::<Native>(self.request(Method::POST, &[])?.json(&json!({ "name": name }))).await?;
-        Ok(Submission::new(created.name, None))
+        claimed(PROVIDER, name, self.read::<Native>(&[name]).await?.map(|_| false))?;
+        self.client.write::<Native>(self.request(Method::POST, &[])?.json(&json!({ "name": name }))).await.map(|created| Submission::new(created.name, None))
     }
 
     fn marks(&self) -> bool { false }
@@ -121,8 +121,7 @@ impl Locks {
     fn configuration(&self) -> Option<ObjectLockConfiguration> {
         let held = self.rules.iter().find(|rule| rule.id == RULE && rule.enabled && rule.prefix.as_deref().is_none_or(str::is_empty))?;
         let days = held.condition.get("maxAgeSeconds").and_then(Value::as_u64).and_then(|seconds| i32::try_from(seconds / DAY).ok())?;
-        let retention = DefaultRetention::builder().mode(ObjectLockRetentionMode::Governance).days(days).build();
-        Some(ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).rule(ObjectLockRule::builder().default_retention(retention).build()).build())
+        Some(enabled(Some(DefaultRetention::builder().mode(ObjectLockRetentionMode::Governance).days(days).build())))
     }
 }
 

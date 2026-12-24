@@ -2,7 +2,7 @@ use aws_sdk_s3::types::PublicAccessBlockConfiguration;
 use serde_json::{Value, json};
 use zirbana_accounts::{Provider, ProviderError, Refusal};
 
-use crate::client::{ObjectStorage, has_code};
+use crate::client::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,10 +41,8 @@ impl Access {
 impl ObjectStorage {
     pub(super) async fn policy(&self, bucket: &str) -> Result<Option<Value>, ProviderError> {
         const READ: &str = "read the bucket policy";
-        match self.s3.get_bucket_policy().bucket(bucket).send().await {
-            Err(error) if has_code(&error, "NoSuchBucketPolicy") => Ok(None),
-            answer => answer.map_err(self.read_error(READ))?.policy.map(|text| decode(&text)).transpose().map_err(ProviderError::sdk(self.provider, READ)),
-        }
+        let answer = self.setting(self.s3.get_bucket_policy().bucket(bucket).send().await, "NoSuchBucketPolicy", READ)?;
+        answer.and_then(|answer| answer.policy).map(|text| decode(&text)).transpose().map_err(ProviderError::sdk(self.provider, READ))
     }
 
     pub(super) async fn change_policy(&self, bucket: &str, change: &PolicyChange) -> Result<(), ProviderError> {
@@ -55,10 +53,8 @@ impl ObjectStorage {
     }
 
     pub(super) async fn public_access_block(&self, bucket: &str) -> Result<Option<PublicAccessBlockConfiguration>, ProviderError> {
-        match self.s3.get_public_access_block().bucket(bucket).send().await {
-            Err(error) if has_code(&error, "NoSuchPublicAccessBlockConfiguration") => Ok(None),
-            answer => answer.map(|answer| answer.public_access_block_configuration).map_err(self.read_error("read the bucket's public access block")),
-        }
+        let answer = self.s3.get_public_access_block().bucket(bucket).send().await;
+        Ok(self.setting(answer, "NoSuchPublicAccessBlockConfiguration", "read the bucket's public access block")?.and_then(|answer| answer.public_access_block_configuration))
     }
 }
 

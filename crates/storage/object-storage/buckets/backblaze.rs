@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
 use aws_sdk_s3::types::{
     AbortIncompleteMultipartUpload, BucketVersioningStatus, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration,
-    ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule,
+    ObjectLockConfiguration, ObjectLockRetentionMode,
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::Method;
@@ -20,7 +20,8 @@ use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owne
 
 use super::access::Access;
 use super::lifecycle::{RULE, RuleChange};
-use super::{Bucket, BucketChange, BucketSpec, RETAINED_DAYS, planned};
+use super::retention::enabled;
+use super::{Bucket, BucketChange, BucketSpec, RETAINED_DAYS, claimed, planned};
 use crate::client::{AccessKey, AddressingStyle, ObjectStorage};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -100,14 +101,11 @@ impl Supplier<Bucket> for Buckets {
     fn replay(&self) -> Replay { Replay::Name }
 
     async fn create(&self, (name, spec): (&str, BucketSpec), owner: Uuid) -> Result<Submission, ProviderError> {
-        match self.find(Lookup::Id(name)).await? {
-            Some(found) if found.is_owned_by(owner) => Ok(Submission::new(name, None)),
-            Some(_) => Err(PROVIDER.refuse(name, Refusal::State("the account already has a bucket with the name"))),
-            None => {
-                let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": { (Owner::KEY): owner }, "fileLockEnabled": spec.append_only });
-                self.call::<IgnoredAny>("b2_create_bucket", &body).await.map(|_| Submission::new(name, None)).map_err(ProviderError::mutation)
-            }
+        if !claimed(PROVIDER, name, self.find(Lookup::Id(name)).await?.map(|found| found.is_owned_by(owner)))? {
+            let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": { (Owner::KEY): owner }, "fileLockEnabled": spec.append_only });
+            self.call::<IgnoredAny>("b2_create_bucket", &body).await.map_err(ProviderError::mutation)?;
         }
+        Ok(Submission::new(name, None))
     }
 
     async fn mark(&self, found: &Observation<Bucket>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -207,8 +205,7 @@ impl FileLock {
             let retention = DefaultRetention::builder().mode(ObjectLockRetentionMode::from(&*mode.to_ascii_uppercase()));
             if unit == "years" { retention.years(*duration) } else { retention.days(*duration) }.build()
         });
-        let rule = retention.map(|retention| ObjectLockRule::builder().default_retention(retention).build());
-        self.is_file_lock_enabled.then(|| ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build())
+        self.is_file_lock_enabled.then(|| enabled(retention))
     }
 }
 

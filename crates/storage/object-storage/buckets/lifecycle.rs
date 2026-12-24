@@ -9,7 +9,7 @@ use aws_sdk_s3::types::{
 use itertools::Itertools;
 use zirbana_accounts::{Provider, ProviderError};
 
-use crate::client::{ObjectStorage, has_code};
+use crate::client::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,10 +31,7 @@ pub enum RuleChange {
 
 impl ObjectStorage {
     pub(super) async fn lifecycle(&self, bucket: &str) -> Result<Option<GetBucketLifecycleConfigurationOutput>, ProviderError> {
-        match self.s3.get_bucket_lifecycle_configuration().bucket(bucket).send().await {
-            Err(error) if has_code(&error, "NoSuchLifecycleConfiguration") => Ok(None),
-            answer => answer.map(Some).map_err(self.read_error("read the bucket's lifecycle rules")),
-        }
+        self.setting(self.s3.get_bucket_lifecycle_configuration().bucket(bucket).send().await, "NoSuchLifecycleConfiguration", "read the bucket's lifecycle rules")
     }
 
     pub(super) async fn change_lifecycle(&self, bucket: &str, change: &RuleChange) -> Result<(), ProviderError> {

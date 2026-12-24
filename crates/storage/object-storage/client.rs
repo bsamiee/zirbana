@@ -108,6 +108,14 @@ impl ObjectStorage {
         aws_sdk::read_error(self.provider, operation)
     }
 
+    pub(crate) fn setting<T, E>(&self, answer: Result<T, SdkError<E>>, absent: &str, operation: &'static str) -> Result<Option<T>, ProviderError>
+    where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
+        match answer {
+            Err(error) if has_code(&error, absent) => Ok(None),
+            answer => answer.map(Some).map_err(self.read_error(operation)),
+        }
+    }
+
     pub(crate) fn write_error<E>(&self, operation: &'static str) -> impl Fn(SdkError<E>) -> ProviderError + use<E>
     where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
         aws_sdk::write_error(self.provider, operation)

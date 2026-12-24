@@ -174,7 +174,8 @@ impl Serialize for Bucket {
         let (days, notes) = self.expiration_days();
         let lock = self.object_lock.as_ref().ok().map(|lock| {
             let held = default_retention(lock.as_ref());
-            json!({ "enabled": is_enabled(lock.as_ref()), "mode": held.and_then(DefaultRetention::mode).map(ObjectLockRetentionMode::as_str), "days": held.and_then(DefaultRetention::days), "years": held.and_then(DefaultRetention::years) })
+            let mode = held.and_then(DefaultRetention::mode).map(ObjectLockRetentionMode::as_str);
+            json!({ "enabled": is_enabled(lock.as_ref()), "mode": mode, "days": held.and_then(DefaultRetention::days), "years": held.and_then(DefaultRetention::years) })
         });
         let block = self.public_access_block.as_ref().ok().map(|block| {
             let states = |flag: fn(&PublicAccessBlockConfiguration) -> Option<bool>| block.as_ref().map_or(Some(false), flag);
@@ -243,13 +244,10 @@ impl ObjectStorage {
     }
 
     async fn encryption(&self, name: &str) -> Result<BTreeSet<String>, ProviderError> {
-        match self.s3.get_bucket_encryption().bucket(name).send().await {
-            Err(error) if has_code(&error, "ServerSideEncryptionConfigurationNotFoundError") => Ok(BTreeSet::new()),
-            answer => {
-                let rules = answer.map_err(self.read_error("read the bucket's encryption"))?.server_side_encryption_configuration.into_iter().flat_map(|configuration| configuration.rules);
-                Ok(rules.filter_map(|rule| Some(rule.apply_server_side_encryption_by_default?.sse_algorithm.as_str().to_owned())).collect())
-            }
-        }
+        let answer = self.s3.get_bucket_encryption().bucket(name).send().await;
+        let held = self.setting(answer, "ServerSideEncryptionConfigurationNotFoundError", "read the bucket's encryption")?;
+        let rules = held.and_then(|held| held.server_side_encryption_configuration).into_iter().flat_map(|configuration| configuration.rules);
+        Ok(rules.filter_map(|rule| Some(rule.apply_server_side_encryption_by_default?.sse_algorithm.as_str().to_owned())).collect())
     }
 
     async fn listed(&self, prefix: Option<&str>) -> Result<Vec<types::Bucket>, ProviderError> {
@@ -304,13 +302,9 @@ impl Supplier<Bucket> for ObjectStorage {
 
     async fn create(&self, (name, spec): (&str, BucketSpec), owner: Uuid) -> Result<Submission, ProviderError> {
         const CREATE: &str = "create the bucket";
-        let held = |found: Option<Observation<Bucket>>| match found {
-            Some(found) if found.is_owned_by(owner) => Ok(Some(Submission::new(name, None))),
-            Some(_) => Err(self.provider.refuse(name, Refusal::State("the account already has a bucket with the name"))),
-            None => Ok(None),
-        };
-        if let Some(submission) = held(self.bucket(name).await?)? {
-            return Ok(submission);
+        let is_held = async || claimed(self.provider, name, self.bucket(name).await?.map(|found| found.is_owned_by(owner)));
+        if is_held().await? {
+            return Ok(Submission::new(name, None));
         }
         let is_marked = self.marks();
         let mark = is_marked.then(|| Tag::builder().key(Owner::KEY).value(owner.to_string()).build()).transpose().map_err(ProviderError::sdk(self.provider, CREATE))?;
@@ -319,7 +313,7 @@ impl Supplier<Bucket> for ObjectStorage {
         let request = self.s3.create_bucket().bucket(name).create_bucket_configuration(configuration).set_object_lock_enabled_for_bucket(spec.append_only.then_some(true));
         match request.set_object_ownership(is_marked.then_some(ObjectOwnership::BucketOwnerEnforced)).send().await {
             Err(conflict) if conflict.as_service_error().is_some_and(CreateBucketError::is_bucket_already_owned_by_you) =>
-                held(self.bucket(name).await?)?.ok_or_else(|| self.write_error(CREATE)(conflict)),
+                is_held().await?.then(|| Submission::new(name, None)).ok_or_else(|| self.write_error(CREATE)(conflict)),
             Err(conflict) if conflict.as_service_error().is_some_and(CreateBucketError::is_bucket_already_exists) => Err(self.read_error(CREATE)(conflict)),
             answer => answer.map(|_| Submission::new(name, None)).map_err(self.write_error(CREATE)),
         }
@@ -356,6 +350,11 @@ fn known<T>(setting: &Result<T, ProviderError>, is_needed: bool) -> Result<Optio
         Err(_) if is_needed => Err(Refusal::Unsupported("the store has no such setting")),
         Err(_) => Ok(None),
     }
+}
+
+fn claimed(provider: Provider, name: &str, is_owned: Option<bool>) -> Result<bool, ProviderError> {
+    let is_free = is_owned != Some(false);
+    is_free.then(|| is_owned.is_some()).ok_or_else(|| provider.refuse(name, Refusal::State("the account already has a bucket with the name")))
 }
 
 fn planned(found: &Observation<Bucket>, spec: BucketSpec, provider: Provider) -> Result<Vec<BucketChange>, ProviderError> {
