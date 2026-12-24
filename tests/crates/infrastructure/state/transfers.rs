@@ -24,7 +24,7 @@ async fn state_moves_with_one_active_store() -> Result<(), Box<dyn core::error::
     assert_matches!(laptop.transfer::<Services>("production", &team, &holder("bob")).await, Err(StateFailure::Held { .. }));
     claim.release().await?;
     let paused = laptop.claim::<Services>("production", writing("api"), &holder("eve")).await?;
-    laptop.take_over("production", ["api".to_owned()]).await?;
+    laptop.take_over::<Services>("production", ["api".to_owned()]).await?;
     laptop.transfer::<Services>("production", &team, &holder("bob")).await?;
     assert_matches!(paused.require_current().await, Err(StateFailure::Ended { .. }), "a move keeps an earlier holder fenced");
     assert_matches!(laptop.claim::<Services>("production", writing("web"), &holder("ann")).await, Err(StateFailure::Moved { to, .. }) if to.contains("InMemory"));

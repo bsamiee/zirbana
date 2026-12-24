@@ -16,7 +16,7 @@ use zirbana::machine::AssetKey;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_state::StateFailure;
-use zirbana_state::records::{Address, Fingerprint, Receipt, Revision};
+use zirbana_state::records::{Fingerprint, Revision};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -51,7 +51,6 @@ pub enum OperationAction {
     Replace,
     Retire,
     Retain,
-    Repair,
     Publish,
     Drain,
     Backup,
@@ -72,8 +71,6 @@ pub enum OperationTarget {
     Gateway(Id<{ Kind::Machine }>),
     #[display("guest forwarding on {_0}")]
     GuestForwarding(Id<{ Kind::Machine }>),
-    #[display("overlay membership of {_0}")]
-    Overlay(Id<{ Kind::Machine }>),
     #[display("managed database {_0}")]
     ManagedDatabase(Name),
     #[display("initial contents of {instance}/{database}")]
@@ -136,10 +133,6 @@ impl PartialOrd for OperationTarget {
 
 impl Ord for OperationTarget {
     fn cmp(&self, other: &Self) -> Ordering { self.to_string().cmp(&other.to_string()) }
-}
-
-impl Address for OperationTarget {
-    fn contains(&self, other: &Self) -> bool { *self == Self::Release || self == other }
 }
 
 impl From<AssetKey> for OperationTarget {
@@ -271,8 +264,6 @@ impl NativeReceipt {
     }
 }
 
-impl Receipt for NativeReceipt {}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum OperationOutcome {
@@ -327,7 +318,6 @@ impl Operation {
             | OperationTarget::Retirement(machine)
             | OperationTarget::Gateway(machine)
             | OperationTarget::GuestForwarding(machine)
-            | OperationTarget::Overlay(machine)
             | OperationTarget::Ingress(machine)
             | OperationTarget::Process { machine, .. }
             | OperationTarget::Container { machine, .. }

@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::encryption::{Readers, Seal, Vault};
 use crate::environment::{Environment, Head, Log};
 use crate::errors::StateFailure;
-use crate::records::{Address, Basis, Delta, Intent, Model, Outcome, Request, Snapshot};
+use crate::records::{Basis, Delta, Intent, Model, Outcome, Request, Snapshot};
 use crate::store::put;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -30,21 +30,21 @@ pub struct Holder {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
-pub struct Scope<A: Address> {
-    pub write: BTreeSet<A>,
-    pub read: BTreeSet<A>,
+pub struct Scope<M: Model> {
+    pub write: BTreeSet<M::Address>,
+    pub read: BTreeSet<M::Address>,
 }
 
-impl<A: Address> Scope<A> {
-    pub fn write(addresses: impl IntoIterator<Item = A>) -> Self { Self { write: addresses.into_iter().collect(), read: BTreeSet::new() } }
+impl<M: Model> Scope<M> {
+    pub fn write(addresses: impl IntoIterator<Item = M::Address>) -> Self { Self { write: addresses.into_iter().collect(), read: BTreeSet::new() } }
 
     #[must_use]
-    pub fn covers(&self, address: &A) -> bool { [&self.write, &self.read].into_iter().any(|held| within(held, address)) }
+    pub fn covers(&self, address: &M::Address) -> bool { [&self.write, &self.read].into_iter().any(|held| within::<M>(held, address)) }
 
-    pub(crate) fn meets(&self, addresses: &BTreeSet<A>) -> bool { [&self.write, &self.read].into_iter().any(|held| overlap(held, addresses).is_some()) }
+    pub(crate) fn meets(&self, addresses: &BTreeSet<M::Address>) -> bool { [&self.write, &self.read].into_iter().any(|held| overlap::<M>(held, addresses).is_some()) }
 
-    pub(crate) fn contested(&self, other: &Self) -> Option<&A> {
-        [(&self.write, &other.write), (&self.write, &other.read), (&self.read, &other.write)].into_iter().find_map(|(ours, theirs)| overlap(ours, theirs))
+    pub(crate) fn contested(&self, other: &Self) -> Option<&M::Address> {
+        [(&self.write, &other.write), (&self.write, &other.read), (&self.read, &other.write)].into_iter().find_map(|(ours, theirs)| overlap::<M>(ours, theirs))
     }
 }
 
@@ -54,7 +54,7 @@ pub struct Claim<M: Model> {
     pub(crate) environment: Environment,
     pub(crate) id: Uuid,
     pub(crate) generation: u64,
-    scope: Option<Scope<M::Address>>,
+    scope: Option<Scope<M>>,
     seal: Seal,
     state: watch::Sender<Arc<Snapshot<M>>>,
     writer: Mutex<Option<Writer<M>>>,
@@ -71,7 +71,7 @@ struct Writer<M: Model> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<M: Model> Claim<M> {
-    pub(crate) fn new(environment: Environment, (id, generation): (Uuid, u64), scope: Option<Scope<M::Address>>, (state, seal): (Snapshot<M>, Seal), presence: Box<dyn Any + Send + Sync>) -> Self {
+    pub(crate) fn new(environment: Environment, (id, generation): (Uuid, u64), scope: Option<Scope<M>>, (state, seal): (Snapshot<M>, Seal), presence: Box<dyn Any + Send + Sync>) -> Self {
         let state = Arc::new(state);
         let writer = Writer { step: 1, base: Arc::clone(&state), sending: None };
         Self { environment, id, generation, scope, seal, state: watch::Sender::new(state), writer: Mutex::new(Some(writer)), _presence: presence }
@@ -94,7 +94,7 @@ impl<M: Model> Claim<M> {
         if delta.is_empty() {
             self.stands(writer).await?;
         } else {
-            let outside = delta.addresses(&state).find(|address| self.scope.as_ref().is_some_and(|scope| !within(&scope.write, address)));
+            let outside = delta.addresses(&state).find(|address| self.scope.as_ref().is_some_and(|scope| !within::<M>(&scope.write, address)));
             outside.map_or(Ok(()), |address| Err(StateFailure::Unclaimed { address: address.to_string() }))?;
             let contents = serde_json::to_vec(&delta).map_err(StateFailure::from)?;
             writer.sending = Some((self.seal.seal(&self.environment.entry(self.generation, writer.step), contents)?, Arc::new(draft)));
@@ -126,7 +126,7 @@ impl<M: Model> Claim<M> {
         self.stands(writer).await
     }
 
-    pub async fn require_basis(&self, expected: &Basis<M::Address>, carried: impl Fn(&Request<M>) -> bool) -> Result<(), StateFailure> {
+    pub async fn require_basis(&self, expected: &Basis<M>, carried: impl Fn(&Request<M>) -> bool) -> Result<(), StateFailure> {
         self.require_current().await?;
         let moved = self.state().moved(expected, carried)?;
         moved.map_or(Ok(()), |address| Err(StateFailure::Changed { environment: self.environment.name.clone(), address: address.to_string() }))
@@ -157,7 +157,7 @@ impl<M: Model> Claim<M> {
         self.settle(writer).await?;
         self.stands(writer).await?;
         let (environment, fresh, id) = (&self.environment, readers.map(Vault::create).transpose()?, Uuid::new_v4());
-        let mut current = environment.open::<M::Address>().await?;
+        let mut current = environment.open::<M>().await?;
         while let Some(head) = current.value.clone().filter(|head| head.log(self.id).is_some()) {
             match self.folded(&head, writer, keep, (id, fresh.as_ref())).await {
                 Ok((next, obsolete)) =>
@@ -180,9 +180,9 @@ impl<M: Model> Claim<M> {
         Ok(())
     }
 
-    async fn folded(&self, head: &Head<M::Address>, writer: &Writer<M>, keep: bool, (id, fresh): (Uuid, Option<&(Vault, Seal)>)) -> Result<(Head<M::Address>, Vec<Path>), StateFailure> {
+    async fn folded(&self, head: &Head<M>, writer: &Writer<M>, keep: bool, (id, fresh): (Uuid, Option<&(Vault, Seal)>)) -> Result<(Head<M>, Vec<Path>), StateFailure> {
         let (environment, last) = (&self.environment, writer.step - 1);
-        let own = |log: &Log<M::Address>| log.generation == self.generation;
+        let own = |log: &Log<M>| log.generation == self.generation;
         let ended = head.logs.iter().filter(|log| log.claim.is_none()).map(|log| (log.generation, log.folded)).collect();
         let (mut obsolete, mut changes): (Vec<_>, Vec<_>) = environment.entries::<M>(ended, &self.seal).await?.into_iter().unzip();
         obsolete.extend(head.logs.iter().filter(|log| own(log)).flat_map(|log| log.folded + 1..=last).map(|step| environment.entry(self.generation, step)));
@@ -216,8 +216,8 @@ impl<M: Model> Claim<M> {
     }
 }
 
-fn within<A: Address>(held: &BTreeSet<A>, address: &A) -> bool { held.iter().any(|parent| parent.contains(address)) }
+fn within<M: Model>(held: &BTreeSet<M::Address>, address: &M::Address) -> bool { held.iter().any(|parent| M::contains(parent, address)) }
 
-fn overlap<'held, A: Address>(held: &'held BTreeSet<A>, other: &BTreeSet<A>) -> Option<&'held A> {
-    held.iter().find(|address| other.iter().any(|rival| address.contains(rival) || rival.contains(address)))
+fn overlap<'held, M: Model>(held: &'held BTreeSet<M::Address>, other: &BTreeSet<M::Address>) -> Option<&'held M::Address> {
+    held.iter().find(|address| other.iter().any(|rival| M::contains(address, rival) || M::contains(rival, address)))
 }

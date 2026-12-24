@@ -112,6 +112,6 @@ fn replacing_a_release_rejects_its_work_and_keeps_provider_requests_open() -> Re
     assert_eq!(rejected, [(release_request, (&release, Some(second))), (host_request, (&host, Some(second))), (process_request, (&process, Some(second)))].into());
     let open = state.journal().unsettled().map(|(id, operation)| (operation.request(), (id, operation.receipts()))).collect::<BTreeMap<_, _>>();
     let next_request = state.journal().require(&begun)?.request();
-    assert_eq!(open, [(network_request, (&network, [].as_slice())), (create_request, (&created, [accepted.clone()].as_slice())), (next_request, (&begun, [].as_slice()))].into());
+    assert_eq!(open, [(network_request, (&network, [].as_slice())), (create_request, (&created, [accepted].as_slice())), (next_request, (&begun, [].as_slice()))].into());
     Ok(())
 }

@@ -155,6 +155,8 @@ impl Model for Deployments {
     type Inputs = ();
     type Outputs = Snapshot;
     type Receipt = NativeReceipt;
+
+    fn contains(parent: &OperationTarget, child: &OperationTarget) -> bool { *parent == OperationTarget::Release || parent == child }
 }
 
 #[derive(Debug, Clone)]
@@ -181,7 +183,9 @@ impl ClaimStore {
         Ok(Claim { environment: environment.clone(), held, view: Mutex::new((Arc::new(joined(&state)), state)) })
     }
 
-    pub async fn unlock(&self, environment: &Name) -> Result<Option<Holder>, StateFailure> { Ok(self.0.take_over(environment.as_ref(), [OperationTarget::Release]).await?.into_iter().next()) }
+    pub async fn unlock(&self, environment: &Name) -> Result<Option<Holder>, StateFailure> {
+        Ok(self.0.take_over::<Deployments>(environment.as_ref(), [OperationTarget::Release]).await?.into_iter().next())
+    }
 }
 
 #[derive(Debug)]

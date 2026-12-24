@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::claim::{Holder, Scope};
 use crate::encryption::{Readers, Seal, StateKey, Vault};
 use crate::errors::StateFailure;
-use crate::records::{Address, Delta, Model, Snapshot};
+use crate::records::{Delta, Model, Snapshot};
 use crate::store::{Document, Store, decode, put};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -38,38 +38,38 @@ pub(crate) enum Standing {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
-pub(crate) struct Head<A: Address> {
+pub(crate) struct Head<M: Model> {
     pub(crate) generation: u64,
     pub(crate) standing: Standing,
     pub(crate) transfer: Option<Uuid>,
-    pub(crate) logs: Vec<Log<A>>,
+    pub(crate) logs: Vec<Log<M>>,
     pub(crate) checkpoint: Option<Uuid>,
     pub(crate) vault: Option<Vault>,
 }
 
-impl<A: Address> Head<A> {
-    pub(crate) fn log(&self, claim: Uuid) -> Option<&Log<A>> { self.logs.iter().find(|log| log.claim.as_ref().is_some_and(|claimed| claimed.id == claim)) }
+impl<M: Model> Head<M> {
+    pub(crate) fn log(&self, claim: Uuid) -> Option<&Log<M>> { self.logs.iter().find(|log| log.claim.as_ref().is_some_and(|claimed| claimed.id == claim)) }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
-pub(crate) struct Log<A: Address> {
+pub(crate) struct Log<M: Model> {
     pub(crate) generation: u64,
     pub(crate) folded: u64,
-    pub(crate) claim: Option<Claimed<A>>,
+    pub(crate) claim: Option<Claimed<M>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
-pub(crate) struct Claimed<A: Address> {
+pub(crate) struct Claimed<M: Model> {
     pub(crate) id: Uuid,
     pub(crate) holder: Holder,
     pub(crate) lease: Duration,
-    pub(crate) scope: Option<Scope<A>>,
+    pub(crate) scope: Option<Scope<M>>,
 }
 
-impl<A: Address> Claimed<A> {
-    pub(crate) fn contested(&self, scope: Option<&Scope<A>>) -> Option<String> {
+impl<M: Model> Claimed<M> {
+    pub(crate) fn contested(&self, scope: Option<&Scope<M>>) -> Option<String> {
         match (&self.scope, scope) {
             (Some(held), Some(wanted)) => wanted.contested(held).map(ToString::to_string),
             (None, _) | (_, None) => Some("every address".to_owned()),
@@ -102,10 +102,10 @@ impl Environment {
 
     // --- [READS]
 
-    pub(crate) async fn open<A: Address>(&self) -> Result<Document<'_, Head<A>>, StateFailure> { Document::open(&*self.store, self.head()).await }
+    pub(crate) async fn open<M: Model>(&self) -> Result<Document<'_, Head<M>>, StateFailure> { Document::open(&*self.store, self.head()).await }
 
-    pub(crate) async fn load<M: Model>(&self, key: Option<&StateKey>) -> Result<Option<(Head<M::Address>, Snapshot<M>, Seal)>, StateFailure> {
-        let mut current = self.open::<M::Address>().await?;
+    pub(crate) async fn load<M: Model>(&self, key: Option<&StateKey>) -> Result<Option<(Head<M>, Snapshot<M>, Seal)>, StateFailure> {
+        let mut current = self.open::<M>().await?;
         loop {
             let Some(head) = current.value.clone() else { return Ok(None) };
             let gathered = self.gather(&head, key).await;
@@ -117,14 +117,14 @@ impl Environment {
         }
     }
 
-    async fn gather<M: Model>(&self, head: &Head<M::Address>, key: Option<&StateKey>) -> Result<(Snapshot<M>, Seal), StateFailure> {
+    async fn gather<M: Model>(&self, head: &Head<M>, key: Option<&StateKey>) -> Result<(Snapshot<M>, Seal), StateFailure> {
         let seal = Seal::of(head.vault.as_ref(), key)?;
         let folded = self.folded(head, &seal).await?;
         let entries = self.entries(head.logs.iter().map(|log| (log.generation, log.folded)).collect(), &seal).await?;
         Ok((Delta::replay(folded.into_iter().chain(entries.into_iter().map(|(_, change)| change))), seal))
     }
 
-    pub(crate) async fn folded<M: Model>(&self, head: &Head<M::Address>, seal: &Seal) -> Result<Option<Delta<M>>, StateFailure> {
+    pub(crate) async fn folded<M: Model>(&self, head: &Head<M>, seal: &Seal) -> Result<Option<Delta<M>>, StateFailure> {
         match head.checkpoint {
             Some(id) => Ok(self.change(self.checkpoint(id), seal).await?.map(|(_, change)| change)),
             None => Ok(None),
@@ -151,7 +151,7 @@ impl Environment {
         Ok(change.map(|change| (key, change)))
     }
 
-    pub(crate) fn active<A: Address>(&self, head: &Head<A>) -> Result<(), StateFailure> {
+    pub(crate) fn active<M: Model>(&self, head: &Head<M>) -> Result<(), StateFailure> {
         match &head.standing {
             Standing::Untried | Standing::Active => Ok(()),
             Standing::Arriving { from } => Err(StateFailure::conflict(self, format_args!("is still arriving from {from}"))),
@@ -163,8 +163,8 @@ impl Environment {
 
     // --- [WRITES]
 
-    pub(crate) async fn initialize<A: Address>(&self, readers: Option<&Readers>) -> Result<(), StateFailure> {
-        let mut current = self.open::<A>().await?;
+    pub(crate) async fn initialize<M: Model>(&self, readers: Option<&Readers>) -> Result<(), StateFailure> {
+        let mut current = self.open::<M>().await?;
         loop {
             let first = || {
                 Ok::<_, StateFailure>(Head {
@@ -202,7 +202,7 @@ impl Environment {
         Ok(())
     }
 
-    pub(crate) async fn close<A: Address>(&self, log: &mut Log<A>) -> Result<Option<Claimed<A>>, StateFailure> {
+    pub(crate) async fn close<M: Model>(&self, log: &mut Log<M>) -> Result<Option<Claimed<M>>, StateFailure> {
         let mut step = self.steps(log.generation).await?.into_iter().max().unwrap_or(log.folded + 1);
         while put(&*self.store, &self.entry(log.generation, step), None, &CLOSED).await?.is_err() {
             step += 1;
@@ -246,7 +246,7 @@ impl Environment {
         Ok(Box::new(renewing))
     }
 
-    pub(crate) async fn abandoned<A: Address>(&self, rival: &Claimed<A>, claim: Uuid) -> Result<bool, StateFailure> {
+    pub(crate) async fn abandoned<M: Model>(&self, rival: &Claimed<M>, claim: Uuid) -> Result<bool, StateFailure> {
         let (theirs, ours) = (self.mark(rival.id), self.mark(claim));
         match self.store.is_held(&theirs).await? {
             Some(held) => Ok(!held),

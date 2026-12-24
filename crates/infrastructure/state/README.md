@@ -23,6 +23,8 @@ impl Model for Services {
     type Inputs = Value;
     type Outputs = Value;
     type Receipt = String;
+
+    fn contains(parent: &String, child: &String) -> bool { child.strip_prefix(parent.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) }
 }
 
 async fn create_database(folder: PathBuf, holder: &Holder, create: impl AsyncFn(uuid::Uuid) -> String) -> Result<(), StateFailure> {
@@ -37,7 +39,7 @@ async fn create_database(folder: PathBuf, holder: &Holder, create: impl AsyncFn(
 }
 ```
 
-`Model` names the types a program records. Addresses form a hierarchy, and `String` addresses use `/` between parts.
+`Model` names the types a program records and the rules between them. `contains` makes addresses a hierarchy, so a claim on `app` covers `app/web`.
 
 ## [01]-[CLAIMS]
 
@@ -53,7 +55,7 @@ async fn create_database(folder: PathBuf, holder: &Holder, create: impl AsyncFn(
 
 - `intend` returns the open request of an address when its action and intent are equal, and refuses while a different one is open
 - Settled requests give way, so the next `intend` starts a new one
-- `receive` keeps a native receipt. `Receipt::follows` and `Receipt::completes` decide which receipts a request accepts and which one completes it
+- `receive` keeps a native receipt. `Model::follows` and `Model::completes` decide which receipts a request accepts and which one completes it
 - `complete` settles a request as applied and writes the address's record. Without outputs, it removes the record
 - `finish` settles a request as rejected, or as an operator found it: `Absent`, or `Found` with the receipt of the existing object
 - `record` holds the last applied intent, receipt and outputs of an address. A record with `protected` set stays until an applied change clears it
@@ -76,7 +78,7 @@ async fn create_database(folder: PathBuf, holder: &Holder, create: impl AsyncFn(
 |  [03]   | Google Cloud Storage      | `object_store::gcp::GoogleCloudStorage`            |
 |  [04]   | Azure Blob Storage        | `object_store::azure::MicrosoftAzure`              |
 |  [05]   | PostgreSQL 18 or later    | `Postgres::open(pool)` with the `postgres` feature |
-|  [06]   | Another conditional store | `impl Store`                                        |
+|  [06]   | Another conditional store | `impl Store`                                       |
 
 Opening an environment for the first time repeats a write that its store must refuse. If the store accepts it, `claim` returns `StateFailure::Unconditional`.
 

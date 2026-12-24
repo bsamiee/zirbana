@@ -145,7 +145,7 @@ async fn every_operation_can_run_on_another_task() -> Result<(), Box<dyn core::e
         claim.intend("web".into(), "create".into(), Intent::new(json!(1)), (), Timestamp::UNIX_EPOCH).await?;
         claim.checkpoint().await?;
         claim.release().await?;
-        environments.take_over("production", [String::new()]).await?;
+        environments.take_over::<Services>("production", [String::new()]).await?;
         environments.transfer::<Services>("production", &target, &holder("ann")).await?;
         target.read::<Services>("production").await
     };

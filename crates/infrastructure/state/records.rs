@@ -21,32 +21,23 @@ pub trait Value: Clone + Debug + DeserializeOwned + Send + Serialize + Sync + 's
 
 impl<T: Clone + Debug + DeserializeOwned + Send + Serialize + Sync + 'static> Value for T {}
 
-pub trait Address: Display + Ord + Value {
-    fn contains(&self, other: &Self) -> bool;
-}
-
-impl Address for String {
-    fn contains(&self, other: &Self) -> bool { self.is_empty() || other.strip_prefix(self.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) }
-}
-
-pub trait Receipt: PartialEq + Value {
-    fn follows(&self, _held: &[Self]) -> bool { true }
-
-    fn completes(&self) -> bool { true }
-}
-
-impl Receipt for String {}
-
-impl Receipt for serde_json::Value {}
-
 pub trait Model: Clone + Debug + PartialEq + Send + Sync + 'static {
-    type Address: Address;
+    type Address: Display + Ord + Value;
     type Action: Display + PartialEq + Value;
     type Inputs: PartialEq + Value;
     type Account: PartialEq + Value;
     type Basis: PartialEq + Value;
-    type Receipt: Receipt;
+    type Receipt: PartialEq + Value;
     type Outputs: Default + Value;
+
+    #[must_use]
+    fn contains(parent: &Self::Address, child: &Self::Address) -> bool { parent == child }
+
+    #[must_use]
+    fn follows(_held: &[Self::Receipt], _next: &Self::Receipt) -> bool { true }
+
+    #[must_use]
+    fn completes(_receipt: &Self::Receipt) -> bool { true }
 }
 
 // --- [IDENTITY]
@@ -93,7 +84,7 @@ pub struct Position {
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "", transparent)]
-pub struct Basis<A: Address>(#[serde_as(as = "Vec<(_, _)>")] pub BTreeMap<A, Position>);
+pub struct Basis<M: Model>(#[serde_as(as = "Vec<(_, _)>")] pub BTreeMap<M::Address, Position>);
 
 // --- [REQUESTS]
 
@@ -155,7 +146,7 @@ impl<M: Model> Request<M> {
 
     fn receive(&mut self, receipt: M::Receipt) -> Result<(), StateFailure> {
         let repeated = self.receipts.last() == Some(&receipt);
-        (repeated || self.is_open() && receipt.follows(&self.receipts)).ok_or_else(|| self.conflict("cannot accept this receipt after the recorded ones"))?;
+        (repeated || self.is_open() && M::follows(&self.receipts, &receipt)).ok_or_else(|| self.conflict("cannot accept this receipt after the recorded ones"))?;
         self.receipts.extend((!repeated).then_some(receipt));
         Ok(())
     }
@@ -163,7 +154,7 @@ impl<M: Model> Request<M> {
     fn settle(&mut self, outcome: Outcome, at: Timestamp) -> Result<bool, StateFailure> {
         let proven = match (&outcome, self.receipts.last()) {
             (Outcome::Rejected { .. } | Outcome::Absent, _) | (Outcome::Applied, None) => true,
-            (Outcome::Applied | Outcome::Found, Some(last)) => last.completes(),
+            (Outcome::Applied | Outcome::Found, Some(last)) => M::completes(last),
             (Outcome::Found, None) => false,
         };
         match &self.settlement {
@@ -196,21 +187,21 @@ impl<M: Model> From<Request<M>> for Record<M> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
-pub struct Release<A: Address> {
+pub struct Release<M: Model> {
     pub revision: Revision,
     pub fingerprint: Fingerprint,
-    pub addresses: BTreeSet<A>,
+    pub addresses: BTreeSet<M::Address>,
     pub source: Option<Revision>,
     pub requests: BTreeSet<Uuid>,
     begun: Option<Sequence>,
     applied: Option<Sequence>,
 }
 
-impl<A: Address> Release<A> {
+impl<M: Model> Release<M> {
     #[must_use]
     pub const fn is_pending(&self) -> bool { self.begun.is_some() }
 
-    fn covers(&self, address: &A) -> bool { self.addresses.iter().any(|held| held.contains(address)) }
+    fn covers(&self, address: &M::Address) -> bool { self.addresses.iter().any(|held| M::contains(held, address)) }
 }
 
 // --- [SNAPSHOTS]
@@ -219,7 +210,7 @@ impl<A: Address> Release<A> {
 pub struct Snapshot<M: Model> {
     records: BTreeMap<M::Address, Arc<Record<M>>>,
     requests: BTreeMap<Sequence, Arc<Request<M>>>,
-    releases: BTreeMap<Revision, Arc<Release<M::Address>>>,
+    releases: BTreeMap<Revision, Arc<Release<M>>>,
     clock: Sequence,
 }
 
@@ -245,24 +236,24 @@ impl<M: Model> Snapshot<M> {
     #[must_use]
     pub fn latest(&self, address: &M::Address) -> Option<&Request<M>> { self.requests().rfind(|request| request.address == *address) }
 
-    pub fn releases(&self) -> impl Iterator<Item = &Release<M::Address>> {
+    pub fn releases(&self) -> impl Iterator<Item = &Release<M>> {
         let mut applied = self.releases.values().filter(|release| release.applied.is_some()).map(AsRef::as_ref).collect::<Vec<_>>();
         applied.sort_unstable_by_key(|release| core::cmp::Reverse(release.applied));
         applied.into_iter()
     }
 
     #[must_use]
-    pub fn release(&self, revision: Revision) -> Option<&Release<M::Address>> { self.releases.get(&revision).map(AsRef::as_ref) }
+    pub fn release(&self, revision: Revision) -> Option<&Release<M>> { self.releases.get(&revision).map(AsRef::as_ref) }
 
     #[must_use]
-    pub fn applied(&self, address: &M::Address) -> Option<&Release<M::Address>> { self.releases().find(|release| release.covers(address)) }
+    pub fn applied(&self, address: &M::Address) -> Option<&Release<M>> { self.releases().find(|release| release.covers(address)) }
 
     #[must_use]
-    pub fn pending(&self, address: &M::Address) -> Option<&Release<M::Address>> {
+    pub fn pending(&self, address: &M::Address) -> Option<&Release<M>> {
         self.releases.values().filter(|release| release.is_pending() && release.covers(address)).max_by_key(|release| release.begun).map(AsRef::as_ref)
     }
 
-    pub fn basis(&self) -> Result<Basis<M::Address>, StateFailure> {
+    pub fn basis(&self) -> Result<Basis<M>, StateFailure> {
         let mut positions = BTreeMap::<_, Position>::new();
         for (address, record) in &self.records {
             positions.entry(address.clone()).or_default().record = Some(Fingerprint::of(record)?);
@@ -271,7 +262,7 @@ impl<M: Model> Snapshot<M> {
         Ok(Basis(positions))
     }
 
-    pub(crate) fn moved(&self, Basis(expected): &Basis<M::Address>, carried: impl Fn(&Request<M>) -> bool) -> Result<Option<M::Address>, StateFailure> {
+    pub(crate) fn moved(&self, Basis(expected): &Basis<M>, carried: impl Fn(&Request<M>) -> bool) -> Result<Option<M::Address>, StateFailure> {
         let Basis(current) = self.basis()?;
         let kept = |address: &M::Address| {
             let [planned, held] = [expected, &current].map(|positions| positions.get(address).copied().unwrap_or_default());
@@ -287,7 +278,7 @@ impl<M: Model> Snapshot<M> {
     }
 
     #[must_use]
-    pub fn within(&self, scope: Option<&Scope<M::Address>>) -> Self {
+    pub fn within(&self, scope: Option<&Scope<M>>) -> Self {
         let covered = |address: &M::Address| scope.is_none_or(|scope| scope.covers(address));
         Self {
             records: self.records.iter().filter(|(address, _)| covered(address)).map(|(address, record)| (address.clone(), Arc::clone(record))).collect(),
@@ -390,7 +381,7 @@ impl<M: Model> Snapshot<M> {
             held => held.and_then(|held| held.applied),
         };
         source.is_none_or(|source| source != revision && self.releases.contains_key(&source)).ok_or(()).or_else(|()| conflict("names a source release that is not recorded"))?;
-        let covered = |release: &Release<M::Address>| release.is_pending() && release.addresses.iter().all(|held| addresses.iter().any(|address| address.contains(held)));
+        let covered = |release: &Release<M>| release.is_pending() && release.addresses.iter().all(|held| addresses.iter().any(|address| M::contains(address, held)));
         self.releases.values_mut().filter(|release| covered(release)).for_each(|release| Arc::make_mut(release).begun = None);
         let begun = Some(self.advance());
         self.releases.insert(revision, Arc::new(Release { revision, fingerprint, addresses, source, requests: BTreeSet::new(), begun, applied }));
@@ -443,7 +434,7 @@ pub(crate) struct Delta<M: Model> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     requests: Vec<(Sequence, Option<Arc<Request<M>>>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    releases: Vec<(Revision, Option<Arc<Release<M::Address>>>)>,
+    releases: Vec<(Revision, Option<Arc<Release<M>>>)>,
 }
 
 impl<M: Model> Delta<M> {

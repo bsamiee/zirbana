@@ -8,7 +8,7 @@ use crate::claim::{Claim, Holder, Scope};
 use crate::encryption::{Readers, StateKey, Vault};
 use crate::environment::{Claimed, Environment, Head, Log, Standing};
 use crate::errors::StateFailure;
-use crate::records::{Address, Model, Snapshot};
+use crate::records::{Model, Snapshot};
 use crate::store::Store;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -24,7 +24,7 @@ pub struct Environments {
 #[derive(Debug, Clone)]
 pub struct Inspection<M: Model> {
     pub state: Snapshot<M>,
-    pub claims: Vec<(Holder, Option<Scope<M::Address>>)>,
+    pub claims: Vec<(Holder, Option<Scope<M>>)>,
     pub readers: Option<Readers>,
 }
 
@@ -47,11 +47,11 @@ impl Environments {
 
     // --- [CLAIMS]
 
-    pub async fn claim<M: Model>(&self, environment: &str, scope: Scope<M::Address>, holder: &Holder) -> Result<Claim<M>, StateFailure> { self.acquire(environment, Some(scope), holder).await }
+    pub async fn claim<M: Model>(&self, environment: &str, scope: Scope<M>, holder: &Holder) -> Result<Claim<M>, StateFailure> { self.acquire(environment, Some(scope), holder).await }
 
-    pub async fn take_over<A: Address>(&self, environment: &str, addresses: impl IntoIterator<Item = A>) -> Result<Vec<Holder>, StateFailure> {
+    pub async fn take_over<M: Model>(&self, environment: &str, addresses: impl IntoIterator<Item = M::Address>) -> Result<Vec<Holder>, StateFailure> {
         let (environment, scope) = (self.environment(environment), Scope::write(addresses));
-        let mut current = environment.open::<A>().await?;
+        let mut current = environment.open::<M>().await?;
         while let Some(mut next) = current.value.clone() {
             let mut ended = Vec::new();
             for log in next.logs.iter_mut().filter(|log| log.claim.as_ref().is_some_and(|claimed| claimed.contested(Some(&scope)).is_some())) {
@@ -65,9 +65,9 @@ impl Environments {
         Ok(Vec::new())
     }
 
-    async fn acquire<M: Model>(&self, name: &str, scope: Option<Scope<M::Address>>, holder: &Holder) -> Result<Claim<M>, StateFailure> {
+    async fn acquire<M: Model>(&self, name: &str, scope: Option<Scope<M>>, holder: &Holder) -> Result<Claim<M>, StateFailure> {
         let (environment, id) = (self.environment(name), Uuid::new_v4());
-        environment.initialize::<M::Address>(self.key.as_deref().map(StateKey::readers)).await?;
+        environment.initialize::<M>(self.key.as_deref().map(StateKey::readers)).await?;
         let presence = environment.attend(id, self.lease).await?;
         let opened = async {
             let generation = self.admit(&environment, id, scope.as_ref(), holder).await?;
@@ -83,8 +83,8 @@ impl Environments {
         }
     }
 
-    async fn admit<A: Address>(&self, environment: &Environment, id: Uuid, scope: Option<&Scope<A>>, holder: &Holder) -> Result<u64, StateFailure> {
-        let mut current = environment.open::<A>().await?;
+    async fn admit<M: Model>(&self, environment: &Environment, id: Uuid, scope: Option<&Scope<M>>, holder: &Holder) -> Result<u64, StateFailure> {
+        let mut current = environment.open::<M>().await?;
         loop {
             let head = current.value.as_ref().ok_or_else(|| environment.ended())?;
             environment.active(head)?;
@@ -129,8 +129,8 @@ impl Environments {
             },
             moved => moved.map(drop),
         };
-        let transfer = origin.open::<M::Address>().await?.value.filter(|head| matches!(head.standing, Standing::Moved { .. })).and_then(|head| head.transfer);
-        let mut arrived = target.open::<M::Address>().await?;
+        let transfer = origin.open::<M>().await?.value.filter(|head| matches!(head.standing, Standing::Moved { .. })).and_then(|head| head.transfer);
+        let mut arrived = target.open::<M>().await?;
         if arrived.value.as_ref().is_none_or(|head| transfer.is_none() || head.transfer != transfer) {
             return departed.and(Err(StateFailure::conflict(&target, "holds a different transfer")));
         }
@@ -143,14 +143,14 @@ impl Environments {
 
 async fn depart<M: Model>(claim: &Claim<M>, target: &Environment, fallback: Option<&Readers>) -> Result<(), StateFailure> {
     let (origin, transfer, checkpoint) = (&claim.environment, Some(claim.id), Uuid::new_v4());
-    let mut leaving = origin.open::<M::Address>().await?;
+    let mut leaving = origin.open::<M>().await?;
     let readers = leaving.value.as_ref().and_then(|head| head.vault.as_ref()).map(|vault| &vault.readers);
     let (vault, seal) = readers.or(fallback).cloned().map(Vault::create).transpose()?.unzip();
-    target.initialize::<M::Address>(None).await?;
+    target.initialize::<M>(None).await?;
     target.save(checkpoint, &claim.state(), &seal.unwrap_or_default()).await?;
     claim.require_current().await?;
     let standing = Standing::Arriving { from: origin.to_string() };
-    let mut arriving = target.open::<M::Address>().await?;
+    let mut arriving = target.open::<M>().await?;
     while let Some(head) = arriving.value.clone().filter(|head| head.transfer != transfer) {
         let free = head.standing == standing || head.standing == Standing::Active && head.checkpoint.is_none() && head.logs.is_empty();
         free.ok_or_else(|| StateFailure::conflict(target, "already holds state"))?;

@@ -8,7 +8,6 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zirbana_state::records::Receipt;
 use zirbana_state::{Environments, Holder, Model, Scope, Store};
 
 mod claims;
@@ -28,18 +27,6 @@ pub(crate) enum Reply {
     Ready(String),
 }
 
-impl Receipt for Reply {
-    fn follows(&self, held: &[Self]) -> bool {
-        held.iter().all(|held| {
-            let (Self::Accepted(held) | Self::Ready(held)) = held;
-            let (Self::Accepted(next) | Self::Ready(next)) = self;
-            held == next
-        })
-    }
-
-    fn completes(&self) -> bool { matches!(self, Self::Ready(_)) }
-}
-
 impl Model for Services {
     type Account = String;
     type Action = String;
@@ -48,6 +35,17 @@ impl Model for Services {
     type Inputs = Value;
     type Outputs = BTreeMap<String, String>;
     type Receipt = Reply;
+
+    fn contains(parent: &String, child: &String) -> bool { parent.is_empty() || child.strip_prefix(parent.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) }
+
+    fn follows(held: &[Reply], next: &Reply) -> bool {
+        let id = |reply: &Reply| match reply {
+            Reply::Accepted(id) | Reply::Ready(id) => id.clone(),
+        };
+        held.iter().all(|held| id(held) == id(next))
+    }
+
+    fn completes(receipt: &Reply) -> bool { matches!(receipt, Reply::Ready(_)) }
 }
 
 pub(crate) fn holder(user: &str) -> Holder { Holder { user: user.into(), host: "runner".into(), program: "deployer 1.0".into(), command: "apply production".into(), started: Timestamp::UNIX_EPOCH } }
@@ -56,4 +54,4 @@ pub(crate) fn over(store: impl Store + 'static) -> Environments { Environments {
 
 pub(crate) fn environments() -> Environments { over(InMemory::new()) }
 
-pub(crate) fn writing(address: &str) -> Scope<String> { Scope::write([address.to_owned()]) }
+pub(crate) fn writing(address: &str) -> Scope<Services> { Scope::write([address.to_owned()]) }

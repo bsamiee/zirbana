@@ -65,7 +65,7 @@ async fn a_takeover_keeps_the_record_and_fences_the_holder() -> Result<(), State
     let environments = environments();
     let lost = environments.claim::<Services>("production", writing("app/web"), &holder("ann")).await?;
     let request = lost.intend("app/web".into(), "create".into(), Intent::new(json!(1)), (), Timestamp::UNIX_EPOCH).await?;
-    let ended = environments.take_over("production", ["app".to_owned()]).await?;
+    let ended = environments.take_over::<Services>("production", ["app".to_owned()]).await?;
     let claim = environments.claim::<Services>("production", writing("app/web"), &holder("bob")).await?;
     let late = [lost.receive(request, Reply::Accepted("w1".into())).await, lost.require_current().await, lost.release().await];
     assert_eq!(ended.into_iter().map(|holder| holder.user).collect::<Vec<_>>(), ["ann"]);

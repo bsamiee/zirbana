@@ -187,7 +187,7 @@ pub(crate) async fn applied_services(
         Ok((record, operations))
     })
     .await?;
-    let recording = async |claim: &Claim| {
+    let keeping = async |claim: &Claim| {
         claim
             .update(|state| {
                 state.contents.record = record.clone();
@@ -195,7 +195,7 @@ pub(crate) async fn applied_services(
             })
             .await
     };
-    OptionFuture::from((!names.is_empty()).then(|| seeds::claimed((document, project), host, recording))).await.transpose()?;
+    OptionFuture::from((!names.is_empty()).then(|| seeds::claimed((document, project), host, keeping))).await.transpose()?;
     NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
     if !names.is_empty() {
         seeds::claimed((document, project), host, async |claim| {
