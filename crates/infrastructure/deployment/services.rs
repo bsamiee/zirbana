@@ -37,7 +37,7 @@ use crate::host::Host;
 use crate::ingress::ContainerScope;
 use crate::plan::container_plan;
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
-use crate::worker::queue_activity;
+use crate::worker::draining_receivers;
 use crate::{DeploymentError, DriverError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -69,7 +69,7 @@ enum Provider {
 
 fn provider(engine: ServiceEngine) -> Option<Provider> {
     match engine {
-        ServiceEngine::Redis | ServiceEngine::Valkey => Some(valkey::Valkey { engine }.into()),
+        ServiceEngine::Redis | ServiceEngine::Valkey => valkey::engine(engine).map(|engine| valkey::Valkey(engine).into()),
         ServiceEngine::Seaweedfs => Some(seaweedfs::Seaweedfs.into()),
         ServiceEngine::Traefik => Some(traefik::Traefik.into()),
         ServiceEngine::Cloudflared | ServiceEngine::Postgres | ServiceEngine::Rustfs | ServiceEngine::Zitadel => None,
@@ -282,11 +282,10 @@ impl<'definition> Services<'definition> {
         &self,
         docker: &Docker,
         record: &Record,
-        omitted_receivers: &BTreeSet<String>,
         before: impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
     ) -> Result<(BTreeSet<(Name, String)>, Option<NEVec<DriverError>>), DeploymentError> {
-        let activity = &queue_activity(docker, self.entries.iter().map(|plan| plan.source), record, omitted_receivers, self.bound).await?;
-        let empty = &BTreeMap::new();
+        let draining = &draining_receivers(docker, self.entries.iter().map(|plan| plan.source), record, self.bound).await?;
+        let empty = &BTreeSet::new();
         let before = &before;
         let mut failures = Vec::new();
         let mut proxies = Vec::new();
@@ -311,7 +310,7 @@ impl<'definition> Services<'definition> {
                     Some(provider) => (BTreeSet::new(), provider.reconcile(target, ServiceShares { requests: &plan.requests, overwritable: &[] }).await),
                     None => {
                         let databases = plan.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>();
-                        postgres::reconcile(target, &databases, activity.get(name).unwrap_or(empty), async |created| before(name, created).await).await?
+                        postgres::reconcile(target, &databases, draining.get(name).unwrap_or(empty), async |created| before(name, created).await).await?
                     }
                 };
                 Ok::<_, DeploymentError>((name, created, errors))

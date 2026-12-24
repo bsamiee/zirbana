@@ -171,7 +171,7 @@ async fn queued(case: &str, attempts: u32, run: impl AsyncFnOnce(&Job<'_>, Worke
         stored(server, case, async |pool| {
             let mut url = pool.connect_options().to_url_lossy();
             url.query_pairs_mut().append_pair("application_name", PROCESS);
-            let options = json!({ "source": { "queue": { "store": "postgres", "url": url.as_str(), "name": QUEUE } }, "retry": { "attempts": attempts } });
+            let options = json!({ "source": { "queue": { "url": url.as_str(), "name": QUEUE } }, "worker": { "retry": { "attempts": attempts } } });
             let job = Job::send(pool, &options, 17).await?;
             run(&job, job.worker(1).await?).await
         })

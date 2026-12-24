@@ -5,7 +5,6 @@ with declarations (position, kind, entries) as (
             ['dead_letter_cause', $ddl$create type jobs.dead_letter_cause as enum ('failed', 'attempts', 'diverged');$ddl$],
             ['lease_status', $ddl$create type jobs.lease_status as enum ('applied', 'busy', 'lost');$ddl$],
             ['operation_kind', $ddl$create type jobs.operation_kind as enum ('step', 'sleep', 'wait');$ddl$],
-            ['step_status', $ddl$create type jobs.step_status as enum ('pending', 'completed');$ddl$],
             ['relay_outcome', $ddl$create type jobs.relay_outcome as enum ('job', 'merged', 'signal');$ddl$],
             ['headers', $ddl$create domain jobs.headers as jsonb check (jsonb_typeof(value) = 'object' and not value @? '$.* ? (@.type() != "string")');$ddl$]
         ]),
@@ -13,24 +12,21 @@ with declarations (position, kind, entries) as (
             ['installation', $ddl$create table jobs.installation (
                 one              boolean primary key default true check (one),
                 origin           uuid not null default uuidv7(),
-                restore_window   interval not null default '0',
                 floor_sampled_at timestamptz,
                 floor_writers    text[]
             );$ddl$],
             ['queue', $ddl$create table jobs.queue (
-                name                  text primary key,
-                stream                boolean not null default false,
-                remote_app            text,
-                remote_database       jsonb,
-                retention             interval not null default '7 days',
-                remote_restore_window interval not null default '0',
-                visible_from          timestamptz not null default '-infinity',
-                senders               text[] not null default '{}',
-                pruned_through        bigint not null default 0,
+                name                    text primary key,
+                stream                  boolean not null default false,
+                remote_app              text,
+                remote_database         jsonb,
+                retention               interval not null default '7 days',
+                visible_from            timestamptz not null default '-infinity',
+                senders                 text[] not null default '{}',
+                pruned_through          bigint not null default 0,
                 receipts_pruned_through bigint not null default 0,
-                last_scheduled_at     timestamptz,
-                paused                boolean not null default false,
-                retired               boolean not null default false
+                paused                  boolean not null default false,
+                retired                 boolean not null default false
             );$ddl$],
             ['schedule', $ddl$create table jobs.schedule (
                 queue             text not null references jobs.queue(name),
@@ -84,11 +80,9 @@ with declarations (position, kind, entries) as (
                 position int not null,
                 kind     jobs.operation_kind not null,
                 name     text not null,
-                status   jobs.step_status not null,
                 deadline timestamptz,
                 result   jsonb,
                 primary key (job, position),
-                check ((status = 'completed') = (result is not null)),
                 check (kind = 'step' or deadline is not null)
             );$ddl$],
             ['signal', $ddl$create table jobs.signal (
@@ -130,12 +124,11 @@ with declarations (position, kind, entries) as (
                 primary key (id, origin)
             );$ddl$],
             ['stream', $ddl$create table jobs.stream (
-                name            text primary key,
-                number          int generated always as identity unique,
-                next_position   bigint not null default 0,
-                partition_size  bigint not null check (partition_size > 0),
-                max_bytes       bigint,
-                dropped_records bigint not null default 0
+                name           text primary key,
+                number         int generated always as identity unique,
+                next_position  bigint not null default 0,
+                partition_size bigint not null check (partition_size > 0),
+                max_bytes      bigint
             );$ddl$],
             ['stream_buffer', $ddl$create table jobs.stream_buffer (
                 id      uuid primary key,

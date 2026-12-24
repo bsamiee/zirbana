@@ -12,6 +12,7 @@ use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::time;
@@ -22,30 +23,30 @@ use crate::duration::PositiveDuration;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome};
 use crate::retry::RetryPolicy;
-use crate::schedule::{MissedTimes, Schedule};
-use crate::workflow::{Delivery, HandlerRequest, HandlerResponse, cancellation_reason};
+use crate::schedule::Schedule;
+use crate::workflow::{Delivery, StepRequest, cancellation_reason};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Worker {
-    pub(crate) inputs: Sender<Input>,
+    inputs: Sender<Input>,
     slots: watch::Sender<Option<u16>>,
     events: Mutex<Receiver<Result<WorkerEvent, JobsError>>>,
     pub(crate) shutdown: watch::Sender<Option<Shutdown>>,
     stopped: Shared<BoxFuture<'static, Result<(), JobsError>>>,
     #[cfg(feature = "postgres")]
-    pub(crate) postgres: Option<crate::postgres::Postgres>,
+    pub(crate) postgres: Option<crate::Postgres>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
     pub timeout: Option<PositiveDuration>,
     pub retry: RetryPolicy,
     pub version: Option<String>,
     pub schedule: Option<Schedule>,
-    pub missed: MissedTimes,
     pub lease: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(30)).unwrap() },
     pub poll_interval: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
 }
@@ -57,13 +58,6 @@ pub enum WorkerEvent {
     Work(Envelope),
     Cancel(Cancellation),
     Shutdown,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct Poll {
-    pub slots: u16,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -78,7 +72,7 @@ pub struct Shutdown {
 impl Worker {
     async fn joined<T>(&self, result: Result<T, JobsError>) -> Result<T, JobsError> { self.stopped.clone().await.and(result) }
 
-    pub async fn poll(&self, Poll { slots }: Poll) -> Result<WorkerEvent, JobsError> {
+    pub async fn poll(&self, slots: u16) -> Result<WorkerEvent, JobsError> {
         let mut events = self.events.lock().await;
         let _asking = match events.try_recv() {
             Ok(event) => return event,
@@ -93,9 +87,9 @@ impl Worker {
 
     pub async fn complete(&self, completion: Completion) -> Result<(), JobsError> { self.answered(|reply| Input::Completed { completion, reply }).await }
 
-    pub async fn handle(&self, request: HandlerRequest) -> Result<HandlerResponse, JobsError> { self.answered(|reply| Input::HandlerRequested { request, reply }).await }
+    pub(crate) async fn request_step(&self, request: StepRequest) -> Result<Option<Box<RawValue>>, JobsError> { self.answered(|reply| Input::StepRequested { request, reply }).await }
 
-    pub(crate) async fn answered<T>(&self, input: impl FnOnce(oneshot::Sender<Result<T, JobsError>>) -> Input) -> Result<T, JobsError> {
+    async fn answered<T>(&self, input: impl FnOnce(oneshot::Sender<Result<T, JobsError>>) -> Input) -> Result<T, JobsError> {
         let (reply, answer) = oneshot::channel();
         drop(self.inputs.send(input(reply)).await);
         match answer.await {
@@ -110,7 +104,7 @@ impl Worker {
         self.shutdown(shutdown);
         let mut failure = None;
         while !self.inputs.is_closed() {
-            failure = failure.or(self.poll(Poll { slots: 0 }).await.err());
+            failure = failure.or(self.poll(0).await.err());
         }
         self.joined(failure.map_or(Ok(()), Err)).await
     }
@@ -189,7 +183,7 @@ impl Worker {
             }
             let poll = polling.get_or_insert_with(|| {
                 requested = capacity;
-                Box::pin(worker.poll(Poll { slots: capacity }))
+                Box::pin(worker.poll(capacity))
             });
             let fault = tokio::select! {
                 biased;

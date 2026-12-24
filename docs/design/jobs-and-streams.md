@@ -58,9 +58,9 @@ async def submit(order_id: str):
 
 In Python, import `work` from `zirbana.jobs` and pass an async handler to `await work(get_receipts(), handler)`. Set `handler_timeout` and delays with `timedelta`. The engine cancels the handler task on timeout or lease loss. In TypeScript the handler receives an `AbortSignal`. Send large integers as `bigint`. The sender rejects unsafe integral `number` values to prevent precision loss.
 
-Each Python or TypeScript worker runs one delivery at a time. The packaged Rust engine leases through the pooled URL and listens through the direct URL. Request a drain with an `asyncio.Event` in Python or an `AbortSignal` in TypeScript. A drain stops new leases. Loss of the parent during delivery counts as a failed attempt. If the engine exits before confirming settlement, consult the queue before repeating external work.
+Each Python or TypeScript worker runs one delivery at a time. The packaged Rust engine leases through the pooled URL and listens through the direct URL. Request a drain with an `asyncio.Event` in Python or an `AbortSignal` in TypeScript. A drain stops new leases. Loss of the parent during delivery counts as a failed attempt. If the engine exits before confirming settlement, consult the queue before repeating external work. Clients in other languages can speak the same [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
 
-Local `up` runs the relay for the session. Local `apply` alone leaves cross-database work in its outbox. Place both databases on one machine for a named deployment. The engine installs the relay there.
+Local `up` runs the relay for the session. Local `apply` alone leaves cross-database work in its outbox. Place both databases on one machine for a named deployment. The engine installs the relay there. Relays retry a failing database and keep delivering for the others.
 
 ## [01]-[OWNERSHIP]
 
@@ -72,7 +72,7 @@ For a queue in the same database, PostgreSQL reuses the waiting job's ID for the
 
 Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. Retry, failure and dead lettering retain the cause and identity for inspection or replay.
 
-[Rust apps](../../crates/messaging/jobs/README.md#011-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL.
+[Rust apps](../../crates/messaging/jobs/README.md#011-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL. Its transaction can outlast the lease, as the worker renews over connections of its own. Workers and relays remove finished work past its retention.
 
 Future [delivery work](../ROADMAP.md) extends the PostgreSQL worker.
 
@@ -95,13 +95,13 @@ Drivers report effective payload, delay, retention, visibility, ordering and con
 
 ## [03]-[WORKFLOWS_AND_SCHEDULES]
 
-Rust workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
+Rust workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Signals sent before a wait stay available to it. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
 
 Rust queue workers enqueue jobs by schedule and due time. Replicas share a cursor by queue and schedule name. Scheduled app tasks remain planned. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
 
 ## [04]-[STREAMS]
 
-PostgreSQL streams retain records for independent consumer groups. The Rust jobs library provides delivery, durable positions and seeking. The Python and TypeScript `work` functions currently consume queues. Extending the clients to stream subscriptions requires lossless positions, a stable group identity and an explicit starting position.
+PostgreSQL streams retain records for independent consumer groups. Workers append sent records in commit order as they read. The Rust jobs library provides delivery, durable positions and seeking. The Python and TypeScript `work` functions currently consume queues. Extending the clients to stream subscriptions requires lossless positions, a stable group identity and an explicit starting position.
 
 Planned broker clients cover NATS JetStream, Kafka, Kinesis and Event Hubs. Keep the native cursor, source generation and partition. Preserve same-key order across replicas and hold back the affected ordering scope through retries.
 

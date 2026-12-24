@@ -225,7 +225,7 @@ impl Container {
             Client::Postgres(Some((login, database))) => (["psql", "-X", "--host=127.0.0.1", "-U", login.user.as_str(), "-d", database].map(str::to_owned).into(), environment("PGPASSWORD", login)?),
             Client::Redis { engine, account: None } => (vec![format!("{engine}-cli")], None),
             Client::Redis { engine, account: Some(login) } => {
-                let variable = crate::services::valkey::client_auth(*engine).ok_or(RecordError::UnsupportedClient { engine: *engine })?;
+                let variable = crate::services::valkey::engine(*engine).map(zirbana_valkey::container::Engine::password_variable).ok_or(RecordError::UnsupportedClient { engine: *engine })?;
                 (vec![format!("{engine}-cli"), "--user".to_owned(), login.user.clone()], environment(variable, login)?)
             }
         };

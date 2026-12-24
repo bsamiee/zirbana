@@ -171,7 +171,7 @@ export async function work(
     child.stdin.on('error', (cause) => { refusal = { cause }; });
     const stop = signal === undefined ? undefined : addAbortListener(signal, () => { write({ shutdown: {} }); });
     try {
-        write({ source: { queue: { store: queue.store, url: queue.url, pool_url: queue.poolUrl, name: queue.name } }, timeout, retry, version });
+        write({ source: { queue: { url: queue.url, pool_url: queue.poolUrl, name: queue.name } }, worker: { timeout, retry, version } });
         shutdown = await receive(child.stdout, worker.dispatch);
     } catch (error) {
         fail(error);

@@ -112,7 +112,7 @@ impl Server<'_> {
     fn container(&self) -> String { self.project.container_name(self.name) }
 
     pub async fn run(&self, configuration: &Configuration<'_>) -> Result<(), PostgresError> {
-        self.docker.recover_replacements(self.project, None).await?;
+        self.docker.recover_replacements(self.project).await?;
         let mut observed = self.docker.observe_project(self.project, self.concurrency).await?;
         observed.retain_others = true;
         let containers = self.containers(configuration);
@@ -125,8 +125,7 @@ impl Server<'_> {
             None => None,
         };
         let plan = Plan::new(self.project, &[], &[containers], &observed)?;
-        let images = plan.images([configuration.image]).map_err(DockerError::from)?;
-        self.docker.apply_plan(self.project, plan, images, &BTreeSet::new(), self.concurrency).await?;
+        self.docker.apply_plan(self.project, plan, self.concurrency).await?;
         OptionFuture::from(reload.map(|reload| reload.apply(self.docker))).await.transpose().map(drop)
     }
 

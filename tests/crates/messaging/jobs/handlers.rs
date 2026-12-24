@@ -15,7 +15,7 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use zirbana_jobs::{CancellationReason, DeadLetterCause, HandlerRequest, HandlerResponse, JobsError, Lease, MemoryQueue, NewJob, Outcome, PositiveDuration, Shutdown, SignalResult, WorkerConfig};
+use zirbana_jobs::{CancellationReason, DeadLetterCause, JobsError, Lease, MemoryQueue, NewJob, Outcome, PositiveDuration, Shutdown, SignalResult, WorkerConfig};
 use zirbana_jobs_tests::{Failed, completed, work};
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -62,7 +62,7 @@ async fn a_single_runner_slot_retries_a_timeout_and_reports_a_decoding_failure_t
     );
     assert_matches!(seen.as_slice(), [(first, _, _), (_, _, _), (retry, _, _)] if first.delivery != retry.delivery, "timeout retry replaces the delivery identity");
     assert_matches!(
-        queue.dead_letters(NonZero::<u16>::MAX).as_slice(),
+        queue.dead_letters().as_slice(),
         [letter] if letter.id == malformed && letter.cause == DeadLetterCause::Failed && letter.payload.get() == r#"{"quantity":"not a number"}"#,
         "the malformed payload reaches the handler and only its job ends in the dead queue",
     );
@@ -141,7 +141,7 @@ async fn typed_steps_recover_one_effect_through_sleep_and_wait() -> Result<(), F
                 && key == reused && reused == final_key && key != other,
         "sleep and wait keep the attempt and idempotency key across distinct leases",
     );
-    assert_matches!(queue.dead_letters(NonZero::<u16>::MIN).as_slice(), [], "suspending a typed delivery does not settle it");
+    assert_matches!(queue.dead_letters().as_slice(), [], "suspending a typed delivery does not settle it");
     Ok(())
 }
 
@@ -220,16 +220,5 @@ async fn shutdown_signals_cooperative_handlers_before_releasing_an_unresponsive_
     );
     assert_eq!(resumed.decode::<u32>()?, 74, "only the unresponsive job returns");
     completed(&replacement, &resumed, Outcome::Completed).await?;
-    Ok(())
-}
-
-// --- [IDENTITY]
-
-#[tokio::test(start_paused = true)]
-async fn a_foreign_consumer_and_the_worker_agree_on_the_existing_idempotency_key() -> Result<(), Failed> {
-    let queue = MemoryQueue::new(PositiveDuration::week());
-    let worker = queue.worker(WorkerConfig::default());
-    let key = worker.handle(HandlerRequest::Key { id: "1".to_owned(), name: "post".to_owned() }).await?;
-    assert_matches!(key, HandlerResponse::Key(text) if text == "054f0f7a-ddbd-c885-6ad0-180970057f4e", "the existing wire fixture for job 1 and step post");
     Ok(())
 }

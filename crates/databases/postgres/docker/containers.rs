@@ -8,8 +8,8 @@ use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig, Mount, 
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana_docker::containers::files::{Upload, UploadChange};
-use zirbana_docker::containers::health::{Check, Probe, unchecked};
-use zirbana_docker::{ContainerSpec, ImageReference, Project};
+use zirbana_docker::containers::health::{Check, Probe};
+use zirbana_docker::{ContainerSpec, Project};
 
 use super::{Configuration, Ports};
 use crate::configuration::SettingsFile;
@@ -83,10 +83,9 @@ pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), 
             project: project.clone(),
             name: project.container_name(&alias),
             identity: alias.clone(),
-            image: ImageReference::from(configuration.image),
+            image: configuration.image.clone(),
             body: ContainerCreateBody {
                 exposed_ports: Some(vec![target]),
-                healthcheck: Some(unchecked()),
                 networking_config: Some(NetworkingConfig {
                     endpoints_config: Some(HashMap::from([(network.clone(), EndpointSettings { aliases: Some(vec![alias]), ..EndpointSettings::default() })])),
                 }),

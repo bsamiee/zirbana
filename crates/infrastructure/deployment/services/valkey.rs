@@ -1,58 +1,39 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use hmac_sha256::Hash;
 use itertools::Itertools;
-use nonempty_collections::{NEVec, nev};
-use secrecy::ExposeSecret;
+use nonempty_collections::NEVec;
 use zirbana::app::process::{Probe, Ready, Stop};
 use zirbana::hosting::ServiceKind;
 use zirbana_docker::containers::files::Upload;
 use zirbana_placement::catalog::{Generated, ServiceEngine, memory_limit};
 use zirbana_valkey::Server;
+use zirbana_valkey::container::{ACCOUNT, DATA, Engine, Installation, PORT, Storage, USERS};
 
 use super::containers::{ServiceContainer, volume};
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
 use crate::{DriverError, RecordError};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PORT: NonZero<u16> = NonZero::new(6379).unwrap();
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Valkey {
-    pub(super) engine: ServiceEngine,
-}
+pub(super) struct Valkey(pub(super) Engine);
 
 impl Service for Valkey {
     fn containers(&self, ContainerRequest { category, secrets }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
-        const VOLUME: &str = "/data";
-        const ACL: &str = "/data/users.acl";
-        const BOOTSTRAP: &str = "/tmp/users.acl";
-        let engine = self.engine;
-        let settings: &[(&str, &str)] = match category {
-            ServiceKind::KeyValue => &[("maxmemory-policy", "noeviction"), ("appendonly", "yes"), ("appendfsync", "everysec")],
-            _ => &[("maxmemory-policy", "allkeys-lru"), ("appendonly", "no")],
-        };
-        let start = r#"[ -e "$1" ] || { cp -p "$2" "$1.initial" && mv "$1.initial" "$1"; }; shift 2; exec docker-entrypoint.sh "$@""#;
         let password = &secrets[&Generated::Password];
-        let limit = memory_limit(category).map(|limit| ("maxmemory", limit.0.to_string()));
-        let flags = [("aclfile", ACL), ("dir", VOLUME), ("save", ""), ("databases", "1")];
-        let arguments = flags
-            .into_iter()
-            .chain(limit.as_ref().map(|(name, value)| (*name, value.as_str())))
-            .chain(settings.iter().copied())
-            .flat_map(|(setting, value)| [format!("--{setting}"), value.to_owned()]);
-        let default = format!("user default on #{} ~* &* +@all\n", hex::encode(Hash::hash(password.expose_secret().as_bytes())));
+        let storage = match category {
+            ServiceKind::KeyValue => Storage::Durable,
+            _ => Storage::Cache,
+        };
+        let installation = Installation { engine: self.0, storage, max_memory: memory_limit(category).map(|limit| limit.0), administrator: password };
         NEVec::new(ServiceContainer {
-            command: NEVec::from(("sh".to_owned(), ["-ec", start, "sh", ACL, BOOTSTRAP].into_iter().map(str::to_owned).chain([format!("{engine}-server")]).chain(arguments).collect())),
-            env: client_auth(engine).into_iter().map(|auth| (Generated::Password, (auth, password.clone()))).collect(),
+            command: installation.command(),
+            env: BTreeMap::from([(Generated::Password, (self.0.password_variable(), password.clone()))]),
             port: PORT,
-            storage: Some(volume(VOLUME)),
+            storage: Some(volume(DATA)),
             ready: self.ready(),
             stop: Stop { .. },
-            uploads: vec![Upload { path: BOOTSTRAP.to_owned(), uid: 999, gid: 999, bytes: default.into_bytes().into(), .. }],
+            uploads: vec![Upload { path: USERS.to_owned(), uid: ACCOUNT, gid: ACCOUNT, bytes: installation.users(), .. }],
             ..
         })
     }
@@ -66,15 +47,15 @@ impl Service for Valkey {
 }
 
 impl Valkey {
-    fn ready(&self) -> Ready<NonZero<u16>> { Ready::Probe { probe: Probe::Exec(nev![format!("{}-cli", self.engine), "-e".to_owned(), "ping".to_owned()]), .. } }
+    fn ready(&self) -> Ready<NonZero<u16>> { Ready::Probe { probe: Probe::Exec(self.0.ready()), .. } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) const fn client_auth(engine: ServiceEngine) -> Option<&'static str> {
-    match engine {
-        ServiceEngine::Redis => Some("REDISCLI_AUTH"),
-        ServiceEngine::Valkey => Some("VALKEYCLI_AUTH"),
+pub(crate) const fn engine(placed: ServiceEngine) -> Option<Engine> {
+    match placed {
+        ServiceEngine::Redis => Some(Engine::Redis),
+        ServiceEngine::Valkey => Some(Engine::Valkey),
         _ => None,
     }
 }
@@ -84,7 +65,7 @@ async fn reconcile_users(target: ServiceTarget<'_>, wanted: &BTreeSet<&str>) -> 
     let users = server.observe().await?;
     let planned = target.shares(wanted.iter().copied()).into_iter().map(|user| {
         let password = wanted.contains(user).then(|| target.stored.credential(user, Generated::Password)).transpose()?;
-        Ok::<_, RecordError>(users.plan(user, password))
+        Ok::<_, RecordError>(users.plan(user, password.as_slice()))
     });
     let (changes, unrecorded): (Vec<_>, Vec<_>) = planned.partition_result();
     let refused = server.apply(&changes.into_iter().flatten().collect::<Vec<_>>()).await.err();

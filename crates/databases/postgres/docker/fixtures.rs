@@ -178,8 +178,7 @@ async fn start(docker: &Docker, project: &Project, configuration: &Configuration
     let environment = held.and_then(|held| held.config.as_ref()?.env.as_ref()).into_iter().flatten().filter_map(|setting| setting.split_once('='));
     let password = { environment }.find_map(|(variable, value)| (variable == PASSWORD).then(|| SecretString::from(value))).unwrap_or_else(draw);
     let plan = Plan::new(project, &[], &[containers::specs((project, NAME, &password), configuration, None)], &observed)?;
-    let images = plan.images([configuration.image]).map_err(DockerError::from)?;
-    docker.apply_plan(project, plan, images, const { &std::collections::BTreeSet::new() }, CONCURRENCY).await?;
+    docker.apply_plan(project, plan, CONCURRENCY).await?;
     let published = async |name: &str, inside: NonZero<u16>| {
         let started = docker.container(name).await?;
         let ports = started.as_ref().and_then(|started| started.network_settings.as_ref()?.ports.as_ref());

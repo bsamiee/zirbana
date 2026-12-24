@@ -12,7 +12,7 @@ WITH queue_counts AS (
                j.visible_at BETWEEN q.visible_from AND statement_timestamp()
                  AND (j.lease_until IS NULL OR j.lease_until <= statement_timestamp()) AS ready,
                j.delivery IS NULL AND EXISTS (
-                   SELECT FROM jobs.workflow_step o WHERE o.job = j.id AND o.status = 'pending' AND o.kind IN ('sleep', 'wait')
+                   SELECT FROM jobs.workflow_step o WHERE o.job = j.id AND o.result IS NULL AND o.kind IN ('sleep', 'wait')
                ) AS suspended
     ) job
     WHERE q.remote_app IS NULL AND NOT q.stream

@@ -13,13 +13,14 @@ use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use super::{Postgres, commit_within, is_unanswered, timed_out};
+use super::transactions::commit;
+use super::{Postgres, is_unanswered, timed_out};
 use crate::errors::JobsError;
 use crate::job::{DeadLetterCause, Envelope, InitialPosition, Lease};
 use crate::worker::WorkerConfig;
 use crate::worker::driver::Store;
 use crate::worker::state_machine::{Disposition, LeaseStatus, Request, Response, Settlement};
-use crate::workflow::{HandlerRequest, HandlerResponse};
+use crate::workflow::StepRequest;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -70,11 +71,9 @@ impl From<Leased> for Envelope {
 impl Store for QueueConsumer {
     fn execute(self: Arc<Self>, request: Request, _: Instant, _: Timestamp) -> BoxFuture<'static, Result<Response, JobsError>> { Box::pin(async move { self.answer(request).await }) }
 
-    fn handle(self: Arc<Self>, request: HandlerRequest, _: Instant) -> BoxFuture<'static, Result<HandlerResponse, JobsError>> {
-        Box::pin(async move { self.run(async |connection| self.postgres.schema().handle(connection, &request).await).await })
+    fn record_step(self: Arc<Self>, StepRequest { lease, operation, result, delay }: StepRequest, _: Instant) -> BoxFuture<'static, Result<Option<Box<RawValue>>, JobsError>> {
+        Box::pin(async move { self.run(async |connection| self.postgres.schema().record_step(connection, &lease, (operation.kind, &operation.name), result.as_deref(), delay).await).await })
     }
-
-    fn postgres(&self) -> Option<Postgres> { Some(self.postgres.clone()) }
 }
 
 impl QueueConsumer {
@@ -100,16 +99,8 @@ impl QueueConsumer {
                 Ok(Response::Settled(iter::zip(settlements, statuses).collect()))
             }
             Request::EnqueueScheduled { name, slot, first } => {
-                let invocation = match &name {
-                    None => "SELECT jobs.enqueue_scheduled($1, $2, $3)",
-                    Some(_) => "SELECT jobs.enqueue_scheduled($1, $2, $3, $4)",
-                };
-                let enqueuing = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(self.postgres.schema().sql(invocation));
-                let enqueuing = enqueuing.bind(&self.target.name).bind(jiff_sqlx::Timestamp::from(slot)).bind(first);
-                let enqueuing = match name {
-                    None => enqueuing,
-                    Some(name) => enqueuing.bind(name),
-                };
+                let enqueuing = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(self.postgres.schema().sql("SELECT jobs.enqueue_scheduled($1, $2, $3, $4)"));
+                let enqueuing = enqueuing.bind(&self.target.name).bind(jiff_sqlx::Timestamp::from(slot)).bind(first).bind(name);
                 Ok(Response::Scheduled { last: self.run(async |connection| Ok(enqueuing.fetch_one(connection).await?)).await?.to_jiff() })
             }
         }
@@ -151,11 +142,11 @@ impl QueueConsumer {
         let (lock, statement) = (millis(self.poll_interval.min(self.lease / 4)), millis(self.lease / 2));
         let begin = AssertSqlSafe(format!("BEGIN; SET LOCAL lock_timeout = '{lock}ms'; SET LOCAL statement_timeout = '{statement}ms'"));
         let until = Instant::now() + self.lease;
-        let mut connection = timeout_at(until, self.postgres.pool().acquire()).await.map_err(timed_out)??;
+        let mut connection = timeout_at(until, self.postgres.0.leases.acquire()).await.map_err(timed_out)??;
         let answer = async {
             let mut transaction = timeout_at(until, connection.begin_with(begin)).await.map_err(timed_out)??;
             let answered = timeout_at(until, call(&mut transaction)).await.map_err(timed_out)??;
-            commit_within(transaction, until.saturating_duration_since(Instant::now())).await?;
+            commit(transaction, until.saturating_duration_since(Instant::now())).await?;
             Ok(answered)
         };
         let answer = answer.await;

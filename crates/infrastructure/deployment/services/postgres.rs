@@ -23,7 +23,6 @@ use self::schemas::SchemaInput;
 use super::{ServiceTarget, raised};
 use crate::containers::pinned;
 use crate::record::{Instance, InstanceRecord};
-use crate::worker::QueueActivity;
 use crate::{DeploymentError, DriverError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -149,7 +148,7 @@ pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desire
 pub(super) async fn reconcile(
     target: ServiceTarget<'_>,
     desired: &[DatabaseRequest<'_>],
-    activity: &BTreeMap<String, QueueActivity>,
+    draining: &BTreeSet<String>,
     before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
 ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
     let ServiceTarget { stored, .. } = target;
@@ -161,7 +160,7 @@ pub(super) async fn reconcile(
         Ok(observed) => observed,
         Err(failures) => return Ok((BTreeSet::new(), raised(failures).into_iter().collect())),
     };
-    let (work, unread) = queues::review(&server, (desired, &recorded), stored.instance, &observed, activity).await?;
+    let (work, unread) = queues::review(&server, (desired, &recorded), stored.instance, &observed, draining).await?;
     let logins = logins.iter().cloned().chain(queues::retained_logins(&work, &observed)).collect::<Vec<_>>();
     let spec = ServerSpec { logins: &logins, ..spec };
     let (plan, failed) = match server.plan(&spec, &observed).await {

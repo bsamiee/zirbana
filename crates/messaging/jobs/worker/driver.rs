@@ -3,6 +3,7 @@ use std::sync::Arc;
 use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::Timestamp;
+use serde_json::value::RawValue;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::{self, Instant};
 use tokio_util::task::AbortOnDropHandle;
@@ -10,19 +11,14 @@ use tokio_util::task::AbortOnDropHandle;
 use super::state_machine::{Command, Input, Request, Response, WorkerState};
 use super::{Worker, WorkerConfig};
 use crate::errors::JobsError;
-#[cfg(feature = "postgres")]
-use crate::postgres::Postgres;
-use crate::workflow::{HandlerRequest, HandlerResponse};
+use crate::workflow::StepRequest;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) trait Store: Send + Sync {
     fn execute(self: Arc<Self>, request: Request, now: Instant, wall: Timestamp) -> BoxFuture<'static, Result<Response, JobsError>>;
 
-    fn handle(self: Arc<Self>, request: HandlerRequest, now: Instant) -> BoxFuture<'static, Result<HandlerResponse, JobsError>>;
-
-    #[cfg(feature = "postgres")]
-    fn postgres(&self) -> Option<Postgres> { None }
+    fn record_step(self: Arc<Self>, request: StepRequest, now: Instant) -> BoxFuture<'static, Result<Option<Box<RawValue>>, JobsError>>;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -34,8 +30,6 @@ impl Worker {
         let (delivered, events) = mpsc::channel(1);
         let (slots, mut polls) = watch::channel(None);
         let (shutdown, mut shutdown_requests) = watch::channel(None);
-        #[cfg(feature = "postgres")]
-        let postgres = store.postgres();
         let task = tokio::spawn(async move {
             let mut effects = FuturesUnordered::<BoxFuture<'static, Input>>::new();
             let mut wake = None;
@@ -48,12 +42,10 @@ impl Worker {
                         Command::Deliver(event) => drop(delivered.try_send(event)),
                         Command::Complete { reply, result } => drop(reply.send(result)),
                         Command::Respond { reply, result } => drop(reply.send(result)),
-                        Command::Handle { delivery, request, reply } => {
-                            let effect = tokio::spawn(Arc::clone(&store).handle(request, now));
-                            effects.push(Box::pin(async move {
-                                let result = effect.await.unwrap_or_else(|failure| std::panic::resume_unwind(failure.into_panic()));
-                                Input::HandlerResponded { delivery, result, reply }
-                            }));
+                        Command::RecordStep { request, reply } => {
+                            let (delivery, kind) = (request.lease.delivery.clone(), request.operation.kind);
+                            let effect = Arc::clone(&store).record_step(request, now);
+                            effects.push(Box::pin(async move { Input::StepRecorded { delivery, kind, result: effect.await, reply } }));
                         }
                         Command::Request(request) => {
                             let kind = request.kind();
@@ -86,7 +78,7 @@ impl Worker {
             shutdown,
             stopped: AbortOnDropHandle::new(task).map(|joined| joined.map_err(|source| JobsError::WorkerStopped { source: Some(Arc::new(source)) }).flatten()).boxed().shared(),
             #[cfg(feature = "postgres")]
-            postgres,
+            postgres: None,
         }
     }
 }

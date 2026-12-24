@@ -13,7 +13,7 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgExecutor, PgPool, Transaction};
 use tokio::time;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
-use zirbana_jobs::{Cron, ErrorCode, MissedTimes, NewJob, Outcome, PositiveDuration, Postgres, Schedule, ScheduleError, Shutdown, Worker, WorkerConfig};
+use zirbana_jobs::{Cron, ErrorCode, JobsError, MissedTimes, NewJob, Outcome, PositiveDuration, Postgres, Schedule, ScheduleError, Shutdown, Worker, WorkerConfig};
 use zirbana_jobs_tests::{completed, work};
 
 use super::worker::{Failed, leased, on, relay, stored};
@@ -22,9 +22,9 @@ use super::worker::{Failed, leased, on, relay, stored};
 
 const EXPORTS: &str = "exports";
 const UPLOADS: &str = "uploads";
-const DIGEST: Identity = Identity { queue: UPLOADS, schedule: Some("digest") };
-const UNNAMED: Identity = Identity { schedule: None, ..DIGEST };
-const INVENTORY: Identity = Identity { schedule: Some("inventory"), ..DIGEST };
+const DIGEST: Identity = Identity { queue: UPLOADS, schedule: "digest" };
+const UNNAMED: Identity = Identity { schedule: "", ..DIGEST };
+const INVENTORY: Identity = Identity { schedule: "inventory", ..DIGEST };
 const EXPORTED: Identity = Identity { queue: EXPORTS, ..DIGEST };
 const SLOTS: [&str; 4] = ["2026-11-30T03:00:00Z", "2026-12-01T03:00:00Z", "2026-12-02T03:00:00Z", "2026-12-03T03:00:00Z"];
 
@@ -33,7 +33,7 @@ const SLOTS: [&str; 4] = ["2026-11-30T03:00:00Z", "2026-12-01T03:00:00Z", "2026-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Identity {
     queue: &'static str,
-    schedule: Option<&'static str>,
+    schedule: &'static str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +109,10 @@ fn occurrences<'slot>(expected: impl IntoIterator<Item = (Identity, &'slot str)>
 
 async fn drain(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT id::text FROM jobs.lease($1, 5, 100, '10 min', NULL) WHERE jobs.complete(id, delivery) ORDER BY id").bind(UPLOADS).fetch_all(pool).await
+}
+
+async fn retained(pool: &PgPool) -> Result<Vec<String>, JobsError> {
+    Ok(Schema::default().relay_work(pool).await?.queues.into_iter().filter(|(_, held)| held.retained && held.destination.is_none()).map(|(queue, _)| queue).collect())
 }
 
 async fn pending(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
@@ -300,12 +304,12 @@ async fn an_active_cursor_outlives_expired_jobs_and_prevents_repurposing(
         sqlx::query("UPDATE jobs.job j SET finished_at = finished_at - q.retention FROM jobs.queue q WHERE j.queue = q.name").execute(pool).await?;
         let deleted = sqlx::query_scalar::<_, i32>("SELECT deleted_jobs FROM jobs.delete_expired()").fetch_one(pool).await?;
         assert_eq!((deleted, sent(pool).await?), (1, Vec::new()), "expire {id}");
-        assert_eq!(schema.relay_work(pool).await?.retained, [UPLOADS.to_owned()].into(), "only {identity:?} retains uploads");
+        assert_eq!(retained(pool).await?, [UPLOADS], "only {identity:?} retains uploads");
         let refused = schema.define(pool, &purpose).await.err().and_then(|error| error.code());
         assert_eq!(refused, Some(ErrorCode::WrongQueueKind), "{purpose:?} over {identity:?}");
         assert_eq!((identity.enqueue(pool, slot, false).await?, sent(pool).await?), (slot.to_owned(), Vec::new()), "{identity:?} repeats {slot}");
         assert!(schema.retire(pool, UPLOADS).await?, "retire the last cursor");
-        assert_eq!(schema.relay_work(pool).await?.retained, [].into(), "retirement releases uploads");
+        assert_eq!(retained(pool).await?, [""; 0], "retirement releases uploads");
         schema.define(pool, &purpose).await?;
         Ok(())
     })
@@ -326,11 +330,8 @@ async fn a_named_worker_resumes_under_a_changed_expression_and_drains_previous_w
         let open = |Identity { queue, schedule }, times: &[i64], policy| -> Result<Worker, ScheduleError> {
             let fields = times.iter().map(|&offset| Offset::UTC.to_datetime(ago(offset)).hour()).format(",");
             let cron = format!("0 {fields} * * *").parse::<Cron>()?;
-            let schedule = match schedule {
-                None => Schedule::Unnamed(cron),
-                Some(name) => Schedule::Named { name: name.to_owned(), cron },
-            };
-            Ok(store.queue(queue.to_owned(), WorkerConfig { schedule: Some(schedule), missed: policy, ..WorkerConfig::default() }))
+            let schedule = Schedule { name: schedule.to_owned(), missed: policy, ..cron.into() };
+            Ok(store.queue(queue.to_owned(), WorkerConfig { schedule: Some(schedule), ..WorkerConfig::default() }))
         };
         open(DIGEST, &[4], MissedTimes::Newest)?.close(Shutdown::default()).await?;
         let worker = open(DIGEST, &[3, 2, 1], missed)?;

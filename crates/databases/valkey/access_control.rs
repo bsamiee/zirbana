@@ -1,3 +1,4 @@
+use core::borrow::Borrow;
 use core::{fmt, iter};
 use std::collections::BTreeMap;
 
@@ -51,23 +52,32 @@ impl Users {
     }
 
     #[must_use]
-    pub fn plan(&self, user: &str, password: Option<&SecretString>) -> Option<AccessChange> {
-        match (user, password, self.entries.get(user.as_bytes())) {
-            (ADMINISTRATOR, ..) | (_, None, None) => None,
-            (_, None, Some(_)) => Some(AccessChange::Delete { user: user.to_owned() }),
-            (_, Some(password), entry) => {
-                let held = entry.into_iter().flat_map(|words| words.split(|&byte| byte == b' ').enumerate()).filter_map(|(index, word)| (index != 1 || word != b"sanitize-payload").then_some(word));
-                let rules = rules(user, password, &self.discovery);
-                held.ne(rules.iter().flat_map(ToRedisArgs::to_redis_args)).then(|| AccessChange::Set { user: user.to_owned(), rules })
-            }
+    pub fn plan(&self, user: &str, passwords: &[&SecretString]) -> Option<AccessChange> {
+        match (user, passwords) {
+            (ADMINISTRATOR, _) => None,
+            (_, []) => self.entries.contains_key(user.as_bytes()).then(|| AccessChange::Delete { user: user.to_owned() }),
+            _ => self.replacement(user, passwords, scoped(user, &self.discovery)),
         }
+    }
+
+    #[must_use]
+    pub fn plan_administrator(&self, passwords: &NEVec<&SecretString>) -> Option<AccessChange> {
+        self.replacement(ADMINISTRATOR, passwords.iter().copied(), [Rule::Pattern("*".to_owned()), Rule::Channel("*".to_owned()), Rule::AddCategory("all".to_owned())])
+    }
+
+    fn replacement<'secret>(&self, user: &str, passwords: impl IntoIterator<Item: Borrow<&'secret SecretString>>, grants: impl IntoIterator<Item = Rule>) -> Option<AccessChange> {
+        let secrets = passwords.into_iter().map(|password| Rule::AddHashedPass(password_hash(password.borrow())));
+        let rules = iter::chain([Rule::On], secrets).chain(grants).collect::<Vec<_>>();
+        let words = self.entries.get(user.as_bytes()).into_iter().flat_map(|words| words.split(|&byte| byte == b' ').enumerate());
+        let held = words.filter_map(|(index, word)| (index != 1 || word != b"sanitize-payload").then_some(word));
+        held.ne(rules.iter().flat_map(ToRedisArgs::to_redis_args)).then(|| AccessChange::Set { user: user.to_owned(), rules })
     }
 }
 
-fn rules(user: &str, password: &SecretString, discovery: &[&str]) -> Vec<Rule> {
+fn scoped(user: &str, discovery: &[&str]) -> Vec<Rule> {
     let escaped = user.chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter]));
     let pattern = escaped.chain([':', '*']).collect::<String>();
-    let scope = [Rule::On, Rule::AddHashedPass(password_hash(password)), Rule::Pattern(pattern.clone()), Rule::ResetChannels, Rule::Channel(pattern), Rule::RemoveCategory("all".to_owned())];
+    let scope = [Rule::Pattern(pattern.clone()), Rule::ResetChannels, Rule::Channel(pattern), Rule::RemoveCategory("all".to_owned())];
     let granted = ["read", "write", "hash", "connection", "transaction", "scripting", "pubsub"].map(|category| Rule::AddCategory(category.to_owned()));
     let global = ["scan", "randomkey", "dbsize", "pubsub", "client|tracking", "function", "script"].map(|command| Rule::RemoveCommand(command.to_owned()));
     let harmless = ["script|load", "script|exists", "info", "time"].map(|command| Rule::AddCommand(command.to_owned()));
@@ -108,4 +118,4 @@ impl Server {
     }
 }
 
-fn password_hash(password: &SecretString) -> String { hex::encode(hmac_sha256::Hash::hash(password.expose_secret().as_bytes())) }
+pub(crate) fn password_hash(password: &SecretString) -> String { hex::encode(hmac_sha256::Hash::hash(password.expose_secret().as_bytes())) }

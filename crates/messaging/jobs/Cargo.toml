@@ -15,7 +15,7 @@ doctest = false
 bench = false
 
 [features]
-bindings = ["dep:schemars"]
+bindings = ["postgres", "dep:schemars"]
 postgres = ["dep:backon", "dep:jiff-sqlx", "dep:sqlx", "dep:zirbana-postgres"]
 resources = ["postgres", "dep:zirbana-resources"]
 time-zones = ["jiff/tzdb-bundle-always"]
@@ -23,9 +23,9 @@ time-zones = ["jiff/tzdb-bundle-always"]
 [dependencies]
 backon = { workspace = true, optional = true }
 croner.workspace = true
-derive_more.workspace = true
+derive_more = { workspace = true, features = ["from_str"] }
 futures = { workspace = true, features = ["alloc"] }
-jiff = { workspace = true, features = ["serde", "std", "tzdb-bundle-platform"] }
+jiff = { workspace = true, features = ["serde", "std", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 jiff-sqlx = { workspace = true, optional = true }
 md-5.workspace = true
 opentelemetry = { workspace = true, features = ["trace"] }

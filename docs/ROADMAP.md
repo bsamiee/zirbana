@@ -26,7 +26,7 @@ Install a matching engine and create a project. Finish the npm, PyPI, NuGet and 
 
 Continue deployment after the laptop disconnects. Run a controller and machine agent through `deployment/worker` and `hosts/service-manager`. Persist schedules, event cursors, deadlines and missed occurrences. Select a hosted controller when there is no machine.
 
-Keep unrelated deliveries moving through a destination outage. In `deployment/worker` and `messaging/jobs/postgres`, isolate connection failures and backoff per destination. Report pending work, conflicting receipts and the last durable position per source. A machine restart must resume each route independently. Extend `deployment/requests/daemons` beyond status and restart to show versions, logs, restart history and partial changes across machines.
+Report deliveries through a destination outage. In `deployment/worker` and `messaging/jobs/postgres`, show each relay's current failure, pending work, conflicting receipts and last durable position per source. A machine restart must resume each route independently. Extend `deployment/requests/daemons` beyond status and restart to show versions, logs, restart history and partial changes across machines.
 
 Replace a replica while serving traffic. Share replacement and recovery in `containers/docker`. Use native health and exit events, readiness, restart limits and separate traffic drain and termination budgets. Honor ordering and limits under launchd and systemd.
 
@@ -40,7 +40,7 @@ Apply network access grants. Derive cloud firewalls and host nftables rules in `
 
 Change a busy database safely. In `databases/postgres/schema`, add explicit renames, per-change hazards, resumable backfills and hosted execution. Carry the current `structure.lockTimeout` into the final schema API. Reobserve interrupted DDL and explain incompatible application versions.
 
-Put a recovered database into service. Expose the recovery and name exchange of `databases/postgres` through `deployment/continuity`, `cli/` and `infrastructure/mcp`. Add physical backup and WAL archiving to recover to a selected time, and verify recovery against declared targets. Schedule rehearsals and retention locks in `storage/backup`.
+Put a recovered database into service. Expose the recovery and name exchange of `databases/postgres` through `deployment/continuity`, `cli/` and `infrastructure/mcp`. Archive key-value stores through the `databases/valkey` snapshot. Add physical backup and WAL archiving to recover to a selected time, and verify recovery against declared targets. Schedule rehearsals and retention locks in `storage/backup`.
 
 Deploy a merge from a clean runner. Split code-host operations into `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on GitHub, GitLab and Forgejo.
 

@@ -23,7 +23,6 @@ use zirbana_postgres::{PostgresError, Server, docker};
 use super::DatabaseRequest;
 use crate::DriverError;
 use crate::record::Instance;
-use crate::worker::QueueActivity;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -44,7 +43,7 @@ pub(crate) struct QueueRequest {
 pub(super) struct QueueWork<'request> {
     roles: &'request RoleNames,
     wanted: &'request [QueueDefinition],
-    activity: Option<&'request QueueActivity>,
+    is_draining: bool,
     is_current: bool,
     retains_relay: bool,
 }
@@ -135,7 +134,7 @@ pub(super) async fn review<'request>(
     (desired, recorded): (&'request [DatabaseRequest<'request>], &'request BTreeMap<String, RoleNames>),
     stored: &Instance,
     live: &LiveState,
-    activity: &'request BTreeMap<String, QueueActivity>,
+    draining: &BTreeSet<String>,
 ) -> Result<(BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DriverError>), PostgresError> {
     let homes = recorded.iter().filter_map(|(database, roles)| {
         let held = live.databases.get(database);
@@ -153,7 +152,7 @@ pub(super) async fn review<'request>(
                 };
                 let held = administered.endpoints.with_session(database, async |connection| Ok(retained(connection).await));
                 let retains_relay = !is_current || held.await?.map_err(|source| DriverError::Queues { database: database.to_owned(), source })?;
-                Ok(Some((database, QueueWork { roles, wanted, activity: activity.get(database), is_current, retains_relay })))
+                Ok(Some((database, QueueWork { roles, wanted, is_draining: draining.contains(database), is_current, retains_relay })))
             };
             observed.await.map_err(|source: DriverError| Box::new((database, source))).transpose()
         });
@@ -164,9 +163,8 @@ pub(super) async fn review<'request>(
 }
 
 async fn retained(connection: &mut PgConnection) -> Result<bool, JobsError> {
-    let schema = Schema::default();
-    let relay = schema.relay_work(&mut *connection).await?;
-    Ok(relay.local || !relay.outbound.is_empty() || !relay.receivers.is_empty() || !schema.queues(connection).await?.is_empty())
+    let relay = Schema::default().relay_work(connection).await?;
+    Ok(relay.local || relay.queues.values().any(|queue| queue.retained || !queue.retired || queue.destination.is_none()))
 }
 
 pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request>>, live: &LiveState) -> impl Iterator<Item = LoginSpec<'request>> {
@@ -179,7 +177,7 @@ pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request
 // --- [EXECUTION]
 
 pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<'_>, is_ready: &(dyn Fn(ChangeTarget<'_>) -> bool + Sync)) -> Result<(), DriverError> {
-    let QueueWork { roles, wanted, activity, is_current, .. } = *work;
+    let QueueWork { roles, wanted, is_draining, is_current, .. } = *work;
     let writer = roles.writer.as_str();
     let sends = wanted.iter().any(|queue| matches!(&queue.location, QueueLocation::Remote { senders, .. } if senders.iter().any(|sender| sender == writer)));
     let expected = producers(wanted).into_iter().chain(sends.then_some(writer)).collect::<BTreeSet<_>>();
@@ -190,9 +188,6 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<
         if !is_current {
             Box::pin(reconcile_owned(&mut transaction, relay, &DECLARED.schema_objects())).await.map_err(|source| JobsError::Schema { schema: SCHEMA.to_owned(), source: source.into() })?;
         }
-        for (queue, (app, destination)) in activity.into_iter().flat_map(|activity| &activity.previous_destinations) {
-            schema.record_destination(&mut *transaction, queue, app, destination).await?;
-        }
         let held = schema.queues(&mut *transaction).await?;
         for retired in held.iter().filter(|queue| !wanted.iter().any(|wanted| wanted.name == queue.name)) {
             schema.retire(&mut *transaction, &retired.name).await?;
@@ -200,7 +195,7 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<
         for defined in wanted.iter().filter(|queue| !held.contains(queue)) {
             schema.define(&mut *transaction, defined).await?;
         }
-        let is_declared = activity.is_some_and(|activity| activity.draining) || wanted.iter().any(|queue| matches!(queue.location, QueueLocation::Local { .. }));
+        let is_declared = is_draining || wanted.iter().any(|queue| matches!(queue.location, QueueLocation::Local { .. }));
         let receives = is_declared || schema.has_worker_work(&mut *transaction).await?;
         let grantees = PRODUCER.grantees(&mut transaction, server.owner).await?;
         for former in grantees.iter().filter(|role| !expected.contains(role.as_str()) && !roles.iter().any(|own| own == *role)) {
