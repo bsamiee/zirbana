@@ -187,7 +187,7 @@ rustls-platform-verifier = { version = "0.7.1", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false }
 url = { version = "2.5.9", default-features = false, features = ["std"] }
 uuid = { version = "1.30.0", default-features = false }
-x509-parser = { version = "0.18.1", default-features = false }
+x509-cert = { version = "0.3.2", default-features = false }
 
 # --- [PROVIDERS]
 

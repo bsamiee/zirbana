@@ -22,8 +22,8 @@ use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{self, ClientConfig};
 use url::Position;
-use x509_parser::certificate::X509Certificate;
-use x509_parser::prelude::FromDer;
+use x509_cert::Certificate;
+use x509_cert::der::Decode;
 
 use crate::errors::InvalidSetting;
 use crate::objectives::{Interval, shown};
@@ -231,7 +231,7 @@ impl Connection {
     }
 }
 
-fn expiry(certificate: &[u8]) -> Option<Timestamp> { Timestamp::from_second(X509Certificate::from_der(certificate).ok()?.1.validity().not_after.timestamp()).ok() }
+fn expiry(certificate: &[u8]) -> Option<Timestamp> { Timestamp::from_duration(Certificate::from_der(certificate).ok()?.tbs_certificate().validity().not_after.to_unix_duration().try_into().ok()?).ok() }
 
 // --- [PRESENTATION]
 
