@@ -166,7 +166,9 @@ redis = { version = "2.0.0-rc.6", default-features = false, features = ["acl", "
 # --- [SQL]
 
 jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["derive", "runtime-tokio"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["derive"] }
+sqlx-core = { version = "0.9.1", default-features = false, features = ["_rt-tokio"] }
+sqlx-postgres = { version = "0.9.1", default-features = false }
 sqlx-sqlite = { version = "0.9.1", default-features = false, features = ["bundled"] }
 
 # --- [HTTP]

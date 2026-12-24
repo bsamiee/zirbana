@@ -41,7 +41,7 @@ reqwest = { workspace = true, features = ["gzip", "rustls"] }
 rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
-sqlx = { workspace = true, features = ["json"], optional = true }
+sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "time"] }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }

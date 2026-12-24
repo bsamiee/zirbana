@@ -7727,9 +7727,7 @@ checksum = "edb1dddfbdfe5fb99dba0541a87b2edb8adbd59e45815db22d32d4fbbb8813dd"
 dependencies = [
  "sqlx-core",
  "sqlx-macros",
- "sqlx-mysql",
  "sqlx-postgres",
- "sqlx-sqlite",
 ]
 
 [[package]]
@@ -7799,39 +7797,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx-core",
- "sqlx-mysql",
  "sqlx-postgres",
- "sqlx-sqlite",
  "syn 2.0.119",
- "tokio",
  "url",
-]
-
-[[package]]
-name = "sqlx-mysql"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19eeb93b96eb10a3a59dfb436f3daf87d2fc41168ed9e9dc153ec8257dd6a761"
-dependencies = [
- "bitflags 2.13.2",
- "byteorder",
- "bytes",
- "crc",
- "digest 0.11.3",
- "dotenvy",
- "either",
- "futures-core",
- "futures-util",
- "generic-array",
- "log",
- "percent-encoding",
- "serde",
- "sha1 0.11.0",
- "sha2",
- "sqlx-core",
- "thiserror 2.0.21",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -7892,7 +7860,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -10329,6 +10296,8 @@ dependencies = [
  "serde_path_to_error",
  "serde_with",
  "sqlx",
+ "sqlx-core",
+ "sqlx-postgres",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -10642,6 +10611,8 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sqlx",
+ "sqlx-core",
+ "sqlx-postgres",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -10857,6 +10828,8 @@ dependencies = [
  "serde_path_to_error",
  "serde_with",
  "sqlx",
+ "sqlx-core",
+ "sqlx-postgres",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -10894,6 +10867,7 @@ dependencies = [
  "serde_path_to_error",
  "serde_with",
  "sqlx",
+ "sqlx-core",
  "sqlx-sqlite",
  "strum 0.28.0",
  "tempfile",
