@@ -3,8 +3,6 @@ use core::net::Ipv4Addr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCreateRequest, VolumeCreateRequest};
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
@@ -31,6 +29,7 @@ use zirbana_docker::projects::plan::{Change, Resource, Step};
 use zirbana_docker::projects::replacement::Member;
 use zirbana_docker::{ContainerSpec, Project};
 use zirbana_machine::Machine;
+use zirbana_machine::files::Entry;
 use zirbana_placement::PlanError;
 use zirbana_placement::placement::placed;
 use zirbana_placement::resources::{Os, resolved};
@@ -38,8 +37,7 @@ use zirbana_placement::scheduling::{Evidence, Limits};
 use zirbana_project_tests::decode;
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
-use zirbana_service_manager::{FileKind, Manager, ProcessState, ServiceError, ServiceId, ServiceManager, ServiceStatus};
-use zirbana_ssh_tests::with_host;
+use zirbana_service_manager::{ActiveState, FileKind, Manager, ProcessState, ServiceError, ServiceId, ServiceManager, ServiceStatus};
 use zirbana_state::StateFailure;
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -111,8 +109,7 @@ fn credentials_require_one_complete_set_in_scope_and_keep_each_missing_owner(#[c
 #[case::changed_engine_with_matching_loaded_timer(Some(true), None, Action::Write, Action::Unchanged)]
 #[case::offline_with_missing_service(None, Some((FileKind::Service, None)), Action::Unchanged, Action::Write)]
 #[case::offline_with_matching_units(None, None, Action::Unchanged, Action::Unchanged)]
-#[tokio::test]
-async fn timer_effect_depends_on_native_state_and_both_unit_files(
+fn timer_effect_depends_on_native_state_and_both_unit_files(
     #[case] active: Option<bool>,
     #[case] edited: Option<(FileKind, Option<&'static str>)>,
     #[case] engine: Action,
@@ -120,44 +117,32 @@ async fn timer_effect_depends_on_native_state_and_both_unit_files(
 ) -> Result<(), Box<dyn Error>> {
     let home = EngineHome::User(Path::new("/home/dev"));
     let services = ServiceManager { manager: Manager::Systemd, ..manager(Machine::Local, Path::new("/home/dev")) };
-    let desired = services.schedule_files(&timer(&services, home)?)?;
-    let held = desired
-        .iter()
-        .filter_map(|(path, file)| {
-            let bytes = match edited {
-                Some((kind, replacement)) if kind == file.kind => replacement?.as_bytes(),
-                _ => file.bytes.as_slice(),
-            };
-            Some((path.display().to_string(), STANDARD.encode(bytes)))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let reply = move |command: &str| {
-        let words = shlex::split(command).unwrap_or_default();
-        let (activity, enrollment) = if active == Some(true) { ("active", "enabled") } else { ("inactive", "disabled") };
-        match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-            ["sh", "-c", script] if script.contains("/systemd/private") => (u32::from(active.is_none()), Vec::new()),
-            ["sh", "-c", _, "sh", "files", paths @ ..] => {
-                let files = paths.iter().filter_map(|path| Some(format!("{path}\0file\0{}\0", held.get(*path)?)));
-                (0, files.collect::<String>().into_bytes())
-            }
-            [.., "show", "--property=ActiveState,UnitFileState", "--", _] => (0, format!("ActiveState={activity}\nUnitFileState={enrollment}\n").into_bytes()),
-            [.., "list-timers", "--all", "--output=json", _] => (0, b"[]".to_vec()),
-            [.., "show", _, "--", _] => (0, b"LoadState=loaded\nMainPID=0\nExecMainCode=0\nExecMainStatus=0\n".to_vec()),
-            _ => (127, command.as_bytes().to_vec()),
-        }
+    let timer = timer(&services, home)?;
+    let desired = services.files(&timer)?;
+    let held = desired.iter().filter_map(|(path, entry)| {
+        let entry = match edited {
+            Some((kind, replacement)) if FileKind::of(path) == Some(kind) => Entry::File(replacement?.into()),
+            _ => entry.clone(),
+        };
+        Some((path.clone(), entry))
+    });
+    let status = active.map(|active| ServiceStatus { active: Some(if active { ActiveState::Active } else { ActiveState::Inactive }), enabled: Some(active), ..ServiceStatus::default() });
+    let observed = zirbana_service_manager::Observation {
+        files: held.collect(),
+        services: status.map(|status| (timer.id.clone(), status)).into_iter().collect(),
+        offline: active.is_none().then_some(timer.id.scope).into_iter().collect(),
+        ..zirbana_service_manager::Observation::default()
     };
-    let install = with_host(reply, async |host| {
-        let services = ServiceManager { machine: Machine::from(host), ..services };
-        Ok(Installation { version: env!("CARGO_PKG_VERSION").to_owned(), differs: engine == Action::Write, timer: services.plan_schedule(&timer(&services, home)?).await? })
-    })
-    .await?;
+    let planned = services.plan(&timer.id.name, core::slice::from_ref(&timer), &observed).map_err(Failure::Daemons)?;
+    let action = planned.stages().flatten().map(|change| change.action.clone()).collect::<Vec<_>>();
+    let install = Installation { version: env!("CARGO_PKG_VERSION").to_owned(), scope: zirbana::daemon::Scope::User, differs: engine == Action::Write, timer: planned };
     let wanted = match expected {
         Action::Load => zirbana_service_manager::plan::Action::Start(desired),
         Action::Reload => zirbana_service_manager::plan::Action::Restart(desired),
         Action::Write => zirbana_service_manager::plan::Action::Install(desired),
         _ => zirbana_service_manager::plan::Action::Unchanged,
     };
-    assert_eq!(install.timer.action, wanted, "active {active:?} with unit edits {edited:?}");
+    assert_eq!(action, [wanted], "active {active:?} with unit edits {edited:?}");
 
     let document = decode(r#"{"schema":"<version>","backend":"tools"}"#)?;
     let resources = resolved(&document, Os::Linux).map_err(Failure::Refused)?;
@@ -187,7 +172,9 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     ]}}"#,
     )?;
     let resources = resolved(&document, Os::Linux).map_err(Failure::Refused)?;
-    let change = |name: &str, scope, action| zirbana_service_manager::plan::Change { service: ServiceId::new(name.to_owned(), scope), action, upload: None, readiness: None };
+    let change = |name: &str, scope, action| {
+        zirbana_service_manager::plan::Plan::from(zirbana_service_manager::plan::Change { service: ServiceId::new(name.to_owned(), scope), action, upload: None, readiness: None })
+    };
     let member = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
     let member_ref = format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}");
     let member_image = PinnedImage::parse(&member_ref)?;
@@ -220,10 +207,10 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     let prefix = "zirbana.tools.local.";
     let exporter = resources.daemons.iter().find(|daemon| daemon.id.name().as_ref() == "exporter").ok_or(Failure::Missing("the exporter daemon"))?;
     let running = || ServiceStatus { process: ProcessState::Running { pid: core::num::NonZero::<u32>::MIN }, ..ServiceStatus::default() };
-    let (user, system) = (zirbana_service_manager::Scope::User, zirbana_service_manager::Scope::System);
+    let (user, system) = (zirbana_service_manager::supervision::Scope::User, zirbana_service_manager::supervision::Scope::System);
     let services = ServiceManager { manager: Manager::Systemd, ..manager(Machine::Local, home) };
     let observed = zirbana_service_manager::Observation {
-        files: services.files(&service(prefix, exporter, home, home))?.into_iter().map(|(path, file)| (path, file.bytes)).collect(),
+        files: services.files(&service(prefix, exporter, home, home))?,
         services: BTreeMap::from([
             (ServiceId::new(format!("{prefix}sync"), system), running()),
             (ServiceId::new(format!("{prefix}relay"), user), running()),
@@ -235,8 +222,18 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     let requested = resources.daemons.iter().map(|daemon| service(prefix, daemon, home, home)).collect::<Vec<_>>();
     let daemons = services.plan(prefix, &requested, &observed).map_err(Failure::Daemons)?;
     let install = vec![
-        Installation { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())) },
-        Installation { version: "2.1.0".to_owned(), differs: false, timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())) },
+        Installation {
+            version: "1.4.2".to_owned(),
+            scope: zirbana::daemon::Scope::User,
+            differs: true,
+            timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())),
+        },
+        Installation {
+            version: "2.1.0".to_owned(),
+            scope: zirbana::daemon::Scope::System,
+            differs: false,
+            timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())),
+        },
     ];
     let guest = zirbana_lima::Change::Edit { running: true, settings: serde_json::Map::from_iter([("param".to_owned(), json!({"release": "29.10.1"}))]) };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];

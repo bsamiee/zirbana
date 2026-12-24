@@ -143,7 +143,7 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
         let socket = session_home.path(Location::Socket { version: &version });
         let hold = async |label: &LeaseKey| {
             let mut session = Client::new(UnixStream::connect(&socket).await?);
-            session.hold(label).await.map_err(io::Error::other)?;
+            session.hold(label, None).await.map_err(io::Error::other)?;
             Ok::<_, io::Error>(session)
         };
         let (mut attach, label) = attach(engine, home.path()).await?;

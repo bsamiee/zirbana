@@ -189,7 +189,7 @@ fn storage(error: &StorageError) -> FailureClass {
 const fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
-        SshError::PrivateKey { .. } | SshError::Argument { .. } => FailureClass::Refused,
+        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }

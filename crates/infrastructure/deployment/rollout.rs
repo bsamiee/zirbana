@@ -28,7 +28,7 @@ use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
 use crate::journal::ReleaseSource;
 use crate::machines::bootstrap::install_local;
-use crate::machines::daemons::{manager, service_prefix};
+use crate::machines::daemons::manager;
 use crate::ownership::{CheckoutDocker, WorkloadLabel, checkout, labelled, session};
 use crate::plan::{Mode, Target, local, local_workloads};
 use crate::record::{Record, Replaced, assign_ports};
@@ -227,7 +227,7 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
         }
         let mut plan = Plan::local(document, &resources, &report, None)?;
         let Local { install, daemons, .. } = report;
-        install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;
+        install_local(host, install).await?;
         let services = async {
             match reached {
                 Some((docker, daemon)) => applied_services((&docker, &daemon), (document, host), (&resources.containers, &resources.instances), &services, Some(&mut plan), bound).await.map(drop),

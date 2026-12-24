@@ -105,7 +105,7 @@ impl Output {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Execution {
-    exit_code: Option<u8>,
+    exit_code: Option<u32>,
     signal: Option<i32>,
     stdout: Output,
     stderr: Output,

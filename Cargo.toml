@@ -44,7 +44,7 @@ zirbana-resources = { path = "crates/definition/resources", version = "=0.0.0" }
 zirbana-registry = { path = "crates/containers/registry", version = "=0.0.0", default-features = false }
 zirbana-ssh = { path = "crates/hosts/ssh", version = "=0.0.0" }
 zirbana-state = { path = "crates/infrastructure/state", version = "=0.0.0" }
-zirbana-service-manager = { path = "crates/hosts/service-manager", version = "=0.0.0" }
+zirbana-service-manager = { path = "crates/hosts/service-manager", version = "=0.0.0", default-features = false }
 zirbana-terminal = { path = "crates/hosts/terminal", version = "=0.0.0" }
 zirbana-valkey = { path = "crates/databases/valkey", version = "=0.0.0" }
 zirbana-mesh-networks = { path = "crates/networking/mesh-networks", version = "=0.0.0" }
@@ -236,8 +236,12 @@ tar = { version = "0.4.47", default-features = false }
 
 # --- [HOST]
 
+nix = { version = "0.31.4", default-features = false }
+rlimit = { version = "0.12.0", default-features = false }
 rustix = { version = "1.1.7", default-features = false, features = ["fs", "process", "std"] }
 sysctl = { version = "0.7.1", default-features = false }
+zbus = { version = "6.8.0", default-features = false, features = ["p2p", "tokio"] }
+zbus_systemd = { version = "0.26201.0", default-features = false }
 
 # --- [RANDOM]
 
@@ -277,6 +281,7 @@ async-trait = { version = "0.1.92", default-features = false }
 backon = { version = "1.7.1", default-features = false, features = ["std", "tokio-sleep"] }
 futures = { version = "0.3.34", default-features = false }
 tokio = { version = "1.55.0", default-features = false }
+tokio-io-timeout = { version = "1.2.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }
 
 # --- [SESSION]

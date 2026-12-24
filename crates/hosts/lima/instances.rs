@@ -126,6 +126,6 @@ impl Lima {
         let variables = [("LIMA_HOME", self.home.as_os_str()), ("PATH", &self.search)].map(|(name, value)| [OsStr::new(name), value].join(OsStr::new("=")));
         let command = iter::chain([OsString::from("env")], variables).chain([self.program.clone().into()]).chain(arguments.iter().map(OsString::from));
         let output = Machine::Local.run(command, input, Privilege::User).await?;
-        Ok(Machine::Local.require_success(output, || format!("{} {}", self.program.display(), arguments.first().copied().unwrap_or_default()))?.stdout)
+        Ok(Machine::Local.require_success(output, || format!("{} {}", self.program.display(), arguments.first().copied().unwrap_or_default()))?)
     }
 }

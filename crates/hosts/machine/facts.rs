@@ -1,13 +1,13 @@
-use core::error::Error;
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use oci_spec::image::{Arch, Os};
-use serde::{Deserialize, Serialize, Serializer};
-use serde_with::{DurationMicroSeconds, SerializeDisplay};
+use procfs_core::PressureRecord;
+use serde::{Serialize, Serializer};
+use serde_with::SerializeDisplay;
 use uuid::Uuid;
 
 use crate::errors::MachineError;
@@ -25,19 +25,19 @@ pub mod storage;
 #[derive(Debug, Clone)]
 pub struct Fact<T>(pub Result<T, Arc<MachineError>>);
 
+impl<T> Fact<T> {
+    fn and_then<U>(&self, read: impl FnOnce(&T) -> Result<U, MachineError>) -> Fact<U> { Fact(self.0.as_ref().map_err(Arc::clone).and_then(|value| read(value).map_err(Arc::new))) }
+}
+
 impl<T> From<Result<T, MachineError>> for Fact<T> {
     fn from(result: Result<T, MachineError>) -> Self { Self(result.map_err(Arc::new)) }
 }
 
 impl<T: Serialize> Serialize for Fact<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Unavailable {
-            error: String,
-        }
         match &self.0 {
             Ok(value) => value.serialize(serializer),
-            Err(error) => Unavailable { error: Report::new(error.as_ref()).to_string() }.serialize(serializer),
+            Err(error) => serializer.collect_map([("error", Report::new(error.as_ref()).to_string())]),
         }
     }
 }
@@ -52,25 +52,23 @@ pub struct Host {
     pub boot_id: Fact<Uuid>,
     pub cpus: Fact<NonZero<u32>>,
     pub memory: Fact<Memory>,
-    pub load: Fact<[f64; 3]>,
+    pub load: Fact<[f32; 3]>,
     pub pressure: BTreeMap<PressureResource, Fact<Pressure>>,
+    pub activity: Activity,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Distribution {
-    #[serde(rename(deserialize = "ID"))]
     pub id: Option<String>,
-    #[serde(rename(deserialize = "VERSION_ID"))]
     pub version: Option<String>,
-    #[serde(rename(deserialize = "PRETTY_NAME"))]
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Memory {
-    #[serde(rename(serialize = "totalBytes", deserialize = "MemTotal"))]
+    #[serde(rename = "totalBytes")]
     pub total: NonZero<u64>,
-    #[serde(rename(serialize = "availableBytes", deserialize = "MemAvailable"))]
+    #[serde(rename = "availableBytes")]
     pub available: Option<u64>,
 }
 
@@ -82,42 +80,59 @@ pub enum PressureResource {
     Io,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Pressure {
-    pub some: Stall,
+    pub some: PressureRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub full: Option<Stall>,
+    pub full: Option<PressureRecord>,
 }
 
-#[serde_with::serde_as]
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Stall {
-    pub avg10: f64,
-    pub avg60: f64,
-    pub avg300: f64,
-    #[serde_as(as = "DurationMicroSeconds")]
-    #[serde(rename(serialize = "totalMicroseconds"))]
-    pub total: Duration,
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Activity {
+    pub uptime_seconds: Fact<f64>,
+    pub cpu_seconds: Fact<BTreeMap<&'static str, f64>>,
+    pub disks: Fact<BTreeMap<String, DiskActivity>>,
+    pub interfaces: Fact<BTreeMap<String, InterfaceActivity>>,
+    pub filesystems: Fact<Vec<FilesystemUsage>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskActivity {
+    pub reads: Option<u64>,
+    pub read_bytes: u64,
+    pub writes: Option<u64>,
+    pub written_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterfaceActivity {
+    pub received_bytes: u64,
+    pub receive_errors: u64,
+    pub sent_bytes: u64,
+    pub send_errors: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemUsage {
+    pub device: String,
+    pub kind: String,
+    pub mount: PathBuf,
+    pub capacity_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
 }
 
 impl Host {
-    #[must_use]
-    pub fn local() -> Self {
-        let native = rustix::system::uname();
-        let [host, operating_system, kernel, machine] = [native.nodename(), native.sysname(), native.release(), native.machine()].map(|name| name.to_string_lossy());
-        let platform = platform([&operating_system, &kernel, &machine]);
-        cfg_select! {
-            target_os = "linux" => linux::local(&host, platform),
-            target_os = "macos" => macos::local(&host, platform),
-        }
-    }
-
-    #[cfg_attr(not(feature = "ssh"), expect(clippy::unused_async, reason = "The `ssh` feature awaits a connection here"))]
     pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
         match machine {
-            Machine::Local => Ok(Self::local()),
-            #[cfg(feature = "ssh")]
-            Machine::Ssh(_) => linux::remote(machine).await,
+            #[cfg(target_os = "macos")]
+            Machine::Local => Ok(macos::observe(machine)),
+            #[cfg(any(target_os = "linux", feature = "ssh"))]
+            _ => linux::observe(machine).await,
         }
     }
 }
@@ -138,19 +153,4 @@ pub fn architecture(machine: &str) -> Arch {
         arm if arm == "armbe" || (arm.starts_with("armv") && arm.ends_with('b')) => Arch::ARMbe,
         native => Arch::from(native),
     }
-}
-
-fn unreadable<E: Into<Box<dyn Error + Send + Sync>>>(host: &str, subject: &str) -> impl FnOnce(E) -> MachineError {
-    move |source| MachineError::Failed { host: host.to_owned(), operation: format!("read {subject}"), source: Some(source.into()) }
-}
-
-fn boot_id(host: &str, reading: Result<String, MachineError>) -> Fact<Uuid> {
-    reading
-        .and_then(|text| Uuid::parse_str(text.trim_ascii()).map_err(|source| MachineError::Malformed { host: host.to_owned(), subject: "boot identity".to_owned(), source: Some(Box::new(source)) }))
-        .into()
-}
-
-#[cfg(any(target_os = "linux", feature = "ssh"))]
-fn decode<T>(host: &str, subject: &str, text: Result<String, MachineError>, parse: impl FnOnce(&str) -> Option<T>) -> Fact<T> {
-    text.and_then(|text| parse(&text).ok_or_else(|| MachineError::Malformed { host: host.to_owned(), subject: subject.to_owned(), source: None })).into()
 }

@@ -26,7 +26,7 @@ use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::provider::{DnsZone, Store};
-use zirbana::reference::{Kind, LOCAL, Origin};
+use zirbana::reference::{Address, Kind, LOCAL, Origin, Segment};
 use zirbana_docker::containers::name_of;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::projects::Observation;
@@ -39,6 +39,7 @@ use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::Hosting;
 use zirbana_registry::{Client, PinnedImage};
 use zirbana_state::records::Fingerprint;
+
 use crate::DeploymentError;
 use crate::application::image::BuildInput;
 use crate::containers::{declared, expiry};
@@ -47,8 +48,6 @@ use crate::development::guest;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run, SYSTEM, processors};
 use crate::ingress::ContainerScope;
-use crate::inventory::{inputs, inventory};
-use zirbana::reference::{Address, Id, Kind, LOCAL, Origin, Segment};
 use crate::inventory::{Failure, inputs, inventory};
 use crate::machines::daemons::{find_programs, manager, refusals, resolve_programs, service, service_prefix};
 use crate::network::Topology;
@@ -301,7 +300,7 @@ pub(crate) async fn local_daemons(
     let scopes = resources.daemons.iter().map(|daemon| daemon.scope).chain(scheduled).collect::<BTreeSet<_>>();
     let wanted = resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
     let (installed, proposed) = tokio::join!(cleanup::installations(&host.home, &host.engine, scopes), async {
-        let observation = services.observe(&prefix, &wanted, bound).await?;
+        let observation = services.observe(&prefix, &wanted).await?;
         services.plan(&prefix, &wanted, &observation)
     });
     let installed = installed.map_or_else(Validated::Fail, Validated::Good);

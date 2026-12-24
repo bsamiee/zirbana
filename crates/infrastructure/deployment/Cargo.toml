@@ -99,7 +99,7 @@ zirbana-object-storage = { workspace = true, features = ["backblaze", "seaweedfs
 zirbana-valkey = { workspace = true, features = ["docker", "opentelemetry"] }
 zirbana-ssh.workspace = true
 zirbana-state.workspace = true
-zirbana-service-manager.workspace = true
+zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-terminal.workspace = true
 zirbana-accounts = { workspace = true, features = ["aws", "aws-pricing", "azure", "cloudflare", "digitalocean", "google", "google-compute", "hostinger", "incus"] }
 zirbana-mesh-networks = { workspace = true, features = ["netbird", "tailscale"] }

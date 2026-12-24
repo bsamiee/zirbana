@@ -529,7 +529,7 @@ pub(super) async fn provision(
     claim: &Claim,
 ) -> Result<Vec<(Name, DeploymentError)>, DeploymentError> {
     let accounts = Accounts::new(rollout.secrets, rollout.native);
-    let connections = Connections::new(rollout.project, rollout.environment, &accounts, rollout.secrets);
+    let connections = Connections::new(&rollout.host.home, rollout.project, rollout.environment, &accounts, rollout.secrets);
     let revision = claim.state().pending().map(|pending| pending.revision).ok_or_else(|| unsupported_environment(rollout, "machine allocation requires a recorded release identity"))?;
     let mut failures = Vec::new();
     let mut launches = Vec::new();

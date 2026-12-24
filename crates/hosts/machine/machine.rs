@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use crate::commands::Privilege;
+use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,8 +42,8 @@ impl Machine {
     pub async fn user(&self) -> Result<String, MachineError> {
         match self {
             Self::Local => {
-                let name = self.exec(["id", "-un"], &[], Privilege::User).await?;
-                str::from_utf8(&name).map(|text| text.trim_ascii().to_owned()).map_err(|source| self.malformed("login user", Some(Box::new(source))))
+                let name = String::from_utf8(self.exec(["id", "-un"], &[], Privilege::User).await?);
+                name.map(|name| name.trim_ascii().to_owned()).map_err(|source| self.malformed("login user", Some(source.into())))
             }
             #[cfg(feature = "ssh")]
             Self::Ssh(client) => Ok(client.user().to_owned()),
@@ -51,11 +51,10 @@ impl Machine {
     }
 
     pub async fn home(&self) -> Result<PathBuf, MachineError> {
-        let home = PathBuf::from(OsString::from_vec(self.exec(["sh", "-c", r#"printf '%s' "$HOME""#], &[], Privilege::User).await?));
+        let home = PathBuf::from(OsString::from_vec(self.exec(shell(r#"printf '%s' "$HOME""#, [""; 0]), &[], Privilege::User).await?));
         home.is_absolute().then_some(home).ok_or_else(|| self.malformed("absolute login home", None))
     }
 
-    #[cfg_attr(not(feature = "ssh"), expect(clippy::unused_async, reason = "The `ssh` feature awaits a connection here"))]
     pub async fn reconnect(&self) -> Result<Self, MachineError> {
         match self {
             Self::Local => Ok(Self::Local),
@@ -65,7 +64,6 @@ impl Machine {
     }
 
     #[must_use]
-    #[cfg_attr(not(feature = "ssh"), expect(clippy::missing_const_for_fn, reason = "The `ssh` feature reads a connection here"))]
     pub fn is_disconnected(&self) -> bool {
         match self {
             Self::Local => false,
@@ -74,7 +72,8 @@ impl Machine {
         }
     }
 
-    pub(crate) fn malformed(&self, subject: impl Into<String>, source: Option<Box<dyn core::error::Error + Send + Sync>>) -> MachineError {
+    #[must_use]
+    pub fn malformed(&self, subject: impl Into<String>, source: Option<Box<dyn core::error::Error + Send + Sync>>) -> MachineError {
         MachineError::Malformed { host: self.host().into_owned(), subject: subject.into(), source }
     }
 

@@ -25,7 +25,7 @@ use crate::development::sessions::held;
 use crate::host::Host;
 use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::install_local;
-use crate::machines::daemons::{manager, service_prefix};
+use crate::machines::daemons::manager;
 use crate::ownership::checkout;
 use crate::plan::{Mode, local_daemons, local_workloads};
 use crate::record::Record;
@@ -125,7 +125,7 @@ pub(crate) async fn started(
                 Some(input) => input.write(host, &document.apps).await?,
                 None => Vec::new(),
             };
-            Box::pin(install_local(host, install, &resources.daemons, &service_prefix(&project))).await?;
+            Box::pin(install_local(host, install)).await?;
             (files, Some(daemons))
         }
         None => (Vec::new(), None),

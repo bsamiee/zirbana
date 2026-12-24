@@ -61,8 +61,6 @@ printf '%s' "$output" | while IFS= read -r line || [ -n "$line" ]; do
     esac
     printf '%s\t%s\n' "$line" "$ids"
 done"#;
-        let host = machine.host();
-        let malformed = |subject: String| MachineError::Malformed { host: host.clone().into_owned(), subject, source: None };
         let offered = discovered.into_iter().flatten().filter_map(|device| device.id.as_deref()).filter(|name| name.starts_with("nvidia.com/gpu=")).collect::<BTreeSet<_>>();
         if offered.is_empty() {
             return Ok(Self::default());
@@ -70,9 +68,9 @@ done"#;
         let probes = machine.batch([SPECIFICATION, PROCESSES], [""; 0]);
         let (containers, probes) = future::join(inspected(docker, bound), probes).await;
         let (containers, [specification, processes]) = (containers?, probes?);
-        let gpus = specified(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?.stdout)?;
+        let gpus = specified(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?)?;
         let devices = distinct(&offered, &gpus);
-        (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: host.clone().into_owned() })?;
+        (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: machine.host().into_owned() })?;
         let named = |container: &ContainerInspectResponse| name_of(container).unwrap_or_default().to_owned();
         let owner = |container: &ContainerInspectResponse| workload(container).map_or_else(|| Holder::Container(named(container)), |name| Holder::Workload(name.to_owned()));
         let declared = containers
@@ -85,11 +83,11 @@ done"#;
                 requested.chain(mapped).map(|nodes| Ok((owner(container), nodes?)))
             })
             .collect::<Result<Vec<_>, DeviceError>>()?;
-        let listed = machine.require_success(processes, || "nvidia-smi --query-compute-apps".to_owned())?.stdout;
+        let listed = machine.require_success(processes, || "nvidia-smi --query-compute-apps".to_owned())?;
         let computing = String::from_utf8_lossy(&listed)
             .lines()
             .map(|line| {
-                let unknown = || malformed(format!("GPU compute process `{line}`"));
+                let unknown = || machine.malformed(format!("GPU compute process `{line}`"), None);
                 let (entry, ids) = line.rsplit_once('\t').ok_or_else(unknown)?;
                 let (uuid, process) = entry.split_once(", ").ok_or_else(unknown)?;
                 let holder = match ids.split_ascii_whitespace().find_map(|id| containers.get(id)) {

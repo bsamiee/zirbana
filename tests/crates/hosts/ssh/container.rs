@@ -14,7 +14,7 @@ use zirbana_ssh::{Client, ClientConfig, SshError};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const IMAGE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends dbus-user-session libpam-systemd openssh-server sudo systemd-sysv \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends libpam-systemd openssh-server sudo systemd-sysv \
     && useradd --create-home --shell /bin/bash trial && printf 'trial ALL=(ALL) NOPASSWD:ALL\\n' > /etc/sudoers.d/trial \
     && ln -s /dev/null /etc/systemd/system/systemd-sysctl.service
 STOPSIGNAL SIGRTMIN+3
@@ -43,7 +43,7 @@ impl Container {
         let login = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
         let host_key = PublicKey::from_openssh(&docker(&["exec", "--interactive", &name, "sh", "-c", ENROLL], &login.public_key().to_openssh()?)?)?;
         let port = docker(&["port", &name, "22/tcp"], "")?.rsplit(':').next().ok_or("docker published no port")?.parse()?;
-        let options = ClientConfig::new("127.0.0.1".into(), port, "trial".into(), Auth::Key(Arc::new(login)), HostKeyPolicy::Known(host_key.clone()));
+        let options = ClientConfig::new("127.0.0.1".into(), port, "trial".into(), Auth::Key(Arc::new(login)), HostKeyPolicy::Known(vec![host_key.clone()]));
         let container = Self { name, options: ClientConfig { timeout: Some(Duration::from_secs(10)), ..options }, host_key };
         let client = container.connect().await?;
         Ok((container, client))

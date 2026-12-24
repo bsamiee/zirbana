@@ -1,6 +1,6 @@
-use core::fmt;
 use core::net::SocketAddr;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum, PortBinding};
@@ -114,9 +114,9 @@ impl From<&ContainerInspectResponse> for ObservedContainer {
 
 pub(super) fn effects(local: &Local) -> Effects {
     let Local { guest, restarted, install, containers, services, deferred_services, daemons } = local;
-    let engine = |Installation { version, differs, timer }: &Installation| {
-        let copy = Effect::new(Resource::Engine, format_args!("{version} {}", timer.service.scope), if *differs { Action::Write } else { Action::Unchanged });
-        [copy, Effect::new(Resource::Timer, &timer.service.name, (&timer.action).into())]
+    let engine = |Installation { version, scope, differs, timer }: &Installation| {
+        let copy = Effect::new(Resource::Engine, format_args!("{version} {scope}"), if *differs { Action::Write } else { Action::Unchanged });
+        iter::chain([copy], timer.stages().flatten().map(|change| Effect::new(Resource::Timer, &change.service.name, (&change.action).into()))).collect::<Vec<_>>()
     };
     let reconcile = if *deferred_services { Action::Deferred } else { Action::Reconcile };
     Effects {

@@ -7,12 +7,11 @@ use std::path::{Path, PathBuf};
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
+use zirbana_machine::files::Entry;
 use zirbana_service_manager::plan::{Action, Change, Plan};
-use zirbana_service_manager::readiness::{Check, Readiness};
-use zirbana_service_manager::{
-    ActiveState, Attempts, Field, File, Limits, Manager, Observation, ProcessState, Restart, Schedule, ScheduledService, Scope, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus,
-    Signal, Start, Stop,
-};
+use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Start, Stop};
+use zirbana_service_manager::{ActiveState, Field, Manager, Observation, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_terminal::process::ExitStatus;
 
 use super::fixtures::{PREFIX, SYNC, home, service, services, sync};
 
@@ -30,9 +29,7 @@ fn changes(manager: Manager, wanted: &[Service], observed: &Observation) -> Resu
 
 fn stages(plan: &Plan) -> Vec<Vec<&Change>> { plan.stages().map(|stage| stage.sorted_by_key(|unit| &unit.service).collect_vec()).collect_vec() }
 
-fn bytes(files: &BTreeMap<PathBuf, File>) -> BTreeMap<PathBuf, Vec<u8>> { files.iter().map(|(path, file)| (path.clone(), file.bytes.clone())).collect() }
-
-fn held(paths: &[&str]) -> BTreeMap<PathBuf, Vec<u8>> { paths.iter().map(|path| (PathBuf::from(path), b"<held>".to_vec())).collect() }
+fn held(paths: &[&str]) -> BTreeMap<PathBuf, Entry> { paths.iter().map(|path| (PathBuf::from(path), Entry::File(b"<held>".to_vec()))).collect() }
 
 fn shown(process: ProcessState) -> ServiceStatus { ServiceStatus { process, ..ServiceStatus::default() } }
 
@@ -53,7 +50,7 @@ fn installed(manager: Manager, present: &[&Service]) -> Result<Observation, Serv
         Manager::Launchd => shown(RUNNING),
         Manager::Systemd => ServiceStatus { fragment: Some(native.unit_path(&stated.id, stated.start)), ..active(RUNNING, ActiveState::Active, true) },
     };
-    Ok(Observation { files: files.iter().flat_map(bytes).collect(), services: present.iter().map(|stated| (stated.id.clone(), status(stated))).collect(), ..Observation::default() })
+    Ok(Observation { files: files.into_iter().flatten().collect(), services: present.iter().map(|stated| (stated.id.clone(), status(stated))).collect(), ..Observation::default() })
 }
 
 #[track_caller]
@@ -80,24 +77,16 @@ fn assert_unsupported(manager: Manager, wanted: &[Service], observed: &Observati
 #[case::launchd_parent(Manager::Launchd, PREFIX, service("x", Scope::User, &["/opt/worker"]), service("x.api-2", Scope::System, &["/opt/api"]))]
 #[case::launchd_nested(Manager::Launchd, "example.x.", service("x.api-2", Scope::System, &["/opt/api"]), service("x", Scope::User, &["/opt/worker"]))]
 #[case::systemd_parent(
-    Manager::Systemd, PREFIX, service("x", Scope::User, &["/opt/worker"]), service("x.api-2", Scope::System, &["/opt/api"]),
-    "/home/dev/.config/systemd/user/default.target.wants/example.x.service"
+    Manager::Systemd, PREFIX, service("x", Scope::User, &["/opt/worker"]), service("x.api-2", Scope::System, &["/opt/api"])
 )]
 #[case::systemd_nested(
-    Manager::Systemd, "example.x.", service("x.api-2", Scope::System, &["/opt/api"]), service("x", Scope::User, &["/opt/worker"]),
-    "/etc/systemd/system/multi-user.target.wants/example.x.api-2.service"
+    Manager::Systemd, "example.x.", service("x.api-2", Scope::System, &["/opt/api"]), service("x", Scope::User, &["/opt/worker"])
 )]
-fn a_project_changes_its_own_service_beside_a_parent_or_nested_one(
-    #[case] manager: Manager,
-    #[case] prefix: &str,
-    #[case] own: Service,
-    #[case] other: Service,
-    #[case(opt)] link: Option<&str>,
-) -> Result<(), NEVec<ServiceError>> {
+fn a_project_changes_its_own_service_beside_a_parent_or_nested_one(#[case] manager: Manager, #[case] prefix: &str, #[case] own: Service, #[case] other: Service) -> Result<(), NEVec<ServiceError>> {
     let native = supervisor(manager);
     let files = native.files(&own)?;
     let (before, after) = (installed(manager, &[&other])?, installed(manager, &[&own, &other])?);
-    let retired = change(own.id.clone(), Action::Remove(files.keys().cloned().chain(link.map(PathBuf::from)).collect()));
+    let retired = change(own.id.clone(), Action::Remove(files.keys().cloned().collect()));
     let wanted = slice::from_ref(&own);
     assert_eq!(stages(&native.plan(prefix, wanted, &before)?), [[&change(own.id.clone(), Action::Start(files))]]);
     assert_eq!(stages(&native.plan(prefix, wanted, &after)?), [[&change(own.id.clone(), Action::Unchanged)]]);
@@ -114,7 +103,7 @@ fn a_project_changes_its_own_service_beside_a_parent_or_nested_one(
 )]
 #[case::manual_unit(
     Manager::Systemd, Service { start: Start::Manual, ..service("sync", Scope::System, &["/opt/sync"]) },
-    &["/etc/systemd/system/example.sync.service", "/var/lib/example/services/example.sync.env", "/etc/systemd/system/multi-user.target.wants/example.sync.service"],
+    &["/etc/systemd/system/example.sync.service", "/var/lib/example/services/example.sync.env"],
     _, active(ProcessState::NotLoaded, ActiveState::Inactive, false)
 )]
 fn withdrawal_finds_an_installation_before_its_first_start(
@@ -126,7 +115,7 @@ fn withdrawal_finds_an_installation_before_its_first_start(
 ) -> Result<(), NEVec<ServiceError>> {
     let files = supervisor(manager).files(&stated)?;
     let absent = Observation { offline: offline.into_iter().collect(), ..Observation::default() };
-    let present = Observation { files: bytes(&files), services: status.map(|state| (stated.id.clone(), state)).into_iter().collect(), offline: absent.offline.clone(), ..Observation::default() };
+    let present = Observation { files: files.clone(), services: status.map(|state| (stated.id.clone(), state)).into_iter().collect(), offline: absent.offline.clone(), ..Observation::default() };
     let wanted = slice::from_ref(&stated);
     assert_eq!(changes(manager, wanted, &absent)?, [change(stated.id.clone(), Action::Install(files))]);
     assert_eq!(changes(manager, wanted, &present)?, [change(stated.id.clone(), Action::Unchanged)]);
@@ -135,11 +124,11 @@ fn withdrawal_finds_an_installation_before_its_first_start(
 }
 
 #[rstest]
-#[case::launchd(Manager::Launchd, &[])]
-#[case::systemd(Manager::Systemd, &["/home/dev/.config/systemd/user/default.target.wants/example.sync.service"])]
-fn withdrawal_stops_a_loaded_service_even_after_its_files_disappear(#[case] manager: Manager, #[case] links: &[&str]) -> Result<(), NEVec<ServiceError>> {
+#[case::launchd(Manager::Launchd)]
+#[case::systemd(Manager::Systemd)]
+fn withdrawal_stops_a_loaded_service_even_after_its_files_disappear(#[case] manager: Manager) -> Result<(), NEVec<ServiceError>> {
     let observed = Observation { files: BTreeMap::new(), ..installed(manager, &[&sync()])? };
-    assert_eq!(changes(manager, &[], &observed)?, [removal("sync", Scope::User, links)]);
+    assert_eq!(changes(manager, &[], &observed)?, [removal("sync", Scope::User, &[])]);
     Ok(())
 }
 
@@ -168,7 +157,7 @@ fn a_request_reports_each_unowned_name_and_its_prefix(#[case] manager: Manager, 
 }
 
 #[rstest]
-#[case::units_and_variables_with_their_link(
+#[case::units_and_variables(
     Manager::Systemd,
     &[
         "/home/dev/.config/systemd/user/example.old.service",
@@ -177,7 +166,7 @@ fn a_request_reports_each_unowned_name_and_its_prefix(#[case] manager: Manager, 
         "/home/dev/.config/systemd/user/example.web.api.service",
         "/etc/systemd/system/example.old.env",
     ],
-    &["/home/dev/.config/systemd/user/example.old.service", "/home/dev/.example/services/example.old.env", "/home/dev/.config/systemd/user/default.target.wants/example.old.service"]
+    &["/home/dev/.config/systemd/user/example.old.service", "/home/dev/.example/services/example.old.env"]
 )]
 #[case::automatic_and_manual_property_lists(
     Manager::Launchd,
@@ -199,26 +188,34 @@ fn retirement_ignores_other_owners_and_foreign_files(#[case] manager: Manager, #
 }
 
 #[rstest]
-#[case::launchd(Manager::Launchd, "/Users/dev/Library/LaunchAgents/example.export.plist")]
-#[case::systemd(Manager::Systemd, "/home/dev/.config/systemd/user/example.export.timer")]
-fn a_timer_reserves_its_name_only_in_its_own_scope(#[case] manager: Manager, #[case] timer: PathBuf) -> Result<(), NEVec<ServiceError>> {
-    let scheduled = ScheduledService {
-        id: id("export", Scope::User),
-        schedule: Schedule::Interval(Duration::from_hours(1)),
-        program: "/opt/export".to_owned(),
-        arguments: Vec::new(),
-        environment: BTreeMap::from([("REGION".to_owned(), "west".to_owned())]),
-        working_directory: None,
-        background: true,
-    };
+#[case::launchd(Manager::Launchd, shown(ProcessState::Ended(ExitStatus::Exited(0))), &[])]
+#[case::systemd(Manager::Systemd, active(ProcessState::Ended(ExitStatus::Exited(0)), ActiveState::Active, true), &["/home/dev/.config/systemd/user/example.export.timer"])]
+fn a_timer_changes_in_its_own_scope_and_leaves_before_a_service_takes_its_name(#[case] manager: Manager, #[case] status: ServiceStatus, #[case] stray: &[&str]) -> Result<(), NEVec<ServiceError>> {
     let native = supervisor(manager);
-    let files = bytes(&native.schedule_files(&scheduled)?);
-    let observed = Observation { files, services: BTreeMap::from([(scheduled.id.clone(), shown(ProcessState::Exited { code: 0 }))]), ..Observation::default() };
-    let job = |scope| service("export", scope, &["/opt/daemon"]);
-    let system = job(Scope::System);
-    assert_eq!(changes(manager, &[job(Scope::User)], &observed)?, [change(scheduled.id, Action::Overridden(nev![timer]))]);
-    assert_eq!(changes(manager, slice::from_ref(&system), &observed)?, [change(system.id.clone(), Action::Start(native.files(&system)?))]);
-    assert_eq!(changes(manager, &[], &observed)?, []);
+    let environment = BTreeMap::from([("REGION".to_owned(), "west".to_owned())]);
+    let timer = Service { schedule: Some(Schedule::Interval(Duration::from_hours(1))), environment, background: true, ..service("export", Scope::User, &["/opt/export"]) };
+    let files = native.files(&timer)?;
+    let retired = change(timer.id.clone(), Action::Remove(files.keys().cloned().collect()));
+    let observed = Observation { files, services: BTreeMap::from([(timer.id.clone(), status)]), ..Observation::default() };
+    let [user, system] = [Scope::User, Scope::System].map(|scope| service("export", scope, &["/opt/daemon"]));
+    assert_eq!(changes(manager, slice::from_ref(&timer), &observed)?, [change(timer.id.clone(), Action::Unchanged)]);
+    assert_eq!(changes(manager, &[], &observed)?, slice::from_ref(&retired));
+    assert_eq!(changes(manager, slice::from_ref(&system), &observed)?, [retired, change(system.id.clone(), Action::Start(native.files(&system)?))]);
+    let replaced = native.files(&user)?;
+    let want = if stray.is_empty() { vec![change(user.id.clone(), Action::Restart(replaced))] } else { vec![removal("export", Scope::User, stray), change(user.id.clone(), Action::Start(replaced))] };
+    assert_eq!(changes(manager, &[user], &observed)?, want);
+    Ok(())
+}
+
+#[test]
+fn a_whole_name_claims_itself_and_no_longer_one() -> Result<(), NEVec<ServiceError>> {
+    let (own, longer) = (service("export", Scope::User, &["/opt/export"]), service("exporter", Scope::User, &["/opt/export"]));
+    let native = supervisor(Manager::Systemd);
+    let observed = installed(Manager::Systemd, &[&own, &longer])?;
+    let planned = |wanted: &[Service]| Ok::<_, NEVec<ServiceError>>(native.plan(&own.id.name, wanted, &observed)?.stages().flatten().cloned().collect_vec());
+    assert_eq!(planned(slice::from_ref(&own))?, [change(own.id.clone(), Action::Unchanged)]);
+    assert_eq!(planned(&[])?, [change(own.id.clone(), Action::Remove(native.files(&own)?.into_keys().collect()))]);
+    assert!(matches!(planned(slice::from_ref(&longer)).map_err(|refused| refused.first().to_string()), Err(message) if message.contains("example.exporter")));
     Ok(())
 }
 
@@ -227,7 +224,7 @@ fn a_timer_reserves_its_name_only_in_its_own_scope(#[case] manager: Manager, #[c
 #[test]
 fn an_offline_manager_preserves_a_mask_on_install_and_removal() -> Result<(), NEVec<ServiceError>> {
     let unit = PathBuf::from("/home/dev/.config/systemd/user/example.sync.service");
-    let observed = Observation { files: BTreeMap::from([(unit.clone(), Vec::new())]), offline: BTreeSet::from([Scope::User]), ..Observation::default() };
+    let observed = Observation { files: BTreeMap::from([(unit.clone(), Entry::Link(PathBuf::from("/dev/null")))]), offline: BTreeSet::from([Scope::User]), ..Observation::default() };
     let plan = |wanted: &[Service]| changes(Manager::Systemd, wanted, &observed);
     let blocked = change(sync().id, Action::Overridden(nev![unit]));
     assert_eq!((plan(&[sync()])?, plan(&[])?), (vec![blocked.clone()], vec![blocked]));
@@ -251,7 +248,7 @@ fn overrides_block_replacement_and_retirement_without_blocking_other_units() -> 
             (id("packaged", Scope::System), ServiceStatus { fragment: Some(packaged.clone()), ..shown(RUNNING) }),
             (scan.id.clone(), ServiceStatus { needs_reload: true, drop_ins: vec![global], ..shown(RUNNING) }),
         ]),
-        files: bytes(&files).into_iter().chain(held(&["/home/dev/.config/systemd/user/example.sync.service"])).collect(),
+        files: files.clone().into_iter().chain(held(&["/home/dev/.config/systemd/user/example.sync.service"])).collect(),
         offline: BTreeSet::from([Scope::User]),
         ..Observation::default()
     };
@@ -266,7 +263,7 @@ fn overrides_block_replacement_and_retirement_without_blocking_other_units() -> 
     let restart = change(scan.id.clone(), Action::Restart(files));
     assert_eq!(stages(&proposed), [[&mask, &vendor, &install, &restart, &operator]]);
     let retired = native.plan(PREFIX, &[scan], &observed)?;
-    let user = removal("sync", Scope::User, &["/home/dev/.config/systemd/user/example.sync.service", "/home/dev/.config/systemd/user/default.target.wants/example.sync.service"]);
+    let user = removal("sync", Scope::User, &["/home/dev/.config/systemd/user/example.sync.service"]);
     assert_eq!(stages(&retired), [vec![&mask, &vendor, &user, &operator], vec![&restart]]);
     Ok(())
 }
@@ -275,14 +272,12 @@ fn overrides_block_replacement_and_retirement_without_blocking_other_units() -> 
 
 #[rstest]
 #[case::unloaded_agent(Manager::Launchd, sync(), Action::Start, shown(ProcessState::NotLoaded))]
-#[case::signalled_agent_after_an_edit(
-    Manager::Launchd, sync(), Action::Restart, shown(ProcessState::Signalled { signal: const { NonZero::new(9).unwrap() } }), "/Users/dev/Library/LaunchAgents/example.sync.plist"
-)]
+#[case::signalled_agent_after_an_edit(Manager::Launchd, sync(), Action::Restart, shown(ProcessState::Ended(ExitStatus::Signalled(9))), "/Users/dev/Library/LaunchAgents/example.sync.plist")]
 #[case::manual_agent_after_an_edit(Manager::Launchd, manual(), Action::Install, _, "/Users/dev/.example/services/example.sync.plist")]
 #[case::edited_variables(Manager::Systemd, sync(), Action::Restart, shown(RUNNING), VARIABLES)]
-#[case::failed_unit(Manager::Systemd, sync(), Action::Start, active(ProcessState::Exited { code: 1 }, ActiveState::Failed, true))]
+#[case::failed_unit(Manager::Systemd, sync(), Action::Start, active(ProcessState::Ended(ExitStatus::Exited(1)), ActiveState::Failed, true))]
 #[case::finished_unit_without_restart(
-    Manager::Systemd, Service { restart: Restart::Never, ..sync() }, |_| Action::Unchanged, active(ProcessState::Exited { code: 0 }, ActiveState::Inactive, true)
+    Manager::Systemd, Service { restart: Restart::Never, ..sync() }, |_| Action::Unchanged, active(ProcessState::Ended(ExitStatus::Exited(0)), ActiveState::Inactive, true)
 )]
 #[case::running_but_disabled(Manager::Systemd, sync(), Action::Start, active(RUNNING, ActiveState::Active, false))]
 #[case::disabled_and_edited(Manager::Systemd, sync(), Action::Restart, active(RUNNING, ActiveState::Active, false), VARIABLES)]
@@ -291,13 +286,13 @@ fn overrides_block_replacement_and_retirement_without_blocking_other_units() -> 
 fn a_service_converges_from_its_files_and_running_state(
     #[case] manager: Manager,
     #[case] stated: Service,
-    #[case] want: fn(BTreeMap<PathBuf, File>) -> Action,
+    #[case] want: fn(BTreeMap<PathBuf, Entry>) -> Action,
     #[case(opt)] status: Option<ServiceStatus>,
     #[case(opt)] edited: Option<&str>,
 ) -> Result<(), NEVec<ServiceError>> {
     let files = supervisor(manager).files(&stated)?;
     let observed = Observation {
-        files: bytes(&files).into_iter().chain(held(edited.as_slice())).collect(),
+        files: files.clone().into_iter().chain(held(edited.as_slice())).collect(),
         services: status.map(|state| (stated.id.clone(), state)).into_iter().collect(),
         ..Observation::default()
     };
@@ -338,7 +333,7 @@ fn a_changed_or_missing_program_restarts_with_the_installed_copy_and_its_readine
     Manager::Systemd,
     service("sync", Scope::System, &["/opt/sync/sync"]),
     &["/home/dev/.config/systemd/user/example.sync.service", VARIABLES],
-    &["/home/dev/.config/systemd/user/example.sync.service", VARIABLES, "/home/dev/.config/systemd/user/default.target.wants/example.sync.service"],
+    &["/home/dev/.config/systemd/user/example.sync.service", VARIABLES],
     Action::Start
 )]
 #[case::turned_manual_while_running(
@@ -349,7 +344,7 @@ fn a_service_leaves_its_former_files_before_its_own_change(
     #[case] stated: Service,
     #[case] paths: &[&str],
     #[case] removed: &[&str],
-    #[case] action: fn(BTreeMap<PathBuf, File>) -> Action,
+    #[case] action: fn(BTreeMap<PathBuf, Entry>) -> Action,
 ) -> Result<(), NEVec<ServiceError>> {
     let native = supervisor(manager);
     let want = [removal("sync", Scope::User, removed), change(stated.id.clone(), action(native.files(&stated)?))];
@@ -370,7 +365,7 @@ fn retirement_precedes_start_and_each_dependency_precedes_its_dependents() -> Re
     let plan = native.plan(PREFIX, &wanted, &observed)?;
     let start = |stated: &Service| native.files(stated).map(|files| change(stated.id.clone(), Action::Start(files)));
     let [api, cache, db, web] = wanted;
-    let old = removal("old", Scope::User, &["/home/dev/.config/systemd/user/example.old.service", "/home/dev/.config/systemd/user/default.target.wants/example.old.service"]);
+    let old = removal("old", Scope::User, &["/home/dev/.config/systemd/user/example.old.service"]);
     assert_eq!(stages(&plan), [vec![&old], vec![&start(&db)?, &start(&web)?], vec![&start(&api)?], vec![&start(&cache)?]]);
     Ok(())
 }
@@ -379,7 +374,7 @@ fn retirement_precedes_start_and_each_dependency_precedes_its_dependents() -> Re
 
 #[test]
 fn the_user_manager_limit_allows_equality_and_leaves_system_units_unrestricted() {
-    let limited = |name, scope, files| Service { limits: Limits { open_files: NonZero::new(files), ..Limits::default() }, ..service(name, scope, &["/opt/run"]) };
+    let limited = |name, scope, files| Service { limits: Limits { files: NonZero::new(files), ..Limits::default() }, ..service(name, scope, &["/opt/run"]) };
     let wanted = [limited("net", Scope::User, 524_289), limited("sync", Scope::User, 600_000), limited("watch", Scope::User, 524_288), limited("log", Scope::System, 1_048_576)];
     let observed = Observation { open_file_limit: Some(524_288), ..Observation::default() };
     assert_unsupported(Manager::Systemd, &wanted, &observed, &[("example.net", Field::OpenFiles, "524289"), (SYNC, Field::OpenFiles, "600000")]);
@@ -389,7 +384,7 @@ fn the_user_manager_limit_allows_equality_and_leaves_system_units_unrestricted()
 fn launchd_reports_every_unsupported_setting_for_the_service() {
     let stated = Service {
         working_directory: Some(PathBuf::from("/Users/dev/Documents/sync")),
-        limits: Limits { memory: NonZero::new(1 << 20), cpus: NonZero::new(2), open_files: NonZero::new(4096) },
+        limits: Limits { memory: NonZero::new(1 << 20), cpus: NonZero::new(2), files: NonZero::new(4096) },
         after: BTreeSet::from(["example.net".to_owned()]),
         attempts: Attempts::Count(NonZero::<u32>::MIN),
         readiness: Some(Readiness::Notify { within: Duration::from_secs(1) }),

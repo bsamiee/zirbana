@@ -9,10 +9,10 @@ use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::{interval, timeout};
-use zirbana_ssh::commands::CommandOutput;
 use zirbana_ssh::host_keys::HostKeyPolicy;
 use zirbana_ssh::{Client, ClientConfig, SshError};
 use zirbana_ssh_tests::Container;
+use zirbana_terminal::process::{CommandError, CommandOutput, ExitStatus};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -25,8 +25,8 @@ async fn a_client_reconnects_to_the_host_it_knows_and_refuses_another() -> Resul
     connected.disconnect().await?;
     let reconnected = connected.reconnect().await?;
     assert_eq!(reconnected.exec(["id", "-un"], tokio::io::empty()).await?, b"trial\n");
-    let refused = Client::open(ClientConfig { host_keys: HostKeyPolicy::Known(wrong.clone()), ..container.options.clone() }).await;
-    assert_matches!(refused, Err(SshError::HostKey { expected, presented, .. }) if *expected == wrong.fingerprint(HashAlg::Sha256) && *presented == container.host_key.fingerprint(HashAlg::Sha256));
+    let refused = Client::open(ClientConfig { host_keys: HostKeyPolicy::Known(vec![wrong.clone()]), ..container.options.clone() }).await;
+    assert_matches!(refused, Err(SshError::HostKey { expected, presented, .. }) if *expected == [wrong.fingerprint(HashAlg::Sha256)] && *presented == container.host_key.fingerprint(HashAlg::Sha256));
     let learned = Client::open(ClientConfig { host_keys: HostKeyPolicy::AcceptNew, ..container.options.clone() }).await?;
     assert_eq!(learned.host_key().key_data(), container.host_key.key_data());
     Ok(())
@@ -39,11 +39,11 @@ async fn ssh_keeps_argv_binary_input_and_both_output_streams_after_eof() -> Resu
     let argument = "one word with 'quotes', \\ and $HOME";
     let script = r#"printf '%s\n' "$#" "$@" && cat && printf '%s' ': after EOF' || exit 72; printf '%s\n' 'remote diagnostic' >&2; exit 7"#;
     let command = ["sh", "-c", script, "sh", argument, ""];
-    let expected = CommandOutput { stdout: [b"2\n", argument.as_bytes(), b"\n\n", input, b": after EOF"].concat(), stderr: b"remote diagnostic\n".to_vec(), status: 7 };
+    let expected = CommandOutput { stdout: [b"2\n", argument.as_bytes(), b"\n\n", input, b": after EOF"].concat(), stderr: b"remote diagnostic\n".to_vec(), status: ExitStatus::Exited(7) };
 
     let (run, checked) = timeout(DEADLINE, async { tokio::join!(machine.run(command, &input[..]), machine.exec(command, &input[..])) }).await?;
     assert_eq!(run?, expected);
-    assert_matches!(checked, Err(SshError::Exited { host, status: 7, stderr, .. }) if host == machine.host() && stderr == "remote diagnostic\n");
+    assert_matches!(checked, Err(SshError::Command { host, source: CommandError { status: ExitStatus::Exited(7), stderr, .. } }) if host == machine.host() && stderr == "remote diagnostic\n");
     Ok(())
 }
 

@@ -13,7 +13,8 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, LOCAL};
 use zirbana_machine::Machine;
-use zirbana_service_manager::{Control, Manager, ProcessState, Scope, ServiceId, ServiceManager, ServiceStatus, Start};
+use zirbana_service_manager::supervision::{Scope, Start};
+use zirbana_service_manager::{Control, Manager, ProcessState, ServiceId, ServiceManager, ServiceStatus};
 
 use super::{Effect, Reply, Request, defined};
 use crate::accounts::{Accounts, Secrets};
@@ -169,7 +170,7 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         let (held, native) = if deployment.machines == named.machines { inputs } else { inventory::access_inputs(document, &deployment, host).await };
         let accounts = Accounts::new(&held.names, native);
         let ownership = project(&document.backend, named.id.name());
-        let connections = Connections::new(&ownership, &deployment, &accounts, &held.names);
+        let connections = Connections::new(&host.home, &ownership, &deployment, &accounts, &held.names);
         let name = format!("{}{}", service_prefix(&ownership), self.name.name());
         let reached = stream::iter(targets.iter().copied())
             .map(async |machine| {
@@ -243,7 +244,7 @@ impl Installation {
     async fn answer(self, action: DaemonAction) -> Result<DaemonInstance, DeploymentError> {
         let Self { machine, manager, id, unit } = self;
         let act = async {
-            let status = manager.status(id.scope, &id.name).await?;
+            let status = manager.status(id.scope, &id.name).await?.unwrap_or_default();
             if let (false, Some(loaded)) = (status.masked, &status.fragment)
                 && loaded != &unit
             {
@@ -281,14 +282,13 @@ impl Display for DaemonReport<'_> {
             };
         }
         self.instances.iter().try_for_each(|instance| {
-            let DaemonInstance { machine, scope, supervisor, unit, status } = instance;
+            let DaemonInstance { machine, scope, supervisor, unit, status: observed } = instance;
             write!(out, "  {} · {scope} · {supervisor} · {} · ", machine_name(machine.as_ref()), unit.display())?;
-            let Some(native) = status else { return writeln!(out, "restart accepted") };
+            let Some(native) = observed else { return writeln!(out, "restart accepted") };
             match native.process {
                 ProcessState::NotLoaded => write!(out, "no running process"),
                 ProcessState::Running { pid } => write!(out, "running with PID {pid}"),
-                ProcessState::Exited { code } => write!(out, "exited with code {code}"),
-                ProcessState::Signalled { signal } => write!(out, "terminated by signal {signal}"),
+                ProcessState::Ended(status) => write!(out, "{status}"),
             }?;
             if let Some(active) = native.active {
                 write!(out, " · {active}")?;

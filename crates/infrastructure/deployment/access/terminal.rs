@@ -96,5 +96,5 @@ pub(super) async fn attached(
         )
         .await?;
     let status = docker.exit_status(&id).await?;
-    u8::try_from(status).map(ExitStatus::Exited).map_err(|_| DockerError::Missing { subject: id }.into())
+    u32::try_from(status).map(ExitStatus::Exited).map_err(|_| DockerError::Missing { subject: id }.into())
 }

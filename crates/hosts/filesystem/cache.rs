@@ -1,13 +1,12 @@
 use std::fs::FileType;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use tokio::task;
 
 use crate::locks::{Access, Lock};
-use crate::replacement;
+use crate::{blocking, existing, replacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -28,23 +27,20 @@ impl Cache {
 
     pub async fn get_or_insert<E: From<io::Error>>(&self, key: &str, produce: impl AsyncFnOnce() -> Result<Vec<u8>, E>) -> Result<Vec<u8>, E> {
         let stored = self.folder.join(key);
-        match fs_err::tokio::read(&stored).await {
-            Err(absent) if absent.kind() == ErrorKind::NotFound => (),
-            read => return Ok(read?),
+        let read = async || existing(fs_err::tokio::read(&stored).await);
+        if let Some(held) = read().await? {
+            return Ok(held);
         }
-        let lock = self.folder.with_added_extension("locks").join(key);
-        let writing = Lock::acquire_async(lock, Access::Exclusive).await?;
-        match fs_err::tokio::read(&stored).await {
-            Err(absent) if absent.kind() == ErrorKind::NotFound => {
-                let produced = produce().await?;
-                let written = task::spawn_blocking(move || {
-                    let _writing = writing;
-                    replacement::replace(&stored, 0o644, produced.as_slice()).map(|()| produced)
-                });
-                Ok(written.await.map_err(io::Error::from)??)
-            }
-            read => Ok(read?),
+        let writing = Lock::acquire_async(self.folder.with_added_extension("locks").join(key), Access::Exclusive).await?;
+        if let Some(held) = read().await? {
+            return Ok(held);
         }
+        let produced = produce().await?;
+        let replacing = blocking(move || {
+            let _writing = writing;
+            replacement::replace(&stored, 0o644, produced.as_slice()).map(|()| produced)
+        });
+        Ok(replacing.await?)
     }
 
     pub async fn prune(&self, oldest: Timestamp) -> io::Result<usize> {
@@ -57,34 +53,22 @@ impl Cache {
 
 pub async fn prune<E>(folder: PathBuf, oldest: Timestamp, classify: impl Fn(&Path, FileType) -> Result<Option<Entry>, E> + Send + 'static) -> io::Result<(usize, Vec<E>)>
 where E: From<io::Error> + Send + 'static {
-    task::spawn_blocking(move || {
-        let listed = match fs_err::read_dir(&folder) {
-            Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok((0, Vec::new())),
-            listed => listed?.collect::<io::Result<Vec<_>>>()?,
-        };
-        let remove = |path: &Path, kind: FileType, orphaned: bool| -> io::Result<bool> {
-            let expired = orphaned || Timestamp::try_from(fs_err::symlink_metadata(path)?.modified()?).map_err(io::Error::other)? < oldest;
-            match (expired, kind.is_dir()) {
-                (false, _) => Ok(false),
-                (true, true) => fs_err::remove_dir_all(path).map(|()| true),
-                (true, false) => fs_err::remove_file(path).map(|()| true),
-            }
-        };
-        let judge = |entry: &fs_err::DirEntry| -> Result<bool, E> {
+    blocking(move || {
+        let Some(listed) = existing(fs_err::read_dir(&folder))? else { return Ok((0, Vec::new())) };
+        let remove = |entry: &fs_err::DirEntry| -> Result<bool, E> {
             let (path, kind) = (entry.path(), entry.file_type()?);
-            let outcome = match classify(&path, kind)? {
-                None => Ok(false),
-                Some(Entry::Orphaned) => remove(&path, kind, true),
-                Some(Entry::Aging) => remove(&path, kind, false),
+            let expired = match classify(&path, kind)? {
+                None => false,
+                Some(Entry::Orphaned) => true,
+                Some(Entry::Aging) => match existing(fs_err::symlink_metadata(&path))? {
+                    Some(held) => Timestamp::try_from(held.modified()?).map_err(io::Error::other)? < oldest,
+                    None => false,
+                },
             };
-            match outcome {
-                Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(false),
-                removed => Ok(removed?),
-            }
+            Ok(expired && existing(if kind.is_dir() { fs_err::remove_dir_all(&path) } else { fs_err::remove_file(&path) })?.is_some())
         };
-        let (removed, failed): (Vec<_>, Vec<_>) = listed.iter().map(judge).partition_result();
+        let (removed, failed): (Vec<_>, Vec<_>) = listed.collect::<io::Result<Vec<_>>>()?.iter().map(remove).partition_result();
         Ok((removed.into_iter().filter(|&gone| gone).count(), failed))
     })
     .await
-    .map_err(io::Error::from)?
 }
