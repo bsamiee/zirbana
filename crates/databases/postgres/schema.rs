@@ -102,6 +102,14 @@ impl Catalog {
     }
 }
 
+#[cfg(not(feature = "docker"))]
+impl Server<'_> {
+    #[expect(clippy::unused_self, reason = "The server's container supplies it with `docker`")]
+    fn declared(&self, (database, _): (&str, &str), _: &[(PathBuf, Vec<u8>)]) -> core::future::Ready<Result<Catalog, PostgresError>> {
+        core::future::ready(Err(PostgresError::refused(format_args!("database `{database}`"), "can compare its declared schema with the `docker` feature alone")))
+    }
+}
+
 impl Server<'_> {
     async fn schema_changes(&self, database: &str, desired: &Catalog, allowed: &BTreeSet<HazardKind>) -> Result<Changes, PostgresError> {
         let live = self.endpoints.with_session(database, async |connection| Ok(Catalog::read(connection, self.reserved_schemas, None).await?));

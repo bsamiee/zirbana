@@ -57,8 +57,13 @@ pub(crate) enum Either<A, B> {
 
 pub fn read<'de, T>(bytes: &'de [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'de> {
+    let lexical = || serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)).map(|Lexical| ());
+    let named = |failure: serde_path_to_error::Error<serde_json::Error>| match lexical() {
+        Ok(()) if failure.inner().is_syntax() => serde_path_to_error::Error::new(failure.path().clone(), Error::custom("expected one kind: a word, or an object with one key")),
+        _ => failure,
+    };
     let mut json = serde_json::Deserializer::from_slice(bytes);
-    let value = serde_path_to_error::deserialize(&mut json)?;
+    let value = serde_path_to_error::deserialize(&mut json).map_err(named)?;
     json.end().map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source))?;
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)).map(|Lexical| value)
+    lexical().map(|()| value)
 }

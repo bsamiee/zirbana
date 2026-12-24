@@ -95,6 +95,7 @@ impl SettingsFile<'_> {
     }
 }
 
+#[cfg(feature = "docker")]
 #[must_use]
 pub(crate) fn memory_settings(bytes: u64) -> [(&'static str, String); 3] {
     let kibibytes = bytes >> 10;
