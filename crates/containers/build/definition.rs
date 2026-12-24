@@ -152,8 +152,12 @@ fn assemble(stage: impl IntoIterator<Item = String>, runtime: &str, last: String
 }
 
 fn gather<'path>(paths: impl IntoIterator<Item = &'path String>) -> Option<String> {
-    let paths = paths.into_iter().map(|path| if path.is_empty() { "." } else { path }).collect::<Vec<_>>();
-    (!paths.is_empty()).then(|| format!("COPY --parents --from=src {}", exec_form(paths.into_iter().chain(["/repo/"]))))
+    let paths = paths.into_iter().map(String::as_str).collect::<Vec<_>>();
+    match paths.as_slice() {
+        [] => None,
+        whole if whole.contains(&"") => Some(copy("src", "", &in_repository(""))),
+        paths => Some(format!("COPY --parents --from=src {}", exec_form(paths.iter().copied().chain(["/repo/"])))),
+    }
 }
 
 pub(crate) fn packaged(from: &str) -> String { format!("WORKDIR /app\n{}", copy("build", from, ".")) }

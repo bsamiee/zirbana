@@ -2,7 +2,7 @@
 
 BuildKit turns application source into OCI images. File bundles and prebuilt images follow the same release contract. Definitions supply build and packaging choices.
 
-[Build package](../../crates/containers/build/README.md) operations capture a working tree, build each platform on a BuildKit that runs it and publish one index by digest with its provenance. [Registry package](../../crates/containers/registry/README.md) operations copy, join and serve images. Deployment builds on a target machine and copies the image to its peers. Publishing to a declared registry, builds in saved plans, package managers other than pnpm and uv, app LLB generation and hosted builders belong to the target contract below.
+[Build package](../../crates/containers/build/README.md) operations capture a working tree, build each platform on a BuildKit that runs it and publish one index by digest with its provenance and capture. [Registry package](../../crates/containers/registry/README.md) operations copy, join, attach and serve images. Deployment builds on a target machine and copies the image to its peers. Publishing to a declared registry, builds in saved plans, package managers other than pnpm and uv, app LLB generation and hosted builders belong to the target contract below.
 
 ## [01]-[SOURCES]
 
@@ -23,7 +23,7 @@ Sources can supply build arguments, package output, public build variables and c
 
 Capture the working tree once and keep its identity through plan and build. Tracked files contribute their working bytes and mode. Untracked files follow ignore rules. Submodule checkouts and resolved LFS contents contribute their bytes. Unmerged paths stop a capture. A capture leaves the source branch, index and checkout available to the user.
 
-Captures hold one Git tree rooted at the project and an image definition. The definition states the tree, build steps, base images, embedded values, secret names, labels and target platforms. Its digest names the build in a registry. Equal inputs give one digest in every checkout, whichever commit or parent folder holds them. A capture packs into an OCI layout, which another runner fetches and builds without the checkout.
+Captures hold one Git tree rooted at the project and an image definition. The definition states the tree, build steps, base images, embedded values, secret names, labels and target platforms. Its digest names the build in a registry. Equal inputs give one digest in every checkout, whichever commit or parent folder holds them. A registry stores the capture as an OCI artifact that refers to the image built from it. A runner that holds either one can fetch the capture and build it without the checkout.
 
 - Scope the capture to the application's inputs, including workspace manifests, inherited configuration and local dependencies
 - Resolve npm, pnpm, Yarn, Bun and Python lockfiles, MSBuild imports and Cargo workspace paths under their ecosystem's own rules
@@ -36,7 +36,7 @@ BuildKit receives the operation graph and platform, with files and ephemeral cre
 
 Builders must offer each required platform, unless the build compiles for it from another one or copies files alone. A platform with no builder is reported before the others stop. Local and SSH Docker Engine and self-hosted BuildKit are available. Depot, AWS CodeBuild and Google Cloud Build are candidates. Plans record the builder per platform. Builder and release target are independent choices.
 
-Each platform is pushed under the digest of its own definition, then joined into the index of the whole capture. A repeated or interrupted build continues from the platforms the registry holds. Separate runners can each build the platform they run, and any of them can join the results.
+Each platform is pushed under the digest of the capture and its own name, then joined into one index. The tag of the digest names the capture until then and the index afterwards. A repeated or interrupted build continues from the platforms the registry holds. Separate runners can each build the platform they run, and any of them can join the results.
 
 | [INDEX] | [CACHE]               | [OWNERSHIP]                                 |
 | :-----: | :-------------------- | :------------------------------------------ |

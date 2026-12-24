@@ -122,11 +122,10 @@ impl Builder {
         let (session, platform, tree) = (identifier(), definition.platforms.iter().map(platforms::display).join(","), definition.tree.to_string());
         let pushed = matches!(build.destination, Destination::Registry(_));
         let exporter = [("name", name), ("oci-mediatypes", "true"), ("rewrite-timestamp", "true"), ("unpack", "false"), ("push", flag(pushed)), ("store", flag(!pushed))];
-        let frontend =
-            [("build-arg:SOURCE_DATE_EPOCH", "0"), ("context:build-input", "input:build-input"), ("platform", &platform)].into_iter().chain(pushed.then_some(("attest:provenance", "mode=max")));
-        let stated = [("build-arg", &definition.arguments), ("label", &definition.labels)]
-            .into_iter()
-            .flat_map(|(kind, stated)| stated.iter().map(move |(key, value)| (format!("{kind}:{key}"), value.clone())));
+        let named = [("build-arg", &definition.arguments), ("label", &definition.labels)];
+        let named = named.into_iter().flat_map(|(kind, stated)| stated.iter().map(move |(key, value)| (format!("{kind}:{key}"), value.clone())));
+        let frontend = [(format!("context:{CONTEXT}"), format!("input:{CONTEXT}")), ("build-arg:SOURCE_DATE_EPOCH".to_owned(), "0".to_owned()), ("platform".to_owned(), platform.clone())];
+        let provenance = pushed.then(|| ("attest:provenance".to_owned(), "mode=max".to_owned()));
         let cache = build.cache.map(|cache| platform_tag(cache, cache.tag().unwrap_or("cache"), &platform).to_string());
         let cache = cache.as_deref().map(|located| {
             let entry = |options: &[(&'static str, &str)]| vec![CacheOptionsEntry { r#type: "registry".to_owned(), attrs: pairs(options.iter().copied().chain([("ref", located)])) }];
@@ -138,7 +137,7 @@ impl Builder {
         let request = SolveRequest {
             session: session.clone(),
             frontend: "dockerfile.v0".to_owned(),
-            frontend_attrs: pairs::<HashMap<_, _>>(frontend).into_iter().chain(stated).collect(),
+            frontend_attrs: frontend.into_iter().chain(provenance).chain(named).collect(),
             frontend_inputs: HashMap::from([("dockerfile".to_owned(), input(dockerfile)), (CONTEXT.to_owned(), input(context))]),
             exporters: vec![Exporter { r#type: if pushed { "image" } else { "moby" }.to_owned(), attrs: pairs(exporter) }],
             cache,
