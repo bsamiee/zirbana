@@ -2,7 +2,7 @@
 
 import asyncio
 from asyncio.subprocess import PIPE, Process
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -82,22 +82,6 @@ class Job:
     payload: object = field(repr=False)
 
 
-@dataclass(slots=True)
-class _Running:
-    job: Job
-    task: asyncio.Task[bool]
-    retry: bool = False
-
-    def cancel(self, reason: str) -> None:
-        if not self.retry:
-            self.retry = True
-            self.task.cancel(reason)
-
-    def completion(self) -> dict[str, object]:
-        completed = not self.retry and not self.task.cancelled() and self.task.result()
-        return {"complete": {"id": self.job.id, "delivery": self.job.delivery, "outcome": "completed" if completed else {"retry": {"delay": None}}}}
-
-
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
 
@@ -122,102 +106,81 @@ async def send[Row](
         return await anext(cursor)
 
 
-async def _write(pipe: asyncio.StreamWriter, message: Mapping[str, object]) -> None:
-    with suppress(BrokenPipeError, ConnectionResetError):
-        pipe.write(json.dumps(message, allow_nan=False).encode("utf-8") + b"\n")
-        await pipe.drain()
-
-
-async def _frames(pipe: asyncio.StreamReader) -> AsyncIterator[bytearray]:
-    pending = bytearray()
+async def _events(pipe: asyncio.StreamReader) -> AsyncIterator[object]:
+    pending = b""
     while block := await pipe.read(64 * 1024):
-        *lines, tail = block.split(b"\n")
+        *lines, pending = (pending + block).split(b"\n")
         for line in lines:
-            pending.extend(line)
-            yield pending
-            pending = bytearray()
-        pending.extend(tail)
+            yield json.loads(line)
     if pending:
         raise RuntimeError("The queue worker ended during a delivery message")
-
-
-async def _handle(job: Job, handler: Callable[[Job], Awaitable[None]]) -> bool:
-    try:
-        await handler(job)
-    except Exception:
-        logging.getLogger(__name__).exception("Job %s attempt %s failed", job.id, job.attempt)
-        return False
-    return True
 
 
 def _duration(value: timedelta) -> str:
     return f"{value // timedelta(microseconds=1)}us"
 
 
-async def _drive(
-    child: Process,
-    handler: Callable[[Job], Awaitable[None]],
-    options: Mapping[str, object],
-    stops: tuple[asyncio.Event, ...],
-    /,
-) -> bool | None:
+async def _exchange(child: Process, handler: Callable[[Job], Awaitable[None]], options: Mapping[str, object], stopping: Awaitable[object]) -> bool:
     writer, reader = child.stdin, child.stdout
-    requested = {asyncio.create_task(stop.wait()) for stop in stops}
-    stopping = requested
-    following = None
-    running: _Running | None = None
-    acknowledged = None
+    if writer is None or reader is None:
+        raise RuntimeError("The queue worker has no pipes")
+    running: dict[str, asyncio.Task[None]] = {}
+
+    def write(message: object) -> None:
+        writer.write(json.dumps(message, allow_nan=False).encode("utf-8") + b"\n")
+
+    async def attempt(job: Job) -> None:
+        completed = False
+        with suppress(asyncio.CancelledError):
+            try:
+                await handler(job)
+                completed = True
+            except Exception:
+                logging.getLogger(__name__).exception("Job %s attempt %s failed", job.id, job.attempt)
+        task = asyncio.current_task()
+        outcome = "completed" if completed and not (task and task.cancelling()) else {"retry": {"delay": None}}
+        write({"complete": {"id": job.id, "delivery": job.delivery, "outcome": outcome}})
+
+    async def drain() -> None:
+        await stopping
+        write("shutdown")
+
+    def cancel(tasks: Iterable[asyncio.Task[None]], reason: str) -> None:
+        for task in tasks:
+            if not task.cancelling():
+                task.cancel(reason)
+
+    draining = asyncio.create_task(drain())
+    acknowledged = False
     try:
-        if writer is None or reader is None:
-            raise RuntimeError("The queue worker has no pipes")
-        if any(stop.is_set() for stop in stops):
-            return None
-        messages = _frames(reader)
-        following = asyncio.ensure_future(anext(messages, None))
-        await _write(writer, options)
-        while True:
-            tasks = tuple(filter(None, (following, running.task if running else None, *stopping)))
-            ready, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if following in ready:
-                frame = following.result()
-                if frame is None:
-                    acknowledged = False
+        write(options)
+        async for event in _events(reader):
+            match event:
+                case "shutdown":
+                    acknowledged = True
                     break
-                match json.loads(frame):
-                    case "shutdown":
-                        acknowledged = True
-                        break
-                    case {"work": delivered} if running is None:
-                        job = Job(**delivered)
-                        running = _Running(job, asyncio.create_task(_handle(job, handler)))
-                    case {"cancel": {"id": identifier, "delivery": delivery, "reason": str(reason)}}:
-                        if running is not None and (identifier, delivery) == (running.job.id, running.job.delivery):
-                            running.cancel(reason)
-                    case _:
-                        raise RuntimeError("The queue worker sent an unexpected delivery message")
-                following = asyncio.ensure_future(anext(messages, None))
-            if stopping.intersection(ready):
-                stopping = set()
-                await _write(writer, {"shutdown": {}})
-            if running is not None and running.task in ready:
-                await _write(writer, running.completion())
-                running = None
+                case {"work": delivered}:
+                    job = Job(**delivered)
+                    running[job.delivery] = asyncio.create_task(attempt(job))
+                    running[job.delivery].add_done_callback(lambda _, delivery=job.delivery: running.pop(delivery, None))
+                    await asyncio.sleep(0)
+                case {"cancel": {"delivery": delivery, "reason": str(reason)}}:
+                    cancel(filter(None, (running.get(delivery),)), reason)
+                case _:
+                    raise RuntimeError("The queue worker sent an unexpected delivery message")
         return acknowledged
+    except BaseException:
+        with suppress(ProcessLookupError):
+            child.kill()
+        raise
     finally:
-        if acknowledged is None:
-            with suppress(ProcessLookupError):
-                child.kill()
-        pending = (*requested, following) if following is not None else tuple(requested)
-        for task in pending:
-            task.cancel()
-        if running is not None:
-            running.cancel("shutdown" if acknowledged is True else "worker disconnected")
-        await asyncio.gather(*pending, return_exceptions=True)
+        draining.cancel()
+        tasks = tuple(running.values())
+        cancel(tasks, "shutdown" if acknowledged else "worker disconnected")
         try:
             await child.communicate()
         finally:
-            if running is not None:
-                await asyncio.gather(running.task, return_exceptions=True)
+            await asyncio.gather(draining, *tasks, return_exceptions=True)
 
 
 async def work(
@@ -227,45 +190,48 @@ async def work(
     *,
     engine: Engine | None = None,
     shutdown: asyncio.Event | None = None,
+    slots: int = 1,
     handler_timeout: timedelta | None = None,
     retry: Retry | None = None,
     version: str | None = None,
 ) -> None:
-    """Drain on shutdown or cancellation. Cancelling again stops the engine and waits for handler cleanup."""
+    """Run up to `slots` handlers at once. Drain on shutdown or cancellation. Cancelling again stops the engine and waits for handler cleanup."""
     if shutdown is not None and shutdown.is_set():
         return
     if queue.store != "postgres" or queue.role not in {"receiver", "private"}:
         raise ValueError(f"Queue {queue.name} needs PostgreSQL receiver access")
     executable = Engine() if engine is None else engine
     cancellation = asyncio.Event()
-    stops = (cancellation,) if shutdown is None else (cancellation, shutdown)
     options = {
         "source": {"queue": {"url": queue.url, "pool_url": queue.pool_url, "name": queue.name}},
+        "slots": slots,
         "worker": {
             "timeout": _duration(handler_timeout) if handler_timeout is not None else None,
             "retry": {key: _duration(value) if isinstance(value, timedelta) else value for key, value in (retry or {}).items()},
             "version": version,
         },
     }
-
     child: Process | None = None
     forced = False
 
+    async def stopping() -> None:
+        stops = [asyncio.create_task(stop.wait()) for stop in (cancellation, shutdown) if stop is not None]
+        try:
+            await asyncio.wait(stops, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for stop in stops:
+                stop.cancel()
+
     async def run() -> None:
         nonlocal child
-        if any(stop.is_set() for stop in stops):
+        if cancellation.is_set():
             return
         child = await executable.start_async("internal", "work", stdin=PIPE, stdout=PIPE)
-        acknowledged = await _drive(child, handler, options, stops)
-        match (acknowledged, child.returncode):
-            case (True | None, 0):
-                return
-            case (False, 0):
-                raise RuntimeError(f"Queue {queue.name} worker exited before acknowledging shutdown")
-            case (_, status) if (forced or acknowledged is None) and status == -signal.SIGKILL:
-                return
-            case (_, status):
-                raise RuntimeError(f"Queue {queue.name} worker exited with status {status}")
+        acknowledged = await _exchange(child, handler, options, stopping())
+        if child.returncode and not (forced and child.returncode == -signal.SIGKILL):
+            raise RuntimeError(f"Queue {queue.name} worker exited with status {child.returncode}")
+        if not acknowledged and not forced:
+            raise RuntimeError(f"Queue {queue.name} worker exited before acknowledging shutdown")
 
     owner = asyncio.current_task()
     prior = owner.cancelling() if owner else 0

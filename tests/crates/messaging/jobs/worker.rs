@@ -8,7 +8,7 @@ use std::task::Wake;
 use rstest::rstest;
 use tokio::sync::Notify;
 use tokio::time::{self, Instant};
-use zirbana_jobs::{Cancellation, CancellationReason, DeadLetterCause, JobsError, Lease, MemoryQueue, NewJob, Outcome, PositiveDuration, RetryPolicy, Shutdown, Worker, WorkerConfig, WorkerEvent};
+use zirbana_jobs::{Cancellation, CancellationReason, DeadLetterCause, JobsError, Lease, MemoryQueue, NewJob, Outcome, PositiveDuration, RetryPolicy, Worker, WorkerConfig, WorkerEvent};
 use zirbana_jobs_tests::{Failed, completed, work};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -228,19 +228,19 @@ async fn dropping_a_poll_preserves_only_the_lease_that_was_answered(#[case] unre
 // --- [SHUTDOWN]
 
 #[tokio::test(start_paused = true)]
-async fn the_first_shutdown_grace_releases_a_running_delivery_to_another_worker() -> Result<(), Failed> {
+async fn the_shutdown_grace_releases_a_running_delivery_to_another_worker() -> Result<(), Failed> {
     let queue = MemoryQueue::new(PositiveDuration::week());
-    let config = WorkerConfig { retry: RetryPolicy { attempts: NonZero::<u32>::MIN, ..RetryPolicy::default() }, ..WorkerConfig::default() };
+    let grace = const { PositiveDuration::new(Duration::from_secs(5)).unwrap() };
+    let config = WorkerConfig { retry: RetryPolicy { attempts: NonZero::<u32>::MIN, ..RetryPolicy::default() }, grace_period: grace, ..WorkerConfig::default() };
     let worker = queue.worker(config.clone());
     let start = Instant::now();
     let id = queue.send(NewJob::new(&73)?);
     let running = work(&worker).await?;
     time::sleep(Duration::from_secs(1)).await;
-    let grace = const { PositiveDuration::new(Duration::from_secs(5)).unwrap() };
-    worker.shutdown(Shutdown { grace_period: grace });
-    worker.shutdown(Shutdown { grace_period: const { PositiveDuration::new(Duration::from_secs(1)).unwrap() } });
+    worker.shutdown();
+    worker.shutdown();
     assert_cancel(answer(&worker, 0).await?, &running.lease, CancellationReason::Shutdown);
-    assert_eq!(start.elapsed(), Duration::from_secs(1) + grace.get(), "the first shutdown grace governs cancellation");
+    assert_eq!(start.elapsed(), Duration::from_secs(1) + grace.get(), "a repeated request keeps the first deadline");
     assert_matches!((answer(&worker, 1).await?, answer(&worker, 1).await?), (WorkerEvent::Shutdown, WorkerEvent::Shutdown), "later polls also end");
     assert_matches!(completed(&worker, &running, Outcome::Failed).await, Err(JobsError::WorkerStopped { source: None }), "the ended worker cannot settle");
     let replacement = queue.worker(config);
@@ -258,7 +258,8 @@ async fn the_first_shutdown_grace_releases_a_running_delivery_to_another_worker(
 async fn settling_during_grace_ends_the_worker_before_its_deadline(#[case] timeout: Option<Duration>, #[case] settles: Duration) -> Result<(), Failed> {
     let start = Instant::now();
     let queue = MemoryQueue::new(PositiveDuration::week());
-    let worker = queue.worker(WorkerConfig { timeout: timeout.and_then(PositiveDuration::new), ..WorkerConfig::default() });
+    let grace_period = const { PositiveDuration::new(Duration::from_secs(20)).unwrap() };
+    let worker = queue.worker(WorkerConfig { timeout: timeout.and_then(PositiveDuration::new), grace_period, ..WorkerConfig::default() });
     let id = queue.send(NewJob::new(&73)?);
     let running = work(&worker).await?;
     let outcome = match timeout {
@@ -270,7 +271,7 @@ async fn settling_during_grace_ends_the_worker_before_its_deadline(#[case] timeo
         }
         None => Outcome::Completed,
     };
-    worker.shutdown(Shutdown { grace_period: const { PositiveDuration::new(Duration::from_secs(20)).unwrap() } });
+    worker.shutdown();
     let completing = async {
         time::sleep_until(start + settles).await;
         completed(&worker, &running, outcome).await

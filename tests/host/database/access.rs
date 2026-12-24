@@ -323,7 +323,7 @@ async fn sends_commit_and_roll_back_with_writes_to_the_selected_database(#[value
         let pending = sqlx::query_as::<_, (String, String, String)>("SELECT queue, message->>'from', id::text FROM jobs.outbox WHERE acknowledged_at IS NULL").fetch_all(&source).await?;
         assert_eq!(pending, [(queue.to_owned(), sender.to_owned(), saved?)], "{database} and {sender} agree on a single commit on {route}");
         assert_eq!(relay(&source, other).await?, Vec::<String>::new(), "{sender} cannot deliver to another receiver");
-        assert_eq!(relay(&source, destination).await?, ["job"], "{sender} delivers to {queue}");
+        assert_eq!(relay(&source, destination).await?, ["accepted"], "{sender} delivers to {queue}");
         source.close().await;
     }
     let tasks = backend.queue("api.tasks", "api_tasks", "private")?;

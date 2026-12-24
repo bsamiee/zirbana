@@ -25,9 +25,7 @@ use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
-use zirbana_jobs::{
-    Cron, DeadLetter, DeadLetterCause, ErrorCode, InitialPosition, JobsError, NewJob, Outcome, PositiveDuration, Postgres, Replay, ScheduleError, Shutdown, Worker, WorkerConfig, WorkerEvent,
-};
+use zirbana_jobs::{Cron, DeadLetter, DeadLetterCause, ErrorCode, InitialPosition, JobsError, NewJob, Outcome, PositiveDuration, Postgres, Replay, ScheduleError, Worker, WorkerConfig, WorkerEvent};
 use zirbana_jobs_tests::{Case, Store, completed, decoded, work};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::PORT;
@@ -253,14 +251,17 @@ impl Store for Queued<'_> {
 // --- [FENCES]
 
 #[tokio::test]
-async fn a_lapsed_lease_no_other_delivery_took_completes_nothing_in_its_callers_transaction() -> Result<(), Failed> {
+async fn a_delivery_another_took_over_completes_nothing_in_its_callers_transaction() -> Result<(), Failed> {
     on("lapsed", async |server| {
         let media = server.database("lost_delivery", &[UPLOADS], &[]).await?;
         sqlx::query("CREATE TABLE charge (amount int PRIMARY KEY)").execute(&media).await?;
         let sent = sqlx::query_scalar::<_, String>("SELECT jobs.send('uploads', '{\"amount\":17}')::text").fetch_one(&media).await?;
         let (id, delivery) = leased(&media, "uploads", "1 min").await?;
         assert_eq!(id, sent);
-        sqlx::query("UPDATE jobs.job SET lease_until = clock_timestamp() - interval '1 s', visible_at = clock_timestamp() - interval '1 s' WHERE id = $1::uuid").bind(&id).execute(&media).await?;
+        sqlx::query("UPDATE jobs.job SET visible_at = clock_timestamp() - interval '1 s' WHERE id = $1::uuid").bind(&id).execute(&media).await?;
+        let (replayed, retry) = leased(&media, "uploads", "1 min").await?;
+        assert_eq!(replayed, id);
+        assert_ne!(retry, delivery);
         let mut attempt = media.begin().await?;
         sqlx::query("INSERT INTO charge VALUES (17)").execute(&mut *attempt).await?;
         let rejected = Schema::default().complete(&mut *attempt, &id, &delivery).await;
@@ -268,9 +269,6 @@ async fn a_lapsed_lease_no_other_delivery_took_completes_nothing_in_its_callers_
         assert_eq!(sqlstate(sqlx::query("SELECT amount FROM charge").execute(&mut *attempt).await)?.as_deref(), Some("25P02"));
         attempt.rollback().await?;
         assert!(!sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM charge)").fetch_one(&media).await?);
-        let (replayed, retry) = leased(&media, "uploads", "1 min").await?;
-        assert_eq!(replayed, id);
-        assert_ne!(retry, delivery);
         let settle = async |amount, commit| {
             let mut settling = media.begin().await?;
             Schema::default().complete(&mut *settling, &id, &retry).await?;
@@ -283,34 +281,35 @@ async fn a_lapsed_lease_no_other_delivery_took_completes_nothing_in_its_callers_
             Ok::<(), Failed>(())
         };
         settle(29_i32, false).await?;
-        let pending = sqlx::query_as::<_, (String, bool, bool)>("SELECT state::text, delivery = $1::uuid, NOT EXISTS (SELECT FROM charge) FROM jobs.job").bind(&retry).fetch_one(&media).await?;
+        let pending = sqlx::query_as::<_, (String, bool, bool)>("SELECT coalesce(outcome::text, 'waiting'), delivery = $1::uuid, NOT EXISTS (SELECT FROM charge) FROM jobs.job")
+            .bind(&retry)
+            .fetch_one(&media)
+            .await?;
         assert_eq!(pending, ("waiting".to_owned(), true, true));
         settle(17, true).await?;
         Schema::default().complete(&media, &id, &retry).await?;
         assert_matches!(Schema::default().complete(&media, &id, &delivery).await, Err(JobsError::Store { code: ErrorCode::LeaseExpired, .. }));
-        let finished = sqlx::query_as::<_, (i32, String, i32, i64)>("SELECT charge.amount, job.state::text, job.attempt, (SELECT count(*) FROM jobs.attempt_result) FROM charge CROSS JOIN jobs.job")
-            .fetch_all(&media)
-            .await?;
-        assert_eq!(finished, [(17, "done".to_owned(), 2, 1)]);
+        let finished = sqlx::query_as::<_, (i32, String, i32)>("SELECT charge.amount, coalesce(job.outcome::text, 'waiting'), job.attempt FROM charge CROSS JOIN jobs.job").fetch_all(&media).await?;
+        assert_eq!(finished, [(17, "done".to_owned(), 2)]);
         Ok(())
     })
     .await
 }
 
-async fn one_lapsed_delivery_among_fifty_settles_alone_as_lost_and_its_siblings_apply(server: &Served) -> Result<(), Failed> {
+async fn one_delivery_taken_over_among_fifty_settles_alone_as_lost_and_its_siblings_apply(server: &Served) -> Result<(), Failed> {
     let statuses = stored(server, "settle", async |pool| {
         sqlx::query("SELECT count(jobs.send('uploads', json_build_object('n', g))) FROM generate_series(1, 50) g").execute(pool).await?;
         let leases = sqlx::query_as::<_, (Uuid, Uuid)>("SELECT id, delivery FROM jobs.lease('uploads', 5, 50, '1 min', NULL)").fetch_all(pool).await?;
         let lapsed = leases.get(17).map(|&(id, _)| id).ok_or_else(|| io::Error::other("fewer than eighteen leases"))?;
-        sqlx::query("UPDATE jobs.job SET lease_until = clock_timestamp() - interval '1 s' WHERE id = $1").bind(lapsed).execute(pool).await?;
+        sqlx::query("UPDATE jobs.job SET delivery = uuidv7() WHERE id = $1").bind(lapsed).execute(pool).await?;
         let (ids, deliveries) = leases.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
         let nexts = vec!["done"; ids.len()];
-        let settle = "SELECT jobs.settle($1::uuid[], $2::uuid[], $3::text[], $4::interval[])::text";
+        let settle = "SELECT jobs.update_deliveries($1::uuid[], $2::uuid[], $3::text[], $4::interval[])::text";
         let apply = || sqlx::query_scalar::<_, String>(settle).bind(&ids).bind(&deliveries).bind(&nexts).bind(vec![None::<Duration>; ids.len()]);
         let first = apply().fetch_all(pool).await?;
         let repeated = apply().fetch_all(pool).await?;
-        let completed = sqlx::query_scalar::<_, Uuid>("SELECT id FROM jobs.job WHERE state = 'done'").fetch_all(pool).await?.into_iter().collect::<BTreeSet<_>>();
-        assert_eq!(completed, ids.into_iter().filter(|id| *id != lapsed).collect(), "only the expired delivery's job remains unfinished");
+        let completed = sqlx::query_scalar::<_, Uuid>("SELECT id FROM jobs.job WHERE outcome = 'done'").fetch_all(pool).await?.into_iter().collect::<BTreeSet<_>>();
+        assert_eq!(completed, ids.into_iter().filter(|id| *id != lapsed).collect(), "only the job taken over remains unfinished");
         Ok((first, repeated))
     })
     .await?;
@@ -323,7 +322,7 @@ async fn one_lapsed_delivery_among_fifty_settles_alone_as_lost_and_its_siblings_
             .to_owned()
         })
         .collect::<Vec<_>>();
-    assert_eq!(statuses, (want.clone(), want), "only the expired middle delivery answers `lost` on the first batch or replay");
+    assert_eq!(statuses, (want.clone(), want), "only the middle delivery, taken over, answers `lost` on the first batch or replay");
     Ok(())
 }
 
@@ -340,7 +339,7 @@ async fn a_row_held_past_a_whole_lease_keeps_its_delivery_and_stalls_no_sibling_
             .await?;
         let held = stream::iter(0..=SIBLINGS).then(|_| work(&queue)).try_collect::<Vec<_>>().await?;
         let holder = held.first().ok_or_else(|| io::Error::other("no work"))?;
-        let deadlines = "SELECT id::text, delivery::text, lease_until::text FROM jobs.job WHERE lease_until > clock_timestamp() AND id <> $1::uuid ORDER BY id";
+        let deadlines = "SELECT id::text, delivery::text, visible_at::text FROM jobs.job WHERE delivery IS NOT NULL AND visible_at > clock_timestamp() AND id <> $1::uuid ORDER BY id";
         let before = sqlx::query_as::<_, (String, String, String)>(deadlines).bind(&holder.lease.id).fetch_all(pool).await?;
         let mut stepping = pool.begin().await?;
         sqlx::query("SELECT FROM jobs.job WHERE id = $1::uuid AND delivery = $2::uuid FOR UPDATE").bind(&holder.lease.id).bind(&holder.lease.delivery).execute(&mut *stepping).await?;
@@ -374,7 +373,7 @@ async fn completion_whose_row_another_transaction_holds_lets_other_work_go_out(s
             result = &mut completing => return Err(io::Error::other(format!("completion returned while its transaction held the row: {result:?}")).into()),
             handed = time::timeout(Duration::from_secs(20), work(&queue)) => handed??,
         };
-        let state = "SELECT state::text FROM jobs.job WHERE id = $1::uuid";
+        let state = "SELECT coalesce(outcome::text, 'waiting') FROM jobs.job WHERE id = $1::uuid";
         assert_eq!(handed.lease.id, sibling, "the sibling goes out");
         tokio::select! {
             result = &mut completing => return Err(io::Error::other(format!("completion returned while its sibling settled separately: {result:?}")).into()),
@@ -445,7 +444,7 @@ async fn a_send_wakes_the_relay_and_the_workers_of_its_queue_alone() -> Result<(
             }
             Ok::<_, Failed>(())
         };
-        let ((), sent) = tokio::join!(relay.run(shutdown.clone()), sending);
+        let (_, sent) = tokio::join!(shutdown.run_until_cancelled(relay.run()), sending);
         sent?;
         assert_matches!(other.next_buffered(), None, "another queue's channel stays silent");
         assert_matches!(time::timeout(Duration::from_millis(100), other.recv()).await, Err(Elapsed { .. }), "another queue's channel stays silent");
@@ -466,7 +465,7 @@ async fn concurrent_relays_deliver_each_source_record_once() -> Result<(), Faile
         first?;
         second?;
         let payloads = sqlx::query_scalar::<_, i32>("SELECT (message->>'n')::int FROM jobs.job ORDER BY (message->>'n')::int").fetch_all(&media).await?;
-        let differing = count(&media, "SELECT count(*) FROM jobs.inbox r FULL JOIN jobs.job j ON j.id = r.id WHERE j.id IS NULL OR r.id IS NULL OR r.job IS DISTINCT FROM j.id").await?;
+        let differing = count(&media, "SELECT count(*) FROM jobs.inbox r FULL JOIN jobs.job j ON j.id = r.id WHERE j.id IS NULL OR r.id IS NULL").await?;
         Ok((payloads, differing, count(&api, "SELECT count(*) FROM jobs.outbox WHERE acknowledged_at IS NULL").await?))
     })
     .await?;
@@ -515,7 +514,7 @@ async fn a_restored_destination_requeues_what_it_lost_and_nothing_deleted() -> R
         Ok((retired, reopened, moved, jobs))
     })
     .await?;
-    assert_eq!(reopened, (1, 1, vec!["job".to_owned(); 2], "B,C".to_owned()), "the restored home's high-water reopens B alone, which then moves before C");
+    assert_eq!(reopened, (1, 1, vec!["accepted".to_owned(); 2], "B,C".to_owned()), "the restored home's high-water reopens B alone, which then moves before C");
     Ok(())
 }
 
@@ -569,7 +568,7 @@ async fn a_resend_whose_record_differs_from_its_receipt_conflicts_unacknowledged
         Ok((conflicted, continued, held))
     })
     .await?;
-    assert_eq!(parked, (vec!["conflict".to_owned()], vec!["job".to_owned()], (true, true)), "later sends move while the changed record stays parked and unacknowledged");
+    assert_eq!(parked, (vec!["conflict".to_owned()], vec!["accepted".to_owned()], (true, true)), "later sends move while the changed record stays parked and unacknowledged");
     Ok(())
 }
 
@@ -594,7 +593,7 @@ async fn a_rerun_after_its_destination_is_restored_sends_the_ids_of_its_first_ru
         let sent = completed(&pointed, &delivery).await?;
         let first = relay(&pointed, &api).await?;
         let media = server.restore(pointed, "media6").await?;
-        sqlx::query("UPDATE jobs.job SET visible_at = now(), lease_until = now()").execute(&media).await?;
+        sqlx::query("UPDATE jobs.job SET visible_at = now()").execute(&media).await?;
         let (_, again) = leased(&media, "uploads", "1 min").await?;
         let resent = completed(&media, &again).await?;
         let moved = relay(&media, &api).await?;
@@ -603,7 +602,7 @@ async fn a_rerun_after_its_destination_is_restored_sends_the_ids_of_its_first_ru
     })
     .await?;
     assert_eq!(sent, resent, "replaying the same application transaction reuses both send identities in order");
-    assert_eq!((first, moved), (vec!["job".to_owned(); 2], vec!["duplicate".to_owned(); 2]));
+    assert_eq!((first, moved), (vec!["accepted".to_owned(); 2], vec!["duplicate".to_owned(); 2]));
     assert_eq!(jobs, sent.into_iter().zip([720, 1080]).collect::<Vec<_>>(), "the destination retains one original job for each send");
     Ok(())
 }
@@ -675,7 +674,7 @@ async fn a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refuse
         sqlx::query("SELECT jobs.send('uploads', '{}')").execute(pool).await?;
         let (run, first) = leased(pool, "uploads", "1 min").await?;
         sqlx::query("SELECT jobs.record_step($1::uuid, $2::uuid, 'step', 'charge', '{\"id\":\"ch_1\"}')").bind(&run).bind(&first).execute(pool).await?;
-        sqlx::query("UPDATE jobs.job SET visible_at = now(), lease_until = now()").execute(pool).await?;
+        sqlx::query("UPDATE jobs.job SET visible_at = now()").execute(pool).await?;
         let (_, replay) = leased(pool, "uploads", "1 min").await?;
         let short = sqlstate(sqlx::query("SELECT jobs.complete($1::uuid, $2::uuid)").bind(&run).bind(&replay).execute(pool).await)?;
         sqlx::query("SELECT jobs.record_step($1::uuid, $2::uuid, 'step', 'charge')").bind(&run).bind(&replay).execute(pool).await?;
@@ -733,7 +732,7 @@ async fn transfer_of_compressible_messages_takes_no_more_bytes_than_work_mem_all
 
 #[tokio::test]
 async fn task_renews_a_lease_past_a_renewal_its_lock_wait_ended_and_keeps_its_delivery() -> Result<(), Failed> {
-    const DEADLINE: &str = "SELECT lease_until::text FROM jobs.job WHERE id = $1::uuid";
+    const DEADLINE: &str = "SELECT visible_at::text FROM jobs.job WHERE id = $1::uuid";
     let held = on("task", async |server| {
         let pool = server.database("store", &[UPLOADS], &[]).await?;
         let database = store(&pool);
@@ -743,13 +742,13 @@ async fn task_renews_a_lease_past_a_renewal_its_lock_wait_ended_and_keeps_its_de
         let first = sqlx::query_scalar::<_, String>(DEADLINE).bind(&id).fetch_one(&pool).await?;
         let mut locking = pool.begin().await?;
         sqlx::query("LOCK TABLE jobs.job IN ACCESS EXCLUSIVE MODE").execute(&mut *locking).await?;
-        await_lock(&pool, "%jobs.renew%", true).await?;
-        await_lock(&pool, "%jobs.renew%", false).await?;
+        await_lock(&pool, "%jobs.update_deliveries%", true).await?;
+        await_lock(&pool, "%jobs.update_deliveries%", false).await?;
         locking.rollback().await?;
         stream::repeat(()).then(|()| sqlx::query_scalar::<_, String>(DEADLINE).bind(&id).fetch_one(&pool)).try_any(|deadline| ready(deadline > first)).await?;
         let kept = sqlx::query_scalar::<_, bool>("SELECT attempt = 1 AND delivery = $2::uuid FROM jobs.job WHERE id = $1::uuid").bind(&id).bind(&taken.lease.delivery).fetch_one(&pool).await?;
         completed(&holder, &taken, Outcome::Completed).await?;
-        let done = sqlx::query_scalar::<_, String>("SELECT state::text FROM jobs.job WHERE id = $1::uuid").bind(&id).fetch_one(&pool).await?;
+        let done = sqlx::query_scalar::<_, String>("SELECT coalesce(outcome::text, 'waiting') FROM jobs.job WHERE id = $1::uuid").bind(&id).fetch_one(&pool).await?;
         Ok((kept, done))
     })
     .await?;
@@ -766,7 +765,7 @@ async fn schedule_copies_enqueue_each_slot_once_and_a_queue_stored_elsewhere_is_
         let at_three = |date: jiff::civil::Date| jiff::tz::Offset::UTC.to_timestamp(date.at(3, 0, 0, 0));
         let (this, last) = (at_three(today)?, at_three(today.yesterday()?)?);
         let due = if this <= jiff::Timestamp::now() { this } else { last };
-        copy.shutdown(Shutdown::default());
+        copy.shutdown();
         let again = matches!(copy.poll(0).await?, WorkerEvent::Shutdown);
         let payload = work(&first).await?.payload.get().to_owned();
         let held = count(pool, "SELECT count(*) FROM jobs.job").await?;
@@ -823,7 +822,7 @@ async fn replicas_of_a_group_share_a_stream_and_records_of_one_key_stay_in_order
         let origin = letter.stream.as_ref().map(|entry| (entry.group.as_str(), entry.position));
         assert_eq!((&letter.id, letter.cause, origin), (&first.lease.id, DeadLetterCause::Failed, Some(("api/feed", 0))));
         completed(&two, &other, Outcome::Completed).await?;
-        one.close(Shutdown::default()).await?;
+        one.close().await?;
         let snapshot = Schema::default().statistics(events).await?;
         assert_matches!(snapshot.consumer_groups.as_slice(), [group] if (group.position, group.leased) == (1, 0), "shutdown gives back the record in hand");
         assert!(Schema::default().seek(events, ACTIVITY.name, "api/feed", InitialPosition::At(24)).await?, "a group with no record in hand moves while a worker waits");
@@ -843,7 +842,7 @@ async fn a_record_whose_lease_lapses_goes_to_another_replica_under_a_fresh_deliv
     streamed("stream-takeover", async |events| {
         let (one, two) = (feed(events), feed(events));
         let first = work(&one).await?;
-        sqlx::query("UPDATE jobs.job SET lease_until = clock_timestamp(), visible_at = clock_timestamp()").execute(events).await?;
+        sqlx::query("UPDATE jobs.job SET visible_at = clock_timestamp()").execute(events).await?;
         let taken = work(&two).await?;
         assert_eq!((&taken.lease.id, taken.position, taken.lease.attempt.get()), (&first.lease.id, Some(0), 2));
         assert_eq!(completed(&one, &first, Outcome::Completed).await.err().and_then(|error| error.code()), Some(ErrorCode::LeaseExpired), "only the replacement can settle the record");
@@ -872,7 +871,7 @@ async fn a_stream_past_its_allocation_drops_its_oldest_partitions_and_a_read_rep
             shutdown.cancel();
             Ok::<_, Failed>(())
         };
-        let ((), trimmed) = tokio::join!(relaying.run(shutdown.clone()), trimmed);
+        let (_, trimmed) = tokio::join!(shutdown.run_until_cancelled(relaying.run()), trimmed);
         trimmed?;
         completed(&reader, &first, Outcome::Completed).await?;
         assert_eq!(work(&reader).await?.position, Some(20));
@@ -888,7 +887,7 @@ async fn a_group_opened_again_after_its_removal_reads_the_stream_from_its_start(
         let former = feed(events);
         let first = work(&former).await?;
         completed(&former, &first, Outcome::Failed).await?;
-        former.close(Shutdown::default()).await?;
+        former.close().await?;
         assert!(Schema::default().delete_group(events, ACTIVITY.name, "api/feed").await?, "a group with no record in hand goes");
         assert_matches!(Schema::default().replay(events, &first.lease.id).await?, Replay::Unavailable, "its dead letters go with it");
         for _ in 0..2 {
@@ -988,7 +987,7 @@ async fn a_queue_defined_after_its_messages_receives_them_at_once() -> Result<()
             .await;
             received?
         };
-        let ((), received) = tokio::join!(relay.run(shutdown.clone()), defining);
+        let (_, received) = tokio::join!(shutdown.run_until_cancelled(relay.run()), defining);
         received
     }))
     .await
@@ -1009,7 +1008,7 @@ async fn retention_removes_a_finished_job_with_its_operations_and_keeps_a_run_no
             })
             .try_collect::<()>()
             .await?;
-        sqlx::query("UPDATE jobs.job SET state = 'done', finished_at = clock_timestamp() - interval '2 s', delivery = NULL, lease_until = NULL WHERE message->>'n' = '1'").execute(&jobs).await?;
+        sqlx::query("UPDATE jobs.job SET outcome = 'done', finished_at = clock_timestamp() - interval '2 s', delivery = NULL WHERE message->>'n' = '1'").execute(&jobs).await?;
         let removed = sqlx::query_as::<_, (i32, i32, i32, i32)>("SELECT * FROM jobs.delete_expired()").fetch_one(&jobs).await?;
         Ok((removed, sqlx::query_as::<_, (String, i64)>("SELECT (SELECT string_agg(message->>'n', ',') FROM jobs.job), (SELECT count(*) FROM jobs.workflow_step)").fetch_one(&jobs).await?))
     })
@@ -1056,8 +1055,8 @@ async fn worker_contracts_share_postgresql_with_separate_databases() -> Result<(
         });
         let native = [
             (
-                stringify!(one_lapsed_delivery_among_fifty_settles_alone_as_lost_and_its_siblings_apply),
-                one_lapsed_delivery_among_fifty_settles_alone_as_lost_and_its_siblings_apply(server).boxed_local(),
+                stringify!(one_delivery_taken_over_among_fifty_settles_alone_as_lost_and_its_siblings_apply),
+                one_delivery_taken_over_among_fifty_settles_alone_as_lost_and_its_siblings_apply(server).boxed_local(),
             ),
             (
                 stringify!(a_row_held_past_a_whole_lease_keeps_its_delivery_and_stalls_no_sibling_renewal),

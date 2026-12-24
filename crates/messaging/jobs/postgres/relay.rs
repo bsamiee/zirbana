@@ -1,28 +1,29 @@
 use core::future::ready;
+use core::mem;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use futures::future::{BoxFuture, FutureExt, join, join_all};
+use futures::future::{BoxFuture, FutureExt, OptionFuture, join, join_all};
 use jiff::Timestamp;
 use serde_json::value::RawValue;
 use sqlx::error::DatabaseError;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{FromRow, PgPool};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
 use tokio::time::error::Elapsed;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
-use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use super::schema::Schema;
-use super::{REQUEST_LIMIT, bounded, received};
+use super::{REQUEST_LIMIT, ask, bounded, received};
 use crate::errors::JobsError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const REFUSED_LIMIT: Duration = Duration::from_hours(1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,9 +42,8 @@ struct Destination {
 }
 
 #[derive(Debug)]
-pub struct RelayGroup<Source> {
-    shutdown: CancellationToken,
-    relays: JoinSet<()>,
+pub struct RelayGroup<Source: Ord> {
+    relays: BTreeMap<Source, AbortOnDropHandle<!>>,
     failures: watch::Sender<BTreeMap<(Source, String), JobsError>>,
 }
 
@@ -72,37 +72,48 @@ type Record<'group> = &'group (dyn Fn(&str, Option<JobsError>) + Send + Sync);
 
 // --- [GROUP]
 
+impl<Source: Ord> Default for RelayGroup<Source> {
+    fn default() -> Self { Self { relays: BTreeMap::new(), failures: watch::Sender::default() } }
+}
+
 impl<Source: Clone + Ord + Send + Sync + 'static> RelayGroup<Source> {
-    #[must_use]
-    pub fn start(sources: impl IntoIterator<Item = (Source, OutboxRelay)>) -> Self {
-        let (shutdown, failures) = (CancellationToken::new(), watch::Sender::new(BTreeMap::new()));
-        let mut relays = JoinSet::new();
-        sources.into_iter().for_each(|(source, relay)| {
-            let (failures, stopped) = (failures.clone(), shutdown.child_token());
-            relays.spawn(async move {
-                let record = |database: &str, failure: Option<JobsError>| {
-                    let subject = (source.clone(), database.to_owned());
-                    failures.send_modify(|held| {
-                        drop(match failure {
-                            Some(failure) => held.insert(subject, failure),
-                            None => held.remove(&subject),
-                        })
-                    });
-                };
-                stopped.run_until_cancelled(relay.deliver(&record)).await;
-            });
+    pub async fn start(&mut self, source: Source, relay: OutboxRelay) {
+        self.stop(&source).await;
+        let (failures, subject) = (self.failures.clone(), source.clone());
+        let relaying = tokio::spawn(async move {
+            let record = |database: &str, failure: Option<JobsError>| {
+                let subject = (subject.clone(), database.to_owned());
+                failures.send_modify(|held| {
+                    drop(match failure {
+                        Some(failure) => held.insert(subject, failure),
+                        None => held.remove(&subject),
+                    })
+                });
+            };
+            relay.deliver(&record).await
         });
-        Self { shutdown, relays, failures }
+        self.relays.insert(source, AbortOnDropHandle::new(relaying));
+    }
+
+    pub async fn stop(&mut self, source: &Source) -> BTreeMap<(Source, String), JobsError> {
+        OptionFuture::from(self.relays.remove(source).map(ended)).await;
+        let mut unresolved = BTreeMap::new();
+        self.failures.send_modify(|held| unresolved = held.extract_if(.., |(subject, _), _| subject == source).collect());
+        unresolved
+    }
+
+    pub async fn close(mut self) -> BTreeMap<(Source, String), JobsError> {
+        join_all(mem::take(&mut self.relays).into_values().map(ended)).await;
+        self.failures.send_replace(BTreeMap::new())
     }
 
     #[must_use]
     pub fn failures(&self) -> watch::Receiver<BTreeMap<(Source, String), JobsError>> { self.failures.subscribe() }
+}
 
-    pub async fn stop(mut self) -> BTreeMap<(Source, String), JobsError> {
-        self.shutdown.cancel();
-        while self.relays.join_next().await.is_some() {}
-        self.failures.send_replace(BTreeMap::new())
-    }
+async fn ended(relaying: AbortOnDropHandle<!>) {
+    relaying.abort();
+    drop(relaying.await);
 }
 
 // --- [SOURCE]
@@ -119,7 +130,7 @@ impl OutboxRelay {
         Ok(self)
     }
 
-    pub async fn run(&self, shutdown: CancellationToken) { shutdown.run_until_cancelled(self.deliver(&|_, _| {})).await; }
+    pub async fn run(&self) -> ! { self.deliver(&|_, _| {}).await }
 
     async fn deliver(&self, record: Record<'_>) -> ! {
         let database = address(&self.options);
@@ -175,7 +186,8 @@ impl OutboxRelay {
             bounded(stored.fetch_one(receiver)).await
         };
         let mut held = local(&mut target).await?;
-        bounded(sqlx::query(self.schema.sql("SELECT jobs.requeue_after_restore($1::json)")).bind(held.get()).execute(source)).await?;
+        let requeue = sqlx::query(self.schema.sql("SELECT jobs.requeue_after_restore($1::json, $2)")).bind(held.get()).bind(selected.as_slice());
+        ask(source, REQUEST_LIMIT, async |connection| requeue.execute(connection).await).await?;
         connected();
         let mut upkeep = Instant::now();
         loop {
@@ -199,22 +211,25 @@ impl OutboxRelay {
         let read = sqlx::query_scalar::<_, Option<Box<RawValue>>>(
             self.schema.sql("WITH batch AS MATERIALIZED (SELECT jobs.read_outbox($1::json) AS message) SELECT CASE WHEN json_array_length(message->'rows') > 0 THEN message END FROM batch"),
         );
-        let Some(batch) = bounded(read.bind(local.get()).fetch_one(source)).await? else { return Ok(false) };
+        let read = read.bind(local.get());
+        let Some(batch) = ask(source, REQUEST_LIMIT, async |connection| read.fetch_one(connection).await).await? else { return Ok(false) };
         let accept = sqlx::query_scalar::<_, Box<RawValue>>(schema.sql("SELECT jobs.accept_messages($1::json)")).bind(batch.get());
         let receipts = bounded(accept.fetch_one(target)).await?;
         let acknowledge = sqlx::query_as::<_, (i64, i64)>(self.schema.sql("SELECT delivered, conflicts FROM jobs.acknowledge($1::json)")).bind(receipts.get());
-        let (delivered, conflicts) = bounded(acknowledge.fetch_one(source)).await?;
+        let (delivered, conflicts) = ask(source, REQUEST_LIMIT, async |connection| acknowledge.fetch_one(connection).await).await?;
         (conflicts > 0).then(|| tracing::error!(database = self.options.get_database(), conflicts, "Outbox messages conflict with earlier receipts"));
         Ok(delivered + conflicts > 0)
     }
 
     async fn prune_receipts(&self, source: &PgPool, schema: &Schema, target: &mut PgListener, local: &RawValue) -> Result<Duration, JobsError> {
         let relayed = sqlx::query_as::<_, (Uuid, Box<RawValue>)>(self.schema.sql("SELECT origin, jobs.relayed_positions($1::json) FROM jobs.installation"));
-        let (origin, relayed) = bounded(relayed.bind(local.get()).fetch_one(source)).await?;
+        let relayed = relayed.bind(local.get());
+        let (origin, relayed) = ask(source, REQUEST_LIMIT, async |connection| relayed.fetch_one(connection).await).await?;
         let delete = sqlx::query_scalar::<_, i32>(schema.sql("SELECT jobs.delete_receipts($1, $2::json)")).bind(origin).bind(relayed.get());
         match bounded(delete.fetch_one(target)).await? {
             0 => {
-                bounded(sqlx::query(self.schema.sql("SELECT jobs.receipts_pruned($1::json)")).bind(relayed.get()).execute(source)).await?;
+                let pruned = sqlx::query(self.schema.sql("SELECT jobs.receipts_pruned($1::json)")).bind(relayed.get());
+                ask(source, REQUEST_LIMIT, async |connection| pruned.execute(connection).await).await?;
                 Ok(REQUEST_LIMIT)
             }
             _ => Ok(RETRY_INTERVAL),
@@ -229,18 +244,15 @@ fn pool(options: &PgConnectOptions, connections: usize) -> PgPool {
 }
 
 async fn retried<'attempt>(database: &str, record: Record<'_>, attempt: impl Fn() -> BoxFuture<'attempt, Result<!, JobsError>>) -> ! {
-    let delays = ExponentialBuilder::new().with_min_delay(RETRY_INTERVAL).with_max_delay(REQUEST_LIMIT).with_jitter().without_max_times();
-    let mut waits = delays.build();
+    let delays = |most| ExponentialBuilder::new().with_min_delay(RETRY_INTERVAL).with_max_delay(most).with_jitter().without_max_times().build();
+    let mut waits = delays(REFUSED_LIMIT);
     loop {
         let started = Instant::now();
         let Err(error) = attempt().await;
-        if error.is_transient() {
-            tracing::warn!(database, %error, "Outbox relay interrupted, retrying");
-        } else {
-            tracing::error!(database, %error, "Outbox relay refused, retrying");
-        }
+        (started.elapsed() > REQUEST_LIMIT).then(|| waits = delays(REFUSED_LIMIT));
+        let wait = waits.next().unwrap_or(REFUSED_LIMIT).min(if error.is_transient() { REQUEST_LIMIT } else { REFUSED_LIMIT });
+        tracing::warn!(database, %error, ?wait, "Outbox relay interrupted");
         record(database, Some(error));
-        (started.elapsed() > REQUEST_LIMIT).then(|| waits = delays.build());
-        sleep(waits.next().unwrap_or(REQUEST_LIMIT)).await;
+        sleep(wait).await;
     }
 }

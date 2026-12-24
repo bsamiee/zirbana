@@ -9,7 +9,7 @@ use rstest::rstest;
 use serde_json::error::Category;
 use zirbana_jobs::bindings::{Request, Source, WorkerOptions};
 use zirbana_jobs::{
-    Cancellation, CancellationReason, Completion, DeadLetter, DeadLetterCause, Envelope, InitialPosition, Lease, MissedTimes, Outcome, PositiveDuration, Replay, RetryPolicy, Shutdown, StreamOrigin,
+    Cancellation, CancellationReason, Completion, DeadLetter, DeadLetterCause, Envelope, InitialPosition, Lease, MissedTimes, Outcome, PositiveDuration, Replay, RetryPolicy, StreamOrigin,
     WorkerConfig, WorkerEvent,
 };
 use zirbana_jobs_tests::{Failed, decoded};
@@ -100,23 +100,21 @@ fn complete_decodes_its_outcome(#[case] outcome: &str, #[case] want: Outcome) ->
 #[test]
 fn each_request_decodes_by_its_one_key() -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
     let completed = decoded::<Request>(r#"{"complete":{"id":"7","delivery":"8","outcome":"completed"}}"#)?;
-    let (stated, bare) = (decoded::<Request>(r#"{"shutdown":{"grace_period":"30s"}}"#)?, decoded::<Request>(r#"{"shutdown":{}}"#)?);
     assert_matches!(completed, Request::Complete(Completion { id, delivery, outcome: Outcome::Completed }) if (id.as_str(), delivery.as_str()) == ("7", "8"));
-    assert_matches!((stated, bare), (Request::Shutdown(stated), Request::Shutdown(bare)) if (stated.grace_period.get(), bare.grace_period.get()) == (Duration::from_secs(30), Duration::from_secs(8)));
+    assert_matches!(decoded::<Request>(r#""shutdown""#)?, Request::Shutdown);
     Ok(())
 }
 
 #[test]
 fn published_schema_advertises_the_retry_contract_and_shutdown_default() {
     let open = schemars::schema_for!(WorkerOptions);
-    let stop = schemars::schema_for!(Shutdown);
     let retry = open.as_value().pointer("/$defs/WorkerConfig/properties/retry/default");
     let document = open.as_value();
     let dereference = |schema: &serde_json::Value| schema.get("$ref").and_then(serde_json::Value::as_str).and_then(|reference| document.pointer(reference.trim_start_matches('#')));
     let attempts = document.pointer("/$defs/WorkerConfig/properties/retry").and_then(dereference).and_then(|inputs| inputs.pointer("/properties/attempts"));
     assert_eq!(retry, Some(&serde_json::json!({"attempts":5,"cap":"PT5M","initial":"PT1S","jitter":false})), "SDKs can obtain the same retry defaults exposed by an omitted declaration");
     assert_eq!(attempts.and_then(|schema| schema.get("minimum")).and_then(serde_json::Value::as_f64), Some(1.0), "a job has at least one attempt");
-    assert_eq!(stop.as_value().pointer("/properties/grace_period/default"), Some(&serde_json::json!("PT8S")), "the schema publishes the default shutdown grace");
+    assert_eq!(document.pointer("/$defs/WorkerConfig/properties/grace_period/default"), Some(&serde_json::json!("PT8S")), "the schema publishes the default shutdown grace");
 }
 
 #[rstest]
@@ -141,7 +139,7 @@ fn published_schema_advertises_the_retry_contract_and_shutdown_default() {
 #[case::opening_timed_out_by_a_part_of_a_microsecond(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"timeout":"1ns"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "holds a part of a microsecond")]
 #[case::opening_timed_out_in_months(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"timeout":"1mo"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "has no fixed length")]
 #[case::opening_timed_out_with_no_unit(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"worker":{"timeout":"10"}}"#, refused::<WorkerOptions>, &["worker", "timeout"], "duration")]
-#[case::stop_with_a_field_it_lacks(r#"{"grace_period":"30s","timeout":"1m"}"#, refused::<Shutdown>, &["timeout"], "unknown field")]
+#[case::opening_of_no_slots(r#"{"source":{"queue":{"url":"postgres://db/media","name":"uploads"}},"slots":0}"#, refused::<WorkerOptions>, &["slots"], "expected a nonzero u16")]
 fn message_outside_its_form_is_refused_at_its_field(
     #[case] message: &str,
     #[case] decode: fn(&str) -> Result<(), serde_path_to_error::Error<serde_json::Error>>,

@@ -1,3 +1,19 @@
+create or replace function jobs.finished_through(held jobs.consumer_group) returns bigint language sql stable as $$
+    select coalesce(min(j.stream_position), held.position) from jobs.job j where j.queue = held.stream and j.stream_group = held.name and j.finished_at is null
+$$;
+
+create or replace function jobs.unblocks(ended jobs.job) returns boolean language sql stable as $$
+    select unblocks.ended.ordering_key is not null or exists (
+        select from jobs.consumer_group g join jobs.stream s on s.name = g.stream
+        where g.stream = unblocks.ended.queue and g.name = unblocks.ended.stream_group and g.position - unblocks.ended.stream_position >= s.partition_size)
+$$;
+
+create or replace function jobs.has_unread(held jobs.consumer_group) returns boolean language sql stable as $$
+    select (held.position < s.next_position or exists (select from jobs.stream_buffer b where b.stream = s.name and held.position = s.next_position))
+       and held.position - jobs.finished_through(held) < s.partition_size
+    from jobs.stream s where s.name = held.stream
+$$;
+
 create or replace function jobs.append_records(stream text) returns int language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
     target jobs.stream;
@@ -38,78 +54,51 @@ create or replace function jobs.resolve_position(stream text, from_start boolean
     from jobs.stream h where h.name = resolve_position.stream
 $$;
 
-create or replace function jobs.lease_records(stream text, group_name text, attempts int, wanted int, lease interval, version text, from_start boolean, at_position bigint)
-    returns table (id uuid, delivery uuid, attempt int, enqueued_at timestamptz, headers jsonb, message json, stream_position bigint) language plpgsql as $$
+create or replace function jobs.feed_group(stream text, group_name text, wanted int, from_start boolean, at_position bigint) returns void language plpgsql as $$
 #variable_conflict use_column
 declare
-    named jobs.queue;
+    paused boolean := (jobs.require_local_queue(feed_group.stream, true)).paused;
     held jobs.consumer_group;
     first_retained bigint;
-    taken int;
 begin
-    return query select * from jobs.lease(lease_records.stream, lease_records.attempts, lease_records.wanted, lease_records.lease, lease_records.version, lease_records.group_name);
-    get diagnostics taken = row_count;
-    if taken = lease_records.wanted then
-        return;
-    end if;
-    perform from jobs.queue q where q.name = lease_records.stream for key share;
-    named := jobs.require_local_queue(lease_records.stream, true);
-    if exists (select from jobs.stream_buffer b where b.stream = lease_records.stream) then
-        perform jobs.append_records(lease_records.stream);
+    perform from jobs.queue q where q.name = feed_group.stream for key share;
+    if exists (select from jobs.stream_buffer b where b.stream = feed_group.stream) then
+        perform jobs.append_records(feed_group.stream);
     end if;
     insert into jobs.consumer_group as g (stream, name, position)
-        values (lease_records.stream, lease_records.group_name, jobs.resolve_position(lease_records.stream, lease_records.from_start, lease_records.at_position))
+        values (feed_group.stream, feed_group.group_name, jobs.resolve_position(feed_group.stream, feed_group.from_start, feed_group.at_position))
         on conflict (stream, name) do select for update returning g.* into held;
-    if named.paused or not jobs.has_unread(held) then
+    if paused or not jobs.has_unread(held) then
         return;
     end if;
-    first_retained := coalesce((select min(r.position) from jobs.stream_record r where r.stream = lease_records.stream and r.position >= held.position),
-                               (select s.next_position from jobs.stream s where s.name = lease_records.stream));
+    first_retained := coalesce((select min(r.position) from jobs.stream_record r where r.stream = feed_group.stream and r.position >= held.position),
+                               (select s.next_position from jobs.stream s where s.name = feed_group.stream));
     with unread as materialized (
-        select r.* from jobs.stream_record r where r.stream = lease_records.stream and r.position >= first_retained order by r.position limit lease_records.wanted - taken
+        select r.* from jobs.stream_record r where r.stream = feed_group.stream and r.position >= first_retained order by r.position limit feed_group.wanted
     ), fed as (
         insert into jobs.job as j (id, queue, message, headers, visible_at, enqueued_at, stream_group, stream_position, ordering_key)
-            select md5(r.id::text || '/' || held.name)::uuid, r.stream, r.payload, r.headers, jobs.visible_after(null), r.sent_at, held.name, r.position, r.key from unread r
-        on conflict (id) do update set state = 'waiting', attempt = 0, delivery = null, lease_until = null, replayed = 0, visible_at = excluded.visible_at, finished_at = null, dead_cause = null, cancelled = false
-            where j.state <> 'waiting'
+            select md5(r.id::text || '/' || held.name)::uuid, r.stream, r.payload, r.headers, jobs.now(), r.sent_at, held.name, r.position, r.key from unread r
+        on conflict (id) do update set attempt = 0, replayed = 0, visible_at = excluded.visible_at, finished_at = null, outcome = null where j.finished_at is not null
     )
     update jobs.consumer_group g
         set position = advanced.position, dropped_records = g.dropped_records + (advanced.position - held.position - advanced.retained)
         from (select coalesce(max(r.position) + 1, first_retained) as position, count(*) as retained from unread r) advanced
-        where g.stream = lease_records.stream and g.name = lease_records.group_name;
-    return query select * from jobs.lease(lease_records.stream, lease_records.attempts, lease_records.wanted - taken, lease_records.lease, lease_records.version, lease_records.group_name);
+        where g.stream = feed_group.stream and g.name = feed_group.group_name;
 end $$;
 
-create or replace function jobs.clear_group(stream text, group_name text) returns boolean language plpgsql as $$
-begin
-    perform jobs.require_local_queue(clear_group.stream, true);
-    perform from jobs.consumer_group g where g.stream = clear_group.stream and g.name = clear_group.group_name for update;
-    if not found or (select count(*) from jobs.job j where j.queue = clear_group.stream and j.stream_group = clear_group.group_name and j.state = 'waiting')
-                  > (with idle as (select from jobs.job j where j.queue = clear_group.stream and j.stream_group = clear_group.group_name and j.state = 'waiting'
-                                   and (j.lease_until is null or j.lease_until <= clock_timestamp()) for update skip locked)
-                     select count(*) from idle) then
-        return false;
-    end if;
-    delete from jobs.job j where j.queue = clear_group.stream and j.stream_group = clear_group.group_name and j.state = 'waiting';
-    return true;
-end $$;
-
-create or replace function jobs.seek(stream text, group_name text, from_start boolean, at_position bigint) returns boolean language plpgsql as $$
-begin
-    if not jobs.clear_group(seek.stream, seek.group_name) then
-        return false;
-    end if;
-    update jobs.consumer_group g set position = jobs.resolve_position(seek.stream, seek.from_start, seek.at_position) where g.stream = seek.stream and g.name = seek.group_name;
-    perform jobs.notify_workers(seek.stream);
-    return true;
-end $$;
-
-create or replace function jobs.delete_group(stream text, group_name text) returns boolean language plpgsql as $$
-begin
-    if not jobs.clear_group(delete_group.stream, delete_group.group_name) then
-        return false;
-    end if;
-    delete from jobs.job j where j.queue = delete_group.stream and j.stream_group = delete_group.group_name;
-    delete from jobs.consumer_group g where g.stream = delete_group.stream and g.name = delete_group.group_name;
-    return true;
-end $$;
+create or replace function jobs.move_group(stream text, group_name text, target bigint) returns boolean language sql as $$
+    select from jobs.consumer_group g where g.stream = move_group.stream and g.name = move_group.group_name for update;
+    with idle as (
+        select j.id from jobs.job j where j.queue = move_group.stream and j.stream_group = move_group.group_name and j.finished_at is null and (j.delivery is null or j.visible_at <= jobs.now()) for update skip locked
+    ), free as (
+        select g.* from jobs.consumer_group g where g.stream = move_group.stream and g.name = move_group.group_name
+           and (select count(*) from idle) = (select count(*) from jobs.job j where j.queue = move_group.stream and j.stream_group = move_group.group_name and j.finished_at is null)
+    ), cleared as (
+        delete from jobs.job j using free g where j.queue = g.stream and j.stream_group = g.name and (j.finished_at is null or move_group.target is null)
+    ), removed as (
+        delete from jobs.consumer_group g using free f where move_group.target is null and g.stream = f.stream and g.name = f.name
+    ), moved as (
+        update jobs.consumer_group g set position = move_group.target from free f where move_group.target is not null and g.stream = f.stream and g.name = f.name returning g.stream
+    )
+    select exists (select from free) from (select count(*) from (select jobs.notify_workers(m.stream) from moved m) notified) woken
+$$;

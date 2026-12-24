@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use md5::{Digest, Md5};
@@ -14,9 +15,9 @@ use crate::worker::Worker;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub struct Delivery<'worker, T> {
+pub struct Delivery<'worker> {
     pub(crate) worker: &'worker Worker,
-    pub(crate) envelope: Envelope<T>,
+    pub(crate) envelope: Envelope,
     pub(crate) cancelled: watch::Receiver<Option<CancellationReason>>,
     pub(crate) turn: Mutex<()>,
     pub(crate) released: AtomicBool,
@@ -42,6 +43,7 @@ pub enum OperationKind {
 #[derive(Debug)]
 pub(crate) struct StepRequest {
     pub(crate) lease: Lease,
+    pub(crate) position: Option<NonZero<u32>>,
     pub(crate) operation: Operation,
     pub(crate) result: Option<Box<RawValue>>,
     pub(crate) delay: Option<PositiveDuration>,
@@ -69,20 +71,24 @@ impl Worker {
     }
 
     async fn record(&self, lease: &Lease, (kind, name): (OperationKind, &str), result: Option<Box<RawValue>>, delay: Option<PositiveDuration>) -> Result<Option<Box<RawValue>>, JobsError> {
-        self.request_step(StepRequest { lease: lease.clone(), operation: Operation { kind, name: name.to_owned() }, result, delay }).await
+        self.request_step(StepRequest { lease: lease.clone(), position: None, operation: Operation { kind, name: name.to_owned() }, result, delay }).await
     }
 }
 
-impl<T> Delivery<'_, T> {
-    pub const fn envelope(&self) -> &Envelope<T> { &self.envelope }
+impl Delivery<'_> {
+    #[must_use]
+    pub const fn envelope(&self) -> &Envelope { &self.envelope }
+
+    pub(crate) async fn reason(&self) -> CancellationReason {
+        self.cancelled.clone().wait_for(Option::is_some).await.map_or(CancellationReason::Lost, |reason| reason.unwrap_or(CancellationReason::Lost))
+    }
 
     pub async fn cancelled(&self) -> CancellationReason {
         self.cooperative.store(true, Ordering::Relaxed);
-        let mut shutdown = self.worker.shutdown.subscribe();
         tokio::select! {
             biased;
-            reason = cancellation_reason(self.cancelled.clone()) => reason,
-            _ = shutdown.wait_for(Option::is_some) => CancellationReason::Shutdown,
+            reason = self.reason() => reason,
+            () = self.worker.stopping.cancelled() => CancellationReason::Shutdown,
         }
     }
 
@@ -93,13 +99,21 @@ impl<T> Delivery<'_, T> {
     }
 
     pub async fn step<R: Serialize + DeserializeOwned, E>(&self, name: &str, effect: impl AsyncFnOnce() -> Result<R, E>) -> Result<R, StepError<E>> {
+        self.once(name, async || {
+            let result = effect().await.map_err(StepError::Handler)?;
+            Ok((to_raw_value(&result).map_err(JobsError::from)?, result))
+        })
+        .await
+    }
+
+    pub(crate) async fn once<R: DeserializeOwned, E>(&self, name: &str, perform: impl AsyncFnOnce() -> Result<(Box<RawValue>, R), StepError<E>>) -> Result<R, StepError<E>> {
         let _turn = self.turn.lock().await;
         let lease = &self.envelope.lease;
         match self.worker.step(lease, name, None).await? {
             Some(recorded) => Ok(serde_path_to_error::deserialize(recorded.as_ref()).map_err(JobsError::from)?),
             None => {
-                let result = effect().await.map_err(StepError::Handler)?;
-                self.worker.step(lease, name, Some(to_raw_value(&result).map_err(JobsError::from)?)).await?;
+                let (text, result) = perform().await?;
+                self.worker.step(lease, name, Some(text)).await?;
                 Ok(result)
             }
         }
@@ -114,8 +128,4 @@ impl<T> Delivery<'_, T> {
         let _turn = self.turn.lock().await;
         self.worker.wait(&self.envelope.lease, name, timeout).await.inspect(|received| self.released.store(received.is_none(), Ordering::Relaxed))
     }
-}
-
-pub(crate) async fn cancellation_reason(mut receiver: watch::Receiver<Option<CancellationReason>>) -> CancellationReason {
-    receiver.wait_for(Option::is_some).await.map_or(CancellationReason::Lost, |reason| reason.unwrap_or(CancellationReason::Lost))
 }

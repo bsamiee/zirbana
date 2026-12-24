@@ -149,7 +149,7 @@ await test('only the live delivery can cancel a handler and a cancelled attempt 
         reasons.push(signal.reason);
     });
     await finished;
-    assert.deepEqual(await requests(), [opening, { shutdown: {} }, settlement(retry)]);
+    assert.deepEqual(await requests(), [opening, 'shutdown', settlement(retry)]);
     assert.deepEqual(reasons, ['timeout']);
 });
 

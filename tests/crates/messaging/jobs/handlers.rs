@@ -15,7 +15,7 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use zirbana_jobs::{CancellationReason, DeadLetterCause, JobsError, Lease, MemoryQueue, NewJob, Outcome, PositiveDuration, Shutdown, SignalResult, WorkerConfig};
+use zirbana_jobs::{CancellationReason, DeadLetterCause, JobsError, Lease, MemoryQueue, NewJob, Outcome, PositiveDuration, SignalResult, WorkerConfig};
 use zirbana_jobs_tests::{Failed, completed, work};
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -37,9 +37,9 @@ async fn a_single_runner_slot_retries_a_timeout_and_reports_a_decoding_failure_t
     let malformed = queue.send(NewJob::new(&serde_json::json!({"quantity": "not a number"}))?);
     let stop = Notify::new();
     let seen = RefCell::new(Vec::new());
-    let run = worker.run::<Task>(NonZero::<u16>::MIN, Shutdown::default(), stop.notified(), async |delivery| {
+    let run = worker.run(NonZero::<u16>::MIN, stop.notified(), async |delivery| {
         let envelope = delivery.envelope();
-        let payload = envelope.payload.as_ref().map(|task| task.quantity).map_err(|error| (error.inner().classify(), error.path().to_string()));
+        let payload = envelope.decode::<Task>().map(|task| task.quantity).map_err(|error| (error.inner().classify(), error.path().to_string()));
         let attempt = envelope.lease.attempt.get();
         seen.borrow_mut().push((envelope.lease.clone(), payload.clone(), start.elapsed()));
         match (&payload, attempt) {
@@ -80,7 +80,7 @@ async fn typed_steps_recover_one_effect_through_sleep_and_wait() -> Result<(), F
     let effects = Cell::new(0_u8);
     let seen = RefCell::new(Vec::new());
     let final_result = RefCell::new(None);
-    let run = worker.run::<u32>(NonZero::<u16>::MIN, Shutdown::default(), stop.notified(), async |delivery| {
+    let run = worker.run(NonZero::<u16>::MIN, stop.notified(), async |delivery| {
         let envelope = delivery.envelope();
         let name = "reserve";
         let key = delivery.idempotency_key(name);
@@ -160,7 +160,7 @@ async fn a_handler_continues_the_trace_of_its_send() -> Result<(), Failed> {
     })?;
     let stop = Notify::new();
     let handled = Cell::new(TraceId::INVALID);
-    let run = queue.worker(WorkerConfig::default()).run::<u32>(NonZero::<u16>::MIN, Shutdown::default(), stop.notified(), async |_| {
+    let run = queue.worker(WorkerConfig::default()).run(NonZero::<u16>::MIN, stop.notified(), async |_| {
         handled.set(trace());
         stop.notify_one();
         Outcome::Completed
@@ -176,7 +176,8 @@ async fn a_handler_continues_the_trace_of_its_send() -> Result<(), Failed> {
 #[tokio::test(start_paused = true)]
 async fn shutdown_signals_cooperative_handlers_before_releasing_an_unresponsive_delivery() -> Result<(), Failed> {
     let queue = MemoryQueue::new(PositiveDuration::week());
-    let worker = queue.worker(WorkerConfig::default());
+    let grace = const { PositiveDuration::new(Duration::from_secs(4)).unwrap() };
+    let worker = queue.worker(WorkerConfig { grace_period: grace, ..WorkerConfig::default() });
     let start = Instant::now();
     let cooperative = queue.send(NewJob::new(&73_u32)?);
     let blocked = queue.send(NewJob::new(&74_u32)?);
@@ -185,8 +186,7 @@ async fn shutdown_signals_cooperative_handlers_before_releasing_an_unresponsive_
     let signalled = Cell::new(None);
     let finished = Cell::new(None);
     let former = RefCell::<Option<Lease>>::new(None);
-    let grace = const { PositiveDuration::new(Duration::from_secs(4)).unwrap() };
-    let run = worker.run::<u32>(const { NonZero::new(2).unwrap() }, Shutdown { grace_period: grace }, stop.notified(), async |delivery| match &delivery.envelope().payload {
+    let run = worker.run(const { NonZero::new(2).unwrap() }, stop.notified(), async |delivery| match delivery.envelope().decode::<u32>() {
         Ok(73) => {
             signalled.set(Some((delivery.cancelled().await, start.elapsed())));
             time::sleep(Duration::from_secs(1)).await;

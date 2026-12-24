@@ -275,7 +275,7 @@ async fn an_earlier_outbox_entry_allows_new_senders_but_prevents_a_move_after_ro
                 })
             };
             let delivered = OptionFuture::from(receiver.map(deliver)).await.transpose()?;
-            assert_eq!(delivered, receiver.map(|_| vec!["job".to_owned()]), "relay {earlier}");
+            assert_eq!(delivered, receiver.map(|_| vec!["accepted".to_owned()]), "relay {earlier}");
             let mut publisher = studio(pool).await?;
             assert_refused(schema.send(&mut publisher, QUEUE, &NewJob::new(&13)?).await, ErrorCode::Refused, "42501");
             let policy = forwarded("media", None);
