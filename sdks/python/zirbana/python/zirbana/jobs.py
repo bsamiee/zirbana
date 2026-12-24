@@ -9,7 +9,7 @@ from datetime import timedelta
 import json
 import logging
 import signal
-from typing import Literal, Protocol, TypedDict
+from typing import Any, Literal, Protocol, TypedDict
 lazy from psycopg import AsyncConnection
 lazy from psycopg.rows import class_row
 lazy from psycopg.types.json import Json, Jsonb
@@ -106,7 +106,7 @@ async def send[Row](
         return await anext(cursor)
 
 
-async def _events(pipe: asyncio.StreamReader) -> AsyncIterator[object]:
+async def _events(pipe: asyncio.StreamReader) -> AsyncIterator[Any]:
     pending = b""
     while block := await pipe.read(64 * 1024):
         *lines, pending = (pending + block).split(b"\n")
@@ -228,7 +228,7 @@ async def work(
             return
         child = await executable.start_async("internal", "work", stdin=PIPE, stdout=PIPE)
         acknowledged = await _exchange(child, handler, options, stopping())
-        if child.returncode and not (forced and child.returncode == -signal.SIGKILL):
+        if child.returncode != 0 and not (forced and child.returncode == -signal.SIGKILL):
             raise RuntimeError(f"Queue {queue.name} worker exited with status {child.returncode}")
         if not acknowledged and not forced:
             raise RuntimeError(f"Queue {queue.name} worker exited before acknowledging shutdown")
