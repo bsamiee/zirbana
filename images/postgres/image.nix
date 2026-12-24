@@ -113,6 +113,7 @@ let
       patches = [
         ./pgschema-postgres-19.patch
         ./pgschema.patch
+        ./pgschema-index-recovery.patch
       ];
       doCheck = false;
     }
