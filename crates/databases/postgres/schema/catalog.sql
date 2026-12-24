@@ -145,7 +145,7 @@ with recursive managers(query) as (
     from products x where not x.is_constraint
 
     union all
-    select 'pg_class'::regclass, r.oid, 0, r.id, r.path, jsonb_build_object('shape', l.columns,
+    select 'pg_class'::regclass, r.oid, 0, r.id, r.path, jsonb_build_object('shape', case r.relkind when 'v' then l.columns end,
         'create', concat_ws(' ', 'CREATE', q.kind, r.rel, 'USING ' || quote_ident(r.method), q.query, case when r.relkind = 'm' and not r.relispopulated then 'WITH NO DATA' end),
         'alter', case r.relkind when 'v' then concat_ws(' ', 'CREATE OR REPLACE VIEW', r.rel, q.query) end, 'drop', concat_ws(' ', 'DROP', q.kind, r.rel), 'definition', q.query)
     from relations r left join lists l on l.oid = r.oid cross join lateral (select case r.relkind when 'v' then 'VIEW' else 'MATERIALIZED VIEW' end, concat_ws(' ', case r.relkind when 'v' then 'WITH (' || array_to_string(r.reloptions, ', ') || ')' end, 'AS', rtrim(pg_get_viewdef(r.oid), '; '))) q(kind, query)
