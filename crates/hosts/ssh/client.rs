@@ -93,16 +93,21 @@ impl Client {
 
     pub async fn reconnect(&self) -> Result<Self, SshError> {
         (!self.0.caller_stream).then_some(()).ok_or_else(|| SshError::CallerStream { host: self.host().to_owned() })?;
-        let mut options = self.0.options.clone();
-        options.jump = match options.jump.take() {
-            Some(jump) if jump.is_closed() => Some(Box::pin(jump.reconnect()).await?),
-            jump => jump,
+        let reconnect = async |mut options: ClientConfig| {
+            options.jump = match options.jump.take() {
+                Some(jump) if jump.is_closed() => Some(Box::pin(jump.reconnect()).await?),
+                jump => jump,
+            };
+            Self::connect_network(options).await
         };
-        Box::pin(Self::open(options)).await
+        Box::pin(self.0.options.clone().opening(reconnect)).await
     }
 
     #[must_use]
     pub fn host(&self) -> &str { &self.0.options.host }
+
+    #[must_use]
+    pub fn port(&self) -> NonZero<u16> { self.0.options.port }
 
     #[must_use]
     pub fn user(&self) -> &str { &self.0.options.user }

@@ -27,11 +27,13 @@ type Traffic = (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>);
 impl IngressProvider for Networks {
     async fn internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         let held = self.rules(&self.firewalls().await?, network).await?;
-        let internal = internal_name(owner);
-        let is_internal = |rule: &Firewall| rule.name.as_ref() == Some(&internal);
+        let name = internal_name(owner);
+        let is_internal = |rule: &Firewall| rule.name.as_ref() == Some(&name) && is_owned(rule, owner);
         let (managed, unmanaged): (Vec<_>, Vec<_>) = held.iter().filter(|rule| !is_internal(rule)).partition(|rule| is_owned(rule, owner));
         let private = within(spec);
-        let ready = held.iter().any(|rule| is_internal(rule) && is_owned(rule, owner) && traffic(rule).as_ref() == Some(&private)) && managed.iter().all(|rule| admitted(rule).is_some());
+        let internal = held.iter().find(|rule| is_internal(rule));
+        let configured = private.as_ref().map_or_else(|| internal.is_none(), |private| internal.and_then(traffic).as_ref() == Some(private));
+        let ready = configured && managed.iter().all(|rule| admitted(rule).is_some());
         let ingress = |rules: Vec<&Firewall>| rules.into_iter().filter_map(admitted).flatten().collect();
         Ok(InternetAccess { ready, ingress: ingress(managed), unmanaged: ingress(unmanaged) })
     }
@@ -42,7 +44,7 @@ impl IngressProvider for Networks {
         let public = ingress.iter().map(|rule| (rule.source, (rule.protocol.to_string(), rule.port.to_string()))).into_group_map();
         let public =
             public.into_iter().map(|(source, ports)| (prefix_name(owner, source), (BTreeSet::from([source.to_string()]), ports.into_iter().into_grouping_map().collect().into_iter().collect())));
-        for (name, desired) in iter::chain([(internal_name(owner), within(spec))], public) {
+        for (name, desired) in iter::chain(within(spec).map(|rules| (internal_name(owner), rules)), public) {
             let found = held.remove(&name);
             if found.as_ref().and_then(traffic).as_ref() == Some(&desired) {
                 continue;
@@ -87,12 +89,18 @@ fn internal_name(owner: &str) -> String { format!("{owner}-internal") }
 
 fn is_owned(rule: &Firewall, owner: &str) -> bool { rule.description.as_deref() == Some(owner) }
 
-fn within(spec: &NetworkSpec) -> Traffic { (spec.prefixes.iter().filter(|prefix| prefix.addr().is_ipv4()).map(ToString::to_string).collect(), BTreeMap::from([("all".to_owned(), BTreeSet::new())])) }
+fn within(spec: &NetworkSpec) -> Option<Traffic> {
+    let ranges = if spec.subnets.is_empty() { &spec.prefixes } else { &spec.subnets };
+    let sources = ranges.iter().filter(|prefix| prefix.addr().is_ipv4()).map(|prefix| prefix.trunc().to_string()).collect::<BTreeSet<_>>();
+    (!sources.is_empty()).then(|| (sources, BTreeMap::from([("all".to_owned(), BTreeSet::new())])))
+}
 
 fn traffic(rule: &Firewall) -> Option<Traffic> {
     let applies = rule.disabled != Some(true)
         && rule.direction.as_ref().is_none_or(|direction| *direction == Direction::Ingress)
         && rule.denied.is_empty()
+        && rule.source_tags.is_empty()
+        && rule.source_service_accounts.is_empty()
         && rule.target_tags.is_empty()
         && rule.target_service_accounts.is_empty();
     let allowed = rule.allowed.iter().map(|allowed| (allowed.ip_protocol.clone().unwrap_or_default(), allowed.ports.iter().cloned().collect()));

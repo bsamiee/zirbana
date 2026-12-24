@@ -164,7 +164,7 @@ impl Docker {
     }
 
     pub(crate) async fn wait_probe(&self, project: &Project, name: &str, container: &str, probe: &Probe) -> Result<(), NEVec<DockerError>> {
-        let mut waiting = Waiting { docker: self, namespace: &project.namespace, name, probe, ends: Instant::now() + probe.within, helper: None, last: NotReady::Unprobed };
+        let mut waiting = Waiting { docker: self, project, name, probe, ends: Instant::now() + probe.within, helper: None, last: NotReady::Unprobed };
         let outcome = Box::pin(waiting.run(container)).await;
         Validated::from(outcome).map2(Validated::from(waiting.close_helper().await), |(), ()| ()).ok()
     }
@@ -172,7 +172,7 @@ impl Docker {
 
 struct Waiting<'spec> {
     docker: &'spec Docker,
-    namespace: &'spec Namespace,
+    project: &'spec Project,
     name: &'spec str,
     probe: &'spec Probe,
     ends: Instant,
@@ -264,9 +264,9 @@ impl Waiting<'_> {
         let attempt = left.min((self.probe.within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5)));
         let (target, words, within) = match &self.probe.check {
             None => return Ok(self.is_healthy(held)),
-            Some(check @ Check::Command(_)) => (Some(id), check.command(IpAddr::V4(Ipv4Addr::LOCALHOST), left), left),
+            Some(Check::Command(command)) => (Some(id), command.clone(), left),
             Some(check) => {
-                let Some(address) = address(held)? else { return Ok(false) };
+                let Some(address) = self.address(held).await? else { return Ok(false) };
                 let words = check.command(address, attempt);
                 (self.start_helper(id, left).await?, words, attempt)
             }
@@ -282,6 +282,29 @@ impl Waiting<'_> {
                 Ok(false)
             }
             None => self.close_helper().await.map(|()| false),
+        }
+    }
+
+    async fn address(&self, held: &ContainerInspectResponse) -> Result<Option<IpAddr>, DockerError> {
+        let project = self.project.network().name;
+        let mut followed = BTreeSet::new();
+        let mut related = None;
+        loop {
+            let current = related.as_ref().unwrap_or(held);
+            let mode = current.host_config.as_ref().and_then(|host| host.network_mode.as_deref()).unwrap_or_default();
+            break match (mode, mode.strip_prefix("container:")) {
+                ("host", _) => Ok(Some(Ipv4Addr::LOCALHOST.into())),
+                ("none", _) => Ok(None),
+                (_, Some(owner)) => {
+                    if !followed.insert(owner.to_owned()) {
+                        return Ok(None);
+                    }
+                    let Some(network) = self.docker.container(owner).await? else { return Ok(None) };
+                    related = Some(network);
+                    continue;
+                }
+                _ => address(current, &project, mode),
+            };
         }
     }
 
@@ -301,7 +324,7 @@ impl Waiting<'_> {
 
     async fn start_helper(&mut self, target: &str, left: Duration) -> Result<Option<&str>, DockerError> {
         if self.helper.is_none() {
-            let created = self.helper.insert(Temporary::create(self.docker, helper(self.namespace, format!("container:{target}"), left)?, None).await?);
+            let created = self.helper.insert(Temporary::create(self.docker, helper(&self.project.namespace, format!("container:{target}"), left)?, None).await?);
             match self.docker.api().start_container(created.id(), None).await {
                 Ok(_) => (),
                 Err(Error::DockerResponseServerError { status_code: 404 | 409, .. }) => return self.close_helper().await.map(|()| None),
@@ -321,13 +344,14 @@ impl Waiting<'_> {
 
 fn process(held: &ContainerInspectResponse) -> String { held.path.as_deref().into_iter().chain(held.args.iter().flatten().map(String::as_str)).join(" ") }
 
-fn address(held: &ContainerInspectResponse) -> Result<Option<IpAddr>, DockerError> {
-    let mode = held.host_config.as_ref().and_then(|host| host.network_mode.as_deref()).unwrap_or_default();
-    if matches!(mode, "host" | "none") || mode.starts_with("container:") {
-        return Ok(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    }
-    let networks = held.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::values));
-    let stated = networks.clone().filter_map(|endpoint| endpoint.ip_address.as_deref()).chain(networks.filter_map(|endpoint| endpoint.global_ipv6_address.as_deref())).find(|text| !text.is_empty());
+fn address(held: &ContainerInspectResponse, project: &str, mode: &str) -> Result<Option<IpAddr>, DockerError> {
+    let Some(networks) = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()) else { return Ok(None) };
+    let selected = networks
+        .get(project)
+        .or_else(|| networks.get(mode))
+        .or_else(|| networks.values().find(|endpoint| endpoint.network_id.as_deref() == Some(mode)))
+        .or_else(|| networks.iter().min_by_key(|(name, _)| *name).map(|(_, endpoint)| endpoint));
+    let stated = selected.and_then(|endpoint| [&endpoint.ip_address, &endpoint.global_ipv6_address].into_iter().filter_map(Option::as_deref).find(|text| !text.is_empty()));
     stated.map(|text| text.parse().map_err(|source| DockerError::malformed(format!("address of container {}", name_of(held).unwrap_or_default()), source))).transpose()
 }
 

@@ -28,8 +28,10 @@ pub struct Administration {
 }
 
 impl Administration {
+    const ENTRY_POINT: &str = "traefik";
+
     #[must_use]
-    pub fn arguments(self) -> [String; 3] { ["--api.insecure=true".to_owned(), "--api.dashboard=false".to_owned(), format!("--entryPoints.traefik.address={}", self.address())] }
+    pub fn arguments(self) -> [String; 3] { ["--api.insecure=true".to_owned(), "--api.dashboard=false".to_owned(), format!("--entryPoints.{}.address={}", Self::ENTRY_POINT, self.address())] }
 
     #[must_use]
     pub fn configuration_url(self) -> String { format!("http://{}/api/rawdata", self.address()) }

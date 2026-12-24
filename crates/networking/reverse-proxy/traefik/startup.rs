@@ -45,7 +45,9 @@ impl Startup<'_> {
         ["--global.checkNewVersion=false".to_owned(), format!("--providers.file.directory={routes}")]
             .into_iter()
             .chain(self.administration.arguments())
-            .chain(self.entry_points.iter().map(|EntryPoint { name, port }| format!("--entryPoints.{name}.address=:{port}")))
+            .chain(
+                self.entry_points.iter().filter(|entry| !entry.name.eq_ignore_ascii_case(Administration::ENTRY_POINT)).map(|EntryPoint { name, port }| format!("--entryPoints.{name}.address=:{port}")),
+            )
             .chain(resolver)
     }
 }

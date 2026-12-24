@@ -5,11 +5,12 @@ use async_trait::async_trait;
 use aws_sdk_ec2::types::{AttributeBooleanValue, InternetGateway, IpPermission, IpRange, Ipv6Range, ResourceType, Route, RouteState, RouteTable, SecurityGroupRule};
 use futures::future::join4;
 use ipnet::IpNet;
+use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
 use zirbana_accounts::{Operation, ProviderError};
 
-use super::{Networks, filter, is_owned, missing, owner_tags, refused};
+use super::{Networks, PROVIDER, filter, is_owned, missing, owner_tags, refused};
 use crate::internet_access::{IngressProvider, IngressRule, InternetAccess};
 use crate::networks::{Network, NetworkSpec, prefix_name};
 
@@ -118,8 +119,13 @@ impl IngressProvider for Networks {
     }
 
     async fn close(&self, network: &Network, owner: &str, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        for gateway in self.internet_gateways("tag:owner", owner).await? {
-            if gateway.attachments().iter().any(|attachment| attachment.vpc_id() == Some(&network.id)) {
+        let gateways = self
+            .internet_gateways("tag:owner", owner)
+            .await?
+            .into_iter()
+            .filter(|gateway| is_owned(gateway.tags(), owner) && gateway.attachments().iter().all(|attachment| attachment.vpc_id() == Some(&network.id)));
+        for gateway in gateways {
+            if !gateway.attachments().is_empty() {
                 let detached = self.client.detach_internet_gateway().set_internet_gateway_id(gateway.internet_gateway_id.clone()).vpc_id(&network.id).send().await;
                 detached.map_err(write_error("detach the internet gateway"))?;
             }
@@ -139,7 +145,9 @@ impl Networks {
             async { self.client.describe_subnets().filters(within()).into_paginator().items().send().try_collect().await.map_err(read_error("read the network's subnets")) },
         )
         .await;
-        let (mut gateways, tables, groups, subnets) = (gateways?, tables?, groups?, subnets?);
+        let gateway = gateways?.into_iter().at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, &network.id))?;
+        let gateway = gateway.map(|gateway| gateway.internet_gateway_id.ok_or_else(|| missing(&network.id))).transpose()?;
+        let (tables, groups, subnets) = (tables?, groups?, subnets?);
         let main = tables.iter().find(|table| table.associations().iter().any(|association| association.main() == Some(true))).ok_or_else(|| missing(&network.id))?;
         let wanted = spec.subnets.iter().map(|prefix| prefix.trunc().to_string()).collect::<BTreeSet<_>>();
         let subnets = subnets
@@ -166,7 +174,7 @@ impl Networks {
         let rules = self.client.describe_security_group_rules().filters(filter("group-id", group)).into_paginator().items().send();
         let rules = rules.try_collect().await.map_err(read_error("read the rules of the default security group"))?;
         Ok(Observation {
-            gateway: gateways.pop().and_then(|gateway| gateway.internet_gateway_id),
+            gateway,
             routes,
             group: group.to_owned(),
             rules: rules
@@ -183,12 +191,19 @@ impl Networks {
     }
 
     async fn attach_internet_gateway(&self, network: &Network, owner: &str, request: Uuid) -> Result<String, ProviderError> {
-        let identified = |gateway: InternetGateway| gateway.internet_gateway_id.ok_or_else(|| missing(owner));
-        let gateway = match self.internet_gateways("tag:owner", owner).await?.into_iter().find(|gateway| gateway.attachments().is_empty()) {
+        let identified = |gateway: &InternetGateway| gateway.internet_gateway_id().map(str::to_owned).ok_or_else(|| missing(owner));
+        let found = self.internet_gateways("tag:owner", owner).await?;
+        let candidates = || found.iter().filter(|gateway| is_owned(gateway.tags(), owner));
+        let attached = candidates().filter(|gateway| gateway.attachments().iter().any(|attachment| attachment.vpc_id() == Some(&network.id)));
+        let ambiguous = || ProviderError::ambiguous(PROVIDER, owner);
+        if let Some(attached) = attached.at_most_one().map_err(|_| ambiguous())? {
+            return identified(attached);
+        }
+        let gateway = match candidates().filter(|gateway| gateway.attachments().is_empty()).at_most_one().map_err(|_| ambiguous())? {
             Some(created) => identified(created)?,
             None => {
                 let created = self.once.create_internet_gateway().tag_specifications(owner_tags(owner, ResourceType::InternetGateway, request)).send().await;
-                created.map_err(write_error("create the internet gateway"))?.internet_gateway.ok_or_else(|| missing(owner)).and_then(identified).map_err(ProviderError::unconfirmed)?
+                created.map_err(write_error("create the internet gateway"))?.internet_gateway().ok_or_else(|| missing(owner)).and_then(identified).map_err(ProviderError::unconfirmed)?
             }
         };
         self.client.attach_internet_gateway().internet_gateway_id(&gateway).vpc_id(&network.id).send().await.map_err(write_error("attach the internet gateway"))?;

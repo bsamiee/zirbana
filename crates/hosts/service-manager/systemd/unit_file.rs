@@ -47,7 +47,7 @@ pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     let (kind, gate) = match readiness {
         Some(Readiness::Notify { within: ready_within }) => (format!("Type=notify\nTimeoutStartSec={}", seconds(*ready_within)), None),
         Some(Readiness::Check { within: ready_within, runner, .. }) if let [checker, options @ ..] = runner.as_slice() => {
-            let deadline = (*ready_within + *within).as_micros();
+            let deadline = microseconds(ready_within.saturating_add(*within));
             ("Type=exec".to_owned(), Some(format!("ExecStartPost=:{}\nTimeoutStartSec={deadline}us", line(checker, options))))
         }
         Some(Readiness::Check { .. }) | None => ("Type=exec".to_owned(), None),
@@ -93,7 +93,7 @@ pub(super) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -
             let events = recurrences.iter().map(|recurrence| format!("OnCalendar={}\n", calendar::event(recurrence, zone)));
             events.chain(accuracy.map(str::to_owned)).chain(["Persistent=true\n".to_owned()]).collect()
         }
-        Either::Right(every) => format!("OnActiveSec={0}us\nOnUnitActiveSec={0}us\nAccuracySec=1us\n", every.as_micros()),
+        Either::Right(every) => format!("OnActiveSec={0}us\nOnUnitActiveSec={0}us\nAccuracySec=1us\n", microseconds(every)),
     };
     let held = (!environment.is_empty()).then(|| (manager.environment_path(id), variables(environment)));
     let stated = |key: &str, path: &Path| directive(manager, name, &manager.text(name, path)?).map(|path| format!("{key}={path}\n"));
@@ -120,6 +120,8 @@ fn variables(environment: &BTreeMap<String, String>) -> File {
 fn line(program: &str, arguments: &[String]) -> String { iter::chain([word(program, Position::Program)], arguments.iter().map(|argument| word(argument, Position::Argument))).join(" ") }
 
 fn seconds(within: core::time::Duration) -> u64 { within.as_secs() + u64::from(within.subsec_nanos() > 0) }
+
+const fn microseconds(within: core::time::Duration) -> u128 { within.as_nanos().div_ceil(core::time::Duration::from_micros(1).as_nanos()) }
 
 fn directive(manager: &ServiceManager, name: &str, value: &str) -> Result<String, ServiceError> {
     (!continued(value) && !value.contains(['\n', '\r', '\0'])).then(|| value.replace('%', "%%")).ok_or_else(|| manager.unsupported(name, Field::Text, value.to_owned()))
