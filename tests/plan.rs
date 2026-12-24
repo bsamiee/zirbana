@@ -285,9 +285,9 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     let document = decode(
         r#"{"schema":"<version>","backend":"tools","apps":[
         {"id":"app:web","source":{"node":{"folder":"./web"}},
-         "needs":{"db":{"postgres":{}},"messages":{"queue":{"name":"inbox"}}},"settings":{"private":"secret","banner":{"setting":"value withheld"}},
+         "resources":{"db":{"postgres":{}},"messages":{"queue":{"name":"inbox"}}},"settings":{"private":"secret","banner":{"setting":"value withheld"}},
          "processes":{"web":{"port":4000,"keep":{"ready":{"http":"/ready"}}}}},
-        {"id":"app:jobs","source":{"python":{"folder":"./jobs"}},"needs":{"db":{"postgres":{}},"messages":{"receive":{"queue":{"queue":{"name":"inbox"}}}}}}
+        {"id":"app:jobs","source":{"python":{"folder":"./jobs"}},"resources":{"db":{"postgres":{}},"messages":{"receive":{"queue":{"queue":{"name":"inbox"}}}}}}
     ]}"#,
     )?;
     let resources = resolved(&document, SYSTEM).map_err(Failure::Refused)?;
@@ -309,9 +309,9 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
             ),
             ("/up", json!(["jobs", "web"])),
             ("/exec/web", json!(["main-app-jobs-db", "main-app-web-db"])),
-            ("/applications/web/needs/db/instance", json!("main-app-web-db")),
-            ("/applications/web/needs/messages/role", json!("sender")),
-            ("/applications/jobs/needs/messages/role", json!("receiver")),
+            ("/applications/web/resources/db/instance", json!("main-app-web-db")),
+            ("/applications/web/resources/messages/role", json!("sender")),
+            ("/applications/jobs/resources/messages/role", json!("receiver")),
             ("/applications/web/settings/ZIRBANA_PRIVATE/input", json!("ZIRBANA_APP_WEB__PRIVATE")),
             ("/applications/web/processes/web/policy/ready/http", json!(":4000/ready")),
             ("/applications/jobs/processes/web/unavailable", json!("process `web` of `app:jobs` needs an `entry`")),
@@ -376,7 +376,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     let document = decode(&format!(
         r#"{{"schema":"<version>","backend":"studio","hosted":["doppler.project","cloudflare.r2"],
         "apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},
-            "needs":{{"db":{{"postgres":{{"extensions":[{{"name":"vector","version":"0.8.7"}}],"settings":{{"statement_timeout":"2s","jit":false}}}}}},"files":{{"bucket":{{}}}}}},
+            "resources":{{"db":{{"postgres":{{"extensions":[{{"name":"vector","version":"0.8.7"}}],"settings":{{"statement_timeout":"2s","jit":false}}}}}},"files":{{"bucket":{{}}}}}},
             "settings":{{"banner":{{"setting":"base banner"}}}},
             "processes":{{"web":{{"port":3000,"memory":"512MiB","cpus":2}},"work":{{"entry":["node","dist/work.js","--queue","mail jobs"],"once":true,"gpus":1}}}}}}],
         "environments":[{{"id":"environment:production","label":"prod","zone":{{"cloudflare.zone":{{"id":"zone:example.com"}}}},"hosted":["cloudflare.r2"],
@@ -439,8 +439,8 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         &rendered,
         &[
             ("/scope", json!("named")),
-            ("/applications/portfolio/needs/db/instance", json!("main")),
-            ("/applications/portfolio/needs/db/owner", json!("portfolio.db")),
+            ("/applications/portfolio/resources/db/instance", json!("main")),
+            ("/applications/portfolio/resources/db/owner", json!("portfolio.db")),
             ("/applications/portfolio/settings/ZIRBANA_BANNER/source", json!("environment")),
             ("/applications/portfolio/processes/web/on", json!({"box":2,"web":1})),
             ("/applications/portfolio/processes/web/port", json!(3000)),
