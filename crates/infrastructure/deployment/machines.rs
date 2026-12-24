@@ -267,7 +267,7 @@ impl Target {
             let mut managed = Record::default();
             for name in &parts {
                 let mut stored = claim.state().contents.record.instances.get(name).cloned().ok_or_else(|| PlanError::unrecorded(name))?;
-                for published in stored.ports.values_mut() {
+                for published in stored.ports.values_mut().filter(|_| stored.postgres.is_none()) {
                     let tunnel = reached.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, published.get())).into()).await?;
                     *published = tunnel.port();
                     tunnels.push(tunnel);

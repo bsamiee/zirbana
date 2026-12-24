@@ -1,12 +1,13 @@
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use backon::{ExponentialBuilder, Retryable};
+use backon::{BackoffBuilder, ExponentialBuilder};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
+use sqlx::types::Json;
 
 use crate::errors::PostgresError;
-use crate::tools::{ToolSession, Tools, decode};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -21,9 +22,8 @@ BEGIN
 END
 $reload$";
 
-const LOADED: &str = "
-SELECT coalesce(bool_and(setting = current_setting(:'revision', true) AND applied), false)
-FROM pg_file_settings WHERE sourcefile = current_setting('config_file') AND name = :'revision'";
+const LOADED: &str = "SELECT coalesce(bool_and(setting = current_setting($1, true) AND applied), false)
+FROM pg_file_settings WHERE sourcefile = current_setting('config_file') AND name = $1";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,7 +54,7 @@ impl SettingsFile<'_> {
         format!("{body}{} = '{revision}'\n", self.revision_setting).into_bytes()
     }
 
-    pub async fn plan<T: Tools>(&self, session: ToolSession<'_, T>, desired: &BTreeMap<String, String>, system: Option<u64>) -> Result<SettingChanges, T::Failure> {
+    pub async fn plan(&self, connection: &mut PgConnection, desired: &BTreeMap<String, String>, recorded: Option<u64>) -> Result<SettingChanges, PostgresError> {
         #[derive(Deserialize)]
         struct Answer {
             system: u64,
@@ -63,29 +63,35 @@ impl SettingsFile<'_> {
             #[serde(flatten)]
             changes: SettingChanges,
         }
-        let answer = self.query(session, include_str!("configuration.sql"), &["-v", &format!("desired={}", serde_json::json!(desired))]).await?;
-        let Answer { system: found, overridden, unavailable, changes } = decode(&answer).map_err(|source| PostgresError::Decode { tool: "psql", source })?;
+        let answer = sqlx::query_scalar::<_, Json<Answer>>(include_str!("configuration.sql")).bind(Json(desired)).bind(self.revision_setting).fetch_one(connection).await?;
+        let Json(Answer { system: found, overridden, unavailable, changes }) = answer;
+        recorded.filter(|&expected| expected != found).map_or(Ok(()), |expected| Err(PostgresError::ClusterMismatch { expected, found }))?;
         let refusals = [
-            system.filter(|expected| *expected != found).map(|expected| format!("is cluster {found} in place of the recorded cluster {expected}")),
             (!overridden.is_empty()).then(|| format!("overrides {} in postgresql.auto.conf", overridden.iter().format(", "))),
             (!unavailable.is_empty()).then(|| format!("cannot configure {}", unavailable.iter().format(", "))),
         ];
         let refusal = refusals.into_iter().flatten().join(", ");
-        refusal.is_empty().then_some(changes).ok_or_else(|| PostgresError::refused("server", refusal).into())
+        refusal.is_empty().then_some(changes).ok_or_else(|| PostgresError::refused("server", refusal))
     }
 
-    async fn query<T: Tools>(&self, session: ToolSession<'_, T>, sql: &str, options: &[&str]) -> Result<Vec<u8>, T::Failure> {
-        let revision = format!("revision={}", self.revision_setting);
-        session.psql(sql.as_bytes(), &[&["-v", &revision], options].concat()).await
-    }
+    pub async fn is_loaded(&self, connection: &mut PgConnection) -> Result<bool, PostgresError> { Ok(sqlx::query_scalar(LOADED).bind(self.revision_setting).fetch_one(connection).await?) }
 
-    pub async fn is_loaded<T: Tools>(&self, session: ToolSession<'_, T>) -> Result<bool, T::Failure> { Ok(self.query(session, LOADED, &[]).await?.trim_ascii() == b"t") }
-
-    pub async fn reload<T: Tools>(&self, session: ToolSession<'_, T>, within: Duration) -> Result<(), T::Failure> {
-        session.psql(RELOAD.as_bytes(), &[]).await?;
-        let loaded = async || self.is_loaded(session).await.map_err(Some)?.then_some(()).ok_or(None);
-        let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).with_jitter().without_max_times();
-        let settled = tokio::time::timeout(within, loaded.retry(delays).when(Option::is_none)).await;
-        settled.unwrap_or(Err(None)).map_err(|failure| failure.unwrap_or_else(|| PostgresError::NotLoaded(within).into()))
+    pub async fn reload(&self, connection: &mut PgConnection, within: Duration) -> Result<(), PostgresError> {
+        sqlx::raw_sql(RELOAD).execute(&mut *connection).await?;
+        let mut delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).with_jitter().without_max_times().build();
+        let loading = async {
+            while !self.is_loaded(connection).await? {
+                tokio::time::sleep(delays.next().unwrap_or_default()).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(within, loading).await.unwrap_or(Err(PostgresError::NotLoaded(within)))
     }
+}
+
+#[must_use]
+pub fn memory_settings(bytes: u64) -> [(&'static str, String); 3] {
+    let kibibytes = bytes >> 10;
+    let shared = (kibibytes / 4).max(128 << 10);
+    [("shared_buffers", shared), ("effective_cache_size", shared * 3), ("maintenance_work_mem", (kibibytes / 16).clamp(64 << 10, 2 << 20))].map(|(name, size)| (name, format!("{size}kB")))
 }

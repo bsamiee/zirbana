@@ -10,10 +10,10 @@ use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::postgres::Installation;
+use zirbana_postgres::PostgresError;
+use zirbana_postgres::docker::{self, Reload};
 use zirbana_registry::PinnedImage;
 
-use super::postgres::configuration::Reload;
-use super::postgres::tools::system;
 use crate::record::{Record, created};
 use crate::{DeploymentError, DriverError, RecordError};
 
@@ -47,7 +47,8 @@ pub(crate) async fn apply_with_ports(
     loop {
         let (mut next, Operations { images, plan, reloads, volumes, handovers }) = prepare(docker, daemon, &refused, record).await?;
         let mut failed = match docker.apply_plan(project, plan, images, &handovers, bound).await {
-            Ok(()) => stream::iter(reloads).map(async |reload| reload.apply(docker).await).buffered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await,
+            Ok(()) =>
+                stream::iter(reloads).map(async |reload| reload.apply(docker).await).buffered(bound.get()).filter_map(async |result| result.err().map(DriverError::from)).collect::<Vec<_>>().await,
             Err(errors) => {
                 let pending = services.iter().filter_map(|instance| next.instances.get(instance)).flat_map(|instance| instance.ports.values()).collect::<BTreeSet<_>>();
                 let occupied = errors
@@ -83,7 +84,12 @@ async fn record_volumes(docker: &Docker, record: &mut Record, volumes: Vec<Volum
                 observed => observed?,
             };
             stored.volume_conflict(&unit, Some(&observed)).map_or(Ok(()), |reason| Err(RecordError::Retained(NEVec::new(reason))))?;
-            let cluster = OptionFuture::from(postgres.as_ref().map(|_| system(docker, &unit, stored.system_identifier))).await.transpose();
+            let cluster = OptionFuture::from(postgres.as_ref().map(async |_| {
+                let found = docker::identity(docker, &unit, "postgres").await?.system;
+                stored.system_identifier.filter(|&expected| expected != found).map_or(Ok(found), |expected| Err(PostgresError::ClusterMismatch { expected, found }))
+            }))
+            .await
+            .transpose();
             Ok::<_, DriverError>(Some((instance, created(&observed), postgres, cluster)))
         })
         .buffered(bound.get())

@@ -5,13 +5,12 @@ use std::io;
 use bollard::models::{ContainerSummary, ExecConfig};
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
-use itertools::{Either, Itertools};
+use itertools::Either;
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use serde::{Serialize, Serializer};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 use zirbana::reference::ProcessReference;
-use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::statistics::ContainerUsage;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
@@ -22,7 +21,6 @@ use zirbana_postgres::statistics::ServerSample as PostgresSample;
 use zirbana_valkey::statistics::ServerSample as ValkeySample;
 
 use super::Sampling;
-use crate::containers::with_loopback;
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::record::{InstanceRecord, Record};
 use crate::report::outcomes::ErrorReport;
@@ -131,7 +129,7 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     let server = OptionFuture::from(selected.map(async |engine| {
         let sampled = async {
             match engine {
-                ServiceEngine::Postgres => postgres(docker, id).await.map(Either::Left),
+                ServiceEngine::Postgres => Ok(Either::Left(zirbana_postgres::docker::sample(docker, id).await?)),
                 _ => valkey(docker, id, engine).await.map(Either::Right),
             }
         };
@@ -162,13 +160,6 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     (Some((id.clone(), ContainerSample { name, application, postgres, redis, pooler, status })), failures)
 }
 
-async fn postgres(docker: &Docker, id: &str) -> Result<PostgresSample, DriverError> {
-    let command = ["psql", "-XqAt", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"];
-    let options = ExecConfig { cmd: Some(command.map(str::to_owned).into()), ..ExecConfig::default() };
-    let output = docker.capture(id, options, Some(PostgresSample::QUERY.as_bytes()), Limits { .. }).await?;
-    Ok(PostgresSample::from_json(&output.success(id, command.iter().join(" "))?).map_err(io::Error::other)?)
-}
-
 async fn valkey(docker: &Docker, id: &str, engine: ServiceEngine) -> Result<ValkeySample, DriverError> {
     let command = [format!("{engine}-cli"), "-e".to_owned(), "--raw".to_owned(), "INFO".to_owned(), "ALL".to_owned()];
     let output = docker.output(id, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
@@ -177,7 +168,7 @@ async fn valkey(docker: &Docker, id: &str, engine: ServiceEngine) -> Result<Valk
 
 async fn pool_sample(docker: &Docker, stored: InstanceRecord<'_>) -> Result<PoolerSample, DriverError> {
     let password = stored.secret(Generated::Password)?;
-    with_loopback(docker, stored.port(POOLER_PORT)?, async |port| Ok(pgbouncer::with_session(port, password, async |connection| PoolerSample::observe(connection).await).await?)).await
+    docker.with_loopback(stored.port(POOLER_PORT)?, async |port| Ok(pgbouncer::with_session(port, password, async |connection| PoolerSample::observe(connection).await).await?)).await
 }
 
 #[expect(clippy::ref_option, reason = "serde hands each field to its serializer by reference")]

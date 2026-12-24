@@ -13,6 +13,7 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::Instance;
+use zirbana_postgres::docker::{Identity, identity};
 use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
 use zirbana_state::journal::{DatabaseIdentity, NativeReceipt, Operation, OperationAction, OperationId, OperationTarget, Revision};
 
@@ -20,7 +21,6 @@ use super::{LaunchFailure, image, task};
 use crate::DeploymentError;
 use crate::host::Host;
 use crate::record::{Deployed, Record};
-use crate::services::postgres::tools;
 use crate::services::serving;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -238,7 +238,8 @@ fn latest_tasks(entry: &Operation, instance: &Name) -> Result<Option<Vec<Process
 
 pub(crate) async fn database_identity(docker: &Docker, project: &Project, instance: &Name, database: &str) -> Result<DatabaseIdentity, DeploymentError> {
     let unit = crate::ownership::unit(project, instance, None).map_err(PlanError::from)?;
-    Ok(tools::database_identity(docker, &unit, database).await?)
+    let Identity { system: cluster, oid } = identity(docker, &unit, database).await?;
+    Ok(DatabaseIdentity { cluster, oid })
 }
 
 pub(crate) fn check_cluster(record: &Record, instance: &Name, native_name: &str, database: DatabaseIdentity) -> Result<(), DeploymentError> {

@@ -1,17 +1,14 @@
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use backon::{ExponentialBuilder, Retryable};
 use itertools::Itertools;
-use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection};
 
 use super::definition::digest;
-use crate::connection::{Endpoints, LOCK_TIMEOUT, execute_formatted};
+use crate::connection::{LOCK_TIMEOUT, execute_formatted};
 use crate::errors::PostgresError;
-use crate::server::Server;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,16 +19,9 @@ pub enum SchemaChange {
     Repaired,
 }
 
-#[derive(Clone, Copy)]
-enum Existing {
-    Preserve,
-    Reconcile,
-}
-
-enum Catalog {
-    Current,
-    MissingInventory,
-    Changed,
+struct Observed {
+    is_current: bool,
+    live: BTreeMap<Object, Definition>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,25 +102,27 @@ impl SchemaObjects<'_> {
         digest(declared.into_iter().chain(observed))
     }
 
-    fn catalog(&self, recorded: Option<&str>, live: &BTreeMap<Object, Definition>) -> Result<Catalog, PostgresError> {
-        let expected = self.signature(live);
+    async fn observed(&self, connection: &mut PgConnection, statements: &[Statement]) -> Result<Option<Observed>, PostgresError> {
+        let recorded = sqlx::query_scalar::<_, Option<String>>("SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = $1").bind(self.name);
+        let Some(recorded) = recorded.fetch_optional(&mut *connection).await? else { return Ok(None) };
+        let live = live_objects(connection, self.name, statements).await?;
         let owned = self.identity_column.is_none_or(|(table, column, data_type)| {
             live.iter().any(|(object, held)| object.kind == ObjectKind::Column && object.parent == table && object.name == column && held.data_type.as_deref() == Some(data_type))
         });
-        let installation = recorded.and_then(|text| crate::tools::decode::<Installation>(text.as_bytes()).ok());
-        let state = match &installation {
-            Some(receipt) if owned && receipt.schema == self.name && receipt.signature == expected => Catalog::Current,
-            Some(receipt) if owned && receipt.schema == self.name => Catalog::Changed,
-            None if owned && recorded == Some(expected.as_str()) => Catalog::MissingInventory,
-            _ => return Err(PostgresError::UnmanagedSchema { schema: self.name.to_owned() }),
-        };
-        for (object, held) in live.iter().filter(|(object, _)| object.kind == ObjectKind::Routine) {
-            let installed = installation.as_ref().is_none_or(|receipt| receipt.functions.get(&object.parent).is_some_and(|signatures| signatures.contains(&object.name)));
-            if !installed || held.removed.is_none() {
-                return Err(PostgresError::refused(object, "the schema owner did not install this function"));
-            }
-        }
-        Ok(state)
+        let receipt = recorded.and_then(|text| PostgresError::decode::<Installation>("comment", text.as_bytes()).ok()).filter(|receipt| owned && receipt.schema == self.name);
+        let receipt = receipt.ok_or_else(|| PostgresError::UnmanagedSchema { schema: self.name.to_owned() })?;
+        let foreign = live
+            .iter()
+            .filter(|(object, _)| object.kind == ObjectKind::Routine)
+            .find(|(object, held)| held.removed.is_none() || receipt.functions.get(&object.parent).is_none_or(|signatures| !signatures.contains(&object.name)));
+        foreign.map_or(Ok(()), |(object, _)| Err(PostgresError::refused(object, "the schema owner did not install this function")))?;
+        Ok(Some(Observed { is_current: receipt.signature == self.signature(&live), live }))
+    }
+
+    async fn lock(&self, connection: &mut PgConnection) -> Result<Vec<Statement>, sqlx::Error> {
+        execute(connection, &format!("SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL lock_timeout = {}", super::milliseconds(self.lock_timeout))).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(self.name).execute(&mut *connection).await?;
+        self.statements(connection).await
     }
 
     async fn create(&self, connection: &mut PgConnection, statements: &[Statement]) -> Result<(), sqlx::Error> {
@@ -140,6 +132,13 @@ impl SchemaObjects<'_> {
             execute(connection, text).await?;
         }
         self.define_functions(connection).await
+    }
+
+    async fn define(&self, connection: &mut PgConnection, statements: &[Statement]) -> Result<(), PostgresError> {
+        self.create(connection, statements).await?;
+        let created = live_objects(connection, self.name, statements).await?;
+        self.record(connection, &created).await?;
+        Ok(execute(connection, self.rows).await?)
     }
 
     async fn define_functions(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
@@ -173,27 +172,27 @@ impl SchemaObjects<'_> {
 
 pub async fn is_current(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<Option<bool>, PostgresError> {
     let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await?;
-    let current = match recorded_signature(&mut transaction, declared.name).await? {
-        Some(recorded) => {
-            let statements = declared.statements(&mut transaction).await?;
-            let live = live_objects(&mut transaction, declared.name, &statements).await?;
-            Some(matches!(declared.catalog(recorded.as_deref(), &live)?, Catalog::Current))
-        }
-        None => None,
-    };
+    let statements = declared.statements(&mut transaction).await?;
+    let observed = declared.observed(&mut transaction, &statements).await?;
     transaction.commit().await?;
-    Ok(current)
+    Ok(observed.map(|observed| observed.is_current))
 }
 
 pub async fn install(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<bool, PostgresError> {
-    apply(connection, declared, Existing::Preserve).await.map(|change| change == SchemaChange::Created)
+    let mut transaction = connection.begin().await?;
+    let statements = declared.lock(&mut transaction).await?;
+    let is_created = match declared.observed(&mut transaction, &statements).await? {
+        None => declared.define(&mut transaction, &statements).await.map(|()| true)?,
+        Some(Observed { is_current: true, .. }) => false,
+        Some(_) => return Err(PostgresError::SchemaChanged { schema: declared.name.to_owned() }),
+    };
+    transaction.commit().await?;
+    Ok(is_created)
 }
 
-pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> { apply(connection, declared, Existing::Reconcile).await }
-
-async fn apply(connection: &mut PgConnection, declared: &SchemaObjects<'_>, existing: Existing) -> Result<SchemaChange, PostgresError> {
+pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> {
     let mut transaction = connection.begin().await?;
-    let change = reconcile_objects(&mut transaction, declared, existing).await?;
+    let change = reconcile_objects(&mut transaction, declared).await?;
     transaction.commit().await?;
     Ok(change)
 }
@@ -208,39 +207,18 @@ pub async fn reconcile_owned(connection: &mut PgConnection, owner: &str, declare
     .fetch_one(&mut *transaction)
     .await?;
     execute(&mut transaction, &assume).await?;
-    let change = reconcile_objects(&mut transaction, declared, Existing::Reconcile).await?;
+    let change = reconcile_objects(&mut transaction, declared).await?;
     execute(&mut transaction, &restore).await?;
     transaction.commit().await?;
     Ok(change)
 }
 
-async fn reconcile_objects(connection: &mut PgConnection, declared: &SchemaObjects<'_>, existing: Existing) -> Result<SchemaChange, PostgresError> {
-    execute(connection, &format!("SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL lock_timeout = {}", super::milliseconds(declared.lock_timeout))).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(declared.name).execute(&mut *connection).await?;
-    let statements = declared.statements(connection).await?;
-    let change = match recorded_signature(connection, declared.name).await? {
-        None => {
-            declared.create(connection, &statements).await?;
-            let created = live_objects(connection, declared.name, &statements).await?;
-            declared.record(connection, &created).await?;
-            SchemaChange::Created
-        }
-        Some(recorded) => {
-            let live = live_objects(connection, declared.name, &statements).await?;
-            match (declared.catalog(recorded.as_deref(), &live)?, existing) {
-                (Catalog::Current, Existing::Preserve) => return Ok(SchemaChange::Unchanged),
-                (Catalog::Current, Existing::Reconcile) => SchemaChange::Unchanged,
-                (_, Existing::Preserve) => return Err(PostgresError::SchemaChanged { schema: declared.name.to_owned() }),
-                (Catalog::MissingInventory, Existing::Reconcile) => {
-                    declared.record(connection, &live).await?;
-                    SchemaChange::Repaired
-                }
-                (Catalog::Changed, Existing::Reconcile) => {
-                    repair(connection, declared, &statements, live).await?;
-                    SchemaChange::Repaired
-                }
-            }
-        }
+async fn reconcile_objects(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> {
+    let statements = declared.lock(connection).await?;
+    let change = match declared.observed(connection, &statements).await? {
+        None => return declared.define(connection, &statements).await.map(|()| SchemaChange::Created),
+        Some(Observed { is_current: true, .. }) => SchemaChange::Unchanged,
+        Some(Observed { live, .. }) => repair(connection, declared, &statements, live).await.map(|()| SchemaChange::Repaired)?,
     };
     execute(connection, declared.rows).await?;
     Ok(change)
@@ -321,23 +299,4 @@ async fn live_objects(connection: &mut PgConnection, schema: &str, statements: &
     Ok(rows.into_iter().map(|Row { object, definition }| (object, definition)).collect())
 }
 
-async fn recorded_signature(connection: &mut PgConnection, schema: &str) -> Result<Option<Option<String>>, sqlx::Error> {
-    sqlx::query_scalar("SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = $1").bind(schema).fetch_optional(connection).await
-}
-
 async fn execute(connection: &mut PgConnection, statement: &str) -> Result<(), sqlx::Error> { sqlx::raw_sql(AssertSqlSafe(statement)).execute(connection).await.map(drop) }
-
-impl Server<'_> {
-    pub async fn has_current_schema(&self, database: &str, declared: &SchemaObjects<'_>) -> Result<Option<bool>, PostgresError> {
-        self.endpoints.with_session(database, async |connection| is_current(connection, declared).await).await
-    }
-
-    pub async fn reconcile_schema(&self, database: &str, owner: &str, password: &SecretString, declared: &SchemaObjects<'_>) -> Result<(), PostgresError> {
-        let grant = sqlx::query_scalar("SELECT format('GRANT CONNECT, CREATE ON DATABASE %I TO %I', $1::text, $2::text)").bind(database).bind(owner);
-        self.endpoints.with_session(database, async |connection| Ok(execute_formatted(connection, grant).await?)).await?;
-        let endpoints = Endpoints { administrator: owner, superuser: false, password, ..self.endpoints };
-        let attempt = async || endpoints.with_session(database, async |connection| reconcile(connection, declared).await.map(drop)).await;
-        let is_blocked = |failure: &PostgresError| failure.query().and_then(sqlx::Error::as_database_error).and_then(sqlx::error::DatabaseError::code).as_deref() == Some("55P03");
-        attempt.retry(ExponentialBuilder::default().with_jitter()).when(is_blocked).await
-    }
-}

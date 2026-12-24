@@ -1,6 +1,4 @@
-use sqlx::postgres::PgArguments;
-use sqlx::query::QueryScalar;
-use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use super::RoleNames;
 use crate::connection::execute_formatted;
@@ -58,16 +56,8 @@ impl SchemaGrant<'_> {
         sqlx::query_scalar(include_str!("privilege_holders.sql")).bind(self.schema).bind(self.tables).bind(self.sequences).bind(self.routines).fetch_all(connection).await
     }
 
-    pub async fn has_excess_object_privileges(&self, connection: &mut PgConnection, role: &str) -> Result<bool, sqlx::Error> {
-        self.excess_object_privileges(role).fetch_optional(connection).await.map(|statements| statements.is_some())
-    }
-
     pub async fn revoke_excess_object_privileges(&self, connection: &mut PgConnection, role: &str) -> Result<(), sqlx::Error> {
-        execute_formatted(connection, self.excess_object_privileges(role)).await
-    }
-
-    fn excess_object_privileges(&self, role: &str) -> QueryScalar<'_, Postgres, String, PgArguments> {
-        sqlx::query_scalar(
+        let statement = sqlx::query_scalar(
             "WITH objects AS (
                  SELECT 'pg_class'::regclass AS catalog, c.oid, c.relowner AS owner, c.relacl AS acl,
                         CASE WHEN c.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS kind,
@@ -87,10 +77,11 @@ impl SchemaGrant<'_> {
              HAVING count(*) > 0",
         )
         .bind(self.schema)
-        .bind(role.to_owned())
+        .bind(role)
         .bind(self.tables)
         .bind(self.sequences)
-        .bind(self.routines)
+        .bind(self.routines);
+        execute_formatted(connection, statement).await
     }
 
     pub async fn grantees(&self, connection: &mut PgConnection, owner: &str) -> Result<Vec<String>, sqlx::Error> {

@@ -9,11 +9,14 @@ use secrecy::SecretString;
 use serde::Serialize;
 use sqlx::postgres::PgRow;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row, TypeInfo, ValueRef};
+use tokio::time::timeout;
 
 use crate::connection::{ADMINISTRATOR, Endpoints};
 use crate::errors::PostgresError;
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const DRAIN: Duration = Duration::from_secs(30);
 
 const DATABASE: &str = "pgbouncer";
 
@@ -144,18 +147,14 @@ pub async fn reload(port: NonZero<u16>, password: &SecretString, expected: &Pool
     active.await?.includes(expected).ok_or_else(|| PostgresError::refused("pooler", "still reports different client or server limits after a reload"))
 }
 
-pub async fn reconnect(port: NonZero<u16>, password: &SecretString, database: Option<&str>) -> Result<(), PostgresError> {
+pub async fn reconnect(port: NonZero<u16>, password: &SecretString, database: Option<&str>, within: Duration) -> Result<bool, PostgresError> {
     let database = database.map_or_else(String::new, |name| format!(" \"{}\"", name.replace('"', "\"\"")));
     with_session(port, password, async |connection| {
-        for command in ["RECONNECT", "WAIT_CLOSE"] {
-            sqlx::raw_sql(AssertSqlSafe(format!("{command}{database}"))).execute(&mut *connection).await?;
-        }
-        Ok(())
+        sqlx::raw_sql(AssertSqlSafe(format!("RECONNECT{database}"))).execute(&mut *connection).await?;
+        timeout(within, sqlx::raw_sql(AssertSqlSafe(format!("WAIT_CLOSE{database}"))).execute(connection)).await.map_or(Ok(false), |drained| drained.map(|_| true))
     })
     .await
 }
-
-// --- [CLIENTS]
 
 async fn clients(connection: &mut PgConnection) -> Result<Vec<(String, i32)>, sqlx::Error> {
     sqlx::raw_sql("SHOW CLIENTS").fetch(connection).and_then(async |row| Ok((row.try_get("user")?, row.try_get("id")?))).try_collect().await

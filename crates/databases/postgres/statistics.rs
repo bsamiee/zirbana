@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use sqlx::types::Json;
 
-use crate::tools::decode;
+use crate::errors::PostgresError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,6 +92,8 @@ pub struct DatabaseActivity {
     pub deadlocks: u64,
     pub temp_bytes: u64,
     pub transaction_age: u64,
+    pub multixact_age: u64,
+    pub size_bytes: u64,
     pub reset: Option<Timestamp>,
 }
 
@@ -120,7 +122,7 @@ impl ServerSample {
 
     pub async fn observe(connection: &mut PgConnection) -> Result<Self, sqlx::Error> { sqlx::query_scalar::<_, Json<Self>>(Self::QUERY).fetch_one(connection).await.map(|Json(sample)| sample) }
 
-    pub fn from_json(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> { decode(bytes) }
+    pub fn from_json(answer: &[u8]) -> Result<Self, PostgresError> { PostgresError::decode("psql", answer) }
 
     pub fn clients(&self) -> impl Iterator<Item = &Backends> { self.backends.iter().filter(|backends| backends.kind == "client backend") }
 }

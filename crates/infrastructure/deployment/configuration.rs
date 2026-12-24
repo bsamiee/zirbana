@@ -25,7 +25,7 @@ pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app Ap
 pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Vec<PathBuf>, DeploymentError> {
     let tree = source_tree(host, &host.root, bound);
     let located = tree.locate_all(apps).await.map_err(DeploymentError::Resources)?;
-    let generated = render(host, &host.root, located, bound).await?;
+    let generated = render(host, &host.root, located).await?;
     let files = tree.write_rendered(generated.into_iter().map(|(app, path, text)| (app.id.name(), path, text))).await?;
     if !files.is_empty() {
         host.register(&checkout(backend, &host.root)).await?;
@@ -33,7 +33,7 @@ pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<
     Ok(files)
 }
 
-pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app App, GeneratedFile)>, bound: NonZero<usize>) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
+pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app App, GeneratedFile)>) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
     let mut files = Vec::with_capacity(located.len());
     for (app, file) in located {
         let mut prepared = Vec::new();
@@ -43,7 +43,7 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
             let folder_root = app.source.folder().ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("needs source files for {key} queries") })?;
             let directory = root.join(&*folder_root.join(folder));
             let statements = statements(app, key, &directory).await?;
-            let described = Box::pin(describe(root, host, &app.fixture(database), statements, bound)).await.map_err(|source| DeploymentError::QueryFiles {
+            let described = Box::pin(describe(root, host, &app.fixture(database), statements)).await.map_err(|source| DeploymentError::QueryFiles {
                 app: app.id.name().clone(),
                 resource: key.clone(),
                 directory,

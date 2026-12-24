@@ -10,7 +10,7 @@ use zirbana_postgres::roles::{Role, RoleState};
 use zirbana_postgres::schema::Comparison;
 use zirbana_postgres::schema::definition::DeclaredSchema;
 use zirbana_postgres::server::LiveState;
-use zirbana_postgres::{DatabaseChange, DatabaseSpec, ServerSpec};
+use zirbana_postgres::{DatabaseChange, DatabaseSpec};
 
 use super::fixtures::{FREE, files, requested, roles, server, spec};
 
@@ -123,9 +123,10 @@ fn database_changes_keep_native_prerequisites_in_order(
         library_paths: library_paths("$system"),
         extension_changes: [(PORTFOLIO.to_owned(), proposals.into_iter().collect())].into(),
         databases: database.map(|held| (PORTFOLIO.to_owned(), held)).into_iter().collect(),
+        free_bytes: Some(FREE * 2),
         ..server(14)
     };
-    let got = ServerSpec { free_bytes: Some(FREE * 2), ..spec(&[wanted]) }.plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
+    let got = spec(&[wanted]).plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
     assert_eq!(got.changes.into_iter().filter(|step| matches!(step.target(), ChangeTarget::Database(_))).collect::<Vec<_>>(), expected, "{wanted:?} with {observed:?}");
     Ok(())
 }

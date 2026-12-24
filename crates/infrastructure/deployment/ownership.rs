@@ -129,11 +129,7 @@ pub fn checkout(backend: &Name, root: &Path) -> Project {
 }
 
 #[must_use]
-pub fn fixture(owner: Owner, scope: Option<&str>) -> Project {
-    let Owner { home, session, engine: _ } = &owner;
-    let scope = scope.map_or_default(|scope| format!(".{scope}"));
-    Project::new(NAMESPACE, format!("fixture.{session}.{home}{scope}")).owned_by(owner)
-}
+pub fn fixture(owner: Owner) -> Project { Project::new(NAMESPACE, format!("fixture.{}.{}", owner.session, owner.home)).owned_by(owner) }
 
 pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, InvalidValue> { unit_name(instance, unit).map(|name| project.container_name(name)) }
 

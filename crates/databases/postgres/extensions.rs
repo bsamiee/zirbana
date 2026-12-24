@@ -1,14 +1,13 @@
 use std::collections::BTreeMap;
 
-use futures::future::OptionFuture;
-use futures::stream::{self, StreamExt};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
 use sqlx::types::Json;
 use sqlx::{Connection, FromRow, PgConnection};
 
-use crate::connection::{execute_formatted, existing_databases};
+use crate::connection::execute_formatted;
+use crate::databases::{Database, DatabaseSpec};
 use crate::errors::PostgresError;
 use crate::server::Server;
 
@@ -26,39 +25,21 @@ pub struct ExtensionChange {
     pub dependency: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ExtensionRequest<'request> {
-    pub extensions: &'request BTreeMap<String, Option<String>>,
-    pub settings: &'request BTreeMap<String, String>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [OBSERVATION]
 
 impl Server<'_> {
-    pub async fn extension_changes(&self, requested: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, NEVec<PostgresError>> {
-        let wanted = requested.iter().filter(|(_, request)| !request.extensions.is_empty()).collect::<Vec<_>>();
+    pub(crate) async fn extension_changes(&self, databases: &[DatabaseSpec<'_>], held: &BTreeMap<String, Database>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, NEVec<PostgresError>> {
+        let wanted = databases.iter().filter(|database| !database.extensions.is_empty()).collect::<Vec<_>>();
         if wanted.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let names = wanted.iter().map(|(name, _)| **name).collect::<Vec<_>>();
-        let existing = self.endpoints.with_session(self.endpoints.database, async |connection| Ok(existing_databases(connection, &names).await?)).await?;
-        let installed = stream::iter(wanted)
-            .map(async |(&name, &ExtensionRequest { extensions, settings })| {
-                let held = OptionFuture::from(existing.contains(name).then(|| self.endpoints.with_session(name, async |connection| Ok(installed(connection).await?)))).await.transpose()?;
-                Ok::<_, PostgresError>((name, extensions, paths(settings), held.unwrap_or_default()))
-            })
-            .buffered(self.concurrency.get())
-            .collect::<Vec<_>>()
-            .await;
         let changes = self.endpoints.with_session(self.endpoints.database, async |connection| {
-            let mut outcomes = Vec::with_capacity(installed.len());
-            for database in installed {
-                outcomes.push(match database {
-                    Ok((name, extensions, paths, held)) => changes(&mut *connection, name, extensions, &paths, &held).await.map(|changes| (name.to_owned(), changes)),
-                    Err(error) => Err(error),
-                });
+            let mut outcomes = Vec::with_capacity(wanted.len());
+            for DatabaseSpec { name, extensions, settings, .. } in wanted {
+                let installed = held.get(*name).map_or(const { &BTreeMap::new() }, |database| &database.extensions);
+                outcomes.push(changes(&mut *connection, name, extensions, &paths(settings), installed).await.map(|changes| ((*name).to_owned(), changes)));
             }
             Ok(outcomes)
         });

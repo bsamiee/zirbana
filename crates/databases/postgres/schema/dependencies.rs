@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
+use itertools::{EitherOrBoth, Itertools};
 use nonempty_collections::NEVec;
 use petgraph::algo::{kosaraju_scc, toposort};
 use petgraph::graphmap::DiGraphMap;
@@ -50,23 +50,41 @@ impl Dependency {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct SchemaCatalog {
-    pub(super) names: BTreeSet<String>,
-    tables: BTreeMap<String, BTreeSet<String>>,
-    extension_tables: BTreeMap<String, BTreeSet<String>>,
-    pub(super) retained_tables: BTreeMap<String, BTreeSet<String>>,
+pub struct SchemaCatalog {
+    pub names: BTreeSet<String>,
+    pub tables: BTreeMap<String, BTreeSet<String>>,
+    pub extension_tables: BTreeMap<String, BTreeSet<String>>,
+    pub retained_tables: BTreeMap<String, BTreeSet<String>>,
     edges: BTreeSet<Dependency>,
-    pub(super) reserved: Vec<String>,
-    pub(super) unsupported: Vec<String>,
+    pub options: BTreeMap<String, (String, Option<String>)>,
+    pub reserved: Vec<String>,
+    pub unsupported: Vec<String>,
 }
 
 impl SchemaCatalog {
-    pub(super) fn ignored_tables(&self, desired: &Self, schema: &str) -> Vec<String> {
+    pub fn require_supported(&self, database: &str) -> Result<(), PostgresError> {
+        let refusals = [("reserved", &self.reserved), ("unsupported", &self.unsupported)].into_iter().filter(|(_, objects)| !objects.is_empty());
+        let refusal = refusals.map(|(kind, objects)| format!("declares {kind} {}", objects.iter().format(", "))).join(", ");
+        refusal.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), refusal))
+    }
+
+    #[must_use]
+    pub fn option_changes(&self, desired: &BTreeMap<String, (String, Option<String>)>) -> Vec<String> {
+        let changes = self.options.iter().merge_join_by(desired, |(held, _), (wanted, _)| held.cmp(wanted)).filter_map(|option| match option {
+            EitherOrBoth::Left((_, (_, reset))) => reset.as_ref(),
+            EitherOrBoth::Right((_, (set, _))) => Some(set),
+            EitherOrBoth::Both((_, (held, _)), (_, (wanted, _))) => (held != wanted).then_some(wanted),
+        });
+        changes.cloned().collect()
+    }
+
+    #[must_use]
+    pub fn ignored_tables(&self, desired: &Self, schema: &str) -> Vec<String> {
         let declared = desired.tables.get(schema);
         self.extension_tables.get(schema).into_iter().flatten().filter(|name| declared.is_none_or(|tables| !tables.contains(*name))).cloned().collect()
     }
 
-    pub(super) fn order<'schema>(
+    pub fn order<'schema>(
         &'schema self,
         desired: &'schema Self,
         database: &str,

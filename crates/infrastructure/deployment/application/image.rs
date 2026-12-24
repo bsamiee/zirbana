@@ -93,7 +93,7 @@ pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'
         .locate_all(apps)
         .await
         .map_err(|errors| DeploymentError::Resources(errors.into_nonempty_iter().map(|(name, error)| (name, rewrite_error(error, &view_root, &canonical_root))).collect()))?;
-    let rendered = Box::pin(crate::configuration::render(host, &view_root, located, bound)).await?;
+    let rendered = Box::pin(crate::configuration::render(host, &view_root, located)).await?;
     drop(view);
     let generated = rendered.into_iter().map(|(app, file, text)| {
         let path = file.into_os_string().into_string().map_err(|value| io::Error::new(ErrorKind::InvalidFilename, value.display().to_string()))?;

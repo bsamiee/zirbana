@@ -108,6 +108,37 @@ with recursive partman(parent, template) as (
     select v.dependent, e.prerequisite, e.kind, e.object_path, e.signature, e.column_path, v.view_path, v.retained, e.view_path
     from edges e join dependencies v on v.prerequisite = e.dependent and v.kind = 'relation' and v.object_path = e.view_path
     where e.dependent = e.prerequisite and v.view_path is not null and v.view_path <> e.view_path
+), relations as (
+    select c.oid, c.relkind, c.relreplident, c.reloptions, c.reltoastrelid, case c.relkind when 'i' then 'ALTER INDEX ' else 'ALTER TABLE ONLY ' end || c.oid::regclass as subject
+    from pg_class c join namespaces n on n.oid = c.relnamespace
+    where c.relkind in ('r', 'p', 'm', 'i') and not exists (select from extension_members m where m.classid = 'pg_class'::regclass and m.objid = c.oid)
+      and not exists (select from runtime_members m where m.classid = 'pg_class'::regclass and m.objid = c.oid)
+), storage(subject, name, value) as (
+    select subject, split_part(o, '=', 1), substr(o, strpos(o, '=') + 1) from relations cross join unnest(reloptions) o where relkind <> 'i'
+    union all select subject, 'toast.' || split_part(o, '=', 1), substr(o, strpos(o, '=') + 1) from relations r join pg_class t on t.oid = r.reltoastrelid cross join unnest(t.reloptions) o
+), columns as (
+    select r.*, a.attstorage, a.attcompression, a.attstattarget, a.attoptions, t.typstorage,
+           format('%s ALTER COLUMN %s', r.subject, case r.relkind when 'i' then a.attnum::text else quote_ident(a.attname) end) as target
+    from relations r join pg_attribute a on a.attrelid = r.oid and a.attnum > 0 and not a.attisdropped join pg_type t on t.oid = a.atttypid
+), options(subject, option, set, reset) as (
+    select subject, name, format('%s SET (%s=%L)', subject, name, value), format('%s RESET (%s)', subject, name) from storage
+    union all select target, name, format('%s SET (%s=%L)', target, name, value), format('%s RESET (%s)', target, name)
+        from columns cross join unnest(attoptions) o cross join lateral (values (split_part(o, '=', 1), substr(o, strpos(o, '=') + 1))) given(name, value) where relkind <> 'i' and starts_with(name, 'n_distinct')
+    union all select target, 'storage', format('%s SET STORAGE %s', target, case attstorage when 'p' then 'PLAIN' when 'e' then 'EXTERNAL' when 'm' then 'MAIN' else 'EXTENDED' end), target || ' SET STORAGE DEFAULT'
+        from columns where relkind <> 'i' and attstorage <> typstorage
+    union all select target, 'compression', format('%s SET COMPRESSION %s', target, case attcompression when 'l' then 'lz4' else 'pglz' end), target || ' SET COMPRESSION DEFAULT'
+        from columns where relkind <> 'i' and attcompression <> ''
+    union all select target, 'statistics', format('%s SET STATISTICS %s', target, attstattarget), target || ' SET STATISTICS DEFAULT' from columns where attstattarget is not null
+    union all select subject, 'replica identity', subject || ' REPLICA IDENTITY ' || case relreplident when 'f' then 'FULL' when 'n' then 'NOTHING'
+            else (select format('USING INDEX %I', i.relname) from pg_index x join pg_class i on i.oid = x.indexrelid where x.indrelid = r.oid and x.indisreplident) end,
+            subject || ' REPLICA IDENTITY DEFAULT'
+        from relations r where relkind in ('r', 'p') and relreplident <> 'd'
+    union all select subject, 'cluster', format('%s CLUSTER ON %I', subject, i.relname), null
+        from relations r join pg_index x on x.indrelid = r.oid and x.indisclustered join pg_class i on i.oid = x.indexrelid
+    union all select routine, 'cost', format('%s COST %s', routine, p.procost), format('%s COST %s', routine, usual)
+        from pg_proc p join namespaces n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
+        cross join lateral (values ('ALTER FUNCTION ' || p.oid::regprocedure, case when l.lanname in ('c', 'internal') then 1 else 100 end)) given(routine, usual)
+        where p.prokind in ('f', 'w') and p.procost <> usual and not exists (select from extension_members m where m.classid = 'pg_proc'::regclass and m.objid = p.oid)
 ), unsupported as (
     select distinct classid, objid from pg_depend
     where deptype = 'n' and (
@@ -124,6 +155,10 @@ with recursive partman(parent, template) as (
     union all select 'pg_user_mapping'::regclass, oid from pg_user_mapping
     union all select 'pg_class'::regclass, ftrelid from pg_foreign_table
     union all select 'pg_language'::regclass, oid from pg_language where lanispl
+    union all select 'pg_rewrite'::regclass, r.oid from pg_rewrite r join pg_class c on c.oid = r.ev_class join namespaces n on n.oid = c.relnamespace where r.rulename <> '_RETURN'
+        and not exists (select from extension_members m where m.classid = 'pg_class'::regclass and m.objid = c.oid)
+    union all select 'pg_constraint'::regclass, k.oid from pg_constraint k join namespaces n on n.oid = k.connamespace where not k.conenforced
+        and not exists (select from extension_members m where m.classid = 'pg_class'::regclass and m.objid = k.conrelid or m.classid = 'pg_type'::regclass and m.objid = k.contypid)
     union all select 'pg_subscription'::regclass, oid from pg_subscription where subdbid = (select oid from pg_database where datname = current_database())
     union all select 'pg_extension'::regclass, e.oid from pg_extension e
         join pg_database d on d.datdba = e.extowner and d.datname = current_database()
@@ -147,6 +182,7 @@ select jsonb_build_object(
                                          order by dependent, prerequisite, kind, object_path, signature, column_path, view_path, through_path), '[]')
               from edges r join namespaces a on a.nspname = r.dependent
               where dependent <> prerequisite or retained),
+    'options', (select coalesce(jsonb_object_agg(concat_ws(' ', subject, option), jsonb_build_array(set, reset)), '{}') from options),
     'reserved', (select coalesce(jsonb_agg(nspname order by nspname), '[]') from pg_namespace
                  where nspname in (select value from jsonb_array_elements_text(:'reserved'::jsonb))),
     'unsupported', (select coalesce(jsonb_agg(concat_ws(' ', o.type, o.identity) order by o.type, o.identity), '[]')

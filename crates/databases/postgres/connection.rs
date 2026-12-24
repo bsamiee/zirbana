@@ -1,10 +1,9 @@
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeSet;
 
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::postgres::{PgArguments, PgConnectOptions, PgDatabaseError, PgSslMode};
+use sqlx::postgres::{PgArguments, PgConnectOptions, PgSslMode};
 use sqlx::query::QueryScalar;
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres};
 use validated::Validated;
@@ -84,9 +83,3 @@ pub(crate) async fn execute_formatted(connection: &mut PgConnection, statement: 
         None => Ok(()),
     }
 }
-
-pub(crate) async fn existing_databases(connection: &mut PgConnection, names: &[&str]) -> Result<BTreeSet<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT datname::text FROM pg_catalog.pg_database WHERE datname::text = ANY($1)").bind(names).fetch_all(connection).await.map(|rows| rows.into_iter().collect())
-}
-
-pub(crate) fn login_error(source: &sqlx::Error) -> Option<(&str, Option<&str>)> { source.as_database_error()?.try_downcast_ref::<PgDatabaseError>().map(|error| (error.code(), error.routine())) }

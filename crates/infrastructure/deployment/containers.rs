@@ -1,9 +1,7 @@
-use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
-use futures::future::OptionFuture;
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, Supervision};
@@ -15,9 +13,8 @@ use zirbana_docker::containers::health::{Check, unchecked};
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::images::ImageReference;
 use zirbana_docker::networks::HOST_ALIAS;
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Gateway, Host, Label, Project};
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Gateway, Label, Project};
 use zirbana_registry::PinnedImage;
-use zirbana_ssh::forwarding::Forward;
 
 use crate::DeploymentError;
 use crate::ownership::NAMESPACE;
@@ -82,7 +79,7 @@ pub(crate) fn spec<I>(
         cmd: command.as_ref().map(|command| command.iter().cloned().collect()).or(base.cmd),
         healthcheck: base.healthcheck.or_else(|| Some(unchecked())),
         stop_signal: signal.map(|signal| format!("SIG{signal}")).or(base.stop_signal),
-        stop_timeout: Some(stop.seconds()),
+        stop_timeout: base.stop_timeout.or(Some(stop.seconds())),
         networking_config: Some(NetworkingConfig { endpoints_config: Some(networks.iter().map(endpoint).collect()) }),
         host_config: Some(HostConfig {
             restart_policy: Some(RestartPolicy { name: Some(policy), maximum_retry_count: Some(retries) }),
@@ -122,22 +119,4 @@ pub(crate) async fn read_file(docker: &Docker, container: &str, path: &str) -> R
 
 pub(crate) async fn write_file(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), content: &[u8]) -> Result<(), DockerError> {
     docker.replace_file(container, File { path, uid, gid, content, .. }).await
-}
-
-pub(crate) async fn with_loopback<T, E>(docker: &Docker, port: NonZero<u16>, run: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, E>
-where E: From<DockerError> {
-    let forward = match docker.host() {
-        Host::Ssh(connection) => Some(connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, port.get())).into()).await.map_err(DockerError::from)?),
-        _ => None,
-    };
-    let result = run(forward.as_ref().map_or(port, Forward::port)).await;
-    let closed = OptionFuture::from(forward.map(Forward::close)).await.transpose().map_err(DockerError::from);
-    match (result, closed) {
-        (result, Ok(_)) => result,
-        (Ok(_), Err(error)) => Err(error.into()),
-        (Err(error), Err(close)) => {
-            tracing::warn!(%close, "could not close the forwarded port");
-            Err(error)
-        }
-    }
 }

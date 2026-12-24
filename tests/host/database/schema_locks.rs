@@ -98,7 +98,7 @@ async fn an_expired_lock_wait_keeps_completed_schemas_and_the_next_apply_finishe
     }?;
     assert_matches!(
         failures.split_first(),
-        (DriverError::SchemaApply { database, schema, completed, source: deref!(DriverError::Docker(DockerError::Exited { command, stderr, .. })) }, [])
+        (DriverError::Postgres(PostgresError::SchemaApply { database, schema, completed, source: deref!(PostgresError::Docker(deref!(DockerError::Exited { command, stderr, .. }))) }), [])
             if database == DATABASE && schema == blocked && completed == prefix && command == "pgschema" && stderr.contains("(SQLSTATE 55P03)"),
         "{blocker} with a {budget} lock timeout"
     );

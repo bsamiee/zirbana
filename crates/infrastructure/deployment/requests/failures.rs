@@ -119,8 +119,6 @@ impl DeploymentError {
             Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
             Self::Encode(_) | Self::Undrawn { .. } => FailureClass::Defect,
             Self::Backup(BackupError::Independent(_) | BackupError::Repository(_))
-            | Self::DescribeStatement(zirbana_postgres::statements::DescribeError::Unavailable { .. })
-            | Self::FixtureConnection
             | Self::Metrics(_)
             | Self::NoDocker { .. }
             | Self::PartialMetrics
@@ -212,15 +210,29 @@ fn docker(error: &DockerError) -> FailureClass {
     }
 }
 
+fn postgres(error: &PostgresError) -> FailureClass {
+    match error {
+        PostgresError::Independent(errors) => most(errors.iter().map(postgres)),
+        PostgresError::Cleanup { source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
+        PostgresError::Docker(source) => docker(source),
+        PostgresError::Io(source) => source.into(),
+        PostgresError::Database(_)
+        | PostgresError::Hazards { .. }
+        | PostgresError::Refused { .. }
+        | PostgresError::Restore(_)
+        | PostgresError::Statement(zirbana_postgres::statements::DescribeError::Rejected { .. }) => FailureClass::Refused,
+        _ => FailureClass::Unavailable,
+    }
+}
+
 fn driver(error: &DriverError) -> FailureClass {
     match error {
-        DriverError::SchemaApply { source, .. } | DriverError::HelperCleanup { source, .. } => driver(source),
         DriverError::Checkout(crate::ownership::CheckoutError::Cleanup { source, .. }) => source.class(),
         DriverError::Checkout(crate::ownership::CheckoutError::Record { source, .. })
         | DriverError::Io(source)
         | DriverError::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
-        | DriverError::Machine(MachineError::Io(source))
-        | DriverError::Postgres(PostgresError::Io(source)) => source.into(),
+        | DriverError::Machine(MachineError::Io(source)) => source.into(),
+        DriverError::Postgres(source) => postgres(source),
         DriverError::Docker(source) => docker(source),
         DriverError::Registry(source) => registry(source),
         DriverError::Machine(MachineError::Ssh(source)) => ssh(source),
@@ -228,7 +240,6 @@ fn driver(error: &DriverError) -> FailureClass {
         DriverError::Checkout(crate::ownership::CheckoutError::Daemon { .. } | crate::ownership::CheckoutError::Identity { .. } | crate::ownership::CheckoutError::Legacy { .. })
         | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_))
         | DriverError::Plan(_)
-        | DriverError::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
         | DriverError::Record(_)
         | DriverError::Unshared { .. } => FailureClass::Refused,
         DriverError::ObjectStorage(source) => storage(source),

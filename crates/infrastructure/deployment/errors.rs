@@ -104,23 +104,6 @@ pub enum DriverError {
     MissingReceiver { queue: Owner, database: String },
     #[error("{owner} requests a {category} without a provisioning driver")]
     Unshared { owner: Owner, category: ServiceKind },
-    #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
-        [] => String::new(),
-        names => format!(" after applying {}", names.iter().format(", ")),
-    })]
-    SchemaApply {
-        database: String,
-        schema: String,
-        completed: Vec<String>,
-        #[source]
-        source: Box<Self>,
-    },
-    #[error("the PostgreSQL helper also failed to close: {}", Report::new(cleanup.as_ref()))]
-    HelperCleanup {
-        #[source]
-        source: Box<Self>,
-        cleanup: Box<DockerError>,
-    },
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error(transparent)]
@@ -252,10 +235,6 @@ pub enum DeploymentError {
     Queries { app: Name, source: Box<zirbana_configuration::queries::QueryError> },
     #[error("cannot describe queries for `{app}.{resource}` in `{}`", .directory.display())]
     QueryFiles { app: Name, resource: zirbana::names::Key, directory: std::path::PathBuf, source: Box<Self> },
-    #[error("the PostgreSQL fixture returned no direct application connection")]
-    FixtureConnection,
-    #[error(transparent)]
-    DescribeStatement(#[from] zirbana_postgres::statements::DescribeError),
     #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
     Cleanup { source: Box<Self>, cleanup: Box<Self> },
     #[error(fmt = stranger)]

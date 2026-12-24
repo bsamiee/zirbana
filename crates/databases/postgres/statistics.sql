@@ -49,7 +49,8 @@ with position as materialized (
 ), databases as (
     select coalesce(jsonb_object_agg(stat.datname, jsonb_build_object(
                'commits', xact_commit, 'rollbacks', xact_rollback, 'blocks_read', blks_read, 'blocks_hit', blks_hit,
-               'deadlocks', deadlocks, 'temp_bytes', temp_bytes, 'transaction_age', greatest(age(datfrozenxid), 0), 'reset', stats_reset
+               'deadlocks', deadlocks, 'temp_bytes', temp_bytes, 'transaction_age', greatest(age(datfrozenxid), 0),
+               'multixact_age', mxid_age(datminmxid), 'size_bytes', pg_database_size(db.oid), 'reset', stats_reset
            )), '{}'::jsonb) as databases
     from pg_catalog.pg_stat_database stat join pg_catalog.pg_database db on db.oid = stat.datid
     where not db.datistemplate
@@ -78,7 +79,8 @@ with position as materialized (
                 then greatest(pg_wal_lsn_diff(current_lsn, slots.oldest_retained_lsn), 0) end as retained_wal_bytes,
            (select jsonb_object_agg(command, count) from (
                select command, count(*) from pg_catalog.pg_stat_progress_repack group by command
-               union all select 'VACUUM', count(*) from pg_catalog.pg_stat_progress_vacuum
+               union all select concat('VACUUM ', mode, ' by ', started_by), count(*) from pg_catalog.pg_stat_progress_vacuum group by 1
+               union all select 'ANALYZE', count(*) from pg_catalog.pg_stat_progress_analyze
                union all select 'CREATE INDEX', count(*) from pg_catalog.pg_stat_progress_create_index
                union all select 'BASE_BACKUP', count(*) from pg_catalog.pg_stat_progress_basebackup
             ) running) as maintenance,

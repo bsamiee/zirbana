@@ -12,20 +12,20 @@ use zirbana::names::Name;
 use zirbana::resource::postgres::Setting;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Host, Project};
-use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
+use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_placement::placement::Placement;
-use zirbana_placement::postgres::{Installation, PORT};
+use zirbana_placement::postgres::Installation;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
-use zirbana_postgres::Endpoints;
 use zirbana_postgres::configuration::SettingChanges;
-use zirbana_postgres::extensions::{ExtensionChange, ExtensionRequest};
+use zirbana_postgres::extensions::ExtensionChange;
+use zirbana_postgres::{Endpoints, PostgresError, Server, ServerSpec};
 use zirbana_state::environment::Snapshot;
 
 use super::{Inventory, ssh};
-use crate::containers::{pinned, with_loopback};
-use crate::record::{Deployed, InstanceRecord};
-use crate::services::postgres::configuration::{ARGUMENT, changes};
-use crate::services::postgres::{invalid, requested_extensions, server, written};
+use crate::containers::pinned;
+use crate::record::Deployed;
+use crate::services::ServiceTarget;
+use crate::services::postgres::{DatabaseRequest, InstalledServer, invalid, passwords, recorded_roles};
 use crate::{DeploymentError, RecordError};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -46,6 +46,8 @@ pub struct Service {
     parameters: Option<SettingChanges>,
     #[serde(skip_serializing_if = "Option::is_none")]
     extensions: Option<BTreeMap<String, Vec<ExtensionChange>>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    outdated_collations: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unavailable: Vec<String>,
 }
@@ -77,6 +79,7 @@ impl fmt::Display for Service {
                 write!(f, "\n    {database} {} {previous} → {}{dependency}", change.name, change.version)
             })
         })?;
+        self.outdated_collations.iter().try_for_each(|(database, version)| write!(f, "\n    {database} rebuild text indexes sorted by collation version {version}"))?;
         self.unavailable.iter().try_for_each(|failed| write!(f, "\n    unknown: {failed}"))
     }
 }
@@ -89,6 +92,7 @@ struct Machine<'host> {
     settings: &'host BTreeMap<String, Setting>,
     docker: Docker,
     observed: Observation,
+    memory: (Option<u64>, usize),
     bound: NonZero<usize>,
 }
 
@@ -113,29 +117,25 @@ impl Machine<'_> {
         let created = volume.and_then(crate::record::created);
         let volume = volume.map(|held| held.name.clone());
         let running = self.running(&unit);
-        let config = running.and_then(|container| container.config.as_ref());
         let running_image = running.and_then(|held| held.image.clone());
-        let databases = instance
-            .shares
-            .iter()
-            .filter_map(|share| match &share.kind {
-                ShareKind::Database { extensions, settings, .. } => Some((share.native_name.as_str(), extensions, (requested_extensions(extensions), written(settings)))),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let databases = instance.shares.iter().filter_map(|share| match &share.kind {
+            ShareKind::Database { extensions, settings, limits, .. } => Some((extensions, DatabaseRequest::new((&share.owner, &share.native_name), (extensions, settings), *limits, share.replicas))),
+            _ => None,
+        });
+        let (requested, databases): (Vec<_>, Vec<_>) = databases.unzip();
         let unsupported = invalid(target);
         let (image, desired) = match engine {
             ServiceEngine::Postgres => {
-                let requested = Installation::requested(databases.iter().map(|&(database, extensions, _)| (database, extensions))).map_err(&unsupported)?;
+                let installation = Installation::requested(databases.iter().map(|database| database.native_name).zip(requested)).map_err(&unsupported)?;
                 let installation = match &volume {
-                    Some(_) => requested.preserving(stored.and_then(|record| record.instance.postgres.as_deref())).map_err(&unsupported)?,
-                    None => requested,
+                    Some(_) => installation.preserving(stored.and_then(|record| record.instance.postgres.as_deref())).map_err(&unsupported)?,
+                    None => installation,
                 };
-                (pinned(&installation.image()), Some(installation.parameters(self.settings).map_err(&unsupported)?))
+                let installed = InstalledServer::new(&installation, self.settings, self.memory).map_err(&unsupported)?;
+                (installed.image.clone(), Some(installed))
             }
             _ => (pinned(engine.image()), None),
         };
-        let identity = running.and_then(|held| held.id.as_deref()).filter(|_| config.and_then(|body| body.cmd.as_ref()).is_some_and(|args| args.iter().any(|word| word == ARGUMENT)));
         let digest = image.digest.to_string();
         let running_manifest = running.and_then(|held| held.image_manifest_descriptor.as_ref()?.digest.as_deref());
         let holds = async |name: &str| self.docker.image(name, None).await.map(|held| held.is_some_and(|held| held.has_digest(&image.digest)));
@@ -149,25 +149,27 @@ impl Machine<'_> {
         let (cached, compatible) = tokio::join!(holds(&image.reference), native);
         let mut unavailable = Vec::new();
         let known = stored.filter(|_| answer(compatible.map(Some), &mut unavailable) == Some(true));
-        let requests = databases.iter().map(|(database, _, (extensions, settings))| (*database, ExtensionRequest { extensions, settings })).collect();
+        let server =
+            stored.filter(|_| running.is_some() && desired.is_some()).map(|stored| ServiceTarget { docker: &self.docker, project: self.project, stored, bound: self.bound }.postgres()).transpose()?;
         let (parameters, proposed) = tokio::join!(
-            OptionFuture::from(identity.zip(desired.as_ref()).zip(stored).map(async |((id, settings), record)| {
-                Ok::<_, DeploymentError>(changes(&self.docker, id, record.secret(Generated::Password)?, settings, record.instance.system_identifier).await?)
+            OptionFuture::from(server.zip(desired.as_ref()).map(async |(live, installed)| live.setting_changes(&installed.configuration()).await)),
+            OptionFuture::from(known.zip(server).map(async |(record, live)| {
+                let specs = databases.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
+                let recorded = recorded_roles(&databases, record.instance);
+                let spec = ServerSpec { databases: &specs, logins: &[], recorded: &recorded };
+                let observing = async |administered: Server<'_>| {
+                    let direct = Server { endpoints: Endpoints { pooler: None, ..administered.endpoints }, ..administered };
+                    Ok::<_, PostgresError>(direct.observe(&spec, &passwords(record.instance)).await)
+                };
+                live.administer(observing).await?.map_err(DeploymentError::from)
             })),
-            OptionFuture::from(known.map(|record| self.extensions(record, &requests))),
         );
         let pull = answer(cached.map(|cached| Some(!cached)), &mut unavailable);
         let parameters = answer(parameters.transpose(), &mut unavailable);
-        let extensions = answer(proposed.transpose(), &mut unavailable);
-        Ok(Service { image: image.reference, pull, running_image, volume, created, parameters, extensions, unavailable })
-    }
-
-    async fn extensions(&self, stored: InstanceRecord<'_>, databases: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {
-        if databases.values().all(|requested| requested.extensions.is_empty()) {
-            return Ok(BTreeMap::new());
-        }
-        let password = stored.secret(Generated::Password)?;
-        with_loopback(&self.docker, stored.port(PORT)?, async |port| Ok(server(Endpoints { server: port, password, .. }, self.bound).extension_changes(databases).await?)).await
+        let (extensions, outdated_collations) = answer(proposed.transpose(), &mut unavailable)
+            .map(|live| (live.extension_changes, live.databases.into_iter().filter_map(|(name, held)| Some((name, held.outdated_collation?))).collect()))
+            .unzip();
+        Ok(Service { image: image.reference, pull, running_image, volume, created, parameters, extensions, outdated_collations: outdated_collations.unwrap_or_default(), unavailable })
     }
 }
 
@@ -196,7 +198,12 @@ impl Inventory {
                     let connection = machines.get(machine).ok_or_else(|| DeploymentError::Unplaced { environment: machine.clone() })?;
                     let docker = Docker::connect(Host::from(connection))?;
                     let observed = docker.observe_project(project, bound).await?;
-                    let host = Machine { project, state, settings, docker, observed, bound };
+                    let memory = match self.machines.get(machine).and_then(|held| Some(&held.host.as_ref()?.docker)) {
+                        Some(ssh::Docker::Available { memory_bytes, .. }) => *memory_bytes,
+                        _ => None,
+                    };
+                    let servers = instances.iter().filter(|(_, engine)| *engine == ServiceEngine::Postgres).count();
+                    let host = Machine { project, state, settings, docker, observed, memory: (memory, servers), bound };
                     let results =
                         stream::iter(instances).map(async |(instance, engine)| (instance.name().clone(), host.service(instance, engine).await)).buffered(bound.get()).collect::<Vec<_>>().await;
                     Ok::<_, DeploymentError>(results)

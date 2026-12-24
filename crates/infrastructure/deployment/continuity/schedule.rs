@@ -17,7 +17,7 @@ use zirbana_docker::{DockerError, Host, Project};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
-use zirbana_placement::postgres::PORT;
+use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_placement::services::Instance;
 use zirbana_service_manager::{Schedule, ScheduledService, Scope, ServiceId};
 
@@ -77,7 +77,7 @@ pub(crate) async fn schedule(
                     let system_identifier = stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(name))?;
                     let source = crate::record::Instance {
                         secrets: [(Generated::Password, stored.secret(Generated::Password)?.clone())].into(),
-                        ports: [(PORT, stored.port(PORT)?)].into(),
+                        ports: [(PORT, stored.port(PORT)?), (POOLER_PORT, stored.port(POOLER_PORT)?)].into(),
                         system_identifier: Some(system_identifier),
                         ..crate::record::Instance::default()
                     };
@@ -131,7 +131,6 @@ pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, Deploymen
         return Err(BackupError::NoDatabases(environment).into());
     }
     lifetime.bound(Some(policy.every));
-    let deadline = lifetime.deadline();
     let started = Timestamp::now();
     let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
     let cutoff = started.saturating_sub(*policy.every.as_ref()).map_err(std::io::Error::other)?.as_millisecond().max(0).cast_unsigned();
@@ -147,8 +146,8 @@ pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, Deploymen
                 let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
                 let subject = database.subject();
                 storage.discard_unfinished(&subject, |pending| pending.get_version() == Some(Version::SortRand) && pending < expired).await?;
-                let (captured, file) = Box::pin(postgres::capture(target, &database.name, deadline)).await?;
-                captured.portable()?;
+                let (captured, file) = Box::pin(postgres::capture(target, &database.name)).await?;
+                postgres::portable(&captured)?;
                 Ok(storage.save(&subject, id, &captured, file.path()).await?)
             });
             Box::pin(archived).await

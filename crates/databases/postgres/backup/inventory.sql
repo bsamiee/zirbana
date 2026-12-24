@@ -15,9 +15,21 @@ SELECT pg_catalog.json_build_object(
         'collation', datcollate,
         'ctype', datctype,
         'locale', datlocale,
-        'icu_rules', daticurules,
-        'collation_version', pg_catalog.pg_database_collation_actual_version(oid)
-    )
+        'icu_rules', daticurules
+    ),
+    'sequences', coalesce((
+        SELECT pg_catalog.json_object_agg(
+            pg_catalog.format('%I.%I', n.nspname, c.relname),
+            pg_catalog.json_build_array(CASE WHEN s.seqincrement > 0 THEN held.last_value ELSE ~held.last_value END, held.is_called)
+        )
+        FROM pg_catalog.pg_sequence s
+        JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.pg_get_sequence_data(s.seqrelid) held
+        WHERE NOT s.seqcycle AND NOT EXISTS (
+            SELECT FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e'
+        )
+    ), '{}'::json)
 )
 FROM pg_catalog.pg_database
 WHERE datname = pg_catalog.current_database();

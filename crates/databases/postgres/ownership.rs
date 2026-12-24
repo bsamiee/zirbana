@@ -3,7 +3,7 @@ use sqlx::PgConnection;
 
 use crate::connection::execute_formatted;
 use crate::databases::SchemaState;
-use crate::tools::decode;
+use crate::errors::PostgresError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,7 +19,7 @@ pub(crate) struct Mark {
 impl Mark {
     pub(crate) fn new(owner: &str) -> Self { Self { owner: owner.to_owned(), schema: None, settings_pending: false } }
 
-    pub(crate) fn decode(comment: Option<&str>, owner: &str) -> Option<Self> { decode::<Self>(comment?.as_bytes()).ok().filter(|mark| mark.owner == owner) }
+    pub(crate) fn decode(comment: Option<&str>, owner: &str) -> Option<Self> { PostgresError::decode::<Self>("comment", comment?.as_bytes()).ok().filter(|mark| mark.owner == owner) }
 
     pub(crate) async fn read(connection: &mut PgConnection, database: &str, owner: &str) -> Result<Option<Self>, sqlx::Error> {
         let comment = sqlx::query_scalar::<_, Option<String>>("SELECT shobj_description(oid, 'pg_database') FROM pg_catalog.pg_database WHERE datname = $1")

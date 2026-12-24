@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use super::dependencies::{Dependency, ObjectKind};
+use crate::errors::PostgresError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -75,13 +76,13 @@ struct NativePlan {
 pub struct SchemaPlan {
     pub schema: String,
     observed: NativePlan,
-    pub(super) native: Vec<u8>,
-    pub(super) ignored_tables: Vec<String>,
+    pub(crate) native: Vec<u8>,
+    pub(crate) ignored_tables: Vec<String>,
 }
 
 impl SchemaPlan {
-    pub(super) fn decode(schema: String, native: Vec<u8>, ignored_tables: Vec<String>) -> Result<Option<Self>, serde_path_to_error::Error<serde_json::Error>> {
-        let observed = crate::tools::decode(&native)?;
+    pub fn decode(schema: String, native: Vec<u8>, ignored_tables: Vec<String>) -> Result<Option<Self>, PostgresError> {
+        let observed = PostgresError::decode("pgschema", &native)?;
         let plan = Self { schema, observed, native, ignored_tables };
         Ok((!plan.observed.hazards.is_empty() || plan.is_executable()).then_some(plan))
     }

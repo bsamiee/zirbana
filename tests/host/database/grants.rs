@@ -210,7 +210,7 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     let failed = driver(blog().await);
     assert_matches!(
         failed.as_ref().map(NEVec::split_first),
-        Some((DriverError::Docker(DockerError::Exited { command, status: 3, stderr, .. }), [])) if command == "psql" && stderr.contains("type \"nonexistent_type\" does not exist")
+        Some((DriverError::Postgres(PostgresError::Docker(deref!(DockerError::Exited { command, status: 3, stderr, .. }))), [])) if command == "psql" && stderr.contains("type \"nonexistent_type\" does not exist")
     );
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let address = endpoints(&held)?;

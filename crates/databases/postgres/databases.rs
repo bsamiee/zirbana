@@ -9,12 +9,12 @@ use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use sqlx::types::Json;
 use sqlx::{Connection, FromRow, PgConnection};
 
-use crate::connection::{execute_formatted, existing_databases};
-use crate::database_settings;
+use crate::connection::execute_formatted;
 use crate::errors::PostgresError;
-use crate::extensions::{self, ExtensionRequest};
+use crate::maintenance::refresh_collations;
 use crate::ownership::{Mark, set_settings_pending};
 use crate::pgbouncer::{self, PoolerLimits};
 use crate::roles::connection_limits::{ConnectionLimits, required_roles};
@@ -22,6 +22,7 @@ use crate::roles::{self, LoginSpec, Role, RoleNames, RoleState};
 use crate::schema::Comparison;
 use crate::schema::definition::DeclaredSchema;
 use crate::server::{LiveState, Server};
+use crate::{database_settings, extensions};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,20 +49,25 @@ pub struct ServerSpec<'spec> {
     pub databases: &'spec [DatabaseSpec<'spec>],
     pub logins: &'spec [LoginSpec<'spec>],
     pub recorded: &'spec BTreeMap<String, RoleNames>,
-    pub open_files: Option<u64> = None,
-    pub free_bytes: Option<u64> = None,
 }
 
 // --- [OBSERVATION]
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, FromRow)]
 pub struct Database {
     pub owner: String,
+    #[sqlx(skip)]
     pub is_marked: bool,
+    #[sqlx(skip)]
     pub settings_drifted: bool,
+    pub outdated_collation: Option<String>,
+    #[sqlx(skip)]
     pub schema: SchemaState,
+    #[sqlx(skip)]
     pub privileges_current: bool,
     pub temp_file_limits: Vec<Option<i32>>,
+    #[sqlx(json)]
+    pub extensions: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +103,7 @@ pub enum DatabaseChange {
     LimitConnections { role: String, connections: i32 },
     CreateDatabase { database: String, owner: String },
     AlterOwner { database: String, owner: String },
+    RefreshCollation { database: String },
     GrantPrivileges { database: String, roles: RoleNames, declared_schema: bool },
     SetTempFileLimit { database: String, roles: Vec<String>, kibibytes: Option<i32> },
     UpdateExtensions { database: String, extensions: BTreeMap<String, Option<String>>, library_paths: BTreeMap<String, String> },
@@ -117,6 +124,7 @@ impl DatabaseChange {
             Self::CreateRole { role } | Self::ResetPassword { role } | Self::EnableLogin { role } | Self::DisableRole { role } | Self::LimitConnections { role, .. } => ChangeTarget::Role(role),
             Self::CreateDatabase { database, .. }
             | Self::AlterOwner { database, .. }
+            | Self::RefreshCollation { database }
             | Self::GrantPrivileges { database, .. }
             | Self::SetTempFileLimit { database, .. }
             | Self::UpdateExtensions { database, .. }
@@ -151,6 +159,29 @@ pub struct ServerPlan {
     pub pooler_limits: Option<PoolerLimits>,
 }
 
+impl ServerPlan {
+    #[must_use]
+    pub fn without(self, spec: &ServerSpec<'_>, is_excluded: impl Fn(&str) -> bool) -> Self {
+        let known = spec.databases.iter().map(|database| (database.name, database.roles)).chain(spec.recorded.iter().map(|(name, roles)| (name.as_str(), roles)));
+        let excluded = known.filter(|(name, _)| is_excluded(name)).collect::<BTreeMap<_, _>>();
+        let roles = excluded.values().flat_map(|roles| roles.iter()).collect::<BTreeSet<_>>();
+        let changes = self.changes.into_iter().filter(|change| match change.target() {
+            ChangeTarget::Database(database) => !excluded.contains_key(database),
+            ChangeTarget::Role(role) => !roles.contains(role),
+        });
+        Self { changes: changes.collect(), pooler_limits: self.pooler_limits.filter(|_| excluded.is_empty()) }
+    }
+
+    #[must_use]
+    pub fn created(&self) -> BTreeSet<String> {
+        let created = self.changes.iter().filter_map(|change| match change {
+            DatabaseChange::CreateDatabase { database, .. } => Some(database.clone()),
+            _ => None,
+        });
+        created.collect()
+    }
+}
+
 #[derive(Debug)]
 pub enum ApplyError {
     Blocked { role: String },
@@ -161,6 +192,13 @@ pub enum ApplyError {
 pub struct ChangeOutcome<'change> {
     pub completed: Vec<&'change DatabaseChange>,
     pub failure: Option<ApplyError>,
+}
+
+pub fn failures(outcomes: BTreeMap<ChangeTarget<'_>, ChangeOutcome<'_>>) -> impl Iterator<Item = PostgresError> {
+    outcomes.into_values().filter_map(|outcome| match outcome.failure? {
+        ApplyError::Failed(error) => Some(error),
+        ApplyError::Blocked { .. } => None,
+    })
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -175,7 +213,7 @@ impl<'spec> ServerSpec<'spec> {
         let (changes, refusals): (Vec<_>, Vec<_>) = self.databases.iter().map(|spec| spec.changes(observed, limits.temp_files.get(spec.name).copied())).unzip();
         NEVec::try_from_vec(connections.chain(refusals.into_iter().flatten()).collect()).map_or(Ok(()), Err)?;
         let changes = roles::changes(&limits.roles, &observed.roles).into_iter().chain(changes.into_iter().flatten()).collect();
-        let is_active = self.open_files.is_none() || observed.pooler.as_ref().is_some_and(|active| active.includes(&limits.pooler));
+        let is_active = observed.open_files.is_none() || observed.pooler.as_ref().is_some_and(|active| active.includes(&limits.pooler));
         Ok(ServerPlan { changes, pooler_limits: (!is_active).then_some(limits.pooler) })
     }
 
@@ -209,6 +247,7 @@ impl DatabaseSpec<'_> {
         let changes = [
             found.is_none().then(|| DatabaseChange::CreateDatabase { database: database(), owner: owner.clone() }),
             reowned.then(|| DatabaseChange::AlterOwner { database: database(), owner: owner.clone() }),
+            found.is_some_and(|held| held.outdated_collation.is_some()).then(|| DatabaseChange::RefreshCollation { database: database() }),
             extended.then(|| DatabaseChange::UpdateExtensions {
                 database: database(),
                 extensions: extensions.clone(),
@@ -235,19 +274,20 @@ impl Server<'_> {
     pub async fn observe(&self, spec: &ServerSpec<'_>, credentials: &BTreeMap<String, &SecretString>) -> Result<LiveState, NEVec<PostgresError>> {
         let required = required_roles(spec);
         let logins = spec.logins.iter().map(|login| (login.role, login)).collect::<BTreeMap<_, _>>();
-        let requests = spec.databases.iter().map(|database| (database.name, database)).collect::<BTreeMap<_, _>>();
+        let settings = spec.databases.iter().map(|database| (database.name, database.settings)).collect::<BTreeMap<_, _>>();
         let recorded = spec.recorded.iter().filter(|(name, _)| !logins.contains_key(name.as_str())).map(|(name, roles)| (name.as_str(), roles));
         let known = recorded.chain(spec.databases.iter().map(|database| (database.name, database.roles))).collect::<BTreeMap<_, _>>();
-        let names = known.keys().copied().collect::<Vec<_>>();
         let wanted = known.values().flat_map(|roles| roles.iter()).chain(logins.keys().copied()).unique().collect::<Vec<_>>();
         let server = self.endpoints.with_session(self.endpoints.database, async |admin| {
-            let (maximum, reserved) = sqlx::query_as::<_, (i32, i32)>(
-                "SELECT current_setting('max_connections')::int, current_setting('superuser_reserved_connections')::int + current_setting('reserved_connections')::int",
+            let (maximum, reserved, Json(library_paths), existing) = sqlx::query_as::<_, (i32, i32, Json<BTreeMap<String, String>>, Vec<String>)>(
+                "SELECT current_setting('max_connections')::int, current_setting('superuser_reserved_connections')::int + current_setting('reserved_connections')::int,
+                        (SELECT coalesce(jsonb_object_agg(name, setting), '{}') FROM pg_catalog.pg_settings WHERE name = ANY($1::text[])),
+                        ARRAY(SELECT datname::text FROM pg_catalog.pg_database WHERE datname::text = ANY($2))",
             )
+            .bind(extensions::PATHS)
+            .bind(known.keys().copied().collect::<Vec<_>>())
             .fetch_one(&mut *admin)
             .await?;
-            let library_paths =
-                sqlx::query_as("SELECT name, setting FROM pg_catalog.pg_settings WHERE name = ANY($1::text[])").bind(extensions::PATHS).fetch_all(&mut *admin).await?.into_iter().collect();
             let live = LiveState {
                 administrator: Some(self.endpoints.administrator.to_owned()),
                 max_connections: maximum.cast_unsigned(),
@@ -255,20 +295,21 @@ impl Server<'_> {
                 library_paths,
                 ..LiveState::default()
             };
-            Ok((live, roles::accounts(&mut *admin, &wanted).await?, existing_databases(admin, &names).await?))
+            Ok((live, roles::accounts(admin, &wanted).await?, existing.into_iter().collect::<BTreeSet<_>>()))
         });
         let (live, mut accounts, existing) = server.await?;
         let pooler = OptionFuture::from(self.endpoints.pooler.map(|port| pgbouncer::observe(port, self.endpoints.password))).await.transpose()?;
         let (pooler, connected) = pooler.map_or_else(|| (None, BTreeSet::new()), |(limits, roles)| (Some(limits), roles));
         accounts.iter_mut().for_each(|account| account.active |= connected.contains(&account.name));
-        let extensions = requests.iter().map(|(&name, database)| (name, ExtensionRequest { extensions: database.extensions, settings: database.settings })).collect();
         let present = || known.iter().filter(|(name, _)| existing.contains(**name));
         let databases = stream::iter(present())
-            .map(async |(&name, &roles)| self.database(name, roles, requests.get(name).map(|request| request.settings)).await.map(|database| (name.to_owned(), database)))
+            .map(async |(&name, &roles)| self.database(name, roles, settings.get(name).copied()).await.map(|database| (name.to_owned(), database)))
             .buffer_unordered(self.concurrency.get())
             .collect::<Vec<_>>();
-        let (extension_changes, databases) = tokio::join!(self.extension_changes(&extensions), databases);
-        let (mut databases, mut failures): (BTreeMap<_, _>, Vec<_>) = databases.into_iter().partition_result();
+        let (databases, mut failures): (Vec<_>, Vec<_>) = databases.await.into_iter().partition_result();
+        let (mut databases, refusals): (BTreeMap<_, _>, Vec<_>) = databases.into_iter().map(|(name, (database, refusal))| ((name, database), refusal)).unzip();
+        failures.extend(refusals.into_iter().flatten());
+        let extension_changes = self.extension_changes(spec.databases, &databases).await.map_err(|errors| failures.extend(errors)).unwrap_or_default();
         let pools = logins.values().filter_map(|login| Some((login.role, login.pooled_clients.keys().copied().find(|database| existing.contains(*database))?)));
         let homes = pools.chain(present().flat_map(|(&name, roles)| roles.iter().map(move |role| (role, name)))).collect::<BTreeMap<_, _>>();
         let roles = stream::iter(&accounts)
@@ -284,7 +325,6 @@ impl Server<'_> {
             .await;
         let (roles, refused): (BTreeMap<_, _>, Vec<_>) = roles.into_iter().partition_result();
         failures.extend(refused);
-        let extension_changes = extension_changes.map_err(|errors| failures.extend(errors)).unwrap_or_default();
         NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
         for (name, database) in &mut databases {
             let is_pending = known.get(name.as_str()).is_some_and(|held| database.owner == held.owner) && roles.get(&database.owner).is_some_and(|role| role.state.is_marked());
@@ -296,32 +336,30 @@ impl Server<'_> {
         Ok(LiveState { pooler, extension_changes, roles, databases, ..live })
     }
 
-    async fn database(&self, name: &str, roles: &RoleNames, settings: Option<&BTreeMap<String, String>>) -> Result<Database, PostgresError> {
+    async fn database(&self, name: &str, roles: &RoleNames, settings: Option<&BTreeMap<String, String>>) -> Result<(Database, Option<PostgresError>), PostgresError> {
         #[derive(FromRow)]
         struct Row {
-            owner: String,
+            #[sqlx(flatten)]
+            held: Database,
             comment: Option<String>,
-            temp_file_limits: Vec<Option<i32>>,
             has_objects: bool,
         }
         self.endpoints
             .with_session(name, async |connection| {
                 let query = sqlx::query_as::<_, Row>(include_str!("databases.sql")).bind(roles.runtime()).bind(self.reserved_schemas);
-                let Row { owner, comment, temp_file_limits, has_objects } = query.fetch_one(&mut *connection).await?;
+                let Row { held, comment, has_objects } = query.fetch_one(&mut *connection).await?;
                 let privileges_current = self.pending_privileges(&mut *connection, roles, &[]).await?.is_empty();
-                let drifted = match settings {
-                    Some(settings) => database_settings::pending(connection, name, settings).await?.is_some(),
-                    None => false,
-                };
+                let drifted = OptionFuture::from(settings.map(|settings| database_settings::pending(connection, name, settings))).await.transpose();
+                let (drifted, refusal) = drifted.map_or_else(|failure| (false, Some(failure.within(self.endpoints.administrator, name))), |changes| (changes.flatten().is_some(), None));
                 let mark = Mark::decode(comment.as_deref(), self.owner);
-                Ok(Database {
-                    owner,
+                let database = Database {
                     is_marked: mark.is_some(),
                     settings_drifted: drifted || mark.as_ref().is_some_and(|mark| mark.settings_pending),
                     schema: mark.and_then(|mark| mark.schema).unwrap_or(if has_objects { SchemaState::Unmanaged } else { SchemaState::Empty }),
                     privileges_current,
-                    temp_file_limits,
-                })
+                    ..held
+                };
+                Ok((database, refusal))
             })
             .await
     }
@@ -415,6 +453,7 @@ impl Server<'_> {
                 roles::assume(connection, &[owner]).await?;
                 execute_formatted(connection, sqlx::query_scalar("SELECT format('ALTER DATABASE %I OWNER TO %I', $1::text, $2::text)").bind(database).bind(owner)).await?;
             }
+            DatabaseChange::RefreshCollation { .. } => refresh_collations(connection).await?,
             DatabaseChange::GrantPrivileges { database, roles, declared_schema } => self.grant_privileges(connection, database, roles, *declared_schema).await?,
             DatabaseChange::SetTempFileLimit { database, roles, kibibytes } => {
                 self.configure(connection, database, async |session| Ok(database_settings::limit_temp_files(session, database, roles, *kibibytes).await?)).await?;
@@ -435,8 +474,8 @@ impl Server<'_> {
             Some(port) => {
                 set_settings_pending(&mut transaction, database, self.owner, true).await?;
                 transaction.commit().await?;
-                pgbouncer::reconnect(port, self.endpoints.password, Some(database)).await?;
-                Ok(set_settings_pending(connection, database, self.owner, false).await?)
+                let is_drained = pgbouncer::reconnect(port, self.endpoints.password, Some(database), self.drain).await?;
+                Ok(OptionFuture::from(is_drained.then(|| set_settings_pending(connection, database, self.owner, false))).await.unwrap_or(Ok(()))?)
             }
             None => Ok(transaction.commit().await?),
         }

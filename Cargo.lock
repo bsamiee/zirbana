@@ -9836,7 +9836,6 @@ dependencies = [
  "opentelemetry-semantic-conventions",
  "percent-encoding",
  "petgraph",
- "procfs-core",
  "proptest",
  "rand 0.10.5",
  "reqwest",
@@ -10306,6 +10305,7 @@ name = "zirbana-postgres"
 version = "0.0.0"
 dependencies = [
  "backon",
+ "bollard",
  "derive_more",
  "fs-err",
  "futures",
@@ -10320,6 +10320,7 @@ dependencies = [
  "opentelemetry-semantic-conventions",
  "petgraph",
  "proptest",
+ "rand 0.10.5",
  "rstest",
  "secrecy",
  "serde",
@@ -10329,8 +10330,12 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "validated",
  "walkdir 3.1.1",
+ "zirbana-docker",
+ "zirbana-filesystem",
+ "zirbana-registry",
  "zirbana-telemetry",
 ]
 

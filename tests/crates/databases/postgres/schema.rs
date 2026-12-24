@@ -7,17 +7,17 @@ use std::io;
 use std::path::PathBuf;
 
 use rstest::rstest;
-use secrecy::SecretString;
 use serde_json::{Value, json};
 use zirbana_postgres::databases::{Database, DatabaseRefusal, SchemaState};
 use zirbana_postgres::roles::RoleNames;
+use zirbana_postgres::schema::Comparison;
 use zirbana_postgres::schema::definition::{DeclaredSchema, read};
+use zirbana_postgres::schema::dependencies::SchemaCatalog;
 use zirbana_postgres::schema::hazards::{Hazard, HazardKind, SchemaPlan};
-use zirbana_postgres::schema::{Comparison, PlanRequest, plan};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError};
 
-use super::fixtures::{Programs, files, requested, roles, server, session, spec};
+use super::fixtures::{files, requested, roles, server, spec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,30 +31,20 @@ fn structured<'request>(roles: &'request RoleNames, schema: &'request BTreeMap<P
     DatabaseSpec { schema: Some(DeclaredSchema { files: schema, allowed_hazards: const { &BTreeSet::new() }, .. }), ..requested(roles) }
 }
 
-async fn compared((live, desired): (&Value, &Value), plans: &[(&str, Value, Value)], allowed: &[HazardKind]) -> Result<Vec<SchemaPlan>, PostgresError> {
-    let answer = |program: &str, arguments: &[String], environment: &[String]| {
-        let stated = |word: &str| arguments.iter().any(|argument| argument == word);
-        match program {
-            "psql" if arguments.iter().any(|argument| argument.starts_with("reserved=")) => {
-                let edges = if environment.iter().any(|value| value == "PGHOST=live") { live } else { desired };
-                json!({
-                    "names":["data", "api", "web"], "tables":{}, "extension_tables":{}, "retained_tables":{},
-                    "edges":edges, "reserved":[], "unsupported":[]
-                })
-                .to_string()
-                .into_bytes()
-            }
-            "pgschema" => {
-                let (steps, hazards) = plans.iter().find(|(schema, ..)| stated(schema)).map_or((Value::Null, json!([])), |(_, steps, hazards)| (steps.clone(), hazards.clone()));
-                let groups = if steps.is_null() { Value::Null } else { json!([{"steps":steps}]) };
-                json!({"groups":groups,"hazards":hazards}).to_string().into_bytes()
-            }
-            _ => Vec::new(),
-        }
+fn compared((live, desired): (&Value, &Value), plans: &[(&str, Value, Value)], allowed: &[HazardKind]) -> Result<Vec<SchemaPlan>, PostgresError> {
+    let catalog = |edges: &Value| {
+        serde_path_to_error::deserialize::<_, SchemaCatalog>(json!({
+            "names":["data", "api", "web"], "tables":{}, "extension_tables":{}, "retained_tables":{}, "edges":edges, "options":{}, "reserved":[], "unsupported":[]
+        }))
+        .map_err(io::Error::other)
     };
-    let (programs, password) = (Programs { inventory: Vec::new(), answer }, SecretString::default());
-    let request = PlanRequest { owner: "portfolio_db_owner", files: &[], allowed_hazards: &allowed.iter().copied().collect(), reserved_schemas: &[], fence: &password };
-    plan(session(&programs, "live", &password), session(&programs, "scratch", &password), request).await
+    let (live, desired) = (catalog(live)?, catalog(desired)?);
+    let decoded = plans.iter().map(|(schema, steps, hazards)| {
+        let native = json!({"groups":[{"steps":steps}],"hazards":hazards}).to_string().into_bytes();
+        Ok(SchemaPlan::decode((*schema).to_owned(), native, Vec::new())?.map(|plan| (*schema, plan)))
+    });
+    let decoded = decoded.filter_map(Result::transpose).collect::<Result<BTreeMap<_, _>, PostgresError>>()?;
+    live.order(&desired, "portfolio_db", decoded, &allowed.iter().copied().collect())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -119,8 +109,8 @@ async fn sql_folders_distinguish_invalid_roots_and_broken_declarations_from_unre
     Ok(())
 }
 
-#[tokio::test]
-async fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloaded_routines() -> Result<(), Box<dyn Error>> {
+#[test]
+fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloaded_routines() -> Result<(), Box<dyn Error>> {
     let field = json!({"retained":false,"dependent":"api","prerequisite":"data","kind":"type","object":"data.status"});
     let method = json!({"retained":false,"dependent":"web","prerequisite":"data","kind":"routine","object":"data.f","signature":"(text)","view":"web.page"});
     let page = json!({"retained":false,"dependent":"web","prerequisite":"api","kind":"relation","object":"api.listing","view":"web.page"});
@@ -132,32 +122,32 @@ async fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloade
             {"type":"domain","operation":"drop","path":"data.status","sql":"DROP DOMAIN status"}
         ])
     };
-    let apply = async |desired: &Value, data| compared((&live, desired), &[("api", release.clone(), json!([])), ("data", data, json!([]))], &[]).await;
-    assert_eq!(apply(&wanted, drop("integer")).await?.into_iter().map(|step| step.schema).collect::<Vec<_>>(), ["api", "data"]);
-    assert_matches!(apply(&wanted, drop("text")).await, Err(PostgresError::Refused { reason, .. }) if reason == "cannot change data.f while schema web depends on it");
+    let apply = |desired: &Value, data| compared((&live, desired), &[("api", release.clone(), json!([])), ("data", data, json!([]))], &[]);
+    assert_eq!(apply(&wanted, drop("integer"))?.into_iter().map(|step| step.schema).collect::<Vec<_>>(), ["api", "data"]);
+    assert_matches!(apply(&wanted, drop("text")), Err(PostgresError::Refused { reason, .. }) if reason == "cannot change data.f while schema web depends on it");
     let reconnected = json!([{"retained":false,"dependent":"api","prerequisite":"data","kind":"relation","object":"data.new_table"}]);
-    assert_matches!(apply(&reconnected, drop("integer")).await, Err(PostgresError::Refused { reason, .. }) if reason.ends_with("api, data"));
+    assert_matches!(apply(&reconnected, drop("integer")), Err(PostgresError::Refused { reason, .. }) if reason.ends_with("api, data"));
     Ok(())
 }
 
-#[tokio::test]
-async fn schema_plans_name_each_hazard_and_refuse_the_ones_not_allowed() -> Result<(), Box<dyn Error>> {
+#[test]
+fn schema_plans_name_each_hazard_and_refuse_the_ones_not_allowed() -> Result<(), Box<dyn Error>> {
     let none = json!([]);
-    let planned = async |steps, hazards, allowed: &[HazardKind]| compared((&none, &none), &[("web", steps, hazards)], allowed).await;
+    let planned = |steps, hazards, allowed: &[HazardKind]| compared((&none, &none), &[("web", steps, hazards)], allowed);
     let steps = json!([
         {"type":"table","operation":"drop","path":"web.old_orders","sql":"DROP TABLE web.old_orders"},
         {"type":"table.column","operation":"alter","path":"web.orders.total","sql":"ALTER TABLE web.orders ALTER COLUMN total TYPE numeric"}
     ]);
     let risks = json!([{"kind":"drop-table","path":"web.old_orders"}, {"kind":"alter-column-type","path":"web.orders.total"}]);
     let expected = [(HazardKind::DropTable, "web.old_orders"), (HazardKind::AlterColumnType, "web.orders.total")].map(|(kind, path)| Hazard { kind, path: path.to_owned() });
-    assert_matches!(planned(steps.clone(), risks.clone(), &[]).await, Err(PostgresError::Hazards { hazards, .. }) if hazards.iter().eq(&expected));
-    assert_matches!(planned(steps.clone(), risks.clone(), &[HazardKind::DropTable]).await, Err(PostgresError::Hazards { hazards, .. }) if hazards.iter().eq(&expected[1..]));
-    let allowed = planned(steps, risks, &[HazardKind::DropTable, HazardKind::AlterColumnType]).await?;
+    assert_matches!(planned(steps.clone(), risks.clone(), &[]), Err(PostgresError::Hazards { hazards, .. }) if hazards.iter().eq(&expected));
+    assert_matches!(planned(steps.clone(), risks.clone(), &[HazardKind::DropTable]), Err(PostgresError::Hazards { hazards, .. }) if hazards.iter().eq(&expected[1..]));
+    let allowed = planned(steps, risks, &[HazardKind::DropTable, HazardKind::AlterColumnType])?;
     assert_matches!(&*allowed, [plan] if plan.schema == "web" && plan.hazards().eq(&expected));
     let hidden = json!([{"kind":"drop-type","path":"web.status"}]);
-    assert_matches!(planned(json!([]), hidden.clone(), &[]).await, Err(PostgresError::Hazards { hazards, .. }) if hazards.first().path == "web.status");
-    assert_eq!(planned(json!([]), hidden, &[HazardKind::DropType]).await?, [], "an allowed hazard with no step leaves nothing to run");
-    assert_matches!(planned(json!(17), json!([]), &[]).await, Err(PostgresError::Decode { source, .. }) if source.path().to_string() == "groups[0].steps");
+    assert_matches!(planned(json!([]), hidden.clone(), &[]), Err(PostgresError::Hazards { hazards, .. }) if hazards.first().path == "web.status");
+    assert_eq!(planned(json!([]), hidden, &[HazardKind::DropType])?, [], "an allowed hazard with no step leaves nothing to run");
+    assert_matches!(planned(json!(17), json!([]), &[]), Err(PostgresError::Decode { source, .. }) if source.path().to_string() == "groups[0].steps");
     Ok(())
 }
 

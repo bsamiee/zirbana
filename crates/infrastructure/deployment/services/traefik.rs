@@ -18,9 +18,9 @@ use zirbana_reverse_proxy::traefik::{Administration, configuration};
 
 use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
+use crate::DriverError;
 use crate::containers::{read_file, write_file};
 use crate::ingress::observed;
-use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -57,14 +57,9 @@ impl Service for Traefik {
 
     fn readiness(&self) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { BTreeMap::from([(PING_PORT, READY)]) }
 
-    async fn reconcile(
-        &self,
-        target: ServiceTarget<'_>,
-        shares: ServiceShares<'_>,
-        _: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
+    async fn reconcile(&self, target: ServiceTarget<'_>, shares: ServiceShares<'_>) -> Vec<DriverError> {
         let buckets = shares.overwritable.iter().map(|(front, bucket)| (front, bucket.as_str()));
-        Ok((BTreeSet::new(), load_buckets(target, overwritable(buckets)).await.err().into_iter().collect()))
+        load_buckets(target, overwritable(buckets)).await.err().into_iter().collect()
     }
 }
 
@@ -105,7 +100,7 @@ fn bucket_route(front: &Name, bucket: &str) -> (String, Router) {
 fn is_loaded(held: &LoadedConfiguration, wanted: &Http) -> bool { held.has_routers(&wanted.routers, |id| id.contains(BUCKET)) }
 
 pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DriverError> {
-    let proxy = target.container(None)?;
+    let proxy = target.container();
     let previous = read_file(target.docker, &proxy, BUCKETS).await?;
     let active = observed(target.docker, &proxy).await?;
     let recorded = previous.as_deref().and_then(|file| Http::read(file).ok()).filter(|held| is_loaded(&active, held)).unwrap_or_default();
@@ -119,7 +114,7 @@ pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: 
 }
 
 async fn load_buckets(target: ServiceTarget<'_>, wanted: Http) -> Result<(), DriverError> {
-    let proxy = target.container(None)?;
+    let proxy = target.container();
     let written = read_file(target.docker, &proxy, BUCKETS).await?;
     let active = observed(target.docker, &proxy).await?;
     update_buckets(target, &proxy, written.as_deref(), &active, &wanted).await

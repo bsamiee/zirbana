@@ -5,8 +5,11 @@ pub mod configuration;
 pub mod connection;
 mod database_settings;
 pub mod databases;
+#[cfg(feature = "docker")]
+pub mod docker;
 pub mod errors;
 pub mod extensions;
+pub mod maintenance;
 #[cfg(feature = "opentelemetry")]
 mod metrics;
 mod ownership;
@@ -16,8 +19,6 @@ pub mod schema;
 pub mod server;
 pub mod statements;
 pub mod statistics;
-pub mod template_databases;
-pub mod tools;
 
 pub use connection::Endpoints;
 pub use databases::{DatabaseChange, DatabaseSpec, ServerSpec};

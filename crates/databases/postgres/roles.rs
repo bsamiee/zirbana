@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use futures::future::OptionFuture;
 use itertools::{EitherOrBoth, Itertools};
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::{Connection, FromRow, PgConnection};
+use sqlx::{FromRow, PgConnection};
 
-use crate::connection::{execute_formatted, login_error};
+use crate::connection::execute_formatted;
 use crate::databases::DatabaseChange;
 use crate::errors::PostgresError;
 use crate::ownership::role_mark;
@@ -28,6 +28,9 @@ pub struct RoleNames {
 }
 
 impl RoleNames {
+    #[must_use]
+    pub fn derived(database: &str) -> Self { Self { writer: database.to_owned(), reader: format!("{database}_read"), owner: format!("{database}_owner"), additional: Vec::new() } }
+
     pub fn iter(&self) -> impl Iterator<Item = &str> { [&self.writer, &self.reader, &self.owner].into_iter().chain(&self.additional).map(String::as_str) }
 
     #[must_use]
@@ -105,14 +108,14 @@ impl Server<'_> {
             (true, _) if !required && marked => RoleState::Active,
             (true, _) if !required => RoleState::Foreign,
             (true, None) => rejected,
-            (true, Some(password)) => match PgConnection::connect_with(&self.endpoints.login(role, password, database)?).await {
-                Ok(probe) => probe.close().await.map(|()| accepted)?,
-                Err(source) => match login_error(&source) {
+            (true, Some(password)) => match self.endpoints.verify_login(role, password, database).await {
+                Ok(()) => accepted,
+                Err(failure) => match failure.answer().map(|answer| (answer.code(), answer.routine())) {
                     Some(("28P01", _)) => rejected,
                     Some(("42501", Some("CheckMyDatabase"))) if marked => accepted,
                     Some(("53300", Some("InitializeSessionUserId" | "CheckMyDatabase"))) => accepted,
                     Some((_, Some("internal_load_library"))) if libraries_drifted => accepted,
-                    _ => return Err(PostgresError::from(source).within(role, database)),
+                    _ => return Err(failure),
                 },
             },
         };

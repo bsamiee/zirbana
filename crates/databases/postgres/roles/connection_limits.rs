@@ -26,7 +26,8 @@ pub(crate) struct ConnectionLimits<'spec> {
 
 impl<'spec> ConnectionLimits<'spec> {
     pub(crate) fn divide(spec: &ServerSpec<'spec>, observed: &LiveState, concurrency: NonZero<usize>) -> Self {
-        let ServerSpec { databases, open_files, free_bytes, .. } = *spec;
+        let databases = spec.databases;
+        let &LiveState { open_files, free_bytes, .. } = observed;
         let administrator = observed.administrator.as_deref().unwrap_or(ADMINISTRATOR);
         let count = databases.len() as u64;
         let maximum = u64::from(observed.max_connections);

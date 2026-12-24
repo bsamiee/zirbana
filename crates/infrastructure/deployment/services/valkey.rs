@@ -11,9 +11,9 @@ use zirbana_docker::containers::files::Upload;
 use zirbana_placement::catalog::{Generated, ServiceEngine, memory_limit};
 use zirbana_valkey::Server;
 
-use super::containers::ServiceContainer;
+use super::containers::{ServiceContainer, volume};
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
-use crate::{DeploymentError, DriverError, RecordError};
+use crate::{DriverError, RecordError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -26,7 +26,7 @@ pub(super) struct Valkey {
 }
 
 impl Service for Valkey {
-    fn containers(&self, ContainerRequest { mode, category, secrets, .. }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
+    fn containers(&self, ContainerRequest { category, secrets }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
         const VOLUME: &str = "/data";
         const ACL: &str = "/data/users.acl";
         const BOOTSTRAP: &str = "/tmp/users.acl";
@@ -49,7 +49,7 @@ impl Service for Valkey {
             command: NEVec::from(("sh".to_owned(), ["-ec", start, "sh", ACL, BOOTSTRAP].into_iter().map(str::to_owned).chain([format!("{engine}-server")]).chain(arguments).collect())),
             env: client_auth(engine).into_iter().map(|auth| (Generated::Password, (auth, password.clone()))).collect(),
             port: PORT,
-            storage: mode.storage(VOLUME, None),
+            storage: Some(volume(VOLUME)),
             ready: self.ready(),
             stop: Stop { .. },
             uploads: vec![Upload { path: BOOTSTRAP.to_owned(), uid: 999, gid: 999, bytes: default.into_bytes().into(), .. }],
@@ -59,14 +59,9 @@ impl Service for Valkey {
 
     fn readiness(&self) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { BTreeMap::from([(PORT, self.ready())]) }
 
-    async fn reconcile(
-        &self,
-        target: ServiceTarget<'_>,
-        shares: ServiceShares<'_>,
-        _: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
+    async fn reconcile(&self, target: ServiceTarget<'_>, shares: ServiceShares<'_>) -> Vec<DriverError> {
         let wanted = shares.requests.iter().map(|request| request.share.native_name.as_str()).collect();
-        Ok((BTreeSet::new(), reconcile_users(target, &wanted).await.unwrap_or_else(|failure| vec![failure])))
+        reconcile_users(target, &wanted).await.unwrap_or_else(|failure| vec![failure])
     }
 }
 
