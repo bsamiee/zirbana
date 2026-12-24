@@ -3,7 +3,7 @@ use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use microlp::{SolveOptions, TerminationReason};
+use microlp::SolveOptions;
 use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec};
 use zirbana::app::process::Once;
 use zirbana::container::Container;
@@ -45,12 +45,6 @@ pub struct Allocation<'placement> {
     pub compute: Compute,
 }
 
-struct Attempt {
-    change: Change,
-    instances: Vec<Instance<InstancePlacement<Candidates>>>,
-    workloads: Workloads,
-}
-
 #[derive(Debug)]
 pub struct Schedule {
     candidates: Placement<Candidates, Candidates>,
@@ -63,8 +57,8 @@ pub struct Schedule {
 
 impl Schedule {
     pub fn eligibility(&self, workload: &Address) -> Result<BTreeMap<Id<{ Kind::Machine }>, Result<RangeInclusive<usize>, PlacementConflict>>, PlanError> {
-        let attempt = self.attempt(self.change.clone())?;
-        let choice = attempt.workloads.requested.get(workload).map(|demand| self.model(&attempt.workloads).choice(demand));
+        let (workloads, _) = self.workloads(&self.change)?;
+        let choice = workloads.requested.get(workload).map(|demand| self.model(&workloads).choice(demand));
         let hosts = choice.into_iter().flat_map(|choice| {
             let omitted = choice.omitted.into_iter().filter_map(|(_, conflict)| Some((Id::try_from(conflict.machine()?.clone()).ok()?, Err(conflict))));
             omitted.chain(choice.active.into_iter().map(|(machine, copies)| (machine.clone(), Ok(copies)))).collect_vec()
@@ -73,52 +67,40 @@ impl Schedule {
     }
 
     pub fn solve(&self, mut options: SolveOptions) -> Result<Placement, PlanError> {
-        match self.solved(self.change.clone(), &mut options) {
+        match self.placement(&self.change, &mut options) {
             Err(PlanError::Conflicts(conflicts)) => {
-                let (accepted, refused) = self.separately(&self.candidates.dependencies.units(&self.change), BTreeSet::new(), &mut options)?;
-                let accepted = NEBTreeSet::try_from_set(accepted).ok_or(PlanError::Conflicts(conflicts))?;
-                let (attempt, termination) = self.solved(Change { chosen: Some(accepted), ..self.change }, &mut options)?;
-                Ok(Placement { refused, termination, ..self.placement(attempt)? })
+                let (_, placed, refused) = self.separately(self.candidates.dependencies.units(&self.change), (BTreeSet::new(), None), &mut options)?;
+                placed.map(|placed| Placement { refused, ..placed }).ok_or(PlanError::Conflicts(conflicts))
             }
-            solved => {
-                let (attempt, termination) = solved?;
-                Ok(Placement { termination, ..self.placement(attempt)? })
-            }
+            placed => placed,
         }
     }
 
-    fn separately<'unit>(
+    fn separately(
         &self,
-        units: impl IntoIterator<Item = &'unit Address>,
-        accepted: BTreeSet<Address>,
+        units: BTreeSet<Address>,
+        (accepted, placed): (BTreeSet<Address>, Option<Placement>),
         options: &mut SolveOptions,
-    ) -> Result<(BTreeSet<Address>, BTreeMap<Address, NEVec<PlacementConflict>>), PlanError> {
+    ) -> Result<(BTreeSet<Address>, Option<Placement>, BTreeMap<Address, NEVec<PlacementConflict>>), PlanError> {
         let before = accepted.len();
-        let (together, refused) = units.into_iter().try_fold((accepted, BTreeMap::new()), |(accepted, mut refused), unit| {
-            let together = accepted.iter().chain([unit]).cloned().collect::<BTreeSet<_>>();
-            match self.solved(Change { chosen: NEBTreeSet::try_from_set(together.clone()), ..self.change }, options) {
+        let (accepted, placed, refused) = units.into_iter().try_fold((accepted, placed, BTreeMap::new()), |(accepted, placed, mut refused), unit| {
+            let together = accepted.iter().chain([&unit]).cloned().collect::<BTreeSet<_>>();
+            match self.placement(&Change { chosen: NEBTreeSet::try_from_set(together.clone()), ..self.change }, options) {
                 Err(PlanError::Conflicts(conflicts)) => {
-                    refused.insert(unit.clone(), conflicts);
-                    Ok((accepted, refused))
+                    refused.insert(unit, conflicts);
+                    Ok((accepted, placed, refused))
                 }
-                solved => solved.map(|_| (together, refused)),
+                solved => solved.map(|solved| (together, Some(solved), refused)),
             }
         })?;
-        if refused.is_empty() || together.len() == before { Ok((together, refused)) } else { self.separately(&refused.into_keys().collect_vec(), together, options) }
+        if refused.is_empty() || accepted.len() == before { Ok((accepted, placed, refused)) } else { self.separately(refused.into_keys().collect(), (accepted, placed), options) }
     }
 
     const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths, provisional: true } }
 
-    fn solved(&self, change: Change, options: &mut SolveOptions) -> Result<(Attempt, Option<TerminationReason>), PlanError> {
-        let attempt = self.attempt(change)?;
-        let (workloads, termination) = self.model(&attempt.workloads).solve(options)?;
-        Ok((Attempt { workloads, ..attempt }, termination))
-    }
-
-    fn attempt(&self, change: Change) -> Result<Attempt, PlanError> {
+    fn workloads(&self, change: &Change) -> Result<(Workloads, Vec<Instance<InstancePlacement<Candidates>>>), PlanError> {
         let (candidates, evidence) = (&self.candidates, &self.evidence);
-        let selection = candidates.dependencies.select(&change, evidence)?;
-        let present = candidates.dependencies.present(evidence);
+        let (selection, present) = (candidates.dependencies.select(change, evidence)?, candidates.dependencies.present(evidence));
         let kept = |address: &Address| match selection.role(address) {
             Some(Role::Included) => !change.removed,
             Some(Role::Required) => true,
@@ -126,12 +108,12 @@ impl Schedule {
         };
         let instances = candidates.resources.instances.iter().filter(|instance| kept(&instance.address()));
         let instances = instances.map(|instance| Instance { shares: instance.shares.iter().filter(|share| kept(&(&share.owner).into())).cloned().collect(), ..instance.clone() }).collect_vec();
-        let needed = instances.iter().filter(|instance| !change.removed && selection.needs(&instance.address()));
+        let needed = instances.iter().filter(|instance| !change.removed && matches!(selection.role(&instance.address()), Some(Role::Included | Role::Required)));
         none(needed.flat_map(|instance| self.faults(instance))).map_err(PlanError::Conflicts)?;
 
         let demands = candidates.demands().map(|demand| (demand.workload.clone(), demand));
         let (covered, mut others): (BTreeMap<_, _>, BTreeMap<_, _>) = demands.partition(|(workload, _)| selection.role(workload) == Some(Role::Included));
-        let neighbors = evidence.hosts().filter(|(workload, _)| !covered.contains_key(workload));
+        let neighbors = evidence.hosts().into_iter().filter(|(workload, _)| !covered.contains_key(workload));
         let held = neighbors.map(|(workload, hosts)| {
             let demand = others.remove(&workload).unwrap_or_else(|| Demand { workload: workload.clone(), copies: 0, machines: BTreeMap::new(), .. });
             let compute = evidence.compute.get(&workload).copied().unwrap_or(Compute { disk_bytes: 0, ..demand.compute });
@@ -140,7 +122,7 @@ impl Schedule {
         let gateway = candidates.ingress.iter().filter(|machine| evidence.machines.get(machine.name()).is_some_and(|limits| limits.available));
         let held = held.chain(gateway.map(|machine| (machine.into(), Demand::pinned(machine.into(), machine)))).collect();
         let requested = covered.into_iter().filter(|_| !change.removed).map(|(workload, demand)| (workload, demand.observed(evidence))).collect();
-        Ok(Attempt { change, instances, workloads: Workloads { requested, held, prerequisites: candidates.prerequisites() } })
+        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites() }, instances))
     }
 
     fn faults(&self, instance: &Instance<InstancePlacement<Candidates>>) -> Vec<PlacementConflict> {
@@ -154,18 +136,19 @@ impl Schedule {
         invalid.chain(stored).collect()
     }
 
-    fn placement(&self, Attempt { change, instances, mut workloads }: Attempt) -> Result<Placement, PlanError> {
+    fn placement(&self, change: &Change, options: &mut SolveOptions) -> Result<Placement, PlanError> {
+        let (workloads, instances) = self.workloads(change)?;
+        let (mut workloads, termination) = self.model(&workloads).solve(options)?;
         let Placement { resources: Resources { containers, daemons, .. }, processes, mut routes, ingress, mut dependencies, .. } = self.candidates.clone();
         let mut instances = instances.into_iter().filter_map(|instance| instance.assigned(|name| workloads.machine(&name.into()))).collect_vec();
-        let fronted = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied).filter_map(|instance| Some((instance.address(), instance.placed.machine()?)));
-        let fronts = fronted.map(|(instance, on)| {
-            let front = reverse_proxy(Some(on.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: on.clone() }, major: None, r#move: None })?;
-            Ok((Link::new(instance, Relation::Configures, front.address()), Demand::pinned(front.address(), on), front))
-        });
-        for (link, demand, front) in fronts.collect::<Result<Vec<_>, _>>().map_err(|refused| PlanError::Refused(NEVec::new(refused)))? {
-            dependencies.links.insert(link);
-            if workloads.get(&demand.workload).is_none() {
-                workloads.requested.insert(demand.workload.clone(), demand);
+        let fronted =
+            instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied).filter_map(|instance| Some((instance.address(), instance.placed.machine()?.clone())));
+        for (instance, on) in fronted.collect_vec() {
+            let front = reverse_proxy(Some(on.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: on.clone() }, major: None, r#move: None });
+            let front = front.map_err(|refused| PlanError::Refused(NEVec::new(refused)))?;
+            dependencies.links.insert(Link::new(instance, Relation::Configures, front.address()));
+            if !workloads.held.contains_key(&front.address()) {
+                workloads.requested.insert(front.address(), Demand::pinned(front.address(), &on));
             }
             if !instances.contains(&front) {
                 instances.push(front);
@@ -182,8 +165,8 @@ impl Schedule {
         let processes = processes.collect();
         routes.retain(|routed| target(routed).is_none_or(|workload| workloads.get(&workload).is_some()));
         dependencies.links.extend(workloads.demands().flat_map(|demand| demand.hosts().map(|(machine, _)| Link::new(&demand.workload, Relation::RunsOn, machine))));
-        let (selection, paths) = (dependencies.select(&change, &self.evidence)?, self.paths.clone().selected(&workloads.connections().collect()));
-        Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), paths, workloads, termination: None })
+        let (selection, paths) = (dependencies.select(change, &self.evidence)?, self.paths.clone().selected(&workloads.connections().collect()));
+        Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), paths, workloads, termination })
     }
 }
 

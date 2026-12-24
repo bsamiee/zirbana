@@ -1,4 +1,3 @@
-use core::fmt;
 use core::num::NonZero;
 
 use bytesize::ByteSize;
@@ -86,21 +85,16 @@ pub(crate) fn none<T>(faults: impl IntoIterator<Item = T>) -> Result<(), NEVec<T
 pub(crate) fn service(instance: &Name) -> Subject { Subject::Named { kind: Kind::Instance, name: instance.clone() } }
 
 impl Resource {
-    fn shortage(self, required: u128, held: u128, observed: Option<u64>) -> impl fmt::Display {
-        let amount = move |amount: u128| {
-            fmt::from_fn(move |out| match (self, u64::try_from(amount)) {
-                (Self::Memory | Self::Disk, Ok(bytes)) => write!(out, "{} ({bytes} bytes) of {self}", ByteSize::b(bytes).display().iec()),
-                (Self::Memory | Self::Disk, Err(_)) => write!(out, "{amount} bytes of {self}"),
-                (Self::Cpu | Self::Gpu, _) => write!(out, "{amount} {self}"),
-            })
+    fn shortage(self, required: u128, held: u128, observed: Option<u64>) -> String {
+        let amount = move |amount: u128| match (self, u64::try_from(amount)) {
+            (Self::Memory | Self::Disk, Ok(bytes)) => format!("{} ({bytes} bytes) of {self}", ByteSize::b(bytes).display().iec()),
+            (Self::Memory | Self::Disk, Err(_)) => format!("{amount} bytes of {self}"),
+            (Self::Cpu | Self::Gpu, _) => format!("{amount} {self}"),
         };
-        fmt::from_fn(move |out| {
-            write!(out, "{}", amount(required))?;
-            (held > 0).then(|| write!(out, " beside the {} its other workloads hold", amount(held))).transpose()?;
-            match observed {
-                Some(capacity) => write!(out, ", observed {}", amount(capacity.into())),
-                None => out.write_str(", observed unknown"),
-            }
-        })
+        let beside = match held {
+            0 => String::new(),
+            _ => format!(" beside the {} its other workloads hold", amount(held)),
+        };
+        format!("{}{beside}, observed {}", amount(required), observed.map_or_else(|| "unknown".to_owned(), |capacity| amount(capacity.into())))
     }
 }

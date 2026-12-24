@@ -54,9 +54,6 @@ pub struct Selection(pub BTreeMap<Address, Member>);
 impl Selection {
     #[must_use]
     pub fn role(&self, address: &Address) -> Option<Role> { self.0.get(address).map(|member| member.role) }
-
-    #[must_use]
-    pub fn needs(&self, address: &Address) -> bool { matches!(self.role(address), Some(Role::Included | Role::Required)) }
 }
 
 impl fmt::Display for Selection {

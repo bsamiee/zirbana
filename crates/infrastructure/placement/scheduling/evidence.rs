@@ -2,8 +2,8 @@ use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
 use rust_decimal::Decimal;
+use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind};
@@ -38,13 +38,11 @@ impl Evidence {
         }
     }
 
-    pub(super) fn hosts(&self) -> impl Iterator<Item = (Address, BTreeMap<Id<{ Kind::Machine }>, usize>)> {
-        let stored = self.retained.iter().map(|(instance, machine)| (instance.into(), BTreeMap::from([(machine.clone(), 1)]))).collect::<BTreeMap<Address, _>>();
-        let running = self.running.iter().filter(|(workload, _)| !stored.contains_key(*workload)).map(|(workload, hosts)| (workload.clone(), hosts.clone())).collect_vec();
-        stored.into_iter().chain(running).map(|(workload, hosts)| {
-            let hosts = hosts.into_iter().filter(|(_, copies)| *copies > 0);
-            (workload, hosts.filter_map(|(machine, copies)| Some((Id::try_from(machine).ok()?, copies))).collect())
-        })
+    pub(super) fn hosts(&self) -> BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>> {
+        let stored = self.retained.iter().map(|(instance, machine)| (instance.into(), (machine, 1)));
+        let running = self.running.iter().filter(|(workload, _)| !matches!(workload, Address::Instance(name) if self.retained.contains_key(name)));
+        let running = running.flat_map(|(workload, hosts)| hosts.iter().map(move |(machine, &copies)| (workload.clone(), (machine, copies))));
+        grouped(stored.chain(running).filter(|(_, (_, copies))| *copies > 0).filter_map(|(workload, (machine, copies))| Some((workload, [(Id::try_from(machine.clone()).ok()?, copies)]))))
     }
 }
 
