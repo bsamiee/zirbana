@@ -51,7 +51,7 @@ impl Client {
         Ok(self.at(method, url))
     }
 
-    fn at(&self, method: Method, url: Url) -> RequestBuilder { self.http.request(method, url).headers(self.authorization.iter().map(|held| (AUTHORIZATION, held.clone())).collect()) }
+    pub(crate) fn at(&self, method: Method, url: Url) -> RequestBuilder { self.http.request(method, url).headers(self.authorization.iter().map(|held| (AUTHORIZATION, held.clone())).collect()) }
 
     pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { send(self.provider, request).await }
 
@@ -62,10 +62,7 @@ impl Client {
 
     pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
     where T: DeserializeOwned {
-        match self.get(path, &[]).await {
-            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
-            found => found.map(Some),
-        }
+        present(self.get(path, &[]).await)
     }
 
     pub async fn write<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError>
@@ -82,12 +79,7 @@ impl Client {
         self.send(request).await.and_then(Response::accepted).map(drop).map_err(ProviderError::mutation)
     }
 
-    pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> {
-        match self.submit(Method::DELETE, path, None::<&Value>).await {
-            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(()),
-            answered => answered,
-        }
-    }
+    pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> { present(self.submit(Method::DELETE, path, None::<&Value>).await).map(drop) }
 
     pub fn follow<T>(&self, mut first: Url, next: fn(&mut T) -> Option<String>) -> impl Stream<Item = Result<T, ProviderError>> + '_
     where T: DeserializeOwned + Send + 'static {
@@ -117,7 +109,7 @@ impl Response {
 
     pub(crate) fn refused(self) -> ProviderError { ProviderError::Answered { after: self.retry_after(), call: self.call, status: self.status, body: String::from_utf8_lossy(&self.body).into_owned() } }
 
-    fn retry_after(&self) -> Option<Duration> { retry_after(|name| self.headers.get(name)?.to_str().ok()) }
+    pub(crate) fn retry_after(&self) -> Option<Duration> { retry_after(|name| self.headers.get(name)?.to_str().ok()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -134,6 +126,13 @@ pub fn client() -> Result<reqwest::Client, ProviderError> {
 pub async fn read<T>(provider: Provider, request: RequestBuilder) -> Result<T, ProviderError>
 where T: DeserializeOwned {
     send(provider, request).await?.decode()
+}
+
+pub(crate) fn present<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, ProviderError> {
+    match answer {
+        Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
+        found => found.map(Some),
+    }
 }
 
 pub fn parse<'body, T>(body: &'body [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>

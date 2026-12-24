@@ -143,7 +143,7 @@ impl Networks {
     }
 
     async fn submit(&self, url: &Url, body: Option<&Value>, revision: Revision<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.change("change the network resource", body.map_or(Method::Delete, |_| Method::Put), url, Some(revision), request, body).await
+        self.client.change(body.map_or(Method::Delete, |_| Method::Put), url, Some(revision), request, body).await
     }
 
     async fn subnet_reference(&self, url: &Url, field: &'static str, previous: Option<&str>, desired: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {

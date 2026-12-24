@@ -59,7 +59,7 @@ impl ZoneProvider for Zones {
 
     async fn create(&self, domain: &str, request: Uuid) -> Result<(Zone, Option<Operation>), DnsError> {
         let body = json!({ "location": "global", "tags": { "operation": request }, "properties": { "zoneType": "Public" } });
-        let operation = self.client.change("create the public DNS zone", Method::Put, &self.url(domain, &[])?, Some(Revision::New), request, Some(&body)).await?;
+        let operation = self.client.change(Method::Put, &self.url(domain, &[])?, Some(Revision::New), request, Some(&body)).await?;
         let made = self.read(domain).await.map_err(|source| ProviderError::sdk(PROVIDER, "read the new DNS zone")(source).unconfirmed())?;
         made.map(|(zone, _)| (zone, operation)).ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed().into())
     }
@@ -117,7 +117,7 @@ impl ZoneProvider for Zones {
                 .map(async |(key, url, etag, body)| {
                     let method = body.as_ref().map_or(Method::Delete, |_| Method::Put);
                     let revision = etag.as_deref().map_or(Revision::New, Revision::Match);
-                    let answer = self.client.change("change the DNS record set", method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await;
+                    let answer = self.client.change(method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await;
                     answer.map_err(|source| if source.status() == Some(StatusCode::PRECONDITION_FAILED) { DnsError::Stale(key.to_string()) } else { source.into() })
                 })
                 .collect(),

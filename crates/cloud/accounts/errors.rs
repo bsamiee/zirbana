@@ -125,8 +125,6 @@ pub(crate) struct Answer {
 fn answer(source: &(dyn error::Error + 'static)) -> Answer {
     let providers: [fn(&(dyn error::Error + 'static)) -> Option<Answer>; _] = [
         |failure| Some(Answer { unsent: failure.downcast_ref::<reqwest::Error>()?.is_builder(), ..Answer::default() }),
-        #[cfg(feature = "azure")]
-        crate::azure::answer,
         #[cfg(feature = "google")]
         crate::google::answer,
     ];

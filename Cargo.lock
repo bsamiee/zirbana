@@ -9936,7 +9936,6 @@ dependencies = [
  "async-trait",
  "aws-sdk-costexplorer",
  "aws-types",
- "azure_core",
  "backon",
  "derive_more",
  "futures",

@@ -36,7 +36,7 @@ struct BootDisk {
 
 #[async_trait]
 impl Collection<Subscription> for Image {
-    const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "images", version: COMPUTE_API, expand: None };
+    const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "images", version: COMPUTE_API };
 
     async fn observe(_: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
         let image = native.decode::<ManagedImage>()?;

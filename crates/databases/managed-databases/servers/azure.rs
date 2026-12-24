@@ -24,7 +24,7 @@ use crate::offers::azure::{API_VERSION, tier_of};
 
 const PROVIDER: Provider = Provider::Azure;
 
-const SERVERS: ResourceType = ResourceType { namespace: "Microsoft.DBforPostgreSQL", name: "flexibleServers", version: API_VERSION, expand: None };
+const SERVERS: ResourceType = ResourceType { namespace: "Microsoft.DBforPostgreSQL", name: "flexibleServers", version: API_VERSION };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -202,11 +202,11 @@ async fn admit(subscription: &Subscription, server: &str, wanted: &[&IpNet], req
         (Some((start, end)), _) => {
             let body = json!({ "properties": { "startIpAddress": start, "endIpAddress": end } });
             let url = child(subscription, server, &["firewallRules", &format!("admit-{}-{}", start.to_bits(), end.to_bits())])?;
-            subscription.client.change("admit a network to the server", Method::Put, &url, None, request, Some(&body)).await
+            subscription.client.change(Method::Put, &url, None, request, Some(&body)).await
         }
         (None, Some((name, _))) => {
             let url = child(subscription, server, &["firewallRules", name])?;
-            subscription.client.change("refuse a network at the server", Method::Delete, &url, None, request, None::<&Value>).await
+            subscription.client.change(Method::Delete, &url, None, request, None::<&Value>).await
         }
         (None, None) => Ok(None),
     }

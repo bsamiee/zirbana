@@ -1,16 +1,16 @@
 use core::ops::Range;
 
 use async_trait::async_trait;
-use azure_core::http::{Method, Request, StatusCode, Url};
 use backon::{ExponentialBuilder, Retryable};
 use itertools::Itertools;
 use jiff::Timestamp;
 use jiff::civil::Date;
+use reqwest::{StatusCode, Url};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zirbana_accounts::azure::{Client, Subscription, resource_url};
-use zirbana_accounts::http::{continuation, gather, pages, parse};
+use zirbana_accounts::http::{continuation, gather, pages};
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Billing, Charge, ChargeCategory, Statement};
@@ -73,7 +73,7 @@ impl Billing for Subscription {
         });
         let read = async |current: Url| {
             let page = async || read_page(&self.client, &payload, current.clone()).await;
-            let limited = |error: &ProviderError| error.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS);
+            let limited = |error: &ProviderError| error.status().is_some_and(|status| status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
             page.retry(ExponentialBuilder::default().with_jitter()).when(limited).adjust(|error, proposed| proposed.map(|delay| error.retry_after().unwrap_or(delay))).await
         };
         let (read, failure) = gather(pages(PROVIDER, first, read)).await;
@@ -83,13 +83,11 @@ impl Billing for Subscription {
 
 async fn read_page(client: &Client, payload: &Value, current: Url) -> Result<(Vec<Result<Charge, String>>, Result<Option<Url>, ProviderError>), ProviderError> {
     let address = current.clone();
-    let mut request = Request::new(current, Method::Post);
-    request.set_json(payload).map_err(ProviderError::sdk(PROVIDER, "encode the Cost Management query"))?;
-    let response = client.send(request).await?;
-    if response.status() == StatusCode::NoContent {
+    let response = client.query(current, payload).await?;
+    if response.status == StatusCode::NO_CONTENT {
         return Ok((Vec::new(), Ok(None)));
     }
-    let answer = parse::<Answer>(response.body().as_ref()).map_err(ProviderError::sdk(PROVIDER, "decode Cost Management usage"))?.properties;
+    let answer = response.decode::<Answer>()?.properties;
     let rows = answer
         .rows
         .iter()

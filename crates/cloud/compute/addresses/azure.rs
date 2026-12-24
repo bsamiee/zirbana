@@ -17,7 +17,7 @@ use crate::machines::azure::{NETWORK_INTERFACES, PROVIDER};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const PUBLIC_ADDRESSES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "publicIPAddresses", version: NETWORK_API, expand: None };
+pub(crate) const PUBLIC_ADDRESSES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "publicIPAddresses", version: NETWORK_API };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -95,13 +95,13 @@ impl Collection<Subscription> for Address {
             (false, Some(true)) => None,
             _ => return Err(PROVIDER.refuse(interface, "the address assignment changed")),
         };
-        subscription.client.change("change the public address of the network interface", Method::Put, &url, Some(Revision::Match(&etag)), request, Some(&stated(json!(native)))).await
+        subscription.client.change(Method::Put, &url, Some(Revision::Match(&etag)), request, Some(&stated(json!(native)))).await
     }
 }
 
 async fn attachment(subscription: &Subscription, configuration: String) -> Result<Attachment, ProviderError> {
     let Some(interface) = nic_of(&configuration) else { return Ok(Attachment { machine: configuration, interface: None }) };
-    let held = subscription.native::<NetworkInterface>(NETWORK_INTERFACES, interface).await?.ok_or_else(|| ProviderError::incomplete(PROVIDER, interface))?;
+    let held = subscription.client.find::<Resource<NetworkInterface>>(&subscription.url(NETWORK_INTERFACES, interface)?).await?.ok_or_else(|| ProviderError::incomplete(PROVIDER, interface))?;
     let machine = held.properties.and_then(|properties| properties.virtual_machine?.id).unwrap_or_else(|| interface.to_owned());
     Ok(Attachment { machine, interface: Some(configuration) })
 }
