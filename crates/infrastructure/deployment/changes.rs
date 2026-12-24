@@ -6,7 +6,7 @@ use itertools::Itertools;
 use serde::Serialize;
 use serde_json::{Value, json};
 use zirbana::app::App;
-use zirbana::app::process::{Restart, Start, Supervision};
+use zirbana::app::process::{Restart, Start, Supervision, Trigger};
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::hosting::ServiceKind;
@@ -52,6 +52,15 @@ impl Changes<'_> {
     pub(crate) fn workload(&mut self, address: Address, needs: impl IntoIterator<Item = Address>, stated: Value) -> &mut Change<Address, Value> {
         let work = joined([Some(stated), self.works.get(&address).cloned()]);
         self.converge(address, (Action::Create, Action::Check), needs, work)
+    }
+
+    pub(crate) fn tracked(&mut self, address: Address, needs: impl IntoIterator<Item = Address>, stated: Value) -> &mut Change<Address, Value> {
+        let record = self.state.record(&address);
+        let (basis, open) = (record.and_then(Record::basis), record.and_then(Record::open).filter(|open| open.receipt.is_some()).map(|open| open.work.clone()));
+        let change = self.workload(address, needs, stated);
+        (change.recorded, change.basis) = (true, basis);
+        open.into_iter().for_each(|sent| change.work = sent);
+        change
     }
 
     pub(crate) fn part(&mut self, address: Address, whole: &Address, stated: Value) { self.workload(address, [], stated).part_of = Some(whole.clone()); }
@@ -165,8 +174,10 @@ impl Changes<'_> {
         self.add(address.clone(), Action::Check, used);
         for share in instance.shares.iter().filter(|share| includes(&share.owner)) {
             let work = match &share.kind {
-                ShareKind::Database { structure, extensions, settings, limits, .. } =>
-                    json!({ "name": share.native_name, "extensions": extensions, "settings": settings, "limits": limits, "structure": structure, "replicas": share.replicas }),
+                ShareKind::Database { structure, extensions, settings, limits, queues, streams } => json!({
+                    "name": share.native_name, "extensions": extensions, "settings": settings, "limits": limits, "structure": structure, "replicas": share.replicas,
+                    "queues": queues, "streams": streams,
+                }),
                 kind => json!({ "name": share.native_name, "settings": kind }),
             };
             self.part(share.owner.clone(), &address, work);
@@ -196,6 +207,7 @@ impl Changes<'_> {
         apps: impl IntoIterator<Item = &'app App>,
         runs: &[Run<On>],
         runtimes: impl Fn(&On) -> Vec<Address>,
+        is_due: impl Fn(&Run<On>, &Self) -> Result<bool, DeploymentError>,
     ) -> Result<(), DeploymentError> {
         let waves = dependencies.waves().into_iter().enumerate().flat_map(|(wave, ready)| ready.into_iter().map(move |app| (app, wave))).collect::<BTreeMap<_, _>>();
         for declared in apps {
@@ -216,10 +228,14 @@ impl Changes<'_> {
                 self.workload(process.clone(), common.iter().cloned().chain(order.iter().map(|task| Address::from(&task.process))), work(run)?);
                 renewed.iter().for_each(|renewed| self.renew(&process, renewed));
             }
-            let is_changing = self.ordered.values().any(|change| change.action.is_change());
             for (position, task) in order.iter().enumerate() {
                 let earlier = position.checked_sub(1).and_then(|earlier| order.get(earlier)).map(|earlier| Address::from(&earlier.process));
-                self.add((&task.process).into(), if is_changing { Action::Run } else { Action::Check }, common.iter().cloned().chain(earlier)).work = work(task)?;
+                let is_due = is_due(task, self)?;
+                let stated = if matches!(task.trigger, Trigger::Seed(_)) { Value::Null } else { work(task)? };
+                let planned = self.tracked((&task.process).into(), common.iter().cloned().chain(earlier), stated);
+                if planned.reason != Reason::Unfinished {
+                    (planned.action, planned.reason) = if is_due { (Action::Run, Reason::Required(owner.to_string())) } else { (Action::Check, Reason::Standing) };
+                }
             }
         }
         Ok(())

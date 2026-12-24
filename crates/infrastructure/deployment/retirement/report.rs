@@ -5,12 +5,23 @@ use bollard::models::ContainerStateStatusEnum;
 use serde::{Deserialize, Serialize};
 use zirbana::machine::StorageDisposition;
 use zirbana::names::Name;
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::Provider;
 use zirbana_compute::machines::PowerState;
 use zirbana_dns::records::RecordSet;
 
-pub use crate::ingress::dns::DnsRetirement;
-use crate::journal::{OperationId, OperationTarget};
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Target {
+    #[display("{_0}")]
+    Resource(Address),
+    #[display("daemons on {_0}")]
+    Daemons(Id<{ Kind::Machine }>),
+    #[display("container {id} on {machine}")]
+    Container { machine: Id<{ Kind::Machine }>, id: String },
+    #[display("Docker network {id} on {machine}")]
+    Network { machine: Id<{ Kind::Machine }>, id: String },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderImpact {
@@ -31,6 +42,7 @@ pub struct Asset {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Removal {
     pub asset: Asset,
+    pub owner: Option<Address>,
     pub stage: Stage,
     pub activity: Option<ContainerStateStatusEnum>,
     pub dependencies: BTreeSet<String>,
@@ -53,7 +65,7 @@ pub enum Reason {
     Ingress,
     #[display("the ingress controller has its own lifecycle")]
     IngressOwner,
-    #[display("the release history still references it")]
+    #[display("a rollback or an unfinished release needs it")]
     Recovery,
     #[display("replacement or native ownership is incomplete")]
     Transition,
@@ -84,21 +96,8 @@ pub enum Effect {
     Docker(Removal),
     Machine(ProviderImpact),
     Supervisor,
-    Dns { publication: Box<DnsRetirement>, records: BTreeSet<RecordSet> },
-    Recover(OperationId),
+    Dns { records: BTreeSet<RecordSet> },
     Resource { resource: Option<String> },
-}
-
-impl Effect {
-    pub(super) const fn rank(&self) -> (u8, Option<Stage>) {
-        match self {
-            Self::Dns { .. } => (0, None),
-            Self::Recover(_) | Self::Supervisor => (1, None),
-            Self::Docker(step) => (2, Some(step.stage)),
-            Self::Machine(_) => (3, None),
-            Self::Resource { .. } => (4, None),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,17 +114,16 @@ pub enum Location {
     #[display("{_0}")]
     Machine(Name),
     #[display("{_0}")]
-    Native(OperationTarget),
+    Native(Target),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
-    Removed(OperationId),
-    Recovered(OperationId),
-    SupervisorRetired(Name),
+    Removed(Target),
+    Absent(Target),
     Retained { machine: Name, resource: Retained },
-    Kept { target: OperationTarget, reason: String },
+    Kept { target: Target, reason: String },
     Unavailable { location: Location, error: String },
 }
 
@@ -164,9 +162,8 @@ impl fmt::Display for Effect {
                 let power = impact.power.map_or_else(|| "absent".to_owned(), |power| power.to_string());
                 write!(out, "retire {} instance {} ({power}) and {storage}", impact.provider, impact.id)
             }
-            Self::Dns { records, .. } => write!(out, "withdraw {} DNS record sets", records.len()),
-            Self::Supervisor => out.write_str("stop and remove the project's daemons"),
-            Self::Recover(_) => out.write_str("confirm prior retirement"),
+            Self::Dns { records } => write!(out, "withdraw {} DNS record sets", records.len()),
+            Self::Supervisor => out.write_str("stop and remove them"),
             Self::Resource { resource: Some(resource) } => write!(out, "delete {resource}"),
             Self::Resource { resource: None } => out.write_str("forget it, as its provider holds none"),
         }
@@ -176,9 +173,8 @@ impl fmt::Display for Effect {
 impl fmt::Display for Outcome {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Removed(operation) => write!(out, "removed {}", operation.target),
-            Self::Recovered(operation) => write!(out, "confirmed prior retirement of {}", operation.target),
-            Self::SupervisorRetired(machine) => write!(out, "{machine} retired the project's daemons"),
+            Self::Removed(target) => write!(out, "removed {target}"),
+            Self::Absent(target) => write!(out, "{target} was already absent"),
             Self::Unavailable { location, error } => write!(out, "{location}: {error}"),
             Self::Kept { target, reason } => write!(out, "kept {target}: {reason}"),
             Self::Retained { machine, resource } => match resource {

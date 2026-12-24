@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use std::error::Report;
 
 use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use jiff::Timestamp;
+use opentelemetry::KeyValue;
 use opentelemetry::trace::{SpanId, TraceId};
-use opentelemetry::{Array, KeyValue};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
@@ -17,8 +18,12 @@ use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME,
 use serde::Serialize;
 use uuid::Uuid;
 use zirbana::environment::Environment;
+use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::reference::{Address, Segment};
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::Request;
 use zirbana_state::records::Revision;
 use zirbana_telemetry::signals::{resource_logs, resource_spans, unix_nanos};
 use zirbana_telemetry::storage::Export;
@@ -27,8 +32,8 @@ use zirbana_telemetry::{Batch, Signal, TelemetryStore};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
-use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::operator::Operator;
+use crate::state::Snapshot;
 
 #[derive(Debug, Serialize)]
 pub struct Import<'document> {
@@ -81,8 +86,8 @@ pub async fn import<'document>(
     let state = Operator::open(run, document, Some(environment), host, Scope::Access).await?.state().await?;
     let environment = environment.id.name();
     let at = Timestamp::now();
-    let releases = stream::iter(state.journal().revisions()).then(async |(revision, operations)| {
-        let signals = stream::iter(signals(&document.backend, environment, revision, &operations)).then(async |batch| {
+    let releases = stream::iter(performed(&state)).then(async |(revision, root, requests)| {
+        let signals = stream::iter(signals(&document.backend, environment, revision, root, &requests)).then(async |batch| {
             let sequence = store.record(&batch, at, Some(revision.id), destination.as_slice()).await?;
             Ok::<_, DeploymentError>(StoredSignal { signal: batch.signal(), sequence })
         });
@@ -91,58 +96,37 @@ pub async fn import<'document>(
     Ok(Import { environment, releases: releases.try_collect().await?, exported: None })
 }
 
-fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &[(&OperationId, &Operation)]) -> [Batch; 2] {
-    let root = operations.iter().find(|(id, _)| matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Apply | OperationAction::Rollback))).map(|(_, root)| root.request());
+fn performed(state: &Snapshot) -> Vec<(Revision, Option<Timestamp>, Vec<(Address, &Request<Address>)>)> {
+    let committed = state.history().map(|committed| (committed.release.revision, Some(committed.at)));
+    let releases = committed.chain(state.pending().map(|pending| (pending.revision, None))).collect::<BTreeMap<_, _>>();
+    let recorded = state.records.iter().flat_map(|(address, record)| record.standing.iter().chain(&record.latest).map(|request| (address.clone(), request)));
+    let requests = recorded.chain(state.released().map(|(app, request)| (app.child(Segment::Release), request))).unique_by(|(_, request)| request.id);
+    let during = |request: &Request<Address>| releases.keys().rev().find(|revision| revision.at <= request.at).copied();
+    let mut requests = grouped::<_, _, Vec<_>>(requests.filter_map(|(address, request)| Some((during(request)?, [(address, request)]))));
+    releases.iter().map(|(&revision, &ended)| (revision, ended, requests.remove(&revision).unwrap_or_default())).collect()
+}
+
+fn signals(backend: &Name, environment: &Name, revision: Revision, ended: Option<Timestamp>, requests: &[(Address, &Request<Address>)]) -> [Batch; 2] {
     let trace = TraceId::from_bytes(*revision.id.as_bytes());
     let correlation = if trace == TraceId::INVALID { Vec::new() } else { trace.to_bytes().to_vec() };
+    let root = (Address::from(Segment::Release), Action::Update, revision, ended.map(|at| (at, None)));
+    let performed = requests.iter().map(|(address, request)| {
+        let outcome = request.ended.zip(request.outcome.as_ref()).map(|(at, outcome)| (at, outcome.as_ref().err().map(String::as_str)));
+        (address.clone(), request.action, Revision { at: request.at, id: request.id }, outcome)
+    });
     let mut groups = BTreeMap::<_, (Vec<Span>, Vec<LogRecord>)>::new();
-    operations.iter().for_each(|(id, operation)| {
-        let start = unix_nanos(operation.at());
-        let service = match &id.target {
-            OperationTarget::Artifact { app, .. }
-            | OperationTarget::ArtifactReplica { app, .. }
-            | OperationTarget::Task { app, .. }
-            | OperationTarget::Process { app, .. }
-            | OperationTarget::Seed { app, .. } => Some(app.name().as_ref()),
-            _ => None,
-        }
-        .unwrap_or(env!("CARGO_PKG_NAME"));
-        let machine = operation.responsible_machine(id).map(AsRef::as_ref);
-        let receipts = operation.receipts().iter().filter_map(|receipt| {
-            Some(
-                match receipt {
-                    NativeReceipt::Artifact { digest } => digest.to_string(),
-                    NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
-                    NativeReceipt::Machine { identity } | NativeReceipt::Process { id: identity, .. } | NativeReceipt::Task { container: identity, .. } | NativeReceipt::Backup { key: identity } =>
-                        identity.clone(),
-                    NativeReceipt::Workloads { containers } => containers.join(", "),
-                    NativeReceipt::Preview { commit, .. } | NativeReceipt::ReleaseSource(crate::journal::ReleaseSource { commit, .. }) => commit.to_string(),
-                    NativeReceipt::Rollback { to, .. } | NativeReceipt::ReleaseRepair { source: to } => to.id.to_string(),
-                    NativeReceipt::Database(database) => database.to_string(),
-                    NativeReceipt::Route { .. } | NativeReceipt::SeedTasks(_) | NativeReceipt::Removed => return None,
-                }
-                .into(),
-            )
-        });
+    for (address, action, Revision { at, id }, outcome) in core::iter::once(root).chain(performed) {
+        let start = unix_nanos(at);
+        let named = |kind: fn(&Segment) -> Option<&Name>| address.segments().first().and_then(kind).map(ToString::to_string);
+        let service = named(|segment| if let Segment::App(app) = segment { Some(app) } else { None }).unwrap_or_else(|| env!("CARGO_PKG_NAME").to_owned());
+        let machine = named(|segment| if let Segment::Machine(machine) = segment { Some(machine) } else { None });
         let (spans, logs) = groups.entry((service, machine)).or_default();
-        let request = operation.request();
-        let name = id.action.to_string();
-        let outcome = operation.completed_at().zip(operation.outcome());
-        let ended = outcome.map(|(at, _)| unix_nanos(at));
-        let failure = outcome.and_then(|(_, outcome)| match outcome {
-            OperationOutcome::Applied => None,
-            OperationOutcome::Rejected { reason } => Some(reason.as_str()),
-        });
-        let span = span_id(request);
-        let parent = root.filter(|&root| root != request).map(span_id).filter(|&parent| parent != SpanId::INVALID);
+        let (name, failure) = (action.to_string(), outcome.and_then(|(_, failure)| failure));
+        let (end, span) = (outcome.map(|(finished, _)| unix_nanos(finished)), span_id(id));
+        let parent = Some(span_id(revision.id)).filter(|&parent| id != revision.id && parent != SpanId::INVALID);
         let correlated = trace != TraceId::INVALID && span != SpanId::INVALID;
-        let attributes = Attributes::from([
-            KeyValue::new("deployment.action.target", id.target.to_string()),
-            KeyValue::new("deployment.action.id", request.to_string()),
-            KeyValue::new("deployment.action.receipt", opentelemetry::Value::Array(Array::String(receipts.collect()))),
-        ])
-        .0;
-        spans.extend(ended.filter(|&end| end >= start && correlated).map(|end| Span {
+        let attributes = Attributes::from([KeyValue::new("deployment.action.target", address.to_string()), KeyValue::new("deployment.action.id", id.to_string())]).0;
+        spans.extend(end.filter(|&end| end >= start && correlated).map(|end| Span {
             name: name.clone(),
             trace_id: correlation.clone(),
             span_id: span.to_bytes().to_vec(),
@@ -155,7 +139,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
             ..Span::default()
         }));
         logs.push(LogRecord {
-            time_unix_nano: ended.unwrap_or(start),
+            time_unix_nano: end.unwrap_or(start),
             trace_id: correlation.clone(),
             span_id: if correlated { span.to_bytes().to_vec() } else { Vec::new() },
             severity_number: failure.map_or(SeverityNumber::Info, |_| SeverityNumber::Error).into(),
@@ -164,19 +148,19 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
             attributes,
             ..LogRecord::default()
         });
-    });
+    }
     let revision = revision.id.to_string();
     let (traces, logs): (Vec<_>, Vec<_>) = groups
         .into_iter()
         .map(|((service, machine), (spans, logs))| {
             let attributes = [
                 KeyValue::new(SERVICE_NAMESPACE, backend.to_string()),
-                KeyValue::new(SERVICE_NAME, service.to_owned()),
+                KeyValue::new(SERVICE_NAME, service),
                 KeyValue::new(DEPLOYMENT_ENVIRONMENT_NAME, environment.to_string()),
                 KeyValue::new(DEPLOYMENT_ID, revision.clone()),
                 KeyValue::new(SERVICE_VERSION, revision.clone()),
             ];
-            let attributes = attributes.into_iter().chain(machine.map(|machine| KeyValue::new(HOST_NAME, machine.to_owned())));
+            let attributes = attributes.into_iter().chain(machine.map(|machine| KeyValue::new(HOST_NAME, machine)));
             ((!spans.is_empty()).then(|| resource_spans(attributes.clone(), spans)), resource_logs(attributes, logs))
         })
         .unzip();

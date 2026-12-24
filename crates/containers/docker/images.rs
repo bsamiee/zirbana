@@ -46,6 +46,9 @@ impl Image {
     pub fn has_digest(&self, digest: &Digest) -> bool { &self.id == digest || self.manifest.as_ref() == Some(digest) }
 
     #[must_use]
+    pub fn label(&self, key: &str) -> Option<&str> { self.config.as_ref()?.labels.as_ref()?.get(key).map(String::as_str) }
+
+    #[must_use]
     pub fn reference(&self) -> PinnedImage { PinnedImage { reference: self.id.to_string(), digest: self.id.clone(), credential: None } }
 }
 
@@ -185,9 +188,8 @@ impl Docker {
         Ok(self.api().tag_image(held, Some(target)).await?)
     }
 
-    pub async fn prune_images(&self, label: &str, keep: impl Fn(&Image) -> bool, bound: NonZero<usize>) -> Result<Vec<Digest>, NEVec<DockerError>> {
-        let options = ListImagesOptions { filters: Some([("label".to_owned(), vec![label.to_owned()])].into()), ..ListImagesOptions::default() };
-        let summaries = self.api().list_images(Some(options)).await.map_err(DockerError::from)?;
+    pub async fn prune_images(&self, keep: impl Fn(&Image) -> bool, bound: NonZero<usize>) -> Result<Vec<Digest>, NEVec<DockerError>> {
+        let summaries = self.api().list_images(None::<ListImagesOptions>).await.map_err(DockerError::from)?;
         let removing = stream::iter(summaries.into_iter().filter(|summary| summary.containers == 0).map(|summary| summary.id).unique()).map(async |listed| {
             let held = self.image(&listed, None).await?.filter(|held| !keep(held));
             let Some(Image { id, names, .. }) = held else { return Ok(None) };

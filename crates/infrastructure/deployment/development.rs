@@ -207,7 +207,7 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     async fn converge(&self, run: &Run, claim: &Claim, graph: Graph<Address, Value>) -> Result<Session, DeploymentError> {
-        let starting = Starting::new(self, claim, &graph).await?;
+        let starting = Starting::new(self, claim).await?;
         let interrupted = async {
             tokio::select! {
                 biased;

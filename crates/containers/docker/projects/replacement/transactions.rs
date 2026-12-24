@@ -124,6 +124,11 @@ impl Project {
         let aside = [staged_prefix(self), retained_address(self, "")];
         self.owns(held.labels.as_ref()) && held.names.iter().flatten().any(|name| !aside.iter().any(|prefix| name.trim_start_matches('/').starts_with(prefix)))
     }
+
+    #[must_use]
+    pub fn retains(&self, held: &ContainerSummary) -> bool {
+        self.owns(held.labels.as_ref()) && held.names.iter().flatten().any(|name| name.trim_start_matches('/').starts_with(&retained_address(self, "")))
+    }
 }
 
 impl Observation {

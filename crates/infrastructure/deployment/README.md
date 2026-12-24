@@ -23,7 +23,8 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 - `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
 - Save any complete plan from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
 - Pass `true` to `inspect` when saving, which publishes the captured source a second runner needs
-- `rollback` and `retirement` support saved plans. `continuity` archives and restores data separately
+- `rollback` and `retirement` support saved plans. A rollback applies recorded releases of the apps
+- `continuity` archives and restores data separately
 - `requests::Connect` opens a shell or service client. `metrics` samples machines, containers and services
 
 `Plan::applications` holds the digest of each app's captured source, and its image once the declared `registry` holds one. A build goes to that registry, or to the engine of each machine that runs the app.
@@ -55,13 +56,17 @@ Services of a machine wait for another machine only when that machine calls them
 
 Failed changes withhold their dependents. Unreadable zones, prices, images and machines count as failures of what needs them. A refused schema, an unreadable database, a service that does not start or a route without a private path concerns its own app alone, also on a shared server.
 
-Services, databases, queues, containers, daemons and processes have a record too, with their image or program digest, settings and containers. A change is planned when the declaration differs from the record, or when a recorded container is gone. Anything else is checked during the run and left out of the review. Release tasks run whenever a plan holds a change.
+Services, databases, queues, containers, daemons and processes have a record too, with their image or program digest, settings and containers. A change is planned when the declaration differs from the record, or when a recorded container is gone. Anything else is checked during the run and left out of the review. Release tasks run once for each release of their own app.
 
-Runs for chosen apps change what [placement](../placement/README.md#02-selections) includes. What those apps need and already have stays as it is. Undeclared apps, containers and open ports are left to a run for the whole environment.
+Runs for chosen apps change what [placement](../placement/README.md#02-selections) includes. What those apps need and already have stays as it is. Undeclared apps, containers and open ports are left to a run for the whole environment. Runs for different apps claim different addresses and proceed at the same time, unless both change something they share.
+
+Rollback is an apply of the apps it moves. Removing what a definition no longer names claims those objects and the owners of their containers. `state settle` and `state adopt` claim their object, and `state repair` with a machine claims what runs there. Removing every workload or an app that an earlier release did not have needs the whole environment.
 
 Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.
 
-Each supplier object has one record at its address, with its declared settings, native identity and open request. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
+Each supplier object has one record at its address, with its declared settings, native identity and open request. `app:<name>/release` records what an app runs, with its images, containers and loaded routes. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
+
+When `ingress` names another machine, one apply moves it. The new proxy starts with the certificates of the old one, takes the routes and then the public host names. The old proxy and the containers behind it keep serving until the lifetime of the replaced DNS records has passed, and then go.
 
 Repeating `apply` continues with what is missing. Release tasks interrupted under an earlier definition finish before their new version runs. Undeclared apps, unused pools and open ports are removed by a run that observed every machine and placed every app. Containers that Docker reports healthy are not probed again.
 
@@ -88,6 +93,6 @@ Repeating `apply` continues with what is missing. Release tasks interrupted unde
 
 `plan` shows these changes. The work of `machine:local` and its parts names each native object they create, replace, start or remove, and programs to install such as Lima. It needs no running Docker.
 
-Tasks are recorded with the digest of their image, their declaration, their settings and the identity of each database they use. They run again when one of these differs. When `up` is killed, the lease process records finished tasks before it removes the containers of the session.
+Tasks are recorded with the digest of their image, their declaration, their settings and the identity of each database they use. They run again when one of these differs, or when the last run failed or was interrupted. A seed runs once in each database that local apply or a session created. When `up` is killed, the lease process records finished tasks before it removes the containers of the session.
 
 `Session::outcome` holds `withheld` and `failures`. `Session::start` returns an error when nothing serves. `Session::hold` returns the failures once the session ends.

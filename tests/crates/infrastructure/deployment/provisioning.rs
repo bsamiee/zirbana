@@ -30,7 +30,7 @@ use zirbana_accounts::{Provider, ProviderError};
 use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::inspection::repair;
+use zirbana_deployment::inspection::{Decision, decide, repair};
 use zirbana_deployment::plan::Proposal;
 use zirbana_deployment::rollout::Applied;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
@@ -180,7 +180,7 @@ impl Studio {
         Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()).with_cancellation(token), None)).await
     }
 
-    async fn interrupt(&self, lookup: fn(&mut Incus) -> &mut Reply) -> Result<Request<Address>, Box<dyn Error>> {
+    async fn interrupt(&self, lookup: fn(&mut Incus) -> &mut Reply) -> Result<(), Box<dyn Error>> {
         let reached = Arc::new(Notify::new());
         *lookup(&mut self.peer()) = Reply::Held(Arc::clone(&reached));
         let stop = CancellationToken::new();
@@ -189,16 +189,19 @@ impl Studio {
             () = reached.notified() => Ok(()),
             result = &mut applying => Err(format!("apply ended before the lookup: {result:?}")),
         }?;
-        let recorded = self.recorded().await?;
         stop.cancel();
         let ended = applying.await?.outcome.failures;
         assert!(ended.iter().any(|failure| matches!(failure, DeploymentError::Ended { cancel: Cancel::Requested, .. })), "the run says that it was stopped: {ended:?}");
-        Ok(recorded)
+        Ok(())
     }
 
     async fn repair(&self) -> Result<Vec<(Address, Result<(), String>)>, DeploymentError> {
         let report = repair(&Run::new("state repair", Timestamp::now()), self.project.document(), &self.host, &self.environment, Some(&literal!(Name, "web"))).await?;
         Ok(report.resources.into_iter().collect())
+    }
+
+    async fn decide(&self, request: Uuid, object: Option<&str>) -> Result<Decision, DeploymentError> {
+        decide(&Run::new("state settle", Timestamp::now()), self.project.document(), &self.host, &self.environment, request, object).await
     }
 
     async fn state(&self) -> Result<Snapshot, Box<dyn Error>> {
@@ -277,16 +280,15 @@ async fn a_corrected_plan_replaces_an_order_that_was_never_sent() -> Result<(), 
     }
 
     let mut studio = Studio::new()?;
-    let prepared = studio.interrupt(|peer| &mut peer.volume).await?;
-    assert_eq!((prepared.action, prepared.receipt.is_none(), prepared.outcome.is_none()), (Action::Create, true, true));
-    assert_eq!(studio.peer().writes, [], "request {} has not left the controller", prepared.id);
+    studio.interrupt(|peer| &mut peer.volume).await?;
+    let stopped = studio.recorded().await?;
+    assert_eq!((stopped.receipt.is_none(), matches!(stopped.outcome, Some(Err(_)))), (true, true), "a request that never left the controller is closed, with its reason");
 
     let interrupted = mem::take(&mut *studio.peer());
     assert_eq!(interrupted.writes, []);
     let original = mem::replace(&mut studio.project, Studio::project(&studio.host.home, "37GiB")?);
     unconfirmed(studio.apply(&studio.project).await, &studio.disk)?;
     let (sent, disk) = studio.order().await?;
-    assert_ne!(sent.id, prepared.id, "the corrected plan has a request of its own");
     assert_eq!((disk.content_type.as_str(), disk.config.size.parse::<ByteSize>()?), ("block", ByteSize::gib(37)));
 
     let reverted = studio.apply(&original).await;
@@ -354,9 +356,8 @@ async fn a_visible_disk_waits_for_its_own_operation_to_finish() -> Result<(), Bo
     let studio = Studio::new()?;
     let operation = uuid!("fa34a914-5f6d-48ab-9ec1-23ad3ab879e5");
     studio.peer().operation = Some(operation);
-    let polling = studio.interrupt(|peer| &mut peer.status).await?;
+    studio.interrupt(|peer| &mut peer.status).await?;
     let (pending, disk) = studio.order().await?;
-    assert_same(&polling, &pending)?;
 
     studio.peer().volume = disk.visible(CREATED);
     studio.peer().status = Reply::status(pending.id, 200);
@@ -373,5 +374,27 @@ async fn a_visible_disk_waits_for_its_own_operation_to_finish() -> Result<(), Bo
     studio.peer().volume = disk.visible(CREATED);
     assert_eq!(studio.repair().await?, [(studio.disk.clone(), Ok(()))]);
     assert_eq!(studio.peer().writes.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decision() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let (lost, _) = studio.lost_reply().await?;
+    assert_matches!(studio.decide(Uuid::from_u128(1), None).await, Err(DeploymentError::Unsupported { .. }));
+    assert_same(&studio.recorded().await?, &lost)?;
+    let absent = studio.decide(lost.id, None).await?;
+    assert_eq!((&absent.address, absent.pending, matches!(studio.recorded().await?.outcome, Some(Err(_)))), (&studio.disk, None, true));
+
+    studio.peer().writes.clear();
+    let (second, disk) = studio.lost_reply().await?;
+    assert_ne!(second.id, lost.id, "an absent order goes out again as a request of its own");
+    let missing = studio.decide(second.id, Some("fast/elsewhere")).await?;
+    assert!(missing.pending.is_some(), "an object its supplier does not show leaves the request open: {missing}");
+    studio.peer().volume = disk.visible(CREATED);
+    let named = studio.decide(second.id, Some(&format!("fast/{}", disk.name))).await?;
+    let settled = studio.recorded().await?;
+    assert_eq!((named.pending, settled.id, matches!(settled.outcome, Some(Ok(_)))), (None, second.id, true));
+    assert_eq!(studio.peer().writes.len(), 1, "a decision orders nothing");
     Ok(())
 }

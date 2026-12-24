@@ -28,7 +28,7 @@ use zirbana_deployment::development::checkouts::{Checkout, CheckoutDocker};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::state::ClaimStore;
-use zirbana_state::{Files, Holder, StateFailure};
+use zirbana_state::{Files, Holder, Scope, StateFailure};
 
 // --- [CHECKOUTS] -----------------------------------------------------------------------
 
@@ -45,7 +45,7 @@ fn register(home: &Path, root: &Path, docker: Option<CheckoutDocker>) -> io::Res
     let [user, host, program, command] = ["1000", "laptop", "zirbana", "up"].map(str::to_owned);
     let holder = Holder { user, host, program, command, started: Timestamp::UNIX_EPOCH };
     stored(async {
-        let claim = store.open(&literal!(Name, LOCAL), &holder).await?;
+        let claim = store.open(&literal!(Name, LOCAL), Scope::everything(), &holder).await?;
         let registering = claim.update(|state| {
             state.contents.checkout = Some(Checkout { folder: root.into(), docker });
             Ok::<_, StateFailure>(())

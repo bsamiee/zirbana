@@ -52,7 +52,7 @@ async fn an_image_keeps_each_name_while_a_container_uses_it() -> Result<(), Box<
     let (docker, _, digest, names) = image(&label).await?;
     let body = ContainerCreateBody { image: Some(digest.to_string()), labels: Some(HashMap::from([(label.clone(), String::new())])), ..ContainerCreateBody::default() };
     let container = docker.api().create_container(None::<CreateContainerOptions>, body).await?.id;
-    let prune = async || docker.prune_images(&label, |_| false, NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"));
+    let prune = async || docker.prune_images(|held| held.label(&label).is_none(), NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"));
     assert_eq!(prune().await?, [], "images removed while {container} exists");
     let held = docker.image(digest.as_ref(), None).await?.ok_or("the engine lost the image")?;
     assert_eq!(held.names.len(), names.len(), "{:?} are the names left of {names:?}", held.names);

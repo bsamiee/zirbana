@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,9 +13,11 @@ use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Docker, DockerError, Host as Endpoint, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
+use zirbana_state::Scope;
 
 use super::cleanup::entries;
 use crate::DeploymentError;
+use crate::application::image::is_built_for;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::{manager, service_prefix};
@@ -74,7 +77,7 @@ impl Checkout {
 
 pub(crate) async fn claimed(host: &Host, project: &Project) -> Result<(Lock, Claim), DeploymentError> {
     let holding = host.lock(project).await?;
-    let claim = ClaimStore::checkout(&host.home, &project.name).open(&literal!(Name, LOCAL), &host.claimant("run the local environment")).await?;
+    let claim = ClaimStore::checkout(&host.home, &project.name).open(&literal!(Name, LOCAL), Scope::everything(), &host.claimant("run the local environment")).await?;
     if claim.state().contents.checkout.is_none() {
         let checkout = Checkout { folder: host.root.clone().into_os_string(), docker: None };
         let registering = claim.update(|state| {
@@ -93,6 +96,19 @@ pub(crate) async fn register(host: &Host, project: &Project) -> Result<(), Deplo
 
 pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Checkout>, DeploymentError> {
     Ok(ClaimStore::checkout(home, project).read(&literal!(Name, LOCAL)).await?.contents.checkout)
+}
+
+async fn backends(folder: &Path) -> Result<BTreeSet<String>, DeploymentError> {
+    let mut backends = BTreeSet::new();
+    for (path, _) in entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await? {
+        let Some((project, (backend, _))) = path.file_name().and_then(|name| name.to_str()).and_then(|name| Some((name, name.split_once('.')?))) else { continue };
+        if let Some(checkout) = registered(folder, project).await?
+            && fs_err::tokio::try_exists(&checkout.folder).await?
+        {
+            backends.insert(backend.to_owned());
+        }
+    }
+    Ok(backends)
 }
 
 // --- [REMOVAL]
@@ -123,6 +139,11 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
         let removing = async {
             let observed = docker.observe_project(project, bound).await?;
             docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
+            if let Some((backend, _)) = project.name.split_once('.')
+                && !backends(folder).await?.contains(backend)
+            {
+                docker.prune_images(|held| !is_built_for(backend, held), bound).await?;
+            }
             Ok::<_, DeploymentError>(observed)
         };
         let observed = removing.await.map_err(incomplete)?;

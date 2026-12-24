@@ -1,12 +1,11 @@
 use core::fmt;
 use core::num::NonZero;
-use std::collections::BTreeSet;
-use std::io;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
-use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zirbana::environment::{BackupSchedule, Environment};
@@ -15,19 +14,20 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Segment};
 use zirbana_backup::{Archive, ArchiveFormat, Repository, Subject};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
 use zirbana_postgres::backup::{Snapshot, VerifiedRestore};
-use zirbana_state::records::Revision;
+use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::Record;
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::accounts::{AccountError, Accounts};
 use crate::host::{Host, Run};
-use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
 use crate::operator::Operator;
 use crate::plan::{Target, placement};
 use crate::requests::ArchiveId;
@@ -146,7 +146,9 @@ impl fmt::Display for Recovery {
 
 pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
-    let coverage = Coverage::of(&placement(document, named)?.resources.instances);
+    let instances = placement(document, named)?.resources.instances;
+    let owners = instances.iter().flat_map(|instance| instance.shares.iter().filter_map(move |share| Some((database(instance, share)?, share.owner.clone())))).collect::<BTreeMap<_, _>>();
+    let coverage = Coverage::of(&instances);
     let requested = match selected {
         Some(database) if coverage.databases.contains(database) => Coverage { databases: BTreeSet::from([database.clone()]), ..Coverage::default() },
         Some(database) => return Err(unmanaged(database)),
@@ -155,9 +157,10 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
     };
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     let storage = run.bounded(async || storage(&operator, named).await).await?;
-    Box::pin(operator.claimed(run, format_args!("backup create {environment}"), async |claim| {
+    Box::pin(operator.claimed(run, (zirbana_state::Scope::everything(), format_args!("backup create {environment}")), async |claim| {
         Box::pin(saved(requested, &storage, named.backup.as_ref().and_then(|backups| backups.schedule), run.parallel, async |database| {
-            Box::pin(recorded(run, &operator, &storage, database, claim)).await
+            let owner = owners.get(database).cloned().ok_or_else(|| unmanaged(database))?;
+            Box::pin(recorded(run, &operator, &storage, (database, owner), claim)).await
         }))
         .await
     }))
@@ -186,34 +189,31 @@ async fn saved(
     Ok(report)
 }
 
-async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snapshot>, database: &Database, claim: &Claim) -> Result<Archive, DeploymentError> {
+async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snapshot>, (database, address): (&Database, Address), claim: &Claim) -> Result<Archive, DeploymentError> {
     let subject = database.subject();
-    let target = OperationTarget::Backup { instance: database.instance.clone(), database: database.name.clone() };
-    let pending = claim.state().journal().unsettled_for(&target, OperationAction::Backup).map(|(id, operation)| (id.clone(), operation.request()));
-    let operation = pending.as_ref().map_or_else(|| OperationId { revision: Revision::new(Timestamp::now()), target, action: OperationAction::Backup }, |(id, _)| id.clone());
-    let ready = OptionFuture::from(pending.as_ref().map(|(_, id)| storage.find(&subject, *id))).await.transpose()?.flatten();
+    let pending = claim.state().record(&address).and_then(Record::open).map(|request| request.id);
+    let ready = OptionFuture::from(pending.map(|id| storage.find(&subject, id))).await.transpose()?.flatten();
     let archive = match ready {
         Some(archive) => archive,
         None => {
             let machine = operator.machine_of(&database.instance, &claim.state())?.cloned();
-            let owner = machine.clone().map(Id::<{ Kind::Machine }>::try_from).transpose().map_err(io::Error::other)?;
             let record = claim.state().contents.record.clone();
             let stored = record.stored(&database.instance)?;
-            OptionFuture::from(pending.as_ref().map(|_| claim.intend(&operation, Timestamp::now(), owner.clone()))).await.transpose()?;
             let docker = operator.docker(machine.as_ref(), &claim.state()).await?;
             let service = ServiceTarget { docker: &docker, project: &operator.project, stored, bound: run.parallel };
             archive(service, storage, database, async || match pending {
-                Some((_, id)) => {
+                Some(id) => {
                     claim.require_current().await?;
                     storage.discard_unfinished(&subject, |upload, _| upload == id).await?;
                     Ok(id)
                 }
-                None => Ok(claim.intend(&operation, Timestamp::now(), owner).await?),
+                None => Ok(claim.record(&address, |held| held.intend(Action::Run, Value::Null, database.name.as_str().into())).await?),
             })
             .await?
         }
     };
-    claim.complete(&operation, NativeReceipt::Backup { key: storage.key(&subject, archive.id) }, Timestamp::now()).await?;
+    let outputs = Outputs::default().with("archive", &storage.key(&subject, archive.id))?;
+    claim.record(&address, |held| held.complete(outputs)).await?;
     Ok(archive)
 }
 

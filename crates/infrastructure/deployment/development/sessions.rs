@@ -131,8 +131,8 @@ async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<(), Dep
     if !fs_err::tokio::try_exists(EngineHome::User(home).path(Location::Checkout { project: checkout })).await? {
         return Ok(());
     }
-    let claim = ClaimStore::checkout(home, checkout).open(&literal!(Name, LOCAL), &claimant("end a session", Timestamp::now())).await?;
-    let settling = settle_interrupted(docker, &claim, None, false).await;
+    let claim = ClaimStore::checkout(home, checkout).open(&literal!(Name, LOCAL), zirbana_state::Scope::everything(), &claimant("end a session", Timestamp::now())).await?;
+    let settling = settle_interrupted(docker, &claim, None, true).await;
     released(claim, settling).await
 }
 

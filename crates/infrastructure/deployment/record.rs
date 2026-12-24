@@ -28,7 +28,6 @@ use zirbana_provisioning::record::Record as Requests;
 
 use crate::RecordError;
 use crate::development::checkouts::Checkout;
-use crate::journal::{Journal, OperationTarget};
 use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -52,15 +51,14 @@ pub struct Deployed {
 }
 
 impl Deployed {
-    pub(crate) fn split(self) -> BTreeMap<OperationTarget, Self> {
+    pub(crate) fn split(self) -> BTreeMap<Address, Self> {
         let Self { hosts, volumes, record, declared, checkout } = self;
-        let machine = |name: &Name| Id::try_from(name.clone()).map_or(OperationTarget::Release, OperationTarget::Machine);
-        let hosts = hosts.into_iter().map(|(name, held)| (machine(&name), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
-        let volumes = volumes.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
+        let hosts = hosts.into_iter().map(|(name, held)| (Segment::Machine(name.clone()).into(), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
+        let volumes = volumes.into_iter().map(|(name, held)| (Segment::Instance(name.clone()).into(), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
         let instances =
-            record.instances.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
+            record.instances.into_iter().map(|(name, held)| (Segment::Instance(name.clone()).into(), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
         let environment = Self { declared, checkout, ..Self::default() };
-        hosts.chain(volumes).chain(instances).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
+        hosts.chain(volumes).chain(instances).chain([(Segment::Release.into(), environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
             parts.entry(target).or_insert_with(Self::default).join(part);
             parts
         })
@@ -74,7 +72,7 @@ impl Deployed {
         self.checkout = checkout.or_else(|| self.checkout.take());
     }
 
-    pub(crate) fn declaration(&self, (records, journal): (&BTreeMap<Address, Requests<Address>>, &Journal), current: &Environment) -> Environment {
+    pub(crate) fn declaration(&self, records: &BTreeMap<Address, Requests<Address>>, current: &Environment) -> Environment {
         let live = |address: &Address| records.get(address).is_some_and(|record| !record.is_vacant());
         let prior = self.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(current.id.clone()));
         let sources = prior.assets().filter(|asset| live(&asset.address())).filter_map(Asset::dependency).collect::<Vec<_>>();
@@ -84,7 +82,7 @@ impl Deployed {
         let machines = prior.machines.iter().filter(|machine| needed(&machine.id) && current.machines.iter().all(|stated| stated.id != machine.id));
         let networks = prior.networks.iter().filter(|network| live(&(&network.id).into()) && current.networks.iter().all(|stated| stated.id != network.id));
         let zoned = current.routes.iter().map(|route| Route { zone: route.zone.clone().or_else(|| current.zone.clone()), ..route.clone() }).collect::<Vec<_>>();
-        let published = live(&Segment::Tunnel.into()) || journal.iter().any(|(id, _)| matches!(id.target, OperationTarget::Route(_)) && journal.current(&id.target).is_some());
+        let published = records.iter().any(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Route(_)] | [Segment::Zone(_), Segment::Tunnel]));
         let routes = prior.routes.iter().filter(|route| published && zoned.iter().all(|stated| (&stated.zone, &stated.edge) != (&route.zone, &route.edge))).cloned().collect::<Vec<_>>();
         Environment {
             networks: current.networks.iter().chain(networks).cloned().collect(),

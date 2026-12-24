@@ -6,11 +6,11 @@ Paths start at `crates/` unless they name a repository root. `deployment/` means
 
 ## [01]-[EXECUTABLE_CHANGES]
 
-Run every operation through one graph. Named and local apply, with the sessions, previews and promotions that use them, run on [`infrastructure/provisioning`](../crates/infrastructure/deployment/README.md#01-named_apply). Move rollback, ingress moves between machines and removal onto it, and delete the order each of them keeps. Pass native identities and host keys as typed outputs of their producers. Each effect reports its reason, interruption, cost, data impact and result.
+Pass native identities and host keys as typed outputs of their producers, in place of reads from the state during a run.
 
 Compare what a plan can only assume today. A review states a schema by its digest and calls its interruption unknown. Show the statements `databases/postgres` would run. Read the live unit of each daemon before the review, and the digest of a program that is already on its host. Bind an app whose machine does not exist yet to its own capture in place of the whole checkout.
 
-State and concurrency. Claim the addresses a graph writes and reads in place of the environment, so unrelated apps deploy concurrently. `Planning::scope` in `deployment/apply/graph.rs` states them, and a saved plan already compares those alone. Keep the identity of a release with the apps it covers. Move releases, tasks, processes, routes and DNS from `deployment/journal` into them. Add a command in `cli/` that settles a request with a lost reply.
+State and concurrency. Previews, backups, daemon restarts and `state repair` without a machine still claim a whole environment. Claim what they write and read, as `apply` does.
 
 Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Call `survey` of `cloud/compute` and `databases/managed-databases` from `deployment/inventory`, so the plan shows what an account holds, with owners, managed fields and conflicts, before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
 
@@ -28,9 +28,9 @@ Report deliveries through a destination outage. In `deployment/worker` and `mess
 
 Replace a replica while serving traffic. Share replacement and recovery in `containers/docker`. Use native health and exit events, readiness, restart limits and separate traffic drain and termination budgets. Honor ordering and limits under launchd and systemd.
 
-Promote one artifact set across environments. In `deployment/rollout` and `deployment/rollback`, support rolling, weighted and blue-green traffic shifts. Stop on failed analysis. Record the point beyond which a task, incompatible schema or data change prevents rollback. Judge compatibility per app, including after its machine was replaced. Remove containers and images once no retained release needs them.
+Promote one artifact set across environments. In `deployment/rollout` and `deployment/rollback`, support rolling, weighted and blue-green traffic shifts. Stop on failed analysis. Record the point beyond which a task, incompatible schema or data change prevents rollback. Judge compatibility per app, including after its machine was replaced.
 
-Keep routes available through machine loss. In `deployment/ingress` and `networking/reverse-proxy`, reconcile a shared proxy per machine, redundant public endpoints, private origins behind NAT and healthy upstreams. Drain established connections before retirement. Move ingress to another machine, and withdraw the records of a machine its supplier no longer has.
+Keep routes available through machine loss. In `deployment/ingress` and `networking/reverse-proxy`, reconcile a shared proxy per machine, redundant public endpoints, private origins behind NAT and healthy upstreams. Drain established connections before retirement. Withdraw the records of a machine its supplier no longer has.
 
 Issue and renew certificates. In `networking/dns` and `networking/certificates`, create, delegate and transfer zones, support DNSSEC, RFC 2136 and provider records, perform ACME DNS challenges, publish the certificate and renew before expiry.
 

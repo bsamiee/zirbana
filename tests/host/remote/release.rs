@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
 use bollard::models::ContainerSummaryStateEnum::{EXITED, RUNNING};
-use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, EndpointSettings, NetworkingConfig};
+use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, EndpointSettings, ExecConfig, NetworkingConfig};
 use bollard::query_parameters::CreateContainerOptions;
 use itertools::Itertools;
 use oci_spec::distribution::Reference;
@@ -344,10 +344,9 @@ async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<
     .await
 }
 
-fn web() -> Value {
-    let source = json!({ "image": { "reference": ServiceEngine::Traefik.image().to_string() } });
-    json!({ "id": "app:web", "source": source, "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } })
-}
+fn source() -> Value { json!({ "image": { "reference": ServiceEngine::Traefik.image().to_string() } }) }
+
+fn web() -> Value { json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } }) }
 
 async fn prepared(case: &str, (apps, instances, registry): (Value, Value, Option<&Reference>), run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let (docker, folder) = (local_docker().await?, home()?);
@@ -500,6 +499,34 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         };
         let again = apply().await?;
         assert_eq!((again.failures.as_slice(), &again.release, trial.workloads().await?), ([].as_slice(), &applied.release, workloads), "an ordinary apply of the same source keeps the release");
+        let page_file = trial.author.path().join("public/index.html");
+        let next = page.chars().rev().collect::<String>();
+        fs_err::write(&page_file, &next)?;
+        let changed = apply().await?;
+        assert_eq!((changed.failures.as_slice(), changed.release == applied.release), ([].as_slice(), false), "a changed page takes a release of its own");
+        let returned = timeout(WITHIN, trial.command(&trial.author, &["rollback", trial.environment.as_ref(), "--apply", "--json"]).output()).await??;
+        let returned: Report = read(&succeeded(returned)?)?;
+        let serving = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        assert_eq!((returned.release.fingerprint, serving.as_deref()), (applied.release.fingerprint, Some(page.as_bytes())), "the rollback serves the first page from the image it kept");
+
+        fs_err::write(&page_file, page.to_uppercase())?;
+        assert_eq!(apply().await?.failures, Vec::<Value>::new());
+        let held = trial.workloads().await?;
+        let counted = [RUNNING, EXITED].map(|state| held.values().filter(|workload| workload.state == state).count());
+        assert_eq!((counted, held.len()), ([2, 2], 4), "the machine holds the running release and the one it replaced alone");
+        let earlier = changed.release.revision.id.to_string();
+        let older = timeout(WITHIN, trial.command(&trial.author, &["rollback", trial.environment.as_ref(), "--to", &earlier, "--apply", "--json"]).output()).await??;
+        let printed = String::from_utf8_lossy(&older.stdout);
+        let named = printed.contains("app:web") && printed.contains("the definition names no `registry`");
+        assert_eq!((older.status.success(), named), (is_published, !is_published), "{printed} {}", String::from_utf8_lossy(&older.stderr));
+        let shown = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let want = if is_published { next } else { page.to_uppercase() };
+        assert_eq!(
+            (shown.as_deref(), is_published || trial.workloads().await? == held),
+            (Some(want.as_bytes()), true),
+            "an older release needs its image from the registry, and without one nothing changes"
+        );
+        fs_err::write(&page_file, &page)?;
         if let Some(repository) = &repository {
             let place = Reference::with_tag(repository.registry().to_owned(), format!("{}-moved", repository.repository()), String::new());
             let definition = trial.author.path().join("backend.ts");
@@ -570,6 +597,65 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
     .await
 }
 
+// --- [TASKS]
+
+#[tokio::test]
+async fn a_task_runs_once_for_its_release_and_a_seed_once_for_its_database() -> Result<(), Box<dyn Error>> {
+    let app = |migration: &str| {
+        let processes = json!({
+            "serve": { "entry": ENTRY },
+            "migrate": { "entry": ["sh", "-c", migration], "run": "release" },
+            "fill": { "entry": ["sh", "-c", "exit 0"], "run": { "seed": "db" } }
+        });
+        json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": {} } }, "processes": processes })
+    };
+    let (slow, quick, failing) = ("sleep 6", "exit 0", "echo refused; exit 3");
+    Box::pin(prepared("release-task", (json!([app(slow)]), json!([]), None), async |trial| {
+        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
+        let command = trial.command(&trial.author, &["apply", "--json", &environment]);
+        let mut controller = { command }.spawn()?;
+        let migration = trial.project.container_name("app.web.migrate");
+        let running = async || trial.workloads().await.map(|held| held.iter().any(|(name, held)| name.starts_with(&migration) && held.state == RUNNING));
+        timeout(WITHIN, async {
+            while !running().await? {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+        controller.kill().await?;
+
+        let released = async |held: &mut Trial| -> Result<(BTreeSet<String>, [usize; 2], String), Box<dyn Error>> {
+            let applied = timeout(WITHIN, held.command(&held.author, &["apply", "--json", &environment]).output()).await??;
+            let report: Partial = read(&applied.stdout)?;
+            let writes = held.machine.written();
+            let created = ["migrate", "fill"].map(|task| writes.iter().filter(|write| creates_application(write) && write.contains(&format!(".app.web.{task}"))).count());
+            Ok((report.released, created, report.failures.join("\n")))
+        };
+        let web = BTreeSet::from(["web".to_owned()]);
+        assert_eq!(released(trial).await?, (web.clone(), [1, 1], String::new()), "the killed run's migration finishes, and the seed runs on the new database");
+        assert_eq!(released(trial).await?, (web.clone(), [0, 0], String::new()), "the same release runs neither again");
+
+        let stated = |from: &str, to: &str| -> io::Result<()> { fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(from, to)) };
+        stated(slow, quick)?;
+        assert_eq!(released(trial).await?, (web.clone(), [1, 0], String::new()), "a new release migrates again, on the seeded database");
+        let rollback = timeout(WITHIN, trial.command(&trial.author, &["rollback", &environment]).output()).await??;
+        let printed = String::from_utf8_lossy(&rollback.stderr);
+        assert_eq!((rollback.status.success(), printed.contains("app:web/process:migrate ran a task after that release")), (false, true), "{printed}");
+
+        stated(quick, failing)?;
+        let (refused, created, reason) = released(trial).await?;
+        assert_eq!((refused, created, reason.contains("refused")), (BTreeSet::new(), [1, 0], true), "{reason}");
+        let (repeated, again, kept) = released(trial).await?;
+        assert_eq!((repeated, again, kept.contains("refused")), (BTreeSet::new(), [0, 0], true), "a failed migration keeps its result: {kept}");
+        let serving = trial.workloads().await?;
+        let replicas = [1, 2].map(|replica| serving.get(&trial.project.container_name(format_args!("app.web.serve.{replica}"))).map(|held| held.state));
+        assert_eq!(replicas, [Some(RUNNING); 2], "the released version keeps serving");
+        Ok(())
+    }))
+    .await
+}
+
 // --- [NEIGHBORS]
 
 #[derive(Debug, Deserialize)]
@@ -583,7 +669,7 @@ struct Partial {
 async fn an_app_whose_schema_is_refused_leaves_its_neighbor_on_the_same_server_released() -> Result<(), Box<dyn Error>> {
     let blog = json!({
         "id": "app:blog",
-        "source": { "image": { "reference": ServiceEngine::Traefik.image().to_string() } },
+        "source": source(),
         "resources": { "db": { "postgres": { "structure": "./sql" } } },
         "processes": { "serve": { "entry": ENTRY } }
     });
@@ -607,6 +693,112 @@ async fn an_app_whose_schema_is_refused_leaves_its_neighbor_on_the_same_server_r
         assert_eq!((second.released, second.failures), (BTreeSet::from(["blog".to_owned(), "web".to_owned()]), Vec::new()));
         let kept = trial.workloads().await?;
         assert!(web.iter().all(|name| kept.get(name) == serving.get(name)), "the released neighbor keeps its containers");
+        Ok(())
+    }))
+    .await
+}
+
+// --- [ROLLBACK]
+
+#[tokio::test]
+async fn a_rollback_returns_the_changed_app_alone_and_another_returns_it_forward() -> Result<(), Box<dyn Error>> {
+    let app = |name: &str, word: &str| json!({ "id": format!("app:{name}"), "source": source(), "processes": { "serve": { "entry": ["sh", "-c", format!("echo {word}; exec sleep infinity")] } } });
+    Box::pin(prepared("release-rollback", (json!([app("blog", "same"), app("web", "before")]), json!([]), None), async |trial| {
+        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
+        let run = async |arguments: &[&str]| -> Result<Partial, Box<dyn Error>> {
+            let output = timeout(WITHIN, trial.command(&trial.author, arguments).output()).await??;
+            Ok(read(&succeeded(output)?)?)
+        };
+        let (names, both) =
+            (["blog.serve.1", "web.serve.1", "web.serve.2"].map(|name| trial.project.container_name(format_args!("app.{name}"))), BTreeSet::from(["blog".to_owned(), "web".to_owned()]));
+        let running = async || -> Result<[Option<(String, String)>; 3], Box<dyn Error>> {
+            let mut held = Vec::new();
+            for name in &names {
+                let found = trial.docker.container(name).await?.filter(|found| found.state.as_ref().and_then(|state| state.running) == Some(true));
+                held.push(found.and_then(|found| Some((found.id?, found.config?.entrypoint?.join(" ")))));
+            }
+            Ok(held.try_into().map_err(|held| format!("{held:?}"))?)
+        };
+        let words = |held: &[Option<(String, String)>; 3]| held.each_ref().map(|held| held.as_ref().and_then(|(_, entry)| ["same", "before", "after"].into_iter().find(|word| entry.contains(word))));
+        let apply = ["apply", "--json", &environment];
+        let back = ["rollback", "--apply", "--json", &environment];
+
+        assert_eq!(run(&apply).await?.released, both);
+        let first = running().await?;
+        fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace("before", "after"))?;
+        assert_eq!(run(&apply).await?.released, both);
+        let second = running().await?;
+        assert_eq!((words(&first), words(&second), first.first() == second.first()), ([Some("same"), Some("before"), Some("before")], [Some("same"), Some("after"), Some("after")], true));
+
+        let returned = run(&back).await?;
+        let third = running().await?;
+        assert_eq!((returned.failures, words(&third), third.first() == second.first()), (Vec::new(), words(&first), true), "the unchanged app keeps its container");
+        let state = trial.state().await?;
+        let releases = state.history().map(|committed| committed.release.fingerprint).collect::<Vec<_>>();
+        assert_eq!((releases.len(), releases.first() == releases.last()), (3, true), "the rollback is a release of its own with the contents of the first");
+        assert_eq!((run(&back).await?.failures, words(&running().await?)), (Vec::new(), words(&second)), "the next rollback returns the release it left");
+
+        let earlier = state.history().last().and_then(|committed| committed.apps.values().last().map(ToString::to_string)).ok_or("the first release names no app")?;
+        assert_eq!(
+            (run(&["rollback", "--apply", "--json", "--to", &earlier, &environment]).await?.failures, words(&running().await?)),
+            (Vec::new(), words(&first)),
+            "one app returns by its own release"
+        );
+        Ok(())
+    }))
+    .await
+}
+
+// --- [ROUTES]
+
+#[tokio::test]
+async fn a_route_moves_with_each_release_and_survives_an_interrupted_and_a_failed_one() -> Result<(), Box<dyn Error>> {
+    let answering = |word: &str| format!("while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n{word}' | nc -l -p 8080; done", word.len());
+    let app = |script: String| json!({ "id": "app:web", "source": source(), "processes": { "serve": { "entry": ["sh", "-c", script], "port": 8080 } } });
+    let versions = ["first", "second", "third"].map(answering);
+    let [first, second, third] = versions.each_ref().map(serde_json::to_string);
+    let (first, second, third, failing) = (first?, second?, third?, serde_json::to_string("exit 3")?);
+    Box::pin(prepared("release-route", (json!([app(answering("first"))]), json!([]), None), async |trial| {
+        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
+        let stated = |from: &str, to: &str| -> io::Result<()> { fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(from, to)) };
+        let zone = r#""zone":{"cloudflare.zone":{"id":"zone:example.org"}},"#;
+        let routes = r#","routes":[{"target":"app:web/process:serve","visibility":"private"}]"#;
+        stated(r#""id":"environment:production""#, &format!(r#""id":"environment:production",{zone}"ingress":{{"machine":"machine:web"}}{routes}"#))?;
+        let proxy = format!("zirbana.{}.ingress.proxy", trial.project);
+        let served = async |held: &Trial| -> Option<String> {
+            let command = ["wget", "-qO-", "--header", "Host: example.org", "http://127.0.0.1:8081/"].map(str::to_owned);
+            let answer = held.docker.output(&proxy, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await;
+            answer.ok().map(|body| String::from_utf8_lossy(&body).into_owned())
+        };
+        let applied = async |held: &Trial| -> Result<Partial, Box<dyn Error>> {
+            let output = timeout(WITHIN, held.command(&held.author, &["apply", "--json", &environment]).output()).await??;
+            Ok(read(&output.stdout).map_err(|error| format!("{error}: {}", String::from_utf8_lossy(&output.stderr)))?)
+        };
+        let released = applied(trial).await?;
+        assert_eq!((released.failures, served(trial).await.as_deref()), (Vec::new(), Some("first")));
+
+        stated(&first, &second)?;
+        trial.machine.written();
+        let mut controller = trial.command(&trial.author, &["apply", "--json", &environment]).spawn()?;
+        timeout(WITHIN, async { while !trial.machine.writes.recv().await.is_none_or(|write| write.starts_with("PUT ") && write.contains("/archive")) {} }).await?;
+        controller.kill().await?;
+        let open = trial.state().await?.record(&"app:web/release".parse()?).and_then(|record| record.open().map(|request| request.id));
+        assert!(open.is_some(), "the interrupted release has switched its routes and holds them in its open request");
+
+        stated(&second, &third)?;
+        let replaced = applied(trial).await?;
+        assert_eq!((replaced.failures, served(trial).await.as_deref()), (Vec::new(), Some("third")), "another release restores the routes of the interrupted one and moves them");
+        let running = trial.workloads().await?.into_iter().filter(|(name, held)| name.contains(".app.web.") && held.state == RUNNING).count();
+        assert_eq!(running, 2, "no copy of the interrupted release runs on");
+
+        stated(&third, &failing)?;
+        let failed = applied(trial).await?;
+        assert_eq!((failed.released, served(trial).await.as_deref()), (BTreeSet::new(), Some("third")), "a failed release leaves the routes where they were");
+
+        stated(&failing, &third)?;
+        [(zone, ""), (routes, ""), (r#""port":8080,"#, ""), (r#","port":8080"#, "")].into_iter().try_for_each(|(from, to)| stated(from, to))?;
+        let withdrawn = applied(trial).await?;
+        assert_eq!((withdrawn.failures, served(trial).await), (Vec::new(), None), "an app without routes leaves the proxy");
         Ok(())
     }))
     .await

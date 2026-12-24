@@ -100,8 +100,6 @@ Every change starts once the changes it needs are done. A failure withholds its 
 - `Run::limit` bounds the changes at work in each scope, and `limits` holds exceptions
 - `Step::settle_part` completes or fails one part. A part that its change leaves open runs by itself afterwards, or is withheld when the change failed
 - `Step::idle` waits for something else to finish. It gives up its place in the scope while it waits
-- `Step::record` keeps a receipt of work outside suppliers, such as the container of a task
-- Work that fails after its receipt leaves the request open. `Record::settle` states the outcome once it is known
 - `Step::bounded` keeps the place, for work that can be dropped when the run stops or the time of the change ends
 - `Change::within` limits how long one change waits
 - Any type can be the failure of a change. A run that keeps records needs an `Error`, whose text it records
@@ -113,7 +111,7 @@ Every change starts once the changes it needs are done. A failure withholds its 
 
 Feature `state` keeps one `Record` per address in a [`zirbana-state`](../state/README.md) claim: the request that stands there and the latest one, each with its work, inputs, dependencies, receipt and outputs. Inputs and outputs include their secrets, so give the environment a key.
 
-Requests answer a change when their action, basis, scope, work and inputs are equal, and once applied their protection too. An applied `Action::Run` answers without regard to its basis, so a task runs once for the same work and inputs. `Change::basis` is the `Record::basis` its plan was made from:
+Requests answer a change when their action, basis, scope, work and inputs are equal, and once applied their protection too. `Change::basis` is the `Record::basis` its plan was made from:
 
 | [INDEX] | [LATEST_REQUEST]                     | [RESULT]                                     |
 | :-----: | :----------------------------------- | :------------------------------------------- |
@@ -123,7 +121,9 @@ Requests answer a change when their action, basis, scope, work and inputs are eq
 |  [04]   | Another one, while the basis changed | `Fault::Stale`                               |
 |  [05]   | Another one, while the basis stands  | Send a new request, which also repairs drift |
 
+- Requests are recorded before they are sent, and with their reason when they fail. Changes that leave everything as recorded write nothing
 - Requests that sent nothing to a supplier give way to a corrected plan. Work without supplier calls must read the live state before it acts
+- Such work can also record what it is about to do with `Step::submit`, and read it back after an interruption with `Step::receipt`
 - `Change::observed` holds the live state a plan was reviewed with. A different one at the first submission is `Fault::Stale`
 - Pass `Graph::carries` to `Claim::require_basis` to run a saved plan again, as it accepts what the plan has already changed or tried
 - Removals leave a settled record, which shows an interrupted plan that they are done

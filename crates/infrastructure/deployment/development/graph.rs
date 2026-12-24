@@ -1,9 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use zirbana::app::App;
-use zirbana::app::process::{Process, Trigger};
 use zirbana::daemon::OUTBOX_RELAY;
 use zirbana::errors::grouped;
 use zirbana::literal;
@@ -11,15 +8,11 @@ use zirbana::reference::{Address, LOCAL, Segment};
 use zirbana_docker::Label;
 use zirbana_docker::projects::Observation;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::connection::{Binding, Bindings};
-use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::services::Instance;
-use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output, Reason};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::graph::{Action, Graph, Reason};
 
 use super::{Lifetime, LocalEnvironment, guest};
 use crate::DeploymentError;
-use crate::application::configuration::inherited;
 use crate::application::fingerprint;
 use crate::changes::{Changes, app, machine};
 use crate::containers::pinned;
@@ -32,12 +25,6 @@ use crate::report::local::{self, Effect, Resource};
 use crate::services::ports::{Operations, part};
 use crate::state::Snapshot;
 use crate::worker::exchanges;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(super) const IMAGE: &str = "image";
-
-pub(super) const IDENTITY: &str = "identity";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -91,26 +78,9 @@ impl LocalEnvironment<'_> {
     }
 
     fn apps(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
-        let dependencies = self.resources.dependencies(self.document);
         let runtime = here(Some(Segment::Runtime));
-        changes.apps(&dependencies, &self.document.apps, &local::runs(self.document)?, |()| vec![runtime.clone()])?;
+        changes.apps(&self.resources.dependencies(self.document), &self.document.apps, &local::runs(self.document)?, |()| vec![runtime.clone()], |_, _| Ok(true))?;
         for declared in &self.document.apps {
-            let artifacts = app(declared, Segment::Artifacts);
-            changes.ordered.get_mut(&artifacts).into_iter().for_each(|change| drop(change.outputs.insert(IMAGE.to_owned(), Output::of::<String>())));
-            for (name, process) in declared.processes().filter(|(_, process)| process.run.is_task()) {
-                let (work, producers) = self.task(declared, process, &dependencies)?;
-                let identities = producers.into_iter().filter(|producer| changes.ordered.contains_key(producer)).collect::<Vec<_>>();
-                for producer in &identities {
-                    changes.ordered.get_mut(producer).into_iter().for_each(|change| drop(change.outputs.insert(IDENTITY.to_owned(), Output::of::<String>())));
-                }
-                let image = matches!(process.run, Trigger::Release).then(|| (IMAGE.to_owned(), Input::of::<String>(artifacts.clone(), IMAGE)));
-                let inputs = identities.into_iter().map(|producer| (producer.to_string(), Input::of::<String>(producer, IDENTITY))).chain(image).collect();
-                let address = app(declared, Segment::Process(name.clone()));
-                if let Some(change) = changes.ordered.remove(&address) {
-                    let basis = changes.state.record(&address).and_then(Record::basis);
-                    changes.ordered.insert(address, Change { action: Action::Run, work, inputs, basis, recorded: true, ..change });
-                }
-            }
             let processes = declared.processes().map(|(name, _)| app(declared, Segment::Process(name.clone())));
             changes.add(app(declared, Segment::Release), Action::Remove, processes);
         }
@@ -118,19 +88,6 @@ impl LocalEnvironment<'_> {
         let released = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Release]));
         changes.follow(&here(Some(Segment::Release)), released);
         Ok(())
-    }
-
-    fn task(&self, app: &App, process: &Process, dependencies: &Dependencies) -> Result<(Value, Vec<Address>), DeploymentError> {
-        let instances = &self.resources.instances;
-        if let Trigger::Seed(key) = &process.run {
-            let bound = Bindings::new(instances);
-            let bound = bound.get(app, key).ok().flatten().and_then(|binding| if let Binding::Service(row) = binding { Some(row.share.owner.clone()) } else { None });
-            return Ok((Value::Null, Vec::from_iter(bound)));
-        }
-        let settings = inherited(app).ok().map(|settings| settings.into_iter().map(|(name, value)| (name.to_string(), OsString::into_encoded_bytes(value))).collect::<BTreeMap<_, _>>());
-        let owners = instances.iter().flat_map(|instance| &instance.shares).map(|share| &share.owner).collect::<BTreeSet<_>>();
-        let needed = dependencies.links().iter().filter(|link| link.relation == Relation::Needs && link.from == Address::from(&app.id) && owners.contains(&link.to));
-        Ok((fingerprint(&(process, settings))?.into(), needed.map(|link| link.to.clone()).collect()))
     }
 
     // --- [REPORTS]

@@ -60,6 +60,7 @@ impl Works {
         for app in &document.apps {
             let source = match &app.source {
                 Source::Image(source) => json!({ "image": image(source.reference()) }),
+                Source::Base(_) | Source::Files(_) if let Some((_, restored)) = builds.restored.get(app.id.name()) => json!({ "image": restored.values().next().map(|held| held.digest.to_string()) }),
                 Source::Base(_) | Source::Files(_) => match builds.planned.get(app.id.name()).and_then(Option::as_ref) {
                     Some(planned) => json!({ "source": planned.capture.to_string() }),
                     None => json!({ "checkout": builds.sources.as_ref().map(|sources| sources.tree().to_string()) }),
