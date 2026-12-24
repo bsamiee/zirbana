@@ -77,17 +77,6 @@ fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn cor
     "`/orders?since=latest` is not a route path from `/` without a query string"
 )]
 #[case::set_key_repeated(r#""overrides":[{"app":"app:portfolio","settings":{"logLevel":"warn","logLevel":"error"}}]"#, "environments[0].overrides[0].settings", "invalid entry: found duplicate key")]
-#[case::repeated_machine(
-    r#""machines":[@web],"place":[{"workload":"app:portfolio/process:work","on":["machine:far","machine:far"]}]"#,
-    "environments[0].place[0].on",
-    "invalid entry: found duplicate value"
-)]
-#[case::repeated_app(r#""apps":["app:shop","app:portfolio","app:shop"]"#, "environments[0].apps", "invalid entry: found duplicate value")]
-#[case::repeated_queue(
-    r#""instances":[{"service":"postgres","id":"instance:jobs","serves":["queue:thumbs","queue:uploads","queue:thumbs"]}]"#,
-    "environments[0].instances[0].serves",
-    "invalid entry: found duplicate value"
-)]
 fn invalid_environment_field_reports_what_it_rejected(#[case] fields: &str, #[case] path: &str, #[case] reason: &str) { assert_refused_at(&production(fields), path, reason); }
 
 #[test]
@@ -156,6 +145,15 @@ fn placement_breaking_a_rule_is_refused_by_its_row(#[case] fields: &str, #[case]
 }
 
 #[rstest]
+#[case::repeated_machine(
+    r#""machines":[@web],"place":[{"workload":"app:portfolio/process:work","on":["machine:web","machine:web"]}]"#,
+    &["`environment:production` place[0].on[1] <- `environment:production` place[0].on[0]"]
+)]
+#[case::repeated_app(r#""apps":["app:portfolio","app:docs","app:portfolio"]"#, &["`environment:production` apps[2] <- `environment:production` apps[0]"])]
+#[case::repeated_queue(
+    r#""instances":[{"service":"postgres","id":"instance:jobs","serves":["queue:uploads","app:docs","queue:uploads"]}]"#,
+    &["`environment:production` instances[0].serves[2] <- `environment:production` instances[0].serves[0]"]
+)]
 #[case::app_apps_names_and_the_backend_lacks(r#""apps":["app:shop","app:portfolio"]"#, &["`environment:production` apps[0]"])]
 #[case::app_serves_names_and_the_backend_lacks(
     r#""instances":[{"service":"postgres","id":"instance:jobs","serves":["app:shop"]}]"#,

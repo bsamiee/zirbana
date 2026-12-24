@@ -231,7 +231,7 @@ fn environment_selects_the_host_or_service_engine(
 
 #[test]
 fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(), Failure> {
-    let source = app("portfolio", r#","resources":{"db":{"postgres":{}},"events":{"stream":{"from":"db"}}}"#);
+    let source = app("portfolio", r#","resources":{"db":{"postgres":{}},"events":{"stream":{"database":"db"}}}"#);
     let text = document(
         &source,
         &format!(

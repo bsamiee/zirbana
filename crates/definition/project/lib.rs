@@ -1,4 +1,4 @@
-#![feature(adt_const_params, default_field_values, iter_next_chunk)]
+#![feature(adt_const_params, default_field_values, macro_attr, macro_metavar_expr)]
 
 pub mod app;
 pub mod container;

@@ -1,4 +1,3 @@
-use itertools::Itertools;
 use schemars::Schema;
 use schemars::transform::{Transform, transform_subschemas};
 use serde::{Deserialize, Serialize};
@@ -13,15 +12,9 @@ pub const EXTENSION: &str = "x-builder";
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Annotation<'text> {
-    Builder {
-        name: &'text str,
-        module: &'text str,
-        #[serde(borrow)]
-        positional: Vec<&'text str>,
-    },
+    #[serde(borrow)]
+    Builder(Vec<&'text str>),
     Version,
-    Identity,
-    Declarations,
     Children {
         kind: &'text str,
         implied: &'text str,
@@ -71,17 +64,36 @@ impl Transform for OmitNull {
     }
 }
 
+macro_rules! record {
+    attr(Default $(, $derive:path)*) { $(#[$attr:meta])* $vis:vis struct $($shape:tt)* } => {
+        $crate::schema::record! { @derive (Default $(, $derive)*) $(#[$attr])* #[serde(default)] $vis struct $($shape)* }
+    };
+    attr($($derive:path),*) { $(#[$attr:meta])* $vis:vis struct $name:ident { $($(#[$rule:meta])* $seen:vis $field:ident: $type:ty $(= $default:expr)?),* $(,)? } } => {
+        $crate::schema::record! { @derive ($($derive),*) $(#[$attr])* $vis struct $name { $($(#[$rule])* $(#[serde(default)] ${ignore($default)})? $seen $field: $type $(= $default)?),* } }
+    };
+    attr($($derive:path),*) { $($shape:tt)* } => { $crate::schema::record! { @derive ($($derive),*) $($shape)* } };
+    (@derive ($($derive:path),*) $($shape:tt)*) => {
+        #[serde_with::skip_serializing_none]
+        #[serde_with::serde_as]
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema $(, $derive)*)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        $($shape)*
+    };
+}
+
+macro_rules! words {
+    attr($($derive:path),*) { $($shape:tt)* } => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize, schemars::JsonSchema, derive_more::Display $(, $derive)*)]
+        #[serde(rename_all = "kebab-case")]
+        #[display(rename_all = "kebab-case")]
+        $($shape)*
+    };
+}
+
+pub(crate) use record;
+pub(crate) use words;
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-#[expect(clippy::expect_used, reason = "Serde writes a tagged variant as an object requiring its one tag key")]
-pub(crate) fn builder(positional: &'static [&'static str]) -> impl Transform {
-    move |schema: &mut Schema| {
-        let tag = schema.get("required").and_then(Value::as_array).and_then(|tags| tags.iter().exactly_one().ok()?.as_str()).expect("a variant's tag").to_owned();
-        let (module, name) = match tag.split_once('.') {
-            Some((provider, name)) => (format!("zirbana/{provider}"), name),
-            None => ("zirbana".to_owned(), tag.as_str()),
-        };
-        Annotation::Builder { name, module: &module, positional: positional.to_vec() }.transform(schema);
-    }
-}
+pub(crate) fn builder(positional: &[&'static str]) -> Annotation<'static> { Annotation::Builder(positional.to_vec()) }

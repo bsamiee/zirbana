@@ -98,7 +98,7 @@ def _converted(value: Any, conversion: Mapping[str, Any], parent: str | None, /)
             return _sole(value, child)
         case _:
             tag, dropped = conversion["copied"].values()
-            return {key: item for key, item in value[tag].items() if key != dropped}
+            return {key: item for key, item in value[tag].items() if key not in dropped}
 
 
 def build(call: Mapping[str, Any], given: Mapping[str, object], declarations: Sequence[object] = (), /) -> object:

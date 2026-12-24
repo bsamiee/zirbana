@@ -6,9 +6,7 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::{DiGraphMap, NodeTrait};
-use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
-use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::app::App;
@@ -25,7 +23,7 @@ use crate::quantities::Duration;
 use crate::reference::{Address, Kind, Origin, ResourceOptions};
 use crate::resource::Request;
 use crate::resource::postgres::{InvalidSetting, check_settings};
-use crate::schema::{Annotation, OmitNull};
+use crate::schema::{Annotation, OmitNull, builder, record};
 use crate::telemetry::Telemetry;
 use crate::{app, environment, hosting};
 
@@ -45,13 +43,10 @@ impl FromStr for Version {
     fn from_str(s: &str) -> Result<Self, Self::Err> { (s == Self::VERSION).then_some(Self).ok_or_else(|| InvalidValue::new(format!("the schema of this engine, `{}`", Self::VERSION), s)) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Backend definition containing apps, environments, and defaults shared across deployments.")]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = Annotation::Builder { name: "backend", module: "zirbana", positional: vec!["backend"] })]
+#[record]
+#[schemars(description = "Backend definition containing apps, environments, and defaults shared across deployments.", rename = "Backend", transform = builder(&["backend"]))]
 pub struct Document {
-    #[schemars(description = "Definition schema version emitted by the SDK.")]
-    #[schemars(with = "String", transform = Annotation::Version)]
+    #[schemars(description = "Definition schema version emitted by the SDK.", with = "String", transform = Annotation::Version)]
     pub schema: Version,
     #[schemars(description = "Backend name used to identify its deployments and resources.")]
     pub backend: Name,
@@ -62,19 +57,12 @@ pub struct Document {
     #[schemars(description = "Repository that receives images built from this definition, such as `ghcr.io/acme/shop`. An environment can name its own. Publishing to it is unavailable.")]
     pub registry: Option<ImageRepository> = None,
     #[schemars(description = "Default hosted services by resource category. Named environments can override individual categories.")]
-    #[serde(default)]
     pub hosted: Vec<HostedService> = Vec::new(),
     #[schemars(description = "Configuration for running the backend on the development computer.")]
-    #[serde(default)]
-    #[schemars(transform = Annotation::Declarations)]
     pub local: Local = Local { .. },
     #[schemars(description = "Apps defined in this backend. Named environments run every app by default.")]
-    #[serde(default)]
-    #[schemars(transform = Annotation::Declarations)]
     pub apps: Vec<App> = Vec::new(),
     #[schemars(description = "Named deployment environments, such as staging and production.")]
-    #[serde(default)]
-    #[schemars(transform = Annotation::Declarations)]
     pub environments: Vec<Environment> = Vec::new(),
     #[schemars(description = "How a code host promotes revisions and manages previews for this backend.")]
     pub delivery: Option<Delivery> = None,
@@ -107,12 +95,9 @@ impl Document {
     #[must_use]
     pub fn declarations<'document>(&'document self, environment: Option<&'document Environment>) -> Vec<Declaration<'document>> {
         let root = &Site::from(Subject::Backend);
-        let running = self.apps.iter().enumerate().filter(|(_, app)| environment.is_none_or(|environment| environment.runs(&app.id)));
-        let apps = running.flat_map(|(index, app)| {
-            let own = Declaration { options: Some(&app.options), ..Declaration::new(Address::from(&app.id), root.key("apps").index(index)) };
-            iter::once(own).chain(app.declarations())
-        });
-        let environments = self.environments.iter().enumerate().map(|(index, held)| Declaration::new(Address::from(&held.id), root.key("environments").index(index)));
+        let running = root.rows("apps", &self.apps).filter(|(_, app)| environment.is_none_or(|environment| environment.runs(&app.id)));
+        let apps = running.flat_map(|(at, app)| iter::once(Declaration::new(Address::from(&app.id), at).managed(&Origin::Create, &app.options)).chain(app.declarations()));
+        let environments = root.rows("environments", &self.environments).map(|(at, held)| Declaration::new(Address::from(&held.id), at));
         let local = environment.is_none().then(|| self.local.declarations());
         apps.chain(environments).chain(local.into_iter().flatten()).chain(environment.into_iter().flat_map(Environment::declarations)).collect()
     }
@@ -147,12 +132,11 @@ impl Document {
         let unique = |address: &Address| address.parent().is_none() && !matches!(address.kind(), Kind::Bucket | Kind::Queue | Kind::Route | Kind::Zone);
         let stated = scopes.iter().flat_map(|(scope, declarations)| {
             let stated = declarations.iter().filter(|declaration| unique(&declaration.address));
-            stated.map(|Declaration { address, at, .. }| ((scope.filter(|_| !matches!(address.kind(), Kind::App | Kind::Environment | Kind::Machine)).map(|scope| &scope.id), address), at.clone()))
+            stated.map(|Declaration { address, at, .. }| ((scope.filter(|_| !address.kind().spans_environments()).map(|scope| &scope.id), address), at.clone()))
         });
         let stated = repeated(stated.sorted_unstable().dedup(), |(_, address)| format!("`{address}` is stated more than once"));
         let renamed = scopes.iter().flat_map(|(_, declarations)| check_aliases(declarations)).collect::<BTreeSet<_>>();
         environment::check_workloads(&Site::from(Subject::Local), &self.local.containers, &self.local.daemons)
-            .into_iter()
             .chain(hosting::check_local(&self.local.instances, &self.apps))
             .chain(app::check(&self.apps))
             .chain(app::check_processes(&self.apps, &self.environments, apps))
@@ -202,6 +186,8 @@ pub struct Declaration<'document> {
 
 impl<'document> Declaration<'document> {
     pub(crate) const fn new(address: Address, at: Site) -> Self { Self { address, at, options: None, origin: &Origin::Create } }
+
+    pub(crate) fn managed(self, origin: &'document Origin, options: &'document ResourceOptions) -> Self { Self { options: Some(options), origin, ..self } }
 
     #[must_use]
     pub fn aliases(&self) -> &'document [Address] { self.options.map_or(&[], |options| &options.aliases) }

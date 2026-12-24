@@ -1,18 +1,16 @@
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::VariantArray;
 
 use crate::names::Name;
 use crate::network::Endpoint;
 use crate::quantities::{Duration, Size};
-use crate::schema::Annotation;
+use crate::schema::{builder, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = Annotation::Builder { name: "telemetry", module: "zirbana", positional: vec!["endpoint"] })]
+#[record]
+#[schemars(transform = builder(&["endpoint"]))]
 pub struct Telemetry {
     #[schemars(description = "Collector base URL. HTTP exporters append the path for each signal.")]
     pub endpoint: Endpoint,
@@ -27,9 +25,8 @@ pub struct Telemetry {
     pub response: Option<Size> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = Annotation::Builder { name: "otlp", module: "zirbana", positional: vec!["endpoint"] })]
+#[record]
+#[schemars(rename = "Otlp", transform = builder(&["endpoint"]))]
 pub struct Exporter {
     #[schemars(description = "Exact endpoint for this signal, including its complete path for OTLP over HTTP.")]
     pub endpoint: Endpoint,
@@ -49,10 +46,8 @@ pub enum OtlpProtocol {
     HttpJson,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "An application or service endpoint that publishes Prometheus metrics in this environment.")]
-#[schemars(transform = Annotation::Builder { name: "scrape", module: "zirbana", positional: vec!["endpoint", "service"] })]
-#[serde(deny_unknown_fields)]
+#[record]
+#[schemars(description = "An application or service endpoint that publishes Prometheus metrics in this environment.", transform = builder(&["endpoint", "service"]))]
 pub struct Scrape {
     #[schemars(description = "Exact HTTP or HTTPS metrics endpoint, including its path.")]
     pub endpoint: Endpoint,

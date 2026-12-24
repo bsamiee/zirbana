@@ -6,7 +6,7 @@ import {build} from "#/values";
 export type Cron = string;
 
 /** GitHub delivery settings. By default, use the Git repository's origin and default branch. */
-export type GitHubDelivery = {
+export type Delivery = {
     /** Production branch, using the repository's default when omitted. */
     readonly branch?: string;
     /** Cron schedule for GitHub Actions to inspect drift and expire previews. */
@@ -28,18 +28,16 @@ export type PreviewPolicy = {
     readonly lifetime: import("#/definition").Duration;
 };
 
-export type Repository = {
-    readonly name: string;
-    readonly owner: string;
-};
+/** GitHub repository as `<owner>/<name>`. */
+export type Repository = string;
 
 /**
  * GitHub delivery settings. By default, use the Git repository's origin and default branch.
  *
  * @param production Environment deployed when a revision reaches the production branch.
  */
-function delivery(production: import("#/definition").Environment, options?: Omit<GitHubDelivery, "production">): {
-    readonly "github.delivery": GitHubDelivery;
+function delivery(production: import("#/definition").Environment, options?: Omit<Delivery, "production">): {
+    readonly "github.delivery": Delivery;
 };
 function delivery(...stated: unknown[]): unknown {
     return build({"builder":"github.delivery","kind":"Delivery","tag":"github.delivery","arguments":["production"]}, stated);

@@ -3,7 +3,7 @@
 import {build} from "#/values";
 
 /** An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing. */
-export type AwsEc2 = {
+export type Ec2 = {
     /** The Amazon Machine Image to launch. */
     readonly ami?: string;
     /** Credential variable prefix for the AWS account. */
@@ -23,7 +23,7 @@ export type AwsEc2 = {
 };
 
 /** Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable. */
-export type AwsRds = {
+export type Rds = {
     /** The RDS database instance class. */
     readonly class: string;
     readonly credential?: string;
@@ -31,7 +31,7 @@ export type AwsRds = {
     readonly region: string;
 };
 
-export type AwsS3 = {
+export type S3 = {
     readonly bucket: string;
     /** Prefix for this bucket's AWS credentials. */
     readonly credential?: string;
@@ -39,7 +39,7 @@ export type AwsS3 = {
     readonly region?: string;
 };
 
-export type AwsZone = {
+export type Zone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -47,7 +47,7 @@ export type AwsZone = {
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Zone domain, serialized as `zone:<domain>`. */
+    /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -56,16 +56,16 @@ export type AwsZone = {
 };
 
 /** An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing. */
-function ec2(options: AwsEc2): {
-    readonly "aws.ec2": AwsEc2;
+function ec2(options: Ec2): {
+    readonly "aws.ec2": Ec2;
 };
 function ec2(...stated: unknown[]): unknown {
     return build({"builder":"aws.ec2","kind":"Capacity","tag":"aws.ec2"}, stated);
 }
 
 /** Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable. */
-function rds(options: AwsRds): {
-    readonly "aws.rds": AwsRds;
+function rds(options: Rds): {
+    readonly "aws.rds": Rds;
 };
 function rds(...stated: unknown[]): unknown {
     return build({"builder":"aws.rds","kind":"HostedService","tag":"aws.rds"}, stated);
@@ -92,8 +92,8 @@ function vpc(...stated: unknown[]): unknown {
 }
 
 /** An existing Amazon S3 bucket. */
-function s3(bucket: string, options?: Omit<AwsS3, "bucket">): {
-    readonly "aws.s3": AwsS3;
+function s3(bucket: string, options?: Omit<S3, "bucket">): {
+    readonly "aws.s3": S3;
 };
 function s3(...stated: unknown[]): unknown {
     return build({"builder":"aws.s3","kind":"Store","tag":"aws.s3","arguments":["bucket"]}, stated);
@@ -102,10 +102,10 @@ function s3(...stated: unknown[]): unknown {
 /**
  * Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.
  *
- * @param domain Zone domain, serialized as `zone:<domain>`.
+ * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
-function route53(domain: string, options?: Omit<AwsZone, "id">): {
-    readonly "aws.route53": AwsZone;
+function route53(domain: string, options?: Omit<Zone, "id">): {
+    readonly "aws.route53": Zone;
 };
 function route53(...stated: unknown[]): unknown {
     return build({"builder":"aws.route53","kind":"Zone","tag":"aws.route53","arguments":["id"],"identity":["id","zone"]}, stated);

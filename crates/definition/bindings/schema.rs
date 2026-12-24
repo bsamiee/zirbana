@@ -47,9 +47,12 @@ impl<'description> SchemaNode<'description> {
         iter::from_fn(move || pending.pop().inspect(|node| pending.extend(node.children().into_iter().rev())))
     }
 
+    pub(crate) fn positional(&self) -> Option<&[&'description str]> { if let Some(Annotation::Builder(positional)) = &self.role { Some(positional) } else { None } }
+
     pub(crate) fn tagged(&self) -> Option<(&'description str, &Self)> {
+        self.positional()?;
         let (tag, field) = self.shape.record().filter(|fields| fields.len() == 1)?.first_key_value()?;
-        matches!(self.role, Some(Annotation::Builder { .. })).then_some((*tag, &field.node))
+        Some((*tag, &field.node))
     }
 }
 
