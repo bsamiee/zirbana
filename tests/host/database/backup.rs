@@ -11,14 +11,14 @@ use tokio::time::{sleep, timeout};
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::record::Record;
 use zirbana_deployment::worker::VARIABLE;
+use zirbana_docker_tests::Object;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_registry::PinnedImage;
 
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::docker_host;
 use crate::support::services::{LocalServices, shared};
-use crate::support::unique;
+use crate::support::{own, unique};
 
 const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
 
@@ -33,7 +33,7 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
     let image = ServiceEngine::Seaweedfs.image();
     let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
     case.docker.acquire(&image, None).await?;
-    let cleanup = Cleanup::containers(&case.docker, vec![store.clone()]);
+    own(&case.docker, &[Object::Named(&store)])?;
     let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
     let body = ContainerCreateBody {
         image: Some(image.reference),
@@ -74,23 +74,12 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
         output.status.success().ok_or_else(|| String::from_utf8_lossy(&output.stderr).into_owned())?;
         Ok(printed.split_whitespace().nth(1).ok_or("the archive has no identity")?.to_owned())
     };
-    let outcome = async {
-        let [_, second, third] = [archived().await?, archived().await?, archived().await?];
-        let mut kept = storage
-            .list_objects("archives", &format!("{}/{environment}/backups/", case.backend))
-            .await?
-            .iter()
-            .filter_map(|object| Some(object.key()?.rsplit_once('/')?.1.to_owned()))
-            .collect::<Vec<_>>();
-        let mut newest = vec![second, third];
-        kept.sort_unstable();
-        newest.sort_unstable();
-        assert_eq!(kept, newest, "each run adds one copy and the oldest leaves");
-        Ok::<_, Box<dyn Error>>(())
-    }
-    .await;
-    let (stopped, closed) = tokio::join!(cleanup.closed(), case.closed());
-    outcome?;
-    stopped?;
-    Ok(closed?)
+    let [_, second, third] = [archived().await?, archived().await?, archived().await?];
+    let mut kept =
+        storage.list_objects("archives", &format!("{}/{environment}/backups/", case.backend)).await?.iter().filter_map(|object| Some(object.key()?.rsplit_once('/')?.1.to_owned())).collect::<Vec<_>>();
+    let mut newest = vec![second, third];
+    kept.sort_unstable();
+    newest.sort_unstable();
+    assert_eq!(kept, newest, "each run adds one copy and the oldest leaves");
+    Ok(())
 }

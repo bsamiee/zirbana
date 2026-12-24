@@ -195,7 +195,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     assert_eq!(sqlx::query_as::<_, (String, String, String)>(basis).fetch_all(&mut admin).await?, databases);
     schema.close().await?;
     admin.close().await?;
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
@@ -224,5 +224,5 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     assert_eq!(sqlx::query_as::<_, (String, bool, bool)>(catalog).fetch_one(&mut runtime).await?, (identity, true, false));
     assert_eq!(sqlx::query_scalar::<_, i32>("INSERT INTO half VALUES (31) RETURNING x").fetch_one(&mut runtime).await?, 31);
     runtime.close().await?;
-    Ok(case.closed().await?)
+    Ok(())
 }

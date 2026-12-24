@@ -107,7 +107,7 @@ async fn an_expired_lock_wait_keeps_completed_schemas_and_the_next_apply_finishe
     let recovered = paid().fetch_one(&pool).await?;
     assert_eq!(completed, prefix.contains(&"payments").then_some(recovered), "retry must preserve the completed column after {blocker}");
     assert_orders(&pool, &["bolt", "nut"]).await?;
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
@@ -136,7 +136,7 @@ async fn a_lock_released_within_the_budget_lets_the_same_apply_finish() -> Resul
     writer.commit().await?;
     applying.await??;
     assert_orders(&pool, &["bolt", "nut", "washer"]).await?;
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[rstest]

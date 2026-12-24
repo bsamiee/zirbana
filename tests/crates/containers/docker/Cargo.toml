@@ -1,0 +1,19 @@
+[package]
+name = "zirbana-docker-tests"
+version.workspace = true
+edition.workspace = true
+description = "Docker objects that end with the process that asked for them"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[dependencies]
+toml.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[lints]
+workspace = true

@@ -7,7 +7,8 @@ use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig, Network
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_docker::containers::connections::probe_image;
 use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::{ContainerSpec, Docker, Host, Namespace, Project};
+use zirbana_docker::{ContainerSpec, Docker, Host, Label, Namespace, Project};
+use zirbana_docker_tests::{Object, own};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -16,6 +17,7 @@ async fn a_project_is_planned_at_every_moment_of_its_container_restarting() -> R
     let bound = const { NonZero::new(4).unwrap() };
     let docker = Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?;
     let project = Project::new(Namespace::new("zirbana-docker-restarts"), std::process::id().to_string());
+    own(None, &[Object::Labelled(&project.namespace.key(Label::Project), &project.to_string())])?;
     let image = probe_image()?;
     let network = docker.ensure_network(&project.namespace, project.network()).await?;
     let endpoints = HashMap::from([(project.network().name, EndpointSettings::default())]);
@@ -27,18 +29,12 @@ async fn a_project_is_planned_at_every_moment_of_its_container_restarting() -> R
     };
     let spec = ContainerSpec { project: project.clone(), name: project.container_name("loop"), identity: "loop".to_owned(), image, body, .. };
     let id = docker.create(&spec).await?;
-    let planned = async {
-        docker.api().start_container(&id, None).await?;
-        for _ in 0..1500 {
-            let observed = docker.observe_project(&project, bound).await.map_err(|failures| format!("{failures:?}"))?;
-            let members = BTreeMap::from([(network.clone(), BTreeSet::from([id.clone()]))]);
-            (observed.network_members == members).ok_or_else(|| format!("{:?} are no endpoints of the restarting container {id}", observed.network_members))?;
-            drop(Plan::new(&project, core::slice::from_ref(&spec), &[], &observed)?);
-        }
-        Ok::<_, Box<dyn Error>>(())
+    docker.api().start_container(&id, None).await?;
+    for _ in 0..1500 {
+        let observed = docker.observe_project(&project, bound).await.map_err(|failures| format!("{failures:?}"))?;
+        let members = BTreeMap::from([(network.clone(), BTreeSet::from([id.clone()]))]);
+        (observed.network_members == members).ok_or_else(|| format!("{:?} are no endpoints of the restarting container {id}", observed.network_members))?;
+        drop(Plan::new(&project, core::slice::from_ref(&spec), &[], &observed)?);
     }
-    .await;
-    docker.remove_owned(&project, &id).await?;
-    docker.remove_owned(&project, &network).await?;
-    planned
+    Ok(())
 }

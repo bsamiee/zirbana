@@ -144,7 +144,7 @@ async fn approval_drops_only_the_app_tables_named_in_its_review() -> Result<(), 
     let zones = sqlx::query_as::<_, (i64, i32)>(r#"SELECT n, zone FROM "Fleet"."Trips" ORDER BY n"#).fetch_all(&mut admin).await?;
     assert_eq!(zones, [(13, 3), (700, 3)], "the declared column reaches both managed partitions");
     admin.close().await?;
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
@@ -161,5 +161,5 @@ async fn withdrawing_both_parents_is_refused_until_the_managed_parent_returns() 
     declare(&case, &[MANAGED, NAMESAKES], &[HazardKind::DropTable]).await?;
     before.assert_withdrawn(&Snapshot::read(&mut admin).await?, ["fleet.trips", "fleet.trips_default", "fleet.trips_p10"]);
     admin.close().await?;
-    Ok(case.closed().await?)
+    Ok(())
 }

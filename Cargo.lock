@@ -9971,6 +9971,7 @@ dependencies = [
  "zirbana-configuration",
  "zirbana-deployment",
  "zirbana-docker",
+ "zirbana-docker-tests",
  "zirbana-jobs",
  "zirbana-jobs-tests",
  "zirbana-leases",
@@ -10029,6 +10030,7 @@ dependencies = [
  "uuid",
  "zirbana-accounts",
  "zirbana-costs",
+ "zirbana-docker-tests",
 ]
 
 [[package]]
@@ -10204,6 +10206,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-docker-tests",
 ]
 
 [[package]]
@@ -10252,11 +10255,20 @@ dependencies = [
  "url",
  "uuid",
  "validated",
+ "zirbana-docker-tests",
  "zirbana-filesystem",
  "zirbana-machine",
  "zirbana-registry",
  "zirbana-ssh",
  "zirbana-telemetry",
+]
+
+[[package]]
+name = "zirbana-docker-tests"
+version = "0.0.0"
+dependencies = [
+ "toml 1.2.3+spec-1.1.0",
+ "uuid",
 ]
 
 [[package]]
@@ -10722,6 +10734,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "url",
+ "zirbana-docker-tests",
 ]
 
 [[package]]
@@ -10802,6 +10815,7 @@ dependencies = [
  "russh",
  "rustix",
  "tokio",
+ "zirbana-docker-tests",
  "zirbana-ssh",
  "zirbana-terminal",
 ]
@@ -10944,6 +10958,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-docker-tests",
 ]
 
 [[package]]

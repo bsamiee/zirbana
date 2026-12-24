@@ -6,7 +6,7 @@ use uuid::Uuid;
 use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
 use zirbana_virtual_networks::networks::{Lookup, NetworkSpec, Networks, SubnetSpec, aws};
 
-use crate::cloud::{Cloud, ready};
+use crate::cloud::{ready, started};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -18,7 +18,7 @@ fn rule(port: u16, source: &str) -> Result<IngressRule, ipnet::AddrParseError> {
 
 #[tokio::test]
 async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_owner() -> Result<(), Box<dyn Error>> {
-    let (_cloud, config) = Cloud::start().await?;
+    let config = started().await?;
     let client = aws_sdk_ec2::Client::new(&config);
     let networks = Networks::from(aws::Networks::new(config));
     let spec = NetworkSpec { prefixes: vec!["10.20.0.0/16".parse()?], subnets: vec!["10.20.1.0/24".parse()?] };

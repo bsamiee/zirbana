@@ -222,7 +222,7 @@ async fn direct_queue_listeners_keep_their_session_when_pooled_transactions_chan
         listener.close().await?;
         pooled.close().await?;
     }
-    Ok(backend.services.closed().await?)
+    Ok(())
 }
 
 #[rstest]
@@ -271,7 +271,7 @@ async fn senders_without_databases_can_publish_only_to_their_own_queues(#[values
         assert_eq!(delivered, [Ok(identity(database, database)), Ok(sender.to_owned())], "{receiver} receives {queue} from {sender} on {route}");
         admin.close().await;
     }
-    Ok(backend.services.closed().await?)
+    Ok(())
 }
 
 #[rstest]
@@ -338,5 +338,5 @@ async fn sends_commit_and_roll_back_with_writes_to_the_selected_database(#[value
         assert_eq!(delivered, [Ok(identity(database, database)), Ok(expected.to_owned())], "{receiver} consumes only committed {queue} on {route}");
     }
     tokio::join!(api.close(), media.close(), desk.close());
-    Ok(backend.services.closed().await?)
+    Ok(())
 }

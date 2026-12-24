@@ -18,15 +18,14 @@ use zirbana_deployment::plan::Target;
 use zirbana_deployment::record::Instance;
 use zirbana_deployment::state::ClaimStore;
 use zirbana_deployment::{DeploymentError, rollout};
-use zirbana_docker::{Docker, Label, Project};
+use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{Generated, instance};
 use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_postgres::Endpoints;
 use zirbana_state::Files;
 
-use super::cleanup::Cleanup;
 use super::endpoint::local_docker;
-use super::unique;
+use super::{own_project, unique};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,7 +34,6 @@ pub(crate) struct LocalServices {
     pub(crate) backend: Name,
     pub(crate) project: Project,
     pub(crate) host: Host,
-    cleanup: Cleanup,
     _folder: TempDir,
 }
 
@@ -47,10 +45,10 @@ impl LocalServices {
         [&root, &home].into_iter().try_for_each(fs_err::create_dir)?;
         let root = fs_err::canonicalize(root)?;
         let project = checkout(&backend, &root);
-        let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
+        own_project(&docker, &project.to_string())?;
         let engine = Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?;
         let host = Host { root, home, path: std::env::var_os("PATH").unwrap_or_default(), engine, auth_config: None, doppler_token: None, started: Timestamp::now() };
-        Ok(Self { docker, backend, project, host, cleanup, _folder: folder })
+        Ok(Self { docker, backend, project, host, _folder: folder })
     }
 
     pub(crate) async fn apply(&self, resources: Value, local: Value) -> Result<(), Box<dyn Error>> {
@@ -75,8 +73,6 @@ impl LocalServices {
     }
 
     pub(crate) fn container(&self, category: ServiceKind) -> String { self.project.container_name(instance(category)) }
-
-    pub(crate) async fn closed(self) -> io::Result<()> { self.cleanup.closed().await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
