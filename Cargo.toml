@@ -34,6 +34,7 @@ zirbana-monitoring = { path = "crates/observability/monitoring", version = "=0.0
 zirbana-telemetry = { path = "crates/observability/telemetry", version = "=0.0.0" }
 zirbana-mcp = { path = "crates/infrastructure/mcp", version = "=0.0.0" }
 zirbana-placement = { path = "crates/infrastructure/placement", version = "=0.0.0" }
+zirbana-provisioning = { path = "crates/infrastructure/provisioning", version = "=0.0.0" }
 zirbana-leases = { path = "crates/hosts/leases", version = "=0.0.0" }
 zirbana-secret-stores = { path = "crates/security/secret-stores", version = "=0.0.0" }
 zirbana-reverse-proxy = { path = "crates/networking/reverse-proxy", version = "=0.0.0" }

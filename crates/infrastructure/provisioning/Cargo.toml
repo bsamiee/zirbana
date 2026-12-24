@@ -1,0 +1,42 @@
+[package]
+name = "zirbana-provisioning"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reviewed, resumable changes to cloud and host resources as one dependency graph"
+keywords = ["provisioning", "infrastructure", "reconciliation", "dependency-graph"]
+categories = ["data-structures", "asynchronous"]
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[features]
+claims = ["dep:zirbana", "dep:zirbana-state"]
+suppliers = ["dep:backon", "dep:zirbana-accounts"]
+
+[dependencies]
+backon = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["display"] }
+futures = { workspace = true, features = ["std"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+petgraph = { workspace = true, features = ["stable_graph", "std"] }
+rust_decimal.workspace = true
+schemars = { workspace = true, features = ["std"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+uuid = { workspace = true, features = ["serde"] }
+zirbana = { workspace = true, optional = true }
+zirbana-accounts = { workspace = true, optional = true }
+zirbana-state = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -5867,6 +5867,7 @@ dependencies = [
  "fixedbitset",
  "hashbrown 0.15.5",
  "indexmap 2.15.0",
+ "serde",
 ]
 
 [[package]]
@@ -9884,6 +9885,7 @@ dependencies = [
  "zirbana-object-storage",
  "zirbana-placement",
  "zirbana-postgres",
+ "zirbana-provisioning",
  "zirbana-registry",
  "zirbana-reverse-proxy",
  "zirbana-secret-stores",
@@ -10346,6 +10348,30 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "zirbana",
+]
+
+[[package]]
+name = "zirbana-provisioning"
+version = "0.0.0"
+dependencies = [
+ "backon",
+ "derive_more",
+ "futures",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "petgraph",
+ "rust_decimal",
+ "schemars 1.2.3",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "zirbana",
+ "zirbana-accounts",
+ "zirbana-state",
 ]
 
 [[package]]
