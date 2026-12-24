@@ -16,10 +16,10 @@ use zirbana::names::Name;
 use zirbana::network::Endpoint;
 use zirbana::project::Document;
 use zirbana_telemetry::Batch;
-use zirbana_telemetry::prometheus::{ScrapeError, scrape};
+use zirbana_telemetry::prometheus::{FamilyError, Scrape, ScrapeError, scrape};
 
 use super::Sampling;
-use crate::report::outcomes::Outcome;
+use crate::report::outcomes::{ErrorReport, Outcome};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,6 +30,9 @@ pub(super) struct EndpointSample {
     pub(super) endpoint: Endpoint,
     #[serde_as(serialize_as = "Outcome")]
     pub(super) outcome: Result<Batch, Arc<ScrapeError>>,
+    #[serde_as(serialize_as = "Vec<ErrorReport>")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) refused: Vec<FamilyError>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -54,7 +57,8 @@ pub(super) async fn sample(document: &Document, environment: &Environment, sampl
             let limit = target.maximum.map_or(LIMIT, |size| size.0);
             scrape(client.as_ref().map_err(Arc::clone)?, target.endpoint.as_ref(), remaining, limit, resource).await.map_err(Arc::new)
         };
-        EndpointSample { service: target.service.clone(), endpoint: target.endpoint.clone(), outcome: scraped.await }
+        let (outcome, refused) = scraped.await.map_or_else(|error| (Err(error), Vec::new()), |Scrape { batch, refused }| (Ok(batch), refused));
+        EndpointSample { service: target.service.clone(), endpoint: target.endpoint.clone(), outcome, refused }
     });
     scraping.buffered(sampling.parallel.get()).collect().await
 }
