@@ -27,14 +27,13 @@ pub struct MonitoringStore {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl MonitoringStore {
-    pub async fn open(path: &Path) -> Result<Self, StoreError> { Ok(Self { database: Database::open(path, include_str!("storage.sql")).await? }) }
-
-    pub async fn open_read_only(path: &Path) -> Result<Self, StoreError> { Ok(Self { database: Database::open_read_only(path, include_str!("storage.sql")).await? }) }
+    #[must_use]
+    pub fn new(path: &Path) -> Self { Self { database: Database::new(path, include_str!("storage.sql")) } }
 
     pub async fn retain(&self, age: Duration) -> Result<(), StoreError> { self.database.retain("checks", age).await }
 
     pub async fn record_check(&self, Check { probe, started, elapsed, answer, .. }: &Check<'_>) -> Result<(), StoreError> {
-        let mut transaction = self.database.writer()?.begin().await?;
+        let mut transaction = self.database.writer().await?.begin().await?;
         sqlx::query(
             "
             INSERT OR IGNORE INTO monitoring_probe (subject) VALUES (?1);
@@ -60,7 +59,8 @@ impl MonitoringStore {
             WHERE probe = (SELECT id FROM monitoring_probe WHERE subject = ?) AND started BETWEEN ? AND ? ORDER BY started
             ",
         );
-        let rows = rows.bind(Json(BTreeMap::from(probe))).bind(UnixNanos::from(*range.start())).bind(UnixNanos::from(*range.end())).fetch(&self.database.readers);
+        let readers = self.database.reader().await?;
+        let rows = rows.bind(Json(BTreeMap::from(probe))).bind(UnixNanos::from(*range.start())).bind(UnixNanos::from(*range.end())).fetch(&readers);
         let results = rows.map_ok(|(started, elapsed, failure, expires)| CheckResult {
             started: started.into(),
             elapsed: Duration::from_nanos(elapsed),

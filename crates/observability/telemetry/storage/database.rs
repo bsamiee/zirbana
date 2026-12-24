@@ -1,12 +1,14 @@
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::AssertSqlSafe;
 use sqlx_sqlite::{SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use tokio::sync::OnceCell;
 
 use super::StoreError;
 
@@ -14,8 +16,10 @@ use super::StoreError;
 
 #[derive(Debug, Clone)]
 pub struct Database {
-    pub readers: SqlitePool,
-    writer: Option<SqlitePool>,
+    path: PathBuf,
+    schema: &'static str,
+    reader: Arc<OnceCell<SqlitePool>>,
+    writer: Arc<OnceCell<SqlitePool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -45,57 +49,61 @@ impl From<UnixNanos> for Timestamp {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Database {
-    pub async fn open(path: &Path, schema: &str) -> Result<Self, StoreError> {
-        let failed = |source| StoreError::Open { path: path.to_owned(), source };
-        let file = std::path::absolute(path).map_err(|source| failed(source.into()))?;
-        fs_err::tokio::create_dir_all(file.parent().unwrap_or(&file)).await.map_err(|source| failed(source.into()))?;
-        let options = SqliteConnectOptions::new().filename(file);
-        let writable = options.clone().create_if_missing(true).auto_vacuum(SqliteAutoVacuum::Full).journal_mode(SqliteJournalMode::Wal);
-        let writer = SqlitePoolOptions::new().max_connections(1).connect_with(writable).await.map_err(failed)?;
-        sqlx::raw_sql(AssertSqlSafe(definition(schema))).execute(&writer).await.map_err(failed)?;
-        Ok(Self { readers: SqlitePool::connect_lazy_with(options.read_only(true)), writer: Some(writer) })
+    #[must_use]
+    pub fn new(path: &Path, schema: &'static str) -> Self { Self { path: path.to_owned(), schema, reader: Arc::default(), writer: Arc::default() } }
+
+    pub async fn reader(&self) -> Result<SqlitePool, StoreError> {
+        let reader = match self.reader.get_or_try_init(async || self.stored().await.map_err(Some)?.ok_or(None)).await {
+            Ok(stored) => Ok(stored.clone()),
+            Err(None) => self.connect(1, SqliteConnectOptions::new().in_memory(true)).await,
+            Err(Some(source)) => Err(source),
+        };
+        reader.map_err(|source| StoreError::Open { path: self.path.clone(), source })
     }
 
-    pub async fn open_read_only(path: &Path, schema: &str) -> Result<Self, StoreError> {
+    pub async fn writer(&self) -> Result<&SqlitePool, StoreError> { self.writer.get_or_try_init(|| self.create()).await.map_err(|source| StoreError::Open { path: self.path.clone(), source }) }
+
+    async fn stored(&self) -> sqlx::Result<Option<SqlitePool>> {
         const READ_ONLY: &str = "8";
-        let failed = |source| StoreError::Open { path: path.to_owned(), source };
-        let definition = definition(schema);
-        if fs_err::tokio::try_exists(path).await.map_err(|source| failed(source.into()))? {
-            let readers = SqlitePool::connect_with(SqliteConnectOptions::new().filename(path).read_only(true)).await.map_err(failed)?;
-            match sqlx::raw_sql(AssertSqlSafe(definition.clone())).execute(&readers).await {
-                Ok(_) => return Ok(Self { readers, writer: None }),
-                Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(READ_ONLY) => {}
-                Err(source) => return Err(failed(source)),
-            }
+        let file = std::path::absolute(&self.path)?;
+        if !fs_err::tokio::try_exists(&file).await? {
+            return Ok(None);
         }
-        let empty = SqlitePoolOptions::new().after_connect(move |connection, _| {
-            let definition = AssertSqlSafe(definition.clone());
-            Box::pin(async move { sqlx::raw_sql(definition).execute(connection).await.map(drop) })
-        });
-        Ok(Self { readers: empty.connect_lazy_with(SqliteConnectOptions::new().in_memory(true)), writer: None })
+        match self.connect(10, SqliteConnectOptions::new().filename(file).read_only(true)).await {
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(READ_ONLY) => Ok(None),
+            stored => stored.map(Some),
+        }
     }
 
-    pub fn writer(&self) -> Result<&SqlitePool, StoreError> { self.writer.as_ref().ok_or(StoreError::ReadOnly) }
+    async fn create(&self) -> sqlx::Result<SqlitePool> {
+        let file = std::path::absolute(&self.path)?;
+        fs_err::tokio::create_dir_all(file.parent().unwrap_or(&file)).await?;
+        self.connect(1, SqliteConnectOptions::new().filename(file).create_if_missing(true).auto_vacuum(SqliteAutoVacuum::Full).journal_mode(SqliteJournalMode::Wal)).await
+    }
+
+    async fn connect(&self, connections: u32, options: SqliteConnectOptions) -> sqlx::Result<SqlitePool> {
+        let pool = SqlitePoolOptions::new().max_connections(connections).connect_with(options).await?;
+        sqlx::raw_sql(AssertSqlSafe([include_str!("database.sql"), self.schema].concat())).execute(&pool).await?;
+        Ok(pool)
+    }
 
     pub async fn retention(&self) -> Result<BTreeMap<String, Duration>, StoreError> {
-        let ages = sqlx::query_as::<_, (String, u64)>("SELECT subject, age FROM retention").fetch_all(&self.readers).await?;
+        let ages = sqlx::query_as::<_, (String, u64)>("SELECT subject, age FROM retention").fetch_all(&self.reader().await?).await?;
         Ok(ages.into_iter().map(|(subject, age)| (subject, Duration::from_nanos(age))).collect())
     }
 
     pub async fn retain(&self, subject: &str, age: Duration) -> Result<(), StoreError> {
-        sqlx::query("UPDATE retention SET age = ? WHERE subject = ?").bind(i64::try_from(age.as_nanos()).unwrap_or(i64::MAX)).bind(subject).execute(self.writer()?).await?;
+        sqlx::query("UPDATE retention SET age = ? WHERE subject = ?").bind(i64::try_from(age.as_nanos()).unwrap_or(i64::MAX)).bind(subject).execute(self.writer().await?).await?;
         Ok(())
     }
 
     pub async fn pending<Item: DeserializeOwned + Send + Unpin + 'static>(&self, topic: &str, destination: Option<&str>) -> Result<Vec<Queued<Item>>, StoreError> {
         let pending = sqlx::query_as("SELECT sequence, destination, item FROM delivery WHERE topic = ? AND destination = ifnull(?, destination) AND NOT settled ORDER BY sequence");
-        Ok(pending.bind(topic).bind(destination).fetch_all(&self.readers).await?)
+        Ok(pending.bind(topic).bind(destination).fetch_all(&self.reader().await?).await?)
     }
 
     pub async fn settle(&self, sequence: i64) -> Result<(), StoreError> {
-        sqlx::query("UPDATE delivery SET settled = TRUE WHERE sequence = ?").bind(sequence).execute(self.writer()?).await?;
+        sqlx::query("UPDATE delivery SET settled = TRUE WHERE sequence = ?").bind(sequence).execute(self.writer().await?).await?;
         Ok(())
     }
 }
-
-fn definition(schema: &str) -> String { [include_str!("database.sql"), schema].concat() }
