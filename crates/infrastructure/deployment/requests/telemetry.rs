@@ -405,7 +405,7 @@ impl Request for Retention {
     const NAME: &'static str = "telemetry retention";
     const ABOUT: &'static str = "Show or change how long the observation history keeps each signal and probe checks";
 
-    async fn answer(self, run: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let Self { history, signal, age, checks } = self;
         (signal.is_some() == age.is_some()).ok_or_else(|| InvalidSetting { setting: "signal", reason: "and its age are stated together".to_owned() })?;
         let path = observation::history_path(host, history);
