@@ -94,6 +94,7 @@ export async function work(
     let closed = false;
     let shutdown = false;
     let failure: Error | undefined;
+    let refusal: ErrorOptions = {};
 
     const fail = (cause: unknown): void => {
         if (closed) return;
@@ -106,7 +107,7 @@ export async function work(
     };
     child.once('close', (status, signal) => exit.resolve({ status, signal }));
     child.on('error', fail);
-    child.stdin.on('error', fail);
+    child.stdin.on('error', (cause) => { refusal = { cause }; });
 
     const write = (message: object): void => {
         if (!closed) child.stdin.write(JSON.stringify(message) + '\n');
@@ -164,6 +165,6 @@ export async function work(
     if (failure !== undefined) throw failure;
     const ended = result.status === null ? `signal ${result.signal}` : `status ${result.status}`;
     if (result.status !== 0 || !shutdown) {
-        throw new Error(`The queue worker exited with ${ended}${shutdown ? '' : ' before acknowledging shutdown'}`);
+        throw new Error(`The queue worker exited with ${ended}${shutdown ? '' : ' before acknowledging shutdown'}`, refusal);
     }
 }
