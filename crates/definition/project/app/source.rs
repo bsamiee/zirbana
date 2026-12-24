@@ -296,4 +296,4 @@ pub(crate) fn referenced(text: &str) -> Result<(Reference, Option<Digest>), Inva
     Ok((reference, digest))
 }
 
-pub(crate) fn valid_port(host: &str) -> bool { host.split_once(':').is_none_or(|(_, port)| port.parse::<NonZero<u16>>().is_ok()) }
+pub(crate) fn valid_port(host: &str) -> bool { host.ends_with(']') || host.rsplit_once(':').is_none_or(|(_, port)| !port.starts_with('0') && port.parse::<NonZero<u16>>().is_ok()) }

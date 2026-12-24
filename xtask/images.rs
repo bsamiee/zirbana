@@ -38,8 +38,12 @@ pub(crate) async fn pin(workspace: &Metadata, keys: &[String]) -> Result<(), Box
                     let missing = || format!("{}: image `{key}` needs an OCI reference", path.display());
                     let setting = row.as_value_mut().ok_or_else(missing)?;
                     let source = setting.as_str().ok_or_else(missing)?;
-                    let tagged = source.split_once('@').map_or(source, |(tagged, _)| tagged).to_owned();
-                    let reference = tagged.parse::<Reference>().map_err(|error| format!("{}: image `{key}`: {error}", path.display()))?;
+                    let parse = |text: &str| text.parse::<Reference>().map_err(|error| format!("{}: image `{key}`: {error}", path.display()));
+                    let parsed = parse(source)?;
+                    let (tagged, reference) = match source.split_once('@') {
+                        Some((tagged, _)) => (tagged.to_owned(), parse(tagged)?),
+                        None => (source.to_owned(), parsed),
+                    };
                     Ok::<_, Box<dyn Error>>((setting, tagged, reference))
                 })
                 .collect::<Result<Vec<_>, _>>()?;

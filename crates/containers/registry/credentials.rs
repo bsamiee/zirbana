@@ -37,7 +37,7 @@ impl FromStr for Host {
     type Err = InvalidHost;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let ported = text.split_once(':').is_none_or(|(_, port)| port.parse::<NonZero<u16>>().is_ok());
+        let ported = text.ends_with(']') || text.rsplit_once(':').is_none_or(|(_, port)| !port.starts_with('0') && port.parse::<NonZero<u16>>().is_ok());
         let named = !text.bytes().any(|byte| byte.is_ascii_uppercase()) && format!("{text}/a").parse::<Reference>().is_ok_and(|reference| reference.registry() == text);
         (ported && named).then(|| Self(text.to_owned().into())).ok_or_else(|| InvalidHost(text.to_owned()))
     }

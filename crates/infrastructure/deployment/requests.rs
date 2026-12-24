@@ -89,7 +89,8 @@ impl FromStr for AlertArgument {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let [budget, short, long] = *text.split(':').collect::<Vec<_>>() else { return Err("expected budget:short-window:long-window, such as 0.02:5m:1h".to_owned()) };
+        let mut parts = text.split(':');
+        let (Ok([budget, short, long]), None) = (parts.next_chunk(), parts.next()) else { return Err("expected budget:short-window:long-window, such as 0.02:5m:1h".to_owned()) };
         let window = |stated: &str| stated.parse::<Duration>().map(core::time::Duration::from).map_err(|error| error.to_string());
         Ok(Self(AlertRule { budget: budget.parse::<f64>().map_err(|error| error.to_string())?, short: window(short)?, long: window(long)? }))
     }
