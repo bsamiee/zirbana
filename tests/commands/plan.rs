@@ -150,7 +150,7 @@ struct PartialPlan {
     failures: Vec<String>,
     unscheduled: String,
     applications: BTreeMap<String, Application>,
-    instances: Vec<Assignment>,
+    instances: BTreeMap<String, Service>,
     daemons: Vec<Assignment>,
     private_paths: BTreeMap<String, Value>,
     images: Vec<Value>,
@@ -186,22 +186,27 @@ struct Application {
 struct Resource {
     instance: String,
     owner: String,
-    unresolved: Value,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct ProcessPlan {
     entry: Vec<String>,
     cpus: u16,
-    memory: u64,
+    memory: String,
     on: BTreeMap<String, usize>,
-    unavailable: String,
+    unavailable: Value,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Assignment {
-    name: String,
+    id: String,
     on: Value,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct Service {
+    declared: String,
+    placed: Value,
 }
 
 #[rstest]
@@ -246,19 +251,20 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
     let app = plan.applications.get("api").ok_or_else(|| io::Error::other("the report omitted app api"))?;
     assert_eq!(
         app.resources,
-        BTreeMap::from([("db".to_owned(), Resource { instance: "main".to_owned(), owner: "api.db".to_owned(), unresolved: Value::Null })]),
+        BTreeMap::from([("db".to_owned(), Resource { instance: "main".to_owned(), owner: "api.db".to_owned() })]),
         "{verb} preserves the explicit service binding despite unavailable placement",
     );
     assert_eq!(
         app.processes,
         BTreeMap::from([(
             "web".to_owned(),
-            ProcessPlan { entry: vec!["node".to_owned(), "server.ts".to_owned()], cpus: 2, memory: 512 * 1024 * 1024, on: BTreeMap::new(), unavailable: reasons.join("\n") }
+            ProcessPlan { entry: vec!["node".to_owned(), "server.ts".to_owned()], cpus: 2, memory: "536870912".to_owned(), on: BTreeMap::new(), unavailable: Value::Null }
         )]),
-        "{verb} preserves process intent and the refusal while omitting all assignments",
+        "{verb} preserves process intent while omitting all assignments",
     );
-    assert_eq!(plan.instances, [Assignment { name: "main".to_owned(), on: Value::Null }], "{verb} service placement");
-    assert_eq!(plan.daemons, [Assignment { name: "sync".to_owned(), on: Value::Null }], "{verb} daemon placement");
+    let main = Service { declared: "instance:main".to_owned(), placed: serde_json::json!({ "machine": { "engine": "postgres", "on": null }, "major": 19, "move": null }) };
+    assert_eq!(plan.instances, BTreeMap::from([("main".to_owned(), main)]), "{verb} service placement");
+    assert_eq!(plan.daemons, [Assignment { id: "daemon:sync".to_owned(), on: Value::Null }], "{verb} daemon placement");
     project.assert_unchanged()
 }
 

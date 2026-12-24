@@ -73,7 +73,7 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[serde(default)]
     pub keep: K,
     #[schemars(description = "Assigned machine, populated by the placement plan.")]
-    #[serde(skip)]
+    #[serde(skip_deserializing, skip_serializing_if = "crate::container::is_undeclared")]
     #[schemars(skip)]
     pub on: O,
 }

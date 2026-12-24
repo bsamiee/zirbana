@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
+use serde::Serialize;
 use validated::Validated;
 use zirbana::app::App;
 use zirbana::environment::Environment;
@@ -30,15 +31,17 @@ pub(crate) use shares::{connection_copies, requested_owner};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Instance<P = ServiceEngine> {
+    #[serde(flatten)]
     pub identity: InstanceIdentity,
     pub category: ServiceKind,
     pub shares: Vec<Share>,
     pub placed: P,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum InstanceIdentity {
     Declared(Id<{ Kind::Instance }>),
     Derived(Name),
@@ -77,14 +80,16 @@ impl Instance<InstancePlacement<Candidates>> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InstancePlacement<Machine = Id<{ Kind::Machine }>> {
+    #[serde(flatten)]
     pub hosting: Hosting<Machine>,
     pub major: Option<NonZero<u16>>,
     pub r#move: Option<Move>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Hosting<Machine = Id<{ Kind::Machine }>> {
     Machine { engine: ServiceEngine, on: Machine },
     Provider(HostedService),

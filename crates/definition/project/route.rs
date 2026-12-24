@@ -1,3 +1,4 @@
+use core::fmt;
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::borrow::Cow;
@@ -53,7 +54,7 @@ pub struct Route {
     pub edge: Option<Edge> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Address {
     pub zone: ZoneId,
     pub subdomain: Option<Domain>,
@@ -69,11 +70,13 @@ pub enum Visibility {
     Private,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 pub enum Target {
+    #[display("identity")]
     Identity,
     #[serde(untagged)]
+    #[display("{}", _0.hostname())]
     Process(ProcessReference),
     #[serde(untagged)]
     Container(Id<{ Kind::Container }>),
@@ -112,11 +115,12 @@ impl<'de> Tagged<'de> for Target {
 
 // --- [EDGE]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
 #[serde(deny_unknown_fields)]
 pub enum Edge {
     #[serde(rename = "cloudflare.tunnel")]
     #[schemars(transform = builder(&[]))]
+    #[display("Cloudflare Tunnel{}", if _0.cache { " with caching" } else { "" })]
     Tunnel(cloudflare::Tunnel),
 }
 
@@ -139,6 +143,21 @@ pub struct Ingress {
 impl Ingress {
     pub const HTTP_PORT: u16 = 80;
     pub const HTTPS_PORT: u16 = 443;
+}
+
+impl fmt::Display for Ingress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { machine, addresses, ttl, certificates } = self;
+        write!(f, "{machine}")?;
+        if !addresses.is_empty() {
+            write!(f, " at {}", addresses.iter().format(", "))?;
+        }
+        ttl.iter().try_for_each(|ttl| write!(f, " with DNS TTL {ttl}s"))?;
+        certificates.iter().try_for_each(|Acme { email, directory }| {
+            write!(f, " with ACME for {email}")?;
+            directory.iter().try_for_each(|directory| write!(f, " via {directory}"))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
