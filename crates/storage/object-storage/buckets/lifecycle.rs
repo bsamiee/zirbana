@@ -22,12 +22,13 @@ pub fn expiration_change(
     current: Option<&GetBucketLifecycleConfigurationOutput>,
     bucket: &str,
     rule_id: &str,
-    days: Option<NonZero<u32>>,
-    delete_replaced: bool,
+    current_days: Option<NonZero<u32>>,
+    noncurrent_days: Option<NonZero<u32>>,
 ) -> Result<Option<RuleChange>, StorageError> {
     const OPERATION: &str = "PutBucketLifecycleConfiguration";
-    let expiration = days.map(|days| i32::try_from(days.get()).map(|count| LifecycleExpiration::builder().days(count).build()).map_err(input_error(OPERATION, bucket))).transpose()?;
-    let replaced = delete_replaced.then(|| NoncurrentVersionExpiration::builder().noncurrent_days(1).build());
+    let count = |days: NonZero<u32>| i32::try_from(days.get()).map_err(input_error(OPERATION, bucket));
+    let expiration = current_days.map(count).transpose()?.map(|days| LifecycleExpiration::builder().days(days).build());
+    let replaced = noncurrent_days.map(count).transpose()?.map(|days| NoncurrentVersionExpiration::builder().noncurrent_days(days).build());
     let wanted = (expiration.is_some() || replaced.is_some())
         .then(|| {
             let rule = LifecycleRule::builder().id(rule_id).status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix("").build());

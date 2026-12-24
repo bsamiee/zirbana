@@ -24,5 +24,7 @@ async fn newest_report(id: &str, secret: &str) -> Result<Option<String>, Storage
 - `buckets::lifecycle` and `buckets::access` compute one owned rule or statement and keep those of others
 - Feature `transfers` uploads and downloads large files using the client's checksum settings. `abort_uploads` clears selected multipart uploads
 - Feature `seaweedfs` declares buckets with a user and access key each on a SeaweedFS server
-- `append_only` buckets keep every version under Object Lock, and the key cannot delete
+- `append_only` removes delete access and locks all versions until expiry or 36,500 days, whichever comes first
+- `object-lock-retained-days` records a finished sweep in the bucket tags. Changing the default clears it
+- Object Lock protects versions. The deployment gateway also requires `If-None-Match: *` on app writes to protect visible keys
 - Feature `backblaze` finds an account's endpoint from its application key

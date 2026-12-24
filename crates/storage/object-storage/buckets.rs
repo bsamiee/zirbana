@@ -113,7 +113,7 @@ impl ObjectStorage {
         self.confirm_owner(receipt).await?;
         OptionFuture::from(settings.versioning.map(|enabled| self.set_versioning(bucket, enabled))).await.transpose()?;
         let current = self.lifecycle(bucket).await?;
-        let change = expiration_change(current.as_ref(), bucket, &format!("expiration-{}", receipt.attempt), settings.expiration_days, false)?;
+        let change = expiration_change(current.as_ref(), bucket, &format!("expiration-{}", receipt.attempt), settings.expiration_days, None)?;
         OptionFuture::from(change.as_ref().map(|change| self.change_lifecycle(bucket, change))).await.transpose().map(drop)
     }
 

@@ -8,7 +8,7 @@ use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{IdentityCache, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
-use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule};
+use aws_sdk_s3::types::ObjectLockRetentionMode;
 use aws_types::SdkConfig;
 use futures::{StreamExt, future, stream};
 use nonempty_collections::NEVec;
@@ -22,6 +22,8 @@ use crate::buckets::access::{PolicyChange, decode, public_read_change};
 use crate::buckets::lifecycle::{RuleChange, expiration_change};
 use crate::client::{AccessKey, ObjectStorage, http_client};
 use crate::errors::{StorageError, has_code, read_error, write_error};
+
+mod retention;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -38,6 +40,10 @@ pub struct BucketSpec {
     pub append_only: bool,
 }
 
+impl BucketSpec {
+    fn retention_days(self) -> Option<u32> { self.append_only.then(|| self.expiration_days.map_or(MAXIMUM_RETENTION_DAYS, |days| days.get().min(MAXIMUM_RETENTION_DAYS))) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuleNames<'name> {
     pub public_statement: &'name str,
@@ -51,6 +57,7 @@ pub struct BucketConfiguration {
     pub policy: Option<Value>,
     pub lifecycle: Option<GetBucketLifecycleConfigurationOutput>,
     pub object_lock: ObjectLock,
+    pub retained_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -72,6 +79,7 @@ pub enum TenantChange {
     CreateBucket { bucket: String },
     PutBucketVersioning { bucket: String },
     PutObjectLockConfiguration { bucket: String, retention_days: Option<u32> },
+    RetainVersions { bucket: String, days: u32 },
     ChangeBucketPolicy { bucket: String, change: PolicyChange },
     ChangeBucketLifecycle { bucket: String, change: RuleChange },
     CreateUser { user: String },
@@ -87,6 +95,7 @@ impl TenantChange {
             Self::CreateBucket { bucket }
             | Self::PutBucketVersioning { bucket }
             | Self::PutObjectLockConfiguration { bucket, .. }
+            | Self::RetainVersions { bucket, .. }
             | Self::ChangeBucketPolicy { bucket, .. }
             | Self::ChangeBucketLifecycle { bucket, .. } => bucket,
             Self::CreateUser { user } | Self::CreateAccessKey { user } | Self::UpdateAccessKey { user, .. } | Self::PutUserPolicy { user, .. } | Self::ConfirmAccess { user } => user,
@@ -150,9 +159,13 @@ impl Tenant {
             Some(_) => Some(TenantChange::UpdateAccessKey { user: name.to_owned(), key: key.to_owned(), status: StatusType::Active }),
         };
         let policed = identity.is_none_or(|held| held.policy.as_ref() != Some(&stated)).then(|| TenantChange::PutUserPolicy { user: name.to_owned(), policy: stated });
+        let (restrict, authorize) = match (spec.append_only, identity) {
+            (true, Some(_)) => (policed, None),
+            _ => (None, policed),
+        };
         let mut others = retire(Some(key)).peekable();
         let confirm = others.peek().map(|_| TenantChange::ConfirmAccess { user: name.to_owned() });
-        Ok(iter::chain(bucket, configuration).chain(created).chain(keyed).chain(policed).chain(confirm).chain(others).collect())
+        Ok(iter::chain(bucket, restrict).chain(configuration).chain(created).chain(keyed).chain(authorize).chain(confirm).chain(others).collect())
     }
 }
 
@@ -161,17 +174,28 @@ impl BucketConfiguration {
         let policy = public_read_change(self.policy.as_ref(), bucket, names.public_statement, spec.map(|wanted| wanted.public));
         let expiration_days = spec.and_then(|wanted| wanted.expiration_days);
         let locked = spec.is_some_and(|wanted| wanted.append_only);
-        let retention = locked.then(|| expiration_days.map_or(MAXIMUM_RETENTION_DAYS, |days| days.get().min(MAXIMUM_RETENTION_DAYS)));
-        let held = self.object_lock.days.filter(|_| self.object_lock.mode.as_deref() == Some(ObjectLockRetentionMode::Governance.as_str()));
+        let retention = spec.and_then(BucketSpec::retention_days);
+        let held = &self.object_lock;
+        let compliance = held.mode.as_deref() == Some(ObjectLockRetentionMode::Compliance.as_str());
+        let change_default = match (retention, compliance) {
+            (Some(days), true) => held.days.is_some_and(|held| held < days) || held.years.is_some_and(|years| years.saturating_mul(366) < days),
+            (Some(days), false) => held.days != Some(days) || held.mode.as_deref() != Some(ObjectLockRetentionMode::Governance.as_str()),
+            (None, _) => spec.is_some() && held.mode.as_deref() == Some(ObjectLockRetentionMode::Governance.as_str()),
+        };
         let versioned = (locked && !self.object_lock.enabled).then(|| TenantChange::PutBucketVersioning { bucket: bucket.to_owned() });
-        let retained = (spec.is_some() && retention != held).then(|| TenantChange::PutObjectLockConfiguration { bucket: bucket.to_owned(), retention_days: retention });
-        let deletes_replaced = spec.is_some() && (expiration_days.is_some() || !locked) && (locked || self.object_lock.enabled);
-        let lifecycle = expiration_change(self.lifecycle.as_ref(), bucket, names.expiration_rule, expiration_days, deletes_replaced);
+        let retained = change_default.then(|| TenantChange::PutObjectLockConfiguration { bucket: bucket.to_owned(), retention_days: retention });
+        let versions = retention.filter(|days| change_default || self.retained_days != Some(*days)).map(|days| TenantChange::RetainVersions { bucket: bucket.to_owned(), days });
+        let noncurrent_days = match (spec, locked, self.object_lock.enabled) {
+            (Some(_), true, _) => expiration_days,
+            (Some(_), false, true) => Some(NonZero::<u32>::MIN),
+            _ => None,
+        };
+        let lifecycle = expiration_change(self.lifecycle.as_ref(), bucket, names.expiration_rule, expiration_days, noncurrent_days);
         let bucket = bucket.to_owned();
         Validated::from(policy).map2(Validated::from(lifecycle), |policy, lifecycle| {
             let policy = policy.map(|change| TenantChange::ChangeBucketPolicy { bucket: bucket.clone(), change });
             let lifecycle = lifecycle.map(|change| TenantChange::ChangeBucketLifecycle { bucket: bucket.clone(), change });
-            iter::chain(policy, versioned).chain(retained).chain(lifecycle).collect()
+            iter::chain(policy, versioned).chain(retained).chain(versions).chain(lifecycle).collect()
         })
     }
 }
@@ -196,8 +220,14 @@ impl Server {
             Err(error) if error.as_service_error().is_some_and(aws_sdk_s3::operation::head_bucket::HeadBucketError::is_not_found) || has_code(&error, "NoSuchBucket") => return Validated::Good(None),
             Err(error) => return Validated::fail(read_error("HeadBucket", name)(error)),
         }
-        let (policy, lifecycle, object_lock) = Box::pin(future::join3(self.storage.policy(name), self.storage.lifecycle(name), self.storage.object_lock(name))).await;
-        Validated::from(policy).map3(Validated::from(lifecycle), Validated::from(object_lock), |policy, lifecycle, object_lock| Some(BucketConfiguration { policy, lifecycle, object_lock }))
+        let retention = async {
+            let lock = self.storage.object_lock(name).await?;
+            let days = if lock.enabled { self.storage.retained_days(name).await? } else { None };
+            Ok::<_, StorageError>((lock, days))
+        };
+        let (policy, lifecycle, retention) = Box::pin(future::join3(self.storage.policy(name), self.storage.lifecycle(name), retention)).await;
+        Validated::from(policy)
+            .map3(Validated::from(lifecycle), Validated::from(retention), |policy, lifecycle, (object_lock, retained_days)| Some(BucketConfiguration { policy, lifecycle, object_lock, retained_days }))
     }
 
     async fn identity(&self, name: &str) -> Validated<Option<Identity>, StorageError> {
@@ -270,13 +300,8 @@ impl Server {
                 request.send().await.map(drop).map_err(write_error("CreateBucket", bucket))
             }
             TenantChange::PutBucketVersioning { bucket } => self.storage.set_versioning(bucket, true).await,
-            TenantChange::PutObjectLockConfiguration { bucket, retention_days } => {
-                let retention = |days: u32| DefaultRetention::builder().mode(ObjectLockRetentionMode::Governance).days(days.cast_signed()).build();
-                let rule = retention_days.map(|days| ObjectLockRule::builder().default_retention(retention(days)).build());
-                let configuration = ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build();
-                let request = s3.put_object_lock_configuration().bucket(bucket).object_lock_configuration(configuration);
-                request.send().await.map(drop).map_err(write_error("PutObjectLockConfiguration", bucket))
-            }
+            TenantChange::PutObjectLockConfiguration { bucket, retention_days } => self.storage.set_default_retention(bucket, *retention_days).await,
+            TenantChange::RetainVersions { bucket, days } => self.storage.retain_versions(bucket, *days).await,
             TenantChange::ChangeBucketPolicy { bucket, change } => self.storage.change_policy(bucket, change).await,
             TenantChange::ChangeBucketLifecycle { bucket, change } => self.storage.change_lifecycle(bucket, change).await,
             TenantChange::CreateUser { user } => {

@@ -93,10 +93,11 @@ fn key_status(key: &str, status: StatusType) -> TenantChange { TenantChange::Upd
 #[case::rotation_and_lock(
     Some(keys([(CURRENT, StatusType::Inactive), (OLD, StatusType::Active), (INACTIVE, StatusType::Inactive)], Some(access_policy(BUCKET, false)))),
     true, true, vec![
+        TenantChange::PutUserPolicy { user: BUCKET.to_owned(), policy: access_policy(BUCKET, true) },
         TenantChange::PutBucketVersioning { bucket: BUCKET.to_owned() },
         TenantChange::PutObjectLockConfiguration { bucket: BUCKET.to_owned(), retention_days: Some(36_500) },
+        TenantChange::RetainVersions { bucket: BUCKET.to_owned(), days: 36_500 },
         key_status(CURRENT, StatusType::Active),
-        TenantChange::PutUserPolicy { user: BUCKET.to_owned(), policy: access_policy(BUCKET, true) },
         TenantChange::ConfirmAccess { user: BUCKET.to_owned() },
         key_status(OLD, StatusType::Inactive)
     ]
@@ -138,6 +139,7 @@ fn locked_buckets_keep_every_version_while_their_objects_live(
         .then_some(TenantChange::PutBucketVersioning { bucket })
         .into_iter()
         .chain(retained.then_some(TenantChange::PutObjectLockConfiguration { bucket: other, retention_days }))
+        .chain(retention_days.map(|duration| TenantChange::RetainVersions { bucket: BUCKET.to_owned(), days: duration }))
         .collect::<Vec<_>>();
     let (lifecycle, lock): (Vec<_>, Vec<_>) = changes.into_iter().partition(|change| matches!(change, TenantChange::ChangeBucketLifecycle { .. }));
     assert_eq!(lock, expected);
