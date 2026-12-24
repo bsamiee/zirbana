@@ -9,8 +9,8 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{ExportMetricsPartialSuc
 use prost::Message;
 use reqwest::StatusCode;
 use tiny_http::{Method, Response, Server};
-use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations, Protocol};
-use zirbana_telemetry::{Batch, OtlpExporter};
+use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations};
+use zirbana_telemetry::{Batch, OtlpExporter, Protocol};
 
 use crate::fixtures::{DEADLINE, PROTOBUF, gauge, header, media, request_header};
 
