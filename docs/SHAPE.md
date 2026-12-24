@@ -62,8 +62,6 @@ Local development uses app requests by default. To group local databases, pass `
 |  [08]   | `adopt`                              | Machines, disks, snapshots, addresses, networks, subnets and NAT gateways      |
 |  [09]   | `existing`                           | Machines, Route 53 zones and Google Cloud zones                                |
 |  [10]   | `volume` and `registry`              | Unavailable                                                                    |
-|  [11]   | `google.storage`, `azure.blob`       | Unavailable for state and backups                                              |
-|  [12]   | `postgresStore`                      | Unavailable                                                                    |
 
 ## [02]-[APP_ACCESS]
 

@@ -32,29 +32,36 @@ const GOOGLE: &str = "storage.googleapis.com";
 
 // --- [STORES]
 
-#[record]
+#[record(derive_more::Display)]
 #[schemars(description = "Existing store for remote state or backups.")]
 pub enum Store {
     #[serde(rename = "aws.s3")]
     #[schemars(description = "An existing Amazon S3 bucket.", transform = builder(&["bucket"]))]
+    #[display("Amazon S3 bucket `{}`", _0.bucket)]
     Aws(aws::S3),
     #[serde(rename = "cloudflare.r2")]
     #[schemars(description = "Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials.", transform = builder(&["bucket"]))]
+    #[display("Cloudflare R2 bucket `{}`", _0.bucket)]
     Cloudflare(AccountBucket),
     #[serde(rename = "backblaze.b2")]
     #[schemars(description = "Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials.", transform = builder(&["bucket"]))]
+    #[display("Backblaze B2 bucket `{}`", _0.bucket)]
     Backblaze(AccountBucket),
     #[serde(rename = "google.storage")]
-    #[schemars(description = "Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable.", transform = builder(&["bucket"]))]
+    #[schemars(description = "Existing Google Cloud Storage bucket.", transform = builder(&["bucket"]))]
+    #[display("Google Cloud Storage bucket `{}`", _0.bucket)]
     Google(AccountBucket),
     #[serde(rename = "azure.blob")]
-    #[schemars(description = "Existing Azure Blob Storage container for remote state. State and backups on it are unavailable.", transform = builder(&["account", "container"]))]
+    #[schemars(description = "Existing Azure Blob Storage container.", transform = builder(&["account", "container"]))]
+    #[display("Azure Blob Storage container `{}/{}`", _0.account, _0.container)]
     Azure(azure::Blob),
     #[serde(rename = "s3Compatible")]
     #[schemars(description = "Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`.", transform = builder(&["bucket"]))]
+    #[display("bucket `{}` of {}", _0.bucket, _0.endpoint)]
     Compatible(CompatibleBucket),
     #[serde(rename = "postgresStore")]
-    #[schemars(description = "Existing PostgreSQL database for remote state. State on it is unavailable.", transform = builder(&["url"]))]
+    #[schemars(description = "Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.", transform = builder(&["url"]))]
+    #[display("PostgreSQL database `{}`", _0.url)]
     Postgres(PostgresStore),
 }
 

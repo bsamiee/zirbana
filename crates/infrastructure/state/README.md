@@ -53,14 +53,14 @@ After a lost reply, `set` returns the store's failure and the change may have la
 
 ## [03]-[STORES]
 
-| [INDEX] | [STORE]                   | [VALUE]                                            |
-| :-----: | :------------------------ | :------------------------------------------------- |
-|  [01]   | Local files               | `Files::new(folder)`                               |
-|  [02]   | S3-compatible bucket      | `object_store::aws::AmazonS3`                      |
-|  [03]   | Google Cloud Storage      | `object_store::gcp::GoogleCloudStorage`            |
-|  [04]   | Azure Blob Storage        | `object_store::azure::MicrosoftAzure`              |
-|  [05]   | PostgreSQL                | `Postgres::open(pool)` with the `postgres` feature |
-|  [06]   | Another conditional store | `impl Store`                                       |
+| [INDEX] | [STORE]                   | [VALUE]                                           |
+| :-----: | :------------------------ | :------------------------------------------------ |
+|  [01]   | Local files               | `Files::new(folder)`                              |
+|  [02]   | S3-compatible bucket      | `object_store::aws::AmazonS3`                     |
+|  [03]   | Google Cloud Storage      | `object_store::gcp::GoogleCloudStorage`           |
+|  [04]   | Azure Blob Storage        | `object_store::azure::MicrosoftAzure`             |
+|  [05]   | PostgreSQL                | `Postgres::open(options)` with feature `postgres` |
+|  [06]   | Another conditional store | `impl Store`                                      |
 
 First claims on an environment repeat a write that their store must refuse. If the store accepts it, `claim` returns `StateFailure::Unconditional`.
 

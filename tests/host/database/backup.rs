@@ -3,22 +3,20 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::process::Stdio;
 
-use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
-use bollard::query_parameters::CreateContainerOptions;
+use bollard::models::ContainerCreateBody;
 use serde_json::json;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::record::Record;
 use zirbana_deployment::worker::VARIABLE;
-use zirbana_docker_tests::Object;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_registry::PinnedImage;
 
+use crate::support::container::published;
 use crate::support::endpoint::docker_host;
 use crate::support::services::{LocalServices, shared};
-use crate::support::{own, unique};
 
 const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
 
@@ -29,25 +27,16 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let name = zirbana_placement::catalog::instance(ServiceKind::RelationalDatabase);
 
-    let store = unique("host-archive-store");
     let image = ServiceEngine::Seaweedfs.image();
     let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
     case.docker.acquire(&image, None).await?;
-    own(&case.docker, &[Object::Named(&store)])?;
-    let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
     let body = ContainerCreateBody {
         image: Some(image.reference),
         cmd: Some(["server", "-s3"].map(str::to_owned).into()),
         env: Some(vec![format!("AWS_ACCESS_KEY_ID={}", KEY.id), format!("AWS_SECRET_ACCESS_KEY={}", KEY.secret)]),
-        exposed_ports: Some(vec!["8333/tcp".to_owned()]),
-        host_config: Some(HostConfig { port_bindings: Some([("8333/tcp".to_owned(), Some(vec![binding]))].into()), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };
-    case.docker.api().create_container(Some(CreateContainerOptions { name: Some(store.clone()), ..CreateContainerOptions::default() }), body).await?;
-    case.docker.api().start_container(&store, None).await?;
-    let ports = case.docker.api().inspect_container(&store, None).await?.network_settings.and_then(|settings| settings.ports).unwrap_or_default();
-    let port = ports.into_values().flatten().flatten().find_map(|bound| bound.host_port).ok_or("Docker published no port of the store")?;
-    let endpoint = format!("http://127.0.0.1:{port}");
+    let endpoint = format!("http://{}", published(&case.docker, "host-archive-store", 8333, body).await?);
     let storage = ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path);
     timeout(Duration::from_mins(1), async {
         while storage.s3().create_bucket().bucket("archives").send().await.is_err() {

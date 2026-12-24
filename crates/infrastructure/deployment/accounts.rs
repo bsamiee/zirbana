@@ -23,7 +23,7 @@ mod databases;
 pub(crate) mod dns;
 mod edge;
 mod networks;
-mod object_storage;
+pub(crate) mod object_storage;
 pub mod requirements;
 mod secrets;
 
@@ -37,8 +37,12 @@ use self::credentials::{CredentialSets, Secret, credential_variable};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AccountError {
-    #[error("{target} needs {credential}")]
+    #[error("{target} needs {credential}, which is not set")]
     MissingCredential { target: String, credential: Secret },
+    #[error("{target} needs a usable {credential}, or a login on this computer. The one found gave no access")]
+    Unissued { target: String, credential: Secret, source: Box<object_store::Error> },
+    #[error("{target} cannot be opened")]
+    Unusable { target: String, source: Box<dyn core::error::Error + Send + Sync> },
     #[error("{target} has no {missing}")]
     Unavailable { target: String, missing: &'static str },
     #[error(transparent)]
@@ -53,7 +57,7 @@ impl AccountError {
         match self {
             Self::Dns(source) => source.rejected(),
             Self::Provider(source) => source.rejected(),
-            Self::MissingCredential { .. } | Self::Unavailable { .. } => true,
+            Self::MissingCredential { .. } | Self::Unissued { .. } | Self::Unusable { .. } | Self::Unavailable { .. } => true,
         }
     }
 
@@ -62,7 +66,7 @@ impl AccountError {
         match self {
             Self::Dns(source) => source.status(),
             Self::Provider(source) => source.status(),
-            Self::MissingCredential { .. } | Self::Unavailable { .. } => None,
+            Self::MissingCredential { .. } | Self::Unissued { .. } | Self::Unusable { .. } | Self::Unavailable { .. } => None,
         }
     }
 }
