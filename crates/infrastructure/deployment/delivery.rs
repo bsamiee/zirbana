@@ -113,12 +113,12 @@ pub async fn deliver(run: &Run, host: &Host, mut settings: Settings, mut action:
     if let Some(zirbana::provider::github::Delivery::GitHub(config)) = loaded.and_then(|definition| definition.into_document().delivery) {
         settings.environment = settings.environment.or_else(|| Some(config.production.name().clone()));
         declared_repository = config.repository;
-        settings.branch = settings.branch.or(config.branch);
+        settings.branch = settings.branch.or(config.branch.map(|branch| branch.to_string()));
         let (preview, lifetime) = config.preview.map_or((None, None), |preview| (Some(preview.environment.name().clone()), Some(preview.lifetime)));
         settings.preview = settings.preview.or(preview);
         settings.preview_for = settings.preview_for.or(lifetime);
         if let Some(Action::Pipeline { runner, schedule, .. }) = &mut action {
-            *runner = runner.take().or(config.runner);
+            *runner = runner.take().or(config.runner.map(|runner| runner.to_string()));
             *schedule = schedule.take().or(config.drift);
         }
     }

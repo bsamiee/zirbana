@@ -16,7 +16,7 @@ use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::identity::Identity;
 use zirbana::resource::postgres::{Extension, Limits, Postgres, Setting, Structure};
-use zirbana::resource::queue::{Queue, Receive};
+use zirbana::resource::queue::Receive;
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 
 use crate::catalog::interface;
@@ -207,9 +207,8 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
     let postings = needs.clone().filter_map(|need @ Need { app, key, request, .. }| {
         let kept = match request {
             Request::Stream(stream) => Some((stream.retention, stream.partition, stream.size)),
-            Request::Queue(Queue::Private(queue)) => Some((queue.retention, None, None)),
+            Request::Queue(queue) => queue.name.is_none().then_some((queue.retention, None, None)),
             Request::Receive(Receive { queue, .. }) => Some((queue.retention, None, None)),
-            Request::Queue(Queue::Named(_)) => None,
             Request::Postgres(_) | Request::Bucket(_) | Request::Cache(_) | Request::Kv(_) | Request::Identity(_) | Request::Process(_) => return None,
         };
         let database = app.publishing_database(key).map(|selected| selected.and_then(|database| app.address(database)));

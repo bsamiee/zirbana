@@ -285,7 +285,7 @@ async fn sends_commit_and_roll_back_with_writes_to_the_selected_database(#[value
         other: &'pool PgPool,
     }
     let apps = [
-        ("billing", "ledger: postgres(), notices: queue('uploads', { from: 'audit' }), audit: postgres(), charges: queue('invoices', { from: 'ledger' })"),
+        ("billing", "ledger: postgres(), notices: queue('uploads', { database: 'audit' }), audit: postgres(), charges: queue('invoices', { database: 'ledger' })"),
         ("media", "store: postgres(), inbox: receive(queue('uploads'))"),
         ("api", "outgoing: queue('uploads'), tasks: queue(), db: postgres()"),
         ("desk", "sales: receive(queue('invoices'))"),
