@@ -1,7 +1,8 @@
 use core::num::NonZero;
 use std::error::Report;
-use std::io::{self, Cursor};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rmcp::ErrorData;
 use rmcp::handler::server::common::FromContextPart;
@@ -11,19 +12,15 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, EmptyObject, JsonObject
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::task_manager::{TaskContext, TaskExit};
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
-use schemars::JsonSchema;
+use schemars::transform::{RecursiveTransform, Transform};
+use schemars::{JsonSchema, Schema};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zirbana::decoding::read;
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
-use zirbana_deployment::development::sessions;
 use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::requests::{
-    Adopt, Apply, ApplyPlan, BackupCreate, BackupList, BackupTest, Connect, Cost, Daemon, Delivery, Destroy, Exec, FailureClass, Generate, Inspect, Logs, Metrics, Objective, Plan, Probe, Query,
-    ReleaseImport, Repair, Reply, Request, Retention, Revisions, Rollback, Unlock, defined,
-};
+use zirbana_deployment::requests::{self, Connect, Effect, Exec, FailureClass, Logs, Reply, Request, Visitor, defined};
 use zirbana_deployment::{Cancel, DeploymentError};
 use zirbana_terminal::capture::{Capture, Contents};
 use zirbana_terminal::process::ExitStatus;
@@ -66,32 +63,15 @@ impl FromContextPart<ToolCallContext<'_, Self>> for Session {
     fn from_context_part(context: &mut ToolCallContext<'_, Self>) -> Result<Self, ErrorData> { Ok(context.service.clone()) }
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Fixtures {
-    #[schemars(description = "Fixture requests, one JSON document per line")]
-    stdin: Option<String>,
-}
-
 // --- [OUTPUTS]
 
 #[derive(Default)]
-pub(crate) struct Values(Vec<Value>);
+struct Values(Vec<Value>);
 
 impl Reply for Values {
-    fn send(&mut self, value: &dyn zirbana_deployment::requests::Answer) -> Result<(), DeploymentError> {
+    fn send(&mut self, value: &dyn requests::Answer) -> Result<(), DeploymentError> {
         self.0.push(serde_json::to_value(value)?);
         Ok(())
-    }
-}
-
-impl Values {
-    pub(crate) fn into_value(mut self, repeats: bool, complete: bool) -> Option<Value> {
-        match (self.0.len(), repeats, complete) {
-            (0, false, _) | (0, true, false) => None,
-            (1, false, _) => self.0.pop(),
-            _ => Some(json!({ "results": self.0 })),
-        }
     }
 }
 
@@ -118,17 +98,6 @@ impl Output {
         match capture.finish() {
             Contents::Whole(bytes) => Self { value: Value::String(String::from_utf8_lossy(&bytes).into_owned()), omitted_bytes: 0, error },
             Contents::Ends { first, last, omitted } => Self { value: json!({ "first": first, "last": last }), omitted_bytes: omitted, error },
-        }
-    }
-
-    fn documents(capture: Capture) -> Self {
-        match capture.finish() {
-            Contents::Whole(bytes) => {
-                let lines = bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
-                let value = lines.map(read::<Value>).collect::<Result<Vec<_>, _>>().map_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()), Value::Array);
-                Self { value, omitted_bytes: 0, error: None }
-            }
-            Contents::Ends { first, last, omitted } => Self { value: json!({ "first": first, "last": last }), omitted_bytes: omitted, error: None },
         }
     }
 }
@@ -291,86 +260,82 @@ impl Answer {
 // --- [ROUTES]
 
 pub(crate) fn router() -> ToolRouter<Session> {
-    let inspect = || annotations(true, false, true);
-    let change = || annotations(false, false, true);
-    let replace = || annotations(false, true, true);
-    let command = || annotations(false, true, false);
-    let create = || annotations(false, false, false);
-    ToolRouter::new()
-        .with_route(route(tool::<EmptyObject>("config", "Evaluate the definition and return its document", inspect()).with_output_schema::<Document>(), ("config", false), config))
-        .with_route(route(tool::<EmptyObject>(Generate::NAME, Generate::ABOUT, change()), (Generate::NAME, false), async |_: EmptyObject, run: &mut Run, host: &Host| {
-            answer(Generate, run, host).await
-        }))
-        .with_route(request::<Plan>(inspect(), false))
-        .with_route(request::<Apply>(replace(), true))
-        .with_route(request::<Destroy>(inspect(), false))
-        .with_route(request::<ApplyPlan<Destroy>>(replace(), true))
-        .with_route(request::<Rollback>(inspect(), false))
-        .with_route(request::<ApplyPlan<Rollback>>(replace(), true))
-        .with_route(request::<Delivery>(replace(), true))
-        .with_route(request::<Inspect>(inspect(), false))
-        .with_route(request::<Revisions>(inspect(), false))
-        .with_route(request::<Repair>(change(), true))
-        .with_route(request::<Adopt>(change(), false))
-        .with_route(request::<Unlock>(replace(), false))
-        .with_route(request::<BackupList>(inspect(), false))
-        .with_route(request::<BackupCreate>(create(), true))
-        .with_route(request::<BackupTest>(create(), true))
-        .with_route(request::<Cost>(inspect(), false))
-        .with_route(request::<Metrics>(change(), false))
-        .with_route(request::<Query>(inspect().open_world(false), false))
-        .with_route(request::<Probe>(change(), false))
-        .with_route(request::<Objective>(change(), false))
-        .with_route(request::<ReleaseImport>(change(), true))
-        .with_route(request::<Retention>(replace(), false))
-        .with_route(request::<Daemon>(command(), false))
-        .with_route(route(tool::<Logs>(Logs::NAME, Logs::ABOUT, inspect()).with_output_schema::<Streams>(), (Logs::NAME, false), logs))
-        .with_route(route(tool::<Exec>(Exec::NAME, Exec::ABOUT, command()).with_output_schema::<Execution>(), (Exec::NAME, false), async |exec: Exec, run: &mut Run, host: &Host| {
-            let mut streams = (capture(), capture());
-            Execution::captured(exec.capture(run, host, (&mut streams.0, &mut streams.1)).await, streams)
-        }))
-        .with_route(route(tool::<Connect>(Connect::NAME, Connect::ABOUT, command()).with_output_schema::<Execution>(), (Connect::NAME, false), async |connect: Connect, run: &mut Run, host: &Host| {
-            let mut streams = (capture(), capture());
-            Execution::captured(connect.capture(run, host, (&mut streams.0, &mut streams.1)).await, streams)
-        }))
-        .with_route(route(
-            tool::<Fixtures>("session-attach", "Exchange fixture requests over a local session held for the input", command()).with_output_schema::<Output>(),
-            ("session-attach", false),
-            fixtures,
-        ))
+    let mut registered = Registered(
+        ToolRouter::new()
+            .with_route(route(plain::<EmptyObject>("config", "Evaluate the definition and return its document", Effect::Read).with_output_schema::<Document>(), "config", config))
+            .with_route(route(tool::<Logs>(Logs::NAME, Logs::ABOUT, Effect::Read).with_output_schema::<Streams>(), Logs::NAME, logs))
+            .with_route(command::<Exec>(Exec::NAME, Exec::ABOUT, async |exec, run, host, streams| exec.capture(run, host, streams).await))
+            .with_route(command::<Connect>(Connect::NAME, Connect::ABOUT, async |connect, run, host, streams| connect.capture(run, host, streams).await)),
+    );
+    requests::each(&mut registered);
+    registered.0
 }
 
-fn request<R: Request + DeserializeOwned + JsonSchema + 'static>(annotations: ToolAnnotations, background: bool) -> ToolRoute<Session> {
-    route(tool::<R>(R::NAME, R::ABOUT, annotations), (R::NAME, background), answer::<R>)
+struct Registered(ToolRouter<Session>);
+
+impl Visitor for Registered {
+    fn visit<R: Request>(&mut self) { self.0.add_route(route(tool::<R>(R::NAME, R::ABOUT, R::EFFECT), R::NAME, answer::<R>)); }
 }
 
 async fn answer<R: Request>(request: R, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> {
     let mut values = Values::default();
     let answered = request.answer(run, host, &mut values).await;
-    Ok(Answer::of(values.into_value(R::REPEATS, answered.is_ok()), answered))
+    let Values(mut sent) = values;
+    let value = if R::REPEATS { (answered.is_ok() || !sent.is_empty()).then(|| json!({ "results": sent })) } else { sent.pop() };
+    Ok(Answer::of(value, answered))
 }
 
-fn route<R: DeserializeOwned + 'static>(
-    tool: Tool,
-    command: (&'static str, bool),
-    work: impl AsyncFnOnce(R, &mut Run, &Host) -> Result<Answer, DeploymentError> + Clone + 'static,
+fn command<R: DeserializeOwned + JsonSchema + clap::Args + 'static>(
+    name: &'static str,
+    about: &'static str,
+    capture: impl AsyncFnOnce(R, &mut Run, &Host, (&mut Capture, &mut Capture)) -> Result<zirbana_terminal::process::Output<Cancel>, DeploymentError> + Clone + 'static,
 ) -> ToolRoute<Session> {
-    ToolRoute::new(tool, async move |session: Session, context: RequestContext<RoleServer>, Arguments { scope, request }: Arguments<R>| {
-        session.call(context, command, scope, async move |run: &mut Run, host: &Host| work(request, run, host).await).await
+    route(tool::<R>(name, about, Effect::Run).with_output_schema::<Execution>(), name, async move |request: R, run: &mut Run, host: &Host| {
+        let mut streams = (captured(), captured());
+        Execution::captured(capture(request, run, host, (&mut streams.0, &mut streams.1)).await, streams)
     })
 }
 
-fn tool<R: JsonSchema + 'static>(name: &'static str, about: &'static str, annotations: ToolAnnotations) -> Tool {
+fn route<R: DeserializeOwned + 'static>(tool: Tool, command: &'static str, work: impl AsyncFnOnce(R, &mut Run, &Host) -> Result<Answer, DeploymentError> + Clone + 'static) -> ToolRoute<Session> {
+    let background = !tool.annotations.as_ref().and_then(|hints| hints.read_only_hint).unwrap_or_default();
+    ToolRoute::new(tool, async move |session: Session, context: RequestContext<RoleServer>, Arguments { scope, request }: Arguments<R>| {
+        session.call(context, (command, background), scope, async move |run: &mut Run, host: &Host| work(request, run, host).await).await
+    })
+}
+
+fn tool<R: JsonSchema + clap::Args + 'static>(name: &'static str, about: &'static str, effect: Effect) -> Tool {
+    let mut tool = plain::<R>(name, about, effect);
+    let command = R::augment_args(clap::Command::default());
+    let mut schema = Schema::from(Arc::unwrap_or_clone(tool.input_schema));
+    RecursiveTransform(|level: &mut Schema| describe(&command, level)).transform(&mut schema);
+    tool.input_schema = Arc::new(schema.ensure_object().clone());
+    tool
+}
+
+fn describe(command: &clap::Command, schema: &mut Schema) {
+    let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
+    properties.into_iter().flatten().filter_map(|(name, property)| Some((name, property.as_object_mut()?))).for_each(|(name, property)| {
+        let argument = command.get_arguments().find(|argument| argument.get_id().as_str().replace('_', "").eq_ignore_ascii_case(name));
+        if let Some(help) = argument.and_then(clap::Arg::get_help) {
+            property.entry("description").or_insert_with(|| help.to_string().into());
+        }
+    });
+}
+
+fn plain<R: JsonSchema + 'static>(name: &'static str, about: &'static str, effect: Effect) -> Tool {
+    let annotations = ToolAnnotations::new()
+        .read_only(matches!(effect, Effect::Read | Effect::ReadLocal))
+        .destructive(matches!(effect, Effect::Replace | Effect::Run))
+        .idempotent(!matches!(effect, Effect::Create | Effect::Run))
+        .open_world(effect != Effect::ReadLocal);
     Tool::new_with_raw(tool_name(name), Some(about.into()), JsonObject::new()).with_input_schema::<Arguments<R>>().with_annotations(annotations)
 }
 
 fn tool_name(request: &str) -> String { request.replace(' ', "-") }
 
-fn annotations(read_only: bool, destructive: bool, idempotent: bool) -> ToolAnnotations { ToolAnnotations::new().read_only(read_only).destructive(destructive).idempotent(idempotent).open_world(true) }
-
 // --- [CAPTURES]
 
-const fn capture() -> Capture {
+const fn captured() -> Capture {
     const ESCAPED: usize = r"\u0000".len() + r"\\u0000".len();
     const LIMIT: NonZero<usize> = NonZero::new(DEFAULT_MAX_LINE_LENGTH / (4 * ESCAPED).next_power_of_two()).unwrap();
     Capture::new(LIMIT)
@@ -380,16 +345,8 @@ async fn config(_: EmptyObject, run: &mut Run, host: &Host) -> Result<Answer, De
 
 async fn logs(request: Logs, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> {
     const LINES: usize = 100;
-    let (mut stdout, mut stderr) = (capture(), capture());
+    let (mut stdout, mut stderr) = (captured(), captured());
     let read = Logs { tail: request.tail.or(Some(LINES)), ..request }.read(run, host, (&mut stdout, &mut stderr)).await;
     let streams = Streams::captured((stdout, stderr));
     Ok(Answer::of(Some(serde_json::to_value(streams)?), read))
-}
-
-async fn fixtures(Fixtures { stdin }: Fixtures, run: &mut Run, host: &Host) -> Result<Answer, DeploymentError> {
-    let holder = zirbana_leases::Process::current().map_err(io::Error::other)?;
-    let mut stdout = capture();
-    let exchange = tokio::io::join(Cursor::new(stdin.unwrap_or_default().into_bytes()), &mut stdout);
-    let attached = run.bounded(async || sessions::attach(&host.home, &host.engine, holder, exchange).await.map_err(DeploymentError::from)).await;
-    Ok(Answer::of(Some(serde_json::to_value(Output::documents(stdout))?), attached))
 }

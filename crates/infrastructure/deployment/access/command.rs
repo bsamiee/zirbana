@@ -30,7 +30,7 @@ use crate::{Cancel, DeploymentError, Operation};
 impl Exec {
     pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let (command, mut holding) = run.bounded(async || prepare(definition.document(), &self.app, &self.command, host).await).await?;
+            let (command, mut holding) = run.bounded(async || prepare(definition.document(), self.app.name(), &self.command, host).await).await?;
             let ended = pty::run(command, interrupted(run, holding.as_mut())).await;
             finish(holding, ended.map_err(DeploymentError::from).flatten()).await
         })
@@ -39,7 +39,7 @@ impl Exec {
 
     pub async fn capture(&self, lifetime: &mut Run, host: &Host, streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let (command, holding) = run.bounded(async || prepare(definition.document(), &self.app, &self.command, host).await).await?;
+            let (command, holding) = run.bounded(async || prepare(definition.document(), self.app.name(), &self.command, host).await).await?;
             captured(run, command, holding, self.stdin.as_deref().map(str::as_bytes), streams).await
         })
         .await

@@ -9461,7 +9461,6 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 name = "xtask"
 version = "0.0.0"
 dependencies = [
- "atomic-write-file",
  "cargo_metadata",
  "clap",
  "fs-err",
@@ -9477,6 +9476,7 @@ dependencies = [
  "zirbana",
  "zirbana-bindings",
  "zirbana-configuration",
+ "zirbana-filesystem",
  "zirbana-registry",
 ]
 
@@ -10011,7 +10011,6 @@ dependencies = [
  "shlex",
  "sqlx",
  "strum 0.28.0",
- "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -10338,22 +10337,19 @@ dependencies = [
 name = "zirbana-mcp"
 version = "0.0.0"
 dependencies = [
+ "clap",
  "derive_more",
  "fs-err",
- "futures",
- "itertools 0.16.0",
  "jiff 1.1.1",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "strum 0.28.0",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "zirbana",
  "zirbana-deployment",
- "zirbana-leases",
  "zirbana-terminal",
 ]
 

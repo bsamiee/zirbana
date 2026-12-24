@@ -38,7 +38,7 @@ const reader: Reader = {
     read: (app, values, name, form) => {
         const refused = new Array();
         const found = reader.decode(values, refused, name, form);
-        if (refused.length > 0) throw new Error(`app ${app} cannot read its resources: ${refused.join(", ")}: start it with \`zirbana exec ${app} -- <command>\``);
+        if (refused.length > 0) throw new Error(`app ${app} cannot read its resources: ${refused.join(", ")}: start it with \`zirbana exec app:${app} -- <command>\``);
         return found;
     },
 };

@@ -32,7 +32,7 @@ def _read[R](app: str, kind: type[R], values: Mapping[str, str] | None, name: st
 
     found = cast(R, decode(kind, name))
     if refused:
-        raise LookupError(f"app {app} cannot read its resources: {', '.join(refused)}: start it with `zirbana exec {app} -- <command>`")
+        raise LookupError(f"app {app} cannot read its resources: {', '.join(refused)}: start it with `zirbana exec app:{app} -- <command>`")
     return found
 
 
