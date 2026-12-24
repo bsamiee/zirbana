@@ -36,8 +36,6 @@ pub enum Failure {
     Monitoring(#[from] zirbana_monitoring::storage::StoreError),
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error("a named environment is required for deployment observation")]
-    Environment,
     #[error(transparent)]
     Setting(#[from] InvalidSetting),
     #[error("objective end {through} is later than its evaluation at {evaluated_at}")]
@@ -99,10 +97,9 @@ pub async fn import_releases<'document>(
     environment: &Name,
     host: &Host,
 ) -> Result<release::Import<'document>, DeploymentError> {
-    let target = Target::Named(environment.clone());
-    let fallback = target.environment(document)?.and_then(|named| named.telemetry.as_ref()).or(document.telemetry.as_ref());
-    let exporter = otlp.then(|| telemetry::exporter(fallback)).transpose().map_err(Failure::from)?;
-    run.bounded(async || release::import(history, exporter.as_ref(), document, &target, host).await).await
+    let named = crate::plan::environment(document, environment)?;
+    let exporter = otlp.then(|| telemetry::exporter(named.telemetry.as_ref().or(document.telemetry.as_ref()))).transpose().map_err(Failure::from)?;
+    run.bounded(async || release::import(run, history, exporter.as_ref(), document, named, host).await).await
 }
 
 pub async fn publish(run: &Run, report: &Collection, document: &Document, target: &Target, retained: Option<(PathBuf, Retention)>, otlp: bool) -> Result<(), DeploymentError> {

@@ -292,12 +292,12 @@ impl Routes {
             return Ok(None);
         }
         let executable = EngineHome::System.path(Location::Engine { version });
-        let program = executable.to_str().ok_or(io::ErrorKind::InvalidInput).map_err(io::Error::from)?.parse().map_err(PlanError::from)?;
+        let program = executable.to_str().ok_or(io::ErrorKind::InvalidInput).map_err(io::Error::from)?.parse()?;
         let work = serde_json::to_string(&encoded)?;
         let values =
             [(VARIABLE, work), ("ZIRBANA_LOG", "warn".to_owned())].into_iter().map(|(name, value)| name.parse().map(|name| (name, value)).map_err(PlanError::from)).collect::<Result<_, _>>()?;
         let daemon = Daemon {
-            id: Id::parse_name(OUTBOX_RELAY).map_err(PlanError::from)?,
+            id: Id::parse_name(OUTBOX_RELAY)?,
             command: CommandLine { program, arguments: vec!["internal".to_owned(), OUTBOX_RELAY.to_owned()] },
             scope: Scope::System,
             env: values,

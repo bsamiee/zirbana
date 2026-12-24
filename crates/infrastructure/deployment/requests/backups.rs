@@ -8,7 +8,7 @@ use zirbana::reference::LOCAL;
 
 use super::{ArchiveId, Reply, Request, defined};
 use crate::DeploymentError;
-use crate::continuity::{self, BackupError, Database};
+use crate::continuity::{self, Database};
 use crate::host::{Host, Run};
 use crate::plan::Target;
 
@@ -29,12 +29,9 @@ impl Request for BackupCreate {
     const ABOUT: &'static str = "Capture PostgreSQL databases and publish them to the declared backup bucket";
 
     async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        defined(lifetime, host, async |run, definition| match Box::pin(continuity::backup(run, definition.document(), &self.environment, host, self.database.as_ref())).await {
-            Err(DeploymentError::Backup(BackupError::Independent(backups))) => {
-                let sent = reply.send(&backups).err();
-                DeploymentError::all(sent.into_iter().chain([BackupError::Independent(backups).into()]))
-            }
-            backups => reply.send(&backups?),
+        defined(lifetime, host, async |run, definition| {
+            let backups = Box::pin(continuity::backup(run, definition.document(), &self.environment, host, self.database.as_ref())).await?;
+            reply.send_partial(&backups, backups.failure())
         })
         .await
     }

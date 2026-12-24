@@ -155,7 +155,7 @@ impl Executable {
         let named = environment(document, &self.environment)?;
         let bound = run.parallel;
         let deadline = run.deadline();
-        let Proposal { plan, deployment, .. } = run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Execute(self))).await).await?;
+        let Proposal { plan, deployment, .. } = run.bounded(async || Box::pin(observe(run, document, named, host, bound, deadline, Review::Execute(self))).await).await?;
         match deployment {
             Some(deployment) => Box::pin(crate::remote::apply(run, plan, deployment, None)).await,
             None => Err(DeploymentError::PartialPlan(Box::new(plan))),

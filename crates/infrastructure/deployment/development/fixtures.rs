@@ -226,7 +226,7 @@ async fn fixture_server(
     let selected = ServiceRuntime::new(category, engine)?;
     let (daemon, observed) = tokio::join!(docker.daemon(), docker.observe_project(project, bound));
     let (daemon, observed) = Validated::from(daemon).map2(observed.map_or_else(Validated::Fail, Validated::Good), |daemon, observed| (daemon, observed)).ok()?;
-    let units = [None, Some(POOLER)].map(|unit| ownership::unit(project, instance, unit)).into_iter().collect::<Result<Vec<_>, _>>().map_err(PlanError::from)?;
+    let units = [None, Some(POOLER)].map(|unit| ownership::unit(project, instance, unit)).into_iter().collect::<Result<Vec<_>, _>>()?;
     let [primary, pooler] = units.iter().map(|unit| observed.containers.iter().find(|held| name_of(held) == Some(unit))).collect::<Vec<_>>()[..] else {
         return Err(PlanError::unrecorded(instance).into());
     };

@@ -8,7 +8,7 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
-use zirbana::errors::{Refusal, Subject};
+use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Kind, Owner, reserved};
@@ -277,7 +277,7 @@ impl DeploymentError {
                 retirement::RemovalError::Deploying(_) => Some(Recovery::InspectState),
                 _ => None,
             },
-            Self::Backup(continuity::BackupError::Repository(RepositoryError::Missing { .. }) | continuity::BackupError::NoArchive(_) | continuity::BackupError::Independent(_)) =>
+            Self::Backup(continuity::BackupError::Repository(RepositoryError::Missing { .. }) | continuity::BackupError::NoArchive(_) | continuity::BackupError::Incomplete) =>
                 Some(Recovery::VerifyBackup),
             _ => None,
         })
@@ -350,6 +350,7 @@ converted! {
     DnsError => |value| AccountError::from(value).into(),
     EcosystemError => |value| BuildError::from(value).into(),
     GitHubError => |value| DeliveryError::from(value).into(),
+    InvalidValue => |value| Self::from(Refusal::from(value)),
     PreviewError => |value| DeliveryError::from(value).into(),
     Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
     (Name, ProjectError) => |value| Self::from(value.1).at((Kind::App, value.0)),

@@ -16,7 +16,6 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, ProcessReference};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::{ContainerSpec, Daemon, Label, Project};
-use zirbana_placement::PlanError;
 use zirbana_placement::resources::Run;
 
 use super::Runtime;
@@ -142,7 +141,7 @@ impl ProcessContainer {
             ..ContainerCreateBody::default()
         };
         let keep = Supervision { start: Start::Manual, restart: if once { Restart::Never } else { Restart::Always }, ready, stop: stated.keep.stop, .. };
-        let container = Container { id: Id::try_from(process.clone()).map_err(PlanError::from)?, image: (), lifetime: Lifetime::Stable, keep, port, on: (), .. };
+        let container = Container { id: Id::try_from(process.clone())?, image: (), lifetime: Lifetime::Stable, keep, port, on: (), .. };
         let endpoint = EndpointSettings { aliases: (!once).then(|| vec![address]), ..EndpointSettings::default() };
         let mut spec = spec(project, &container, base, daemon.gateway, &image.reference, &nev![bridge.clone()])?;
         spec.body.networking_config.iter_mut().for_each(|config| config.endpoints_config = Some(HashMap::from([(bridge.clone(), endpoint.clone())])));

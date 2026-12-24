@@ -179,10 +179,6 @@ impl fmt::Display for Inventory {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn inputs<Machines, Processes>(document: &Document, named: &Environment, placement: &Placement<Machines, Processes>, host: &Host) -> (Secrets, Vec<String>, bool) {
-    load_inputs(document, named, required(document, named, Scope::deploy(placement)), host).await
-}
-
 pub(crate) async fn access_inputs(document: &Document, named: &Environment, host: &Host) -> (Secrets, bool) {
     let (held, _, native) = load_inputs(document, named, required(document, named, Scope::Access), host).await;
     (held, native)

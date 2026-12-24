@@ -14,10 +14,10 @@ use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::PORT;
-use zirbana_postgres::backup::{self, DIRECTORY, Snapshot};
+use zirbana_postgres::backup::{self, DIRECTORY, Snapshot, VerifiedRestore};
 use zirbana_postgres::{Endpoints, PostgresError};
 
-use super::{BackupError, Database, Recovery};
+use super::{BackupError, Database};
 use crate::DeploymentError;
 use crate::application::image::registry_client;
 use crate::containers::with_loopback;
@@ -26,10 +26,11 @@ use crate::services::ServiceTarget;
 use crate::services::postgres::tools::{HelperMode, WORKING_DIRECTORY, with_helper, with_restoration};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Metadata {
-    captured: Timestamp,
-    source_system: u64,
-    image: String,
+#[serde(rename_all = "camelCase")]
+pub struct Metadata {
+    pub captured: Timestamp,
+    pub source_system: u64,
+    pub image: String,
 }
 
 impl Metadata {
@@ -79,7 +80,7 @@ pub(crate) async fn restore(
     file: &NamedTempFile,
     deadline: Option<Instant>,
     auth: Option<&SecretString>,
-) -> Result<Recovery, DeploymentError> {
+) -> Result<VerifiedRestore, DeploymentError> {
     let image = &metadata.image;
     let platform = docker.daemon().await?.platform;
     let acquired = match docker.image(image, Some(&platform)).await? {
@@ -94,16 +95,7 @@ pub(crate) async fn restore(
     with_restoration(docker, acquired.id.as_ref(), &password, deadline, async |helper| {
         let file = tokio::fs::File::from_std(file.reopen()?);
         docker.upload_archive(helper.id, WORKING_DIRECTORY, file).await?;
-        let restored = backup::restore(helper.administrator("127.0.0.1", "postgres", &password), &database.name).await?;
-        Ok(Recovery {
-            instance: database.instance.clone(),
-            database: database.name.clone(),
-            captured: metadata.captured,
-            source_system: metadata.source_system,
-            archive: None,
-            machine: None,
-            restored,
-        })
+        backup::restore(helper.administrator("127.0.0.1", "postgres", &password), &database.name).await
     })
     .await
 }

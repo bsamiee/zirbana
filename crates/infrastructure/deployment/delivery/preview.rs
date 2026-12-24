@@ -5,23 +5,19 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zirbana::environment::Scheduling;
-use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::route::Visibility;
 use zirbana_placement::services::Hosting;
 use zirbana_state::environment::{ClaimStore, Snapshot, StateBasis};
-use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, ReleaseSource, Revision};
 
 use super::github::{Preview, preview_namespace};
 use crate::DeploymentError;
-use crate::accounts::Accounts;
-use crate::host::{Host, Run};
-use crate::inventory::access_inputs;
-use crate::machines::connections::Connections;
+use crate::accounts::requirements::Scope;
+use crate::host::{Host, Run, released};
+use crate::operator::Operator;
 use crate::record::Deployed;
-use crate::remote::environment_store;
 use crate::retirement::{self, Applied, Selection};
 use crate::rollout::Promotion;
 
@@ -58,21 +54,13 @@ pub enum PreviewError {
     Gateway { template: Name, pull: NonZero<u64> },
     #[error("could not read the retained preview definition")]
     Declaration(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error(transparent)]
-    Name(#[from] InvalidValue),
-    #[error(transparent)]
-    Store(#[from] StateFailure),
-    #[error(transparent)]
-    Deployment(#[from] DeploymentError),
-    #[error("{source}. Releasing the preview claim also failed: {release}")]
-    Claim { source: Box<Self>, release: Box<StateFailure> },
 }
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
-pub(crate) async fn state(document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<State, PreviewError> {
+pub(crate) async fn state(run: &Run, document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<State, DeploymentError> {
     let index = index(document, environment, repository)?;
-    let storage = storage(document, environment, host).await?;
+    let storage = Operator::open(run, document, Some(crate::plan::environment(document, environment)?), host, Scope::Access).await?.store().await?;
     let (release, previews) = tokio::join!(storage.read(environment), storage.read(&index));
     let release = release?;
     let applied = applied_source(&release);
@@ -138,11 +126,11 @@ pub(crate) async fn apply_preview(
     template: &Name,
     preview: Preview,
     basis: Option<Revision>,
-) -> Result<crate::rollout::Applied, PreviewError> {
+) -> Result<crate::rollout::Applied, DeploymentError> {
     let expires = preview.expires;
     (Timestamp::now() < expires).ok_or(PreviewError::Expired(expires))?;
     let index = index(&document, environment, preview.source.repository)?;
-    let holder = host.claimant(format_args!("preview {environment}")).map_err(StateFailure::from)?;
+    let holder = host.claimant(format_args!("preview {environment}"))?;
     let mut claim = storage.open(&index, &holder).await?;
     let result = Box::pin(async {
         let now = Timestamp::now();
@@ -154,13 +142,12 @@ pub(crate) async fn apply_preview(
             return Err(DeploymentError::Unsupported {
                 target: template.clone(),
                 reason: format!("pull request {} has an active preview from template {}; retire it before switching templates", preview.pull, active.template),
-            }
-            .into());
+            });
         }
         if crate::plan::environment(&document, template)?.routes.iter().any(|route| route.visibility == Visibility::Public)
             && let Some((active, _)) = entries.values().filter_map(|entry| entry.active.as_ref()).find(|(active, _)| active.template == *template && active.preview.pull != preview.pull)
         {
-            return Err(PreviewError::Gateway { template: template.clone(), pull: active.preview.pull });
+            return Err(PreviewError::Gateway { template: template.clone(), pull: active.preview.pull }.into());
         }
         let receipt = NativeReceipt::Preview { commit: preview.source.commit, expires, declaration: Some(declaration) };
         let (target, operation) = scope(&mut document, environment, template, preview, OperationAction::Apply, now)?;
@@ -178,7 +165,7 @@ pub(crate) async fn apply_preview(
         Ok(applied)
     })
     .await;
-    claim.release_after(result, preview_release).await
+    released(claim, result).await
 }
 
 pub(crate) async fn retire_preview(
@@ -187,9 +174,9 @@ pub(crate) async fn retire_preview(
     (environment, storage): (&Name, &ClaimStore),
     host: &Host,
     active: &ActivePreview,
-) -> Result<Option<Applied>, PreviewError> {
+) -> Result<Option<Applied>, DeploymentError> {
     let index = index(document, environment, active.preview.source.repository)?;
-    let holder = host.claimant(format_args!("retire preview {environment}")).map_err(StateFailure::from)?;
+    let holder = host.claimant(format_args!("retire preview {environment}"))?;
     let mut claim = storage.open(&index, &holder).await?;
     let current = preview_index(claim.state(), active.preview.source.repository)
         .remove(&active.preview.pull)
@@ -222,10 +209,10 @@ pub(crate) async fn retire_preview(
             .await,
         None => Ok(None),
     };
-    claim.release_after(result, preview_release).await
+    released(claim, result).await
 }
 
-fn scope(document: &mut Document, production: &Name, template: &Name, preview: Preview, action: OperationAction, at: Timestamp) -> Result<(Name, OperationId), PreviewError> {
+fn scope(document: &mut Document, production: &Name, template: &Name, preview: Preview, action: OperationAction, at: Timestamp) -> Result<(Name, OperationId), DeploymentError> {
     let (repository, pull) = (preview.source.repository, preview.pull);
     let original = crate::plan::environment(document, template)?;
     let placement = zirbana_placement::placement::placed(document, original).map_err(|refusals| DeploymentError::Refused { environment: Some(template.clone()), refusals })?;
@@ -251,43 +238,22 @@ fn scope(document: &mut Document, production: &Name, template: &Name, preview: P
     Ok((name, OperationId { revision: Revision::new(at), target: OperationTarget::Preview { repository, pull, environment }, action }))
 }
 
-fn index(document: &Document, environment: &Name, repository: NonZero<u64>) -> Result<Name, PreviewError> {
+fn index(document: &Document, environment: &Name, repository: NonZero<u64>) -> Result<Name, DeploymentError> {
     let name = Name::try_new(format!("previews-{}", preview_namespace(repository, environment)))?;
     document.environment(&name).is_none().ok_or_else(|| PreviewError::Conflict(name.clone()))?;
     Ok(name)
 }
 
-async fn storage(document: &Document, environment: &Name, host: &Host) -> Result<ClaimStore, DeploymentError> {
-    let (held, _) = access_inputs(document, crate::plan::environment(document, environment)?, host).await;
-    environment_store(document, host, &held).await
-}
-
-async fn detach(run: &Run, document: &Document, environment: &Name, host: &Host, revision: Revision) -> Result<(), PreviewError> {
+async fn detach(run: &Run, document: &Document, environment: &Name, host: &Host, revision: Revision) -> Result<(), DeploymentError> {
     let preview = crate::plan::environment(document, environment)?;
     let Some(ingress) = preview.ingress.as_ref().filter(|_| !preview.routes.is_empty()) else { return Ok(()) };
-    let machine = preview.machines.iter().find(|machine| machine.id == ingress.machine && machine.uses_ssh()).ok_or_else(|| PreviewError::Template(environment.clone()))?;
-    let (held, native, store, holder) = run
-        .bounded(async || {
-            let (held, native) = access_inputs(document, preview, host).await;
-            let store = environment_store(document, host, &held).await?;
-            let holder = host.claimant(format_args!("drain preview {environment}")).map_err(StateFailure::from)?;
-            Ok::<_, PreviewError>((held, native, store, holder))
-        })
-        .await?;
-    let mut claim = store.open(environment, &holder).await?;
-    let project = crate::ownership::project(&document.backend, environment);
+    let operator = Operator::open(run, document, Some(preview), host, Scope::Access).await?;
     let deadline = run.readiness_deadline(document.timeout);
-    let result = run
-        .bounded(async || {
-            let accounts = Accounts::new(&held.names, native);
-            let connections = Connections::new(&project, preview, &accounts, &held.names);
-            let connection = crate::remote::server::observe(&connections, machine, claim.state()).await?.connected(machine.id.name())?;
-            let docker = zirbana_docker::Docker::connect(zirbana_docker::Host::from(&connection))?;
+    operator
+        .claimed(run, format_args!("drain preview {environment}"), async |claim| {
+            let docker = operator.docker(Some(ingress.machine.name()), claim.state()).await?;
             let within = deadline.saturating_duration_since(tokio::time::Instant::now());
-            crate::ingress::detach(&project, &docker, &machine.id, &mut claim, revision, within).await
+            crate::ingress::detach(&operator.project, &docker, &ingress.machine, claim, revision, within).await
         })
-        .await;
-    claim.release_after(result.map_err(PreviewError::from), preview_release).await
+        .await
 }
-
-fn preview_release(source: PreviewError, release: StateFailure) -> PreviewError { PreviewError::Claim { source: Box::new(source), release: Box::new(release) } }

@@ -105,7 +105,7 @@ impl DeploymentError {
             Self::Observation(error) => match error {
                 Failure::Io(source) => source.into(),
                 Failure::Webhook(status) => Some(*status).into(),
-                Failure::Environment | Failure::Setting(_) | Failure::Period { .. } => FailureClass::Refused,
+                Failure::Setting(_) | Failure::Period { .. } => FailureClass::Refused,
                 Failure::NotificationPayload(_) => FailureClass::Defect,
                 _ => FailureClass::Unavailable,
             },
@@ -126,7 +126,7 @@ impl DeploymentError {
             Self::Ssh(error) | Self::Machine(MachineError::Ssh(error)) => ssh(error),
             Self::Ended { .. } | Self::Machine(MachineError::Timeout { .. }) | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
             Self::Encode(_) | Self::Undrawn { .. } => FailureClass::Defect,
-            Self::Backup(BackupError::Independent(_) | BackupError::Repository(_))
+            Self::Backup(BackupError::Incomplete | BackupError::Repository(_))
             | Self::Checkout(CheckoutError::Volumes { .. })
             | Self::Configuration(ProjectError::Unavailable { .. })
             | Self::DescribeStatement(zirbana_postgres::statements::DescribeError::Unavailable { .. })
@@ -164,10 +164,8 @@ fn account(error: &AccountError) -> FailureClass {
     }
 }
 
-fn delivery(error: &DeliveryError) -> FailureClass {
+const fn delivery(error: &DeliveryError) -> FailureClass {
     match error {
-        DeliveryError::Preview(PreviewError::Deployment(source)) => source.class(),
-        DeliveryError::Preview(PreviewError::Store(source)) => state(source),
         DeliveryError::RevisionAdvanced | DeliveryError::Preview(PreviewError::Expired(_) | PreviewError::Changed(_)) => FailureClass::Retry,
         DeliveryError::GitHub(GitHubError::Origin | GitHubError::InvalidBranch(_)) => FailureClass::Refused,
         DeliveryError::GitHub(_) => FailureClass::Unavailable,

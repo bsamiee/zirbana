@@ -40,6 +40,7 @@ use zirbana_registry::PinnedImage;
 use zirbana_state::environment::StateBasis;
 
 use crate::DeploymentError;
+use crate::accounts::requirements;
 use crate::application::image::{BuildInput, registry_client};
 use crate::containers::{declared, expiry};
 use crate::development::cleanup::{self, Installation};
@@ -47,9 +48,10 @@ use crate::development::guest;
 use crate::errors::both;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run, SYSTEM, processors};
-use crate::inventory::{inputs, inventory};
+use crate::inventory::inventory;
 use crate::machines::daemons::{find_programs, manager, refusals, resolve_programs, service, service_prefix};
 use crate::network::Topology;
+use crate::operator::Operator;
 use crate::ownership::{checkout, home_identity, project};
 use crate::record::Record;
 use crate::report::{Local, Plan};
@@ -115,7 +117,7 @@ impl<'project> Proposal<'project> {
         let named = environment(document, name)?;
         let bound = run.parallel;
         let deadline = run.deadline();
-        run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Direct)).await).await
+        run.bounded(async || Box::pin(observe(run, document, named, host, bound, deadline, Review::Direct)).await).await
     }
 
     #[must_use]
@@ -127,7 +129,7 @@ impl<'project> Proposal<'project> {
                 let promotion = crate::remote::admit_operators(run, &self.plan, &opening, promotion).await?;
                 let Opening { document, named, host, bound, .. } = opening;
                 let deadline = run.deadline();
-                (run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Direct)).await).await?, promotion)
+                (run.bounded(async || Box::pin(observe(run, document, named, host, bound, deadline, Review::Direct)).await).await?, promotion)
             }
             None => (self, promotion),
         };
@@ -250,6 +252,7 @@ pub(crate) async fn local_daemons(
 }
 
 async fn observe<'project>(
+    run: &Run,
     document: &'project Document,
     named: &'project Environment,
     host: &'project Host,
@@ -259,9 +262,8 @@ async fn observe<'project>(
 ) -> Result<Proposal<'project>, DeploymentError> {
     let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) };
     let mut placement = zirbana_placement::placement::placed(document, named).map_err(refused)?;
-    let (held, missing, native) = inputs(document, named, &placement, host).await;
-    let accounts = crate::accounts::Accounts::new(&held.names, native);
-    let running = placement.processes.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
+    let Operator { held, missing, native, accounts, .. } = Operator::open(run, document, Some(named), host, requirements::Scope::deploy(&placement)).await?;
+    let running = placement.processes.iter().map(|placed| &placed.process.app).collect::<BTreeSet<_>>();
     let apps = document
         .apps
         .iter()
@@ -462,7 +464,7 @@ pub async fn inspect(run: &Run, document: &Document, environment: &Target, host:
             let named = self::environment(document, name)?;
             let deadline = run.deadline();
             let bound = processors();
-            Ok(run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Capture)).await).await?.plan)
+            Ok(run.bounded(async || Box::pin(observe(run, document, named, host, bound, deadline, Review::Capture)).await).await?.plan)
         }
     }
 }

@@ -60,7 +60,9 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
         }),
         Internal::Backup { encoded } => blocked(async {
             let run = Run::new("backup", Timestamp::now()).with_signals()?;
-            Ok(Output::Text.send(&schedule::run(&run, &encoded).await?)?)
+            let backups = schedule::run(&run, &encoded).await?;
+            Output::Text.send(&backups)?;
+            backups.failure().map_or(Ok(()), |failure| Err(failure.into()))
         }),
     }
     .map(|()| ExitCode::SUCCESS)

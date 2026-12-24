@@ -1,7 +1,6 @@
 use core::fmt;
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::io;
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
@@ -20,6 +19,7 @@ use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME,
 use serde::Serialize;
 use serde_with::serde_as;
 use uuid::Uuid;
+use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
@@ -28,13 +28,10 @@ use zirbana_telemetry::signals::{resource_logs, resource_spans, unix_nanos};
 use zirbana_telemetry::storage::{StoreError, WriteResult};
 use zirbana_telemetry::{Batch, OtlpExporter, Signal, TelemetryStore};
 
-use super::Failure;
 use crate::DeploymentError;
-use crate::host::Host;
-use crate::inventory::access_inputs;
-use crate::plan::Target;
-use crate::record::Deployed;
-use crate::remote::environment_store;
+use crate::accounts::requirements::Scope;
+use crate::host::{Host, Run};
+use crate::operator::Operator;
 use crate::report::outcomes::Outcome;
 
 #[derive(Debug, Serialize)]
@@ -93,12 +90,16 @@ impl fmt::Display for Import<'_> {
     }
 }
 
-pub async fn import<'document>(store: &TelemetryStore, exporter: Option<&OtlpExporter>, document: &'document Document, target: &Target, host: &Host) -> Result<Import<'document>, DeploymentError> {
-    let environment = target.environment(document)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, Failure::Environment))?;
-    let (held, _) = access_inputs(document, environment, host).await;
-    let storage = environment_store(document, host, &held).await?;
+pub async fn import<'document>(
+    run: &Run,
+    store: &TelemetryStore,
+    exporter: Option<&OtlpExporter>,
+    document: &'document Document,
+    environment: &'document Environment,
+    host: &Host,
+) -> Result<Import<'document>, DeploymentError> {
+    let state = Operator::open(run, document, Some(environment), host, Scope::Access).await?.state().await?;
     let environment = environment.id.name();
-    let state = storage.read::<Deployed>(environment).await?;
     let at = Timestamp::now();
     let releases = stream::iter(state.journal().releases().sorted_unstable_by_key(|(revision, _)| (revision.at, revision.id)))
         .then(async |(revision, operations)| {

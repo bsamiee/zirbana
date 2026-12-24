@@ -236,7 +236,7 @@ fn latest_tasks(entry: &Operation, instance: &Name) -> Result<Option<Vec<Process
 }
 
 pub(crate) async fn database_identity(docker: &Docker, project: &Project, instance: &Name, database: &str) -> Result<DatabaseIdentity, DeploymentError> {
-    let unit = crate::ownership::unit(project, instance, None).map_err(PlanError::from)?;
+    let unit = crate::ownership::unit(project, instance, None)?;
     tools::database_identity(docker, &unit, database).await
 }
 

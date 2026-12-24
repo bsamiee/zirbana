@@ -168,7 +168,7 @@ pub(crate) fn specs(
             ..ContainerCreateBody::default()
         };
         let keep = Supervision { start: Start::Manual, restart, ready: Some(ready), stop, .. };
-        let row = Container { id: Id::try_from(alias).map_err(PlanError::from)?, image: (), command: Some(command), lifetime, keep, port: Some(port), on: (), .. };
+        let row = Container { id: Id::try_from(alias)?, image: (), command: Some(command), lifetime, keep, port: Some(port), on: (), .. };
         let project = owner.map_or_else(|| project.clone(), |owner| project.clone().owned_by(owner.clone()));
         Ok(ContainerSpec { started: true, uploads, ..spec(&project, &row, base, daemon.gateway, image, &networks)? })
     };

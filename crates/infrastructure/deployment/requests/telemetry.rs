@@ -121,9 +121,9 @@ impl Request for Cost {
     const ABOUT: &'static str = "Report provider catalog tariffs and optional account billing evidence";
 
     async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let (target, dates) = (Target::Named(self.environment), self.billed.map(|BillingPeriod { from, until }| from..until));
+        let dates = self.billed.map(|BillingPeriod { from, until }| from..until);
         defined(lifetime, host, async |run, definition| {
-            let costs = run.bounded(async || observation::cost::read(definition.document(), &target, host, run.parallel, dates).await).await?;
+            let costs = run.bounded(async || observation::cost::read(run, definition.document(), &self.environment, host, dates).await).await?;
             reply.send_partial(&costs, costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
         })
         .await

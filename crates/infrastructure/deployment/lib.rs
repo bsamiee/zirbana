@@ -19,6 +19,7 @@ pub mod machines;
 pub mod metrics;
 pub mod network;
 pub mod observation;
+mod operator;
 pub mod ownership;
 pub mod plan;
 mod provisioning;
