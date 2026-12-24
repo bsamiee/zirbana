@@ -52,4 +52,8 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url, run: impl AsyncFnOnc
 
 ## [03]-[CACHE_RULES]
 
-`CacheRules::respect_origin` caches what the origin's headers permit for one hostname and `delete` removes that rule. Both refuse a rule another owner wrote for the hostname.
+`CacheRules` is a `Supplier<CacheRule>` over the cache rules of one zone. Its requests and changes name a hostname.
+
+- `CacheRules::respect_origin` caches what the origin's headers permit for a hostname, and restores that rule after someone edited it
+- `CacheRules::withdraw` removes that rule
+- Rules record their owner in the description. Both operations refuse a hostname another owner's rule matches

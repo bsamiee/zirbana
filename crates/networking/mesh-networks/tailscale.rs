@@ -9,18 +9,20 @@ use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::IpNet;
 use reqwest::{Method, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
-use serde_with::{DefaultOnNull, serde_as};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use zirbana_accounts::{Discovery, Observation, Provider, ProviderError, Scope, http};
+use uuid::Uuid;
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Resource, Scope, Supplier, http};
 
-use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, member};
+use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, Routes};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Tailscale;
+
+const ALL_FIELDS: [(&str, &str); 1] = [("fields", "all")];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -99,29 +101,11 @@ pub struct Tailnet {
 }
 
 impl Tailnet {
-    fn member<'id>(&self, network: &str, id: &'id str) -> Result<&'id str, ProviderError> { member(PROVIDER, &self.name, network, id) }
-
-    fn observe(&self, device: Device) -> Observation<Peer> {
-        let id = device.node_id.filter(|id| !id.is_empty()).unwrap_or(device.id);
-        let peer = Peer { network: self.name.clone(), addresses: device.addresses, connected: device.connected_to_control };
-        Observation { name: Some(device.hostname), ..Observation::new(&id, &id, None, peer.connected != Some(false), peer) }
-    }
-
-    pub async fn routes(&self, peer: &Observation<Peer>) -> Result<Routes, ProviderError> {
-        let id = self.member(&peer.observed.network, &peer.identity.id)?;
-        self.client.call(async |api| api.get(["device", id, "routes"], &[]).await).await
-    }
-
-    pub async fn enable_routes(&self, peer: &Observation<Peer>, enabled: &BTreeSet<IpNet>) -> Result<Routes, ProviderError> {
-        let id = self.member(&peer.observed.network, &peer.identity.id)?;
-        let path = ["device", id, "routes"];
-        let routes = enabled.iter().map(IpNet::trunc).collect::<BTreeSet<_>>();
-        self.client
-            .call(async |api| {
-                api.submit(Method::POST, path, Some(&json!({ "routes": routes }))).await?;
-                api.get(path, &[]).await.map_err(ProviderError::unconfirmed)
-            })
-            .await
+    fn observe(Device { id, node_id, hostname, addresses, connected_to_control, advertised_routes, enabled_routes }: Device) -> Observation<Peer> {
+        let id = node_id.filter(|preferred| !preferred.is_empty()).unwrap_or(id);
+        let routes = Routes { advertised: advertised_routes.unwrap_or_default(), enabled: enabled_routes.unwrap_or_default() };
+        let peer = Peer { addresses, connected: connected_to_control, routes: Some(routes) };
+        Observation { name: Some(hostname), ..Observation::new(&id, &id, None, peer.connected != Some(false), peer) }
     }
 }
 
@@ -133,26 +117,38 @@ impl Scope for Tailnet {
 }
 
 #[async_trait]
-impl Peers for Tailnet {
-    fn discover(&self) -> Discovery<'_, Peer> {
+impl Supplier<Peer> for Tailnet {
+    fn list(&self) -> Discovery<'_, Peer> {
         #[derive(Deserialize)]
         struct Listing {
             devices: Vec<Device>,
         }
-        let listed = stream::once(self.client.call(async |api| api.get::<Listing>(["tailnet", &self.name, "devices"], &[]).await));
-        listed.map_ok(|listing| stream::iter(listing.devices.into_iter().map(|device| Ok(self.observe(device))))).try_flatten().boxed()
+        let listed = stream::once(self.client.call(async |api| api.get::<Listing>(["tailnet", &self.name, "devices"], &ALL_FIELDS).await));
+        listed.map_ok(|listing| stream::iter(listing.devices.into_iter().map(|device| Ok(Self::observe(device))))).try_flatten().boxed()
     }
 
-    async fn read(&self, id: &str) -> Result<Option<Observation<Peer>>, ProviderError> {
-        let found = self.client.call(async |api| api.find::<Device>(["device", id]).await).await?;
-        Ok(found.map(|device| self.observe(device)))
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Peer>>, ProviderError> {
+        let Lookup::Id(id) = lookup else { return Ok(None) };
+        match self.client.call(async |api| api.get::<Device>(["device", id], &ALL_FIELDS).await).await {
+            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
+            found => found.map(Self::observe).map(Some),
+        }
     }
 
-    async fn delete(&self, peer: &Observation<Peer>) -> Result<(), ProviderError> {
-        let id = self.member(&peer.observed.network, &peer.identity.id)?;
-        self.client.call(async |api| api.delete(["device", id]).await).await
+    fn marks(&self) -> bool { false }
+
+    async fn apply(&self, found: &Observation<Peer>, enabled: &<Peer as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let body = json!({ "routes": enabled.iter().map(IpNet::trunc).collect::<BTreeSet<_>>() });
+        self.client.call(async |api| api.submit(Method::POST, ["device", &found.identity.id, "routes"], Some(&body)).await).await.map(|()| None)
     }
 
+    async fn delete(&self, found: &Observation<Peer>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.call(async |api| api.delete(["device", &found.identity.id]).await).await.map(|()| None)
+    }
+}
+
+#[async_trait]
+impl Peers for Tailnet {
     async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
         let tags = spec.groups.iter().map(|tag| format!("tag:{}", tag.strip_prefix("tag:").unwrap_or(tag))).collect::<BTreeSet<_>>();
         let device = json!({ "ephemeral": spec.ephemeral, "preauthorized": true, "reusable": false, "tags": tags });
@@ -161,21 +157,9 @@ impl Peers for Tailnet {
     }
 
     async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError> {
-        let id = self.member(&key.network, &key.id)?;
+        let id = key.within(PROVIDER, &self.name)?;
         self.client.call(async |api| api.delete(["tailnet", &self.name, "keys", id]).await).await
     }
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct Routes {
-    #[serde(rename = "advertisedRoutes")]
-    #[serde_as(deserialize_as = "DefaultOnNull")]
-    pub advertised: BTreeSet<IpNet>,
-    #[serde(rename = "enabledRoutes")]
-    #[serde_as(deserialize_as = "DefaultOnNull")]
-    pub enabled: BTreeSet<IpNet>,
 }
 
 #[derive(Deserialize)]
@@ -186,4 +170,6 @@ struct Device {
     hostname: String,
     addresses: BTreeSet<IpAddr>,
     connected_to_control: Option<bool>,
+    advertised_routes: Option<BTreeSet<IpNet>>,
+    enabled_routes: Option<BTreeSet<IpNet>>,
 }

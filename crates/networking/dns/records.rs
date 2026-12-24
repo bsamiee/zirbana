@@ -156,6 +156,8 @@ impl RecordSet {
 
     pub(crate) fn with_values(&self, values: BTreeSet<RData>) -> Self { Self { values, ..self.clone() } }
 
+    pub(crate) fn is_part_of(&self, whole: &Self) -> bool { (self.ttl, self.proxied) == (whole.ttl, whole.proxied) && self.values.is_subset(&whole.values) }
+
     #[must_use]
     pub const fn key(&self) -> &RecordKey { &self.key }
     #[must_use]

@@ -1,6 +1,8 @@
 use core::num::NonZero;
+use core::time::Duration;
 
 use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
+use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
 use aws_sdk_s3::types::{Delete, Object, ObjectIdentifier};
 use futures::{StreamExt, TryStreamExt, stream};
 use zirbana_accounts::http::pages;
@@ -40,6 +42,18 @@ impl ObjectStorage {
             Err(error) if error.as_service_error().is_some_and(HeadObjectError::is_not_found) => Ok(None),
             answer => answer.map(Some).map_err(self.read_error("read the object's metadata")),
         }
+    }
+
+    pub async fn presign_download(&self, bucket: &str, key: &str, expires: Duration) -> Result<PresignedRequest, ProviderError> {
+        const SIGN: &str = "sign the download";
+        let config = PresigningConfig::expires_in(expires).map_err(ProviderError::sdk(self.provider, SIGN))?;
+        self.s3.get_object().bucket(bucket).key(key).presigned(config).await.map_err(self.read_error(SIGN))
+    }
+
+    pub async fn presign_upload(&self, bucket: &str, key: &str, expires: Duration) -> Result<PresignedRequest, ProviderError> {
+        const SIGN: &str = "sign the upload";
+        let config = PresigningConfig::expires_in(expires).map_err(ProviderError::sdk(self.provider, SIGN))?;
+        self.s3.put_object().bucket(bucket).key(key).presigned(config).await.map_err(self.read_error(SIGN))
     }
 
     pub async fn delete_objects(&self, bucket: &str, objects: &[ObjectVersion], concurrency: NonZero<usize>) -> Vec<ProviderError> {

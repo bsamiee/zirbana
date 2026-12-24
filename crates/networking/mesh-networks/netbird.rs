@@ -6,9 +6,10 @@ use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::json;
 use serde_with::{DefaultOnNull, NoneAsEmptyString, serde_as};
-use zirbana_accounts::{Discovery, Observation, Provider, ProviderError, Scope, http};
+use uuid::Uuid;
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Scope, Supplier, http};
 
-use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, member};
+use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -28,8 +29,8 @@ impl Client {
         Ok(Self { api: http::Client::new(PROVIDER, http::client()?, endpoint)?.authorized("Token", token)?, network })
     }
 
-    fn observe(&self, Native { id, name, ip, ipv6, connected }: Native) -> Observation<Peer> {
-        let peer = Peer { network: self.network.clone(), addresses: ipv6.into_iter().chain([ip]).collect(), connected: Some(connected) };
+    fn observe(Native { id, name, ip, ipv6, connected }: Native) -> Observation<Peer> {
+        let peer = Peer { addresses: ipv6.into_iter().chain([ip]).collect(), connected: Some(connected), routes: None };
         Observation { name: Some(name), ..Observation::new(&id, &id, None, connected, peer) }
     }
 }
@@ -42,23 +43,31 @@ impl Scope for Client {
 }
 
 #[async_trait]
-impl Peers for Client {
-    fn discover(&self) -> Discovery<'_, Peer> {
+impl Supplier<Peer> for Client {
+    fn list(&self) -> Discovery<'_, Peer> {
         let listed = stream::once(self.api.get::<Vec<Native>>(["peers"], &[]));
-        listed.map_ok(|peers| stream::iter(peers.into_iter().map(|peer| Ok(self.observe(peer))))).try_flatten().boxed()
+        listed.map_ok(|peers| stream::iter(peers.into_iter().map(|peer| Ok(Self::observe(peer))))).try_flatten().boxed()
     }
 
-    async fn read(&self, id: &str) -> Result<Option<Observation<Peer>>, ProviderError> { Ok(self.api.find(["peers", id]).await?.map(|peer| self.observe(peer))) }
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Peer>>, ProviderError> {
+        let Lookup::Id(id) = lookup else { return Ok(None) };
+        Ok(self.api.find(["peers", id]).await?.map(Self::observe))
+    }
 
-    async fn delete(&self, peer: &Observation<Peer>) -> Result<(), ProviderError> { self.api.delete(["peers", member(PROVIDER, &self.network, &peer.observed.network, &peer.identity.id)?]).await }
+    fn marks(&self) -> bool { false }
 
+    async fn delete(&self, found: &Observation<Peer>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.api.delete(["peers", &found.identity.id]).await.map(|()| None) }
+}
+
+#[async_trait]
+impl Peers for Client {
     async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
         let EnrollmentKeySpec { description, groups, ephemeral, .. } = spec;
         let body = json!({ "name": description, "type": "one-off", "expires_in": spec.seconds(PROVIDER)?, "auto_groups": groups, "usage_limit": 1, "ephemeral": ephemeral });
         self.api.write::<IssuedKey>(Method::POST, ["setup-keys"], &body).await.map(|key| key.issued(&self.network))
     }
 
-    async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError> { self.api.delete(["setup-keys", member(PROVIDER, &self.network, &key.network, &key.id)?]).await }
+    async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError> { self.api.delete(["setup-keys", key.within(PROVIDER, &self.network)?]).await }
 }
 
 #[serde_as]

@@ -126,26 +126,28 @@ impl ZoneClient {
         let changes = keys
             .iter()
             .map(|key| {
-                let at_name = by_name.get(&key.name).into_iter().flatten();
+                let at_name = by_name.get(&key.name).into_iter().flatten().copied();
                 let rows = at_name.clone().filter(|row| row.observed.key == *key);
-                let observed = combined(key, rows.clone().copied())?;
                 let (prior, after) = (previous.get(key).copied(), desired.get(key).copied());
-                let known = || [prior, after].into_iter().flatten();
+                let is_ours = |row: &Observation<Record>, found: &RecordSet| {
+                    let is_marked = !capabilities.marks_records || row.is_owned_by(owner);
+                    prior.is_some_and(|set| found.is_part_of(set)) || is_marked && after.is_some_and(|set| found.is_part_of(set))
+                };
+                let is_partial = resumed && !capabilities.conditional && rows.clone().all(|row| row.observed.value.as_ref().is_some_and(|found| is_ours(row, found)));
+                let observed = combined(key, rows.clone()).or_else(|refused| {
+                    let held = rows.clone().filter(|_| is_partial).filter_map(|row| row.observed.value.as_ref());
+                    let replaced = held.clone().find(|found| !after.is_some_and(|set| found.is_part_of(set)));
+                    replaced.map(|found| Some(found.with_values(held.flat_map(|set| set.values().clone()).collect()))).ok_or(refused)
+                })?;
                 let is_tagged = rows.clone().all(|row| row.is_owned_by(owner));
-                let is_managed = observed.as_ref().is_none_or(|found| {
-                    let is_partial = !capabilities.conditional
-                        && known().any(|set| (set.ttl(), set.is_proxied()) == (found.ttl(), found.is_proxied()))
-                        && found.values().iter().all(|value| known().any(|set| set.values().contains(value)))
-                        && (!capabilities.marks_records || is_tagged || prior.is_some_and(|set| found.values().is_subset(set.values())));
-                    Some(found) == prior || Some(found) == after && (resumed || is_tagged) || resumed && is_partial
-                });
+                let is_managed = observed.as_ref().is_none_or(|found| Some(found) == prior || Some(found) == after && (resumed || is_tagged) || is_partial);
                 let is_unobstructed = at_name
                     .map(|row| &row.observed.key)
                     .filter(|other| *other != key && (other.kind == RecordType::CNAME || key.kind == RecordType::CNAME))
                     .filter(|other| !(capabilities.proxies && key.name == apex && matches!(other.kind, RecordType::NS | RecordType::SOA)))
                     .all(|other| previous.contains_key(other) && !desired.contains_key(other));
-                let is_ours = rows.clone().all(|row| row.owner.is_none() || row.is_owned_by(owner));
-                (is_managed && is_ours && (after.is_none() || is_unobstructed)).then(|| RecordChange::between(observed, after.cloned())).ok_or_else(|| foreign(key))
+                let is_unowned = rows.clone().all(|row| row.owner.is_none() || row.is_owned_by(owner));
+                (is_managed && is_unowned && (after.is_none() || is_unobstructed)).then(|| RecordChange::between(observed, after.cloned())).ok_or_else(|| foreign(key))
             })
             .filter_map(Result::transpose)
             .collect::<Result<_, _>>()?;
@@ -248,9 +250,7 @@ pub(crate) fn batched<T>(changes: impl IntoIterator<Item = (Name, T)>, fits: imp
 #[cfg(any(feature = "cloudflare", feature = "digitalocean"))]
 pub(crate) fn row_changes<'plan>(changes: &'plan [RecordChange], held: &'plan [Observation<Record>]) -> (Vec<&'plan Observation<Record>>, Vec<(&'plan RecordSet, &'plan RData)>) {
     let desired = changes.iter().map(|change| (change.key(), change.desired())).collect::<BTreeMap<_, _>>();
-    let is_kept = |row: &Observation<Record>, want: Option<&RecordSet>| {
-        want.zip(row.observed.value.as_ref()).is_some_and(|(want, found)| (want.ttl(), want.is_proxied()) == (found.ttl(), found.is_proxied()) && found.values().is_subset(want.values()))
-    };
+    let is_kept = |row: &Observation<Record>, want: Option<&RecordSet>| want.zip(row.observed.value.as_ref()).is_some_and(|(want, found)| found.is_part_of(want));
     let (kept, removed): (Vec<_>, Vec<_>) = held.iter().filter_map(|row| desired.get(&row.observed.key).map(|want| (row, *want))).partition(|(row, want)| is_kept(row, *want));
     let retained = kept.iter().filter_map(|(row, _)| row.observed.value.as_ref()).flat_map(|set| set.values().iter().map(move |data| (set.key(), data))).collect::<BTreeSet<_>>();
     let added = desired.values().flatten().flat_map(|set| set.values().iter().map(move |data| (*set, data))).filter(|(set, data)| !retained.contains(&(set.key(), *data)));

@@ -1,16 +1,18 @@
+use async_trait::async_trait;
 use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockRetentionMode};
 use futures::{StreamExt, TryStreamExt, stream};
-use reqwest::{Method, RequestBuilder};
+use reqwest::Method;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts::http::pages;
-use zirbana_accounts::{Discovery, Location, Observation, Provider, ProviderError, Refusal};
+use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier};
 
 use super::access::Access;
-use super::retention::enabled;
-use super::{Bucket, BucketChange, CONCURRENT_READS};
+use super::retention::{default_retention, enabled};
+use super::{Bucket, BucketChange, BucketSpec, CONCURRENT_READS, is_made};
 use crate::client::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -26,9 +28,10 @@ const PAGE: usize = 1_000;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub(crate) struct Account {
+pub struct Buckets {
+    pub storage: ObjectStorage,
     pub client: Client,
-    pub id: String,
+    pub account: String,
 }
 
 #[derive(Deserialize)]
@@ -68,70 +71,95 @@ impl Locks {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Account {
-    pub(super) fn list<'store>(&'store self, storage: &'store ObjectStorage) -> Discovery<'store, Bucket> {
-        #[derive(Deserialize)]
-        struct Listing {
-            buckets: Vec<Native>,
-        }
-        let listed = pages(PROVIDER, None::<String>, async |last| {
-            let query = [("per_page", Some(PAGE.to_string())), ("start_after", last)].into_iter().filter_map(|(field, value)| Some((field, value?))).collect::<Vec<_>>();
-            let Listing { buckets } = self.client.read(self.request(Method::GET, &[])?.query(&query)).await?;
-            let next = buckets.last().filter(|_| buckets.len() == PAGE).map(|native| Some(native.name.clone()));
-            Ok((buckets, Ok(next)))
-        });
-        listed.map_ok(|buckets| stream::iter(buckets).map(|native| self.observe(storage, native)).buffered(CONCURRENT_READS)).try_flatten().boxed()
-    }
-
-    pub(super) async fn find(&self, storage: &ObjectStorage, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> {
-        match self.read::<Native>(&[name]).await? {
-            Some(native) => self.observe(storage, native).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    pub(super) async fn create(&self, name: &str) -> Result<(), ProviderError> { self.client.write::<IgnoredAny>(self.request(Method::POST, &[])?.json(&json!({ "name": name }))).await.map(drop) }
-
-    pub(super) async fn delete(&self, found: &Observation<Bucket>) -> Result<(), ProviderError> { self.client.delete(["accounts", &self.id, "r2", "buckets", &found.identity.id]).await }
-
-    pub(super) async fn change(&self, storage: &ObjectStorage, name: &str, change: &BucketChange) -> Result<(), ProviderError> {
-        match change {
-            BucketChange::SetPublic(is_public) => self.write(&[name, "domains", "managed"], &json!({ "enabled": is_public })).await,
-            BucketChange::PutObjectLock { retention_days } => {
-                let held = self.read::<Locks>(&[name, "lock"]).await?.unwrap_or_default();
-                let stated = retention_days.map(|days| LockRule {
-                    id: RULE.to_owned(),
-                    enabled: true,
-                    prefix: Some(String::new()),
-                    condition: json!({ "type": "Age", "maxAgeSeconds": u64::from(days) * DAY }),
-                });
-                self.write(&[name, "lock"], &Locks { rules: held.rules.into_iter().filter(|rule| rule.id != RULE).chain(stated).collect() }).await
-            }
-            BucketChange::RetainVersions { .. } => Ok(()),
-            BucketChange::ChangeLifecycle(rules) => storage.change_lifecycle(name, rules).await,
-            BucketChange::PutPublicAccessBlock(_) | BucketChange::ChangePolicy(_) | BucketChange::PutVersioning(_) => Err(PROVIDER.refuse(name, Refusal::Unsupported("R2 has no such setting"))),
-        }
-    }
-
-    async fn observe(&self, storage: &ObjectStorage, Native { name, creation_date, location }: Native) -> Result<Observation<Bucket>, ProviderError> {
+impl Buckets {
+    async fn observe(&self, Native { name, creation_date, location }: Native) -> Result<Observation<Bucket>, ProviderError> {
         let access = async { self.read::<ManagedDomain>(&[&name, "domains", "managed"]).await.map(|managed| Access::Switch(managed.is_some_and(|managed| managed.enabled))) };
         let rules = async { self.read::<Locks>(&[&name, "lock"]).await.map(|locks| locks.and_then(|held| held.configuration())) };
-        let (access, object_lock, lifecycle) = futures::join!(access, rules, storage.lifecycle(&name));
-        let days = object_lock.as_ref().ok().and_then(|lock| super::default_retention(lock.as_ref())?.days()).and_then(|days| u32::try_from(days).ok());
+        let (access, object_lock, lifecycle) = futures::join!(access, rules, self.storage.lifecycle(&name));
+        let days = object_lock.as_ref().ok().and_then(|lock| default_retention(lock.as_ref())?.days()).and_then(|days| u32::try_from(days).ok());
         let versioning = Err(PROVIDER.refuse(&name, Refusal::Unsupported("R2 keeps one version of each object")));
         let observed = Bucket { access, versioning, lifecycle, object_lock, retained_days: Ok(days), .. };
         let location = Location { region: location.map(|location| location.to_ascii_lowercase()), zone: None };
         Ok(Observation { name: Some(name.clone()), location, ..Observation::new(&name, creation_date, None, true, observed) })
     }
 
-    fn request(&self, method: Method, path: &[&str]) -> Result<RequestBuilder, ProviderError> {
-        self.client.request(method, ["accounts", &self.id, "r2", "buckets"].into_iter().chain(path.iter().copied()))
+    async fn write(&self, name: &str, change: &BucketChange) -> Result<(), ProviderError> {
+        match change {
+            BucketChange::SetPublic(is_public) => self.put(&[name, "domains", "managed"], &json!({ "enabled": is_public })).await,
+            BucketChange::PutObjectLock { retention_days } => {
+                let held = self.read::<Locks>(&[name, "lock"]).await?.unwrap_or_default();
+                let condition = |days: u32| json!({ "type": "Age", "maxAgeSeconds": u64::from(days) * DAY });
+                let stated = retention_days.map(|days| LockRule { id: RULE.to_owned(), enabled: true, prefix: Some(String::new()), condition: condition(days) });
+                self.put(&[name, "lock"], &Locks { rules: held.rules.into_iter().filter(|rule| rule.id != RULE).chain(stated).collect() }).await
+            }
+            BucketChange::RetainVersions { .. } => Ok(()),
+            BucketChange::PutLifecycle(stated) => self.storage.put_lifecycle(name, stated.as_ref()).await,
+            BucketChange::PutPublicAccessBlock(_) | BucketChange::PutPolicy(_) | BucketChange::PutVersioning(_) => Err(PROVIDER.refuse(name, Refusal::Unsupported("R2 has no such setting"))),
+        }
     }
 
-    async fn read<T>(&self, path: &[&str]) -> Result<Option<T>, ProviderError>
+    fn path<'name>(&'name self, names: &[&'name str]) -> impl Iterator<Item = &'name str> { ["accounts", &self.account, "r2", "buckets"].into_iter().chain(names.to_vec()) }
+
+    async fn read<T>(&self, names: &[&str]) -> Result<Option<T>, ProviderError>
     where T: DeserializeOwned {
-        self.client.find(["accounts", &self.id, "r2", "buckets"].into_iter().chain(path.iter().copied())).await
+        self.client.find(self.path(names)).await
     }
 
-    async fn write(&self, path: &[&str], body: &(impl Serialize + Sync)) -> Result<(), ProviderError> { self.client.write::<IgnoredAny>(self.request(Method::PUT, path)?.json(body)).await.map(drop) }
+    async fn put(&self, names: &[&str], body: &(impl Serialize + Sync)) -> Result<(), ProviderError> {
+        self.client.write::<IgnoredAny>(self.client.request(Method::PUT, self.path(names))?.json(body)).await.map(drop)
+    }
+}
+
+#[async_trait]
+impl Scope for Buckets {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    fn location(&self) -> &Location { self.storage.location() }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
+}
+
+#[async_trait]
+impl Supplier<Bucket> for Buckets {
+    fn list(&self) -> Discovery<'_, Bucket> {
+        #[derive(Deserialize)]
+        struct Listing {
+            buckets: Vec<Native>,
+        }
+        let listed = pages(PROVIDER, None::<String>, async |last| {
+            let query = [("per_page", Some(PAGE.to_string())), ("start_after", last)].into_iter().filter_map(|(field, value)| Some((field, value?))).collect::<Vec<_>>();
+            let Listing { buckets } = self.client.read(self.client.request(Method::GET, self.path(&[]))?.query(&query)).await?;
+            let next = buckets.last().filter(|_| buckets.len() == PAGE).map(|native| Some(native.name.clone()));
+            Ok((buckets, Ok(next)))
+        });
+        listed.map_ok(|buckets| stream::iter(buckets).map(|native| self.observe(native)).buffered(CONCURRENT_READS)).try_flatten().boxed()
+    }
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Bucket>>, ProviderError> {
+        let Lookup::Id(name) = lookup else { return Ok(None) };
+        match self.read::<Native>(&[name]).await? {
+            Some(native) => self.observe(native).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn recover(&self, (name, _): &(&str, BucketSpec), _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
+
+    async fn create(&self, (name, _): (&str, BucketSpec), owner: Uuid) -> Result<Submission, ProviderError> {
+        if !is_made(self, name, owner).await? {
+            self.client.write::<IgnoredAny>(self.client.request(Method::POST, self.path(&[]))?.json(&json!({ "name": name }))).await?;
+        }
+        Ok(Submission::new(name, None))
+    }
+
+    fn marks(&self) -> bool { false }
+
+    async fn apply(&self, found: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        for change in found.observed.required(&found.identity.id, *spec, PROVIDER)? {
+            self.write(&found.identity.id, &change).await?;
+        }
+        Ok(None)
+    }
+
+    async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(self.path(&[&found.identity.id])).await.map(|()| None) }
 }

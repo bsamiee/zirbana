@@ -3,7 +3,7 @@ use core::{fmt, iter};
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use aws_sdk_s3::operation::create_bucket::CreateBucketError;
+use aws_sdk_s3::config::Builder;
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
 use aws_sdk_s3::types::{
     self, BucketLocationConstraint, BucketVersioningStatus, CreateBucketConfiguration, DefaultRetention, ObjectLockConfiguration, ObjectLockRetentionMode, ObjectOwnership,
@@ -12,24 +12,25 @@ use aws_sdk_s3::types::{
 use futures::{StreamExt, TryStreamExt, stream};
 use http::StatusCode;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use validated::Validated;
-use zirbana_accounts::{Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier};
+use zirbana_accounts::aws_sdk::ThrottledAlone;
+use zirbana_accounts::{Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Standing, Submission, Supplier};
 
-use self::access::{Access, PolicyChange, opened, public_read_change};
-use self::lifecycle::{RuleChange, expiration_change, expiration_days};
-use self::retention::{RETAINED_DAYS, default_retention, is_enabled, needs_retention};
-use crate::client::{Management, ObjectStorage, has_code, is_unsupported};
+use self::access::{Access, opened, public_read_change};
+use self::lifecycle::{expiration_change, expiration_days};
+use self::retention::{RETAINED_DAYS, default_retention, is_enabled, needs_retention, retained_days};
+use crate::client::{ObjectStorage, has_code, is_unsupported};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod access;
-pub(crate) mod backblaze;
-pub(crate) mod cloudflare;
-pub mod lifecycle;
+pub mod backblaze;
+pub mod cloudflare;
+mod lifecycle;
 mod retention;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -56,12 +57,12 @@ impl BucketSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BucketChange {
     PutPublicAccessBlock(PublicAccessBlockConfiguration),
-    ChangePolicy(PolicyChange),
+    PutPolicy(Option<Value>),
     SetPublic(bool),
     PutVersioning(BucketVersioningStatus),
     PutObjectLock { retention_days: Option<u32> },
     RetainVersions { days: u32 },
-    ChangeLifecycle(RuleChange),
+    PutLifecycle(Option<GetBucketLifecycleConfigurationOutput>),
 }
 
 #[derive(Debug, Default)]
@@ -96,7 +97,7 @@ impl Bucket {
             None => Ok(Vec::new()),
             Some(Access::Switch(is_public)) => Ok((*is_public != stated.public).then_some(BucketChange::SetPublic(stated.public)).into_iter().collect()),
             Some(Access::Policy(policy)) => {
-                let policy = public_read_change(policy.as_ref(), name, spec.map(|wanted| wanted.public), provider)?.map(BucketChange::ChangePolicy);
+                let policy = public_read_change(policy.as_ref(), name, spec.map(|wanted| wanted.public), provider)?;
                 let block = self.public_access_block.as_ref().ok().and_then(Option::as_ref).filter(|_| stated.public);
                 Ok(opened(block).map(BucketChange::PutPublicAccessBlock).into_iter().chain(policy).collect())
             }
@@ -123,9 +124,13 @@ impl Bucket {
             let expiry = held.map(|held| expiration_change(held.as_ref(), stated.expiration_days, noncurrent_days, provider)).transpose()?.flatten();
             let retained = changes_default.then_some(BucketChange::PutObjectLock { retention_days: retention });
             let changes = iter::chain(versioning.map(BucketChange::PutVersioning), retained).chain(sweep.map(|days| BucketChange::RetainVersions { days }));
-            Ok(changes.chain(expiry.map(BucketChange::ChangeLifecycle)).collect::<Vec<_>>())
+            Ok(changes.chain(expiry).collect::<Vec<_>>())
         };
         Validated::from(access()).map2(Validated::from(settings()), |access, settings| [access, settings].concat()).ok()
+    }
+
+    fn required(&self, name: &str, spec: BucketSpec, provider: Provider) -> Result<Vec<BucketChange>, ProviderError> {
+        self.changes(name, Some(spec), provider).map_err(|refused| refused.into_nonempty_iter().next().0)
     }
 
     #[must_use]
@@ -203,10 +208,7 @@ impl ObjectStorage {
         let locks = futures::future::join4(self.versioning(name), self.encryption(name), self.object_lock(name), self.tags(name));
         let ((policy, public_access_block, lifecycle), (versioning, encryption, object_lock, tags)) = Box::pin(futures::future::join(settings, locks)).await;
         let owner = tags.as_ref().ok().and_then(|tags| Owner::among(tags.iter().map(|tag| (tag.key(), tag.value()))));
-        let retained_days = tags.and_then(|tags| {
-            let marked = tags.iter().find(|tag| tag.key() == RETAINED_DAYS).map(|tag| tag.value().parse());
-            marked.transpose().map_err(ProviderError::sdk(self.provider, "read the retention recorded in the bucket's tags"))
-        });
+        let retained_days = tags.and_then(|tags| retained_days(self.provider, tags.iter().map(|tag| (tag.key(), tag.value()))));
         let observed = Bucket { access: policy.map(Access::Policy), public_access_block, versioning, lifecycle, object_lock, retained_days, encryption };
         let location = Location { region: head.bucket_region.or_else(|| self.location.region.clone()), zone: None };
         Ok(Some(Observation { name: Some(name.to_owned()), location, ..Observation::new(name, name, owner, true, observed) }))
@@ -214,17 +216,12 @@ impl ObjectStorage {
 
     pub async fn change_bucket(&self, name: &str, change: &BucketChange) -> Result<(), ProviderError> {
         const VERSIONING: &str = "write the bucket's versioning";
-        match &self.management {
-            Management::Cloudflare(account) => return account.change(self, name, change).await,
-            Management::Backblaze(session) => return session.change(self, name, change).await,
-            Management::S3 => {}
-        }
         match change {
             BucketChange::PutPublicAccessBlock(block) => {
                 let request = self.s3.put_public_access_block().bucket(name).public_access_block_configuration(block.clone());
                 request.send().await.map(drop).map_err(self.write_error("open the bucket to a public policy"))
             }
-            BucketChange::ChangePolicy(change) => self.change_policy(name, change).await,
+            BucketChange::PutPolicy(policy) => self.put_policy(name, policy.as_ref()).await,
             BucketChange::SetPublic(_) => Err(self.provider.refuse(name, Refusal::Unsupported("its policy decides who reads it"))),
             BucketChange::PutVersioning(status) => {
                 let request = self.s3.put_bucket_versioning().bucket(name).versioning_configuration(VersioningConfiguration::builder().status(status.clone()).build());
@@ -238,14 +235,7 @@ impl ObjectStorage {
                 self.retain_versions(name, *days).await?;
                 self.tag(name, RETAINED_DAYS, Some(days.to_string())).await
             }
-            BucketChange::ChangeLifecycle(change) => self.change_lifecycle(name, change).await,
-        }
-    }
-
-    async fn is_held(&self, name: &str, owner: Uuid) -> Result<bool, ProviderError> {
-        match self.find(Lookup::Id(name)).await? {
-            Some(found) if !found.is_owned_by(owner) => Err(self.provider.refuse(name, Refusal::State("the account already has a bucket with the name"))),
-            found => Ok(found.is_some()),
+            BucketChange::PutLifecycle(stated) => self.put_lifecycle(name, stated.as_ref()).await,
         }
     }
 
@@ -265,9 +255,11 @@ impl ObjectStorage {
         pages.try_collect().await.map_err(self.read_error("list the buckets of the account"))
     }
 
-    fn identified(&self, found: Observation<Bucket>, native: &types::Bucket) -> Observation<Bucket> {
+    async fn identified(&self, native: types::Bucket) -> Result<Option<Observation<Bucket>>, ProviderError> {
+        let region = Location { region: native.bucket_region.clone(), zone: None };
+        let found = self.at(&region).bucket(native.name().unwrap_or_default()).await?;
         let created = native.creation_date().filter(|_| self.provider != Provider::Aws).map(ToString::to_string);
-        Observation { identity: Identity { immutable: created.unwrap_or(found.identity.immutable), ..found.identity }, ..found }
+        Ok(found.map(|found| Observation { identity: Identity { immutable: created.unwrap_or(found.identity.immutable), ..found.identity }, ..found }))
     }
 }
 
@@ -278,11 +270,6 @@ impl Scope for ObjectStorage {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> {
-        match &self.management {
-            Management::Cloudflare(account) => return Ok(Some(account.id.clone())),
-            Management::Backblaze(session) => return Ok(Some(session.account.clone())),
-            Management::S3 => {}
-        }
         let answer = self.s3.list_buckets().max_buckets(1).send().await.map_err(self.read_error("identify the account"))?;
         Ok(answer.owner.and_then(|owner| owner.id))
     }
@@ -291,88 +278,65 @@ impl Scope for ObjectStorage {
 #[async_trait]
 impl Supplier<Bucket> for ObjectStorage {
     fn list(&self) -> Discovery<'_, Bucket> {
-        match &self.management {
-            Management::Cloudflare(account) => return account.list(self),
-            Management::Backblaze(session) => return session.list(self),
-            Management::S3 => {}
-        }
-        let read = async |native: types::Bucket| {
-            let region = Location { region: native.bucket_region.clone(), zone: None };
-            let found = self.at(&region).bucket(native.name().unwrap_or_default()).await?;
-            Ok(found.map(|found| self.identified(found, &native)))
-        };
-        let buckets = stream::once(self.listed(None)).map_ok(move |buckets| stream::iter(buckets).map(read).buffered(CONCURRENT_READS));
+        let buckets = stream::once(self.listed(None)).map_ok(|buckets| stream::iter(buckets).map(|native| self.identified(native)).buffered(CONCURRENT_READS));
         buckets.try_flatten().try_filter_map(async |found| Ok(found)).boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Bucket>>, ProviderError> {
-        let Lookup::Id(name) = lookup else { return lookup.select(self.provider, self.list()).await };
-        match (&self.management, self.provider) {
-            (Management::Cloudflare(account), _) => account.find(self, name).await,
-            (Management::Backblaze(session), _) => session.find(self, name).await,
-            (Management::S3, Provider::Aws) => self.bucket(name).await,
-            (Management::S3, _) => {
-                let Some(found) = self.bucket(name).await? else { return Ok(None) };
-                let native = self.listed(Some(name)).await?.into_iter().find(|native| native.name() == Some(name));
-                Ok(native.map(|native| self.identified(found, &native)))
-            }
+        match (lookup, self.provider) {
+            (Lookup::Owner(_), _) => lookup.select(self.provider, self.list()).await,
+            (Lookup::Id(name), Provider::Aws) => self.bucket(name).await,
+            (Lookup::Id(name), _) => match self.listed(Some(name)).await?.into_iter().find(|native| native.name() == Some(name)) {
+                Some(native) => self.identified(native).await,
+                None => Ok(None),
+            },
         }
     }
 
-    fn replay(&self) -> Replay { Replay::Name }
+    async fn recover(&self, (name, _): &(&str, BucketSpec), _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
 
     async fn create(&self, (name, spec): (&str, BucketSpec), owner: Uuid) -> Result<Submission, ProviderError> {
         const CREATE: &str = "create the bucket";
-        match &self.management {
-            _ if self.is_held(name, owner).await? => return Ok(Submission::new(name, None)),
-            Management::Cloudflare(account) => return account.create(name).await.map(|()| Submission::new(name, None)),
-            Management::Backblaze(session) => return session.create(name, spec, owner).await.map(|()| Submission::new(name, None)),
-            Management::S3 => {}
+        if is_made(self, name, owner).await? {
+            return Ok(Submission::new(name, None));
         }
         let is_marked = self.marks();
         let mark = is_marked.then(|| Tag::builder().key(Owner::KEY).value(owner.to_string()).build()).transpose().map_err(ProviderError::sdk(self.provider, CREATE))?;
         let region = self.s3.config().region().map(AsRef::as_ref).filter(|region| !matches!(*region, "auto" | "us-east-1"));
         let configuration = CreateBucketConfiguration::builder().set_location_constraint(region.map(BucketLocationConstraint::from)).set_tags(mark.map(|mark| vec![mark])).build();
         let request = self.s3.create_bucket().bucket(name).create_bucket_configuration(configuration).set_object_lock_enabled_for_bucket(spec.append_only.then_some(true));
-        match request.set_object_ownership(is_marked.then_some(ObjectOwnership::BucketOwnerEnforced)).send().await {
-            Err(conflict) if conflict.as_service_error().is_some_and(CreateBucketError::is_bucket_already_owned_by_you) =>
-                self.is_held(name, owner).await?.then(|| Submission::new(name, None)).ok_or_else(|| self.write_error(CREATE)(conflict)),
-            Err(conflict) if conflict.as_service_error().is_some_and(CreateBucketError::is_bucket_already_exists) => Err(self.read_error(CREATE)(conflict)),
-            answer => answer.map(|_| Submission::new(name, None)).map_err(self.write_error(CREATE)),
-        }
+        let once = request.set_object_ownership(is_marked.then_some(ObjectOwnership::BucketOwnerEnforced)).customize().config_override(Builder::new().retry_classifier(ThrottledAlone));
+        once.send().await.map(|_| Submission::new(name, None)).map_err(self.write_error(CREATE))
     }
 
-    fn marks(&self) -> bool { matches!(self.provider, Provider::Aws | Provider::Backblaze) }
+    fn marks(&self) -> bool { self.provider == Provider::Aws }
 
     async fn mark(&self, found: &Observation<Bucket>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match &self.management {
-            Management::Backblaze(session) => session.record(&found.identity.id, Owner::KEY, Some(owner.to_string()), json!({})).await,
-            Management::S3 | Management::Cloudflare(_) => self.at(&found.location).tag(&found.identity.id, Owner::KEY, Some(owner.to_string())).await,
-        }
-        .map(|()| None)
+        self.at(&found.location).tag(&found.identity.id, Owner::KEY, Some(owner.to_string())).await.map(|()| None)
     }
 
-    async fn apply(&self, found: &Observation<Bucket>, change: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(&self, found: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let storage = self.at(&found.location);
-        let steps = found.observed.changes(&found.identity.id, Some(*change), self.provider);
-        for step in steps.map_err(|errors| errors.into_iter().next().unwrap_or_else(|| self.provider.refuse(&found.identity.id, "its settings conflict")))? {
-            storage.change_bucket(&found.identity.id, &step).await?;
+        for change in found.observed.required(&found.identity.id, *spec, self.provider)? {
+            storage.change_bucket(&found.identity.id, &change).await?;
         }
         Ok(None)
     }
 
     async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         const DELETE: &str = "delete the bucket";
-        match &self.management {
-            Management::Cloudflare(account) => return account.delete(found).await.map(|()| None),
-            Management::Backblaze(session) => return session.delete(found).await.map(|()| None),
-            Management::S3 => {}
-        }
         match self.at(&found.location).s3.delete_bucket().bucket(&found.identity.id).send().await {
             Err(error) if has_code(&error, "NoSuchBucket") => Ok(None),
             Err(error) if has_code(&error, "BucketNotEmpty") => Err(self.read_error(DELETE)(error)),
             answer => answer.map(|_| None).map_err(self.write_error(DELETE)),
         }
+    }
+}
+
+async fn is_made(supplier: &dyn Supplier<Bucket>, name: &str, owner: Uuid) -> Result<bool, ProviderError> {
+    match supplier.find(Lookup::Id(name)).await? {
+        Some(found) if !found.is_owned_by(owner) => Err(supplier.provider().refuse(name, Refusal::State("the account already has a bucket with the name"))),
+        found => Ok(found.is_some()),
     }
 }
 

@@ -2,13 +2,11 @@ use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
-use aws_sdk_s3::types::{
-    AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration,
-    TransitionDefaultMinimumObjectSize,
-};
+use aws_sdk_s3::types::{AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration};
 use itertools::Itertools;
 use zirbana_accounts::{Provider, ProviderError};
 
+use super::BucketChange;
 use crate::client::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -19,14 +17,6 @@ const ABANDONED_UPLOAD_DAYS: i32 = 7;
 
 const WRITE: &str = "write the bucket's lifecycle rules";
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum RuleChange {
-    Put { rules: BucketLifecycleConfiguration, minimum: Option<TransitionDefaultMinimumObjectSize> },
-    Delete,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ObjectStorage {
@@ -34,14 +24,13 @@ impl ObjectStorage {
         self.setting(self.s3.get_bucket_lifecycle_configuration().bucket(bucket).send().await, "NoSuchLifecycleConfiguration", "read the bucket's lifecycle rules")
     }
 
-    pub(super) async fn change_lifecycle(&self, bucket: &str, change: &RuleChange) -> Result<(), ProviderError> {
-        match change {
-            RuleChange::Delete => self.s3.delete_bucket_lifecycle().bucket(bucket).send().await.map(drop).map_err(self.write_error("delete the bucket's lifecycle rules")),
-            RuleChange::Put { rules, minimum } => {
-                let request = self.s3.put_bucket_lifecycle_configuration().bucket(bucket).lifecycle_configuration(rules.clone());
-                request.set_transition_default_minimum_object_size(minimum.clone()).send().await.map(drop).map_err(self.write_error(WRITE))
-            }
-        }
+    pub(super) async fn put_lifecycle(&self, bucket: &str, stated: Option<&GetBucketLifecycleConfigurationOutput>) -> Result<(), ProviderError> {
+        let Some(stated) = stated else {
+            return self.s3.delete_bucket_lifecycle().bucket(bucket).send().await.map(drop).map_err(self.write_error("delete the bucket's lifecycle rules"));
+        };
+        let rules = BucketLifecycleConfiguration::builder().set_rules(stated.rules.clone()).build().map_err(ProviderError::sdk(self.provider, WRITE))?;
+        let request = self.s3.put_bucket_lifecycle_configuration().bucket(bucket).lifecycle_configuration(rules);
+        request.set_transition_default_minimum_object_size(stated.transition_default_minimum_object_size.clone()).send().await.map(drop).map_err(self.write_error(WRITE))
     }
 }
 
@@ -50,7 +39,7 @@ pub(super) fn expiration_change(
     current_days: Option<NonZero<u32>>,
     noncurrent_days: Option<NonZero<u32>>,
     provider: Provider,
-) -> Result<Option<RuleChange>, ProviderError> {
+) -> Result<Option<BucketChange>, ProviderError> {
     let count = |days: NonZero<u32>| i32::try_from(days.get()).map_err(ProviderError::sdk(provider, WRITE));
     let expiration = current_days.map(count).transpose()?.map(|days| LifecycleExpiration::builder().days(days).build());
     let replaced = noncurrent_days.map(count).transpose()?.map(|days| NoncurrentVersionExpiration::builder().noncurrent_days(days).build());
@@ -72,11 +61,9 @@ pub(super) fn expiration_change(
         return Ok(None);
     }
     let rules = observed.iter().filter(|rule| !is_owned(rule)).cloned().chain(wanted).collect::<Vec<_>>();
-    if rules.is_empty() {
-        return Ok(Some(RuleChange::Delete));
-    }
-    let rules = BucketLifecycleConfiguration::builder().set_rules(Some(rules)).build().map_err(ProviderError::sdk(provider, WRITE))?;
-    Ok(Some(RuleChange::Put { rules, minimum: current.and_then(|configuration| configuration.transition_default_minimum_object_size.clone()) }))
+    let minimum = current.and_then(|held| held.transition_default_minimum_object_size.clone());
+    let stated = (!rules.is_empty()).then(|| GetBucketLifecycleConfigurationOutput::builder().set_rules(Some(rules)).set_transition_default_minimum_object_size(minimum).build());
+    Ok(Some(BucketChange::PutLifecycle(stated)))
 }
 
 fn is_same(actual: &LifecycleRule, expected: &LifecycleRule) -> bool {

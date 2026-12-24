@@ -20,8 +20,8 @@ use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::ObjectLockRetentionMode::{Compliance, Governance};
 use aws_sdk_s3::types::builders::DefaultRetentionBuilder;
 use aws_sdk_s3::types::{
-    BucketLifecycleConfiguration, BucketVersioningStatus, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, ObjectLockConfiguration, ObjectLockEnabled,
-    ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, Tag, Tagging, TransitionDefaultMinimumObjectSize,
+    BucketVersioningStatus, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention,
+    ObjectLockRetentionMode, ObjectLockRule, Tag, Tagging, TransitionDefaultMinimumObjectSize,
 };
 use aws_types::SdkConfig;
 use aws_types::sdk_config::TimeSource;
@@ -35,8 +35,7 @@ use tiny_http::{Method, Response};
 use url::form_urlencoded;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_object_storage::AccessKey;
-use zirbana_object_storage::buckets::access::{Access, PolicyChange};
-use zirbana_object_storage::buckets::lifecycle::RuleChange;
+use zirbana_object_storage::buckets::access::Access;
 use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec};
 use zirbana_object_storage::seaweedfs::{Identity, Server, Tenant, TenantChange, TenantOutcome};
 
@@ -399,9 +398,9 @@ fn locked_buckets_keep_every_version_while_their_objects_live(
         .chain(retention_days.map(|duration| BucketChange::RetainVersions { days: duration }))
         .map(change)
         .collect::<Vec<_>>();
-    let (lifecycle, lock): (Vec<_>, Vec<_>) = changes.into_iter().partition(|step| matches!(step, TenantChange::ChangeBucket { change: BucketChange::ChangeLifecycle(_), .. }));
+    let (lifecycle, lock): (Vec<_>, Vec<_>) = changes.into_iter().partition(|step| matches!(step, TenantChange::ChangeBucket { change: BucketChange::PutLifecycle(_), .. }));
     assert_eq!(lock, expected);
-    assert_matches!(&*lifecycle, [TenantChange::ChangeBucket { change: BucketChange::ChangeLifecycle(RuleChange::Put { rules, .. }), .. }] if rules.rules().iter().all(|rule| {
+    assert_matches!(&*lifecycle, [TenantChange::ChangeBucket { change: BucketChange::PutLifecycle(Some(stated)), .. }] if stated.rules().iter().all(|rule| {
         rule.noncurrent_version_expiration().is_some() && rule.expiration().and_then(LifecycleExpiration::days) == days.map(u32::cast_signed)
     }));
     Ok(())
@@ -499,8 +498,8 @@ fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configurati
     let expected = [
         key_status(CURRENT, StatusType::Inactive),
         key_status(OLD, StatusType::Inactive),
-        change(BucketChange::ChangePolicy(PolicyChange::Put(json!({ "Version": "2012-10-17", "Statement": [private] })))),
-        change(BucketChange::ChangeLifecycle(RuleChange::Put { rules: BucketLifecycleConfiguration::builder().rules(native_rule.clone()).build()?, minimum: Some(minimum.clone()) })),
+        change(BucketChange::PutPolicy(Some(json!({ "Version": "2012-10-17", "Statement": [private] })))),
+        change(BucketChange::PutLifecycle(Some(GetBucketLifecycleConfigurationOutput::builder().rules(native_rule.clone()).transition_default_minimum_object_size(minimum.clone()).build()))),
     ];
     let observed = Tenant { bucket: Some(bucket), user: Some(user) };
     assert_matches!(observed.plan(BUCKET, None), Ok(got) if got == expected, "{expected:?}");

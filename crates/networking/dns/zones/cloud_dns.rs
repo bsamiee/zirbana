@@ -54,8 +54,9 @@ impl Supplier<Zone> for Project {
     async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         unused(self, found).await?;
         let request = self.client.open(ManagedZones::builder()).await?.delete().set_project(&self.id).set_managed_zone(&found.identity.id);
-        request.send().await.map(|()| None).map_err(write_error("delete the Cloud DNS zone"))
+        optional(request.send().await, "delete the Cloud DNS zone").map(|_| None).map_err(ProviderError::mutation)
     }
+
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let (zone, id) = operation.receipt::<(String, String)>(PROVIDER)?;
         let answer = self.client.open(Changes::builder()).await?.get().set_project(&self.id).set_managed_zone(zone).set_change_id(&id).send().await;
