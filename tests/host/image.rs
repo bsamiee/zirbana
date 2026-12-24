@@ -7,6 +7,7 @@ use tokio::process::Command;
 
 pub(crate) mod bases;
 mod build;
+mod registry;
 mod snapshot;
 
 fn git_command(folder: &Path) -> Command {

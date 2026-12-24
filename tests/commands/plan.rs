@@ -304,9 +304,9 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
     );
     let report: Value = zirbana::decoding::read(&output.stdout).map_err(io::Error::other)?;
     assert_eq!(
-        (report.pointer("/basis"), report.pointer("/sourceTree"), report.pointer("/backup/store/cloudflare.r2/bucket")),
-        (Some(&Value::Null), None, Some(&Value::from("recovery-copies"))),
-        "unreadable state supplies neither a revision nor a source tree, and the report retains the separate backup destination",
+        (report.pointer("/basis"), report.pointer("/backup/store/cloudflare.r2/bucket")),
+        (Some(&Value::Null), Some(&Value::from("recovery-copies"))),
+        "unreadable state supplies no revision, and the report retains the separate backup destination",
     );
     let diagnostics = |key: &str| serde_path_to_error::deserialize::<_, Vec<String>>(report.get(key).ok_or_else(|| io::Error::other(format!("the plan omitted {key}")))?).map_err(io::Error::other);
     let mut missing = diagnostics("missing")?;

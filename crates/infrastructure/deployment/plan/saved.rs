@@ -1,9 +1,11 @@
+use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
 use futures::TryStreamExt;
 use hmac_sha256::Hash;
+use oci_spec::image::Digest;
 use serde::{Deserialize, Serialize};
 use tokio_util::io::ReaderStream;
 use zirbana::app::source::Source;
@@ -62,24 +64,34 @@ struct Service {
     created: Option<jiff::Timestamp>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Application {
-    image: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture: Option<Digest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
     connections: BTreeMap<String, Name>,
     dependencies: BTreeMap<String, ProcessReference>,
     processes: BTreeMap<Name, BTreeMap<Name, NonZero<usize>>>,
+}
+
+impl Application {
+    fn accepts(&self, current: &Self) -> bool {
+        self.capture == current.capture
+            && self.image.as_ref().is_none_or(|image| current.image.as_ref() == Some(image))
+            && (&self.connections, &self.dependencies, &self.processes) == (&current.connections, &current.dependencies, &current.processes)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Executable {
     pub(super) async fn capture(deployment: &Deployment<'_>, plan: &Plan, state: &Snapshot) -> Result<Option<Self>, DeploymentError> {
-        let Deployment { operator, named, images, placement, input, basis, .. } = deployment;
+        let Deployment { operator, named, images, placement, builds, basis, .. } = deployment;
         let (document, host) = (operator.document, operator.host);
         let Some(inventory) = plan.inventory() else { return Ok(None) };
-        if input.is_some()
-            || document.network.is_some()
+        if document.network.is_some()
             || !named.networks.is_empty()
             || named.assets().next().is_some()
             || !named.retire_machines.is_empty()
@@ -126,13 +138,16 @@ impl Executable {
             .iter()
             .filter_map(|app| Some((app, plan.applications.get(app.id.name())?)))
             .map(|(app, report)| {
-                let Source::Image(source) = &app.source else { return None };
-                let image = images.get(source.reference())?.reference.clone();
+                let (capture, image) = match &app.source {
+                    Source::Image(source) => (None, Some(images.get(source.reference())?)),
+                    Source::Base(_) | Source::Files(_) => builds.planned.get(app.id.name())?.as_ref().map(|planned| (Some(planned.capture.clone()), planned.image()))?,
+                };
+                let image = image.map(|image| image.reference.clone());
                 let connections = report.resources.iter().filter_map(|(key, need)| if let Supplier::Service { instance, .. } = &need.supplier { Some((key.clone(), instance.clone())) } else { None });
                 let dependencies = report.resources.iter().filter_map(|(key, need)| if let Supplier::Process { process } = &need.supplier { Some((key.clone(), process.clone())) } else { None });
                 let on = |process: &Process| process.run.on.iter().map(|(machine, &copies)| (machine.name().clone(), copies)).collect();
                 let processes = report.processes.iter().map(|(id, process)| (id.clone(), on(process))).collect();
-                Some((app.id.name().clone(), Application { image, connections: connections.collect(), dependencies: dependencies.collect(), processes }))
+                Some((app.id.name().clone(), Application { capture, image, connections: connections.collect(), dependencies: dependencies.collect(), processes }))
             })
             .collect::<Option<BTreeMap<_, _>>>();
         let Some(applications) = applications else { return Ok(None) };
@@ -160,6 +175,8 @@ impl Executable {
             None => Err(DeploymentError::PartialPlan(Box::new(plan))),
         }
     }
+
+    pub(super) fn capture_of(&self, app: &Name) -> Option<Digest> { self.applications.get(app)?.capture.clone() }
 
     fn stale(&self, reason: impl core::fmt::Display) -> DeploymentError {
         DeploymentError::Unsupported { target: self.environment.clone(), reason: format!("the saved plan no longer applies because {reason}") }
@@ -195,8 +212,13 @@ impl Executable {
         if !resuming && self.basis != current.basis {
             return Err(self.stale("the environment state changed"));
         }
-        if self.applications != current.applications || self.schemas != current.schemas || self.machines.keys().ne(current.machines.keys()) {
-            return Err(self.stale("the application images, schema inputs, dependencies or placement changed"));
+        let accepts = |(reviewed, now): ((&Name, &Application), (&Name, &Application))| reviewed.0 == now.0 && reviewed.1.accepts(now.1);
+        if self.applications.len() != current.applications.len()
+            || !iter::zip(&self.applications, &current.applications).all(accepts)
+            || self.schemas != current.schemas
+            || self.machines.keys().ne(current.machines.keys())
+        {
+            return Err(self.stale("the application sources or images, schema inputs, dependencies or placement changed"));
         }
         if self.managed.keys().ne(current.managed.keys()) {
             return Err(self.stale("the set of managed databases changed"));

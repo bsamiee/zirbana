@@ -4,10 +4,9 @@ use std::path::PathBuf;
 use docker_credential::CredentialRetrievalError;
 use itertools::Itertools;
 use oci_client::errors::{OciDistributionError, OciErrorCode};
-use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 
-use crate::credentials::Host;
+use crate::credentials::{AuthConfig, Host};
 use crate::index::Variant;
 use crate::platforms;
 
@@ -21,7 +20,7 @@ pub enum RegistryError {
     Client { source: Box<OciDistributionError> },
     #[error("the registry request for `{reference}` failed")]
     Request { reference: String, source: Box<OciDistributionError> },
-    #[error("registry `{host}` requires a credential to read `{reference}`")]
+    #[error("registry `{host}` requires a sign-in for `{reference}`. Run `docker login {host}` or state its credential in `{}`", AuthConfig::VARIABLE)]
     Unauthorized { reference: String, host: Host },
     #[error("the credential for registry `{host}` cannot be read")]
     Credential { host: Host, source: CredentialRetrievalError },
@@ -70,8 +69,6 @@ impl RegistryError {
     pub(crate) fn platform(required: &Platform, variants: &[Variant]) -> Self {
         Self::Platform { required: platforms::display(required).to_string(), available: variants.iter().map(|variant| platforms::display(&variant.platform).to_string()).collect() }
     }
-
-    pub(crate) fn request(reference: &Reference, source: OciDistributionError) -> Self { Self::Request { reference: reference.whole(), source: Box::new(source) } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

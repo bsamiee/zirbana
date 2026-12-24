@@ -10558,6 +10558,7 @@ dependencies = [
  "rstest",
  "secrecy",
  "serde",
+ "serde_jcs",
  "serde_json",
  "serde_path_to_error",
  "tar",

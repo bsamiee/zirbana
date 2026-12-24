@@ -21,7 +21,7 @@ use super::hosts::Host;
 use crate::DeploymentError;
 use crate::application::configuration::{self, Configuration};
 use crate::application::container::process_name;
-use crate::application::image::Runnable;
+use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
 use crate::application::{Runtime, deployed, finish, seeds, task, withdraw};
 use crate::ingress::{Backend, Gateway, Ingress, origin, routed};
@@ -57,21 +57,13 @@ impl<'run> Deploying<'run> {
 
     pub(super) async fn acquire(&self, name: &Name) -> Result<(), DeploymentError> {
         let state = self.app(name)?;
-        let hosts = state.configurations.keys().map(|host| Ok((self.host(host)?, self.host(host)?.ready()?))).collect::<Result<Vec<_>, DeploymentError>>()?;
-        let platforms = hosts
-            .into_iter()
-            .map(|(host, runtime)| {
-                let platform = &runtime.daemon.platform;
-                ((platform.os().to_string(), platform.architecture().to_string(), platform.variant().clone()), (&host.machine.id, runtime))
-            })
-            .into_group_map();
-        let acquired = join_all(platforms.into_values().filter_map(NEVec::try_from_vec).map(async |targets| {
-            let targets = NEVec::from((targets.first().to_owned(), targets.iter().skip(1).copied().collect::<Vec<_>>()));
-            let engines = targets.iter().map(|(machine, runtime)| (*machine, &runtime.docker, &runtime.daemon)).collect::<Vec<_>>();
-            let Some(engines) = NEVec::try_from_vec(engines) else { return Ok(Vec::new()) };
-            Box::pin(self.release.artifact(self.host, state.app, &engines, &targets.first().1.builds, (self.images, self.bound), self.claim)).await
-        }));
-        let runnable = acquired.await.into_iter().flatten_ok().collect::<Result<BTreeMap<_, _>, _>>()?;
+        let engines = state.configurations.keys().map(|on| {
+            let host = self.host(on)?;
+            let runtime = host.ready()?;
+            Ok(Engine { machine: &host.machine.id, docker: &runtime.docker, platform: &runtime.daemon.platform, builds: &runtime.builds })
+        });
+        let engines = NEVec::try_from_vec(engines.collect::<Result<Vec<_>, DeploymentError>>()?).ok_or_else(|| DeploymentError::Unplaced { environment: name.clone() })?;
+        let runnable = Box::pin(self.release.artifact(state.app, &engines, (self.images, self.bound), self.claim)).await?;
         drop(state.runnable.set(runnable));
         Ok(())
     }

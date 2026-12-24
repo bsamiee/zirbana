@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
+use oci_spec::image::Digest;
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::app::App;
@@ -31,7 +32,7 @@ use zirbana_state::records::Fingerprint;
 use self::local::{Effects, effects, observed};
 use self::outcomes::ErrorReport;
 use crate::accounts::credentials::app_variable;
-use crate::application::image::BuildInput;
+use crate::application::image::Builds;
 use crate::continuity::Coverage;
 use crate::inventory::Inventory;
 use crate::services::postgres::queues;
@@ -66,8 +67,6 @@ pub enum Scope {
     Named {
         scheduling: Scheduling,
         basis: Option<Fingerprint>,
-        #[serde(rename = "sourceTree", skip_serializing_if = "Option::is_none")]
-        source_tree: Option<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         schemas: Vec<Schema>,
         ingress: Option<Box<zirbana::route::Ingress>>,
@@ -93,9 +92,15 @@ pub struct Schema {
     pub digest: String,
 }
 
+#[serde_as]
 #[derive(Debug, Serialize)]
 pub struct Application {
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture: Option<Digest>,
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<PinnedImage>,
     pub access: Option<&'static str>,
     pub resources: BTreeMap<String, Resource>,
     pub settings: BTreeMap<VariableName, SettingSource>,
@@ -204,11 +209,14 @@ impl Plan {
         matches!(&self.scope, Scope::Named { backup: Some(backups), backup_coverage, .. } if backups.schedule.is_some() && backup_coverage.as_ref().is_none_or(|coverage| coverage.databases.is_empty()))
     }
 
-    pub(crate) fn record_inputs(&mut self, state: Option<Fingerprint>, input: Option<&BuildInput>, definitions: &SchemaInputs) {
-        if let Scope::Named { basis, source_tree, schemas, .. } = &mut self.scope {
+    pub(crate) fn record_inputs(&mut self, state: Option<Fingerprint>, builds: &Builds<'_>, definitions: &SchemaInputs) {
+        if let Scope::Named { basis, schemas, .. } = &mut self.scope {
             *basis = state;
-            *source_tree = input.map(|source| source.identity().0);
             *schemas = definitions.digests().collect();
+        }
+        for (app, planned) in &builds.planned {
+            let Some((report, planned)) = self.applications.get_mut(app).zip(planned.as_ref()) else { continue };
+            (report.capture, report.image) = (Some(planned.capture.clone()), planned.image().cloned());
         }
     }
 
@@ -277,7 +285,6 @@ impl Plan {
             ingress: environment.ingress.clone().map(Box::new),
             private_paths: placement.paths.clone(),
             basis: None,
-            source_tree: None,
             schemas: Vec::new(),
             backup: environment.backup.clone().map(Box::new),
             backup_coverage: environment.backup.as_ref().map(|_| Coverage::of(&placement.resources.instances)),
@@ -350,7 +357,15 @@ fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZe
         let (entry, unavailable) = run.command(&app.source).map_or_else(|error| (None, Some(error)), |entry| (entry, None));
         (run.process.process.clone(), Process { run: Run { entry, ..run }, unavailable })
     });
-    Application { source, access: environment.is_none().then_some(access), resources: resources.flatten().collect(), settings: settings.collect(), processes: processes.collect() }
+    Application {
+        source,
+        capture: None,
+        image: None,
+        access: environment.is_none().then_some(access),
+        resources: resources.flatten().collect(),
+        settings: settings.collect(),
+        processes: processes.collect(),
+    }
 }
 
 fn service<P: Clone>(instance: &Instance<P>, placed: InstancePlacement<Option<Id<{ Kind::Machine }>>>, local: bool, proxy: Option<&Name>) -> Service {

@@ -23,7 +23,7 @@ async fn publish(docker: &Docker, registry: &Client, repository: &Reference) -> 
 }
 ```
 
-Runners without a checkout or a builder start the result with `Docker::acquire`. `Capture::fetch` gives them the capture of an image they hold.
+Runners without a checkout or a builder start the result with `Docker::acquire`. Give them `definition().digest()`, and `Capture::find` returns what the repository holds for it: the image, or the capture to build.
 
 ## [01]-[CAPTURE]
 
@@ -41,16 +41,16 @@ Runners without a checkout or a builder start the result with `Docker::acquire`.
 |  [06]   | `cross`      | Whether any builder can produce every platform                   |
 |  [07]   | `platforms`  | Target platforms                                                 |
 
-`ImageDefinition::digest` covers every field. Captures with equal inputs share it across checkouts, commits and folders of a repository. Environments that embed different `arguments` have different digests and cannot share an image. `ImageDefinition::published_in` gives the tag of that digest in a repository.
+`ImageDefinition::digest` covers every field. Captures with equal inputs share it across checkouts, commits and folders of a repository. Environments that embed different `arguments` have different digests and cannot share an image. `ImageDefinition::published_in` gives the tag of that digest in a repository, and `Capture::on` the same capture for other platforms.
 
 ## [02]-[BUILD]
 
 `Builder::docker` uses the BuildKit inside a Docker Engine, local or over SSH. `Builder::connect` takes a stream to a standalone BuildKit. `Build` states what one build varies in: its registry account, repository and destination, `secrets` for package registries, a registry `cache` and an `observer` of BuildKit's status events.
 
-- `Destination::Engine` keeps the image in a Docker Engine
-- `Destination::Registry` builds each platform on a builder that runs it, publishes one index with provenance and refers the capture to it
+- `Destination::Engines` leaves the image in every engine it names. An engine that holds it supplies the others, and the first one builds it otherwise
+- `Destination::Registry` builds each platform on the builder that lists it first, publishes one index with provenance and refers the capture to it
 
-In the registry, the tag names the capture until every platform is built, and the image afterwards. `Capture::fetch` reads either one, so a runner without the checkout can build the platform it runs. Repeating a build finds the platforms the registry holds. A runner without a builder for a platform publishes the others and reports it. The runner that finds every platform writes the index. `Capture::publish` stores a capture before any build.
+Both destinations return an image that exists without building it. In a repository, the digest of the capture tags the index, and `<digest>-capture` and `<digest>-<platform>` tag its parts. `Capture::publish` stores a capture before any build. Repeating a build finds the parts the registry holds, and a runner without the checkout continues from the capture. Runners that build one capture together end with the same image, through [`Client::claim`](../registry/README.md#02-write). A runner without a builder for a platform publishes the others and reports it. The runner that finds every platform writes the index. `Capture::fetch` returns the capture of an image.
 
 `Application.secrets` names variables that the build steps read from `Build.secrets`. The image, its definition and its provenance hold the names alone. `Application.images` replaces the pinned builder and runtime images where a project states a toolchain outside the catalog.
 

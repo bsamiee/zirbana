@@ -62,7 +62,7 @@ pub struct Environment {
     pub secret_config: Option<Name> = None,
     #[schemars(description = "Overrides for default self-hosted service implementations.")]
     pub self_hosted: Vec<SelfHostedService> = Vec::new(),
-    #[schemars(description = "Repository that receives images built for this environment. Defaults to the backend's `registry`. Publishing to it is unavailable.")]
+    #[schemars(description = "Repository that receives images built for this environment. Defaults to the backend's `registry`.")]
     pub registry: Option<ImageRepository> = None,
     #[schemars(description = "Destination and schedule of database recovery copies.")]
     pub backup: Option<Backups> = None,

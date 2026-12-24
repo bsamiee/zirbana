@@ -44,10 +44,9 @@ impl fmt::Display for Plan {
             let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string())), ("files", files.map(|count| count.to_string()))];
             writeln!(f, "{} ({keep})", stated(limits))
         })?;
-        if let Scope::Named { scheduling, routes, images, inventory, basis, source_tree, schemas, ingress, private_paths, backup, backup_coverage } = &self.scope {
+        if let Scope::Named { scheduling, routes, images, inventory, basis, schemas, ingress, private_paths, backup, backup_coverage } = &self.scope {
             writeln!(f, "Scheduling {scheduling}")?;
             basis.iter().try_for_each(|basis| writeln!(f, "State revision {basis}"))?;
-            source_tree.iter().try_for_each(|tree| writeln!(f, "Source tree {tree}"))?;
             schemas.iter().try_for_each(|schema| writeln!(f, "Schema {} on {} at {}", schema.owner, schema.instance, schema.digest))?;
             ingress.iter().try_for_each(|ingress| writeln!(f, "Ingress on {ingress}"))?;
             private_paths.iter().try_for_each(|(from, to, path)| writeln!(f, "Private route from {from} to {to}, {path}"))?;
@@ -82,6 +81,8 @@ impl fmt::Display for ObservedContainer {
 impl fmt::Display for Application {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "from {}", self.source)?;
+        self.capture.iter().try_for_each(|capture| writeln!(f, "  source captured as {capture}"))?;
+        self.image.iter().try_for_each(|image| writeln!(f, "  image {image}"))?;
         self.access.iter().try_for_each(|access| writeln!(f, "  Up connects through {access}"))?;
         self.resources.iter().try_for_each(|(key, need)| {
             write!(f, "  resource {key} ({})", need.category)?;

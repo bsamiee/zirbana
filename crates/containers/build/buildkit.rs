@@ -35,7 +35,7 @@ pub use self::progress::Observer;
 use self::progress::Progress;
 use self::session::Session;
 use crate::capture::{Build, Destination};
-use crate::definition::{CONTEXT, ImageDefinition, hash, platform_tag};
+use crate::definition::{CONTEXT, ImageDefinition, hash, part};
 use crate::errors::BuildError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -119,15 +119,18 @@ impl Builder {
     }
 
     pub(crate) async fn image(&self, name: &str, definition: &ImageDefinition, files: FileTree, build: &Build<'_>) -> Result<Digest, BuildError> {
+        let missing = definition.secrets.iter().find(|&secret| !build.secrets.contains_key(secret));
+        missing.map_or(Ok(()), |secret| Err(BuildError::Secret { name: secret.clone() }))?;
         let (session, platform, tree) = (identifier(), definition.platforms.iter().map(platforms::display).join(","), definition.tree.to_string());
         let pushed = matches!(build.destination, Destination::Registry(_));
-        let exporter =
-            [("oci-mediatypes", "true"), ("rewrite-timestamp", "true"), ("unpack", "false"), ("push", flag(pushed)), ("store", flag(!pushed))].into_iter().chain(pushed.then_some(("name", name)));
+        let repository = [build.repository.registry(), build.repository.repository()].join("/");
+        let exporter = [("oci-mediatypes", "true"), ("rewrite-timestamp", "true"), ("unpack", "false"), ("push", flag(pushed)), ("push-by-digest", flag(pushed)), ("store", flag(!pushed))];
+        let exporter = exporter.into_iter().chain(pushed.then_some(("name", &*repository)));
         let named = [("build-arg", &definition.arguments), ("label", &definition.labels)];
         let named = named.into_iter().flat_map(|(kind, stated)| stated.iter().map(move |(key, value)| (format!("{kind}:{key}"), value.clone())));
         let frontend = [(format!("context:{CONTEXT}"), format!("input:{CONTEXT}")), ("build-arg:SOURCE_DATE_EPOCH".to_owned(), "0".to_owned()), ("platform".to_owned(), platform.clone())];
         let provenance = pushed.then(|| ("attest:provenance".to_owned(), "mode=max".to_owned()));
-        let cache = build.cache.map(|cache| platform_tag(cache, cache.tag().unwrap_or("cache"), &platform).to_string());
+        let cache = build.cache.map(|cache| part(cache, &platform).to_string());
         let cache = cache.as_deref().map(|located| {
             let entry = |options: &[(&'static str, &str)]| vec![CacheOptionsEntry { r#type: "registry".to_owned(), attrs: pairs(options.iter().copied().chain([("ref", located)])) }];
             CacheOptions { exports: entry(&[("mode", "max"), ("image-manifest", "true"), ("oci-mediatypes", "true"), ("ignore-error", "true")]), imports: entry(&[]), ..CacheOptions::default() }

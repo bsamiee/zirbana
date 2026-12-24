@@ -11,7 +11,7 @@ use oci_spec::image::{Digest, Platform};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serde_with::{DisplayFromStr, serde_as};
-use zirbana_registry::sha256;
+use zirbana_registry::{platforms, sha256};
 
 use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Images, in_repository, join_within, normalize};
 
@@ -61,6 +61,11 @@ impl ImageDefinition {
     #[must_use]
     #[expect(clippy::expect_used, reason = "A definition holds text, maps of text and platform values alone")]
     pub fn digest(&self) -> Digest { hash(&serde_jcs::to_vec(self).expect("canonical JSON of a definition")) }
+
+    pub(crate) fn on(self, mut platforms: NEVec<Platform>) -> Self {
+        platforms.sort_by_key(|platform| platforms::display(platform).to_string());
+        Self { platforms, ..self }
+    }
 
     #[must_use]
     pub fn published_in(&self, repository: &Reference) -> Reference { tagged(repository, self.digest().digest().to_owned()) }
@@ -143,9 +148,9 @@ impl Recipe {
     }
 }
 
-fn tagged(repository: &Reference, tag: String) -> Reference { Reference::with_tag(repository.registry().to_owned(), repository.repository().to_owned(), tag) }
+pub(crate) fn tagged(repository: &Reference, tag: String) -> Reference { Reference::with_tag(repository.registry().to_owned(), repository.repository().to_owned(), tag) }
 
-pub(crate) fn platform_tag(repository: &Reference, tag: &str, platform: &str) -> Reference { tagged(repository, format!("{tag}-{}", platform.replace(['/', ','], "-"))) }
+pub(crate) fn part(whole: &Reference, part: &str) -> Reference { tagged(whole, [whole.tag().unwrap_or("cache"), part].join("-").replace(['/', ','], "-")) }
 
 fn assemble(stage: impl IntoIterator<Item = String>, runtime: &str, last: String) -> String {
     let lines = iter::once(format!("FROM scratch AS src\nCOPY --from={CONTEXT} . /")).chain(stage).chain([format!("FROM {runtime}"), last]);
