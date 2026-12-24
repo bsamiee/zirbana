@@ -152,7 +152,7 @@ async fn state_moves_and_changes_readers_through_the_commands() -> Result<(), Bo
     let [ann, bob] = [StateKey::generate(), StateKey::generate()];
     let shared = json!({"postgresStore": {"url": format!("postgresql://postgres@{address}/postgres")}});
     let define = |state: Option<&Value>| {
-        let state = state.map(|store| format!(", \"state\": {store}")).unwrap_or_default();
+        let state = state.map_or_default(|store| format!(", \"state\": {store}"));
         fs_err::write(
             root.path().join("backend.ts"),
             format!(r#"export default {{"schema": "{}", "backend": "studio", "environments": [{{"id": "environment:production"}}]{state}}};"#, env!("CARGO_PKG_VERSION")),
@@ -170,7 +170,6 @@ async fn state_moves_and_changes_readers_through_the_commands() -> Result<(), Bo
             .stdin(Stdio::null())
             .kill_on_drop(true);
         let output = timeout(Duration::from_secs(30), command.output()).await??;
-        println!("$ zirbana {}\n{}{}", arguments.join(" "), String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         Ok::<_, Box<dyn Error>>((output.status.success(), String::from_utf8(output.stdout)?, String::from_utf8(output.stderr)?))
     };
     let local = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Directory(Directory::Store))), &Name::try_new("studio")?, None);
@@ -185,7 +184,7 @@ async fn state_moves_and_changes_readers_through_the_commands() -> Result<(), Bo
     let destination = shared.to_string();
     let (is_moved, report, _) = run(&ann, &["state", "move", "--to", &destination]).await?;
     assert!(is_moved && report.contains("  production\n  staging\n") && report.contains(&format!("Set `state` in the definition to {destination}")), "{report}");
-    assert_eq!(run(&ann, &["state", "move", "--to", &destination]).await?.0, true, "a finished move can run again");
+    assert!(run(&ann, &["state", "move", "--to", &destination]).await?.0, "a finished move can run again");
     let (is_read, _, refusal) = run(&ann, &["state", "inspect", "production"]).await?;
     assert!(!is_read && refusal.contains("the state of `production` moved to"), "{refusal}");
 
