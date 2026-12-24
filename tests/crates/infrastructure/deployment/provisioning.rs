@@ -137,13 +137,12 @@ impl Studio {
     fn project(home: &Path, size: &str) -> Result<Project, DocumentError> {
         let web = json!({
             "id": "machine:web",
-            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio"}},
-            "server": {"incus.instance": {"image": "debian/13", "pool": "fast"}},
+            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
             "connection": {"identity": {"sshAgent": {}}},
         });
-        let data = json!({"disk": {"name": "data", "scope": "machine:web", "source": {"newDisk": {"size": size}}}});
-        let first = json!({"diskSnapshot": {"name": "first", "source": {"copyDisk": {"disk": "data"}}}});
-        let production = json!({"id": "environment:production", "machines": [web], "machineAssets": [data, first]});
+        let data = json!({"id": "disk:data", "on": "machine:web", "detached": true, "size": size});
+        let first = json!({"id": "snapshot:first", "source": "disk:data"});
+        let production = json!({"id": "environment:production", "machines": [web], "disks": [data], "snapshots": [first]});
         Project::from_json(json!({"schema": Version::VERSION, "backend": "tools", "environments": [production]}).to_string().as_bytes())
     }
 

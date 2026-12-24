@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use tokio::sync::Mutex;
 use zirbana::app::App;
-use zirbana::app::process::{Once, Process};
+use zirbana::app::process::{Process, Trigger};
 use zirbana::errors::grouped;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
@@ -193,9 +193,9 @@ pub(crate) fn check_cluster(record: &Record, instance: &Name, native_name: &str,
 
 fn requests(document: &Document) -> impl Iterator<Item = (&App, Name, &Process, &Key)> {
     document.apps.iter().flat_map(|app| {
-        app.processes().filter_map(move |(name, process)| match &process.once {
-            Once::Seed { database } => Some((app, name.clone(), process, database)),
-            Once::Continuous | Once::Release => None,
+        app.processes().filter_map(move |(name, process)| match &process.run {
+            Trigger::Seed(database) => Some((app, name.clone(), process, database)),
+            Trigger::Continuous | Trigger::Release => None,
         })
     })
 }

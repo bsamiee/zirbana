@@ -21,10 +21,13 @@ itertools = { workspace = true, features = ["use_std"] }
 jsonc-parser = { workspace = true, features = ["cst"] }
 oci-spec.workspace = true
 semver.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 toml_edit.workspace = true
 zirbana.workspace = true
 zirbana-bindings.workspace = true
+zirbana-configuration.workspace = true
 zirbana-registry.workspace = true
 
 [lints]

@@ -82,7 +82,7 @@ await test('a frozen generated reader keeps its fields and refused values releas
     assert.deepEqual([db.name, db.password, JSON.stringify(db), Object.isFrozen(db)], ['projects', 'value', '{"name":"projects"}', true]);
     const refused = new RangeError('invalid port');
     await assert.rejects(fixture({ request: postgres({ structure: 'refused' }), read: () => { throw refused; } }, { engine }), refused);
-    await assert.rejects(fixture(postgres({ structure: 'refused' }), { engine }), /invalid database port/u);
+    await assert.rejects(fixture(postgres({ structure: 'refused' }), { engine }), /PORT holds "0", not a port/u);
     await assert.rejects(fixture(postgres({ structure: 'malformed' }), { engine }), /invalid fixture values/u);
     await db[Symbol.asyncDispose]();
     assert.deepEqual(await requests(directory), [

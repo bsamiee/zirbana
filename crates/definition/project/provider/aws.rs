@@ -1,31 +1,24 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::names::{UserName, VariableName};
-use crate::reference::ZoneId;
+use crate::names::VariableName;
+use crate::reference::{Origin, ResourceOptions, ZoneId};
 use crate::schema::Annotation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "AwsEc2", description = "An EC2 instance type in an AWS region.")]
+#[schemars(rename = "AwsEc2", description = "An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing.")]
 pub struct Ec2 {
     #[schemars(description = "The EC2 instance type, such as `c8g.large`.")]
     pub instance_type: String,
-    #[schemars(description = "The AWS region to query.")]
+    #[schemars(description = "The AWS region.")]
     pub region: String,
     #[schemars(description = "An Availability Zone in that region. Omit it to discover all zone offerings.")]
     pub zone: Option<String>,
-    #[schemars(description = "Credential variable prefix for the AWS account.")]
-    pub credential: Option<VariableName>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "AwsLaunch", description = "Provision an EC2 instance in the selected subnet from the specified AMI.")]
-pub struct Launch {
-    pub ami: String,
+    #[schemars(description = "The Amazon Machine Image to launch.")]
+    pub ami: Option<String>,
     #[schemars(description = "An existing subnet ID. Omit when a declared subnet assigns this machine.")]
     pub subnet: Option<String>,
     #[serde(default)]
@@ -33,10 +26,8 @@ pub struct Launch {
     pub ssh_key: Option<String>,
     #[schemars(description = "Assign a public IPv4 address. Omit to inherit the subnet setting.")]
     pub public_ip: Option<bool>,
-    #[schemars(description = "The SSH login provided by the selected AMI.")]
-    pub user: UserName,
-    #[serde(default)]
-    pub private: bool,
+    #[schemars(description = "Credential variable prefix for the AWS account.")]
+    pub credential: Option<VariableName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -64,14 +55,17 @@ pub struct S3 {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(description = "Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.")]
 pub struct Route53Zone {
     #[schemars(description = "Zone domain, serialized as `zone:<domain>`.", transform = Annotation::Identity)]
     pub id: ZoneId,
-    #[schemars(description = "The Route 53 hosted zone ID, which distinguishes zones with the same domain.")]
-    pub hosted_zone: String,
     #[schemars(description = "The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.")]
     pub region: Option<String>,
     pub credential: Option<VariableName>,
+    #[serde(flatten)]
+    pub origin: Origin,
+    #[serde(flatten)]
+    pub options: ResourceOptions,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

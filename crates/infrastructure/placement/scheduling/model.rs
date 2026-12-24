@@ -7,12 +7,11 @@ use microlp::{SolveOptions, TerminationReason};
 use nonempty_collections::{IntoIteratorExt, NonEmptyIterator};
 use strum::VariantArray;
 use zirbana::errors::grouped;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 
 use super::evidence::{Compute, Evidence, Limits, Resource};
 use super::solver::Program;
 use crate::PlanError;
-use crate::address::Address;
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
 
@@ -61,12 +60,12 @@ impl Workloads {
 
     pub(super) fn machine(&self, workload: &Address) -> Option<Id<{ Kind::Machine }>> { self.hosts(workload).next().map(|(machine, _)| machine.clone()) }
 
-    pub(super) fn demands(&self) -> impl Iterator<Item = &Demand> { self.requested.values().chain(self.held.values()).filter(|demand| !matches!(demand.workload, Address::Machine(_))) }
+    pub(super) fn demands(&self) -> impl Iterator<Item = &Demand> { self.requested.values().chain(self.held.values()).filter(|demand| demand.workload.kind() != Kind::Machine) }
 
     pub(super) fn connections(&self) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Id<{ Kind::Machine }>)> {
-        let ends = self.prerequisites.iter().filter(|edge| edge.private).map(|edge| match &edge.target {
-            entry @ Address::Machine(_) => (entry, &edge.workload),
-            target => (&edge.workload, target),
+        let ends = self.prerequisites.iter().filter(|edge| edge.private).map(|edge| match edge.target.kind() {
+            Kind::Machine => (&edge.target, &edge.workload),
+            _ => (&edge.workload, &edge.target),
         });
         ends.flat_map(|(source, target)| self.hosts(source).cartesian_product(self.hosts(target).collect_vec())).map(|((source, _), (target, _))| (source, target))
     }
@@ -143,7 +142,7 @@ impl<'model> Model<'model> {
     fn suitable(&self, demand: &Demand, machine: &Id<{ Kind::Machine }>) -> Result<&'model Limits, PlacementConflict> {
         let (workload, name) = (&demand.workload, machine.name());
         let limits = self.evidence.machines.get(name);
-        let stored = self.evidence.retained.iter().find(|(instance, stored)| matches!(workload, Address::Instance(held) if held == *instance) && *stored != name);
+        let stored = self.evidence.retained.iter().find(|(instance, stored)| matches!(workload.segments(), [Segment::Instance(held)] if held == *instance) && *stored != name);
         let reason = match (limits, stored) {
             (None, _) => "its availability is unobserved".to_owned(),
             (Some(limits), _) if !limits.available => "the machine is unavailable".to_owned(),

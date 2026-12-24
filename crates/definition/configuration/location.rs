@@ -224,10 +224,10 @@ enum Query<'source> {
 impl<'source> From<&'source Source> for Query<'source> {
     fn from(source: &'source Source) -> Self {
         match source.base() {
-            Some(Base::Node(package)) => Self::Node(package.folder.as_path()),
-            Some(Base::Python(package)) => Self::Python(package.folder.as_path()),
-            Some(Base::Rust(krate)) => Self::Rust(krate.folder.as_path(), krate.bin.as_deref()),
-            Some(Base::Dotnet(project)) => Self::Dotnet(project.project.as_path()),
+            Some(Base::Node(package)) => Self::Node(package.path.as_path()),
+            Some(Base::Python(package)) => Self::Python(package.path.as_path()),
+            Some(Base::Rust(krate)) => Self::Rust(krate.package.path.as_path(), krate.bin.as_deref()),
+            Some(Base::Dotnet(project)) => Self::Dotnet(project.path.as_path()),
             None => match source {
                 Source::Files(Files { folder, from: None }) => Self::Files(folder.as_path()),
                 _ => Self::Absent,

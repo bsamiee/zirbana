@@ -9,8 +9,8 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::App;
-use zirbana::app::source::{Base, Crate, Dotnet, Files, Package, Source};
-use zirbana::names::{Key, Name};
+use zirbana::app::source::{Base, Crate, Files, Package, Source};
+use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
 use zirbana_build::{Application, Ecosystem, ImageBuild, ImageContent, ImageDefinition, WorkingTree, build};
@@ -74,7 +74,7 @@ pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'
     let view_root = fs_err::tokio::canonicalize(view.path()).await?;
     let canonical_root = fs_err::tokio::canonicalize(&host.root).await?;
     let packages = apps.iter().filter_map(|app| match app.source.base() {
-        Some(Base::Node(package)) => Some(package.folder.as_path()),
+        Some(Base::Node(package)) => Some(package.path.as_path()),
         _ => None,
     });
     for directory in packages.flat_map(Path::ancestors).unique() {
@@ -134,19 +134,22 @@ pub(crate) async fn resident(docker: &Docker, digest: &Digest, platform: &Platfo
 
 fn ecosystem(base: &Base) -> Ecosystem {
     match base {
-        Base::Node(Package { folder, .. }) => Ecosystem::Node { folder: folder.to_path_buf() },
-        Base::Python(Package { folder, .. }) => Ecosystem::Python { folder: folder.to_path_buf() },
-        Base::Rust(Crate { folder, bin, .. }) => Ecosystem::Rust { folder: folder.to_path_buf(), binary: bin.clone() },
-        Base::Dotnet(Dotnet { project, .. }) => Ecosystem::Dotnet { project: project.to_path_buf() },
+        Base::Node(Package { path, .. }) => Ecosystem::Node { folder: path.to_path_buf() },
+        Base::Python(Package { path, .. }) => Ecosystem::Python { folder: path.to_path_buf() },
+        Base::Rust(Crate { package: Package { path, .. }, bin }) => Ecosystem::Rust { folder: path.to_path_buf(), binary: bin.clone() },
+        Base::Dotnet(Package { path, .. }) => Ecosystem::Dotnet { project: path.to_path_buf() },
     }
 }
 
-fn application(project: &Project, base: &Base, arguments: BTreeMap<String, String>) -> Application {
-    let ecosystem = ecosystem(base);
-    let (command, cache) = match base {
-        Base::Node(Package { build, cache, .. }) | Base::Python(Package { build, cache, .. }) | Base::Rust(Crate { build, cache, .. }) | Base::Dotnet(Dotnet { build, cache, .. }) => (build, cache),
-    };
-    Application { command: command.clone(), cache: cache.iter().map(|folder| folder.to_path_buf()).collect(), arguments, project: project.name.clone(), ecosystem }
+fn application(project: &Project, base: &Base) -> Application {
+    let Package { build, cache, env, .. } = base.package();
+    Application {
+        command: build.clone(),
+        cache: cache.iter().map(|folder| folder.to_path_buf()).collect(),
+        arguments: env.iter().map(|(variable, value)| (variable.to_string(), value.clone())).collect(),
+        project: project.name.clone(),
+        ecosystem: ecosystem(base),
+    }
 }
 
 pub(crate) async fn image(
@@ -155,7 +158,6 @@ pub(crate) async fn image(
     (backend, project): (&Name, &Project),
     app: &App,
     input: Option<&BuildInput>,
-    plain: &BTreeMap<&Key, &str>,
     (planned, bound): (Option<&HashMap<Reference, PinnedImage>>, NonZero<usize>),
 ) -> Result<Runnable, DeploymentError> {
     let platform = &daemon.platform;
@@ -173,18 +175,8 @@ pub(crate) async fn image(
         Source::Files(Files { folder, from }) => (from.as_ref(), Some(folder.as_path())),
     };
     let BuildInput { working, generated, evaluator } = input.ok_or_else(|| missing(app.id.to_string()))?;
-    let arguments = base
-        .into_iter()
-        .flat_map(Base::environment)
-        .map(|(variable, key)| {
-            plain
-                .get(key)
-                .map(|value| (variable.to_string(), (*value).to_owned()))
-                .ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("build variable {variable} requires the plain setting `{key}`") })
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
     let generated = generated.get(&app.id).map(|(path, text)| (path.as_str(), text.as_str()));
-    let application = base.map(|base| application(project, base, arguments));
+    let application = base.map(|base| application(project, base));
     let inputs = match &application {
         Some(application) => Some(application.inputs(working.manifests().await?, async |evaluation| evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await?),
         None => None,

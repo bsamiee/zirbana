@@ -157,7 +157,7 @@ async fn trial(run_case: impl AsyncFnOnce(&Trial, [Checkout; 2]) -> Result<(), B
     let definition = format!(
         r#"export default {{
             schema: "{}", backend: "{backend}",
-            apps: [{{ id: "app:portfolio", source: {{ image: {{ reference: "{BASE}" }} }}, resources: {{ sessions: "kv" }}, processes: {{ web: {{ entry: ["sleep", "600"] }} }} }}],
+            apps: [{{ id: "app:portfolio", source: {{ image: {{ reference: "{BASE}" }} }}, resources: {{ sessions: {{ kv: {{}} }} }}, processes: {{ web: {{ entry: ["sleep", "600"] }} }} }}],
             local: {{ containers: [{{ id: "container:search", image: "{BASE}", command: ["sh", "-c", "trap exit TERM; sleep 600 & wait"] }}] }}
         }};"#,
         env!("CARGO_PKG_VERSION")

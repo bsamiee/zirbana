@@ -9,9 +9,9 @@ use zirbana_project_tests::decode;
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::node(r#"{"node":{"folder":"./apps/portfolio"}}"#, Some(("OTEL_NODE_RESOURCE_DETECTORS", "env,host,os,process")))]
-#[case::python(r#"{"python":{"folder":"./apps/portfolio"}}"#, Some(("OTEL_PYTHON_LOG_CORRELATION", "true")))]
-#[case::rust(r#"{"rust":{"folder":"./apps/portfolio"}}"#, None)]
+#[case::node(r#"{"node":{"path":"./apps/portfolio"}}"#, Some(("OTEL_NODE_RESOURCE_DETECTORS", "env,host,os,process")))]
+#[case::python(r#"{"python":{"path":"./apps/portfolio"}}"#, Some(("OTEL_PYTHON_LOG_CORRELATION", "true")))]
+#[case::rust(r#"{"rust":{"path":"./apps/portfolio"}}"#, None)]
 fn telemetry_preserves_runtime_configuration_and_release_identity(#[case] source: &str, #[case] runtime: Option<(&str, &str)>) -> Result<(), Box<dyn core::error::Error>> {
     let document = decode(&format!(
         r#"{{"schema":"<version>","backend":"studio","telemetry":{{

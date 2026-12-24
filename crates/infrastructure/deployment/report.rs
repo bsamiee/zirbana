@@ -5,15 +5,14 @@ use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use serde::Serialize;
 use zirbana::app::App;
-use zirbana::app::process::{Attempts, Once, Ready, Restart, Start, Stop, Supervision};
+use zirbana::app::process::{Attempts, Ready, Restart, Start, Stop, Supervision, Trigger};
 use zirbana::app::source::Source;
-use zirbana::environment::{BackupPolicy, Environment, Scheduling};
-use zirbana::hosting::{HostedService, Move, ServiceKind};
+use zirbana::environment::{Backups, Environment, Scheduling};
+use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
-use zirbana::provider::ExistingBucket;
 use zirbana::quantities::{Days, Duration};
-use zirbana::reference::{Id, Kind, Owner, ProcessReference};
+use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana::resource::postgres::{Extension, Setting, Structure};
 use zirbana::route::{Edge, Target, Visibility};
 use zirbana_docker::projects::Observation;
@@ -73,9 +72,7 @@ pub enum Scope {
         #[serde(rename = "privatePaths")]
         private_paths: zirbana_placement::network::Routes,
         #[serde(skip_serializing_if = "Option::is_none")]
-        backup: Option<Box<ExistingBucket>>,
-        #[serde(rename = "backupPolicy", skip_serializing_if = "Option::is_none")]
-        backup_policy: Option<BackupPolicy>,
+        backup: Option<Box<Backups>>,
         #[serde(rename = "backupCoverage", skip_serializing_if = "Option::is_none")]
         backup_coverage: Option<Coverage>,
         routes: Vec<Route>,
@@ -89,7 +86,7 @@ pub enum Scope {
 #[serde(deny_unknown_fields)]
 pub struct Schema {
     pub instance: Name,
-    pub owner: Owner,
+    pub owner: Address,
     pub digest: String,
 }
 
@@ -126,7 +123,7 @@ pub struct Process {
     pub entry: Option<Vec<String>>,
     pub port: Option<NonZero<u16>>,
     pub published: Option<NonZero<u16>>,
-    pub once: Once,
+    pub run: Trigger,
     #[serde(flatten)]
     pub limits: Limits,
     pub on: BTreeMap<Name, NonZero<usize>>,
@@ -188,7 +185,6 @@ pub struct Service {
     pub offering: Option<HostedService>,
     pub engine: Option<ServiceEngine>,
     pub major: Option<NonZero<u16>>,
-    pub r#move: Option<Move>,
     pub bridge: BTreeMap<NonZero<u16>, String>,
     pub proxy: Option<Name>,
     pub ready: BTreeMap<NonZero<u16>, Ready<NonZero<u16>>>,
@@ -281,7 +277,7 @@ impl Plan {
     }
 
     #[must_use]
-    pub fn assets(&self) -> &[(zirbana::machine::AssetKey, Option<zirbana_accounts::Observation<crate::accounts::AssetDetails>>)] { self.inventory().map_or(&[], |inventory| &inventory.assets) }
+    pub fn assets(&self) -> &[(Address, Option<zirbana_accounts::Observation<crate::accounts::AssetDetails>>)] { self.inventory().map_or(&[], |inventory| &inventory.assets) }
 
     #[must_use]
     pub fn partial(&self) -> bool {
@@ -293,7 +289,7 @@ impl Plan {
     }
 
     pub(crate) fn backup_unavailable(&self) -> bool {
-        matches!(&self.scope, Scope::Named { backup_policy: Some(_), backup_coverage, .. } if backup_coverage.as_ref().is_none_or(|coverage| coverage.databases.is_empty()))
+        matches!(&self.scope, Scope::Named { backup: Some(Backups { schedule: Some(_), .. }), backup_coverage, .. } if backup_coverage.as_ref().is_none_or(|coverage| coverage.databases.is_empty()))
     }
 
     pub(crate) fn record_inputs(&mut self, state: Option<StateBasis>, input: Option<&BuildInput>, definitions: &SchemaInputs) {
@@ -332,7 +328,7 @@ impl Plan {
                             Ok(settings) => (settings, None),
                             Err(error) => (ProcessSettings { port: app.serving_port(process), published: None, entry: None, ready: None }, Some(error.to_string())),
                         };
-                        let restart = if process.once.is_task() { Restart::Never } else { Restart::Always };
+                        let restart = if process.run.is_task() { Restart::Never } else { Restart::Always };
                         let keep = Supervision { start: Start::Manual, restart, ready, stop: process.keep.stop, .. };
                         (
                             name.clone(),
@@ -340,7 +336,7 @@ impl Plan {
                                 entry,
                                 port,
                                 published,
-                                once: process.once.clone(),
+                                run: process.run.clone(),
                                 limits: Limits { memory: process.memory.map(|size| size.0), cpus: process.cpus, gpus: process.gpus, ..Limits::default() },
                                 on: BTreeMap::new(),
                                 policy: Policy::from(&keep),
@@ -407,7 +403,7 @@ impl Plan {
     ) -> Self {
         let mut runs = BTreeMap::<_, BTreeMap<_, _>>::new();
         let apps = document.apps.iter().map(|app| (&app.id, app)).collect::<BTreeMap<_, _>>();
-        for run @ Run { process, port, published, memory, cpus, gpus, on, keep, once, .. } in &placement.processes {
+        for run @ Run { process, port, published, memory, cpus, gpus, on, keep, trigger, .. } in &placement.processes {
             let command = apps.get(&process.app).map(|app| run.command(&app.source)).transpose();
             let (entry, unavailable) = match command {
                 Ok(entry) => (entry.flatten().map(|words| words.iter().cloned().collect()), inventory.unscheduled.clone()),
@@ -417,7 +413,7 @@ impl Plan {
                 entry,
                 port: *port,
                 published: *published,
-                once: once.clone(),
+                run: trigger.clone(),
                 limits: Limits { memory: memory.map(|size| size.0), cpus: *cpus, gpus: *gpus, ..Limits::default() },
                 on: copies(on),
                 policy: Policy::from(keep),
@@ -443,7 +439,7 @@ impl Plan {
                     Hosting::Machine { engine, on } => (Some(*engine), machine(on), None),
                     Hosting::Provider(offering) => (None, None, Some(offering.clone())),
                 };
-                Service { r#move: instance.placed.r#move, ..service(instance, engine, on, offering, instance.placed.major.or_else(|| engine.map(major))) }
+                service(instance, engine, on, offering, instance.placed.major.or_else(|| engine.map(major)))
             })
             .collect();
         let (containers, daemons) = units(&placement.resources, machine);
@@ -453,8 +449,7 @@ impl Plan {
             .map(|AddressedRoute { address, route }| {
                 let name = format!("{}{}", address.fqdn, route.path.iter().format_with("", |path, write| write(&path.as_ref())));
                 let to = match &route.target {
-                    Target::Process(process) => format!("{}.{}", process.app.name(), process.process),
-                    Target::Container(container) => container.to_string(),
+                    Target::Declared(served) => served.to_string(),
                     Target::Identity => "identity".to_owned(),
                 };
                 Route { name, to, visibility: route.visibility, edge: route.edge.clone(), timeout: route.timeout }
@@ -477,7 +472,6 @@ impl Plan {
             source_tree: None,
             schemas: Vec::new(),
             backup: environment.backup.clone().map(Box::new),
-            backup_policy: environment.backup_policy,
             backup_coverage: environment.backup.as_ref().map(|_| Coverage::of(&placement.resources.instances)),
         };
         Self { backend: document.backend.clone(), executable: None, environment: environment.id.name().clone(), applications, instances, containers, daemons, scope }
@@ -513,14 +507,14 @@ fn application<'app, P>(app: &'app App, processes: BTreeMap<Name, Process>, bind
             (key.to_string(), Resource { category: need.kind, process, role, variables: need.fields.into_iter().map(|field| field.variable).collect(), instance, owner, unresolved })
         })
         .collect();
-    let overrides = environment.and_then(|environment| environment.settings.iter().find(|set| set.app == app.id));
+    let overrides = environment.and_then(|environment| environment.overrides.iter().find(|stated| stated.app == app.id));
     let settings = app
         .settings
         .iter()
         .map(|(key, setting)| {
             let reference = match setting {
                 zirbana::app::Setting::Secret {} => SettingReference { source: "input", input: Some(app_variable(&app.id, key)) },
-                zirbana::app::Setting::Plain(_) if overrides.is_some_and(|set| set.values.contains_key(key)) => SettingReference { source: "environment", input: None },
+                zirbana::app::Setting::Plain(_) if overrides.is_some_and(|stated| stated.settings.contains_key(key)) => SettingReference { source: "environment", input: None },
                 zirbana::app::Setting::Plain(_) => SettingReference { source: "declaration", input: None },
             };
             (VariableName::from(key), reference)
@@ -571,7 +565,6 @@ fn service<P>(instance: &Instance<P>, engine: Option<ServiceEngine>, on: Option<
         offering,
         engine,
         major,
-        r#move: None,
         bridge: BTreeMap::new(),
         proxy: None,
         ready,

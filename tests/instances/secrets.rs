@@ -1,8 +1,7 @@
 use itertools::Itertools;
 use rstest::rstest;
 use zirbana::errors::{InvalidValue, Subject};
-use zirbana::names::Name;
-use zirbana::reference::{Kind, Owner};
+use zirbana::reference::Address;
 use zirbana_deployment::accounts::credentials::{BACKBLAZE, CLOUDFLARE, CredentialSets, DIGITALOCEAN, R2, SPACES, Secret, TAILSCALE};
 use zirbana_deployment::accounts::requirements::{Scope, input_variables, required, unheld};
 use zirbana_placement_tests::{observed, solved};
@@ -29,7 +28,7 @@ fn credential(owner: Subject, scope: Option<&str>, sets: CredentialSets, first: 
 
 fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, InvalidValue> { Ok(Required { first, owner, value: Secret::Named(name.parse()?) }) }
 
-fn workload(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try_new(name).map(|name| Subject::Named { kind, name }) }
+fn at(address: &str) -> Result<Subject, InvalidValue> { address.parse::<Address>().map(Subject::from) }
 
 // --- [SECRETS] -------------------------------------------------------------------------
 
@@ -40,11 +39,11 @@ fn workload(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try
         "backend": "tools",
         "network": {"tailscale.tailnet":{"tailnet":"example.org"}},
         "state": {"cloudflare.r2": {"bucket": "company-state"}},
-        "hosted": ["cloudflare.r2"],
+        "hosted": [{"cloudflare.objectStorage":{}}],
         "apps": [
             {
                 "id": "app:portfolio",
-                "source": { "node": { "folder": "./apps/portfolio" } },
+                "source": { "node": { "path": "./apps/portfolio" } },
                 "settings": { "logLevel": "info", "stripeKey": {"secret":{}} },
                 "processes": { "web": {} }
             }
@@ -55,8 +54,8 @@ fn workload(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try
         credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
         credential(Subject::Backend, None, R2, Operation::Access)?,
         named(Subject::Backend, "ZIRBANA_ROOT_KEY", Operation::Access)?,
-        named(Subject::Owner(Owner::App { app: "app:portfolio".parse()?, key: "stripeKey".parse()? }), "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY", Operation::Deploy)?,
-        named(workload(Kind::Machine, "web-1")?, "ZIRBANA_MACHINE_WEB_1_KEY", Operation::Access)?,
+        named(at("app:portfolio/setting:stripeKey")?, "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY", Operation::Deploy)?,
+        named(at("machine:web-1")?, "ZIRBANA_MACHINE_WEB_1_KEY", Operation::Access)?,
     ]),
     Some((
         &["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_SESSION_TOKEN", "TAILSCALE_API_KEY", "TAILSCALE_OAUTH_CLIENT_ID",
@@ -72,25 +71,25 @@ fn workload(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try
         "network": {"tailscale.tailnet":{"tailnet":"example.org"}},
         "hosted": [{"digitalocean.spaces":{"region":"sfo3","credential":"MEDIA"}}],
         "apps": [
-            { "id": "app:portfolio", "source": { "node": { "folder": "./apps/portfolio" } }, "settings": { "stripeKey": {"secret":{}} }, "processes": { "web": {} } },
-            { "id": "app:worker", "source": { "node": { "folder": "./apps/worker" } }, "processes": { "work": {} }, "resources": {"assets":{"bucket":{}}} }
+            { "id": "app:portfolio", "source": { "node": { "path": "./apps/portfolio" } }, "settings": { "stripeKey": {"secret":{}} }, "processes": { "web": {} } },
+            { "id": "app:worker", "source": { "node": { "path": "./apps/worker" } }, "processes": { "work": {} }, "resources": {"assets":{"bucket":{}}} }
         ],
         "environments": [
             {
                 "id": "environment:production",
                 "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
-                "machines": [{ "id": "machine:web", "capacity": { "digitalocean.server": { "size": "s-1vcpu-1gb", "region": "nyc3" } } }],
-                "backup": { "backblaze.b2": { "bucket": "tools-backup" } },
+                "machines": [{ "id": "machine:web", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } }],
+                "backup": { "store": { "backblaze.b2": { "bucket": "tools-backup" } } },
                 "apps": ["app:worker"]
             }
         ]
     }"#,
     || Ok(vec![
         credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
-        credential(Subject::Zone("zone:example.com".parse()?), None, CLOUDFLARE, Operation::Access)?,
-        credential(workload(Kind::Machine, "web")?, None, DIGITALOCEAN, Operation::Access)?,
-        credential(workload(Kind::Environment, "production")?, None, BACKBLAZE, Operation::Backup)?,
-        credential(workload(Kind::Instance, "object-storage-app-worker-assets")?, Some("MEDIA"), SPACES, Operation::Deploy)?,
+        credential(at("zone:example.com")?, None, CLOUDFLARE, Operation::Access)?,
+        credential(at("machine:web")?, None, DIGITALOCEAN, Operation::Access)?,
+        credential(at("environment:production")?, None, BACKBLAZE, Operation::Backup)?,
+        credential(at("instance:object-storage-app-worker-assets")?, Some("MEDIA"), SPACES, Operation::Deploy)?,
     ])
 )]
 #[case::machineless_environment_of_a_backend_with_machines(
@@ -98,7 +97,7 @@ fn workload(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try
         "schema": "<version>",
         "backend": "tools",
         "network": {"tailscale.tailnet":{"tailnet":"example.org"}},
-        "hosted": ["cloudflare.r2"],
+        "hosted": [{"cloudflare.objectStorage":{}}],
         "environments": [
             { "id": "environment:production" },
             { "id": "environment:staging", "machines": [{ "id": "machine:stage", "capacity": { "ssh": { "host": "203.0.113.8" } } }] }
@@ -115,7 +114,7 @@ fn workload(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try
     || Ok(vec![])
 )]
 #[case::provider_form_no_instance_takes(
-    r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "hosted": ["cloudflare.r2"] }] }"#,
+    r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "hosted": [{"cloudflare.objectStorage":{}}] }] }"#,
     || Ok(vec![])
 )]
 fn each_operation_requests_only_the_inputs_of_its_owners(
@@ -135,7 +134,7 @@ fn each_operation_requests_only_the_inputs_of_its_owners(
             let deployed = &actual[2];
             assert_eq!(input_variables(deployed).iter().map(AsRef::as_ref).counts(), expected_vars.iter().copied().counts());
             let missing = unheld(deployed.iter().cloned(), |name| supplied.contains(&name), false);
-            assert_refused(missing, &["`portfolio.stripeKey`"], text);
+            assert_refused(missing, &["`app:portfolio/setting:stripeKey`"], text);
             Ok(())
         })
         .transpose()?;

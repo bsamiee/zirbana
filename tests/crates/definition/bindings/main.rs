@@ -38,7 +38,7 @@ fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Box<dyn Error
         ("receive(queue());", "TS2345"),
         ("receive(invoices, { database: invoices });", "TS2322"),
         ("queue({ database: invoices });", "TS2769"),
-        ("queue('invoices', { database: ledger });", "TS2322"),
+        ("queue('invoices', { database: ledger });", "TS2353"),
     ];
     let lines = source.lines().collect::<Vec<_>>();
     let errors = printed.lines().filter(|line| line.contains("error TS")).collect::<Vec<_>>();
@@ -77,7 +77,7 @@ route(plain)  # ty: ignore[invalid-argument-type]
 place(plain, on=primary)  # ty: ignore[invalid-argument-type]
 receive(queue())  # ty: ignore[invalid-argument-type]
 receive(invoices, database=invoices)  # ty: ignore[invalid-argument-type]
-queue(database=invoices)  # ty: ignore[no-matching-overload]
+queue(database=invoices)  # ty: ignore[invalid-argument-type]
 queue("invoices", database=ledger)  # ty: ignore[no-matching-overload]
 "#;
 

@@ -54,7 +54,7 @@ impl LocalServices {
     }
 
     pub(crate) async fn apply(&self, resources: Value, local: Value) -> Result<(), Box<dyn Error>> {
-        let apps = resources.as_object().into_iter().flatten().map(|(app, resources)| json!({"id": format!("app:{app}"), "source": {"node": {"folder": format!("./{app}")}}, "resources": resources}));
+        let apps = resources.as_object().into_iter().flatten().map(|(app, resources)| json!({"id": format!("app:{app}"), "source": {"node": {"path": format!("./{app}")}}, "resources": resources}));
         let document = json!({"schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "local": local, "apps": apps.collect::<Vec<_>>()});
         self.apply_document(&document).await?;
         Ok(())

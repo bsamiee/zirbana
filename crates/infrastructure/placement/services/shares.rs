@@ -3,19 +3,19 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
-use zirbana::app::process::Once;
+use zirbana::app::process::Trigger;
 use zirbana::app::source::Source;
 use zirbana::app::{App, check_sharing};
 use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::ServiceKind;
-use zirbana::names::{Key, Name};
+use zirbana::names::{Key, Label};
 use zirbana::quantities::{Days, Duration, Size};
-use zirbana::reference::{Id, Kind, Owner};
+use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::identity::Identity;
 use zirbana::resource::postgres::{Extension, InvalidSettings, Limits, Postgres, Setting, Structure};
-use zirbana::resource::queue::{Named, Queue, Receive};
-use zirbana::resource::{Request, shared};
+use zirbana::resource::queue::{Queue, Receive};
 
 use crate::catalog::interface;
 use crate::postgres::{Installation, MAX_IDENTIFIER_LENGTH};
@@ -24,7 +24,7 @@ use crate::postgres::{Installation, MAX_IDENTIFIER_LENGTH};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Share {
-    pub owner: Owner,
+    pub owner: Address,
     pub kind: ShareKind,
     pub native_name: String,
     pub replicas: usize,
@@ -64,7 +64,7 @@ impl ShareKind {
         .flatten()
     }
 
-    fn received_queues(&self) -> impl Iterator<Item = (&Owner, &BTreeMap<Owner, usize>)> {
+    fn received_queues(&self) -> impl Iterator<Item = (&Address, &BTreeMap<Address, usize>)> {
         let queues = match self {
             Self::Database { queues, .. } => Some(queues),
             Self::Bucket(_) | Self::Prefix | Self::Identity(_) => None,
@@ -85,13 +85,13 @@ pub struct BucketPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MessageBinding {
-    pub name: Owner,
+    pub name: Address,
     pub delivery: DeliveryMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DeliveryMode {
-    Stored { retention: Duration, partition: Option<NonZero<u32>>, size: Option<Size>, senders: BTreeMap<Owner, usize> },
+    Stored { retention: Duration, partition: Option<NonZero<u32>>, size: Option<Size>, senders: BTreeMap<Address, usize> },
     Forwarded(Id<{ Kind::App }>),
 }
 
@@ -104,12 +104,12 @@ struct Need<'app> {
 }
 
 impl Need<'_> {
-    fn owner(&self) -> Owner { Owner::App { app: self.app.id.clone(), key: self.key.clone() } }
+    fn owner(&self) -> Address { owned(self.app, self.key, self.request) }
 }
 
 struct Posting<'app> {
     need: Need<'app>,
-    database: Option<Owner>,
+    database: Option<Address>,
     kept: Option<(Duration, Option<NonZero<u32>>, Option<Size>)>,
 }
 
@@ -120,26 +120,22 @@ pub(super) struct RequestedShare<'app> {
 }
 
 impl RequestedShare<'_> {
-    pub(super) fn standalone_queue(&self) -> Option<&Name> {
+    pub(super) fn standalone_queue(&self) -> Option<&Address> {
         (self.kind == ServiceKind::Queue).then_some(())?;
-        self.share.kind.received_queues().find_map(|(queue, _)| match queue {
-            Owner::Backend { name } => Some(name),
-            Owner::App { .. } => None,
-        })
+        self.share.kind.received_queues().map(|(queue, _)| queue).find(|queue| queue.parent().is_none())
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn resource_name(owner: &Owner, category: ServiceKind) -> String {
-    let native_name = match owner {
-        Owner::App { app, key } => {
+pub fn resource_name(owner: &Address, category: ServiceKind) -> String {
+    let native_name = match owner.segments() {
+        [Segment::App(app), request] => {
             let separator = interface(category).dot;
-            let suffix = key.as_ref().replace('_', &separator.to_string()).to_ascii_lowercase();
-            format!("{}{separator}{suffix}", app.name())
+            format!("{app}{separator}{}", request.name().into_iter().format("").to_string().replace('_', &separator.to_string()).to_ascii_lowercase())
         }
-        Owner::Backend { name } => name.to_string(),
+        shared => shared.iter().filter_map(Segment::name).format("").to_string(),
     };
     match (category, native_name.strip_prefix("pg_")) {
         (ServiceKind::RelationalDatabase | ServiceKind::Stream, Some(name)) => format!("_pg{name}"),
@@ -147,16 +143,16 @@ pub fn resource_name(owner: &Owner, category: ServiceKind) -> String {
     }
 }
 
-pub(crate) fn connection_copies<'run>(runs: impl IntoIterator<Item = (&'run Once, usize)>) -> usize {
-    let (continuous, tasks) = runs.into_iter().fold((0_usize, false), |(continuous, tasks), (once, copies)| match once {
-        Once::Continuous => (continuous.saturating_add(copies), tasks),
-        Once::Release | Once::Seed { .. } => (continuous, tasks || copies > 0),
+pub(crate) fn connection_copies<'run>(runs: impl IntoIterator<Item = (&'run Trigger, usize)>) -> usize {
+    let (continuous, tasks) = runs.into_iter().fold((0_usize, false), |(continuous, tasks), (trigger, copies)| match trigger {
+        Trigger::Continuous => (continuous.saturating_add(copies), tasks),
+        Trigger::Release | Trigger::Seed(_) => (continuous, tasks || copies > 0),
     });
     continuous.saturating_add(usize::from(tasks))
 }
 
-pub(crate) fn requested_owner(app: &App, key: &Key, request: &Request) -> Owner {
-    shared(request).map_or_else(|| Owner::App { app: app.id.clone(), key: key.clone() }, |name| Owner::Backend { name: name.clone() })
+pub(crate) fn owned(app: &App, key: &Key, request: &Request) -> Address {
+    request.queue_role().map_or_else(|| request.address(&app.id, key), |_| Address::from(&app.id).child(Segment::Queue(Label::from(key))))
 }
 
 pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject, weight: impl Fn(&App) -> usize) -> (Vec<RequestedShare<'app>>, Vec<Refusal>) {
@@ -168,12 +164,13 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
     let postings = needs.clone().filter_map(|need @ Need { app, key, request, .. }| {
         let kept = match request {
             Request::Stream(stream) => Some((stream.retention, stream.partition, stream.size)),
-            Request::Queue(Queue::Private { retention, .. }) | Request::Receive(Receive { queue: Named { retention, .. }, .. }) => Some((*retention, None, None)),
-            Request::Queue(Queue::Named { .. }) => None,
-            Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Identity(_) | Request::Process(_) => return None,
+            Request::Queue(Queue::Private(queue)) => Some((queue.retention, None, None)),
+            Request::Receive(Receive { queue, .. }) => Some((queue.retention, None, None)),
+            Request::Queue(Queue::Named(_)) => None,
+            Request::Postgres(_) | Request::Bucket(_) | Request::Cache(_) | Request::Kv(_) | Request::Identity(_) | Request::Process(_) => return None,
         };
-        let database = app.publishing_database(key).map(|selected| selected.map(|database| Owner::App { app: app.id.clone(), key: database.clone() }));
-        Some(database.map(|database| (requested_owner(app, key, request), [Posting { need, database, kept }])))
+        let database = app.publishing_database(key).map(|selected| selected.and_then(|database| app.address(database)));
+        Some(database.map(|database| (request.address(&app.id, key), [Posting { need, database, kept }])))
     });
     let (postings, unpublished): (Vec<_>, Vec<_>) = postings.partition_result();
     let messages = grouped::<_, _, Vec<_>>(postings).into_iter().filter_map(|(name, postings)| {
@@ -208,12 +205,12 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
     });
     let direct = needs.filter_map(|Need { app, key, request, replicas }| {
         let kind = match request {
-            Request::Bucket(Bucket { name: _, public, expire, lock }) => ShareKind::Bucket(BucketPolicy { public: *public, expire: *expire, lock: *lock }),
-            Request::Cache | Request::Kv => ShareKind::Prefix,
+            Request::Bucket(Bucket { public, expire, lock, .. }) => ShareKind::Bucket(BucketPolicy { public: *public, expire: *expire, lock: *lock }),
+            Request::Cache(_) | Request::Kv(_) => ShareKind::Prefix,
             Request::Identity(identity) => ShareKind::Identity(identity.clone()),
             Request::Postgres(_) | Request::Queue(_) | Request::Receive(_) | Request::Stream(_) | Request::Process(_) => return None,
         };
-        Some(((ServiceKind::from(request), requested_owner(app, key, request)), [(kind, replicas, &app.id)]))
+        Some(((ServiceKind::from(request), request.address(&app.id, key)), [(kind, replicas, &app.id)]))
     });
     let direct = grouped::<_, _, Vec<_>>(direct).into_iter().filter_map(|((category, owner), requests)| {
         let (replicas, consumers): (Vec<_>, Vec<_>) = requests.iter().map(|(_, replicas, app)| (*replicas, *app)).unzip();
@@ -225,7 +222,7 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
     });
     let shares = shares.sorted_by(|left, right| (left.kind, &left.share.owner).cmp(&(right.kind, &right.share.owner))).collect_vec();
     let long = shares.iter().flat_map(|RequestedShare { kind: category, share: Share { owner, kind, native_name, .. }, .. }| {
-        let refuse = |named: &Owner, limit| Site::from(Subject::Owner(named.clone())).refuse(format!("its name at the server passes {limit} characters"));
+        let refuse = |named: &Address, limit| Site::from(named.clone()).refuse(format!("its name at the server passes {limit} characters"));
         let share = interface(category.server()).limit.filter(|&limit| native_name.len() > limit).map(|limit| refuse(owner, limit));
         let senders = kind.received_queues().flat_map(|(_, senders)| senders.keys()).filter(|sender| resource_name(sender, ServiceKind::RelationalDatabase).len() > MAX_IDENTIFIER_LENGTH);
         share.into_iter().chain(senders.map(|sender| refuse(sender, MAX_IDENTIFIER_LENGTH))).collect_vec()

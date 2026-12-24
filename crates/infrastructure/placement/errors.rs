@@ -6,9 +6,8 @@ use microlp::{Stats, TerminationReason};
 use nonempty_collections::NEVec;
 use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::Name;
-use zirbana::reference::{Kind, Owner};
+use zirbana::reference::{Address, Segment};
 
-use crate::address::Address;
 use crate::dependencies::Link;
 use crate::scheduling::Resource;
 
@@ -19,7 +18,7 @@ pub enum PlanError {
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Refusal>),
     #[error("no service instance satisfies `{owner}`")]
-    Unbound { owner: Owner },
+    Unbound { owner: Address },
     #[error("{subject} {reason}")]
     Unconnected { subject: Box<Subject>, reason: String },
     #[error("{}", .0.iter().format("\n"))]
@@ -82,7 +81,7 @@ impl PlacementConflict {
 
 pub(crate) fn none<T>(faults: impl IntoIterator<Item = T>) -> Result<(), NEVec<T>> { NEVec::try_from_vec(faults.into_iter().collect()).map_or(Ok(()), Err) }
 
-pub(crate) fn service(instance: &Name) -> Subject { Subject::Named { kind: Kind::Instance, name: instance.clone() } }
+pub(crate) fn service(instance: &Name) -> Subject { Subject::from(Segment::Instance(instance.clone())) }
 
 impl Resource {
     fn shortage(self, required: u128, held: u128, observed: Option<u64>) -> String {

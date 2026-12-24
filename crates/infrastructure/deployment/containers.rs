@@ -67,7 +67,7 @@ pub(crate) fn spec<I>(
     image: &ImageReference,
     networks: &NEVec<String>,
 ) -> Result<ContainerSpec, DeploymentError> {
-    let Container { id, image: _, command, env, lifetime, keep, port: _, logs, on: () } = container;
+    let Container { id, image: _, command, env, lifetime, keep, port: _, logs, on: (), origin: _, options: _ } = container;
     let Supervision { start, restart, attempts, ready, stop: Stop { signal, within: stop } } = keep;
     let name = project.container_name(id.name());
     let probe = match ready {

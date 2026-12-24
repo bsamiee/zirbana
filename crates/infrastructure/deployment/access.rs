@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana::literal;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, LOCAL, Owner, ProcessReference};
+use zirbana::reference::{Id, Kind, LOCAL, ProcessReference, Segment};
 use zirbana::resource::Request;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
@@ -184,7 +184,7 @@ impl Subject {
             Self::Name(name) | Self::Instance(name) => {
                 let explicit = matches!(self, Self::Instance(_));
                 matches.extend(instances.iter().filter_map(|instance| {
-                    let share = instance.shares.iter().find(|share| matches!(&share.owner, Owner::Backend { name: owner } if owner == name));
+                    let share = instance.shares.iter().find(|share| matches!(share.owner.segments(), [Segment::Bucket(owner)] if owner.as_ref() == name.as_ref()));
                     let selected = instance.name() == name || !explicit && share.is_some();
                     let account = share.map(|share| (Cow::Borrowed(share.native_name.as_str()), share.native_name.as_str()));
                     selected.then(|| (instance, account, format!("{}:{}", Kind::Instance, instance.name())))

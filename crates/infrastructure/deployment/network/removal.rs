@@ -3,6 +3,7 @@ use itertools::Itertools;
 use serde::Serialize;
 use zirbana::names::Name;
 use zirbana::network::Subnet;
+use zirbana::reference::{Origin, ResourceOptions};
 use zirbana_accounts::{Identity, Progress};
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{OperationId, OperationTarget};
@@ -143,7 +144,7 @@ impl Topology<'_> {
 }
 
 async fn clear_routes(vpc: &ProviderNetwork<'_>, prefix: IpNet, run: &mut Provisioning<'_, '_>, selected: impl Fn(IpNet) -> bool) -> Result<(), DeploymentError> {
-    let name = &vpc.declared.name;
+    let name = vpc.declared.id.name();
     let journal = run.state().journal();
     let recorded = journal.iter().filter_map(|(id, _)| match &id.target {
         OperationTarget::SubnetRoute { network, subnet, destination } if network == name && *subnet == prefix && selected(*destination) => journal.current(&id.target).map(|_| *destination),
@@ -164,7 +165,7 @@ async fn clear_routes(vpc: &ProviderNetwork<'_>, prefix: IpNet, run: &mut Provis
 }
 
 async fn remove_table(vpc: &ProviderNetwork<'_>, prefix: IpNet, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
-    let (network, subnet) = (vpc.declared.name.clone(), prefix);
+    let (network, subnet) = (vpc.declared.id.name().clone(), prefix);
     let [attachment, table] = [OperationTarget::SubnetRouteAttachment { network: network.clone(), subnet }, OperationTarget::SubnetRouteTable { network, subnet }];
     let held = [&attachment, &table].map(|target| run.state().journal().current(target).is_some());
     let Some(routes) = routes(vpc, prefix, held.contains(&true)).await? else {
@@ -216,4 +217,4 @@ async fn segment(vpc: &ProviderNetwork<'_>, prefix: IpNet) -> Result<Option<(Net
     Ok(found.map(|found| (parent, Network { revision: None, ..found })))
 }
 
-const fn undeclared(cidr: IpNet) -> Subnet { Subnet { cidr, machines: Vec::new(), routes: Vec::new(), location: None, existing: None, nat: None } }
+const fn undeclared(cidr: IpNet) -> Subnet { Subnet { cidr, machines: Vec::new(), routes: Vec::new(), location: None, nat: None, origin: Origin::Create, options: ResourceOptions { .. } } }
