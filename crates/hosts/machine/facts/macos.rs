@@ -20,7 +20,7 @@ pub(super) fn local(host: &str, (operating_system, kernel, architecture): (Os, S
             .and_then(|version| Ok(Distribution { id: Some(System::distribution_id()), version: Some(version), name: Some(System::long_os_version()?) }))
             .map_err(unreadable(host, "distribution"))
             .into(),
-        boot_id: decode(host, "boot identity", Ctl::new("kern.bootsessionuuid").and_then(|control| control.value_string()).map_err(unreadable(host, "boot identity")), |text| Some(text.into())),
+        boot_id: decode(host, "boot identity", Ctl::new("kern.bootsessionuuid").and_then(|control| control.value_string()).map_err(unreadable(host, "boot identity")), |text| text.parse().ok()),
         cpus: thread::available_parallelism().and_then(|count| NonZero::try_from(count).map_err(io::Error::other)).map_err(unreadable(host, "online CPU count")).into(),
         memory: System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()))
             .map_err(unreadable(host, "memory"))

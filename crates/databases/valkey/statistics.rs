@@ -1,10 +1,9 @@
 use core::fmt;
-use core::str::FromStr;
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use redis::aio::ConnectionLike;
-use redis::{RedisError, cmd};
+use redis::{InfoDict, RedisError, Value, cmd};
 use serde::Serialize;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -67,15 +66,15 @@ impl fmt::Display for ServerSample {
 
 impl ServerSample {
     pub async fn observe(connection: &mut impl ConnectionLike) -> Result<Self, RedisError> {
-        let info = cmd("INFO").arg("ALL").query_async::<String>(connection).await?;
-        Ok(Self::from_info(&info, Timestamp::now()))
+        let info = cmd("INFO").arg("ALL").query_async::<InfoDict>(connection).await?;
+        Ok(Self::sample(&info, Timestamp::now()))
     }
 
     #[must_use]
-    pub fn from_info(info: &str, received: Timestamp) -> Self {
-        let fields = info.lines().filter(|line| !line.starts_with('#')).filter_map(|line| line.split_once(':')).collect::<BTreeMap<_, _>>();
-        let get = |field| fields.get(field).copied();
-        let status = |field, expected: &str, other: &str| match get(field) {
+    pub fn from_info(info: &str, received: Timestamp) -> Self { Self::sample(&InfoDict::new(info), received) }
+
+    fn sample(fields: &InfoDict, received: Timestamp) -> Self {
+        let status = |field, expected: &str, other: &str| match fields.get::<String>(field).as_deref() {
             Some(value) if value == expected => Some(true),
             Some(value) if value == other => Some(false),
             _ => None,
@@ -83,38 +82,39 @@ impl ServerSample {
         let databases = fields
             .iter()
             .filter_map(|(key, text)| {
+                let Value::SimpleString(text) = text else { return None };
                 let digits = key.strip_prefix("db")?;
                 let database = digits.bytes().all(|byte| byte.is_ascii_digit()).then(|| digits.parse().ok()).flatten()?;
                 let values = text.split(',').filter_map(|field| field.split_once('=')).collect::<BTreeMap<_, _>>();
-                let count = |name| read(&values, name);
+                let count = |name| values.get(name)?.parse().ok();
                 Some((database, Keyspace { keys: count("keys"), expires: count("expires"), average_ttl_ms: count("avg_ttl") }))
             })
             .collect();
         Self {
-            time: read(&fields, "server_time_usec").filter(|&time| time > 0).and_then(|time| Timestamp::from_microsecond(time).ok()).unwrap_or(received),
-            version: get("valkey_version").or_else(|| get("redis_version")).map(str::to_owned),
-            role: get("role").map(str::to_owned),
-            uptime: read(&fields, "uptime_in_seconds"),
-            clients: read(&fields, "connected_clients"),
-            blocked_clients: read(&fields, "blocked_clients"),
-            max_clients: read(&fields, "maxclients"),
-            used_memory: read(&fields, "used_memory"),
-            resident_memory: read(&fields, "used_memory_rss"),
-            fragmentation: read::<f64>(&fields, "mem_fragmentation_ratio").filter(|value| value.is_finite()),
-            commands: read(&fields, "total_commands_processed"),
-            rejected: read(&fields, "rejected_connections"),
-            evicted: read(&fields, "evicted_keys"),
-            expired: read(&fields, "expired_keys"),
-            hits: read(&fields, "keyspace_hits"),
-            misses: read(&fields, "keyspace_misses"),
-            received: read(&fields, "total_net_input_bytes"),
-            transmitted: read(&fields, "total_net_output_bytes"),
-            replicas: read(&fields, "connected_slaves"),
-            last_primary_io: read(&fields, "master_last_io_seconds_ago"),
-            changes: read(&fields, "rdb_changes_since_last_save"),
-            append_only_bytes: read(&fields, "aof_current_size"),
-            max_memory: read(&fields, "maxmemory"),
-            last_save: read(&fields, "rdb_last_save_time").and_then(|time| Timestamp::from_second(time).ok()),
+            time: fields.get("server_time_usec").filter(|&time| time > 0).and_then(|time| Timestamp::from_microsecond(time).ok()).unwrap_or(received),
+            version: fields.get("valkey_version").or_else(|| fields.get("redis_version")),
+            role: fields.get("role"),
+            uptime: fields.get("uptime_in_seconds"),
+            clients: fields.get("connected_clients"),
+            blocked_clients: fields.get("blocked_clients"),
+            max_clients: fields.get("maxclients"),
+            used_memory: fields.get("used_memory"),
+            resident_memory: fields.get("used_memory_rss"),
+            fragmentation: fields.get::<f64>("mem_fragmentation_ratio").filter(|value| value.is_finite()),
+            commands: fields.get("total_commands_processed"),
+            rejected: fields.get("rejected_connections"),
+            evicted: fields.get("evicted_keys"),
+            expired: fields.get("expired_keys"),
+            hits: fields.get("keyspace_hits"),
+            misses: fields.get("keyspace_misses"),
+            received: fields.get("total_net_input_bytes"),
+            transmitted: fields.get("total_net_output_bytes"),
+            replicas: fields.get("connected_slaves"),
+            last_primary_io: fields.get("master_last_io_seconds_ago"),
+            changes: fields.get("rdb_changes_since_last_save"),
+            append_only_bytes: fields.get("aof_current_size"),
+            max_memory: fields.get("maxmemory"),
+            last_save: fields.get("rdb_last_save_time").and_then(|time| Timestamp::from_second(time).ok()),
             rdb_save_ok: status("rdb_last_bgsave_status", "ok", "err"),
             aof_enabled: status("aof_enabled", "1", "0"),
             aof_write_ok: status("aof_last_write_status", "ok", "err"),
@@ -123,5 +123,3 @@ impl ServerSample {
         }
     }
 }
-
-fn read<T: FromStr>(fields: &BTreeMap<&str, &str>, name: &str) -> Option<T> { fields.get(name)?.parse().ok() }

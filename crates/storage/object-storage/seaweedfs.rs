@@ -12,6 +12,7 @@ use aws_sdk_s3::types::ObjectLockRetentionMode;
 use aws_types::SdkConfig;
 use futures::{StreamExt, future, stream};
 use nonempty_collections::NEVec;
+use percent_encoding::percent_decode_str;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use url::form_urlencoded;
@@ -258,8 +259,7 @@ impl Server {
             Err(error) => return Err(read_error(OPERATION, name)(error)),
         };
         let trimmed = document.trim_start();
-        let is_encoded = !trimmed.starts_with('{') && !trimmed.contains(['&', '=']);
-        let decoded = is_encoded.then(|| form_urlencoded::parse(trimmed.as_bytes()).next().map(|(body, _)| body.into_owned())).flatten();
+        let decoded = (!trimmed.starts_with('{')).then(|| percent_decode_str(trimmed).decode_utf8()).transpose().map_err(|error| StorageError::unreadable(OPERATION, name, error))?;
         decode(decoded.as_deref().unwrap_or(&document)).map(Some).map_err(|source| StorageError::unreadable(OPERATION, name, source))
     }
 }

@@ -6,9 +6,7 @@ use std::error::Report;
 use std::sync::Arc;
 
 use oci_spec::image::{Arch, Os};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
 use serde_with::{DurationMicroSeconds, SerializeDisplay};
 use uuid::Uuid;
 
@@ -146,10 +144,6 @@ fn unreadable<E: Into<Box<dyn Error + Send + Sync>>>(host: &str, subject: &str) 
     move |source| MachineError::Failed { host: host.to_owned(), operation: format!("read {subject}"), source: Some(source.into()) }
 }
 
-fn decode<T: DeserializeOwned>(host: &str, subject: &str, text: Result<String, MachineError>, shape: impl FnOnce(&str) -> Option<Value>) -> Fact<T> {
-    text.and_then(|text| {
-        let reading = |source| MachineError::Malformed { host: host.to_owned(), subject: subject.to_owned(), source };
-        serde_path_to_error::deserialize(shape(&text).ok_or_else(|| reading(None))?).map_err(|source| reading(Some(Box::new(source))))
-    })
-    .into()
+fn decode<T>(host: &str, subject: &str, text: Result<String, MachineError>, parse: impl FnOnce(&str) -> Option<T>) -> Fact<T> {
+    text.and_then(|text| parse(&text).ok_or_else(|| MachineError::Malformed { host: host.to_owned(), subject: subject.to_owned(), source: None })).into()
 }

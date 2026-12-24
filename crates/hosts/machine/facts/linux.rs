@@ -1,14 +1,15 @@
 #[cfg(feature = "ssh")]
 use core::array;
+use core::num::NonZero;
+use core::time::Duration;
 
 use oci_spec::image::{Arch, Os};
-use serde_json::Value;
 
 #[cfg(feature = "ssh")]
 use super::platform;
 #[cfg(target_os = "linux")]
 use super::unreadable;
-use super::{Host, PressureResource, decode};
+use super::{Distribution, Host, Memory, Pressure, PressureResource, Stall, decode};
 use crate::errors::MachineError;
 #[cfg(feature = "ssh")]
 use crate::machine::Machine;
@@ -52,31 +53,55 @@ fn host(host: &str, (operating_system, kernel, architecture): (Os, String, Arch)
         architecture,
         operating_system,
         kernel,
-        distribution: decode(host, "distribution", release, |text| {
-            Some(shlex::split(text)?.into_iter().filter_map(|word| word.split_once('=').map(|(name, value)| (name.to_owned(), value.to_owned()))).collect())
-        }),
-        boot_id: decode(host, "boot identity", boot, |text| Some(text.trim_ascii().into())),
+        distribution: decode(host, "distribution", release, distribution),
+        boot_id: decode(host, "boot identity", boot, |text| text.trim_ascii().parse().ok()),
         cpus: decode(host, "online CPU count", stat, |text| {
-            Some(
-                text.lines()
-                    .filter(|line| line.strip_prefix("cpu").and_then(|rest| rest.split_once(' ')).is_some_and(|(index, _)| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())))
-                    .count()
-                    .into(),
-            )
+            let count = text.lines().filter_map(|line| line.split_ascii_whitespace().next()?.strip_prefix("cpu")?.parse::<u32>().ok()).count();
+            NonZero::new(u32::try_from(count).ok()?)
         }),
-        memory: decode(host, "memory", meminfo, |text| Some(text.lines().filter_map(|line| line.split_once(':')).map(|(name, amount)| (name, bytes(amount.trim_ascii()))).collect())),
-        load: decode(host, "load average", loadavg, |text| Some(text.split_ascii_whitespace().take(3).map(scalar).collect())),
+        memory: decode(host, "memory", meminfo, |text| {
+            let bytes = |field| text.lines().find_map(|line| line.strip_prefix(field))?.trim_ascii().strip_suffix(" kB")?.parse::<u64>().ok()?.checked_mul(bytesize::KIB);
+            Some(Memory { total: NonZero::new(bytes("MemTotal:")?)?, available: bytes("MemAvailable:") })
+        }),
+        load: decode(host, "load average", loadavg, |text| {
+            let [one, five, fifteen] = text.split_ascii_whitespace().next_chunk().ok()?;
+            Some([one.parse().ok()?, five.parse().ok()?, fifteen.parse().ok()?])
+        }),
         pressure: [(PressureResource::Cpu, cpu), (PressureResource::Memory, memory), (PressureResource::Io, io)]
-            .map(|(resource, report)| (resource, decode(host, &format!("{resource} pressure"), report, |text| Some(stalls(resource, text)))))
+            .map(|(resource, report)| (resource, decode(host, &format!("{resource} pressure"), report, |text| stalls(resource, text))))
             .into(),
     }
 }
 
-fn stalls(resource: PressureResource, report: &str) -> Value {
-    let stall = |fields: &str| fields.split_ascii_whitespace().filter_map(|field| field.split_once('=')).map(|(name, amount)| (name, scalar(amount))).collect::<Value>();
-    report.lines().filter_map(|line| line.split_once(' ')).filter(|&(scope, _)| (resource, scope) != (PressureResource::Cpu, "full")).map(|(scope, fields)| (scope, stall(fields))).collect()
+fn distribution(text: &str) -> Option<Distribution> {
+    let mut release = Distribution { id: None, version: None, name: None };
+    for line in text.lines().map(str::trim_ascii).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let Some((name, value)) = line.split_once('=') else { continue };
+        let field = match name {
+            "ID" => &mut release.id,
+            "VERSION_ID" => &mut release.version,
+            "PRETTY_NAME" => &mut release.name,
+            _ => continue,
+        };
+        *field = Some(shlex::split(value)?.join(" "));
+    }
+    Some(release)
 }
 
-fn bytes(amount: &str) -> Value { amount.strip_suffix(" kB").and_then(|count| count.parse::<u64>().ok()?.checked_mul(bytesize::KIB)).map_or_else(|| amount.into(), Value::from) }
-
-fn scalar(text: &str) -> Value { text.parse().unwrap_or_else(|_| text.into()) }
+fn stalls(resource: PressureResource, report: &str) -> Option<Pressure> {
+    let reading = |scope| report.lines().find_map(|line| line.strip_prefix(scope));
+    let stall = |fields: &str| {
+        let value = |name| fields.split_ascii_whitespace().find_map(|field| field.strip_prefix(name));
+        Some(Stall {
+            avg10: value("avg10=")?.parse().ok()?,
+            avg60: value("avg60=")?.parse().ok()?,
+            avg300: value("avg300=")?.parse().ok()?,
+            total: Duration::from_micros(value("total=")?.parse().ok()?),
+        })
+    };
+    let full = match (resource, reading("full ")) {
+        (PressureResource::Cpu, _) | (_, None) => None,
+        (_, Some(fields)) => Some(stall(fields)?),
+    };
+    Some(Pressure { some: stall(reading("some ")?)?, full })
+}

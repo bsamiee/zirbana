@@ -11,7 +11,6 @@ use backon::{ExponentialBuilder, Retryable};
 use flate2::bufread::GzEncoder;
 use http_body_util::{BodyExt, Collected, Limited};
 use jiff::Timestamp;
-use jiff::fmt::rfc2822;
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
 use percent_encoding::percent_decode_str;
 use prost::Message;
@@ -378,7 +377,7 @@ fn is_oversized(status: &tonic::Status) -> bool {
 
 fn retry_delay(value: &HeaderValue) -> Option<Duration> {
     let text = value.to_str().ok()?.trim();
-    text.parse().ok().map(Duration::from_secs).or_else(|| Duration::try_from(rfc2822::parse(text).ok()?.timestamp().duration_since(Timestamp::now())).ok())
+    text.parse().ok().map(Duration::from_secs).or_else(|| Duration::try_from(Timestamp::try_from(httpdate::parse_http_date(text).ok()?).ok()?.duration_since(Timestamp::now())).ok())
 }
 
 fn error_message(body: &[u8], media: Option<Encoding>) -> Option<String> {

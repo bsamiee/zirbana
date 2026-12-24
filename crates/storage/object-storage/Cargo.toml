@@ -21,7 +21,7 @@ required-features = ["seaweedfs"]
 
 [features]
 backblaze = ["dep:reqwest", "dep:url", "dep:zirbana-accounts"]
-seaweedfs = ["dep:aws-sdk-iam", "dep:nonempty-collections", "dep:url", "dep:validated"]
+seaweedfs = ["dep:aws-sdk-iam", "dep:nonempty-collections", "dep:percent-encoding", "dep:url", "dep:validated"]
 transfers = ["dep:aws-s3-transfer", "tokio/rt", "tokio/sync"]
 
 [dependencies]
@@ -35,6 +35,7 @@ futures = { workspace = true, features = ["alloc"] }
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 nonempty-collections = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["json", "rustls"], optional = true }
 secrecy.workspace = true
 serde.workspace = true
