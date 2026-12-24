@@ -19,6 +19,7 @@ default = ["stdio"]
 stdio = ["rmcp/transport-io"]
 
 [dependencies]
+clap.workspace = true
 derive_more = { workspace = true, features = ["debug"] }
 fs-err = { workspace = true, features = ["tokio"] }
 jiff = { workspace = true, features = ["serde", "std"] }

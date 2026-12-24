@@ -2,6 +2,7 @@ use core::num::NonZero;
 use std::error::Report;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rmcp::ErrorData;
 use rmcp::handler::server::common::FromContextPart;
@@ -11,7 +12,8 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, EmptyObject, JsonObject
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::task_manager::{TaskContext, TaskExit};
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
-use schemars::JsonSchema;
+use schemars::transform::{RecursiveTransform, Transform};
+use schemars::{JsonSchema, Schema};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -260,7 +262,7 @@ impl Answer {
 pub(crate) fn router() -> ToolRouter<Session> {
     let mut registered = Registered(
         ToolRouter::new()
-            .with_route(route(tool::<EmptyObject>("config", "Evaluate the definition and return its document", Effect::Read).with_output_schema::<Document>(), "config", config))
+            .with_route(route(plain::<EmptyObject>("config", "Evaluate the definition and return its document", Effect::Read).with_output_schema::<Document>(), "config", config))
             .with_route(route(tool::<Logs>(Logs::NAME, Logs::ABOUT, Effect::Read).with_output_schema::<Streams>(), Logs::NAME, logs))
             .with_route(command::<Exec>(Exec::NAME, Exec::ABOUT, async |exec, run, host, streams| exec.capture(run, host, streams).await))
             .with_route(command::<Connect>(Connect::NAME, Connect::ABOUT, async |connect, run, host, streams| connect.capture(run, host, streams).await)),
@@ -283,7 +285,7 @@ async fn answer<R: Request>(request: R, run: &mut Run, host: &Host) -> Result<An
     Ok(Answer::of(value, answered))
 }
 
-fn command<R: DeserializeOwned + JsonSchema + 'static>(
+fn command<R: DeserializeOwned + JsonSchema + clap::Args + 'static>(
     name: &'static str,
     about: &'static str,
     capture: impl AsyncFnOnce(R, &mut Run, &Host, (&mut Capture, &mut Capture)) -> Result<zirbana_terminal::process::Output<Cancel>, DeploymentError> + Clone + 'static,
@@ -301,7 +303,26 @@ fn route<R: DeserializeOwned + 'static>(tool: Tool, command: &'static str, work:
     })
 }
 
-fn tool<R: JsonSchema + 'static>(name: &'static str, about: &'static str, effect: Effect) -> Tool {
+fn tool<R: JsonSchema + clap::Args + 'static>(name: &'static str, about: &'static str, effect: Effect) -> Tool {
+    let mut tool = plain::<R>(name, about, effect);
+    let command = R::augment_args(clap::Command::default());
+    let mut schema = Schema::from(Arc::unwrap_or_clone(tool.input_schema));
+    RecursiveTransform(|level: &mut Schema| describe(&command, level)).transform(&mut schema);
+    tool.input_schema = Arc::new(schema.ensure_object().clone());
+    tool
+}
+
+fn describe(command: &clap::Command, schema: &mut Schema) {
+    let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
+    properties.into_iter().flatten().filter_map(|(name, property)| Some((name, property.as_object_mut()?))).for_each(|(name, property)| {
+        let argument = command.get_arguments().find(|argument| argument.get_id().as_str().replace('_', "").eq_ignore_ascii_case(name));
+        if let Some(help) = argument.and_then(clap::Arg::get_help) {
+            property.entry("description").or_insert_with(|| help.to_string().into());
+        }
+    });
+}
+
+fn plain<R: JsonSchema + 'static>(name: &'static str, about: &'static str, effect: Effect) -> Tool {
     let annotations = ToolAnnotations::new()
         .read_only(matches!(effect, Effect::Read | Effect::ReadLocal))
         .destructive(matches!(effect, Effect::Replace | Effect::Run))

@@ -1,4 +1,3 @@
-use core::mem;
 use core::net::SocketAddr;
 use core::num::NonZero;
 use std::ffi::OsString;
@@ -103,60 +102,50 @@ impl Subcommand for Requested {
             ("telemetry", "Collect, query and explore deployment telemetry"),
         ];
         let groups = groups.map(|(name, about)| clap::Command::new(name).about(about).subcommand_required(true).arg_required_else_help(true));
-        let mut declared = Declared(command.subcommands(groups));
-        each(&mut declared);
-        declared.add::<Serve>(Serve::NAME, "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver");
-        declared.0
+        Operation::all().into_iter().fold(command.subcommands(groups), |held, Operation { path, about, arguments, .. }| match path.split_once(' ') {
+            Some((group, name)) => held.mut_subcommand(group, |group| group.subcommand(arguments(clap::Command::new(name).about(about)))),
+            None => held.subcommand(arguments(clap::Command::new(path).about(about))),
+        })
     }
 
     fn augment_subcommands_for_update(command: clap::Command) -> clap::Command { Self::augment_subcommands(command) }
 
-    fn has_subcommand(name: &str) -> bool { Self::augment_subcommands(clap::Command::default()).find_subcommand(name).is_some() }
+    fn has_subcommand(name: &str) -> bool { Operation::all().iter().any(|operation| operation.path.split(' ').next() == Some(name)) }
 }
 
 impl FromArgMatches for Requested {
     fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
-        let mut selected = Selected { matches, request: Err(clap::Error::new(ErrorKind::MissingSubcommand)) };
-        each(&mut selected);
-        selected.read(Serve::NAME, serve::telemetry);
-        selected.request
+        let selected = |operation: Operation| Some((operation.read)(operation.path.split(' ').try_fold(matches, |held, name| held.subcommand_matches(name))?));
+        Operation::all().into_iter().find_map(selected).unwrap_or_else(|| Err(clap::Error::new(ErrorKind::MissingSubcommand)))
     }
 
     fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> { Self::from_arg_matches(matches).map(|selected| *self = selected) }
 }
 
-struct Declared(clap::Command);
+struct Operation {
+    path: &'static str,
+    about: &'static str,
+    arguments: fn(clap::Command) -> clap::Command,
+    read: Box<dyn Fn(&ArgMatches) -> Result<Requested, clap::Error>>,
+}
 
-impl Declared {
-    fn add<A: Args>(&mut self, path: &'static str, about: &'static str) {
-        let leaf = |name| A::augment_args(clap::Command::new(name).about(about));
-        let command = mem::take(&mut self.0);
-        self.0 = match path.split_once(' ') {
-            Some((group, name)) => command.mut_subcommand(group, |group| group.subcommand(leaf(name))),
-            None => command.subcommand(leaf(path)),
-        };
+impl Operation {
+    fn new<A: Args + 'static>(path: &'static str, about: &'static str, run: fn(Project, A) -> Result<ExitCode, CliError>) -> Self {
+        let read = move |matches: &ArgMatches| A::from_arg_matches(matches).map(|arguments| Requested(Box::new(move |project| run(project, arguments))));
+        Self { path, about, arguments: A::augment_args, read: Box::new(read) }
+    }
+
+    fn all() -> Vec<Self> {
+        let mut listed = Listed(vec![Self::new("telemetry serve", "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver", serve::telemetry)]);
+        each(&mut listed);
+        listed.0
     }
 }
 
-impl Visitor for Declared {
-    fn visit<R: Request>(&mut self) { self.add::<Report<R>>(R::NAME, R::ABOUT); }
-}
+struct Listed(Vec<Operation>);
 
-struct Selected<'matches> {
-    matches: &'matches ArgMatches,
-    request: Result<Requested, clap::Error>,
-}
-
-impl Selected<'_> {
-    fn read<A: Args + 'static>(&mut self, path: &str, operation: impl FnOnce(Project, A) -> Result<ExitCode, CliError> + 'static) {
-        if let Some(matches) = path.split(' ').try_fold(self.matches, |matches, name| matches.subcommand_matches(name)) {
-            self.request = A::from_arg_matches(matches).map(|arguments| Requested(Box::new(|project| operation(project, arguments))));
-        }
-    }
-}
-
-impl Visitor for Selected<'_> {
-    fn visit<R: Request>(&mut self) { self.read(R::NAME, Project::answer::<R>); }
+impl Visitor for Listed {
+    fn visit<R: Request>(&mut self) { self.0.push(Operation::new(R::NAME, R::ABOUT, Project::answer::<R>)); }
 }
 
 #[derive(Debug, Args)]
@@ -181,10 +170,6 @@ pub(crate) struct Serve {
     pub(crate) request_timeout: Option<Duration>,
     #[command(flatten)]
     pub(crate) format: Format,
-}
-
-impl Serve {
-    const NAME: &'static str = "telemetry serve";
 }
 
 // --- [SERVICES]

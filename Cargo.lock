@@ -10080,6 +10080,7 @@ dependencies = [
 name = "zirbana-mcp"
 version = "0.0.0"
 dependencies = [
+ "clap",
  "derive_more",
  "fs-err",
  "jiff 1.1.1",

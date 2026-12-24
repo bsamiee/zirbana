@@ -63,18 +63,14 @@ pub struct BackupTest {
     #[serde(default)]
     pub environment: Target,
     #[arg(help = "The PostgreSQL service the archive came from")]
-    #[schemars(description = "The PostgreSQL service the archive came from")]
     pub instance: Option<Name>,
     #[arg(help = "The database the archive holds")]
-    #[schemars(description = "The database the archive holds")]
     pub database: Option<String>,
     #[arg(help = "Archive UUID. Use latest or omit it for the newest retained archive")]
     pub archive: Option<ArchiveId>,
     #[arg(long, value_name = "APP.REQUEST", help = "Capture this live database request instead of reading an archive")]
-    #[schemars(description = "Capture this live database request, as app.request, instead of reading an archive")]
     pub live: Option<String>,
     #[arg(long, help = "Use a named machine's Docker engine instead of the local engine")]
-    #[schemars(description = "Use a named machine's Docker engine instead of the local engine")]
     pub machine: Option<Name>,
 }
 

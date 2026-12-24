@@ -34,8 +34,7 @@ impl Request for Inspect {
 pub struct Revisions {
     #[arg(help = "The named environment")]
     pub environment: Name,
-    #[arg(long, help = "Maximum number of revisions to print")]
-    #[schemars(description = "Maximum number of revisions to return")]
+    #[arg(long, help = "Maximum number of revisions to return")]
     pub limit: Option<NonZero<usize>>,
 }
 
@@ -56,7 +55,6 @@ pub struct Repair {
     #[arg(help = "The named environment")]
     pub environment: Name,
     #[arg(long, help = "Limit recovery to this machine and its assigned operations")]
-    #[schemars(description = "Limit recovery to this machine and its assigned operations")]
     pub machine: Option<Name>,
 }
 

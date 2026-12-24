@@ -32,16 +32,13 @@ use crate::{DeploymentError, inventory, remote};
 #[serde(deny_unknown_fields)]
 pub struct Daemon {
     #[arg(value_enum, help = "Read process state or restart an installed daemon")]
-    #[schemars(description = "Read supervisor state or request a restart")]
     pub action: DaemonAction,
     #[arg(help = "The daemon's name in the project")]
-    #[schemars(description = "Daemon name in the project")]
     pub name: Name,
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
     pub environment: Target,
     #[arg(long, help = "Limit the operation to this machine in a named environment")]
-    #[schemars(description = "Restrict the operation to a machine in a named environment")]
     pub machine: Option<Name>,
 }
 
@@ -82,7 +79,7 @@ struct Installation {
 pub enum DaemonError {
     #[error("select a named environment to use --machine")]
     LocalMachine,
-    #[error("environment `{environment}` has no SSH machine{}", selected(.machine.as_ref()))]
+    #[error("environment `{environment}` has no SSH machine{}", .machine.as_ref().map_or_else(String::new, |name| format!(" named `{name}`")))]
     Machine { environment: Name, machine: Option<Name> },
     #[error("daemon `{name}` has no installed unit in `{environment}`{}", .machine.as_ref().map_or_else(String::new, |target| format!(" on `{target}`")))]
     Missing { name: Name, environment: String, machine: Option<Name> },
@@ -184,29 +181,24 @@ impl Daemon {
     }
 
     async fn complete(&self, report: &mut DaemonReport<'_>, found: Vec<Result<Installation, DeploymentError>>) -> Result<Option<DeploymentError>, DeploymentError> {
-        let (units, mut failures): (Vec<_>, Vec<_>) = found.into_iter().partition_result();
+        let (units, failures): (Vec<_>, Vec<_>) = found.into_iter().partition_result();
         match self.action {
             DaemonAction::Status => {
                 let observed = stream::iter(units).map(async |unit| unit.answer(self.action).await).buffered(processors()?.get()).collect::<Vec<_>>().await;
                 let (instances, unavailable): (Vec<_>, Vec<_>) = observed.into_iter().partition_result();
                 report.instances = instances;
-                failures.extend(unavailable);
-                Ok(DeploymentError::all(failures).err())
+                Ok(DeploymentError::all(failures.into_iter().chain(unavailable)).err())
             }
             DaemonAction::Restart => {
                 DeploymentError::all(failures)?;
-                match units.into_iter().exactly_one() {
-                    Ok(unit) => report.instances.push(unit.answer(self.action).await?),
-                    Err(remaining) => {
-                        let locations = remaining.map(|unit| format!("{} ({})", machine_name(unit.machine.as_ref()), unit.id.scope)).collect::<Vec<_>>();
-                        return Err(if locations.is_empty() {
-                            DaemonError::Missing { name: self.name.clone(), environment: report.environment.to_owned(), machine: self.machine.clone() }
-                        } else {
-                            DaemonError::Ambiguous { name: self.name.clone(), locations }
-                        }
-                        .into());
+                let unit = units.into_iter().exactly_one().map_err(|remaining| {
+                    let locations = remaining.map(|unit| format!("{} ({})", machine_name(unit.machine.as_ref()), unit.id.scope)).collect::<Vec<_>>();
+                    match locations.as_slice() {
+                        [] => DaemonError::Missing { name: self.name.clone(), environment: report.environment.to_owned(), machine: self.machine.clone() },
+                        _ => DaemonError::Ambiguous { name: self.name.clone(), locations },
                     }
-                }
+                })?;
+                report.instances.push(unit.answer(self.action).await?);
                 Ok(None)
             }
         }
@@ -268,8 +260,6 @@ fn on_machine(machine: Option<&Name>, error: DeploymentError) -> DeploymentError
         None => error,
     }
 }
-
-fn selected(machine: Option<&Name>) -> String { machine.map_or_else(String::new, |name| format!(" named `{name}`")) }
 
 fn machine_name(machine: Option<&Name>) -> &str { machine.map_or("this machine", AsRef::<str>::as_ref) }
 

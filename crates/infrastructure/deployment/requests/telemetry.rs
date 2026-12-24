@@ -34,16 +34,12 @@ use crate::{DeploymentError, metrics};
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct History {
     #[arg(long = "history", help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    #[schemars(description = "SQLite observation database. Defaults to the engine's user store")]
     pub file: Option<PathBuf>,
     #[arg(long, help = "Keep observations received within this period")]
-    #[schemars(description = "Keep observations received within this period")]
     pub retain_for: Option<Duration>,
     #[arg(long, help = "Maximum retained batches")]
-    #[schemars(description = "Maximum retained batches")]
     pub retain_batches: Option<NonZero<u32>>,
     #[arg(long, help = "Maximum retained OTLP payload bytes")]
-    #[schemars(description = "Maximum retained OTLP payload bytes")]
     pub retain_bytes: Option<Size>,
 }
 
@@ -65,11 +61,9 @@ pub struct Metrics {
     #[serde(default)]
     pub environment: Target,
     #[arg(long, help = "Send samples to an OpenTelemetry collector using its OTLP environment settings")]
-    #[schemars(description = "Send samples to an OpenTelemetry collector using its OTLP environment settings")]
     #[serde(default)]
     pub otlp: bool,
     #[arg(long, help = "Store the sample in the local observation history")]
-    #[schemars(description = "Store the sample in the local observation history")]
     #[serde(default)]
     pub retain: bool,
     #[command(flatten)]
@@ -109,10 +103,10 @@ pub struct Cost {
 #[serde(deny_unknown_fields)]
 pub struct BillingPeriod {
     #[arg(long = "billed-from", required = false, requires = "until", help = "Read account billing for a date range starting on this UTC date")]
-    #[schemars(with = "String", extend("format" = "date"), description = "First UTC date of the account billing to read")]
+    #[schemars(with = "String", extend("format" = "date"))]
     pub from: Date,
     #[arg(long = "billed-until", required = false, requires = "from", help = "End date excluded from account billing reads")]
-    #[schemars(with = "String", extend("format" = "date"), description = "End date excluded from account billing reads")]
+    #[schemars(with = "String", extend("format" = "date"))]
     pub until: Date,
 }
 
@@ -141,7 +135,6 @@ pub struct ReleaseImport {
     #[serde(default)]
     pub history: History,
     #[arg(long, help = "Also export release signals using OpenTelemetry collector settings")]
-    #[schemars(description = "Also export release signals using OpenTelemetry collector settings")]
     #[serde(default)]
     pub otlp: bool,
 }
@@ -170,7 +163,6 @@ pub struct Query {
     #[serde(default)]
     pub kind: QueryKind,
     #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    #[schemars(description = "SQLite observation database. Defaults to the engine's user store")]
     pub history: Option<PathBuf>,
     #[arg(long, allow_negative_numbers = true, help = "First timestamp to include in RFC 3339 or Unix seconds. Defaults to one hour before --until")]
     pub since: Option<Moment>,
@@ -189,13 +181,10 @@ pub struct Query {
     #[arg(long, help = "OpenTelemetry trace ID, 32 hexadecimal characters")]
     pub trace: Option<String>,
     #[arg(long, help = "Continue at the returned cursor for an earlier batch")]
-    #[schemars(description = "Continue at the returned cursor for an earlier batch")]
     pub before: Option<i64>,
     #[arg(long, help = "Maximum records per report. Defaults to 100")]
-    #[schemars(description = "Maximum records per report. Defaults to 100")]
     pub limit: Option<NonZero<u32>>,
     #[arg(long, requires = "deployment", conflicts_with = "before", help = "Compare route timings with this deployment ID")]
-    #[schemars(description = "Compare route timings of `deployment` with this deployment ID")]
     pub baseline: Option<String>,
 }
 
@@ -229,21 +218,20 @@ pub struct Probe {
     pub endpoint: Url,
     #[arg(long, help = "HTTP method. Defaults to GET")]
     #[serde_as(as = "Option<DisplayFromStr>")]
-    #[schemars(with = "Option<String>", description = "HTTP method. Defaults to GET")]
+    #[schemars(with = "Option<String>")]
     pub method: Option<Method>,
     #[arg(long = "header", value_name = "NAME:VALUE", help = "Send an HTTP request header. Repeat for multiple headers")]
     #[serde(default)]
     pub headers: Vec<HeaderArgument>,
     #[arg(long, help = "Maximum time for one request")]
-    #[schemars(description = "Maximum time for one request")]
     pub timeout: Option<Duration>,
     #[arg(long, help = "First accepted status")]
     #[serde_as(as = "Option<DisplayFromStr>")]
-    #[schemars(with = "Option<String>", description = "First accepted status")]
+    #[schemars(with = "Option<String>")]
     pub expect_from: Option<StatusCode>,
     #[arg(long, help = "Last accepted status")]
     #[serde_as(as = "Option<DisplayFromStr>")]
-    #[schemars(with = "Option<String>", description = "Last accepted status")]
+    #[schemars(with = "Option<String>")]
     pub expect_to: Option<StatusCode>,
     #[arg(long, help = "Continue probing on the stated cadence")]
     #[serde(skip)]
@@ -297,7 +285,6 @@ pub struct Objective {
     #[command(flatten)]
     pub identity: ProbeArguments,
     #[arg(long, help = "Target availability as a fraction between zero and one")]
-    #[schemars(description = "Target availability as a fraction between zero and one")]
     pub target: f64,
     #[arg(long, default_value_t = Objective::week())]
     #[serde(default = "Objective::week")]
@@ -308,7 +295,6 @@ pub struct Objective {
     #[serde(default)]
     pub alerts: Vec<AlertArgument>,
     #[arg(long, requires = "alerts", help = "POST firing and recovery transitions to this URL")]
-    #[schemars(description = "POST firing and recovery transitions of the alerts to this URL")]
     pub webhook: Option<Url>,
     #[arg(long, default_value_t = Objective::webhook_limit())]
     #[serde(default = "Objective::webhook_limit")]

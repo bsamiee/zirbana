@@ -56,8 +56,7 @@ pub struct Plan {
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
     pub environment: Target,
-    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Save the plan for `apply`")]
-    #[schemars(description = "Project file that receives the plan for `apply`")]
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Save the plan to this file for `apply`")]
     pub out: Option<PathBuf>,
 }
 
@@ -91,11 +90,9 @@ impl Request for Plan {
 pub struct Apply {
     #[arg(help = "The environment. Defaults to local")]
     pub environment: Option<Target>,
-    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Apply or resume the plan that `plan`, `rollback` or `destroy` saved")]
-    #[schemars(description = "Apply or resume the plan that `plan`, `rollback` or `destroy` saved to this project file. It names its environment")]
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Apply or resume the plan that `plan`, `rollback` or `destroy` saved to this file")]
     pub plan: Option<PathBuf>,
     #[arg(long, help = "Maximum concurrent operations of a deployment. Defaults to the controller's available processors")]
-    #[schemars(description = "Maximum concurrent operations of a deployment. Defaults to the controller's available processors")]
     pub parallel: Option<NonZero<usize>>,
 }
 
@@ -128,7 +125,6 @@ pub struct Rollback {
     #[arg(help = "The named environment")]
     pub environment: Name,
     #[arg(long, value_name = "UUID", help = "Select a revision instead of the last applied predecessor")]
-    #[schemars(description = "Select a revision instead of the last applied predecessor")]
     pub to: Option<Uuid>,
     #[command(flatten)]
     #[serde(flatten)]
@@ -157,11 +153,9 @@ pub struct Destroy {
     #[arg(help = "The named environment")]
     pub environment: Name,
     #[arg(long, help = "Select all workloads instead of obsolete resources")]
-    #[schemars(description = "Select all workloads instead of obsolete resources")]
     #[serde(default)]
     pub workloads: bool,
     #[arg(long, value_name = "RESOURCE", help = "Delete the data of an undeclared resource the plan keeps, named as it prints it")]
-    #[schemars(description = "Undeclared resources whose data is deleted, named as the plan prints them")]
     #[serde(default)]
     pub delete: Vec<String>,
     #[command(flatten)]
@@ -196,8 +190,7 @@ pub struct Review {
     #[arg(long, help = "Apply the plan")]
     #[serde(skip)]
     pub apply: bool,
-    #[arg(long, conflicts_with = "apply", value_name = "FILE", value_hint = ValueHint::FilePath, help = "Save the plan for `apply`")]
-    #[schemars(description = "Project file that receives the plan for `apply`")]
+    #[arg(long, conflicts_with = "apply", value_name = "FILE", value_hint = ValueHint::FilePath, help = "Save the plan to this file for `apply`")]
     pub out: Option<PathBuf>,
 }
 

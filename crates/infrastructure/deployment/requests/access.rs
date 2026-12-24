@@ -65,10 +65,8 @@ pub struct Logs {
     #[serde(skip)]
     pub follow: bool,
     #[arg(long, help = "Show only the last N lines before following")]
-    #[schemars(description = "Read only the last lines")]
     pub tail: Option<usize>,
     #[arg(long, help = "Include the recorded timestamp of each line")]
-    #[schemars(description = "Include the recorded timestamp of each line")]
     #[serde(default)]
     pub timestamps: bool,
     #[arg(long, allow_negative_numbers = true, help = "First timestamp to include, in RFC 3339 or Unix seconds")]
