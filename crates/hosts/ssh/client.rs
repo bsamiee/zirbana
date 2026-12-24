@@ -86,7 +86,7 @@ impl Client {
         }
     }
 
-    pub async fn open_stream(mut options: ClientConfig, stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Result<Self, SshError> {
+    pub async fn open_stream(mut options: ClientConfig, stream: impl AsyncRead + AsyncWrite + Send + 'static) -> Result<Self, SshError> {
         options.jump = None;
         options.opening(async move |prepared| Self::connect(prepared, stream, true).await).await
     }
@@ -158,7 +158,7 @@ impl Client {
         .await
     }
 
-    async fn connect(mut options: ClientConfig, stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, caller_stream: bool) -> Result<Self, SshError> {
+    async fn connect(mut options: ClientConfig, stream: impl AsyncRead + AsyncWrite + Send + 'static, caller_stream: bool) -> Result<Self, SshError> {
         let keep = CancellationToken::new();
         let initializing = keep.clone().drop_guard();
         let state = Arc::new(SessionState::default());
@@ -169,7 +169,7 @@ impl Client {
             config.keepalive_interval = Some(interval);
             config.keepalive_max = retries.get();
         }
-        let stream = CancellableStream { stream, cancelled: Box::pin(keep.cancelled_owned()) };
+        let stream = CancellableStream::new(stream, keep);
         let mut handle = client::connect_stream(Arc::new(config), stream, remote).await.map_err(|error| match error {
             SshError::Ssh(source) => state.context(&options.host, "negotiate the connection", *source),
             error => error,
@@ -195,7 +195,7 @@ impl Client {
             }
         }
         match options.host_keys {
-            HostKeyPolicy::AcceptNew => options.host_keys = HostKeyPolicy::Known(key.clone()),
+            HostKeyPolicy::AcceptNew => options.host_keys = HostKeyPolicy::Known(vec![key.clone()]),
             HostKeyPolicy::CertificateAuthority(_) | HostKeyPolicy::Known(_) => (),
         }
         let sessions = options.max_sessions.map(|limit| Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS))));
@@ -268,25 +268,27 @@ impl client::Handler for Handler {
     }
 }
 
-struct CancellableStream<S> {
-    stream: S,
+pub(crate) struct CancellableStream<S> {
+    stream: Pin<Box<S>>,
     cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
-impl<S: Unpin> CancellableStream<S> {
+impl<S> CancellableStream<S> {
+    pub(crate) fn new(stream: S, ended: CancellationToken) -> Self { Self { stream: Box::pin(stream), cancelled: Box::pin(ended.cancelled_owned()) } }
+
     fn poll_active<T>(&mut self, cx: &mut Context<'_>, next: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         match self.cancelled.as_mut().poll(cx) {
             Poll::Ready(()) => Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())),
-            Poll::Pending => next(Pin::new(&mut self.stream), cx),
+            Poll::Pending => next(self.stream.as_mut(), cx),
         }
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for CancellableStream<S> {
+impl<S: AsyncRead> AsyncRead for CancellableStream<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> { self.poll_active(cx, |stream, context| stream.poll_read(context, buffer)) }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for CancellableStream<S> {
+impl<S: AsyncWrite> AsyncWrite for CancellableStream<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &[u8]) -> Poll<io::Result<usize>> { self.poll_active(cx, |stream, context| stream.poll_write(context, buffer)) }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.poll_active(cx, AsyncWrite::poll_flush) }

@@ -1,8 +1,7 @@
 use core::{future, iter};
 use std::ffi::OsString;
 
-use russh::{Pty, Sig};
-use rustix::process::Signal;
+use russh::Pty;
 use rustix::termios::{InputModes, LocalModes, OutputModes, SpecialCodeIndex, Winsize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana_terminal::console::Console;
@@ -10,7 +9,7 @@ use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::raw_mode::Terminal;
 
 use crate::client::Client;
-use crate::commands::{Completion, Event, OutputChunk, describe, quoted};
+use crate::commands::{Event, describe, quoted};
 use crate::errors::{NoExitStatus, SshError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -29,45 +28,38 @@ impl Client {
         let mut session = self.session().await?;
         let write = session.write.clone();
         if let Some(([cols, rows, width, height], terminal_modes)) = pty {
-            write.request_pty(true, terminal_name, cols, rows, width, height, &terminal_modes).await.map_err(|source| self.failure("request a terminal", source))?;
-            session.acknowledge(&label, NoExitStatus::Terminal).await?;
+            session.request("request a terminal", NoExitStatus::Terminal, write.request_pty(true, terminal_name, cols, rows, width, height, &terminal_modes)).await?;
         }
-        match line {
-            None => write.request_shell(true).await,
-            Some(line) => write.exec(true, line).await,
-        }
-        .map_err(|source| self.failure("request the interactive process", source))?;
-        session.interrupt = true;
-        session.acknowledge(&label, NoExitStatus::Refused).await?;
-        let completion = console
-            .interact(
-                write.make_writer(),
-                async |output| {
-                    loop {
-                        match session.event().await {
-                            Event::Output(OutputChunk::Stdout(data)) => output.stdout(&data).await.map_err(failed)?,
-                            Event::Output(OutputChunk::Stderr(data)) => output.stderr(&data).await.map_err(failed)?,
-                            Event::OutputEnded => (),
-                            Event::Closed(completion) => break Ok(completion),
-                        }
-                    }
-                },
-                async |window| {
-                    let [cols, rows, width, height] = dimensions(window);
-                    match write.window_change(cols, rows, width, height).await {
-                        Ok(()) => Ok(()),
-                        Err(russh::Error::SendError | russh::Error::Disconnect) => future::pending().await,
-                        Err(source) => Err(self.failure("resize the remote terminal", source)),
-                    }
-                },
-                failed,
-            )
-            .await?;
-        let status = match &completion {
-            Completion::Signal(exit) if let Some(termination) = signalled(&exit.signal) => return Ok(termination),
-            other => other.result(self, || label.clone(), &[])?,
+        let starting = async {
+            match line {
+                None => write.request_shell(true).await,
+                Some(line) => write.exec(true, line).await,
+            }
         };
-        u8::try_from(status).map(ExitStatus::Exited).map_err(|_| SshError::Exited { host: self.host().to_owned(), command: label, status, stderr: String::new() })
+        session.request("request the interactive process", NoExitStatus::Refused, starting).await?;
+        let ended = console.interact(
+            write.make_writer(),
+            async |output| {
+                loop {
+                    match session.event().await {
+                        Event::Stdout(data) => output.stdout(&data).await.map_err(failed)?,
+                        Event::Stderr(data) => output.stderr(&data).await.map_err(failed)?,
+                        Event::OutputEnded => (),
+                        Event::Closed(ended) => break Ok(ended),
+                    }
+                }
+            },
+            async |window| {
+                let [cols, rows, width, height] = dimensions(window);
+                match write.window_change(cols, rows, width, height).await {
+                    Ok(()) => Ok(()),
+                    Err(russh::Error::SendError | russh::Error::Disconnect) => future::pending().await,
+                    Err(source) => Err(self.failure("resize the remote terminal", source)),
+                }
+            },
+            failed,
+        );
+        ended.await?.map_err(|reason| self.unended(label, reason, String::new()))
     }
 }
 
@@ -107,34 +99,4 @@ fn modes(terminal: &Terminal) -> Vec<(Pty, u32)> {
     let output = [(Pty::OPOST, OutputModes::OPOST), (Pty::ONLCR, OutputModes::ONLCR)].map(|(code, flag)| (code, u32::from(settings.output_modes.contains(flag))));
     let speed = [(Pty::TTY_OP_ISPEED, settings.input_speed()), (Pty::TTY_OP_OSPEED, settings.output_speed())];
     iter::chain(special, input).chain(local).chain(output).chain(speed).collect()
-}
-
-fn signalled(signal: &Sig) -> Option<ExitStatus> {
-    let signal = match signal {
-        Sig::ABRT => Signal::ABORT,
-        Sig::ALRM => Signal::ALARM,
-        Sig::FPE => Signal::FPE,
-        Sig::HUP => Signal::HUP,
-        Sig::ILL => Signal::ILL,
-        Sig::INT => Signal::INT,
-        Sig::KILL => Signal::KILL,
-        Sig::PIPE => Signal::PIPE,
-        Sig::QUIT => Signal::QUIT,
-        Sig::SEGV => Signal::SEGV,
-        Sig::TERM => Signal::TERM,
-        Sig::USR1 => Signal::USR1,
-        Sig::Custom(name) => match name.as_str() {
-            "BUS" => Signal::BUS,
-            "IOT" => Signal::ABORT,
-            "PROF" => Signal::PROF,
-            "SYS" => Signal::SYS,
-            "TRAP" => Signal::TRAP,
-            "USR2" => Signal::USR2,
-            "VTALRM" => Signal::VTALARM,
-            "XCPU" => Signal::XCPU,
-            "XFSZ" => Signal::XFSZ,
-            _ => return None,
-        },
-    };
-    Some(ExitStatus::Signalled(signal.as_raw()))
 }

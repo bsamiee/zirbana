@@ -14,22 +14,19 @@ test = false
 doctest = false
 bench = false
 
-[features]
-default = ["terminal"]
-terminal = ["dep:zirbana-terminal", "rustix/termios", "rustix/process"]
-
 [dependencies]
 bytes.workspace = true
 derive_more = { workspace = true, features = ["display"] }
+fs-err.workspace = true
 russh.workspace = true
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["net", "process", "termios"] }
 secrecy.workspace = true
 shlex.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
-zirbana-terminal = { workspace = true, optional = true }
+zirbana-terminal.workspace = true
 
 [lints]
 workspace = true

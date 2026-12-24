@@ -95,7 +95,7 @@ async fn serve<T>(requests: Requests, test: impl AsyncFnOnce(Client) -> Result<T
     let peer = Peer { login: login.public_key().clone(), requests };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = NonZero::try_from(listener.local_addr()?.port())?;
-    let options = ClientConfig::new("127.0.0.1".into(), port, "fixture".into(), authentication::Auth::Key(login), HostKeyPolicy::Known(presented));
+    let options = ClientConfig::new("127.0.0.1".into(), port, "fixture".into(), authentication::Auth::Key(login), HostKeyPolicy::Known(vec![presented]));
     let mut config = Config::default();
     config.keys = vec![host];
     let serve = async {

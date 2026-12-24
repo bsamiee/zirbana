@@ -2,12 +2,11 @@
 
 pub mod authentication;
 mod client;
-pub mod commands;
+mod commands;
 mod errors;
 pub mod forwarding;
 pub mod host_keys;
-#[cfg(feature = "terminal")]
 mod terminal;
 
 pub use client::{Client, ClientConfig};
-pub use errors::{ExitSignal, NoExitStatus, SshError};
+pub use errors::{NoExitStatus, SshError};
