@@ -1,3 +1,4 @@
+use core::iter;
 use core::ops::Range;
 
 use async_trait::async_trait;
@@ -8,7 +9,9 @@ use jiff::civil::Date;
 use reqwest::{StatusCode, Url};
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde::de::value::MapDeserializer;
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use zirbana_accounts::azure::{Client, Subscription, resource_url};
 use zirbana_accounts::http::{continuation, pages};
 use zirbana_accounts::{Provider, ProviderError};
@@ -30,7 +33,7 @@ struct Answer {
 #[serde(rename_all = "camelCase")]
 struct Page {
     columns: Vec<Column>,
-    rows: Vec<Vec<Value>>,
+    rows: Vec<Vec<Box<RawValue>>>,
     next_link: Option<String>,
 }
 
@@ -44,12 +47,25 @@ struct Column {
 struct Row {
     usage_date: Value,
     #[serde(alias = "Cost")]
-    pre_tax_cost: Decimal,
+    pre_tax_cost: Amount,
     currency: String,
-    usage_quantity: Option<Decimal>,
+    usage_quantity: Option<Amount>,
     charge_type: Option<String>,
     resource_id: Option<String>,
     meter_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "Box<RawValue>")]
+struct Amount(Decimal);
+
+impl TryFrom<Box<RawValue>> for Amount {
+    type Error = rust_decimal::Error;
+
+    fn try_from(stated: Box<RawValue>) -> Result<Self, Self::Error> {
+        let digits = stated.get().trim_matches('"');
+        digits.parse().or_else(|_| Decimal::from_scientific(digits)).map(Self)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -74,7 +90,7 @@ impl Billing for Subscription {
             let limited = |error: &ProviderError| error.status().is_some_and(|status| status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
             let page = page.retry(ExponentialBuilder::default().with_jitter()).when(limited).adjust(|error, proposed| proposed.map(|delay| error.retry_after().unwrap_or(delay))).await?;
             let next = continuation(PROVIDER, &current, page.next_link.as_deref().unwrap_or_default(), str::eq_ignore_ascii_case);
-            Ok((page.rows.into_iter().map(|row| charge(&page.columns, row)).collect::<Vec<_>>(), next))
+            Ok((page.rows.into_iter().map(|row| charge(&page.columns, &row)).collect::<Vec<_>>(), next))
         };
         let charges = pages(PROVIDER, first, read).map_ok(stream::iter).try_flatten().collect::<Vec<_>>().await;
         Ok(Statement::new(PROVIDER, Some(self.id.clone()), period, charges))
@@ -88,9 +104,9 @@ async fn read_page(client: &Client, payload: &Value, current: Url) -> Result<Pag
     }
 }
 
-fn charge(columns: &[Column], cells: Vec<Value>) -> Result<Charge, ProviderError> {
-    let fields = columns.iter().map(|column| column.name.clone()).zip(cells).collect::<Map<_, _>>();
-    let row = serde_path_to_error::deserialize::<_, Row>(Value::from(fields)).map_err(ProviderError::sdk(PROVIDER, "read a Cost Management row"))?;
+fn charge(columns: &[Column], cells: &[Box<RawValue>]) -> Result<Charge, ProviderError> {
+    let fields = iter::zip(columns, cells).map(|(column, cell)| (column.name.as_str(), &**cell));
+    let row = serde_path_to_error::deserialize::<_, Row>(MapDeserializer::new(fields)).map_err(ProviderError::sdk(PROVIDER, "read a Cost Management row"))?;
     let named = |text: Option<String>| text.filter(|text| !text.is_empty());
     let resource_id = named(row.resource_id);
     let mut segments = resource_id.iter().flat_map(|id| id.split('/').skip(3));
@@ -103,9 +119,9 @@ fn charge(columns: &[Column], cells: Vec<Value>) -> Result<Charge, ProviderError
             Some("Refund" | "RoundingAdjustment") => ChargeCategory::Adjustment,
             _ => ChargeCategory::Usage,
         },
-        billed_cost: row.pre_tax_cost,
+        billed_cost: row.pre_tax_cost.0,
         billing_currency: row.currency,
-        quantity: row.usage_quantity,
+        quantity: row.usage_quantity.map(|Amount(quantity)| quantity),
         sku_id: named(row.meter_id),
         resource_id,
         resource_group,
