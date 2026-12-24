@@ -12,12 +12,10 @@ use gix::object::tree::EntryKind;
 use gix::traverse::tree::recorder::Entry;
 use gix::{ObjectId, Repository, ThreadSafeRepository};
 use nonempty_collections::NEVec;
-use tar::{EntryType, Header};
 use tokio::sync::Semaphore;
 use tokio::task;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::{Response, Status, Streaming};
-use zirbana_registry::layout::Layer;
 
 use crate::definition::CONTEXT;
 use crate::source::{Refusal, Snapshot, SourceError, blocking, entries};
@@ -50,27 +48,6 @@ impl FileTree {
             Ok(Self { repository: git.into_sync(), files: files.into() })
         })
         .await
-    }
-
-    pub(crate) fn append(&self, layer: &mut Layer<'_>, folder: &Path) -> io::Result<()> {
-        let git = self.repository.to_thread_local();
-        self.files.iter().try_for_each(|SourceFile { stat, content }| {
-            let (path, mut header) = (folder.join(&stat.path), Header::new_gnu());
-            header.set_mode(stat.mode & 0o777);
-            match content {
-                Some(object) => {
-                    let blob = git.find_blob(*object).map_err(io::Error::other)?.take_data();
-                    header.set_size(u64::try_from(blob.len()).map_err(io::Error::other)?);
-                    layer.append_data(&mut header, path, blob.as_slice())
-                }
-                None if stat.linkname.is_empty() => Ok(()),
-                None => {
-                    header.set_entry_type(EntryType::Symlink);
-                    header.set_size(0);
-                    layer.append_link(&mut header, path, &stat.linkname)
-                }
-            }
-        })
     }
 
     fn lookup(&self, id: u32) -> Result<(ObjectId, u32), Status> {

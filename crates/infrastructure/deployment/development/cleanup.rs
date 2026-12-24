@@ -29,6 +29,7 @@ use zirbana_docker::{Docker, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_machine::files::WriteOptions;
+use zirbana_registry::AuthConfig;
 use zirbana_service_manager::plan::Change;
 use zirbana_service_manager::{InstalledService, Manager, Schedule, ScheduledService, ServiceError, ServiceId, ServiceManager};
 
@@ -119,7 +120,8 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
         |failed| NEVec::new(ServiceError::from(failed)),
     );
     let caches = async {
-        let (snapshots, readings) = tokio::join!(WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), oldest), async { evaluator(home).prune(now - RETENTION).await });
+        let (snapshots, readings) =
+            tokio::join!(WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), oldest), async { evaluator(home, AuthConfig::default()).prune(now - RETENTION).await });
         let (snapshots, unread) = snapshots.unwrap_or_else(|failure| (0, vec![failure.into()]));
         tracing::info!(snapshots, readings = readings.as_ref().copied().unwrap_or_default(), "removed expired build inputs");
         unread.into_iter().map(BuildError::from).chain(readings.err()).map(DriverError::from).collect::<Vec<_>>()

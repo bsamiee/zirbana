@@ -12,11 +12,11 @@ use zirbana::app::source::{Base, Crate, Dotnet, Files, Package, Source};
 use zirbana::names::{Key, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
-use zirbana_build::{Application, Builder, Content, Ecosystem, WorkingTree};
+use zirbana_build::{Application, Build, Content, Destination, Ecosystem, WorkingTree};
 use zirbana_configuration::{ProjectError, SourceTree};
 use zirbana_docker::images::{Image, ImageReference};
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
-use zirbana_registry::PinnedImage;
+use zirbana_registry::{AuthConfig, Client, PinnedImage};
 
 use crate::DeploymentError;
 use crate::host::Host;
@@ -56,7 +56,7 @@ impl From<Image> for Runnable {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn evaluator(home: EngineHome<'_>) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE) }
+pub(crate) fn evaluator(home: EngineHome<'_>, credentials: AuthConfig) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE, credentials) }
 
 pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'app App>, bound: NonZero<usize>) -> Result<BuildInput, DeploymentError> {
     let apps = apps.into_iter().collect::<Vec<_>>();
@@ -93,7 +93,7 @@ pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'
         let path = file.into_os_string().into_string().map_err(|value| io::Error::new(ErrorKind::InvalidFilename, value.display().to_string()))?;
         Ok((app.id.clone(), (path, text)))
     });
-    Ok(BuildInput { working, generated: generated.collect::<io::Result<_>>()?, evaluator: evaluator(home).with_credentials(host.registries(None)) })
+    Ok(BuildInput { working, generated: generated.collect::<io::Result<_>>()?, evaluator: evaluator(home, host.registries(None)) })
 }
 
 fn rewrite_path(path: PathBuf, from: &Path, to: &Path) -> PathBuf {
@@ -184,10 +184,8 @@ pub(crate) async fn image(
         labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), app.id.name().to_string())]),
     };
     let capture = working.capture(&request, async |evaluation| evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await?;
-    let name = format!("{NAMESPACE}/{backend}/{}:{}", app.id.name(), capture.definition().digest().digest());
-    if let Some(held) = docker.image(&name, Some(platform)).await? {
-        return Ok(held.into());
-    }
-    let digest = capture.load(&Builder::docker(docker, daemon).await?, &name).await?;
-    Ok(docker.image(digest.as_ref(), Some(platform)).await?.ok_or_else(|| missing(name))?.into())
+    let repository = Reference::with_tag("docker.io".to_owned(), format!("{NAMESPACE}/{backend}/{}", app.id.name()), String::new());
+    let registry = Client::new(host.registries(None))?;
+    let built = Box::pin(capture.build(&Build { registry: &registry, repository: &repository, destination: Destination::Engine(docker), .. })).await?;
+    Ok(docker.acquire(&built, Some(platform)).await?.into())
 }

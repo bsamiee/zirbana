@@ -276,7 +276,7 @@ async fn observe<'project>(
     let registry = Client::new(host.registries(held.docker_auth_config.as_ref()))?;
     let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
         inventory(document, named, &placement, &accounts, bound, missing),
-        registry.inspect_all(references, bound),
+        registry.inspect_all(references),
         crate::remote::access(document, named, host, &held, &accounts, &named.machines, bound),
         SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );
@@ -575,7 +575,7 @@ pub(crate) async fn resolve_images<'read>(
         .into_iter()
         .partition_map(core::convert::identity);
     let (resolved, failures): (Vec<_>, Vec<_>) =
-        registry.inspect_all(missing, bound).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
+        registry.inspect_all(missing).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
             Ok(found) => Either::Left((reference, found.image)),
             Err(error) => Either::Right(error),
         });

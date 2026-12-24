@@ -4,7 +4,7 @@ mod submodules;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
@@ -14,7 +14,7 @@ use fs_err::os::unix::fs::OpenOptionsExt;
 use gix::bstr::{BString, ByteSlice};
 use gix::config::tree::Core;
 use gix::hash::Kind;
-use gix::object::tree::{Editor, EntryKind};
+use gix::object::tree::EntryKind;
 use gix::traverse::tree::Recorder;
 use gix::traverse::tree::recorder::Entry;
 use gix::{ObjectId, Repository};
@@ -22,12 +22,14 @@ use hmac_sha256::Hash;
 use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
+use tar::{EntryType, Header};
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
 use tokio::task;
 use zirbana_filesystem::cache;
+use zirbana_registry::layout::{Files, Layer};
 
-use crate::ecosystems::{Ecosystem, is_manifest, normalize};
+use crate::ecosystems::{Ecosystem, is_manifest, normalize, rust};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -90,12 +92,45 @@ impl Snapshot {
         .await
     }
 
-    pub(crate) fn stage(hash: Kind, write: impl FnOnce(&Repository, &mut Editor<'_>) -> Result<(), SourceError>) -> Result<Self, SourceError> {
+    pub(crate) fn append(&self, layer: &mut Layer<'_>) -> Result<(), SourceError> {
+        let repository = gix::open(self.repository())?;
+        for Entry { mode, filepath, oid } in entries(&repository, self.tree)? {
+            let (path, mut header) = (Path::new(OsStr::from_bytes(&filepath)), Header::new_gnu());
+            match mode.kind() {
+                EntryKind::Tree => (),
+                EntryKind::Commit => return Err(SourceError::Refused { paths: NEVec::new((filepath, Refusal::Uninitialized)) }),
+                EntryKind::Link => {
+                    header.set_entry_type(EntryType::Symlink);
+                    header.set_size(0);
+                    layer.append_link(&mut header, path, OsStr::from_bytes(&repository.find_blob(oid)?.data))?;
+                }
+                kind @ (EntryKind::Blob | EntryKind::BlobExecutable) => {
+                    let blob = repository.find_blob(oid)?;
+                    header.set_mode(if kind == EntryKind::BlobExecutable { 0o755 } else { 0o644 });
+                    header.set_size(u64::try_from(blob.data.len()).map_err(io::Error::other)?);
+                    layer.append_data(&mut header, path, blob.data.as_slice())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unpack(files: &mut Files, hash: Kind) -> Result<Self, SourceError> {
         let storage = tempfile::tempdir()?;
         let options = gix::create::Options { object_hash: Some(hash), ..gix::create::Options::default() };
         let repository = gix::ThreadSafeRepository::init(storage.path(), gix::create::Kind::Bare, options)?.to_thread_local();
         let mut editor = repository.edit_tree(ObjectId::empty_tree(hash))?;
-        write(&repository, &mut editor)?;
+        for entry in files.entries()? {
+            let mut entry = entry?;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            let (kind, bytes) = match entry.link_name_bytes() {
+                Some(target) => (EntryKind::Link, target.into_owned()),
+                None if entry.header().mode()? & 0o100 == 0 => (EntryKind::Blob, bytes),
+                None => (EntryKind::BlobExecutable, bytes),
+            };
+            editor.upsert(entry.path_bytes().as_bstr(), kind, repository.write_blob(bytes)?)?;
+        }
         let tree = editor.write()?.detach();
         Ok(Self { tree, storage: Arc::new(storage) })
     }
@@ -157,11 +192,9 @@ impl WorkingTree {
         let reading = async || {
             blocking(move || {
                 let repository = gix::open(storage.path())?;
-                let entries = entries(&repository, tree)?.into_iter().filter_map(|Entry { mode, filepath, oid }| {
-                    let path = String::from_utf8(filepath.into()).ok().filter(|path| (mode.is_tree() || mode.is_blob()) && is_manifest(Path::new(path), mode.is_tree()))?;
-                    Some((path, mode.is_blob().then_some(oid)))
-                });
-                entries.map(|(path, blob)| Ok((path, blob.map(|blob| repository.find_blob(blob).map(|mut held| held.take_data())).transpose()?.unwrap_or_default()))).collect()
+                let entries = entries(&repository, tree)?.into_iter().filter(|entry| entry.mode.is_blob());
+                let read = entries.filter_map(|Entry { filepath, oid, .. }| Some((String::from_utf8(filepath.into()).ok().filter(|path| is_manifest(Path::new(path)))?, oid)));
+                read.map(|(path, oid)| if rust::is_source(Path::new(&path)) { Ok((path, Vec::new())) } else { Ok((path, repository.find_blob(oid)?.take_data())) }).collect()
             })
             .await
         };

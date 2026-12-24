@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use std::time::Instant;
 
 use bollard::query_parameters::InspectImageOptions;
@@ -78,7 +77,7 @@ pub(crate) async fn restore(docker: &Docker, database: &Database, metadata: &Met
         Some(found) => found,
         None => {
             let reference = portable_reference(image)?;
-            let resolved = Client::new(credentials)?.inspect(&reference, None, NonZero::<usize>::MIN).await?;
+            let resolved = Client::new(credentials)?.inspect(&reference).await?;
             docker.acquire(&resolved.image, Some(&platform)).await?
         }
     };

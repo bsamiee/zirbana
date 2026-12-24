@@ -1,10 +1,10 @@
 pub mod dotnet;
 pub mod evaluation;
-pub(crate) mod node;
-pub(crate) mod python;
+mod node;
+mod python;
 pub(crate) mod rust;
 
-use core::ops::Bound;
+use core::str::FromStr;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -17,6 +17,7 @@ use zirbana_registry::PinnedImage;
 
 use self::dotnet::RollForward;
 use self::evaluation::Evaluation;
+use crate::definition::{Steps, exec_form};
 
 static_toml::static_toml! {
     #[static_toml(auto_doc = false)]
@@ -25,7 +26,7 @@ static_toml::static_toml! {
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const REPOSITORY: &str = "repo";
+const REPOSITORY: &str = "/repo";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,27 +39,20 @@ pub enum Ecosystem {
 }
 
 impl Ecosystem {
-    pub(crate) fn path(&self) -> &Path {
-        match self {
-            Self::Node { folder } | Self::Python { folder } | Self::Rust { folder, .. } => folder,
-            Self::Dotnet { project } => project,
-        }
-    }
-
     pub(crate) fn compiler_input(&self, path: &Path) -> bool {
         let extension = path.extension().and_then(OsStr::to_str);
         match self {
             Self::Node { .. } => matches!(extension, Some("json" | "jsonc" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx")),
-            Self::Rust { .. } => extension == Some("rs") || rust::is_manifest(path),
-            Self::Dotnet { project } => path.parent().is_some_and(|parent| project.starts_with(parent)) || path.to_str().is_some_and(dotnet::is_msbuild),
+            Self::Rust { .. } => rust::is_input(path),
+            Self::Dotnet { project } => path.parent().is_some_and(|parent| project.starts_with(parent)) || dotnet::is_input(path),
             Self::Python { .. } => false,
         }
     }
 
     pub(crate) fn folder(&self) -> &Path {
         match self {
+            Self::Node { folder } | Self::Python { folder } | Self::Rust { folder, .. } => folder,
             Self::Dotnet { project } => project.parent().unwrap_or_else(|| Path::new("")),
-            other => other.path(),
         }
     }
 }
@@ -74,23 +68,32 @@ pub struct Application {
     pub images: Option<BaseImages> = None,
 }
 
+impl Application {
+    pub async fn inputs<E>(&self, manifests: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
+    where E: From<EcosystemError> {
+        match &self.ecosystem {
+            Ecosystem::Node { folder } => Ok(node::read(self, &Workspace::find(folder, node::LOCK, manifests)?)?),
+            Ecosystem::Python { folder } => python::read(self, &Workspace::find(folder, python::LOCK, manifests)?, run).await,
+            Ecosystem::Rust { folder, binary } => rust::read(self, binary.as_deref(), &Workspace::find(folder, rust::LOCK, manifests)?, run).await,
+            Ecosystem::Dotnet { project } => dotnet::read(self, project, manifests, run).await,
+        }
+    }
+
+    fn images(&self, select: impl FnOnce() -> Result<[&'static str; 2], EcosystemError>) -> Result<Images, EcosystemError> {
+        let [builder, runtime] = match &self.images {
+            Some(BaseImages { builder, runtime }) => [builder, runtime].map(|image| Cow::Owned(image.reference.clone())),
+            None => select()?.map(Cow::Borrowed),
+        };
+        Ok(Images { builder, runtime, package_manager: None })
+    }
+
+    fn custom(&self) -> Option<String> { self.command.as_ref().map(|words| exec_form(words.iter().map(String::as_str))) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseImages {
     pub builder: PinnedImage,
     pub runtime: PinnedImage,
-}
-
-impl Application {
-    pub async fn inputs<E>(&self, manifests: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
-    where E: From<EcosystemError> {
-        let images = self.images.as_ref();
-        match &self.ecosystem {
-            Ecosystem::Node { folder } => Ok(node::pnpm::build_inputs(folder, manifests, images)?),
-            Ecosystem::Rust { folder, .. } => Ok(rust::build_inputs(folder, manifests, images)?),
-            Ecosystem::Python { folder } => python::uv::build_inputs(folder, manifests, images, run).await,
-            Ecosystem::Dotnet { project } => dotnet::build_inputs(project, manifests, images, run).await,
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,9 +102,10 @@ pub struct BuildInputs {
     pub files: BTreeSet<String>,
     pub manifests: BTreeSet<String>,
     pub sources: BTreeSet<String>,
-    pub placeholders: BTreeSet<String>,
-    pub installed: bool,
+    pub placeholders: BTreeSet<String> = BTreeSet::new(),
+    pub installed: bool = true,
     pub images: Images,
+    pub(crate) steps: Steps,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,46 +113,6 @@ pub struct Images {
     pub builder: Cow<'static, str>,
     pub runtime: Cow<'static, str>,
     pub package_manager: Option<Version>,
-}
-
-impl Images {
-    fn new<E>(stated: Option<&BaseImages>, pinned: impl FnOnce() -> Result<(&'static str, &'static str), E>) -> Result<Self, E> {
-        let (builder, runtime) = match stated {
-            Some(BaseImages { builder, runtime }) => (builder.reference.clone().into(), runtime.reference.clone().into()),
-            None => pinned().map(|(builder, runtime)| (builder.into(), runtime.into()))?,
-        };
-        Ok(Self { builder, runtime, package_manager: None })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum PackageManagerField {
-    #[display("devEngines.packageManager")]
-    DevEngines,
-    #[display("packageManager")]
-    PackageManager,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Tool {
-    #[display("Node")]
-    Node,
-    #[display("pnpm")]
-    Pnpm,
-}
-
-#[derive(Debug, derive_more::Display)]
-pub enum Input {
-    #[display("`{}`", _0.display())]
-    File(PathBuf),
-    #[display("`uv workspace list` of the workspace at `{}`", _0.display())]
-    Members(PathBuf),
-    #[display("`uv export --package {package}` of the workspace at `{}`", root.display())]
-    Export { package: String, root: PathBuf },
-    #[display("the restore graph of `{}`", _0.display())]
-    Graph(PathBuf),
-    #[display("MSBuild imports of `{}`", _0.display())]
-    Imports(PathBuf),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -159,38 +123,55 @@ pub enum EcosystemError {
     Unlocked { folder: PathBuf, lockfile: &'static str },
     #[error("`{}` is no member of the workspace at `{}`", folder.display(), root.display())]
     Unlisted { folder: PathBuf, root: PathBuf },
-    #[error("invalid Cargo workspace pattern `{pattern}`")]
-    WorkspacePattern { pattern: String, source: glob::PatternError },
     #[error("`{}` is outside the repository", path.display())]
     Outside { path: PathBuf },
-    #[error("`{}` is no UTF-8 path", path.display())]
-    NonUtf8 { path: PathBuf },
-    #[error("`{}` is absent from the captured source", path.display())]
-    Missing { path: PathBuf },
     #[error("{input} is not of the form its tool writes")]
-    Malformed { input: Input, source: Box<dyn core::error::Error + Send + Sync> },
-    #[error("`{}` states `rollForward` {roll} with no SDK version", path.display())]
-    Unversioned { path: PathBuf, roll: RollForward },
-    #[error("`{}` states {tool} {range}, which {}", path.display(), match tool { Tool::Node => "no pinned Node image satisfies. State `images` to choose one", Tool::Pnpm => "no version its lockfile records satisfies" })]
-    Unsatisfied { path: PathBuf, tool: Tool, range: Box<Range> },
+    Malformed { input: String, source: Box<dyn core::error::Error + Send + Sync> },
+    #[error("`{}` states {tool} {range}, which no {tool} on offer satisfies. State `images` or lock another version", path.display())]
+    Unsatisfied { path: PathBuf, tool: &'static str, range: Box<Range> },
     #[error("`{}` pins no pnpm release at `{field}`", path.display())]
-    Unmanaged { path: PathBuf, field: PackageManagerField },
+    Unmanaged { path: PathBuf, field: &'static str },
     #[error("`{}` states SDK {version} under `rollForward` {roll}, which no pinned SDK satisfies. State `images` to choose one", path.display())]
     Unrolled { path: PathBuf, version: semver::Version, roll: RollForward },
 }
 
 impl EcosystemError {
-    fn malformed(input: Input, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Self { Self::Malformed { input, source: source.into() } }
+    fn malformed<S: Into<Box<dyn core::error::Error + Send + Sync>>>(input: impl Into<String>) -> impl FnOnce(S) -> Self {
+        let input = input.into();
+        move |source| Self::Malformed { input, source: source.into() }
+    }
+}
+
+struct Workspace<'held> {
+    root: String,
+    folder: String,
+    member: String,
+    lock: &'held [u8],
+    held: &'held BTreeMap<String, Vec<u8>>,
+}
+
+impl<'held> Workspace<'held> {
+    fn find(folder: &Path, lockfile: &'static str, held: &'held BTreeMap<String, Vec<u8>>) -> Result<Self, EcosystemError> {
+        let folder = normalize(folder);
+        let found = Path::new(&folder).ancestors().find_map(|root| Some((root.to_str()?, held.get(root.join(lockfile).to_str()?)?)));
+        let (root, lock) = found.ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&folder), lockfile })?;
+        let (root, member) = (root.to_owned(), folder.strip_prefix(root).unwrap_or_default().trim_start_matches('/').to_owned());
+        Ok(Self { root, folder, member, lock, held })
+    }
+
+    fn unlisted(&self) -> EcosystemError { EcosystemError::Unlisted { folder: PathBuf::from(&self.folder), root: PathBuf::from(&self.root) } }
+
+    fn present(&self, names: &[&str]) -> BTreeSet<String> { names.iter().map(|name| join(&self.root, name)).filter(|path| self.held.contains_key(path)).collect() }
+
+    fn quoted(&self) -> Result<Cow<'_, str>, shlex::QuoteError> { shlex::try_quote(if self.member.is_empty() { "." } else { &self.member }) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [PATHS]
 
-pub(crate) fn is_manifest(path: &Path, folder: bool) -> bool {
-    path.file_name().and_then(OsStr::to_str).is_some_and(|name| {
-        name == node::pnpm::PATCHES || !folder && (node::pnpm::FILES.contains(&name) || python::uv::FILES.contains(&name) || rust::is_manifest(path) || path.to_str().is_some_and(dotnet::is_msbuild))
-    })
+pub(crate) fn is_manifest(path: &Path) -> bool {
+    path.file_name().and_then(OsStr::to_str).is_some_and(|name| node::FILES.contains(&name) || python::FILES.contains(&name)) || rust::is_input(path) || dotnet::is_input(path)
 }
 
 pub(crate) fn normalize(path: &Path) -> String { path.components().filter(|&part| part != Component::CurDir).collect::<PathBuf>().display().to_string() }
@@ -198,46 +179,37 @@ pub(crate) fn normalize(path: &Path) -> String { path.components().filter(|&part
 pub(crate) fn join(folder: &str, name: &str) -> String { Path::new(folder).join(name).display().to_string() }
 
 pub(crate) fn join_within(from: &str, relative: &str) -> Result<String, EcosystemError> {
-    let path = Path::new(from).join(relative).components().filter(|&part| part != Component::CurDir).collect::<PathBuf>();
+    let path = PathBuf::from(normalize(&Path::new(from).join(relative)));
     match path.normalize_lexically() {
         Ok(normal) if normal.is_relative() => Ok(normal.display().to_string()),
         Ok(_) | Err(NormalizeError { .. }) => Err(EcosystemError::Outside { path }),
     }
 }
 
-pub(crate) fn in_repository(path: &str) -> String { if path.is_empty() { format!("/{REPOSITORY}") } else { format!("/{REPOSITORY}/{path}") } }
+pub(crate) fn in_repository(path: &str) -> String { if path.is_empty() { REPOSITORY.to_owned() } else { format!("{REPOSITORY}/{path}") } }
+
+fn from_repository(path: &Path) -> Result<String, EcosystemError> {
+    let outside = || EcosystemError::Outside { path: path.to_owned() };
+    join_within("", path.strip_prefix(REPOSITORY).ok().and_then(Path::to_str).ok_or_else(outside)?)
+}
 
 // --- [MANIFESTS]
 
-fn decode<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)) }
+fn release<V: FromStr>(image: &str) -> Option<V> { image.split('@').next()?.rsplit(':').next()?.trim_end_matches("-trixie-slim").parse().ok() }
 
-fn find_root<'held>(folder: &Path, lockfile: &'static str, manifests: &'held BTreeMap<String, Vec<u8>>) -> Result<(String, String, &'held [u8]), EcosystemError> {
-    let folder = normalize(folder);
-    let (root, lock) = Path::new(&folder)
-        .ancestors()
-        .find_map(|root| manifests.get(root.join(lockfile).to_str()?).map(|lock| (root.display().to_string(), lock.as_slice())))
-        .ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&folder), lockfile })?;
-    Ok((root, folder, lock))
+fn text(bytes: &[u8]) -> &[u8] { bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes) }
+
+fn decode<'de, T: Deserialize<'de>>(input: &str, bytes: &'de [u8]) -> Result<T, EcosystemError> {
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(text(bytes))).map_err(EcosystemError::malformed(input))
 }
 
-fn find_present(root: &str, names: &[&str], manifests: &BTreeMap<String, Vec<u8>>) -> BTreeSet<String> {
-    let held = |path: &String| {
-        let below = format!("{path}/");
-        let first = manifests.range::<str, _>((Bound::Included(below.as_str()), Bound::Unbounded)).next();
-        manifests.contains_key(path) || first.is_some_and(|(key, _)| key.starts_with(&below))
-    };
-    names.iter().map(|name| join(root, name)).filter(held).collect()
-}
-
-fn reachable_from<N, I, E>(start: N, mut edges: impl FnMut(&N) -> Result<I, E>) -> Result<BTreeSet<N>, E>
-where
-    N: Ord + Clone,
-    I: IntoIterator<Item = N>,
-{
-    let mut seen = BTreeSet::from([start.clone()]);
-    let mut pending = vec![start];
+fn reachable_from<N: Ord + Clone, E>(start: impl IntoIterator<Item = N>, mut edges: impl FnMut(&N) -> Result<Vec<N>, E>) -> Result<BTreeSet<N>, E> {
+    let mut pending = start.into_iter().collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
     while let Some(node) = pending.pop() {
-        pending.extend(edges(&node)?.into_iter().filter(|target| seen.insert(target.clone())));
+        if seen.insert(node.clone()) {
+            pending.extend(edges(&node)?);
+        }
     }
     Ok(seen)
 }
