@@ -1,3 +1,6 @@
+#![feature(error_reporter)]
+
+pub mod alerts;
 mod errors;
 pub mod objectives;
 pub mod probes;
