@@ -160,8 +160,6 @@ impl Accounts {
     }
 }
 
-// --- [DECLARATIONS]
-
 pub(crate) fn placement(capacity: &Capacity, server: Option<&Server>) -> Option<DiskPlacement> {
     match (capacity, server) {
         (_, Some(Server::VirtualMachine(settings))) => Some(DiskPlacement::ResourceGroup(settings.resource_group.clone())),

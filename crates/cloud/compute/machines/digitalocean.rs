@@ -31,8 +31,6 @@ pub struct Launch {
     pub ipv6: bool,
 }
 
-// --- [ANSWERS]
-
 #[derive(Deserialize)]
 struct Single {
     droplet: Droplet,

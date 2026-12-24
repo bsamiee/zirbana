@@ -48,8 +48,6 @@ pub struct Launch {
     pub user: String,
 }
 
-// --- [ANSWERS]
-
 #[serde_as]
 #[derive(Debug, Deserialize)]
 pub(crate) struct ObservedInstance {

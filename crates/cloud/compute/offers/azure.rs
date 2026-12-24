@@ -23,8 +23,6 @@ use crate::quotas::Quota;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CATALOG]
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResourceSku {

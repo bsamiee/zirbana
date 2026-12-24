@@ -1,63 +1,85 @@
 # [COMPUTE]
 
-`zirbana-compute` manages machines, disks, snapshots, images and reserved addresses. It reads machine offers with prices, quotas and reservations.
+`zirbana-compute` manages machines, disks, snapshots, images and reserved addresses on cloud, hosting and Incus accounts. It also reads machine offers with their prices, quotas and reservations.
+
+Each kind of resource follows the `Supplier` contract of [`zirbana-accounts`](../accounts/README.md). A caller finds, adopts, creates, changes and removes a disk the way it does a machine.
 
 ## [01]-[PROVIDERS]
 
-Enable the features for the providers you use. The default build exposes `Machines`, `Disks`, `Images`, `Addresses` and their traits for use with custom implementations.
+Each provider is a feature. No feature is on by default. Implement `Supplier` for a type of your own to add another provider.
 
-| [INDEX] | [FEATURE]      |           [MACHINES]           | [DISKS_AND_IMAGES] | [ADDRESSES] |    [OFFERS]    | [QUOTAS] |
-| :-----: | :------------- | :----------------------------: | :----------------: | :---------: | :------------: | :------: |
-|  [01]   | `aws`          |              Yes               |        Yes         |     Yes     |      Yes       |   Yes    |
-|  [02]   | `azure`        |              Yes               |        Yes         |     Yes     |      Yes       |   Yes    |
-|  [03]   | `digitalocean` |              Yes               |        Yes         |     Yes     |      Yes       |   Yes    |
-|  [04]   | `google`       |              Yes               |        Yes         |     Yes     |      Yes       |   Yes    |
-|  [05]   | `hostinger`    | Order, power, rebuild, upgrade |         No         |     No      |      Yes       |    No    |
-|  [06]   | `incus`        |              Yes               |        Yes         |     No      | Without prices |   Yes    |
+| [INDEX] | [FEATURE]      | [ACCOUNT]                      | [DISKS_AND_IMAGES] | [ADDRESSES] |    [OFFERS]    | [QUOTAS] |
+| :-----: | :------------- | :----------------------------- | :----------------: | :---------: | :------------: | :------: |
+|  [01]   | `aws`          | `aws::Account`                 |        Yes         |     Yes     |      Yes       |   Yes    |
+|  [02]   | `azure`        | `azure::Subscription`          |        Yes         |     Yes     |      Yes       |   Yes    |
+|  [03]   | `digitalocean` | `digitalocean::Team`           |        Yes         |     Yes     |      Yes       |   Yes    |
+|  [04]   | `google`       | `google::Project`              |        Yes         |     Yes     |      Yes       |   Yes    |
+|  [05]   | `hostinger`    | `machines::hostinger::Account` |         No         |     No      |      Yes       |    No    |
+|  [06]   | `incus`        | `incus::Project`               |        Yes         |     No      | Without prices |   Yes    |
 
-## [02]-[USE]
+## [02]-[LAUNCH_A_MACHINE]
 
 ```toml
 [dependencies]
+tokio = { version = "1", features = ["time"] }
+uuid = "1"
 zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
 zirbana-compute = { version = "0.0.0", features = ["digitalocean"] }
 ```
 
 ```rust
-use zirbana_accounts::ProviderError;
-use zirbana_accounts::digitalocean::Client;
-use zirbana_compute::machines::digitalocean::{self, Region};
-use zirbana_compute::machines::{Machine, Machines};
+use tokio::time::{Duration, sleep};
+use uuid::Uuid;
+use zirbana_accounts::digitalocean::{Client, Team};
+use zirbana_accounts::{Lookup, Observation, ProviderError, Supplier};
+use zirbana_compute::machines::{BootDisk, Machine, Request, Size, digitalocean};
 
-pub async fn droplet(token: &str, id: &str) -> Result<Option<Machine>, ProviderError> {
-    let region = Region { client: Client::connect(token)?, slug: Some("fra1".to_owned()) };
-    let droplets = Machines::from(digitalocean::Machines { region, size: "s-1vcpu-1gb".to_owned(), launch: None });
-    droplets.read(id).await
+pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Observation<Machine>, ProviderError> {
+    let team = Team::new(Client::connect(token)?, Some("fra1".to_owned()));
+    let machines: &dyn Supplier<Machine> = &team;
+    let size = Size::Named("s-1vcpu-1gb".to_owned());
+    let launch = digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false }.into();
+    let request = Request { name: "builder", size: &size, boot: BootDisk::default(), network: None, public_key, launch: &launch };
+    let submission = machines.create(request, owner).await?;
+    let lookup = submission.id.as_deref().map_or(Lookup::Owner(owner), Lookup::Id);
+    loop {
+        match machines.read(lookup).await? {
+            Some(machine) if machine.ready => break Ok(machine),
+            _ => sleep(Duration::from_secs(5)).await,
+        }
+    }
 }
 ```
 
-## [03]-[OPERATIONS]
+Store `owner` before the call. After a lost reply, read `Lookup::Owner(owner)`. `Supplier::replay` states whether the same request can be sent again.
 
-- `create` takes an owner UUID, and the provider's `launch` states what to create
-- Store the owner UUID before dispatch. Pass the receipt to `recover`. Leave an uncertain purchase pending until its outcome is known
-- `Receipt` holds what the provider answered. Pass it to `created` until the machine is ready
-- `Receipt::awaiting` names a step a person takes first, after which `resume` continues
-- AWS and Google Cloud use the owner UUID for idempotency. Retain the native location and `Machines::creation_account` across retries
-- `Submission` holds the resource ID and the operation `status` follows
-- `ProviderError::rejected` tells a refused change from one that may have taken effect
-- Changes and deletions compare the recorded identity, owner and attachments with the provider before they send a request
-- `delete` takes a stopped machine. Choose `DiskDisposition` for boot and data disks separately. Each must match a supported disk setting
-- `Machines::offer` returns what the provider reports. `warnings` and `price_warnings` list each fact it could not read
+## [03]-[CHANGES]
 
-## [04]-[SCOPES]
+| [INDEX] | [RESOURCE] | [CREATED_FROM]                                 | [CHANGES]                                                    |
+| :-----: | :--------- | :--------------------------------------------- | :----------------------------------------------------------- |
+|  [01]   | `Machine`  | Size, boot disk, network and `Launch` settings | Power on, off or cut, resize, and the retention of its disks |
+|  [02]   | `Disk`     | Size and kind, or a snapshot                   | Grow, attach and detach                                      |
+|  [03]   | `Snapshot` | One disk                                       | None                                                         |
+|  [04]   | `Image`    | Stopped machine                                | None                                                         |
+|  [05]   | `Address`  | Address family, with a machine where supported | Assign, move and unassign                                    |
 
-`Disks`, `Images` and `Addresses` take one scope of `machines`: `aws::Region`, `azure::ResourceGroup`, `digitalocean::Region`, `google::Zone` or `incus::Project`.
+- `Resource::compare` answers what a change would do to an observed resource, before anything is sent
+- Stop a machine before removing it, and detach a disk or address first
+- `Change::Retain` decides whether each disk outlives its machine. Set it before the removal
+- `Power::Off` asks the guest to stop, and `Power::Cut` stops it without the guest. Hostinger only stops gracefully
+- `Address::moves_directly` is true on AWS and DigitalOcean. Elsewhere, unassign the address before assigning it
+- `Observation::failure` holds the reason a provider gives for a resource that will never become ready
 
-- `azure::Machines` reads and changes machines in any resource group, and creates them in the one its group names
-- Provide an Azure interface ID or a subnet in `CreateRequest::network`. For address assignment use the full IP configuration ID and matching family
-- Interfaces created with an Azure machine are deleted with it
-- DigitalOcean recovery needs the returned IP. Detached IPv6 reservations have timestamps. IPv4 lacks an allocation ID and needs separate release
-- Compute Engine identifies owned addresses by their native names. An existing address can be used by ID without taking ownership
-- Azure captures images from generalized machines. Deregistering an EC2 image keeps its snapshots until explicitly removed
-- Incus supports block and filesystem volumes and publishing snapshot images. Restore to the original stopped machine. Deletion removes its root disk
+## [04]-[OFFERS]
+
+`offers::Catalog` belongs to the same accounts. `offers` streams every size a location sells, and `offer` reads one. `quotas` and `reservations` state how much of that size the account can still start. `warnings` and `price_warnings` list each fact the provider left out.
+
+## [05]-[PROVIDER_DETAILS]
+
+- Azure needs a resource group to create, and reads and changes resources in any group. Interfaces created with a machine are deleted with it
+- For an Azure address, name the full IP configuration ID and use its address family. Images come from generalized machines
+- DigitalOcean records no owner on a reserved address. Keep the returned IP, as a lost reply leaves nothing to search for
+- Deregistering an EC2 image keeps its snapshots until they are removed
 - Compute Engine prices cover machine types billed by vCPU, memory and accelerator at a rate the catalog names
+- Incus volume IDs are `{pool}/{name}`. Deleting an instance deletes its root disk
+- Hostinger purchases stay `Progress::Awaiting` until paid. Removal ends the subscription, and the machine runs until its term does

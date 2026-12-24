@@ -56,12 +56,12 @@ struct Incus {
 impl Incus {
     fn answer(&mut self, method: Method, uri: Uri) -> Response {
         match (method, self.receipt) {
-            (Method::GET, _) if uri == INSTANCE => match self.instance {
+            (Method::GET, _) if uri == INSTANCE || uri == format!("{INSTANCE}&recursion=1").as_str() => match self.instance {
                 Instance::Stopped(immutable) => {
                     let devices = json!({"root": {"type": "disk", "path": "/", "pool": "default"}});
                     found(&json!({
                         "name": "build-03", "location": "none", "status": "Stopped", "status_code": 102, "type": "virtual-machine", "architecture": "x86_64",
-                        "config": {"user.owner": self.owner, "volatile.uuid": immutable}, "devices": devices, "expanded_devices": devices,
+                        "config": {"user.owning-request": self.owner, "volatile.uuid": immutable}, "devices": devices, "expanded_devices": devices,
                         "description": "", "ephemeral": false, "profiles": ["default"], "stateful": false
                     }))
                 }
@@ -128,7 +128,7 @@ impl Fleet {
                         immutable_id: Some(immutable.to_string()),
                         scope: Some(serde_json::to_value(capacity.provider_scope())?),
                         operation: Some(created),
-                        receipt: None,
+                        submission: None,
                     };
                     state.contents.servers.insert(machine.name().clone(), allocation);
                     state.contents.hosts.insert(machine.name().clone(), format!("host key of {machine}"));

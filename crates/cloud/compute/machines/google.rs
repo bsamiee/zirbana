@@ -197,8 +197,6 @@ impl Supplier<Machine> for Project {
     }
 }
 
-// --- [INSTANCES]
-
 pub(crate) async fn native(project: &Project, zone: &str, name: &str) -> Result<Option<model::Instance>, ProviderError> {
     let answer = project.client.open(Instances::builder()).await?.get().set_project(&project.id).set_zone(zone).set_instance(name).send().await;
     optional(answer, "read the Compute Engine instance")

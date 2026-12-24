@@ -33,7 +33,7 @@ Direct `apply` plans from current inputs. A [saved deployment](../crates/infrast
 
 [State](../crates/infrastructure/state/) stores a snapshot, release history and ordered journal per environment. A local file lock or conditional write to a dedicated S3-compatible bucket grants one writer. A bucket claim can outlive its process. A saved plan compares its state basis to the complete snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
 
-[Provisioning](../crates/infrastructure/deployment/provisioning.rs) records a request before dispatch. Its private `Resource` trait identifies an observed object. The caller supplies the read, completion predicate, submission and status operations. Each implementation determines which identifiers survive replacement, which requests can be retried and how a lost reply can be recovered.
+[Provisioning](../crates/infrastructure/deployment/provisioning.rs) records a request before dispatch. Its private `Resource` trait identifies an observed object. The caller supplies the read, completion predicate, submission and status operations. Machines, disks, snapshots, images, addresses and managed servers take those operations from the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
 
 - Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
 - Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible

@@ -183,8 +183,6 @@ async fn attach(project: &Project, machine: &Observation<Machine>, label: &str, 
     .await
 }
 
-// --- [VOLUMES]
-
 fn volumes(project: &Project) -> BoxStream<'_, Result<(String, StorageVolume), ProviderError>> {
     let listed = async move {
         let pools = match &project.pool {

@@ -50,8 +50,6 @@ pub enum Image {
     Marketplace { publisher: String, offer: String, sku: String, version: String },
 }
 
-// --- [ANSWERS]
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VirtualMachine {
