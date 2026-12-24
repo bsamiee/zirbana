@@ -1,6 +1,8 @@
+use core::future::ready;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
+use futures::{StreamExt, TryStreamExt, stream};
 use hickory_resolver::proto::rr::{Name, RecordType};
 use itertools::{EitherOrBoth, Itertools};
 use reqwest::Method;
@@ -8,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Discovery, Observation, Operation, Provider, ProviderError, Submission};
+use zirbana_accounts::rest::{Kind, Rest};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Submission, Supplier};
 
-use super::{Zone, ZoneProvider, named};
+use super::{Zone, ZoneProvider, unused};
 use crate::changes::{Capabilities, Record, RecordChange, at_names, row_changes, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
@@ -65,8 +67,15 @@ impl Kind<Team> for Zone {
         Ok(Some(Observation::new(&name, &name, None, true, zone)))
     }
 
+    async fn recover(_: &Team, _: &&str, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }
+
     async fn create(team: &Team, domain: &str, _: Uuid) -> Result<Submission, ProviderError> {
         team.client.submit(Method::POST, ["domains"], Some(&json!({ "name": domain }))).await.map(|()| Submission::new(domain, None))
+    }
+
+    async fn delete(team: &Team, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        unused(team, found).await?;
+        team.erase(<Self as Kind<Team>>::ENDPOINT, &found.identity.id, None, request).await
     }
 }
 
@@ -74,7 +83,7 @@ impl Kind<Team> for Zone {
 impl ZoneProvider for Team {
     fn capabilities(&self) -> Capabilities { Capabilities { unsupported: &UNSUPPORTED, ..Capabilities::default() } }
 
-    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> { named(self, domain) }
+    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> { stream::once(self.find(Lookup::Id(domain))).try_filter_map(|found| ready(Ok(found))).boxed() }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let (domain, apex) = (&zone.observed.domain, zone.observed.apex()?);

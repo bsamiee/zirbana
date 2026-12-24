@@ -9,9 +9,9 @@ use hickory_resolver::proto::rr::Name;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::google::{Project, items, optional, write_error};
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Replay, Submission, Supplier};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Submission, Supplier};
 
-use super::{Visibility, Zone, ZoneProvider};
+use super::{Visibility, Zone, ZoneProvider, made, unused};
 use crate::changes::{Capabilities, Record, RecordChange, at_names};
 use crate::errors::DnsError;
 use crate::records::native::{NativeSet, native_sets, parse_native};
@@ -32,9 +32,10 @@ impl Supplier<Zone> for Project {
         optional(answer, "read the Cloud DNS managed zone")?.map(|held| observed(self, &held)).transpose()
     }
 
-    fn replay(&self) -> Replay { Replay::Name }
-
     async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
+        if let Some(made) = made(self, domain, owner).await? {
+            return Ok(made);
+        }
         let body = ManagedZone::new().set_name(Lookup::Owner(owner).name("zone")).set_dns_name(dns_name(domain)?).set_description(format!("Records of {domain}"));
         let body = body.set_labels([(Owner::KEY, owner.to_string())]).set_visibility(managed_zone::Visibility::Public);
         let made = self.client.open(ManagedZones::builder()).await?.create().set_project(&self.id).set_body(body).set_client_operation_id(owner).send().await;
@@ -51,8 +52,19 @@ impl Supplier<Zone> for Project {
     }
 
     async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        unused(self, found).await?;
         let request = self.client.open(ManagedZones::builder()).await?.delete().set_project(&self.id).set_managed_zone(&found.identity.id);
         request.send().await.map(|()| None).map_err(write_error("delete the Cloud DNS zone"))
+    }
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let (zone, id) = operation.receipt::<(String, String)>(PROVIDER)?;
+        let answer = self.client.open(Changes::builder()).await?.get().set_project(&self.id).set_managed_zone(zone).set_change_id(&id).send().await;
+        match optional(answer, "read the Cloud DNS change")?.map(|change| change.status) {
+            None => Ok(Progress::Expired),
+            Some(Some(Status::Done)) => Ok(Progress::Finished),
+            Some(Some(Status::Pending)) => Ok(Progress::Pending { after: None }),
+            Some(status) => Err(ProviderError::sdk(PROVIDER, "read the Cloud DNS change")(format!("{id} reported {status:?}"))),
+        }
     }
 }
 
@@ -91,17 +103,6 @@ impl ZoneProvider for Project {
         let change = request.send().await.map_err(write_error("change Cloud DNS record sets"))?;
         let change = change.id.filter(|change| !change.is_empty()).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the DNS change").unconfirmed())?;
         Ok(vec![Operation::new(PROVIDER, json!((id, change)))])
-    }
-
-    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let (zone, id) = operation.receipt::<(String, String)>(PROVIDER)?;
-        let answer = self.client.open(Changes::builder()).await?.get().set_project(&self.id).set_managed_zone(zone).set_change_id(&id).send().await;
-        match optional(answer, "read the Cloud DNS change")?.map(|change| change.status) {
-            None => Ok(Progress::Expired),
-            Some(Some(Status::Done)) => Ok(Progress::Finished),
-            Some(Some(Status::Pending)) => Ok(Progress::Pending { after: None }),
-            Some(status) => Err(ProviderError::sdk(PROVIDER, "read the Cloud DNS change")(format!("{id} reported {status:?}"))),
-        }
     }
 }
 

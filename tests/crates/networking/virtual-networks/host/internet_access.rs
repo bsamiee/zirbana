@@ -47,10 +47,10 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
     let (owner, request) = (Uuid::new_v4(), Uuid::new_v4());
     let first = BTreeSet::from([rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?]);
     let wanted = topology(&networks, owner, &first)?;
-    assert_eq!(wanted.plan(None, &wanted.observe(wanted.keys()).await?)?.len(), 5, "a network, its subnet, its firewall and both rules are new");
+    assert_eq!(wanted.changes(NETWORK, &wanted.observe(wanted.keys()).await?)?.len(), 5, "a network, its subnet, its firewall and both rules are new");
     let observed = wanted.reconcile(None, request, SETTLES).await?;
     assert_eq!(admitted(&observed)?, (&first, &BTreeSet::new()), "every stated rule is admitted");
-    assert_eq!(wanted.plan(None, &observed)?, [], "a settled network needs no change");
+    assert_eq!(wanted.changes(NETWORK, &observed)?, [], "a settled network needs no change");
 
     let by_hand = rule(5432, "198.51.100.0/24")?;
     let groups = client.describe_security_groups().send().await?;
@@ -60,8 +60,8 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
     client.authorize_security_group_ingress().set_group_id(group.map(str::to_owned)).ip_permissions(permission).send().await?;
     let moved = BTreeSet::from([rule(22, "203.0.113.9/32")?]);
     let changed = topology(&networks, owner, &moved)?;
-    let planned = changed.plan(Some(&wanted), &changed.observe(changed.keys()).await?)?;
-    assert_eq!(planned.iter().map(|change| change.action).collect::<Vec<_>>(), [Action::Create, Action::Delete, Action::Delete], "a rule opens before those it replaces close");
+    let planned = changed.changes(NETWORK, &changed.observe(changed.keys()).await?)?;
+    assert_eq!(planned.iter().map(|(_, action)| *action).collect::<Vec<_>>(), [Action::Create, Action::Delete, Action::Delete], "a rule opens before those it replaces close");
     let observed = changed.reconcile(Some(&wanted), request, SETTLES).await?;
     assert_eq!(admitted(&observed)?, (&moved, &BTreeSet::from([by_hand])), "rules without a reason close, and another owner's stay");
 

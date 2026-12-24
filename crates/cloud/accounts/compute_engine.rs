@@ -80,13 +80,22 @@ pub trait Kind: Resource {
 
     const PREFIX: &'static str = "resource";
 
+    #[must_use]
+    fn location(project: &Project, _: &Self::Request<'_>) -> resource::Location { project.location.clone() }
+
+    async fn recover(project: &Project, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        Project { location: Self::location(project, request), ..project.clone() }.find(Lookup::Owner(owner)).await
+    }
+
     async fn observe(project: &Project, native: Self::Native) -> Result<Observation<Self>, ProviderError>;
 
     async fn body(project: &Project, place: &str, request: Self::Request<'_>, owner: Uuid) -> Result<Self::Native, ProviderError>;
 
     async fn apply(_: &Project, _: Path<'_>, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> { Err(PROVIDER.unchangeable(&found.identity.id)) }
 
-    async fn release(_: &Project, _: &Observation<Self>) -> Result<(), ProviderError> { Ok(()) }
+    async fn delete(project: &Project, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        Self::Native::delete(Self::Native::path(project, &found.location, &found.identity.id)?).submit(project, request).await.map(Some)
+    }
 }
 
 #[async_trait]
@@ -100,17 +109,19 @@ impl<T: Kind> Supplier<T> for Project {
                 Some(native) => T::observe(self, native).await.map(Some),
                 None => Ok(None),
             },
-            Err(_) if !name.contains('/') => lookup.select(PROVIDER, observations(self, Some(format!("name = {name:?}")))).await,
+            Err(_) if !name.contains('/') => PROVIDER.unique(lookup, observations(self, Some(format!("name = {name:?}"))).try_collect::<Vec<_>>().await?),
             Err(error) => Err(error),
         }
     }
 
+    async fn recover(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { T::recover(self, request, owner).await }
+
     fn replay(&self) -> Replay { Replay::Name }
 
     async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let name = Lookup::Owner(owner).name(T::PREFIX);
-        let path = T::Native::path(self, &self.location, &name)?;
-        let operation = T::body(self, path.place, request, owner).await?.insert(path).submit(self, owner).await?;
+        let (name, location) = (Lookup::Owner(owner).name(T::PREFIX), T::location(self, &request));
+        let path = T::Native::path(self, &location, &name)?;
+        let operation = T::body(self, path.place, request, owner).await?.insert(path).submit(self, Uuid::new_v4()).await?;
         Ok(Submission::new(name, operation))
     }
 
@@ -125,10 +136,9 @@ impl<T: Kind> Supplier<T> for Project {
         T::apply(self, T::Native::path(self, &found.location, &found.identity.id)?, found, change, request).await.map(Some)
     }
 
-    async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        T::release(self, found).await?;
-        T::Native::delete(T::Native::path(self, &found.location, &found.identity.id)?).submit(self, request).await.map(Some)
-    }
+    async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError> { T::delete(self, found, request).await }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 // --- [CALLS] ---------------------------------------------------------------------------

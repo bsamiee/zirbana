@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Resource, ResourceType, Subscription};
-use zirbana_accounts::rest::Kind;
+use zirbana_accounts::rest::{Kind, Rest};
 use zirbana_accounts::{Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission};
 
 use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Request};
@@ -243,7 +243,7 @@ impl Kind<Subscription> for Machine {
         }
     }
 
-    async fn release(subscription: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
+    async fn delete(subscription: &Subscription, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         check_exclusive(subscription, found, None).await?;
         let attached = virtual_machine(subscription, &found.identity.id).await?.network_profile.network_interfaces.into_iter();
         let deleted = attached.filter(|held| held.properties.as_ref().is_some_and(|settings| settings.delete_option == Some(DeleteOption::Delete))).filter_map(|held| held.id);
@@ -251,7 +251,8 @@ impl Kind<Subscription> for Machine {
             let mark = native_interface(subscription, &id).await?.tag(Owner::KEY).map(|mark| Owner::from(mark.to_owned()));
             (mark == found.owner).ok_or_else(|| PROVIDER.refuse(&id, Refusal::Foreign))
         });
-        join_all(checks).await.into_iter().collect()
+        join_all(checks).await.into_iter().collect::<Result<(), _>>()?;
+        subscription.erase(<Self as Kind<Subscription>>::ENDPOINT, &found.identity.id, found.revision.as_deref(), request).await
     }
 }
 

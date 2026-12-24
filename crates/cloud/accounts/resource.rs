@@ -41,6 +41,9 @@ impl Owner {
 
     #[must_use]
     pub fn named(kind: &str, name: &str) -> Option<Self> { name.strip_prefix(kind)?.strip_prefix('-')?.parse().ok().map(Self::Request) }
+
+    #[must_use]
+    pub const fn request(&self) -> Option<Uuid> { if let Self::Request(owner) = self { Some(*owner) } else { None } }
 }
 
 impl From<String> for Owner {
@@ -63,7 +66,12 @@ impl<'resource> Lookup<'resource> {
     }
 
     pub async fn select<T>(self, provider: Provider, rows: Discovery<'_, T>) -> Result<Option<Observation<T>>, ProviderError> {
-        let matching = rows.try_filter(|found| ready(!matches!(self, Self::Owner(owner) if !found.is_owned_by(owner))));
+        let matching = rows.try_filter(|found| {
+            ready(match self {
+                Self::Id(id) => is_same(provider, &found.identity.id, id),
+                Self::Owner(owner) => found.is_owned_by(owner),
+            })
+        });
         provider.unique(self, matching.try_collect::<Vec<_>>().await?)
     }
 }
@@ -121,7 +129,10 @@ impl<T> Observation<T> {
     pub fn is(&self, provider: Provider, held: &Identity) -> bool { is_same(provider, &self.identity.id, &held.id) && is_same(provider, &self.identity.immutable, &held.immutable) }
 
     #[must_use]
-    pub fn is_owned_by(&self, owner: Uuid) -> bool { self.owner == Some(Owner::Request(owner)) }
+    pub fn is_owned_by(&self, owner: Uuid) -> bool { self.owning_request() == Some(owner) }
+
+    #[must_use]
+    pub fn owning_request(&self) -> Option<Uuid> { self.owner.as_ref()?.request() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

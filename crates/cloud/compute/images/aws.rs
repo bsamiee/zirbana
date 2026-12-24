@@ -6,7 +6,7 @@ use aws_sdk_ec2::types::{self, BlockDeviceMapping, EbsBlockDevice, Filter, Image
 use futures::{StreamExt, TryStreamExt};
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, items, write_error};
-use zirbana_accounts::ec2::{Kind, observation, once, owner_tags};
+use zirbana_accounts::ec2::{Kind, observation, owner_tags};
 use zirbana_accounts::{Discovery, Lookup, Observation, ProviderError, Refusal};
 
 use super::Image;
@@ -27,12 +27,12 @@ impl Kind for Image {
         rows.try_filter(|image| ready(image.state() != Some(&ImageState::Deregistered))).map(|image| describe(&image?)).boxed()
     }
 
-    async fn create(account: &Account, machine: &Observation<Machine>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+    async fn create(account: &Account, _: &Client, machine: &Observation<Machine>, owner: Uuid) -> Result<Option<String>, ProviderError> {
         let id = &machine.identity.id;
         (machine.observed.power == PowerState::Stopped).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("an image is captured from a stopped instance")))?;
         let tags = [ResourceType::Image, ResourceType::Snapshot].map(|kind| owner_tags(kind, owner)).to_vec();
-        let call = account.client(&machine.location).create_image().instance_id(id).name(Lookup::Owner(owner).name("image")).no_reboot(true).set_tag_specifications(Some(tags));
-        call.customize().config_override(once()).send().await.map(|created| created.image_id).map_err(write_error("capture the EC2 image"))
+        let call = account.writer(&machine.location).create_image().instance_id(id).name(Lookup::Owner(owner).name("image")).no_reboot(true).set_tag_specifications(Some(tags));
+        call.send().await.map(|created| created.image_id).map_err(write_error("capture the EC2 image"))
     }
 
     async fn delete(_: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {

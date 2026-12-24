@@ -1,11 +1,11 @@
 use core::error::Error;
+use std::sync::Arc;
 
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
-use zirbana_accounts::{Location, Progress, Scope, Supplier};
-use zirbana_dns::DnsError;
+use zirbana_accounts::{Location, Progress};
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::zones::Zones;
+use zirbana_dns::{DnsError, ZoneClient, ZoneProvider};
 use zirbana_docker_tests::cloud;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -14,9 +14,9 @@ const DOMAIN: &str = "example.com";
 const OWNER: Uuid = Uuid::from_u128(4);
 const TTL: Ttl = Ttl::Seconds(300);
 
-async fn started() -> Result<Zones, Box<dyn Error>> {
+async fn started() -> Result<Arc<dyn ZoneProvider>, Box<dyn Error>> {
     let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
-    Ok(Account::new(&config.into_builder().endpoint_url(cloud()?).build(), Location { region: Some("us-east-1".to_owned()), zone: None }).into())
+    Ok(Arc::new(Account::new(&config.into_builder().endpoint_url(cloud()?).build(), Location { region: Some("us-east-1".to_owned()), zone: None })))
 }
 
 fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
@@ -29,7 +29,7 @@ fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
 async fn a_zone_is_made_once_for_its_request() -> Result<(), Box<dyn Error>> {
     let zones = started().await?;
     let request = Uuid::new_v4();
-    assert!(zones.open(DOMAIN, None).await.is_err_and(|error| error.rejected()), "no zone serves the domain yet");
+    assert!(ZoneClient::open(Arc::clone(&zones), DOMAIN, None).await.is_err_and(|error| error.rejected()), "no zone serves the domain yet");
     let created = zones.create(DOMAIN, request).await?;
     let repeated = zones.create(DOMAIN, request).await?;
     assert_eq!((repeated.id, repeated.operation), (created.id, None), "a repeated request finds the zone it made");
@@ -41,7 +41,7 @@ async fn a_zone_is_made_once_for_its_request() -> Result<(), Box<dyn Error>> {
 async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() -> Result<(), Box<dyn Error>> {
     let zones = started().await?;
     zones.create(DOMAIN, Uuid::new_v4()).await?;
-    let zone = zones.open(DOMAIN, None).await?;
+    let zone = ZoneClient::open(Arc::clone(&zones), DOMAIN, None).await?;
     let parts = format!("\"{}\" \"{}\"", "k".repeat(255), "k".repeat(45));
     let first = sets(&[
         ("www", "A", &["203.0.113.7", "203.0.113.8"]),
@@ -73,7 +73,7 @@ async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() 
 async fn a_challenge_keeps_the_proofs_of_other_orders_at_its_name() -> Result<(), Box<dyn Error>> {
     let zones = started().await?;
     zones.create(DOMAIN, Uuid::new_v4()).await?;
-    let zone = zones.open(DOMAIN, None).await?;
+    let zone = ZoneClient::open(Arc::clone(&zones), DOMAIN, None).await?;
     let [first, second, both] =
         [&["\"first\""][..], &["\"second\""], &["\"first\"", "\"second\""]].map(|values| RecordSet::parse(&format!("_acme-challenge.{DOMAIN}"), "TXT", TTL, values.iter().copied()));
     let (first, second, both) = (first?, second?, both?);

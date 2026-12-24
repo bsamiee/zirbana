@@ -42,7 +42,7 @@ impl ZoneClient {
 
     pub async fn progress(&self, operations: &[Operation]) -> Result<Progress, DnsError> {
         for operation in operations {
-            match self.managed()?.progress(operation).await? {
+            match self.managed()?.status(operation).await? {
                 Progress::Finished | Progress::Expired => {}
                 unsettled => return Ok(unsettled),
             }

@@ -210,25 +210,6 @@ impl Scope for Account {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        match operation.receipt(PROVIDER)? {
-            Receipt::Purchase { order, subscription, setup } => self.follow_purchase(order, subscription.as_deref(), &setup).await,
-            Receipt::Ending { machine, subscription } => Ok(match self.server::<IgnoredAny>(&machine).await? {
-                Some(_) => Progress::Awaiting(format!("VPS {machine} ends with subscription {subscription}, which no longer renews")),
-                None => Progress::Finished,
-            }),
-            Receipt::Action { machine, action } => {
-                let found = self.client.find::<Action>(SERVERS.into_iter().chain([machine.as_str(), "actions", &action.to_string()])).await?;
-                Ok(match found.map(|found| found.state.unwrap_or_default()) {
-                    None => Progress::Expired,
-                    Some(state) if state == "success" => Progress::Finished,
-                    Some(state) if matches!(state.as_str(), "error" | "cancelled") => Progress::Failed { reason: format!("action {action} on VPS {machine} is {state}") },
-                    Some(_) => Progress::Pending { after: None },
-                })
-            }
-        }
-    }
 }
 
 #[async_trait]
@@ -248,6 +229,25 @@ impl Rest for Account {
         let subscription = server.subscription_id.ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("VPS {id}")))?;
         self.set_renewal(&subscription, false).await?;
         Ok(Some(Receipt::Ending { machine: id.to_owned(), subscription }.into()))
+    }
+
+    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        match operation.receipt(PROVIDER)? {
+            Receipt::Purchase { order, subscription, setup } => self.follow_purchase(order, subscription.as_deref(), &setup).await,
+            Receipt::Ending { machine, subscription } => Ok(match self.server::<IgnoredAny>(&machine).await? {
+                Some(_) => Progress::Awaiting(format!("VPS {machine} ends with subscription {subscription}, which no longer renews")),
+                None => Progress::Finished,
+            }),
+            Receipt::Action { machine, action } => {
+                let found = self.client.find::<Action>(SERVERS.into_iter().chain([machine.as_str(), "actions", &action.to_string()])).await?;
+                Ok(match found.map(|found| found.state.unwrap_or_default()) {
+                    None => Progress::Expired,
+                    Some(state) if state == "success" => Progress::Finished,
+                    Some(state) if matches!(state.as_str(), "error" | "cancelled") => Progress::Failed { reason: format!("action {action} on VPS {machine} is {state}") },
+                    Some(_) => Progress::Pending { after: None },
+                })
+            }
+        }
     }
 }
 
