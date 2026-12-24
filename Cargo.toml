@@ -522,6 +522,7 @@ missing_crate_level_docs = "allow"
 [profile.dev]
 debug = "line-tables-only"
 incremental = false
+trim-paths = "all"
 
 [profile.dev.package."*"]
 debug = false
@@ -537,6 +538,7 @@ incremental = true
 
 [profile.release]
 lto = "thin"
+trim-paths = "all"
 
 [profile.dist]
 inherits = "release"
