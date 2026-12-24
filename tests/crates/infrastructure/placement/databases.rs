@@ -15,7 +15,7 @@ use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, ShareKind};
 use zirbana_project_tests::{assert_refused, checked, decode};
 
-use super::app;
+use super::{app, needed};
 use crate::Failure;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -78,10 +78,11 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
     ]
     .map(|share| (ServiceKind::RelationalDatabase, ServiceEngine::Postgres, vec![share]));
     let definition = decode(&text)?;
-    let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(PlanError::Refused)?;
+    let resources = resolved(&definition, Os::Linux).map_err(PlanError::Refused)?;
+    let instances = &resources.instances;
     let got = instances.iter().map(|instance| (instance.category, instance.placed, instance.shares.clone())).sorted().collect::<Vec<_>>();
     assert_eq!(got, want.into_iter().sorted().collect::<Vec<_>>());
-    let bindings = Bindings::new(&instances);
+    let bindings = Bindings::new(instances);
     let movers = [named("uploads")?, named("transcoded")?, named("invoices")?, of("api", "events")?, of("billing", "events")?, of("shop", "events")?, of("api", "archive")?];
     assert_eq!(
         movers.map(|work| bindings.work_database(&work).map(|(_, share)| share.native_name.as_str())),
@@ -130,10 +131,10 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
         .apps
         .iter()
         .map(|app| {
-            let databases = bindings.needed(app).into_iter().flat_map(|instance| &instance.shares).map(|share| share.native_name.as_str()).sorted_unstable().collect::<Vec<_>>();
-            (app.id.name().as_ref(), databases)
+            let present = needed(&definition, &resources, app)?;
+            Ok((app.id.name().as_ref(), present.into_iter().flat_map(|instance| &instance.shares).map(|share| share.native_name.as_str()).sorted_unstable().collect::<Vec<_>>()))
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect::<Result<BTreeMap<_, _>, PlanError>>()?;
     assert_eq!(
         scope,
         BTreeMap::from([

@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::{env, process};
 
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEBTreeSet, NEVec};
 use secrecy::ExposeSecret;
 use tokio::io::AsyncWrite;
 use tokio::process::Command;
@@ -13,6 +13,7 @@ use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
+use zirbana_placement::selection;
 use zirbana_terminal::process::{ExitStatus, Group, Output};
 use zirbana_terminal::pty;
 
@@ -85,11 +86,13 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         .find(|held| held.id.name() == app)
         .ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(document.apps.iter().map(|held| held.id.name().clone()).collect()) })?;
     let settings = crate::application::configuration::settings(app)?;
-    let Resources { containers, instances, .. } = local_resources(document)?;
+    let resources = local_resources(document)?;
+    let selection = resources.dependencies(document).select(&NEBTreeSet::new(app.id.clone()), selection::Operation::Deploy)?;
+    let Resources { containers, instances, .. } = resources;
     let bound = processors()?;
     crate::configuration::write_bounded(&document.backend, [app], host, bound).await?;
     let bindings = Bindings::new(&instances);
-    let parts = bindings.needed(app).into_iter().cloned().collect::<Vec<_>>();
+    let parts = instances.iter().filter(|instance| selection.needs(instance.name())).cloned().collect::<Vec<_>>();
     let holding = if parts.is_empty() {
         collect_if_due(&host.home, bound).await;
         Ok(None)

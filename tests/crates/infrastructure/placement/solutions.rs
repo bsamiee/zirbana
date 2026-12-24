@@ -14,5 +14,5 @@ pub fn observed(environment: &Environment) -> Evidence {
 
 pub fn solved(document: &Document, environment: &Environment, evidence: Evidence) -> Result<Placement, PlanError> {
     let intent = placed(document, environment).map_err(PlanError::Refused)?;
-    intent.schedule(document, environment, evidence)?.solve(microlp::SolveOptions::default())
+    intent.schedule(document, environment, evidence, None)?.solve(microlp::SolveOptions::default())
 }

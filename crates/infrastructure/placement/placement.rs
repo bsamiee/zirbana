@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use microlp::TerminationReason;
 use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, NonEmptyIterator};
-use zirbana::app::App;
 use zirbana::daemon::Scope;
 pub use zirbana::environment::AddressedRoute;
 use zirbana::environment::{Environment, Scheduling};
@@ -15,13 +14,45 @@ use zirbana::network::check_operators;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 
-use crate::keep::kept;
+use crate::dependencies::Relation;
+use crate::errors::none;
 use crate::network::{PrivatePath, Routes};
 use crate::resources::{Os, Resources, Run, duplicate_hosted_services, processes};
-use crate::scheduling::{Compute, Workload};
+use crate::scheduling::model::Workloads;
 use crate::services::{InstancePlacement, collisions, connection_copies, duplicate_self_hosted_services, instances};
+use crate::supervision::supervised;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+pub trait Hosts: Eq {
+    const RELATION: Relation;
+
+    fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>>;
+}
+
+impl Hosts for () {
+    const RELATION: Relation = Relation::RunsOn;
+
+    fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> { iter::empty() }
+}
+
+impl Hosts for Id<{ Kind::Machine }> {
+    const RELATION: Relation = Relation::RunsOn;
+
+    fn machines(&self) -> impl Iterator<Item = &Self> { iter::once(self) }
+}
+
+impl Hosts for NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>> {
+    const RELATION: Relation = Relation::RunsOn;
+
+    fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> { self.iter().map(|(machine, _)| machine) }
+}
+
+impl Hosts for Candidates {
+    const RELATION: Relation = Relation::CanRunOn;
+
+    fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> { self.machines.iter() }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement<Machines = Id<{ Kind::Machine }>, Processes = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
@@ -29,23 +60,23 @@ pub struct Placement<Machines = Id<{ Kind::Machine }>, Processes = NEBTreeMap<Id
     pub processes: Vec<Run<Processes>>,
     pub routes: Vec<AddressedRoute>,
     pub ingress: Option<Id<{ Kind::Machine }>>,
-    pub(super) private_paths: Routes,
-    pub(super) demands: BTreeMap<Workload, (Compute, u64)>,
-    pub(super) termination: Option<TerminationReason>,
+    pub(crate) paths: Routes,
+    pub(crate) workloads: Workloads,
+    pub(crate) termination: Option<TerminationReason>,
 }
 
 impl<Machines, Processes> Placement<Machines, Processes> {
     #[must_use]
-    pub const fn paths(&self) -> &Routes { &self.private_paths }
+    pub const fn paths(&self) -> &Routes { &self.paths }
+}
 
+impl Placement {
     #[must_use]
     pub const fn termination(&self) -> Option<TerminationReason> { self.termination }
 
     #[must_use]
-    pub fn path(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Option<&PrivatePath> { self.private_paths.between(source, destination).first() }
-}
+    pub fn path(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Option<&PrivatePath> { self.paths.between(source, destination).first() }
 
-impl Placement {
     pub fn runs_on<'placement>(&'placement self, machine: &'placement Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'placement Run, NonZero<usize>)> {
         self.processes.iter().filter_map(move |run| Some((run, *run.on.get(machine)?)))
     }
@@ -77,23 +108,22 @@ impl Candidates {
 
 pub fn placed(document: &Document, environment: &Environment) -> Result<Placement<Candidates, Candidates>, NEVec<Refusal>> {
     let (root, within) = (Site::from(&environment.id), Subject::from(&environment.id));
-    let here = runs(&document.apps, environment);
+    let here = document.apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).collect_vec();
     let (processes, running) = processes(environment, &here);
     let copies = grouped::<_, _, Vec<_>>(processes.iter().map(|run| (&run.process.app, [(&run.once, run.on.count())])));
-    let (containers, daemons, held) = kept(&environment.containers, &environment.daemons, Os::Linux, Scope::System, |workload| candidates_for(environment, &workload, 1));
+    let (containers, daemons, held) = supervised(&environment.containers, &environment.daemons, Os::Linux, Scope::System, |workload| candidates_for(environment, &workload, 1));
     let (instances, placing) = instances(document, environment, here, |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
     let (routes, clashes) = routes(document, environment);
     let clustered = (environment.scheduling == Scheduling::Cluster).then(|| root.key("scheduling").refuse("this release schedules on `machine` alone"));
-    let mut refused = duplicate_hosted_services(&Site::from(Subject::Backend), &document.hosted);
-    refused.extend(duplicate_hosted_services(&root, &environment.hosted));
-    refused.extend(duplicate_self_hosted_services(&root, &environment.self_hosted));
-    refused.extend(check_operators(&root, environment, environment.public_ingress(&routes)));
-    refused.extend(clustered.into_iter().chain(running).chain(held).chain(placing).chain(clashes));
-    refused.extend(collisions(&instances, &within));
+    let duplicates = duplicate_hosted_services(&Site::from(Subject::Backend), &document.hosted)
+        .into_iter()
+        .chain(duplicate_hosted_services(&root, &environment.hosted))
+        .chain(duplicate_self_hosted_services(&root, &environment.self_hosted));
+    let operators = check_operators(&root, environment, environment.public_ingress(&routes));
+    let collisions = collisions(&instances, &within);
+    none(duplicates.chain(operators).chain(clustered).chain(running).chain(held).chain(placing).chain(clashes).chain(collisions))?;
     let ingress = environment.ingress.as_ref().map(|edge| edge.machine.clone());
-    let resources = Resources { containers, daemons, instances };
-    let placement = Placement { resources, processes, routes, ingress, private_paths: Routes::default(), demands: BTreeMap::new(), termination: None };
-    NEVec::try_from_vec(refused).map_or(Ok(placement), Err)
+    Ok(Placement { resources: Resources { containers, daemons, instances }, processes, routes, ingress, paths: Routes::default(), workloads: Workloads::default(), termination: None })
 }
 
 fn routes(document: &Document, environment: &Environment) -> (Vec<AddressedRoute>, Vec<Refusal>) {
@@ -131,8 +161,4 @@ pub(crate) fn candidates(environment: &Environment, workload: &impl core::fmt::D
         Some((at, ..)) if copies > most => Err(at.key("replicas").refuse(format!("{copies} copies of {workload}, which runs as one"))),
         _ => Ok(candidates),
     }
-}
-
-pub(crate) fn runs<'document>(apps: &'document [App], environment: &Environment) -> Vec<&'document App> {
-    apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).collect()
 }

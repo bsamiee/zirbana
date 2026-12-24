@@ -212,7 +212,7 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
         if reached.is_none() && !(resources.containers.is_empty() && resources.instances.is_empty()) {
             return Err(guest::stopped(EngineHome::User(&host.home)).into());
         }
-        let mut plan = Plan::local(document, &resources, &report, None);
+        let mut plan = Plan::local(document, &resources, &report, None)?;
         let Local { install, daemons, .. } = report;
         install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;
         let services = async {

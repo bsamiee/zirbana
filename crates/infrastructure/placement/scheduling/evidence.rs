@@ -6,6 +6,7 @@ use rust_decimal::Decimal;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::route::Target;
 
 use crate::errors::PlacementConflict;
 
@@ -24,6 +25,17 @@ pub struct Evidence {
     pub running: BTreeMap<Workload, BTreeMap<Name, usize>>,
     pub allocating: BTreeSet<Name>,
     pub quotas: Vec<Quota>,
+}
+
+impl Evidence {
+    pub(crate) fn hosts(&self, workload: &Workload) -> BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>> {
+        let stored = match workload {
+            Workload::Instance(name) => self.retained.get(name),
+            Workload::Process(_) | Workload::Container(_) | Workload::Daemon(_) => None,
+        };
+        let running = self.running.get(workload).filter(|_| stored.is_none()).into_iter().flatten().filter_map(|(machine, &copies)| Some((machine, NonZero::new(copies)?)));
+        stored.map(|machine| (machine, NonZero::<usize>::MIN)).into_iter().chain(running).filter_map(|(machine, copies)| Some((Id::try_from(machine.clone()).ok()?, copies))).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +101,17 @@ pub enum Workload {
     Instance(Name),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+impl Workload {
+    pub(crate) fn routed(target: &Target) -> Option<Self> {
+        match target {
+            Target::Process(reference) => Some(Self::Process(reference.clone())),
+            Target::Container(id) => Some(Self::Container(id.clone())),
+            Target::Identity => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, strum::VariantArray)]
 pub enum Resource {
     #[display("CPUs")]
     Cpu,
@@ -101,15 +123,11 @@ pub enum Resource {
     Disk,
 }
 
-impl Resource {
-    pub(super) fn requested(pending_disk: bool) -> impl Iterator<Item = Self> { [Self::Cpu, Self::Memory, Self::Gpu].into_iter().chain((!pending_disk).then_some(Self::Disk)) }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Compute {
-    pub cpus: Option<NonZero<u16>>,
-    pub memory: Option<Size>,
-    pub gpus: Option<NonZero<u16>>,
+    pub cpus: Option<NonZero<u16>> = None,
+    pub memory: Option<Size> = None,
+    pub gpus: Option<NonZero<u16>> = None,
 }
 
 impl Compute {

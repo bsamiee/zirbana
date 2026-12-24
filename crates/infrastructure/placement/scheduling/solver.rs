@@ -4,24 +4,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use microlp::{ComparisonOp, OptimizationDirection, Problem, SolutionStatus, SolveOptions, SolveOutcome, TerminationReason, Variable};
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoIteratorExt, NEVec, NonEmptyIterator};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use zirbana::errors::grouped;
 use zirbana::reference::{Id, Kind};
 
-use super::evidence::{Limits, Resource, Workload};
-use super::model::{Demand, Eligible, Model, host_conflicts};
+use super::evidence::Workload;
+use super::model::{Demand, Eligible, Model};
 use crate::PlanError;
-use crate::errors::{PlacementConflict, conflicts};
+use crate::errors::{PlacementConflict, none};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Slot<'model> {
-    workload: &'model Workload,
+    demand: &'model Demand,
     machine: &'model Id<{ Kind::Machine }>,
-    request: &'model Demand,
-    limits: &'model Limits,
     count: Variable,
     present: Variable,
     lower: usize,
@@ -29,7 +27,7 @@ struct Slot<'model> {
 }
 
 impl<'model> Slot<'model> {
-    fn new(problem: &mut Problem, (workload, request): (&'model Workload, &'model Demand), (machine, limits): (&'model Id<{ Kind::Machine }>, &'model Limits), lower: usize, upper: u32) -> Self {
+    fn new(problem: &mut Problem, demand: &'model Demand, machine: &'model Id<{ Kind::Machine }>, lower: usize, upper: u32) -> Self {
         let count = match (lower, upper) {
             (0, 1) => problem.add_binary_var(0.0),
             _ => problem.add_integer_var(0.0, (f64::from(bounded(lower)), f64::from(upper))),
@@ -43,7 +41,7 @@ impl<'model> Slot<'model> {
                 present
             }
         };
-        Self { workload, machine, request, limits, count, present, lower, upper }
+        Self { demand, machine, count, present, lower, upper }
     }
 }
 
@@ -56,22 +54,22 @@ impl<'model> Model<'model> {
         options: &mut SolveOptions,
     ) -> Result<(BTreeMap<Workload, BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>, Option<TerminationReason>), PlanError> {
         let choices = self.eligible_component(component);
-        conflicts(choices.iter().filter_map(|(&workload, eligible)| Some(eligible.refusals(self.requests.get(workload)?.copies, workload))).flatten())?;
+        none(choices.iter().filter_map(|(workload, eligible)| Some(eligible.refusals(self.workloads.get(workload)?))).flatten()).map_err(PlanError::Conflicts)?;
         let (assigned, termination) = match self.forced(&choices) {
             Some(assigned) => (assigned, None),
             None => self.optimized(choices, options)?,
         };
-        self.admit(|workload| assigned.get(workload).into_iter().flatten().map(|(id, count)| (id, count.get())))?;
+        self.admit(&assigned)?;
         Ok((assigned, termination))
     }
 
     fn forced(&self, choices: &BTreeMap<&Workload, Eligible<'model>>) -> Option<BTreeMap<Workload, BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>> {
         let assigned = choices.iter().map(|(&workload, eligible)| {
-            let required = self.requests.get(workload)?.copies;
-            let least = eligible.active.values().map(|(bounds, _)| *bounds.start()).fold(0, usize::saturating_add);
+            let required = self.workloads.get(workload)?.copies;
+            let least = eligible.active.values().map(|bounds| *bounds.start()).fold(0, usize::saturating_add);
             let fills = eligible.total() == required;
             (fills || least == required).then(|| {
-                let hosts = eligible.active.iter().filter_map(|(&machine, (bounds, _))| Some((machine.clone(), NonZero::new(if fills { *bounds.end() } else { *bounds.start() })?)));
+                let hosts = eligible.active.iter().filter_map(|(&machine, bounds)| Some((machine.clone(), NonZero::new(if fills { *bounds.end() } else { *bounds.start() })?)));
                 (workload.clone(), hosts.collect())
             })
         });
@@ -86,14 +84,14 @@ impl<'model> Model<'model> {
         let mut problem = Problem::new(OptimizationDirection::Minimize);
         let (mut retained, mut zones, mut slots) = (Vec::new(), Vec::new(), Vec::new());
         for (workload, eligible) in choices {
-            let Some(request) = self.requests.get(workload) else { continue };
+            let Some(demand) = self.workloads.get(workload) else { continue };
             let available = eligible.total();
-            let own = eligible.active.into_iter().map(|(machine, (range, limits))| {
-                let lower = (*range.start()).max(request.copies.saturating_sub(available - *range.end()));
-                Slot::new(&mut problem, (workload, request), (machine, limits), lower, bounded(*range.end()))
+            let own = eligible.active.into_iter().map(|(machine, range)| {
+                let lower = (*range.start()).max(demand.copies.saturating_sub(available - *range.end()));
+                Slot::new(&mut problem, demand, machine, lower, bounded(*range.end()))
             });
             let own = own.collect_vec();
-            problem.add_constraint(own.iter().map(|slot| (slot.count, 1.0)), ComparisonOp::Eq, f64::from(bounded(request.copies)));
+            problem.add_constraint(own.iter().map(|slot| (slot.count, 1.0)), ComparisonOp::Eq, f64::from(bounded(demand.copies)));
             for slot in &own {
                 if let Some(&copies) = self.evidence.running.get(workload).and_then(|running| running.get(slot.machine.name())) {
                     let kept = problem.add_integer_var(0.0, (0.0, f64::from(bounded(copies).min(slot.upper))));
@@ -101,7 +99,8 @@ impl<'model> Model<'model> {
                     retained.push((kept, -1.0));
                 }
             }
-            let domains = grouped::<_, _, Vec<_>>(own.iter().filter_map(|slot| Some((slot.limits.failure_domain.as_ref()?, [(slot.present, -1.0)]))));
+            let domain = |slot: &Slot<'_>| self.evidence.machines.get(slot.machine.name())?.failure_domain.as_ref();
+            let domains = grouped::<_, _, Vec<_>>(own.iter().filter_map(|slot| Some((domain(slot)?, [(slot.present, -1.0)]))));
             zones.extend(domains.into_values().map(|present| {
                 let used = problem.add_binary_var(0.0);
                 problem.add_constraint(iter::once((used, 1.0)).chain(present), ComparisonOp::Le, 0.0);
@@ -110,136 +109,102 @@ impl<'model> Model<'model> {
             slots.extend(own);
         }
         let expense = self.constrain_hosts(&mut problem, &slots)?;
-        self.constrain_reach(&mut problem, &slots);
+        for edge in self.constraints() {
+            for source in slots.iter().filter(|slot| slot.demand.workload == edge.workload) {
+                let targets = slots.iter().filter(|slot| slot.demand.workload == edge.target && self.reachable(source.machine, slot.machine, edge.connectivity));
+                problem.add_constraint(iter::once((source.present, 1.0)).chain(targets.map(|target| (target.present, -1.0))), ComparisonOp::Le, 0.0);
+            }
+        }
         let spread = slots.iter().map(|slot| (slot.present, -1.0)).collect();
         let (solution, termination) = optimize(problem, [retained, zones, spread], expense, options).map_err(|error| match error {
             PlanError::Solver(microlp::Error::Infeasible) => {
-                let workloads = slots.iter().map(|slot| slot.workload).dedup().cloned().collect();
-                NEVec::try_from_vec(workloads).map_or(error, |workloads| PlanError::Conflicts(NEVec::new(PlacementConflict::Joint(workloads))))
+                let requested = slots.iter().map(|slot| &slot.demand.workload).filter(|workload| self.workloads.requested.contains_key(*workload)).dedup().cloned();
+                requested.try_into_nonempty_iter().map_or(error, |workloads| PlanError::Conflicts(NEVec::new(PlacementConflict::Joint(workloads.collect()))))
             }
             error => error,
         })?;
         let placed = slots.iter().filter_map(|slot| {
             let count = NonZero::new(solution.var_value(slot.count).round().to_u32()?).filter(|count| count.get() <= slot.upper)?;
-            Some((slot.workload.clone(), [(slot.machine.clone(), NonZero::<usize>::try_from(count).ok()?)]))
+            Some((slot.demand.workload.clone(), [(slot.machine.clone(), NonZero::<usize>::try_from(count).ok()?)]))
         });
         Ok((grouped(placed), termination))
     }
 
     fn constrain_hosts(&self, problem: &mut Problem, slots: &[Slot<'model>]) -> Result<Vec<(Variable, f64)>, PlanError> {
         let evidence = self.evidence;
-        let hosts = grouped::<_, _, Vec<_>>(slots.iter().map(|slot| (slot.machine, [slot])));
-        let prices = hosts.values().filter_map(|held| held.first()).map(|slot| slot.limits.cost.as_ref()).collect::<Option<Vec<_>>>().unwrap_or_default();
+        let requested = slots.iter().filter(|slot| self.workloads.requested.contains_key(&slot.demand.workload));
+        let hosts = grouped::<_, _, Vec<_>>(requested.map(|slot| (slot.machine, [slot])));
+        let hosts = hosts.into_iter().filter_map(|(machine, held)| Some((machine, evidence.machines.get(machine.name())?, held))).collect_vec();
+        let prices = hosts.iter().map(|(_, limits, _)| limits.cost.as_ref()).collect::<Option<Vec<_>>>().unwrap_or_default();
         let comparable = prices.iter().map(|rate| rate.currency.to_ascii_uppercase()).all_equal() && prices.iter().all(|rate| rate.per_second >= Decimal::ZERO);
         let highest = prices.iter().map(|rate| rate.per_second).max().filter(|rate| comparable && !rate.is_zero());
-        let mut refused = Vec::new();
-        let (mut activation, mut expense, mut occupied) = (BTreeMap::new(), Vec::new(), BTreeSet::new());
-        for (machine, held) in hosts {
-            let Some(limits) = held.first().map(|slot| slot.limits) else { continue };
-            let (id, pending) = (machine.name(), self.disks_pending(machine.name(), limits));
-            let proxied = held.iter().filter(|slot| slot.request.proxy).collect_vec();
-            let proxy = self.proxies.get(machine).filter(|_| !proxied.is_empty()).map(|proxy| &proxy.demand);
-            let certain = proxy.filter(|_| proxied.iter().any(|slot| slot.lower > 0)).map(|proxy| (proxy, 1));
-            refused.extend(host_conflicts(id, limits, pending, held.iter().map(|slot| (slot.request, slot.lower)).chain(certain)));
-            let allocating = evidence.allocating.contains(id);
-            if !allocating && held.iter().any(|slot| slot.lower > 0) {
-                occupied.insert(id);
-            }
-            let fronting = proxy.map(|proxy| {
+        let certain =
+            hosts.iter().filter(|(machine, _, held)| !evidence.allocating.contains(machine.name()) && held.iter().any(|slot| slot.lower > 0)).map(|(machine, ..)| machine.name()).collect_vec();
+        let quotas = evidence.quotas.iter().filter_map(|quota| {
+            let used = certain.iter().filter_map(|&machine| quota.by_machine.get(machine)).map(|&charge| u128::from(charge));
+            quota.conflict(used.fold(quota.fixed(evidence), u128::saturating_add))
+        });
+        let exceeded = hosts.iter().flat_map(|(machine, limits, held)| {
+            let proxy = self.proxy(machine).filter(|_| held.iter().any(|slot| slot.demand.proxied && slot.lower > 0));
+            self.host_conflicts(machine, limits, held.iter().map(|slot| (slot.demand, slot.lower)).chain(proxy.map(|proxy| (proxy, 1)))).collect_vec()
+        });
+        none(exceeded.chain(quotas)).map_err(PlanError::Conflicts)?;
+
+        let (mut activation, mut expense) = (BTreeMap::new(), Vec::new());
+        for (machine, limits, held) in &hosts {
+            let proxied = held.iter().filter(|slot| slot.demand.proxied).collect_vec();
+            let fronting = self.proxy(machine).filter(|_| !proxied.is_empty()).map(|proxy| {
                 let used = problem.add_binary_var(0.0);
                 proxied.iter().for_each(|slot| {
                     problem.add_constraint([(slot.present, 1.0), (used, -1.0)], ComparisonOp::Le, 0.0);
                 });
                 problem.add_constraint(iter::once((used, 1.0)).chain(proxied.iter().map(|slot| (slot.present, -1.0))), ComparisonOp::Le, 0.0);
-                (proxy, used, 1)
+                (proxy, used)
             });
-            let cost = highest.and_then(|highest| Some(limits.cost.as_ref()?.per_second.checked_div(highest)?.as_f64())).filter(|&cost| cost > 0.0);
-            if cost.is_some() || !allocating && evidence.quotas.iter().any(|quota| quota.by_machine.contains_key(id)) {
+            let charged = !evidence.allocating.contains(machine.name()) && evidence.quotas.iter().any(|quota| quota.by_machine.contains_key(machine.name()));
+            let unpaid = highest.filter(|_| self.neighbors(machine).next().is_none());
+            let cost = unpaid.and_then(|rate| Some(limits.cost.as_ref()?.per_second.checked_div(rate)?.as_f64())).filter(|&cost| cost > 0.0);
+            if charged || cost.is_some() {
                 let used = problem.add_binary_var(0.0);
-                activation.insert(id, used);
+                activation.insert(machine.name(), used);
                 expense.extend(cost.map(|cost| (used, cost)));
                 held.iter().for_each(|slot| {
                     problem.add_constraint([(slot.present, 1.0), (used, -1.0)], ComparisonOp::Le, 0.0);
                 });
             }
-            for resource in Resource::requested(pending) {
-                let counts = held.iter().map(|slot| (slot.request, slot.count, slot.upper)).chain(fronting);
-                let terms = counts.filter_map(|(request, variable, upper)| Some((variable, NonZero::new(request.demand(resource))?.get(), upper)));
-                capacity(problem, terms, limits.capacity(resource).unwrap_or_default());
+            for resource in self.measured(machine, limits) {
+                let terms = held.iter().map(|slot| (slot.count, slot.demand)).chain(fronting.map(|(proxy, used)| (used, proxy)));
+                capacity(problem, terms.map(|(variable, demand)| (variable, demand.amount(resource))), self.available(machine, limits, resource));
             }
-            let ports = grouped::<_, _, Vec<_>>(held.iter().filter_map(|slot| Some((slot.request.port?, [(slot.present, 1.0)]))));
+            let ports = grouped::<_, _, Vec<_>>(held.iter().filter_map(|slot| Some((slot.demand.port?, [(slot.present, 1.0)]))));
             ports.into_values().filter(|terms| terms.len() > 1).for_each(|terms| {
                 problem.add_constraint(terms, ComparisonOp::Le, 1.0);
             });
         }
-        refused.extend(evidence.quotas.iter().filter_map(|quota| {
-            let certain = occupied.iter().filter_map(|machine| quota.by_machine.get(*machine)).map(|&charge| u128::from(charge));
-            quota.conflict(certain.fold(quota.fixed(evidence), u128::saturating_add))
-        }));
-        conflicts(refused)?;
         for quota in &evidence.quotas {
-            let remaining = quota.remaining.saturating_sub(u64::try_from(quota.fixed(evidence)).unwrap_or(u64::MAX));
             let charged = quota.by_machine.iter().filter(|(machine, _)| !evidence.allocating.contains(*machine));
-            capacity(problem, charged.filter_map(|(machine, &charge)| Some((*activation.get(machine)?, NonZero::new(charge)?.get(), 1))), remaining);
+            let remaining = u128::from(quota.remaining).saturating_sub(quota.fixed(evidence));
+            capacity(problem, charged.filter_map(|(machine, &charge)| Some((*activation.get(machine)?, charge))), u64::try_from(remaining).unwrap_or_default());
         }
         Ok(expense)
-    }
-
-    fn constrain_reach(&self, problem: &mut Problem, slots: &[Slot<'model>]) {
-        for edge in self.dependencies {
-            for source in slots.iter().filter(|slot| *slot.workload == edge.workload) {
-                let targets = slots.iter().filter(|slot| *slot.workload == edge.target && self.reachable(source.machine, slot.machine, edge.connectivity));
-                problem.add_constraint(iter::once((source.present, 1.0)).chain(targets.map(|target| (target.present, -1.0))), ComparisonOp::Le, 0.0);
-            }
-        }
     }
 }
 
 fn bounded(copies: usize) -> u32 { u32::try_from(copies).unwrap_or(u32::MAX) }
 
-fn capacity(problem: &mut Problem, terms: impl Iterator<Item = (Variable, u64, u32)> + Clone, limit: u64) {
-    const RADIX: u32 = 1 << 18;
-    let radix = u64::from(RADIX);
-    for (variable, _, _) in terms.clone().filter(|(_, weight, _)| *weight > limit) {
-        problem.add_constraint([(variable, 1.0)], ComparisonOp::Eq, 0.0);
-    }
-    let terms = terms.filter(|(_, weight, _)| *weight <= limit);
-    let maximum = terms.clone().map(|(_, weight, copies)| u128::from(weight) * u128::from(copies)).fold(0, u128::saturating_add);
-    let unit = terms.clone().map(|(_, weight, _)| weight).reduce(gcd).unwrap_or(1);
-    let limit = limit / unit;
-    let terms = terms.map(|(count, weight, upper)| (count, weight / unit, upper));
-    if maximum / u128::from(unit) <= u128::from(limit) {
-        return;
-    }
-    if let Ok(bound) = u32::try_from(limit)
-        && bound <= 1_000_000
-    {
-        let coefficient = |weight| f64::from(u32::try_from(weight).unwrap_or(u32::MAX).min(bound + 1));
-        problem.add_constraint(terms.map(|(count, weight, _)| (count, coefficient(weight))), ComparisonOp::Le, f64::from(bound));
-        return;
-    }
-    let carry_limit = terms.clone().map(|(_, _, upper)| f64::from(upper)).sum::<f64>() + 1.0;
-    let mut place = 1_u64;
-    let mut carry = None;
-    loop {
-        let next = place.checked_mul(radix).filter(|&next| next <= limit);
-        let higher = next.map(|_| problem.add_integer_var(0.0, (0.0, carry_limit)));
-        let slack = problem.add_integer_var(0.0, (0.0, f64::from(RADIX - 1)));
-        let digit = |value| u32::try_from(value / place % radix).unwrap_or_default();
-        let digits = terms.clone().filter_map(|(count, weight, _)| Some((count, f64::from(NonZero::new(digit(weight))?.get()))));
-        problem.add_constraint(digits.chain([(slack, 1.0)]).chain(carry.map(|lower| (lower, 1.0))).chain(higher.map(|upper| (upper, -f64::from(RADIX)))), ComparisonOp::Eq, f64::from(digit(limit)));
-        let Some(next) = next else { break };
-        carry = higher;
-        place = next;
-    }
+fn capacity(problem: &mut Problem, terms: impl Iterator<Item = (Variable, u64)> + Clone, limit: u64) {
+    const PRECISION: u64 = 1_000_000;
+    let terms = terms.filter_map(|(variable, weight)| Some((variable, NonZero::new(weight)?)));
+    let Some(shared) = terms.clone().map(|(_, weight)| weight).reduce(gcd) else { return };
+    let scale = NonZero::new((limit / shared).div_ceil(PRECISION)).unwrap_or(NonZero::<u64>::MIN);
+    let bound = bounded_units(limit / shared / scale);
+    let units = |weight: NonZero<u64>| f64::from(bounded_units((weight.get() / shared).div_ceil(scale.get())).min(bound + 1));
+    problem.add_constraint(terms.map(|(variable, weight)| (variable, units(weight))), ComparisonOp::Le, f64::from(bound));
 }
 
-fn gcd(left: u64, right: u64) -> u64 {
-    match right {
-        0 => left,
-        _ => gcd(right, left % right),
-    }
-}
+fn bounded_units(units: u64) -> u32 { u32::try_from(units).unwrap_or(u32::MAX) }
+
+fn gcd(left: NonZero<u64>, right: NonZero<u64>) -> NonZero<u64> { NonZero::new(left.get() % right).map_or(right, |rest| gcd(right, rest)) }
 
 fn optimize(mut problem: Problem, integral: [Vec<(Variable, f64)>; 3], expense: Vec<(Variable, f64)>, budget: &mut SolveOptions) -> Result<(microlp::Solution, Option<TerminationReason>), PlanError> {
     let mut options = budget.clone();

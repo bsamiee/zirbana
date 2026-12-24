@@ -18,7 +18,7 @@ use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::decode;
 
-use crate::{Failure, process};
+use crate::{Failure, needed, process};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -285,15 +285,14 @@ fn only_an_app_that_reaches_the_bucket_needs_its_proxy() -> Result<(), Failure> 
     ]}"#,
     )?;
     let resources = resolved(&document, Os::Linux).map_err(PlanError::Refused)?;
-    let bindings = Bindings::new(&resources.instances);
     let scopes = document
         .apps
         .iter()
         .map(|app| {
-            let categories = bindings.needed(app).into_iter().map(|instance| instance.category).collect::<Vec<_>>();
-            (app.id.name().as_ref(), categories)
+            let instances = needed(&document, &resources, app)?;
+            Ok((app.id.name().as_ref(), instances.into_iter().map(|instance| instance.category).collect::<Vec<_>>()))
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect::<Result<BTreeMap<_, _>, PlanError>>()?;
     assert_eq!(scopes, BTreeMap::from([("blog", vec![ServiceKind::Cache]), ("shop", vec![ServiceKind::ObjectStorage, ServiceKind::ReverseProxy]),]));
     Ok(())
 }

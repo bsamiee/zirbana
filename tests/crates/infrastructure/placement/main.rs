@@ -12,17 +12,21 @@ mod variables;
 use core::num::NonZero;
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEBTreeSet, NEVec};
 use rstest::rstest;
+use zirbana::app::App;
 use zirbana::errors::{InvalidValue, Refusal};
 use zirbana::hosting::{HostedService, Move, ServiceKind};
+use zirbana::project::Document;
 use zirbana::provider::aws;
 use zirbana::reference::ProcessReference;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement, placed};
-use zirbana_placement::services::Hosting;
+use zirbana_placement::resources::Resources;
+use zirbana_placement::selection::Operation;
+use zirbana_placement::services::{Hosting, Instance};
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{assert_refused, checked, decode};
 
@@ -66,6 +70,11 @@ fn process(app: &str, name: &str) -> Result<ProcessReference, InvalidValue> { Ok
 
 fn planned(text: &str) -> Result<Result<Vec<Placement<Candidates, Candidates>>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
     checked(text).map(|checked| checked.and_then(|document| document.environments.iter().map(|environment| placed(&document, environment)).collect()))
+}
+
+fn needed<'resources>(document: &Document, resources: &'resources Resources, app: &App) -> Result<Vec<&'resources Instance>, PlanError> {
+    let selection = resources.dependencies(document).select(&NEBTreeSet::new(app.id.clone()), Operation::Deploy)?;
+    Ok(resources.instances.iter().filter(|instance| selection.needs(instance.name())).collect())
 }
 
 fn realized(text: &str) -> Result<Placement, Failure> {

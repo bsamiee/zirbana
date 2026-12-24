@@ -157,7 +157,7 @@ async fn timer_effect_depends_on_native_state_and_both_unit_files(
 
     let document = decode(r#"{"schema":"<version>","backend":"tools"}"#)?;
     let resources = resolved(&document, Os::Linux).map_err(Failure::Refused)?;
-    let report = Plan::local(&document, &resources, &Local { install: vec![install], ..Local::default() }, None);
+    let report = Plan::local(&document, &resources, &Local { install: vec![install], ..Local::default() }, None)?;
     let apply = match report.scope {
         Scope::Local { apply, .. } => Ok(apply),
         Scope::Named { .. } => Err(Failure::Missing("local effects")),
@@ -241,7 +241,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     let guest = zirbana_lima::Change::Edit { running: true, settings: nev![".param.release = \"29.10.1\"".to_owned()] };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];
     let local = Local { guest: Some(guest), restarted, install, acquisitions, containers: Some(containers), daemons, services: Vec::new(), deferred_services: false };
-    let plan = Plan::local(&document, &resources, &local, None);
+    let plan = Plan::local(&document, &resources, &local, None)?;
     let (text, report) = (plan.to_string(), serde_json::to_value(&plan)?);
     let rows = report.to_string();
     let exposed = [&text, &rows].iter().any(|printed| printed.contains("registry-reader") || printed.contains("pull-only-fixture"));
@@ -293,7 +293,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     let resources = resolved(&document, SYSTEM).map_err(Failure::Refused)?;
     let services = vec![literal!(Name, "main-app-jobs-db"), literal!(Name, "main-app-web-db")];
     let local = Local { services, deferred_services: true, ..Local::default() };
-    let plan = Plan::local(&document, &resources, &local, None);
+    let plan = Plan::local(&document, &resources, &local, None)?;
     let rows = serde_json::to_value(&plan)?;
     assert_fields(
         &rows,
@@ -342,7 +342,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
         ..Observation::default()
     };
     let available = Local { containers: Some(zirbana_docker::projects::plan::Plan::default()), deferred_services: false, ..local };
-    let answer = Plan::local(&document, &resources, &available, Some(&observed));
+    let answer = Plan::local(&document, &resources, &available, Some(&observed))?;
     let answer_text = answer.to_string();
     let observed_lines = answer_text.lines().skip_while(|line| *line != "Observed Docker containers").skip(1).take_while(|line| *line != "Desired topology");
     assert_eq!(observed_lines.collect::<Vec<_>>(), ["  previous-task exited, exit 17", "  web.web running, health healthy", "    4000/tcp at 127.0.0.1:42001, [::1]:42002"]);
@@ -415,7 +415,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         ]),
         ..Evidence::default()
     };
-    let placement = candidates.schedule(&document, environment, evidence)?.solve(microlp::SolveOptions::default())?;
+    let placement = candidates.schedule(&document, environment, evidence, None)?.solve(microlp::SolveOptions::default())?;
     let (busybox, index) = (format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)), "ghcr.io/bsamiee/index:2");
     let images = vec![signed(index, "ghcr.io", &format!("sha256:{}", "9".repeat(64)))?, PinnedImage::parse(&busybox)?];
     let plan = Plan::named(&document, environment, &placement, &images, Inventory::default());

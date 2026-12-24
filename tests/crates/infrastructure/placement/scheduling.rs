@@ -137,7 +137,7 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
     let mut evidence = observed(environment);
     evidence.machines.get_mut(&box_name).ok_or(Failure::Missing("box evidence"))?.available = false;
     let intent = placed(&definition, environment).map_err(PlanError::Refused)?;
-    let initial = intent.schedule(&definition, environment, evidence.clone())?;
+    let initial = intent.schedule(&definition, environment, evidence.clone(), None)?;
     let unsuitable = |found: &PlacementConflict, name: &Name| matches!(found, PlacementConflict::Unsuitable { workload: refused, machine, .. } if *refused == workload && machine == name);
     let eligible = initial.eligibility(&workload).map(|(host, bounds)| (host.name().as_ref(), bounds)).collect::<BTreeMap<_, _>>();
     assert_matches!((eligible.get("box"), eligible.get("web")), (Some(Err(conflict)), Some(Ok(bounds))) if unsuitable(conflict, &box_name) && *bounds == (0..=1), "{eligible:?}");
@@ -146,7 +146,7 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
 
     evidence.machines.remove(&web);
     assert_matches!(placement.admit(&definition, environment, &evidence).1, Err(PlanError::Conflicts(conflicts)) if matches!(conflicts.as_ref().as_slice(), [only] if unsuitable(only, &web)));
-    let outcome = intent.schedule(&definition, environment, evidence)?.solve(microlp::SolveOptions::default());
+    let outcome = intent.schedule(&definition, environment, evidence, None)?.solve(microlp::SolveOptions::default());
     assert_matches!(outcome, Err(PlanError::Conflicts(conflicts)) if matches!(
         conflicts.as_ref().as_slice(),
         [first, second, PlacementConflict::Count { copies: 1, assigned: 0, .. }] if unsuitable(first, &box_name) && unsuitable(second, &web)
@@ -177,14 +177,17 @@ fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Re
     let changed = placement.admit(&definition, environment, &evidence).1;
     assert_matches!(changed, Err(PlanError::Conflicts(conflicts)) if matches!(
         conflicts.as_ref().as_slice(),
-        [PlacementConflict::Capacity { machine: short, resource: Resource::Cpu, required: 2, observed: Some(1) }, PlacementConflict::Unreachable { machine: cut, .. }] if *short == web && *cut == web
+        [
+            PlacementConflict::Capacity { machine: short, resource: Resource::Cpu, required: 2, observed: Some(1), .. },
+            PlacementConflict::Unreachable { machine: cut, .. }
+        ] if *short == web && *cut == web
     ));
 
     evidence.machines.get_mut(&storage).ok_or(Failure::Missing("box evidence"))?.gpus = None;
     let unobserved = solved(&definition, environment, evidence);
     assert_matches!(unobserved, Err(PlanError::Conflicts(conflicts)) if conflicts.iter().any(|conflict| matches!(
         conflict,
-        PlacementConflict::Capacity { machine, resource: Resource::Gpu, required: 1, observed: None } if *machine == storage
+        PlacementConflict::Capacity { machine, resource: Resource::Gpu, required: 1, observed: None, .. } if *machine == storage
     )));
     Ok(())
 }

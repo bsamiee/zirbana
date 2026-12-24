@@ -182,7 +182,7 @@ impl Inventory {
         let evidence =
             Evidence { machines, addresses, overlay_addresses, pending_network, running, pending_disk, quotas, allocating, retained: retained.cloned().unwrap_or_default(), ..Evidence::default() };
         let plan = async {
-            let schedule = requested.schedule(document, environment, evidence).map_err(|error| error.to_string())?;
+            let schedule = requested.schedule(document, environment, evidence, None).map_err(|error| error.to_string())?;
             tokio::task::spawn_blocking(move || {
                 let mut options = SolveOptions::default();
                 options.time_limit = deadline.map(|end| end.saturating_duration_since(tokio::time::Instant::now().into_std()));

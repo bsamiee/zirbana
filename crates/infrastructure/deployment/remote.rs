@@ -166,7 +166,7 @@ async fn deploy(
         None => (BTreeMap::new(), BTreeMap::new()),
     };
     let Resources { instances, containers, daemons } = &placement.resources;
-    let applications = placement.applications(document);
+    let applications = zirbana_placement::scheduling::Applications::new(document, placement.processes.iter().map(|run| &run.process.app));
     let mut targets = named.machines.iter().map(|machine| (machine.id.name(), machines::Target::default())).collect::<BTreeMap<_, _>>();
     for instance in instances {
         let Hosting::Machine { engine, on } = &instance.placed.hosting else { continue };
