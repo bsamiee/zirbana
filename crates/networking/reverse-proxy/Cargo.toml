@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Routes for a Traefik file provider, proof that the proxy loaded them, and the certificates it serves"
+description = "Install, switch, drain and restore the routes of a running Traefik proxy"
 keywords = ["traefik", "proxy", "routing", "certificates"]
 categories = ["network-programming", "config"]
 
@@ -24,6 +24,8 @@ path = "../../../tests/crates/networking/reverse-proxy/host/main.rs"
 test = false
 
 [dependencies]
+async-trait.workspace = true
+backon.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
@@ -31,7 +33,9 @@ jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
 toml = { workspace = true, features = ["display"] }
 url.workspace = true
 
@@ -40,7 +44,6 @@ rcgen.workspace = true
 rstest.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
-serde_path_to_error.workspace = true
 
 [lints]
 workspace = true

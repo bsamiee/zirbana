@@ -13,8 +13,11 @@ use crate::routes::{Listener, Route, RouteError};
 
 pub mod certificates;
 pub mod configuration;
+pub mod proxy;
 pub mod runtime;
 pub mod startup;
+
+pub use self::proxy::{Host, Proxy};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -67,7 +70,7 @@ impl Routes {
                 .filter(|timeout| !timeout.is_zero())
                 .map(|timeout| i64::try_from(timeout.as_nanos()).map(|nanos| format!("{nanos}ns")).map_err(|_| RouteError::Timeout { host: host.to_owned(), path: path.to_owned(), timeout }))
                 .transpose()?;
-            let transport = format!("response-{}", limit.as_deref().unwrap_or("unlimited"));
+            let transport = format!("{}response-{}", router_prefix(entry_point, host), limit.as_deref().unwrap_or("unlimited"));
             let rule = Router {
                 entry_points: BTreeSet::from([entry_point.to_owned()]),
                 rule: format!("Host({}){scope}", literal(host)),
@@ -95,7 +98,7 @@ impl Routes {
     }
 
     #[must_use]
-    pub fn are_loaded(&self, loaded: &LoadedConfiguration) -> bool { loaded.has(&self.0) }
+    pub fn are_loaded(&self, loaded: &LoadedConfiguration) -> bool { loaded.has(&self.0, |_, _| true) }
 
     #[must_use]
     pub fn response_timeout(&self) -> Option<Duration> {
