@@ -2,7 +2,7 @@
 
 `zirbana-virtual-networks` finds, adopts, creates, changes and removes private networks at cloud providers: networks, subnets, firewalls, peerings, NAT gateways, IP forwarding and route tables.
 
-Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. Implement `networks::NetworkProvider` for a type of your own to add another provider.
+Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. A feature implements `Networks` for the account type of `zirbana-accounts`. Implement it for a type of your own to add another provider.
 
 | [INDEX] | [RESOURCE]    | [AWS] | [AZURE] | [DIGITALOCEAN] | [GOOGLE_CLOUD] |
 | :-----: | :------------ | :---: | :-----: | :------------: | :------------: |
@@ -27,13 +27,13 @@ zirbana-virtual-networks = { version = "0.0.0", features = ["aws"] }
 ```rust
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use ipnet::IpNet;
 use uuid::Uuid;
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::aws::Account;
 use zirbana_virtual_networks::Topology;
-use zirbana_virtual_networks::networks::aws;
 use zirbana_virtual_networks::resources::{IngressRule, Protocol};
 use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Source, SubnetSpec};
 
@@ -49,7 +49,7 @@ pub async fn shop(account: Account, owner: Uuid, request: Uuid, office: IpNet) -
         peers: BTreeSet::new(),
         ingress: Some(BTreeSet::from([web, ssh])),
     };
-    let topology = Topology::new([("shop".to_owned(), aws::Networks::new(account).into(), network)], BTreeMap::new())?;
+    let topology = Topology::new([("shop".to_owned(), Arc::new(account) as _, network)], BTreeMap::new())?;
     topology.reconcile(None, request, Duration::from_mins(5)).await
 }
 ```
@@ -62,13 +62,13 @@ pub async fn shop(account: Account, owner: Uuid, request: Uuid, office: IpNet) -
 - `Source::Create` makes the resource, `Source::Read` uses one that exists and `Source::Adopt` takes over its management
 - DigitalOcean, Google Cloud and Azure subnets keep no mark on an adopted resource. Record the adoption yourself
 - Every change and removal refuses a resource with another owner
-- `Networks::discover` streams every resource of the account and location, including those of other owners
+- `Networks::discover` streams every resource of the account and location, including those of other owners. `adopt` and `remove` take one of them
 
 ## [03]-[STEPS]
 
 Callers that record each step use one `ResourceKey` at a time:
 - `keys` lists the resources of the `Topology` in creation order, and `dependencies` names what each one needs first
-- `observe` reads a set of keys with their dependencies, and `plan` returns the changes that remain
+- `observe` reads a set of keys with their dependencies, and `plan` returns the changes that remain with what each one waits for
 - `apply` sends one change and `status` follows its operation. Repeat both until `action` returns nothing
 - `closings` lists firewall rules to close. Remove them once their traffic moved
 - `delete` removes one resource, and `is_absent` answers whether anything of it remains

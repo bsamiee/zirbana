@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use futures::future::join_all;
 use futures::{StreamExt, stream};
@@ -17,7 +18,8 @@ use zirbana_accounts::Identity;
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
-use zirbana_virtual_networks::networks::{Machine, Networks};
+use zirbana_virtual_networks::Networks;
+use zirbana_virtual_networks::networks::Machine;
 use zirbana_virtual_networks::resources::IngressRule;
 use zirbana_virtual_networks::topology::{self, Action, NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 
@@ -62,7 +64,7 @@ impl<'deployment> Topology<'deployment> {
 
     fn declared(&self, name: &Name) -> Option<&'deployment Vpc> { self.provided().find(|network| network.name == *name) }
 
-    async fn clients(&self) -> Vec<(&'deployment Vpc, Result<Networks, DeploymentError>)> {
+    async fn clients(&self) -> Vec<(&'deployment Vpc, Result<Arc<dyn Networks>, DeploymentError>)> {
         let clients = self.environment.networks.iter().map(async |declared| match &declared.provider {
             Some(provider) => Some((declared, self.accounts.networks(provider, &declared.name).await.map_err(DeploymentError::from))),
             None => declared.subnets.iter().any(|subnet| !subnet.routes.is_empty()).then(|| (declared, Err(refuse(&declared.name, "subnet-scoped routes need a provider")))),
@@ -70,7 +72,12 @@ impl<'deployment> Topology<'deployment> {
         join_all(clients).await.into_iter().flatten().collect()
     }
 
-    fn native(&self, clients: Vec<(&'deployment Vpc, Networks)>, state: Option<&Snapshot<Deployed>>, rules: impl Fn(&Vpc) -> BTreeSet<IngressRule>) -> Result<topology::Topology, DeploymentError> {
+    fn native(
+        &self,
+        clients: Vec<(&'deployment Vpc, Arc<dyn Networks>)>,
+        state: Option<&Snapshot<Deployed>>,
+        rules: impl Fn(&Vpc) -> BTreeSet<IngressRule>,
+    ) -> Result<topology::Topology, DeploymentError> {
         let names = clients.iter().map(|(declared, _)| &declared.name).collect::<BTreeSet<_>>();
         let specs = clients.iter().map(|(declared, _)| {
             let subnets = declared.subnets.iter().map(|subnet| {

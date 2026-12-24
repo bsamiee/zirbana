@@ -1,13 +1,12 @@
 use core::future::ready;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Identity, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Recorded, Refusal, Scope, Submission};
+use zirbana_accounts::{Discovery, Identity, Lookup, Observation, Operation, Owner, Progress, ProviderError, Refusal, Scope, Submission};
 
 use crate::resources::{IngressRule, Network, NextHop, Resource};
 use crate::topology::{NatSpec, NetworkSpec, Source};
@@ -28,16 +27,20 @@ pub mod google;
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
 const NAME: &str = "network";
 
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+const UNSUPPORTED: Refusal = Refusal::Unsupported("the provider has no change for it");
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [REQUESTS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capability {
+    HoldsNat,
     HoldsTables,
-    RoutesNat,
     RoutesPeerings,
     Serial,
+    SetsForwarding,
     SubnetsHoldRanges,
     TagsMembers,
 }
@@ -85,12 +88,12 @@ pub enum Desired<'request> {
 // --- [PROVIDERS]
 
 #[async_trait]
-pub trait NetworkProvider: Scope {
+pub trait Networks: Scope {
     fn has(&self, capability: Capability) -> bool;
 
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError>;
 
-    fn discover(&self) -> Discovery<'_, Resource>;
+    fn list(&self) -> Discovery<'_, Resource>;
 
     async fn read(&self, request: &Request<'_>) -> Result<Option<Observation<Resource>>, ProviderError>;
 
@@ -103,56 +106,33 @@ pub trait NetworkProvider: Scope {
     }
 
     async fn delete(&self, found: &Observation<Resource>, id: Uuid) -> Result<Submission, ProviderError>;
+
+    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.status(operation).await }
 }
 
-#[derive(Debug, Clone)]
-pub struct Networks(pub(crate) Arc<dyn NetworkProvider>);
+impl dyn Networks + '_ {
+    pub fn discover(&self) -> Discovery<'_, Resource> { self.list().try_filter(|found| ready(self.location().contains(self.provider(), &found.location))).boxed() }
 
-impl<P> From<P> for Networks
-where P: NetworkProvider + 'static
-{
-    fn from(provider: P) -> Self { Self(Arc::new(provider)) }
-}
-
-impl Networks {
-    #[must_use]
-    pub fn provider(&self) -> Provider { self.0.provider() }
-
-    pub fn discover(&self) -> Discovery<'_, Resource> { self.0.discover() }
-
-    pub async fn read(&self, identity: &Identity) -> Result<Option<Observation<Resource>>, ProviderError> {
-        self.discover().try_filter(|found| ready(found.is(self.provider(), identity))).try_next().await
-    }
-
-    pub async fn adopt(&self, held: &Recorded, request: Uuid) -> Result<Submission, ProviderError> {
-        let (id, owner) = (&held.identity.id, self.owner(held)?);
-        match self.read(&held.identity).await?.ok_or_else(|| self.provider().refuse(id, Refusal::Absent))? {
-            found if found.is_owned_by(owner) => Ok(Submission::new(id, None)),
-            found if found.owner.is_none() && self.0.marks(&found.observed) => self.0.mark(&found, owner, request).await,
-            found if found.owner.is_none() => Ok(Submission::new(id, None)),
-            _ => Err(self.provider().refuse(id, Refusal::Foreign)),
+    pub async fn adopt(&self, found: &Observation<Resource>, owner: Uuid, request: Uuid) -> Result<Submission, ProviderError> {
+        match &found.owner {
+            None if self.marks(&found.observed) => self.mark(found, owner, request).await,
+            Some(held) if *held != Owner::Request(owner) => Err(self.provider().refuse(&found.identity.id, Refusal::Foreign)),
+            None | Some(_) => Ok(Submission::new(&found.identity.id, None)),
         }
     }
 
-    pub async fn delete(&self, held: &Recorded, request: Uuid) -> Result<Submission, ProviderError> {
-        let owner = self.owner(held)?;
-        match self.read(&held.identity).await? {
-            Some(found) if found.is_owned_by(owner) || found.owner.is_none() && !self.0.marks(&found.observed) => self.0.delete(&found, request).await,
-            Some(_) => Err(self.provider().refuse(&held.identity.id, Refusal::Foreign)),
-            None => Ok(Submission { id: None, operation: None }),
-        }
+    pub async fn remove(&self, found: &Observation<Resource>, owner: Uuid, request: Uuid) -> Result<Submission, ProviderError> {
+        let is_own = found.is_owned_by(owner) || found.owner.is_none() && !self.marks(&found.observed);
+        is_own.ok_or_else(|| self.provider().refuse(&found.identity.id, Refusal::Foreign))?;
+        self.delete(found, request).await
     }
-
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.0.status(operation).await }
 
     pub(crate) fn held(&self, owner: Uuid, source: &Source, found: Observation<Resource>) -> Observation<Resource> {
         let is_granted = matches!(source, Source::Adopt(_)) || matches!(found.observed, Resource::IpForwarding(_));
-        let is_unmarked = found.owner.is_none() && is_granted && !self.0.marks(&found.observed);
+        let is_unmarked = found.owner.is_none() && is_granted && !self.marks(&found.observed);
         let owner = if is_unmarked { Some(Owner::Request(owner)) } else { found.owner };
         Observation { owner, ..found }
     }
-
-    fn owner(&self, held: &Recorded) -> Result<Uuid, ProviderError> { held.owner.ok_or_else(|| self.provider().refuse(&held.identity.id, "changing it needs its recorded owner")) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -167,3 +147,9 @@ fn named_owner(name: &str) -> Option<Owner> { name.strip_prefix(NAME)?.strip_pre
 
 #[cfg(any(feature = "azure", feature = "google"))]
 fn rule_name(owner: Uuid, rule: impl core::fmt::Display) -> String { Lookup::Owner(Uuid::new_v5(&owner, rule.to_string().as_bytes())).name(NAME).into_owned() }
+
+#[cfg(any(feature = "azure", feature = "google"))]
+fn named_rules(owner: Option<Uuid>, name: Option<&str>, decoded: Result<Vec<IngressRule>, String>) -> Vec<(bool, Result<IngressRule, String>)> {
+    let is_own = |rule: &IngressRule| owner.is_some_and(|owner| name == Some(&rule_name(owner, rule)));
+    decoded.map_or_else(|text| vec![(false, Err(text))], |rules| rules.into_iter().map(|rule| (is_own(&rule), Ok(rule))).collect())
+}

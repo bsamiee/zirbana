@@ -4,6 +4,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use derive_more::{Deref, DerefMut};
@@ -22,6 +23,8 @@ use crate::resources::{IngressRule, NatGateway, NextHop, Peering, Placement, Res
 // --- [VALUES] --------------------------------------------------------------------------
 
 const INTERNET: IpNet = IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+const FORWARDS: &str = "a machine forwards traffic from its creation alone";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -127,7 +130,6 @@ pub struct Change {
     pub action: Action,
     pub dependencies: BTreeSet<ResourceKey>,
     pub machines: BTreeSet<String>,
-    pub observed: Option<Observation<Resource>>,
 }
 
 impl fmt::Display for Change {
@@ -136,40 +138,47 @@ impl fmt::Display for Change {
 
 #[derive(Debug, Clone)]
 pub struct Topology {
-    networks: BTreeMap<String, (Networks, NetworkSpec)>,
+    networks: BTreeMap<String, (Arc<dyn Networks>, NetworkSpec)>,
     machines: BTreeMap<String, Machine>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Topology {
-    pub fn new(networks: impl IntoIterator<Item = (String, Networks, NetworkSpec)>, machines: BTreeMap<String, Machine>) -> Result<Self, ProviderError> {
+    pub fn new(networks: impl IntoIterator<Item = (String, Arc<dyn Networks>, NetworkSpec)>, machines: BTreeMap<String, Machine>) -> Result<Self, ProviderError> {
         let topology = Self { networks: networks.into_iter().map(|(name, networks, spec)| (name, (networks, spec))).collect(), machines };
         for (name, (place, spec)) in &topology.networks {
-            let refused = |subject: &dyn fmt::Display, reason: &'static str| place.provider().refuse(format_args!("{subject} of {name}"), reason);
+            let refused = |part: Part, refusal: Refusal| place.provider().refuse(format_args!("{part} of {name}"), refusal);
             if spec.source == Source::Create {
-                place.0.check(spec)?;
+                place.check(spec)?;
+            }
+            if let Some((prefix, _)) = spec.subnets.iter().find(|(_, subnet)| subnet.nat.is_some() && !place.has(Capability::HoldsNat)) {
+                return Err(refused(Part::NatGateway(*prefix), Refusal::Unsupported("NAT gateways are created at DigitalOcean alone")));
             }
             for peer in &spec.peers {
                 let peers = topology.networks.get(peer).is_some_and(|(remote, _)| peer != name && remote.provider() == place.provider());
-                peers.ok_or_else(|| refused(&Part::Peering(peer.clone()), "a peering connects two networks of the topology at one provider"))?;
+                peers.ok_or_else(|| refused(Part::Peering(peer.clone()), Refusal::Invalid("a peering connects two networks of the topology at one provider")))?;
             }
             for prefix in spec.subnets.keys() {
-                topology.routes(name, *prefix).map(|(destination, _)| destination).all_unique().ok_or_else(|| refused(&Part::RouteTable(*prefix), "two routes have one destination"))?;
+                topology
+                    .routes(name, *prefix)
+                    .map(|(destination, _)| destination)
+                    .all_unique()
+                    .ok_or_else(|| refused(Part::RouteTable(*prefix), Refusal::Invalid("two routes have one destination")))?;
             }
             for machine in spec.subnets.values().flat_map(|subnet| subnet.routes.values().flatten()) {
-                topology.home(name, machine).ok_or_else(|| refused(&Part::IpForwarding(machine.clone()), "the machine must belong to one subnet of the network"))?;
+                topology.home(name, machine).ok_or_else(|| refused(Part::IpForwarding(machine.clone()), Refusal::Invalid("the machine must belong to one subnet of the network")))?;
             }
         }
         Ok(topology)
     }
 
-    #[must_use]
-    pub fn withdrawing(&self, previous: &Self) -> Self {
+    fn withdrawing(&self, previous: &Self) -> Self {
         let networks = self.networks.iter().map(|(name, (networks, spec))| {
             let subnets = spec.subnets.iter().map(|(prefix, subnet)| {
-                let dropped = previous.routes(name, *prefix).map(|(destination, _)| destination).filter(|destination| self.routes(name, *prefix).all(|(kept, _)| kept != *destination));
-                let routes = dropped.map(|destination| (destination, None)).chain(subnet.routes.clone()).collect();
+                let kept = self.routes(name, *prefix).map(|(destination, _)| destination).collect::<BTreeSet<_>>();
+                let dropped = previous.routes(name, *prefix).filter(|(destination, _)| !kept.is_empty() && !kept.contains(destination));
+                let routes = dropped.map(|(destination, _)| (destination, None)).chain(subnet.routes.clone()).collect();
                 (*prefix, SubnetSpec { routes, ..subnet.clone() })
             });
             (name.clone(), (networks.clone(), NetworkSpec { subnets: subnets.collect(), ..spec.clone() }))
@@ -186,7 +195,7 @@ impl Topology {
 
     #[must_use]
     pub fn keys(&self) -> BTreeSet<ResourceKey> {
-        let parts = |(name, (_, spec)): (&String, &(Networks, NetworkSpec))| {
+        let parts = |(name, (_, spec)): (&String, &(Arc<dyn Networks>, NetworkSpec))| {
             let subnets = spec.subnets.iter().flat_map(|(prefix, subnet)| {
                 let table = self.routes(name, *prefix).next().map(|_| Part::RouteTable(*prefix));
                 let forwarding = subnet.routes.values().flatten().cloned().map(Part::IpForwarding);
@@ -227,11 +236,11 @@ impl Topology {
 
     fn routes(&self, network: &str, prefix: IpNet) -> impl Iterator<Item = (IpNet, Option<Part>)> + use<> {
         let place = self.networks.get(network);
-        let has = |capability| place.is_some_and(|(networks, _)| networks.0.has(capability));
+        let routes_peerings = place.is_some_and(|(networks, _)| networks.has(Capability::RoutesPeerings));
         let subnet = place.and_then(|(_, spec)| spec.subnets.get(&prefix));
         let stated = subnet.into_iter().flat_map(|subnet| &subnet.routes).map(|(destination, via)| (*destination, via.clone().map(Part::IpForwarding)));
-        let translated = subnet.filter(|subnet| subnet.nat.is_some() && has(Capability::RoutesNat)).map(|_| (INTERNET, Some(Part::NatGateway(prefix))));
-        let peers = subnet.filter(|subnet| !subnet.machines.is_empty() && has(Capability::RoutesPeerings)).into_iter().flat_map(|_| self.peers(network));
+        let translated = subnet.filter(|subnet| subnet.nat.is_some()).map(|_| (INTERNET, Some(Part::NatGateway(prefix))));
+        let peers = subnet.filter(|subnet| !subnet.machines.is_empty() && routes_peerings).into_iter().flat_map(|_| self.peers(network));
         let peered = peers.flat_map(|peer| {
             let remote = self.networks.get(peer).into_iter().flat_map(|(_, remote)| &remote.subnets);
             remote.filter(|(_, neighbor)| !neighbor.machines.is_empty()).map(move |(range, _)| (*range, Some(Part::Peering(peer.clone()))))
@@ -261,7 +270,7 @@ impl Topology {
             Part::IpForwarding(machine) => vec![machine.clone()],
             Part::RouteTable(prefix) => {
                 let gateways = self.routes(&key.network, *prefix).filter_map(|(_, via)| via.and_then(|via| if let Part::IpForwarding(machine) = via { Some(machine) } else { None }));
-                let tagged = place.filter(|(networks, _)| networks.0.has(Capability::TagsMembers)).and_then(|(_, spec)| spec.subnets.get(prefix));
+                let tagged = place.filter(|(networks, _)| networks.has(Capability::TagsMembers)).and_then(|(_, spec)| spec.subnets.get(prefix));
                 gateways.chain(tagged.into_iter().flat_map(|subnet| subnet.machines.iter().cloned())).collect()
             }
             _ => Vec::new(),
@@ -280,7 +289,7 @@ impl Topology {
         let mut observed = Observed::default();
         for rank in ranked(wanted) {
             let found = join_all(rank.iter().map(async |key| match &key.part {
-                Part::Ingress(rule) => Ok(observed.get(&ResourceKey { part: Part::Firewall, network: key.network.clone() }).and_then(|firewall| admitted(firewall, rule))),
+                Part::Ingress(rule) => Ok(admitted(&observed, &key.network, rule)),
                 _ => self.read(key, &observed).await,
             }));
             let found = found.await.into_iter().collect::<Result<Vec<_>, ProviderError>>()?;
@@ -289,24 +298,17 @@ impl Topology {
         Ok(observed)
     }
 
-    pub async fn read(&self, key: &ResourceKey, held: &Observed) -> Result<Option<Observation<Resource>>, ProviderError> {
-        let (asked, rule) = match &key.part {
-            Part::Ingress(rule) => (&ResourceKey { part: Part::Firewall, network: key.network.clone() }, Some(rule)),
-            _ => (key, None),
-        };
-        let found = match self.request(asked, held) {
-            Some((networks, request)) => networks.0.read(&request).await?.map(|found| networks.held(request.owner, request.source, found)),
-            None => None,
-        };
-        Ok(match rule {
-            Some(rule) => found.and_then(|firewall| admitted(&firewall, rule)),
-            None => found,
-        })
+    async fn read(&self, key: &ResourceKey, held: &Observed) -> Result<Option<Observation<Resource>>, ProviderError> {
+        let Some((networks, request)) = self.request(key, held) else { return Ok(None) };
+        let found = networks.read(&request).await?.map(|found| networks.held(request.owner, request.source, found));
+        let is_placed = |native: &Observation<Resource>| matches!(request.desired, Desired::Subnet { location: Some(_), .. }) || networks.location().contains(networks.provider(), &native.location);
+        found.as_ref().is_none_or(is_placed).ok_or_else(|| networks.provider().refuse(key, "it is outside the selected region"))?;
+        Ok(found)
     }
 
     pub async fn status(&self, key: &ResourceKey, operation: &Operation) -> Result<Progress, ProviderError> {
         match self.networks.get(&key.network) {
-            Some((networks, _)) => networks.status(operation).await,
+            Some((networks, _)) => networks.progress(operation).await,
             None => Ok(Progress::Expired),
         }
     }
@@ -314,28 +316,25 @@ impl Topology {
     // --- [PLANNING]
 
     pub fn plan(&self, previous: Option<&Self>, observed: &Observed) -> Result<Vec<Change>, ProviderError> {
-        let changes = self.keys().into_iter().filter_map(|key| self.action(&key, observed, observed.get(&key)).map(|action| action.map(|action| self.change(&key, action, observed))).transpose());
+        let changes = self.keys().into_iter().filter_map(|key| self.action(&key, observed, observed.get(&key)).map(|action| action.map(|action| self.change(&key, action))).transpose());
         let changes = changes.collect::<Result<Vec<_>, _>>()?;
         let removals = previous.into_iter().flat_map(|previous| self.dropped(previous).into_iter().filter(|key| !previous.is_absent(key, observed, observed.get(key))));
         let closings = self.networks.keys().flat_map(|network| self.closings(network, observed));
         let removals = closings.chain(removals).collect_vec();
         let removals = removals.iter().map(|key| {
-            let opened = changes.iter().filter(|change| key.network == change.key.network && matches!((&key.part, &change.key.part), (Part::Ingress(_), Part::Ingress(_)))).map(|change| &change.key);
-            let dependents = removals.iter().filter(|other| previous.is_some_and(|previous| previous.dependencies(other).contains(key))).chain(opened).cloned().collect();
-            Change { dependencies: dependents, ..self.change(key, Action::Delete, observed) }
+            let dependents = removals.iter().filter(|other| previous.is_some_and(|previous| previous.dependencies(other).contains(key)));
+            Change { dependencies: dependents.chain(changes.iter().map(|change| &change.key)).cloned().collect(), ..self.change(key, Action::Delete) }
         });
         let removals = removals.collect_vec();
         let ordered = changes.into_iter().chain(removals).scan(BTreeMap::<String, ResourceKey>::new(), |last, change| {
-            let is_serial = self.networks.get(&change.key.network).is_some_and(|(networks, _)| networks.0.has(Capability::Serial));
+            let is_serial = self.networks.get(&change.key.network).is_some_and(|(networks, _)| networks.has(Capability::Serial));
             let preceding = last.insert(change.key.network.clone(), change.key.clone()).filter(|_| is_serial);
             Some(Change { dependencies: change.dependencies.into_iter().chain(preceding).collect(), ..change })
         });
         Ok(ordered.collect())
     }
 
-    fn change(&self, key: &ResourceKey, action: Action, observed: &Observed) -> Change {
-        Change { key: key.clone(), action, dependencies: self.dependencies(key), machines: self.unidentified(key), observed: observed.get(key).cloned() }
-    }
+    fn change(&self, key: &ResourceKey, action: Action) -> Change { Change { key: key.clone(), action, dependencies: self.dependencies(key), machines: self.unidentified(key) } }
 
     fn dropped(&self, previous: &Self) -> Vec<ResourceKey> {
         let kept = self.keys();
@@ -348,7 +347,7 @@ impl Topology {
         match (found.map(|found| (&found.observed, found)), self.request(key, held)) {
             (None, _) => true,
             (Some((Resource::IpForwarding(forwarding), _)), _) => !forwarding.enabled,
-            (Some((Resource::RouteTable(_), found)), Some((networks, asked))) if !networks.0.has(Capability::HoldsTables) =>
+            (Some((Resource::RouteTable(_), found)), Some((networks, asked))) if !networks.has(Capability::HoldsTables) =>
                 asked.desired.own(found.clone()).observed.try_as_route_table_ref().is_some_and(|table| table.routes.is_empty()),
             (Some((observed, _)), _) => observed.is_default(),
         }
@@ -371,8 +370,8 @@ impl Topology {
             (Source::Adopt(_), Some(found)) if found.owner.is_none() => Ok(Some(Action::Adopt)),
             (Source::Create, Some(Observation { owner: None, observed: Resource::Ingress(_), .. })) => Ok(None),
             (Source::Create | Source::Adopt(_), Some(found)) if !found.is_owned_by(request.owner) => refused(Refusal::Foreign),
-            (_, Some(found)) if request.is_known && request.desired.is_met(found, networks.0.has(Capability::SubnetsHoldRanges)) => Ok(None),
-            (_, Some(found)) if found.failure.is_some() || found.observed.is_ended() => refused(Refusal::State("it is being deleted or has failed")),
+            (_, Some(found)) if request.is_known && request.desired.is_met(found, networks.has(Capability::SubnetsHoldRanges)) => Ok(None),
+            (_, Some(found)) if found.failure.is_some() || matches!(found.observed.state(), Some(State::Deleting | State::Other(_))) => refused(Refusal::State("it is being deleted or has failed")),
             (Source::Read(_), Some(found)) if found.ready => refused(Refusal::Foreign),
             (_, Some(_)) => Ok(Some(Action::Update)),
         }
@@ -384,20 +383,32 @@ impl Topology {
         let known = Submission { id: found.map(|found| found.identity.id.clone()), operation: None };
         let (Some(action), Some((networks, asked))) = (self.action(key, held, found)?, self.request(key, held)) else { return Ok(known) };
         asked.is_known.ok_or_else(|| networks.provider().refuse(key, Refusal::State("a resource it refers to does not exist yet")))?;
-        match (action, found) {
-            (Action::Adopt, Some(found)) => networks.0.mark(found, asked.owner, request).await,
-            (_, Some(found)) if !found.ready && found.observed.settles() => Ok(known),
-            _ => networks.0.put(&asked, found, request).await,
+        let refused = |reason| Err(networks.provider().refuse(key, Refusal::Unsupported(reason)));
+        match (action, found, &asked.desired) {
+            (Action::Adopt, Some(found), _) => networks.adopt(found, asked.owner, request).await,
+            (_, Some(found), _) if !found.ready && found.observed.settles() => Ok(known),
+            (_, Some(_), Desired::Subnet { .. }) => refused("its address range cannot change"),
+            (_, Some(found), Desired::Network(spec))
+                if networks.has(Capability::SubnetsHoldRanges) || !found.observed.try_as_network_ref().is_some_and(|network| network.prefixes.is_subset(&spec.prefixes)) =>
+                refused("its address ranges cannot change"),
+            (_, _, Desired::IpForwarding { .. }) if !networks.has(Capability::SetsForwarding) => refused(FORWARDS),
+            _ => networks.put(&asked, found, request).await,
         }
     }
 
     pub async fn delete(&self, key: &ResourceKey, held: &Observed, found: &Observation<Resource>, request: Uuid) -> Result<Submission, ProviderError> {
         let Some((networks, asked)) = self.request(key, held) else { return Ok(Submission { id: None, operation: None }) };
-        found.is_owned_by(asked.owner).ok_or_else(|| networks.provider().refuse(key, Refusal::Foreign))?;
-        (!found.observed.is_default()).ok_or_else(|| networks.provider().refuse(key, Refusal::Unsupported("a network's default subnet is deleted with it")))?;
+        let refused = |refusal: Refusal| Err(networks.provider().refuse(key, refusal));
+        match &found.observed {
+            _ if !found.is_owned_by(asked.owner) => return refused(Refusal::Foreign),
+            Resource::Subnet(subnet) if subnet.default => return refused(Refusal::Unsupported("a network's default subnet is deleted with it")),
+            Resource::IpForwarding(_) if !networks.has(Capability::SetsForwarding) => return refused(Refusal::Unsupported(FORWARDS)),
+            observed if observed.state() == Some(&State::Deleting) => return Ok(Submission::new(&found.identity.id, None)),
+            _ => {}
+        }
         match self.release(key, held, found, request).await? {
             Some(operation) => Ok(Submission::new(&found.identity.id, operation)),
-            None => networks.0.delete(&asked.desired.own(found.clone()), request).await,
+            None => networks.delete(&asked.desired.own(found.clone()), request).await,
         }
     }
 
@@ -410,7 +421,7 @@ impl Topology {
         let inner = ResourceKey { part, network: key.network.clone() };
         let held = held.iter().chain([(key, found)]).map(|(key, held)| (key.clone(), held.clone())).collect();
         let Some((networks, mut asked)) = self.request(&inner, &held) else { return Ok(None) };
-        let Some(content) = networks.0.read(&asked).await?.filter(|content| content.is_owned_by(asked.owner)) else { return Ok(None) };
+        let Some(content) = networks.read(&asked).await?.filter(|content| content.is_owned_by(asked.owner)) else { return Ok(None) };
         let gateway = NextHop::NatGateway(found.identity.id.clone());
         let submission = match (&key.part, &mut asked.desired, &content.observed) {
             (Part::NatGateway(_), Desired::RouteTable { routes, .. }, Resource::RouteTable(table)) => {
@@ -418,85 +429,69 @@ impl Topology {
                     return Ok(None);
                 }
                 routes.iter_mut().for_each(|(destination, via)| *via = route_at(&table.routes, *destination).and_then(|route| route.next_hop.clone()).filter(|hop| *hop != gateway));
-                networks.0.put(&asked, Some(&content), request).await?
+                networks.put(&asked, Some(&content), request).await?
             }
-            _ => networks.0.delete(&asked.desired.own(content), request).await?,
+            _ => networks.delete(&asked.desired.own(content), request).await?,
         };
         Ok(submission.operation)
     }
 
     pub async fn reconcile(&self, previous: Option<&Self>, request: Uuid, within: Duration) -> Result<Observed, ProviderError> {
         let desired = previous.map_or_else(|| self.clone(), |previous| self.withdrawing(previous));
+        let sender = |change: &Change| previous.filter(|_| change.action == Action::Delete && !matches!(change.key.part, Part::Ingress(_))).unwrap_or(&desired);
         let deadline = Instant::now() + within;
-        for rank in ranked(desired.keys()) {
-            let networks = rank.into_iter().into_group_map_by(|key| key.network.clone()).into_values().map(async |keys| {
-                for key in keys {
-                    desired.settle(&key, request, deadline).await?;
+        let (mut waits, mut last, mut ordered) = (delays(), None, BTreeSet::new());
+        loop {
+            let mut observed = desired.observe(desired.keys()).await?;
+            if let Some(previous) = previous {
+                observed.extend(previous.observe(desired.dropped(previous)).await?.0);
+            }
+            let changes = desired.plan(previous, &observed)?;
+            let Some(first) = changes.first() else { return desired.observe(desired.keys()).await };
+            if last.as_ref() == Some(&observed) {
+                sender(first).pause(&first.key, &mut waits, deadline).await?;
+            }
+            let pending = changes.iter().map(|change| &change.key).collect::<BTreeSet<_>>();
+            let is_next = |change: &&Change| change.dependencies.iter().all(|key| !pending.contains(key)) && (change.action != Action::Create || !ordered.contains(&change.key));
+            let by_network = changes.iter().filter(is_next).into_group_map_by(|change| &change.key.network).into_values();
+            let sent = by_network.map(async |next| {
+                let mut accepted = Vec::new();
+                for change in next {
+                    accepted.extend(sender(change).send(change, &observed, request, deadline).await?.map(|_| change.key.clone()));
                 }
-                Ok(())
+                Ok(accepted)
             });
-            join_all(networks).await.into_iter().collect::<Result<(), ProviderError>>()?;
-        }
-        let observed = desired.observe(desired.keys()).await?;
-        for key in desired.networks.keys().flat_map(|network| desired.closings(network, &observed)) {
-            desired.remove(&key, request, deadline).await?;
-        }
-        if let Some(previous) = previous {
-            for key in self.dropped(previous) {
-                previous.remove(&key, request, deadline).await?;
-            }
-        }
-        desired.observe(desired.keys()).await
-    }
-
-    async fn settle(&self, key: &ResourceKey, request: Uuid, deadline: Instant) -> Result<(), ProviderError> {
-        let request = Uuid::new_v5(&request, key.to_string().as_bytes());
-        let (mut waits, mut last, mut is_ordered) = (delays(), None, false);
-        loop {
-            let held = self.observe(self.dependencies(key)).await?;
-            let found = Some(self.read(key, &held).await?);
-            let Some(action) = self.action(key, &held, found.iter().flatten().next())? else { return Ok(()) };
-            if last == found {
-                pause(self.networks.get(&key.network), key, &mut waits, deadline).await?;
-            }
-            if action != Action::Create || !is_ordered {
-                let submission = self.apply(key, &held, found.iter().flatten().next(), request).await?;
-                is_ordered |= action == Action::Create && submission.id.is_some();
-                self.follow(key, submission, deadline).await?;
-            }
-            last = found;
+            ordered.extend(join_all(sent).await.into_iter().collect::<Result<Vec<_>, ProviderError>>()?.into_iter().flatten());
+            last = Some(observed);
         }
     }
 
-    async fn remove(&self, key: &ResourceKey, request: Uuid, deadline: Instant) -> Result<(), ProviderError> {
-        let request = Uuid::new_v5(&request, format!("{} {key}", Action::Delete).as_bytes());
-        let (mut waits, mut last) = (delays(), None);
-        loop {
-            let held = self.observe(self.dependencies(key)).await?;
-            let Some(found) = self.read(key, &held).await?.filter(|found| !self.is_absent(key, &held, Some(found))) else { return Ok(()) };
-            if last.as_ref() == Some(&found) {
-                pause(self.networks.get(&key.network), key, &mut waits, deadline).await?;
-            }
-            if !found.observed.is_ended() {
-                self.follow(key, self.delete(key, &held, &found, request).await?, deadline).await?;
-            }
-            last = Some(found);
-        }
-    }
-
-    async fn follow(&self, key: &ResourceKey, submission: Submission, deadline: Instant) -> Result<(), ProviderError> {
-        let Some(operation) = submission.operation else { return Ok(()) };
+    async fn send(&self, change: &Change, held: &Observed, request: Uuid, deadline: Instant) -> Result<Option<String>, ProviderError> {
+        let (key, request) = (&change.key, Uuid::new_v5(&request, change.to_string().as_bytes()));
+        let found = if let Part::Ingress(rule) = &key.part { admitted(held, &key.network, rule) } else { held.get(key).cloned() };
+        let Submission { id, operation } = match (change.action, &found) {
+            (Action::Delete, Some(found)) => self.delete(key, held, found, request).await?,
+            _ => self.apply(key, held, found.as_ref(), request).await?,
+        };
         let mut waits = delays();
-        while let Progress::Pending { after } = self.settled(key, &operation).await? {
-            pause(self.networks.get(&key.network), key, &mut after.into_iter().chain(&mut waits), deadline).await?;
+        while let Some(operation) = &operation {
+            match self.status(key, operation).await? {
+                Progress::Pending { after } => self.pause(key, &mut after.into_iter().chain(&mut waits), deadline).await?,
+                Progress::Failed { reason } => return self.provider(&key.network).map_or(Ok(id), |provider| Err(ProviderError::sdk(provider, "complete the network change")(reason))),
+                Progress::Finished | Progress::Expired | Progress::Awaiting(_) => break,
+            }
         }
-        Ok(())
+        Ok(id)
     }
 
-    async fn settled(&self, key: &ResourceKey, operation: &Operation) -> Result<Progress, ProviderError> {
-        match (self.status(key, operation).await?, self.networks.get(&key.network)) {
-            (Progress::Failed { reason }, Some((networks, _))) => Err(ProviderError::sdk(networks.provider(), "complete the network change")(reason)),
-            (progress, _) => Ok(progress),
+    async fn pause(&self, key: &ResourceKey, waits: &mut (impl Iterator<Item = Duration> + Send), deadline: Instant) -> Result<(), ProviderError> {
+        let wait = waits.next().unwrap_or_default();
+        match self.provider(&key.network) {
+            Some(provider) if Instant::now() + wait >= deadline => Err(provider.refuse(key, Refusal::State("it was not ready before the deadline")).unconfirmed()),
+            _ => {
+                sleep(wait).await;
+                Ok(())
+            }
         }
     }
 
@@ -525,7 +520,7 @@ impl Topology {
         }
     }
 
-    fn request<'request>(&'request self, key: &'request ResourceKey, held: &'request Observed) -> Option<(&'request Networks, Request<'request>)> {
+    fn request<'request>(&'request self, key: &'request ResourceKey, held: &'request Observed) -> Option<(&'request dyn Networks, Request<'request>)> {
         let (networks, spec) = self.networks.get(&key.network)?;
         let native = |part: Part| held.get(&ResourceKey { part, network: key.network.clone() });
         let subnet_id = |prefix: IpNet| native(Part::Subnet(prefix)).map(|found| found.identity.id.as_str());
@@ -553,7 +548,7 @@ impl Topology {
             }
         };
         let owner = self.owner(key).filter(|_| network.is_some() || key.part == Part::Network)?;
-        Some((networks, Request { owner, source: self.source(key), network, desired, is_known }))
+        Some((&**networks, Request { owner, source: self.source(key), network, desired, is_known }))
     }
 }
 
@@ -573,33 +568,26 @@ fn next_hop(found: &Observation<Resource>, destination: IpNet) -> Option<NextHop
     }
 }
 
-fn admitted(found: &Observation<Resource>, rule: &IngressRule) -> Option<Observation<Resource>> {
+fn admitted(held: &Observed, network: &str, rule: &IngressRule) -> Option<Observation<Resource>> {
+    let found = held.get(&ResourceKey { part: Part::Firewall, network: network.to_owned() })?;
     let firewall = found.observed.try_as_firewall_ref()?;
     let owner = found.owner.clone().filter(|_| firewall.ingress.contains(rule));
-    let is_admitted = owner.is_some() || firewall.unmanaged.iter().any(|held| held.covers(rule));
+    let is_admitted = owner.is_some() || firewall.unmanaged.iter().any(|other| other.covers(rule));
     is_admitted.then(|| Observation::new(&found.identity.id, &found.identity.immutable, owner, true, Resource::Ingress(*rule)))
 }
 
 fn delays() -> ExponentialBackoff { ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(15)).build() }
-
-async fn pause(place: Option<&(Networks, NetworkSpec)>, key: &ResourceKey, waits: &mut (impl Iterator<Item = Duration> + Send), deadline: Instant) -> Result<(), ProviderError> {
-    let wait = waits.next().unwrap_or_default();
-    match place {
-        Some((networks, _)) if Instant::now() + wait >= deadline => Err(networks.provider().refuse(key, Refusal::State("it was not ready before the deadline")).unconfirmed()),
-        _ => {
-            sleep(wait).await;
-            Ok(())
-        }
-    }
-}
 
 impl Resource {
     const fn settles(&self) -> bool { matches!(self, Self::Network(_) | Self::Subnet(_) | Self::NatGateway(_)) }
 
     const fn is_default(&self) -> bool { matches!(self, Self::Subnet(subnet) if subnet.default) }
 
-    const fn is_ended(&self) -> bool {
-        matches!(self, Self::NatGateway(NatGateway { state: State::Deleting | State::Other(_), .. }) | Self::Peering(Peering { state: State::Deleting | State::Other(_), .. }))
+    const fn state(&self) -> Option<&State> {
+        match self {
+            Self::NatGateway(NatGateway { state, .. }) | Self::Peering(Peering { state, .. }) => Some(state),
+            _ => None,
+        }
     }
 }
 

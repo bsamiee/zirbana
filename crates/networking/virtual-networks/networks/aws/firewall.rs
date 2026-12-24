@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
+use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::builders::IpPermissionBuilder;
 use aws_sdk_ec2::types::{AttributeBooleanValue, InternetGateway, IpPermission, IpRange, Ipv6Range, ResourceType, RouteState, RouteTable, SecurityGroup, Subnet};
 use futures::future::join4;
@@ -10,7 +11,7 @@ use zirbana_accounts::aws::write_error;
 use zirbana_accounts::{Lookup, Observation, Owner, ProviderError, Submission};
 
 use super::routes::{INTERNET, main_table, route_at};
-use super::{Networks, PROVIDER, Request, done, filter, marks, missing, owner, selection};
+use super::{PROVIDER, Request, done, filter, marks, missing, once, owner, selection};
 use crate::resources::{Firewall, IngressRule, NextHop, Ports, Protocol, Resource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -33,113 +34,104 @@ impl Perimeter {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Networks {
-    // --- [PERIMETER]
+// --- [PERIMETER]
 
-    pub(super) async fn firewall(&self, request: &Request<'_>, subnets: &BTreeMap<IpNet, &str>) -> Result<Option<Observation<Resource>>, ProviderError> {
-        let perimeter = self.perimeter(request.network_id(), subnets).await?;
-        let found = group(&perimeter.group, Some(request.owner))?;
-        let ready = perimeter.opens() && perimeter.private.is_empty() && !perimeter.is_diverted;
-        Ok(Some(Observation { owner: Some(Owner::Request(request.owner)), ready, ..found }))
+pub(super) async fn read(client: &Client, request: &Request<'_>, subnets: &BTreeMap<IpNet, &str>) -> Result<Option<Observation<Resource>>, ProviderError> {
+    let perimeter = perimeter(client, request.network_id(), subnets).await?;
+    let found = group(&perimeter.group, Some(request.owner))?;
+    let ready = perimeter.opens() && perimeter.private.is_empty() && !perimeter.is_diverted;
+    Ok(Some(Observation { owner: Some(Owner::Request(request.owner)), ready, ..found }))
+}
+
+async fn perimeter(client: &Client, network: &str, subnets: &BTreeMap<IpNet, &str>) -> Result<Perimeter, ProviderError> {
+    let within = || vec![filter("vpc-id", network)];
+    let groups = within().into_iter().chain([filter("group-name", "default")]).collect();
+    let gateways = vec![filter("attachment.vpc-id", network)];
+    let (gateways, tables, groups, held) =
+        join4(super::internet_gateways(client, gateways), super::route_tables(client, within()), super::security_groups(client, groups), super::subnets(client, within())).await;
+    let tables = tables?;
+    let wanted = |id: &str| subnets.is_empty() || subnets.values().any(|subnet| *subnet == id);
+    let foreign = tables.iter().filter(|table| owner(table.tags()).is_none() && route_at(table, INTERNET).is_none());
+    Ok(Perimeter {
+        gateway: PROVIDER.unique(Lookup::Id(network), gateways?)?,
+        main: main_table(&tables).cloned().ok_or_else(|| missing(network))?,
+        group: groups?.into_iter().next().ok_or_else(|| missing(network))?,
+        private: held?.into_iter().filter(|subnet| subnet.map_public_ip_on_launch() != Some(true) && subnet.subnet_id().is_some_and(wanted)).collect(),
+        is_diverted: foreign.flat_map(RouteTable::associations).filter_map(|association| association.subnet_id()).any(wanted),
+    })
+}
+
+pub(super) async fn put(client: &Client, request: &Request<'_>, subnets: &BTreeMap<IpNet, &str>) -> Result<Submission, ProviderError> {
+    let network = request.network_id();
+    let perimeter = perimeter(client, network, subnets).await?;
+    (!perimeter.is_diverted).ok_or_else(|| PROVIDER.refuse(network, "a subnet's own route table has no path to the internet"))?;
+    let gateway = match perimeter.gateway.as_ref().map(|gateway| gateway.internet_gateway_id()) {
+        Some(attached) => attached.ok_or_else(|| missing(network))?.to_owned(),
+        None => attach_internet_gateway(client, network, request.owner).await?,
+    };
+    if !perimeter.opens() {
+        let held = route_at(&perimeter.main, INTERNET);
+        held.is_none_or(|route| route.state() == Some(&RouteState::Blackhole)).ok_or_else(|| PROVIDER.refuse(network, "the main route table has a different internet path"))?;
+        let table = perimeter.main.route_table_id().ok_or_else(|| missing(network))?;
+        super::routes::write(client, table, INTERNET, &NextHop::InternetGateway(gateway), held.is_some()).await?;
     }
-
-    async fn perimeter(&self, network: &str, subnets: &BTreeMap<IpNet, &str>) -> Result<Perimeter, ProviderError> {
-        let within = || vec![filter("vpc-id", network)];
-        let groups = within().into_iter().chain([filter("group-name", "default")]).collect();
-        let gateways = vec![filter("attachment.vpc-id", network)];
-        let (gateways, tables, groups, held) = join4(self.internet_gateways(gateways), self.route_tables(within()), self.security_groups(groups), self.subnets(within())).await;
-        let tables = tables?;
-        let wanted = |id: &str| subnets.is_empty() || subnets.values().any(|subnet| *subnet == id);
-        let foreign = tables.iter().filter(|table| owner(table.tags()).is_none() && route_at(table, INTERNET).is_none());
-        Ok(Perimeter {
-            gateway: PROVIDER.unique(Lookup::Id(network), gateways?)?,
-            main: main_table(&tables).cloned().ok_or_else(|| missing(network))?,
-            group: groups?.into_iter().next().ok_or_else(|| missing(network))?,
-            private: held?.into_iter().filter(|subnet| subnet.map_public_ip_on_launch() != Some(true) && subnet.subnet_id().is_some_and(wanted)).collect(),
-            is_diverted: foreign.flat_map(RouteTable::associations).filter_map(|association| association.subnet_id()).any(wanted),
-        })
+    for subnet in perimeter.private {
+        let enabled = AttributeBooleanValue::builder().value(true).build();
+        let assignment = client.modify_subnet_attribute().set_subnet_id(subnet.subnet_id).map_public_ip_on_launch(enabled).send().await;
+        assignment.map_err(write_error("assign public addresses in the subnet"))?;
     }
+    Ok(Submission { id: perimeter.group.group_id, operation: None })
+}
 
-    pub(super) async fn put_firewall(&self, request: &Request<'_>, subnets: &BTreeMap<IpNet, &str>) -> Result<Submission, ProviderError> {
-        let network = request.network_id();
-        let perimeter = self.perimeter(network, subnets).await?;
-        (!perimeter.is_diverted).ok_or_else(|| PROVIDER.refuse(network, "a subnet's own route table has no path to the internet"))?;
-        let gateway = match perimeter.gateway.as_ref().map(|gateway| gateway.internet_gateway_id()) {
-            Some(attached) => attached.ok_or_else(|| missing(network))?.to_owned(),
-            None => self.attach_internet_gateway(network, request.owner).await?,
-        };
-        if !perimeter.opens() {
-            let held = route_at(&perimeter.main, INTERNET);
-            held.is_none_or(|route| route.state() == Some(&RouteState::Blackhole)).ok_or_else(|| PROVIDER.refuse(network, "the main route table has a different internet path"))?;
-            let table = perimeter.main.route_table_id().ok_or_else(|| missing(network))?;
-            self.write_route(table, INTERNET, &NextHop::InternetGateway(gateway), held.is_some()).await?;
+async fn attach_internet_gateway(client: &Client, network: &str, owner: Uuid) -> Result<String, ProviderError> {
+    let lookup = Lookup::Owner(owner);
+    let detached = super::internet_gateways(client, selection("internet-gateway-id", lookup)).await?.into_iter().filter(|gateway| gateway.attachments().is_empty());
+    let gateway = match PROVIDER.unique(lookup, detached)? {
+        Some(gateway) => Some(gateway),
+        None => {
+            let creation = client.create_internet_gateway().tag_specifications(marks(owner, ResourceType::InternetGateway));
+            creation.customize().config_override(once()).send().await.map_err(write_error("create the internet gateway"))?.internet_gateway
         }
-        for subnet in perimeter.private {
-            let enabled = AttributeBooleanValue::builder().value(true).build();
-            let assignment = self.once.modify_subnet_attribute().set_subnet_id(subnet.subnet_id).map_public_ip_on_launch(enabled).send().await;
-            assignment.map_err(write_error("assign public addresses in the subnet"))?;
-        }
-        Ok(Submission { id: perimeter.group.group_id, operation: None })
-    }
+    };
+    let id = gateway.and_then(|gateway| gateway.internet_gateway_id).ok_or_else(|| missing(owner).unconfirmed())?;
+    let attachment = client.attach_internet_gateway().internet_gateway_id(&id).vpc_id(network).send().await;
+    done(attachment, &["Resource.AlreadyAssociated"], "attach the internet gateway")?;
+    Ok(id)
+}
 
-    async fn attach_internet_gateway(&self, network: &str, owner: Uuid) -> Result<String, ProviderError> {
-        let lookup = Lookup::Owner(owner);
-        let detached = self.internet_gateways(selection("internet-gateway-id", lookup)).await?.into_iter().filter(|gateway| gateway.attachments().is_empty());
-        let gateway = match PROVIDER.unique(lookup, detached)? {
-            Some(gateway) => Some(gateway),
-            None => {
-                let creation = self.once.create_internet_gateway().tag_specifications(marks(owner, ResourceType::InternetGateway));
-                creation.send().await.map_err(write_error("create the internet gateway"))?.internet_gateway
-            }
-        };
-        let id = gateway.and_then(|gateway| gateway.internet_gateway_id).ok_or_else(|| missing(owner).unconfirmed())?;
-        let attachment = self.once.attach_internet_gateway().internet_gateway_id(&id).vpc_id(network).send().await;
-        done(attachment, &["Resource.AlreadyAssociated"], "attach the internet gateway")?;
-        Ok(id)
+pub(super) async fn delete(client: &Client, found: &Observation<Resource>, firewall: &Firewall) -> Result<(), ProviderError> {
+    let network = firewall.network.as_deref().unwrap_or_default();
+    let gateways = super::internet_gateways(client, vec![filter("attachment.vpc-id", network)]).await?;
+    for gateway in gateways.into_iter().filter(|gateway| owner(gateway.tags()) == found.owner).filter_map(|gateway| gateway.internet_gateway_id) {
+        let detachment = client.detach_internet_gateway().internet_gateway_id(&gateway).vpc_id(network).send().await;
+        done(detachment, &["Gateway.NotAttached", "InvalidInternetGatewayID.NotFound"], "detach the internet gateway")?;
+        done(client.delete_internet_gateway().internet_gateway_id(&gateway).send().await, &["InvalidInternetGatewayID.NotFound"], "delete the internet gateway")?;
     }
+    close(client, &found.identity.id, firewall.ingress.iter().copied()).await
+}
 
-    pub(super) async fn close_firewall(&self, found: &Observation<Resource>, firewall: &Firewall) -> Result<(), ProviderError> {
-        let network = firewall.network.as_deref().unwrap_or_default();
-        let gateways = self.internet_gateways(vec![filter("attachment.vpc-id", network)]).await?;
-        for gateway in gateways.into_iter().filter(|gateway| owner(gateway.tags()) == found.owner).filter_map(|gateway| gateway.internet_gateway_id) {
-            let detachment = self.once.detach_internet_gateway().internet_gateway_id(&gateway).vpc_id(network).send().await;
-            done(detachment, &["Gateway.NotAttached", "InvalidInternetGatewayID.NotFound"], "detach the internet gateway")?;
-            done(self.once.delete_internet_gateway().internet_gateway_id(&gateway).send().await, &["InvalidInternetGatewayID.NotFound"], "delete the internet gateway")?;
-        }
-        self.close(&found.identity.id, firewall.ingress.iter().copied()).await
+// --- [RULES]
+
+pub(super) async fn open(client: &Client, owner: Uuid, group: &str, rule: IngressRule) -> Result<Submission, ProviderError> {
+    let request = client.authorize_security_group_ingress().group_id(group).ip_permissions(permission(rule, Some(owner)));
+    done(request.send().await, &["InvalidPermission.Duplicate"], "authorize the ingress rule")?;
+    Ok(Submission::new(group, None))
+}
+
+pub(super) async fn close(client: &Client, group: &str, rules: impl IntoIterator<Item = IngressRule>) -> Result<(), ProviderError> {
+    let permissions = rules.into_iter().map(|rule| permission(rule, None)).collect_vec();
+    if permissions.is_empty() {
+        return Ok(());
     }
-
-    // --- [RULES]
-
-    pub(super) async fn open(&self, owner: Uuid, group: &str, rule: IngressRule) -> Result<Submission, ProviderError> {
-        let request = self.once.authorize_security_group_ingress().group_id(group).ip_permissions(permission(rule, Some(owner)));
-        done(request.send().await, &["InvalidPermission.Duplicate"], "authorize the ingress rule")?;
-        Ok(Submission::new(group, None))
-    }
-
-    pub(super) async fn close(&self, group: &str, rules: impl IntoIterator<Item = IngressRule>) -> Result<(), ProviderError> {
-        let permissions = rules.into_iter().map(|rule| permission(rule, None)).collect_vec();
-        if permissions.is_empty() {
-            return Ok(());
-        }
-        let request = self.once.revoke_security_group_ingress().group_id(group).set_ip_permissions(Some(permissions));
-        done(request.send().await, &["InvalidPermission.NotFound"], "revoke the ingress rule")
-    }
+    let request = client.revoke_security_group_ingress().group_id(group).set_ip_permissions(Some(permissions));
+    done(request.send().await, &["InvalidPermission.NotFound"], "revoke the ingress rule")
 }
 
 pub(super) fn group(native: &SecurityGroup, asked: Option<Uuid>) -> Result<Observation<Resource>, ProviderError> {
     let id = native.group_id().ok_or_else(|| missing("a security group"))?;
     let rules = native.ip_permissions().iter().flat_map(|permission| rules(permission, id)).collect_vec();
     let owner = asked.or_else(|| rules.iter().find_map(|(owner, _)| *owner));
-    let (ingress, unmanaged, undecoded) = rules.into_iter().fold(<(BTreeSet<_>, BTreeSet<_>, BTreeSet<_>)>::default(), |(mut ingress, mut unmanaged, mut undecoded), (held, rule)| {
-        match rule {
-            Ok(rule) if held.is_some() && held == owner => ingress.insert(rule),
-            Ok(rule) => unmanaged.insert(rule),
-            Err(text) => undecoded.insert(text),
-        };
-        (ingress, unmanaged, undecoded)
-    });
-    let firewall = Firewall { network: native.vpc_id().map(str::to_owned), ingress, unmanaged, undecoded };
+    let firewall = Firewall::new(native.vpc_id().map(str::to_owned), rules.into_iter().map(|(held, rule)| (held.is_some() && held == owner, rule)));
     Ok(Observation::new(id, id, owner.map(Owner::Request), true, firewall.into()))
 }
 

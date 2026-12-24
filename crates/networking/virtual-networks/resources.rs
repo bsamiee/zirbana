@@ -65,6 +65,19 @@ pub struct Firewall {
 }
 
 impl Firewall {
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn new(network: Option<String>, rules: impl IntoIterator<Item = (bool, Result<IngressRule, String>)>) -> Self {
+        let mut firewall = Self { network, ..Self::default() };
+        for (is_own, rule) in rules {
+            match rule {
+                Ok(rule) if is_own => firewall.ingress.insert(rule),
+                Ok(rule) => firewall.unmanaged.insert(rule),
+                Err(text) => firewall.undecoded.insert(text),
+            };
+        }
+        firewall
+    }
+
     #[must_use]
     pub fn admits(&self, rule: &IngressRule) -> bool { self.ingress.iter().chain(&self.unmanaged).any(|held| held.covers(rule)) }
 }

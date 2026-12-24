@@ -1,10 +1,10 @@
 use core::error::Error;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use futures::TryStreamExt;
 use uuid::Uuid;
-use zirbana_virtual_networks::networks::aws;
 use zirbana_virtual_networks::resources::{NextHop, Resource, State};
 use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
@@ -32,12 +32,12 @@ fn network(range: &str, subnet: &str, peers: &[&str]) -> Result<NetworkSpec, ipn
 #[tokio::test]
 async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> Result<(), Box<dyn Error>> {
     let (_cloud, account) = Cloud::start().await?;
-    let networks = Networks::from(aws::Networks::new(account));
+    let networks = Arc::new(account) as Arc<dyn Networks>;
     let request = Uuid::new_v4();
     let declared = |peers: &[&str]| -> Result<Topology, Box<dyn Error>> {
         let shop = network("10.20.0.0/16", "10.20.1.0/24", peers)?;
         let warehouse = network("10.30.0.0/16", "10.30.1.0/24", &[])?;
-        Ok(Topology::new([("shop".to_owned(), networks.clone(), shop), ("warehouse".to_owned(), networks.clone(), warehouse)], BTreeMap::new())?)
+        Ok(Topology::new([("shop".to_owned(), Arc::clone(&networks), shop), ("warehouse".to_owned(), Arc::clone(&networks), warehouse)], BTreeMap::new())?)
     };
     let peered = declared(&["warehouse"])?;
     let observed = peered.reconcile(None, request, SETTLES).await?;

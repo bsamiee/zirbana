@@ -1,6 +1,7 @@
 use core::error::Error;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use aws_sdk_ec2::types::{IpPermission, IpRange};
 use uuid::Uuid;
@@ -17,7 +18,7 @@ const SETTLES: Duration = Duration::from_secs(30);
 
 fn rule(port: u16, source: &str) -> Result<IngressRule, ipnet::AddrParseError> { Ok(IngressRule { protocol: Protocol::Tcp, ports: port.into(), source: source.parse()? }) }
 
-fn topology(networks: &Networks, owner: Uuid, ingress: &BTreeSet<IngressRule>) -> Result<Topology, Box<dyn Error>> {
+fn topology(networks: &Arc<dyn Networks>, owner: Uuid, ingress: &BTreeSet<IngressRule>) -> Result<Topology, Box<dyn Error>> {
     let subnet = SubnetSpec { location: Some("us-west-2a".to_owned()), ..SubnetSpec::default() };
     let spec = NetworkSpec {
         owner,
@@ -27,7 +28,7 @@ fn topology(networks: &Networks, owner: Uuid, ingress: &BTreeSet<IngressRule>) -
         peers: BTreeSet::new(),
         ingress: Some(ingress.clone()),
     };
-    Ok(Topology::new([(NETWORK.to_owned(), networks.clone(), spec)], BTreeMap::new())?)
+    Ok(Topology::new([(NETWORK.to_owned(), Arc::clone(networks), spec)], BTreeMap::new())?)
 }
 
 fn admitted(observed: &Observed) -> Result<(&BTreeSet<IngressRule>, &BTreeSet<IngressRule>), &'static str> {
@@ -42,7 +43,7 @@ fn admitted(observed: &Observed) -> Result<(&BTreeSet<IngressRule>, &BTreeSet<In
 async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_owner() -> Result<(), Box<dyn Error>> {
     let (_cloud, account) = Cloud::start().await?;
     let client = aws_sdk_ec2::Client::new(account.config());
-    let networks = Networks::from(zirbana_virtual_networks::networks::aws::Networks::new(account));
+    let networks = Arc::new(account) as Arc<dyn Networks>;
     let (owner, request) = (Uuid::new_v4(), Uuid::new_v4());
     let first = BTreeSet::from([rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?]);
     let wanted = topology(&networks, owner, &first)?;

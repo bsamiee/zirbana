@@ -6,9 +6,10 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
+use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Observation, Owner, ProviderError, Refusal, Submission};
 
-use super::{DROPLET, Networks, PROVIDER};
+use super::{DROPLET, PROVIDER};
 use crate::resources::{NextHop, Resource, Route, RouteTable};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -37,37 +38,35 @@ impl From<Native> for Route {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Networks {
-    pub(super) async fn routes(&self, network: &str, subnet: &str) -> Result<Vec<Native>, ProviderError> { self.0.client.list(["vpcs", network, "subnets", subnet, "routes"], []).await }
+pub(super) async fn list(account: &Team, network: &str, subnet: &str) -> Result<Vec<Native>, ProviderError> { account.client.list(["vpcs", network, "subnets", subnet, "routes"], []).await }
 
-    pub(super) async fn put_routes(&self, (network, subnet): (&str, &str), routes: &BTreeMap<IpNet, Option<NextHop>>, found: Option<&Observation<Resource>>) -> Result<Submission, ProviderError> {
-        let path = ["vpcs", network, "subnets", subnet, "routes"];
-        let held = found.and_then(|found| found.observed.try_as_route_table_ref()).into_iter().flat_map(|table| &table.routes);
-        let held = held.map(|route| (route.destination, route)).collect::<BTreeMap<_, _>>();
-        for (destination, hop) in routes {
-            let target = match hop {
-                Some(NextHop::Machine(id)) => Some(format!("{DROPLET}{id}")),
-                Some(NextHop::NatGateway(id)) => Some(format!("{NAT_GATEWAY}{id}")),
-                Some(_) => return Err(PROVIDER.refuse(subnet, Refusal::Unsupported("a route needs a machine or NAT gateway"))),
-                None => None,
-            };
-            match (held.get(destination), target) {
-                (Some(route), Some(_)) if route.next_hop == *hop => {}
-                (Some(route), Some(target)) => self.0.client.submit(Method::PATCH, path.into_iter().chain([route.id.as_str()]), Some(&json!({ "target_urns": [target] }))).await?,
-                (None, Some(target)) => self.0.client.submit(Method::POST, path, Some(&json!({ "destination_cidr": destination, "target_urns": [target] }))).await?,
-                (Some(route), None) => self.0.client.delete(path.into_iter().chain([route.id.as_str()])).await?,
-                (None, None) => {}
-            }
+pub(super) async fn put(account: &Team, (network, subnet): (&str, &str), routes: &BTreeMap<IpNet, Option<NextHop>>, found: Option<&Observation<Resource>>) -> Result<Submission, ProviderError> {
+    let path = ["vpcs", network, "subnets", subnet, "routes"];
+    let held = found.and_then(|found| found.observed.try_as_route_table_ref()).into_iter().flat_map(|table| &table.routes);
+    let held = held.map(|route| (route.destination, route)).collect::<BTreeMap<_, _>>();
+    for (destination, hop) in routes {
+        let target = match hop {
+            Some(NextHop::Machine(id)) => Some(format!("{DROPLET}{id}")),
+            Some(NextHop::NatGateway(id)) => Some(format!("{NAT_GATEWAY}{id}")),
+            Some(_) => return Err(PROVIDER.refuse(subnet, Refusal::Unsupported("a route needs a machine or NAT gateway"))),
+            None => None,
+        };
+        match (held.get(destination), target) {
+            (Some(route), Some(_)) if route.next_hop == *hop => {}
+            (Some(route), Some(target)) => account.client.submit(Method::PATCH, path.into_iter().chain([route.id.as_str()]), Some(&json!({ "target_urns": [target] }))).await?,
+            (None, Some(target)) => account.client.submit(Method::POST, path, Some(&json!({ "destination_cidr": destination, "target_urns": [target] }))).await?,
+            (Some(route), None) => account.client.delete(path.into_iter().chain([route.id.as_str()])).await?,
+            (None, None) => {}
         }
-        Ok(Submission::new(subnet, None))
     }
+    Ok(Submission::new(subnet, None))
+}
 
-    pub(super) async fn delete_routes(&self, table: &RouteTable) -> Result<(), ProviderError> {
-        for (subnet, route) in table.subnets.iter().cartesian_product(&table.routes) {
-            self.0.client.delete(["vpcs", &table.network, "subnets", subnet, "routes", &route.id]).await?;
-        }
-        Ok(())
+pub(super) async fn delete(account: &Team, table: &RouteTable) -> Result<(), ProviderError> {
+    for (subnet, route) in table.subnets.iter().cartesian_product(&table.routes) {
+        account.client.delete(["vpcs", &table.network, "subnets", subnet, "routes", &route.id]).await?;
     }
+    Ok(())
 }
 
 pub(super) fn table(network: &str, subnet: &str, owner: Option<Uuid>, routes: Vec<Native>) -> Observation<Resource> {

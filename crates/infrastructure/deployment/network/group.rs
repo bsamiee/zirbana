@@ -63,8 +63,10 @@ impl Group<'_> {
         match self.goal {
             Goal::Absent => held.is_none(),
             Goal::Stated => held.is_some_and(|held| actions(held).is_ok_and(|actions| actions.iter().all(Option::is_none))),
-            Goal::Usable =>
-                held.is_some_and(|held| held.members.values().all(|found| found.ready) && actions(held).is_ok_and(|actions| actions.iter().all(|action| matches!(action, None | Some(Action::Update))))),
+            Goal::Usable => held.filter(|held| held.members.values().all(|found| found.ready)).is_some_and(|held| {
+                let is_usable = |action: &Option<Action>| matches!(action, None | Some(Action::Update));
+                actions(held).is_ok_and(|actions| actions.iter().all(is_usable))
+            }),
         }
     }
 

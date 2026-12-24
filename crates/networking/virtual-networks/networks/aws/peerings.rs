@@ -1,37 +1,43 @@
+use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{ResourceType, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode as Code};
 use uuid::Uuid;
 use zirbana_accounts::aws::write_error;
 use zirbana_accounts::{Observation, Owner, ProviderError, Submission};
 
-use super::{Networks, PROVIDER, Request, filter, marks, missing, owner};
+use super::{PROVIDER, Request, filter, marks, missing, once, owner};
 use crate::resources::{Network, Peering, Resource, State};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Networks {
-    pub(super) async fn peering(&self, request: &Request<'_>, remote: &str, accepts: bool) -> Result<Option<Observation<Resource>>, ProviderError> {
-        let network = request.network_id();
-        let (requester, accepter) = if accepts { (remote, network) } else { (network, remote) };
-        let found = self.vpc_peerings(vec![filter("requester-vpc-info.vpc-id", requester), filter("accepter-vpc-info.vpc-id", accepter)]).await?;
-        PROVIDER.unique(request.lookup(), found.into_iter().filter(is_live))?.map(|native| peering(&native, accepts.then_some(request.owner))).transpose()
-    }
+pub(super) async fn read(client: &Client, request: &Request<'_>, remote: &str, accepts: bool) -> Result<Option<Observation<Resource>>, ProviderError> {
+    let network = request.network_id();
+    let (requester, accepter) = if accepts { (remote, network) } else { (network, remote) };
+    let found = super::vpc_peerings(client, vec![filter("requester-vpc-info.vpc-id", requester), filter("accepter-vpc-info.vpc-id", accepter)]).await?;
+    PROVIDER.unique(request.lookup(), found.into_iter().filter(is_live))?.map(|native| peering(&native, accepts.then_some(request.owner))).transpose()
+}
 
-    pub(super) async fn put_peering(&self, request: &Request<'_>, (remote, network): (&str, &Network), accepts: bool, found: Option<&Observation<Resource>>) -> Result<Submission, ProviderError> {
-        let answered = match found {
-            Some(found) if accepts => {
-                let acceptance = self.once.accept_vpc_peering_connection().vpc_peering_connection_id(&found.identity.id).send().await;
-                acceptance.map_err(write_error("accept the VPC peering"))?.vpc_peering_connection
-            }
-            None if !accepts => {
-                let region = network.region.as_deref().ok_or_else(|| PROVIDER.refuse(remote, "a peering needs the region of both networks"))?;
-                let creation = self.once.create_vpc_peering_connection().vpc_id(request.network_id()).peer_vpc_id(remote).peer_region(region).set_peer_owner_id(network.account.clone());
-                creation.tag_specifications(marks(request.owner, ResourceType::VpcPeeringConnection)).send().await.map_err(write_error("request the VPC peering"))?.vpc_peering_connection
-            }
-            _ => return Ok(Submission { id: None, operation: None }),
-        };
-        let id = answered.and_then(|native| native.vpc_peering_connection_id).ok_or_else(|| missing(request.owner).unconfirmed())?;
-        Ok(Submission::new(id, None))
-    }
+pub(super) async fn put(client: &Client, request: &Request<'_>, (remote, network): (&str, &Network), accepts: bool, found: Option<&Observation<Resource>>) -> Result<Submission, ProviderError> {
+    let answered = match found {
+        Some(found) if accepts => {
+            let acceptance = client.accept_vpc_peering_connection().vpc_peering_connection_id(&found.identity.id).send().await;
+            acceptance.map_err(write_error("accept the VPC peering"))?.vpc_peering_connection
+        }
+        None if !accepts => {
+            let region = network.region.as_deref().ok_or_else(|| PROVIDER.refuse(remote, "a peering needs the region of both networks"))?;
+            let creation = client.create_vpc_peering_connection().vpc_id(request.network_id()).peer_vpc_id(remote).peer_region(region).set_peer_owner_id(network.account.clone());
+            creation
+                .tag_specifications(marks(request.owner, ResourceType::VpcPeeringConnection))
+                .customize()
+                .config_override(once())
+                .send()
+                .await
+                .map_err(write_error("request the VPC peering"))?
+                .vpc_peering_connection
+        }
+        _ => return Ok(Submission { id: None, operation: None }),
+    };
+    let id = answered.and_then(|native| native.vpc_peering_connection_id).ok_or_else(|| missing(request.owner).unconfirmed())?;
+    Ok(Submission::new(id, None))
 }
 
 pub(super) fn peering(native: &VpcPeeringConnection, accepter: Option<Uuid>) -> Result<Observation<Resource>, ProviderError> {

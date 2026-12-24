@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use azure_core::http::poller::PollerStatus;
 use futures::future::join_all;
 use ipnet::IpNet;
-use itertools::{Either, Itertools, iproduct};
+use itertools::{Itertools, iproduct};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::azure::{Reference, Resource as Native, Revision};
+use zirbana_accounts::azure::{Reference, Resource as Native, Revision, Subscription};
 use zirbana_accounts::{Observation, Operation, Owner, ProviderError, Refusal};
 
-use super::{NativeSubnet, Networks, PROVIDER, Request, missing, observed, parts, rule_name};
+use super::{NativeSubnet, PROVIDER, Request, SECURITY_GROUPS, missing, observed, parts};
+use crate::networks::{NAME, named_rules, rule_name};
 use crate::resources::{Firewall, IngressRule, Ports, Protocol, Resource};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -60,63 +61,60 @@ impl SecurityRule {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Networks {
-    pub(super) async fn firewall(&self, request: &Request<'_>, id: &str) -> Result<Option<Observation<Resource>>, ProviderError> {
-        let Some(network) = self.find::<super::VirtualNetwork>(request.network_id()).await? else { return Ok(None) };
-        let attached = network.properties.iter().flat_map(|network| &network.subnets).map(attachment).collect_vec();
-        let others = attached.iter().flatten().filter(|held| *held != id).unique().map(|held| self.find::<SecurityGroup>(held));
-        let others = join_all(others).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
-        let is_attached = attached.iter().all(|held| held.as_deref() == Some(id));
-        let own = self.find::<SecurityGroup>(id).await?;
-        let absent = || Ok(Observation::new(id, id, Some(Owner::Request(request.owner)), false, firewall(&[], Some(request.owner), &others).into()));
-        let found = own.map_or_else(absent, |native| group(&native, Some(request.owner), &others))?;
-        Ok(Some(Observation { ready: found.ready && is_attached, ..found }))
-    }
+pub(super) async fn read(account: &Subscription, request: &Request<'_>, id: &str) -> Result<Option<Observation<Resource>>, ProviderError> {
+    let Some(network) = super::find::<super::VirtualNetwork>(account, request.network_id()).await? else { return Ok(None) };
+    let attached = network.properties.iter().flat_map(|network| &network.subnets).map(attachment).collect_vec();
+    let others = attached.iter().flatten().filter(|held| *held != id).unique().map(|held| super::find::<SecurityGroup>(account, held));
+    let others = join_all(others).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
+    let is_attached = attached.iter().all(|held| held.as_deref() == Some(id));
+    let own = super::find::<SecurityGroup>(account, id).await?;
+    let absent = || Ok(Observation::new(id, id, Some(Owner::Request(request.owner)), false, firewall(&[], Some(request.owner), &others).into()));
+    let found = own.map_or_else(absent, |native| group(&native, Some(request.owner), &others))?;
+    Ok(Some(Observation { ready: found.ready && is_attached, ..found }))
+}
 
-    pub(super) async fn put_firewall(
-        &self,
-        request: &Request<'_>,
-        id: &str,
-        subnets: &BTreeMap<IpNet, &str>,
-        found: Option<&Observation<Resource>>,
-        attempt: Uuid,
-    ) -> Result<Option<Operation>, ProviderError> {
-        if found.is_none_or(|found| found.revision.is_none()) {
-            let body = json!({ "location": self.0.region()?, "tags": { (Owner::KEY): request.owner }, "properties": { "securityRules": [] } });
-            let operation = self.submit(id, Some(&body), Revision::New, attempt).await?;
-            if operation.is_some() {
-                return Ok(operation);
-            }
+pub(super) async fn put(
+    account: &Subscription,
+    request: &Request<'_>,
+    id: &str,
+    subnets: &BTreeMap<IpNet, &str>,
+    found: Option<&Observation<Resource>>,
+    attempt: Uuid,
+) -> Result<Option<Operation>, ProviderError> {
+    if found.is_none_or(|found| found.revision.is_none()) {
+        let operation = account.create(SECURITY_GROUPS, &request.lookup().name(NAME), request.owner, json!({ "properties": {} })).await?.operation;
+        if operation.is_some() {
+            return Ok(operation);
         }
-        for subnet in subnets.values() {
-            let native = self.find::<NativeSubnet>(subnet).await?.ok_or_else(|| missing(subnet))?;
-            match attachment(&native) {
-                Some(held) if held == id => {}
-                Some(_) => return Err(PROVIDER.refuse(subnet, Refusal::State("the subnet has another network security group"))),
-                None => {
-                    let operation = self.edit(subnet, "networkSecurityGroup", json!({ "id": id }), attempt).await?;
-                    if operation.is_some() {
-                        return Ok(operation);
-                    }
+    }
+    for subnet in subnets.values() {
+        let native = super::find::<NativeSubnet>(account, subnet).await?.ok_or_else(|| missing(subnet))?;
+        match attachment(&native) {
+            Some(held) if held == id => {}
+            Some(_) => return Err(PROVIDER.refuse(subnet, Refusal::State("the subnet has another network security group"))),
+            None => {
+                let operation = super::edit(account, subnet, "networkSecurityGroup", json!({ "id": id }), attempt).await?;
+                if operation.is_some() {
+                    return Ok(operation);
                 }
             }
         }
-        Ok(None)
     }
+    Ok(None)
+}
 
-    pub(super) async fn open(&self, owner: Uuid, group: &str, rule: IngressRule, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let found = self.find::<SecurityGroup>(group).await?.and_then(|group| group.properties).ok_or_else(|| missing(group))?;
-        let taken = found.security_rules.iter().filter_map(|held| Some(held.properties.as_ref()?.priority)).collect::<BTreeSet<_>>();
-        let priority = (100..=4096).find(|priority| !taken.contains(priority)).ok_or_else(|| PROVIDER.refuse(group, Refusal::State("the network security group has no free priority")))?;
-        let IngressRule { protocol, ports, source } = rule;
-        let ports = if ports == Ports::ALL { "*".to_owned() } else { format!("{}-{}", ports.first, ports.last) };
-        let protocol = if protocol == Protocol::Any { "*".to_owned() } else { format!("{protocol:?}") };
-        let body = json!({ "properties": {
-            "priority": priority, "direction": "Inbound", "access": "Allow", "protocol": protocol,
-            "sourceAddressPrefix": source, "sourcePortRange": "*", "destinationAddressPrefix": "*", "destinationPortRange": ports
-        } });
-        self.submit(&format!("{group}/securityrules/{}", rule_name(owner, rule)), Some(&body), Revision::New, attempt).await
-    }
+pub(super) async fn open(account: &Subscription, owner: Uuid, group: &str, rule: IngressRule, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+    let found = super::find::<SecurityGroup>(account, group).await?.and_then(|group| group.properties).ok_or_else(|| missing(group))?;
+    let taken = found.security_rules.iter().filter_map(|held| Some(held.properties.as_ref()?.priority)).collect::<BTreeSet<_>>();
+    let priority = (100..=4096).find(|priority| !taken.contains(priority)).ok_or_else(|| PROVIDER.refuse(group, Refusal::State("the network security group has no free priority")))?;
+    let IngressRule { protocol, ports, source } = rule;
+    let ports = if ports == Ports::ALL { "*".to_owned() } else { format!("{}-{}", ports.first, ports.last) };
+    let protocol = if protocol == Protocol::Any { "*".to_owned() } else { format!("{protocol:?}") };
+    let body = json!({ "properties": {
+        "priority": priority, "direction": "Inbound", "access": "Allow", "protocol": protocol,
+        "sourceAddressPrefix": source, "sourcePortRange": "*", "destinationAddressPrefix": "*", "destinationPortRange": ports
+    } });
+    super::submit(account, &format!("{group}/securityrules/{}", rule_name(owner, rule)), Some(&body), Revision::New, attempt).await
 }
 
 pub(super) fn group(native: &Native<SecurityGroup>, asked: Option<Uuid>, others: &[Native<SecurityGroup>]) -> Result<Observation<Resource>, ProviderError> {
@@ -133,12 +131,9 @@ fn firewall(own: &[Native<SecurityRule>], owner: Option<Uuid>, others: &[Native<
     let foreign = others.iter().filter_map(|other| other.properties.as_ref()).flat_map(|other| &other.security_rules).map(|native| (native, None));
     let inbound = own.iter().map(|native| (native, owner)).chain(foreign).filter_map(|(native, holder)| {
         let held = native.properties.as_ref().filter(|held| held.direction.eq_ignore_ascii_case("Inbound"))?;
-        let is_own = move |rule: &IngressRule| holder.is_some_and(|holder| native.name.as_deref() == Some(&rule_name(holder, rule)));
-        Some(held.read().map(|decoded| decoded.into_iter().map(move |rule| (is_own(&rule), rule))))
+        Some(named_rules(holder, native.name.as_deref(), held.read()))
     });
-    let (decoded, undecoded): (Vec<_>, _) = inbound.partition_result();
-    let (ingress, unmanaged) = decoded.into_iter().flatten().partition_map(|(is_own, rule)| if is_own { Either::Left(rule) } else { Either::Right(rule) });
-    Firewall { network: None, ingress, unmanaged, undecoded }
+    Firewall::new(None, inbound.flatten())
 }
 
 fn attachment(subnet: &Native<NativeSubnet>) -> Option<String> { subnet.properties.as_ref()?.network_security_group.as_ref()?.id.as_deref().map(str::to_ascii_lowercase) }
