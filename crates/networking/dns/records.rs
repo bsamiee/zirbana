@@ -103,8 +103,11 @@ impl RecordSet {
         }
     }
 
-    #[must_use]
-    pub fn with_ttl(self, ttl: Ttl) -> Self { Self { ttl, ..self } }
+    pub fn with_ttl(self, ttl: Ttl) -> Result<Self, DnsError> {
+        let is_kept = !self.proxied || ttl == Ttl::Automatic;
+        is_kept.ok_or_else(|| DnsError::refused(&self.key, "the provider chooses the TTL of a proxied record set"))?;
+        Ok(Self { ttl, ..self })
+    }
 
     pub(crate) fn with_values(&self, values: BTreeSet<RData>) -> Self { Self { values, ..self.clone() } }
 

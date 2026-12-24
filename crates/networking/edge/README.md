@@ -33,6 +33,6 @@ pub async fn publish(token: &str, origin: Url) -> Result<String, ProviderError> 
 
 `Tunnels::connect` finds the one account the token reaches and refuses a token reaching more. `Tunnels::new` takes the account ID.
 
-Point a proxied CNAME record of the same account at `Tunnel::hostname`, and run the connector with `Tunnels::token`. `update` keeps routes it was not given.
+Point a proxied CNAME record of the same account at `Tunnel::hostname`, and run the connector with `Tunnels::token`. `update` adds or replaces the origins it is given and keeps every other route. `Tunnels::withdraw` removes hostnames. Withdraw a hostname after its DNS record.
 
 `CacheRules::respect_origin` caches what the origin's headers permit for one hostname and `delete` removes that rule. Both refuse a rule another owner wrote for the hostname.

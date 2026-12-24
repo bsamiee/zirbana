@@ -263,7 +263,7 @@ impl DnsRetirement {
         }
         let remaining = bound.plan(&project.to_string(), &self.records, &[], true).await?;
         remaining.changes().is_empty().ok_or_else(|| super::refused(self.owner.name(), format!("DNS still serves retained records for {host}")))?;
-        retire_cache(zone, bound.zone(), host, &project.to_string(), &self.records, accounts).await?;
+        retire_edge((named, project), (zone, bound.zone()), host, &self.records, accounts, claim.state()).await?;
         claim.complete(id, NativeReceipt::Removed, Timestamp::now()).await?;
         Ok(())
     }
@@ -327,16 +327,26 @@ pub(crate) async fn repair(
                     return Ok(false);
                 }
             }
-            retire_cache(zone, current, host, &owner, &previous, accounts).await?;
+            retire_edge((named, project), (zone, current), host, &previous, accounts, claim.state()).await?;
             claim.complete(operation, NativeReceipt::Removed, Timestamp::now()).await.map(|()| true).map_err(DeploymentError::from)
         }
         _ => Ok(false),
     }
 }
 
-async fn retire_cache(zone: &DnsZone, authority: &Zone, host: &Domain, owner: &str, records: &[RecordSet], accounts: &Accounts) -> Result<(), DeploymentError> {
+async fn retire_edge(
+    (named, project): (&Environment, &Project),
+    (zone, authority): (&DnsZone, &Zone),
+    host: &Domain,
+    records: &[RecordSet],
+    accounts: &Accounts,
+    state: &Snapshot<Deployed>,
+) -> Result<(), DeploymentError> {
     match accounts.cache_rules(zone, authority)?.filter(|_| records.iter().any(RecordSet::is_proxied)) {
-        Some(rules) => Ok(rules.delete(host.as_ref(), owner).await?),
+        Some(rules) => {
+            rules.delete(host.as_ref(), &project.to_string()).await?;
+            super::edge::withdraw((named, project), accounts, state, authority, host).await
+        }
         None => Ok(()),
     }
 }
@@ -416,5 +426,5 @@ fn addresses(host: &Domain, zone: &DnsZone, origins: &[IpAddr], ttl: Option<NonZ
             .ok_or_else(|| super::refused(owner, format!("new records of {} require a DNS TTL", set.key())))
     };
     let sets = RecordSet::addresses(host.as_ref(), Ttl::Automatic, origins.iter().copied())?;
-    sets.into_iter().map(|set| ttl_of(&set).map(|lifetime| set.with_ttl(lifetime))).collect()
+    sets.into_iter().map(|set| ttl_of(&set).and_then(|lifetime| Ok(set.with_ttl(lifetime)?))).collect()
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use bollard::models::ContainerCreateBody;
@@ -15,6 +15,7 @@ use zirbana::route::Edge;
 use zirbana_accounts::Progress;
 use zirbana_compute::Lookup;
 use zirbana_dns::records::{RecordSet, Ttl};
+use zirbana_dns::zones::Zone;
 use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 use zirbana_edge::{Status, Tunnel};
@@ -159,6 +160,16 @@ pub(crate) async fn remove<'docker>(
         async |_| Ok(Progress::Finished),
     );
     run.retire(target, steps).await
+}
+
+pub(super) async fn withdraw((named, project): (&Environment, &Project), accounts: &Accounts, state: &Snapshot<Deployed>, authority: &Zone, host: &Domain) -> Result<(), DeploymentError> {
+    let Some(account) = authority.account.as_deref().and_then(|account| account.parse().ok()) else { return Ok(()) };
+    let Some(held) = allocation(state, &OperationTarget::Tunnel { account, name: project.to_string() })? else { return Ok(()) };
+    let Some(tunnels) = account_client(named, accounts, account).await? else { return Ok(()) };
+    match read(&tunnels, Some(held.lookup())).await? {
+        Some(tunnel) => Ok(tunnels.withdraw(tunnel.id, &BTreeSet::from([host.to_string()])).await.map(drop)?),
+        None => Ok(()),
+    }
 }
 
 fn connector_name(gateway: &str, tunnel: Uuid) -> String { format!("{gateway}-{tunnel}") }

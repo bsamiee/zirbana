@@ -1,6 +1,6 @@
 use core::cmp::Reverse;
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use reqwest::{Method, RequestBuilder, StatusCode};
@@ -78,10 +78,21 @@ impl Tunnels {
         self.tunnel(created).map_err(ProviderError::unconfirmed)
     }
 
-    pub async fn update(&self, id: Uuid, origins: &BTreeMap<String, Url>) -> Result<u64, ProviderError> {
+    pub async fn update(&self, id: Uuid, origins: &BTreeMap<String, Url>) -> Result<u64, ProviderError> { self.configure(id, |ingress| routed(ingress, origins)).await }
+
+    pub async fn withdraw(&self, id: Uuid, hosts: &BTreeSet<String>) -> Result<u64, ProviderError> {
+        let withdrawn = hosts.iter().map(|host| normalized(host)).collect::<BTreeSet<_>>();
+        self.configure(id, |mut ingress| {
+            ingress.retain(|route| !(route.matches_every_path() && route.host().is_some_and(|host| withdrawn.contains(&host))));
+            Ok(ingress)
+        })
+        .await
+    }
+
+    async fn configure(&self, id: Uuid, change: impl FnOnce(Vec<Ingress>) -> Result<Vec<Ingress>, ProviderError>) -> Result<u64, ProviderError> {
         let ConfigurationVersion { version, config } = self.client.read(self.request(Method::GET, id, &["configurations"])?).await?;
         let current = config.unwrap_or_default();
-        let desired = Configuration { ingress: routed(current.ingress.clone(), origins)?, settings: current.settings.clone() };
+        let desired = Configuration { ingress: change(current.ingress.clone())?, settings: current.settings.clone() };
         if current == desired {
             return Ok(version);
         }
