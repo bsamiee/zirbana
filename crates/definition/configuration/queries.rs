@@ -28,9 +28,9 @@ impl Target {
             Self::TypeScript | Self::JavaScript => {
                 let typed = matches!(self, Self::TypeScript);
                 let queries = typescript::queries::render(statements, typed)?;
-                Ok(typescript::render(app, &variables, typed, Some(queries)))
+                Ok(typescript::render(&variables, typed, Some(queries)))
             }
-            Self::Python => Ok(python::render(app, variables, Some(python::queries::render(statements)?))),
+            Self::Python => Ok(python::render(&variables, Some(python::queries::render(statements)?))),
             Self::Rust { .. } | Self::CSharp { .. } =>
                 Err(QueryError::Unsupported { resource: first.resource.to_owned(), query: first.description.name.clone(), reason: "named SQL queries require a Node or Python application".to_owned() }),
         }
