@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
-use super::configuration::{Http, LoadBalancer, Router};
+use super::configuration::{LoadBalancer, Router, Routes};
 use super::{FILE_PROVIDER, router_prefix};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -53,7 +53,7 @@ impl LoadedConfiguration {
         self.routers.iter().any(|(id, active)| id.ends_with(FILE_PROVIDER) && id.starts_with(&prefix) && active.status == Status::Enabled)
     }
 
-    pub fn has(&self, Http { routers, services, .. }: &Http, owns: impl Fn(&str, &Router) -> bool) -> bool {
+    pub fn has(&self, Routes { routers, services, .. }: &Routes, owns: impl Fn(&str, &Router) -> bool) -> bool {
         self.owned(owns).count() == routers.len()
             && routers.iter().all(|(id, router)| self.routers.get(&format!("{id}{FILE_PROVIDER}")).is_some_and(|active| active.serves(router)))
             && services.iter().all(|(id, service)| {

@@ -1,21 +1,20 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
-use zirbana::names::{Domain, Name};
+use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
+use zirbana_docker::containers::is_running;
 use zirbana_docker::images::ImageReference;
 use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, Label, Project};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
 use zirbana_reverse_proxy::traefik::{Host, Proxy};
 
@@ -32,6 +31,8 @@ use crate::{DeploymentError, DriverError};
 const DIRECTORY: &str = "/var/lib/traefik";
 
 pub(super) const RESOLVER: &str = "public";
+
+pub(super) const ROUTES: &str = "routes";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -86,7 +87,12 @@ impl Host for ProxyContainer<'_> {
 
     async fn get(&self, url: &str) -> Result<Vec<u8>, DriverError> { self.run(["wget", "-qO", "-", url]).await }
 
-    async fn peers(&self) -> Result<BTreeSet<SocketAddr>, DriverError> { Ok(self.docker.tcp_peers(&self.container).await?) }
+    async fn peers(&self) -> Result<BTreeSet<SocketAddr>, DriverError> {
+        match self.docker.container(&self.container).await? {
+            Some(proxy) if is_running(&proxy) => Ok(self.docker.tcp_peers(&self.container).await?),
+            _ => Ok(BTreeSet::new()),
+        }
+    }
 }
 
 pub(super) struct Gateway<'deployment> {
@@ -196,23 +202,11 @@ impl<'deployment> Gateway<'deployment> {
             }
         }
     }
-
-    // --- [CONFIGURATION]
-
-    pub(super) async fn installed(&self, proxy: &str) -> Result<Vec<u8>, DeploymentError> { Ok(read_file(self.docker, proxy, &routes_file()).await?.unwrap_or_default()) }
-
-    pub(super) async fn install(&self, proxy: &str, configuration: &[u8]) -> Result<(), DeploymentError> { Ok(write_file(self.docker, proxy, &routes_file(), USER, configuration).await?) }
-
-    pub(super) async fn certificates<'name>(&self, proxy: &str, names: impl Iterator<Item = &'name Domain>) -> Result<Option<std::collections::BTreeMap<String, String>>, DeploymentError> {
-        Ok(serving(self.docker, proxy).certificates(&names.map(ToString::to_string).collect(), Duration::ZERO).await?)
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn proxy_name(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.ingress.proxy") }
-
-fn routes_file() -> String { format!("{DIRECTORY}/routes.toml") }
 
 pub(super) async fn retained_proxy(docker: &Docker, project: &Project) -> Result<Option<String>, DeploymentError> {
     let name = proxy_name(project);
@@ -222,8 +216,6 @@ pub(super) async fn retained_proxy(docker: &Docker, project: &Project) -> Result
     id.map(Some).ok_or_else(|| DeploymentError::Destination { name, reason: "the native ingress identity could not be confirmed".to_owned() })
 }
 
-pub(crate) async fn observed(docker: &Docker, proxy: &str) -> Result<LoadedConfiguration, DriverError> { serving(docker, proxy).loaded().await }
-
-fn serving<'docker>(docker: &'docker Docker, container: &str) -> Proxy<ProxyContainer<'docker>> {
+pub(super) fn serving<'docker>(docker: &'docker Docker, container: &str) -> Proxy<ProxyContainer<'docker>> {
     Proxy { host: ProxyContainer { docker, container: container.to_owned() }, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() }
 }

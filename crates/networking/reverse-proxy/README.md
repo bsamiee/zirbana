@@ -23,9 +23,9 @@ pub async fn release<H: Host>(proxy: &Proxy<H>, backend: SocketAddr) -> Result<(
         response_timeout: None,
     };
     let (routes, within) = (Routes::new([route])?, Duration::from_secs(30));
-    let change = proxy.prepare(route.host, &routes).await?;
+    let change = proxy.prepare("orders", &routes).await?;
     if let Err(error) = proxy.switch(&change, &routes, within).await {
-        proxy.restore(&change, within).await?;
+        proxy.restore(&change, &routes, within).await?;
         return Err(error);
     }
     proxy.drain(&change, within).await.map(drop)
@@ -33,9 +33,9 @@ pub async fn release<H: Host>(proxy: &Proxy<H>, backend: SocketAddr) -> Result<(
 ```
 
 - Start Traefik with `traefik::startup::Startup::arguments`, which names its entry points, health endpoint and ACME resolver
-- Each hostname has its own file, so changes to different hostnames are independent
-- `prepare` records the previous file and the backends that lose traffic. Store the `Switch` before calling `switch`
-- `switch` returns once the proxy serves the new routes. Empty `Routes` remove the hostname
+- A switch replaces one named file of routes at once. Give hostnames that change independently their own files
+- `prepare` records the previous routes of the file and the backends that lose traffic. Store the `Switch` before calling `switch`
+- `switch` returns once the proxy serves the new routes and none it replaced. Empty `Routes` remove the file
 - `drain` waits until no connection to a retired backend remains, or until the time ends
 - `Proxy::install` writes any other file of routers, middlewares and services from `traefik::configuration`
 - `Routes::with_upstreams` moves every backend to another address and keeps its scheme, path and query

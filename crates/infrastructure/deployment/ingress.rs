@@ -4,13 +4,13 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use backon::{BackoffBuilder, ConstantBuilder};
+use backon::{ConstantBuilder, Retryable};
 use bollard::models::ContainerInspectResponse;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use nonempty_collections::NEBTreeSet;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, timeout_at};
 use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
@@ -26,7 +26,7 @@ use zirbana_reverse_proxy::{Listener, Route};
 use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
 
-use self::gateway::{Entry, Gateway, RESOLVER, observed, retained_proxy};
+use self::gateway::{Entry, Gateway, RESOLVER, retained_proxy, serving};
 use self::publication::{BackendLocation, Release, backend_locations};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
@@ -170,7 +170,7 @@ pub(crate) async fn reconcile(
     let subnets = environment.subnets_for(&owner).map(|(_, subnet)| subnet.cidr).collect::<Vec<_>>();
     let private = if subnets.is_empty() { BTreeSet::new() } else { paths.active(&owner)?.filter(|address| subnets.iter().any(|subnet| subnet.contains(address))).collect() };
     let release = Release {
-        configuration: routes(&upstreams, certificates)?.render()?,
+        configuration: routes(&upstreams, certificates)?,
         backends: backend_locations(owner.name(), upstreams.iter().flat_map(|upstream| &upstream.sources))?,
         names: certificates.into_iter().flat_map(|_| direct.iter().map(|(host, _)| (*host).clone())).collect(),
         domains: direct.iter().map(|(host, _)| *host).chain(tunnels.iter().map(|(host, _, _)| *host)).cloned().collect(),
@@ -291,7 +291,7 @@ fn routes(upstreams: &[Upstreams<'_>], certificates: Option<&Acme>) -> Result<Ro
 
 pub(crate) async fn active_public(docker: &Docker, project: &Project, host: &Domain) -> Result<bool, DeploymentError> {
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(false) };
-    let active = observed(docker, &proxy).await?;
+    let active = serving(docker, &proxy).loaded().await?;
     Ok([Entry::Public, Entry::Tls, Entry::Edge].into_iter().any(|entry| active.routes_host(entry.into(), host.as_ref())))
 }
 
@@ -300,20 +300,9 @@ fn observation_deadline(duration: Duration) -> io::Result<Instant> {
 }
 
 async fn observe_until<T>(deadline: Instant, observe: impl AsyncFn() -> Result<Option<T>, DeploymentError>) -> Result<T, DeploymentError> {
-    let mut pauses = ConstantBuilder::default().without_max_times().build();
-    let mut failure = None;
-    loop {
-        if Instant::now() >= deadline {
-            break Err(failure.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "ingress did not converge before the deadline").into()));
-        }
-        match timeout_at(deadline, observe()).await {
-            Ok(Ok(Some(value))) => break Ok(value),
-            Ok(Ok(None)) => failure = None,
-            Ok(Err(error)) => failure = Some(error),
-            Err(timeout) => break Err(failure.unwrap_or_else(|| io::Error::from(timeout).into())),
-        }
-        sleep(pauses.next().unwrap_or_default().min(deadline.saturating_duration_since(Instant::now()))).await;
-    }
+    let late = || io::Error::new(io::ErrorKind::TimedOut, "ingress did not converge before the deadline").into();
+    let attempt = async || timeout_at(deadline, observe()).await.unwrap_or(Ok(None))?.ok_or_else(late);
+    attempt.retry(ConstantBuilder::default().without_max_times()).adjust(|_, wait| wait.filter(|wait| Instant::now() + *wait < deadline)).await
 }
 
 fn refused(target: &Name, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: target.clone(), reason: reason.into() } }

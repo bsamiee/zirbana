@@ -8,9 +8,9 @@ use zirbana::app::process::{Http as HttpProbe, HttpPath, Probe, Ready, Stop};
 use zirbana::names::Name;
 use zirbana_docker::containers::files::Upload;
 use zirbana_reverse_proxy::RouteError;
-use zirbana_reverse_proxy::traefik::configuration::{Headers, Http, LoadBalancer, Middleware, Router, Server, segment_rule};
+use zirbana_reverse_proxy::traefik::configuration::{Headers, LoadBalancer, Middleware, Router, Server, segment_rule};
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
-use zirbana_reverse_proxy::traefik::{Administration, Proxy, configuration};
+use zirbana_reverse_proxy::traefik::{Administration, Proxy, Routes, configuration};
 
 use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
@@ -75,16 +75,16 @@ pub(super) fn listeners<'front>(fronts: impl IntoIterator<Item = (&'front Name, 
         (flags, [(name.to_string(), every), (writes.clone(), created)], (writes, create_only), (name.to_string(), configuration::Service { load_balancer }))
     });
     let (flags, routers, middlewares, services): (Vec<_>, Vec<_>, _, _) = parts.multiunzip();
-    let http = Http { routers: routers.into_iter().flatten().collect(), middlewares, services, ..Http::default() };
+    let http = Routes { routers: routers.into_iter().flatten().collect(), middlewares, services, ..Routes::default() };
     let (uid, gid) = USER;
     Ok((flags.into_iter().flatten().collect(), Upload { path: format!("{DIRECTORY}/fronts.toml"), uid, gid, bytes: http.render()?.into(), .. }))
 }
 
 // --- [BUCKETS]
 
-fn overwritable<'route>(buckets: impl IntoIterator<Item = (&'route Name, &'route str)>) -> Http {
+fn overwritable<'route>(buckets: impl IntoIterator<Item = (&'route Name, &'route str)>) -> Routes {
     let routers = buckets.into_iter().map(|(front, bucket)| bucket_route(front, bucket));
-    Http { routers: routers.collect(), ..Http::default() }
+    Routes { routers: routers.collect(), ..Routes::default() }
 }
 
 fn bucket_route(front: &Name, bucket: &str) -> (String, Router) {
@@ -107,8 +107,8 @@ pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: 
         (recorded.routers.get(&name) == Some(&route)).then_some((entry, (name, route)))
     });
     let (retained, routers) = retained.unzip();
-    load_buckets(target, Http { routers, ..Http::default() }).await?;
+    load_buckets(target, Routes { routers, ..Routes::default() }).await?;
     Ok(retained)
 }
 
-async fn load_buckets(target: ServiceTarget<'_>, wanted: Http) -> Result<(), DriverError> { serving(target)?.install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await }
+async fn load_buckets(target: ServiceTarget<'_>, wanted: Routes) -> Result<(), DriverError> { serving(target)?.install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await }

@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
 
 use super::certificates::Certificate;
-use super::configuration::{Http, Router};
+use super::configuration::Router;
 use super::runtime::LoadedConfiguration;
-use super::{Administration, Routes, router_prefix};
+use super::{Administration, Routes};
 use crate::routes::RouteError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -32,8 +32,8 @@ pub trait Host: Send + Sync {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Switch {
-    pub hostname: String,
-    pub previous: Option<String>,
+    pub file: String,
+    pub previous: Routes,
     pub retired: BTreeSet<SocketAddr>,
 }
 
@@ -53,14 +53,18 @@ pub struct Proxy<H> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Switch {
+    fn owns(&self, routes: &Routes) -> impl Fn(&str, &Router) -> bool { |id, _| self.previous.routers.contains_key(id) || routes.routers.contains_key(id) }
+}
+
 impl<H: Host> Proxy<H> {
     // --- [OBSERVATION]
 
     pub async fn loaded(&self) -> Result<LoadedConfiguration, H::Error> { self.query(&self.administration.configuration_url()).await }
 
-    pub async fn installed(&self, file: &str) -> Result<Option<Http>, H::Error> {
+    pub async fn installed(&self, file: &str) -> Result<Option<Routes>, H::Error> {
         let held = self.host.read(&self.path(file)).await?;
-        Ok(held.map(|held| Http::read(&held)).transpose()?)
+        Ok(held.map(|held| Routes::read(&held)).transpose()?)
     }
 
     pub async fn certificates(&self, names: &BTreeSet<String>, within: Duration) -> Result<Option<BTreeMap<String, String>>, H::Error> {
@@ -73,8 +77,8 @@ impl<H: Host> Proxy<H> {
 
     // --- [FILES]
 
-    pub async fn install(&self, file: &str, configuration: &Http, owns: impl Fn(&str, &Router) -> bool, within: Duration) -> Result<(), H::Error> {
-        let (path, wanted) = (self.path(file), (*configuration != Http::default()).then(|| configuration.render()).transpose()?);
+    pub async fn install(&self, file: &str, configuration: &Routes, owns: impl Fn(&str, &Router) -> bool, within: Duration) -> Result<(), H::Error> {
+        let (path, wanted) = (self.path(file), (*configuration != Routes::default()).then(|| configuration.render()).transpose()?);
         if self.host.read(&path).await? != wanted {
             self.host.write(&path, wanted.as_deref()).await?;
         }
@@ -84,23 +88,18 @@ impl<H: Host> Proxy<H> {
 
     // --- [ROUTES]
 
-    pub async fn prepare(&self, hostname: &str, routes: &Routes) -> Result<Switch, H::Error> {
-        let previous = self.host.read(&self.path(hostname)).await?.map(|held| String::from_utf8_lossy(&held).into_owned());
-        let loaded = self.loaded().await?;
+    pub async fn prepare(&self, file: &str, routes: &Routes) -> Result<Switch, H::Error> {
+        let (previous, loaded) = (self.installed(file).await?.unwrap_or_default(), self.loaded().await?);
         let canonical = |upstream: SocketAddr| SocketAddr::new(upstream.ip().to_canonical(), upstream.port());
-        let upstreams = |is_retiring: bool| loaded.upstreams_of(move |id, router| serves(hostname, id, router) == is_retiring).map(canonical);
-        let kept = upstreams(false).chain(routes.upstreams().map(canonical)).collect::<BTreeSet<_>>();
-        Ok(Switch { hostname: hostname.to_owned(), previous, retired: upstreams(true).filter(|upstream| !kept.contains(upstream)).collect() })
+        let upstreams = |is_retiring: bool| loaded.upstreams_of(|id, _| previous.routers.contains_key(id) == is_retiring).map(canonical).collect::<BTreeSet<_>>();
+        let kept = upstreams(false).into_iter().chain(routes.upstreams().map(canonical)).collect();
+        let retired = &upstreams(true) - &kept;
+        Ok(Switch { file: file.to_owned(), previous, retired })
     }
 
-    pub async fn switch(&self, change: &Switch, routes: &Routes, within: Duration) -> Result<(), H::Error> {
-        self.install(&change.hostname, &routes.0, |id, router| serves(&change.hostname, id, router), within).await
-    }
+    pub async fn switch(&self, change: &Switch, routes: &Routes, within: Duration) -> Result<(), H::Error> { self.install(&change.file, routes, change.owns(routes), within).await }
 
-    pub async fn restore(&self, change: &Switch, within: Duration) -> Result<(), H::Error> {
-        let previous = change.previous.as_deref().map_or_else(|| Ok(Http::default()), |held| Http::read(held.as_bytes()))?;
-        self.install(&change.hostname, &previous, |id, router| serves(&change.hostname, id, router), within).await
-    }
+    pub async fn restore(&self, change: &Switch, routes: &Routes, within: Duration) -> Result<(), H::Error> { self.install(&change.file, &change.previous, change.owns(routes), within).await }
 
     pub async fn drain(&self, change: &Switch, within: Duration) -> Result<Drain, H::Error> {
         let disconnected = self.until(within, async || Ok(change.retired.is_disjoint(&self.host.peers().await?).then_some(()))).await?;
@@ -127,5 +126,3 @@ impl<H: Host> Proxy<H> {
         observed.map_or_else(|failure| failure.map_or(Ok(None), Err), |found| Ok(Some(found)))
     }
 }
-
-fn serves(hostname: &str, id: &str, router: &Router) -> bool { router.entry_points.iter().any(|entry_point| id.starts_with(&router_prefix(entry_point, hostname))) }
