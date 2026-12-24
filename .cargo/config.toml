@@ -8,6 +8,9 @@ fingerprint = "content"
 [target.'cfg(target_vendor = "apple")']
 rustflags = ["-Zuse-sync-unwind=yes"]
 
+[resolver]
+feature-unification = "workspace"
+
 [env]
 CLIPPY_CONF_DIR = { value = ".config", relative = true }
 INSTA_UPDATE = "no"
@@ -60,5 +63,6 @@ hint-mostly-unused = true
 
 [unstable]
 checksum-freshness = true
+feature-unification = true
 profile-hint-mostly-unused = true
 profile-rustflags = true
