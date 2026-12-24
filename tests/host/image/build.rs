@@ -14,12 +14,12 @@ use oci_spec::image::{ANNOTATION_REVISION, Digest};
 use tempfile::TempDir;
 use zirbana_build::{Application, BuildError, Capture, Content, Image, WorkingTree};
 use zirbana_docker::containers::temporary::Temporary;
+use zirbana_docker_tests::Object;
 
 use crate::image::bases::{LONE, Trial, evaluating, fixture, loaded, node, repository_named, write_fixture};
 use crate::image::{commit, git, git_tree};
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
-use crate::support::unique;
+use crate::support::{own, unique};
 
 #[tokio::test]
 async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> Result<(), Box<dyn core::error::Error>> {
@@ -55,13 +55,14 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
     let platform = &daemon.platform;
     let repository_name = unique("host-build");
     let [first, repeat, changed] = ["first", "repeat", "changed"].map(|kind| repository_named(&format!("{repository_name}-{kind}")));
+    [&first, &repeat, &changed].into_iter().try_for_each(|images| own(&docker, &[Object::Image(images.repository())]))?;
     let content = Content::Files { folder: folder.strip_prefix(&project)?.to_owned(), from: None };
     let request = Image { content, platforms: NEVec::new(platform.clone()), labels: BTreeMap::from([("fixture.label".to_owned(), "kept".to_owned())]), .. };
     let cache = home.path().join("snapshots");
     let capture = async || WorkingTree::read(&cache, &project).await?.capture(&request, async |_| Err(Trial::from(io::Error::other("a folder of files needs no evaluation")))).await;
     let build_tag = async |images: &Reference, captured: &Capture, body: &[u8]| {
         let tag = captured.definition().published_in(images).whole();
-        let (name, cleanup) = (tag.as_str(), Cleanup::images(&docker, vec![tag.clone()]));
+        let name = tag.as_str();
         let exported = loaded(&docker, captured, images).await?.digest;
         let inspected = docker.api().inspect_image(name, None::<InspectImageOptions>).await?;
         assert_eq!(
@@ -93,7 +94,6 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
         assert_eq!((plain?.file_mode & 0o777, executable?.file_mode & 0o777), (0o644, 0o755), "plain and executable modes survive the context transfer");
         assert_eq!(Path::new(&link?.link_target).file_name().and_then(|file| file.to_str()), Some("index.html"), "the link survives the context transfer");
         assert_matches!(excluded, Err(Error::DockerResponseServerError { status_code: 404, .. }), "the sibling outside the selected folder never reaches the image");
-        cleanup.closed().await?;
         Ok::<_, Trial>((
             exported,
             inspected.id.ok_or_else(|| io::Error::other(format!("Docker states no image ID for {name}")))?.parse::<Digest>().map_err(io::Error::other)?,
@@ -145,12 +145,11 @@ async fn a_refused_build_preserves_buildkit_s_cause_and_publishes_no_tag() -> Re
     let command = nev!["sh".to_owned(), "-c".to_owned(), "printf 'fixture refused the build\\n' >&2; exit 17".to_owned()];
     let application = Application { command: Some(command), project: "host-image".to_owned(), ecosystem: node("./"), .. };
     let request = Image { content: Content::Application(application), platforms: NEVec::new(daemon.platform.clone()), .. };
-    let captured = working.capture(&request, evaluating(&docker, &daemon.platform)).await?;
+    let captured = working.capture(&request, evaluating(&docker, &daemon.platform)?).await?;
     let name = captured.definition().published_in(&images).whole();
-    let cleanup = Cleanup::images(&docker, vec![name.clone()]);
+    own(&docker, &[Object::Image(images.repository())])?;
     let refused = loaded(&docker, &captured, &images).await;
     let named = docker.api().inspect_image(&name, None::<InspectImageOptions>).await.map(drop);
-    cleanup.closed().await?;
     assert_matches!(
         refused.as_ref().map_err(NEVec::first),
         Err(BuildError::Solve { name: wanted, step: Some(step), output, source: cause })

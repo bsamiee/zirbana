@@ -206,7 +206,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine
     restart().await?;
     assert_eq!((logged(port, peer, peer_password).await?, logged(port, owner, password).await?), (false, true));
     assert!(logged(port, "default", admin).await?, "a refused retirement preserves administrator access through restart");
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[rstest]
@@ -253,7 +253,7 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
     assert_eq!((recorded_port(&again, REDIS)?, replacement.1), (port, previous.1), "recreating the instance retains its port and data volume");
     let mut restored = login(port, user, password).await?;
     assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut restored).await?, "renewed", "a replacement recovers the subsequent acknowledged write from the same volume");
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
@@ -373,5 +373,5 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
     share.put_object().bucket(owner).key(restored).body(ByteStream::from_static(body)).send().await?;
     let written = admin.get_object().bucket(owner).key(restored).send().await?.body.collect().await?.into_bytes();
     assert_eq!(written.as_ref(), body);
-    Ok(case.closed().await?)
+    Ok(())
 }

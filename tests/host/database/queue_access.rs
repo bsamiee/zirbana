@@ -73,7 +73,7 @@ async fn a_withdrawn_receiver_finishes_a_job_still_waiting_at_its_source_then_lo
     let notification = leased(&log, "alerts", "10 min").await?;
     assert_eq!(notification.0, alert, "media_log leases the alert sent after the withdrawal");
     assert!(complete(&log, &notification).await?, "media_log completes {alert}");
-    Ok(case.closed().await?)
+    Ok(())
 }
 
 #[tokio::test]
@@ -109,5 +109,5 @@ async fn a_publisher_finishes_its_retired_queue_and_its_events_keep_arriving() -
     assert_eq!(BTreeSet::from_iter(events), BTreeSet::from([draining, drained]), "media_events holds the events sent while draining and afterwards");
     let jobs = sqlx::query_as::<_, (String, String)>("SELECT id::text, coalesce(outcome::text, 'waiting') FROM jobs.job").fetch_all(&outbox).await?;
     assert_eq!(BTreeMap::from_iter(jobs), BTreeMap::from([first, second].map(|id| (id, "done".to_owned()))), "media_db retains both completed jobs");
-    Ok(case.closed().await?)
+    Ok(())
 }

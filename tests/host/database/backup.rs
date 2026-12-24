@@ -11,14 +11,14 @@ use tokio::time::{sleep, timeout};
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::continuity::schedule::VARIABLE;
 use zirbana_deployment::record::Record;
+use zirbana_docker_tests::Object;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_registry::PinnedImage;
 
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::docker_host;
 use crate::support::services::{LocalServices, shared};
-use crate::support::unique;
+use crate::support::{own, unique};
 
 const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
 
@@ -33,7 +33,7 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
     let image = ServiceEngine::Seaweedfs.image();
     let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
     case.docker.acquire(&image, None).await?;
-    let cleanup = Cleanup::containers(&case.docker, vec![store.clone()]);
+    own(&case.docker, &[Object::Named(&store)])?;
     let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
     let body = ContainerCreateBody {
         image: Some(image.reference),
@@ -89,8 +89,5 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
         Ok::<_, Box<dyn Error>>(())
     }
     .await;
-    let (stopped, closed) = tokio::join!(cleanup.closed(), case.closed());
-    outcome?;
-    stopped?;
-    Ok(closed?)
+    outcome
 }

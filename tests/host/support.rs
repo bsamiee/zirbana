@@ -25,7 +25,10 @@ use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::daemon::{Daemon, Scope};
 #[cfg(target_os = "macos")]
 use zirbana::project::{DocumentError, Project, Version};
-use zirbana_docker::{Docker, DockerError};
+use zirbana_deployment::host::paths::EngineHome;
+use zirbana_deployment::ownership::{NAMESPACE, home_identity};
+use zirbana_docker::{Docker, DockerError, Host, Label};
+use zirbana_docker_tests::Object;
 use zirbana_leases::LeaseError;
 use zirbana_leases::server::wait_ready;
 #[cfg(target_os = "macos")]
@@ -35,7 +38,6 @@ use zirbana_placement::resources::resolved;
 #[cfg(target_os = "macos")]
 use zirbana_service_manager::{ProcessState, ServiceManager};
 
-pub(crate) mod cleanup;
 pub(crate) mod container;
 pub(crate) mod endpoint;
 pub(crate) mod services;
@@ -57,6 +59,25 @@ pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec
         let diagnostics = refusals.into_nonempty_iter().map(|refusal| project.diagnostic(None, refusal)).collect();
         io::Error::other(DocumentError::Rules { document: Box::new(project.into_document()), diagnostics })
     })
+}
+
+// --- [OWNERSHIP] -----------------------------------------------------------------------
+
+pub(crate) fn own(docker: &Docker, objects: &[Object<'_>]) -> io::Result<()> {
+    let engine = match docker.host() {
+        Host::Socket(path) | Host::VirtualMachine(path) => format!("unix://{}", path.display()),
+        Host::Ssh(client) => format!("ssh://{}@{}:{}", client.user(), client.host(), client.port()),
+        other => return Err(io::Error::other(format!("no keeper reaches {other:?}"))),
+    };
+    zirbana_docker_tests::own(Some(&engine), objects)
+}
+
+pub(crate) fn own_project(docker: &Docker, project: &str) -> io::Result<()> { own(docker, &[Object::Labelled(&NAMESPACE.key(Label::Project), project)]) }
+
+pub(crate) fn own_home(docker: &Docker, home: &Path) -> io::Result<String> {
+    let identity = home_identity(EngineHome::User(home))?;
+    own(docker, &[Object::Labelled(&NAMESPACE.key(Label::Home), &identity)])?;
+    Ok(identity)
 }
 
 // --- [OBSERVATION] ---------------------------------------------------------------------

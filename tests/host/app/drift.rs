@@ -6,9 +6,10 @@ use bollard::query_parameters::{CreateContainerOptions, RemoveContainerOptions};
 use serde_json::{Value, json};
 use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::{Conflict, ConflictOwner, DockerError};
+use zirbana_docker_tests::Object;
 
 use super::fixture::{BASE, Trial, changes, id, native, native_output, running, trial};
-use crate::support::cleanup::Cleanup;
+use crate::support::own;
 
 fn declaration() -> Value { json!([{"id":"container:search","image":BASE,"command":["sleep","3600"]}]) }
 
@@ -93,7 +94,7 @@ async fn a_foreign_container_keeps_its_name_and_network_attachment_when_a_plan_r
         let bridge = case.bridge();
         case.apply(desired.clone()).await?;
         unchanged(&case.plan(desired.clone()).await?, &target);
-        let cleanup = Cleanup::containers(&case.docker, vec![target.clone()]);
+        own(&case.docker, &[Object::Named(&target)])?;
         let foreign = recreated(case, |body| drop(body.labels.take())).await?;
         let foreign = id(&foreign)?;
         let failure = case.plan(desired).await.err().ok_or("plan accepted a foreign container and its attachment")?.downcast::<DockerError>()?;
@@ -108,7 +109,7 @@ async fn a_foreign_container_keeps_its_name_and_network_attachment_when_a_plan_r
         let held = case.inspect("search").await?;
         let networks = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()).ok_or("Docker omitted the attachment")?;
         assert_eq!((id(&held)?, running(&held), networks.contains_key(&bridge)), (foreign, Some(true), true));
-        Ok(cleanup.closed().await?)
+        Ok(())
     }))
     .await
 }

@@ -20,11 +20,11 @@ use zirbana_deployment::host::Engine;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::{self, NAMESPACE};
 use zirbana_docker::{Docker, Label};
+use zirbana_docker_tests::Object;
 use zirbana_leases::{Client, LeaseKey, LeaseState};
 
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::{home, removed, unique};
+use crate::support::{home, own, removed, unique};
 
 const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 const WAIT: Duration = Duration::from_secs(30);
@@ -134,8 +134,7 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
     let engine = Path::new(env!("CARGO_BIN_EXE_zirbana"));
     let base = unique("host-session");
     let [owned, peer, older, foreign] = ["owned", "peer", "version", "foreign"].map(|kind| format!("{base}-{kind}"));
-    let names = [&owned, &peer, &older, &foreign].map(String::clone).to_vec();
-    let cleanup = Cleanup::named(&docker, names.clone(), names.clone(), names, Vec::new());
+    own(&docker, &[&owned, &peer, &older, &foreign].map(|name| Object::Named(name)))?;
     docker.api().create_image(Some(CreateImageOptions { from_image: Some(IMAGE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
     let mut server = crate::support::session(home.path()).await?;
     let result = async {
@@ -198,9 +197,6 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
         Ok(None) => server.kill().await,
         Err(error) => Err(error),
     };
-    let cleaned = cleanup.closed().await;
     result?;
-    status?;
-    cleaned?;
-    Ok(())
+    Ok(status?)
 }

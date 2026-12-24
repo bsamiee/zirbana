@@ -93,6 +93,7 @@ zirbana-bindings.workspace = true
 zirbana-build.workspace = true
 zirbana-configuration.workspace = true
 zirbana-docker.workspace = true
+zirbana-docker-tests.workspace = true
 zirbana-jobs-tests.workspace = true
 zirbana-lima.workspace = true
 zirbana-machine.workspace = true

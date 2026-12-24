@@ -162,5 +162,5 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     for client in [worker, producer, admin] {
         client.close().await?;
     }
-    Ok(case.closed().await?)
+    Ok(())
 }

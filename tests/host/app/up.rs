@@ -19,13 +19,13 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
 use zirbana_deployment::host::Engine;
-use zirbana_deployment::ownership::checkout;
+use zirbana_deployment::ownership::{NAMESPACE, checkout};
 use zirbana_docker::Label;
+use zirbana_docker_tests::Object;
 
 use crate::image::bases::ran;
-use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::{home, removed, session, unique};
+use crate::support::{home, own, removed, session, unique};
 
 #[tokio::test]
 async fn up_serves_a_built_app_exec_reuses_its_database_and_interrupt_releases_the_session() -> Result<(), Box<dyn Error>> {
@@ -95,7 +95,7 @@ createServer(async ({ url }, response) => {
     let docker = local_docker().await?;
     let endpoint = docker_host()?;
     let project = checkout(&backend.parse()?, &fs_err::canonicalize(root.path())?).name;
-    let cleanup = Cleanup::labelled(&docker, Label::Project, project.clone(), Some(format!("zirbana/{backend}/portfolio:")));
+    own(&docker, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project), Object::Image(&format!("zirbana/{backend}/portfolio"))])?;
     let filters = || Some([("label".to_owned(), vec![format!("zirbana.project={project}")])].into());
     let containers = async || {
         let listed = docker.api().list_containers(Some(ListContainersOptions { all: true, filters: filters(), ..ListContainersOptions::default() })).await?;
@@ -242,7 +242,6 @@ process.exitCode = 23;
     }
     .await;
     drop(session);
-    let cleaned = cleanup.closed().await;
     let diagnostic = || fs_err::read_to_string(&diagnostics).unwrap_or_else(|source| source.to_string());
     outcome.map_err(|source| format!("{source}\nup termination: {interrupted:?}\nreap: {reaped:?}\nstderr: {}", diagnostic()))?;
     assert!(interrupted?.success(), "up should exit successfully on SIGINT: {}", diagnostic());
@@ -254,5 +253,5 @@ process.exitCode = 23;
     assert!(matches!(&bound, Err(source) if source.kind() == io::ErrorKind::ConnectionRefused), "web listener after session release: {bound:?}");
     let socket = home.path().join(format!(".zirbana/session/{}.sock", Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?.version));
     assert!(!fs_err::tokio::try_exists(&socket).await?, "the session left its listener at {}", socket.display());
-    cleaned.map_err(Into::into)
+    Ok(())
 }
