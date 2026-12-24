@@ -138,10 +138,10 @@ let
   );
   locales = pkgs.glibcLocales.override { allLocales = false; };
   recipe =
-    spatial:
+    variant: spatial:
     pkgs.dockerTools.streamLayeredImage {
       name = "postgres";
-      tag = major + lib.optionalString spatial "-spatial";
+      tag = major + lib.optionalString spatial "-${variant}";
       contents = [
         pkgs.dockerTools.binSh
         pkgs.dockerTools.usrBinEnv
@@ -190,12 +190,12 @@ let
       };
     };
   image =
-    spatial:
+    variant: spatial:
     let
-      inherit (recipe spatial) conf imageTag;
+      inherit (recipe variant spatial) conf imageTag;
     in
     {
-      name = imageTag;
+      name = "${variant}/${imageTag}";
       path =
         pkgs.runCommand "postgres-${imageTag}"
           {
@@ -233,9 +233,9 @@ let
 in
 {
   postgres-images = pkgs.linkFarm "postgres-images" (
-    map image [
-      false
-      true
-    ]
+    lib.mapAttrsToList image {
+      standard = false;
+      spatial = true;
+    }
   );
 }

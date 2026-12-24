@@ -94,13 +94,14 @@ jobs:
                   case "$SYSTEM" in
                     x86_64-linux) cp "$(command -v regctl)" "$RUNNER_TEMP/digests/regctl" ;;
                   esac
-                  for image in "$RUNNER_TEMP"/images/*; do
+                  for image in "$RUNNER_TEMP"/images/*/*; do
+                    variant="${image#"$RUNNER_TEMP/images/"}"
                     tag="${image##*/}"
                     layout="ocidir://$image:$tag"
                     digest="$(regctl image digest "$layout")"
                     regctl image copy "$layout" "$NAME@$digest"
-                    mkdir -p "$RUNNER_TEMP/digests/$tag"
-                    printf '%s\n' "$digest" >"$RUNNER_TEMP/digests/$tag/$SYSTEM"
+                    mkdir -p "$RUNNER_TEMP/digests/$variant"
+                    printf '%s\n' "$digest" >"$RUNNER_TEMP/digests/$variant/$SYSTEM"
                     printf '%s • %s:%s • %s\n\n' "$SYSTEM" "$NAME" "$tag" "$digest" >>"$GITHUB_STEP_SUMMARY"
                   done
             - wait-all: true
@@ -127,8 +128,9 @@ jobs:
             id-token: write # signs provenance
             packages: write # pushes the index, its provenance, and its tag to GHCR
         outputs:
-            tag: ${{ steps.index.outputs.tag }}
-            digest: ${{ steps.index.outputs.digest }}
+            standard_tag: ${{ steps.index.outputs.standard_tag }}
+            spatial_tag: ${{ steps.index.outputs.spatial_tag }}
+            standard: ${{ steps.index.outputs.standard }}
             spatial: ${{ steps.index.outputs.spatial }}
         steps:
             - *login
@@ -147,14 +149,15 @@ jobs:
               name: Push the OCI index by digest
               timeout-minutes: *net
               run: |-
-                  for platforms in "$RUNNER_TEMP"/digests/*/; do
-                    tag="$(basename "$platforms")"
+                  for platforms in "$RUNNER_TEMP"/digests/*/*; do
+                    tag="${platforms##*/}"
+                    variant="${platforms%/*}"
+                    variant="${variant##*/}"
                     mapfile -t digests < <(cat "$platforms"/*)
                     wait "$!"
                     digest="$(regctl index create "$NAME" --by-digest "${digests[@]/#/--digest=}" \
                       --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")"
-                    [[ "$tag" =~ ^([0-9]+)-?(.*)$ ]]
-                    printf 'tag=%s\n%s=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]:-digest}" "$digest" >>"$GITHUB_OUTPUT"
+                    printf '%s_tag=%s\n%s=%s\n' "$variant" "$tag" "$variant" "$digest" >>"$GITHUB_OUTPUT"
                     printf '%s:%s • %s platforms • %s\n\n' "$NAME" "$tag" "${#digests[@]}" "$digest" >>"$GITHUB_STEP_SUMMARY"
                   done
             - parallel:
@@ -163,7 +166,7 @@ jobs:
                     timeout-minutes: *net
                     with:
                         subject-name: ${{ env.NAME }}
-                        subject-digest: ${{ steps.index.outputs.digest }}
+                        subject-digest: ${{ steps.index.outputs.standard }}
                         push-to-registry: true
                   - name: Attest spatial image provenance
                     uses: actions/attest@v4.2.2
@@ -175,11 +178,12 @@ jobs:
             - name: Tag the indexes
               timeout-minutes: *net
               env:
-                  TAG: ${{ steps.index.outputs.tag }}
-                  DIGEST: ${{ steps.index.outputs.digest }}
+                  TAG: ${{ steps.index.outputs.standard_tag }}
+                  SPATIAL_TAG: ${{ steps.index.outputs.spatial_tag }}
+                  DIGEST: ${{ steps.index.outputs.standard }}
                   SPATIAL: ${{ steps.index.outputs.spatial }}
               run: |-
-                  regctl image copy "$NAME@$SPATIAL" "$NAME:$TAG-spatial"
+                  regctl image copy "$NAME@$SPATIAL" "$NAME:$SPATIAL_TAG"
                   regctl image copy "$NAME@$DIGEST" "$NAME:$TAG"
 
     # --- [PROPOSE]
@@ -197,13 +201,14 @@ jobs:
             - id: pin
               name: Pin the member image to the published index
               env:
-                  TAG: ${{ needs.publish.outputs.tag }}
-                  DIGEST: ${{ needs.publish.outputs.digest }}
+                  TAG: ${{ needs.publish.outputs.standard_tag }}
+                  SPATIAL_TAG: ${{ needs.publish.outputs.spatial_tag }}
+                  DIGEST: ${{ needs.publish.outputs.standard }}
                   SPATIAL: ${{ needs.publish.outputs.spatial }}
               run: |-
                   yq -p toml -o toml -i '
                     .postgres = strenv(NAME) + ":" + strenv(TAG) + "@" + strenv(DIGEST) |
-                    .postgres_spatial = strenv(NAME) + ":" + strenv(TAG) + "-spatial@" + strenv(SPATIAL)
+                    .postgres_spatial = strenv(NAME) + ":" + strenv(SPATIAL_TAG) + "@" + strenv(SPATIAL)
                   ' crates/infrastructure/placement/images.toml
                   printf 'changed=%s\n' "$(git diff --name-only)" >>"$GITHUB_OUTPUT"
             - name: Open or update the pin pull request
