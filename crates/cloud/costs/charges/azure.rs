@@ -2,7 +2,6 @@ use core::iter;
 use core::ops::Range;
 
 use async_trait::async_trait;
-use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -86,9 +85,7 @@ impl Billing for Subscription {
             },
         });
         let read = async |current: Url| {
-            let page = async || read_page(&self.client, &payload, current.clone()).await;
-            let limited = |error: &ProviderError| error.status().is_some_and(|status| status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
-            let page = page.retry(ExponentialBuilder::default().with_jitter()).when(limited).adjust(|error, proposed| proposed.map(|delay| error.retry_after().unwrap_or(delay))).await?;
+            let page = read_page(&self.client, &payload, current.clone()).await?;
             let next = continuation(PROVIDER, &current, page.next_link.as_deref().unwrap_or_default(), str::eq_ignore_ascii_case);
             Ok((page.rows.into_iter().map(|row| charge(&page.columns, &row)).collect::<Vec<_>>(), next))
         };

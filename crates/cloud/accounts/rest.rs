@@ -1,11 +1,10 @@
-use core::future::ready;
-
 use async_trait::async_trait;
+use futures::future::OptionFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use uuid::Uuid;
 
-use crate::errors::{ProviderError, Refusal};
+use crate::errors::ProviderError;
 use crate::provider::{Operation, Progress, Replay, Submission};
 use crate::resource::{Discovery, Lookup, Observation};
 use crate::supplier::{Resource, Scope, Supplier};
@@ -21,7 +20,7 @@ pub trait Rest: Scope {
     type Endpoint: Copy + Send + Sync + 'static;
     type Native: Send + 'static;
 
-    fn rows(&self, endpoint: Self::Endpoint) -> BoxStream<'_, Result<(String, Self::Native), ProviderError>>;
+    fn rows(&self, endpoint: Self::Endpoint) -> BoxStream<'_, Result<Self::Native, ProviderError>>;
 
     fn id(&self, _: Self::Endpoint, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
 
@@ -40,13 +39,18 @@ pub trait Kind<Account: Rest>: Resource {
     const REPLAY: Replay = Replay::Name;
     const MARKS: bool = true;
 
-    fn rows(account: &Account) -> BoxStream<'_, Result<(String, Account::Native), ProviderError>> { account.rows(Self::ENDPOINT) }
+    fn rows(account: &Account) -> BoxStream<'_, Result<Account::Native, ProviderError>> { account.rows(Self::ENDPOINT) }
 
     fn id(account: &Account, owner: Uuid) -> Result<Option<String>, ProviderError> { account.id(Self::ENDPOINT, owner) }
 
-    async fn observe(account: &Account, id: String, native: Account::Native) -> Result<Option<Observation<Self>>, ProviderError>;
+    async fn observe(account: &Account, native: Account::Native) -> Result<Observation<Self>, ProviderError>;
 
-    async fn recover(account: &Account, _: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { account.find(Lookup::Owner(owner)).await }
+    async fn recover(account: &Account, _: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        match Self::id(account, owner)? {
+            Some(id) => account.find(Lookup::Id(&id)).await,
+            None => account.find(Lookup::Owner(owner)).await,
+        }
+    }
 
     async fn create(account: &Account, _: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { Err(account.provider().uncreatable(owner)) }
 
@@ -61,19 +65,13 @@ pub trait Kind<Account: Rest>: Resource {
 
 #[async_trait]
 impl<Account: Rest, T: Kind<Account>> Supplier<T> for Account {
-    fn list(&self) -> Discovery<'_, T> {
-        let observed = T::rows(self).map_ok(|(id, native)| T::observe(self, id, native)).try_buffered(CONCURRENT_READS);
-        observed.try_filter_map(|found| ready(Ok(found))).boxed()
-    }
+    fn list(&self) -> Discovery<'_, T> { T::rows(self).map_ok(|native| T::observe(self, native)).try_buffered(CONCURRENT_READS).boxed() }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
-        let id = match lookup {
-            Lookup::Id(id) => Some(id.to_owned()),
-            Lookup::Owner(owner) => T::id(self, owner)?,
-        };
-        let Some(id) = id else { return lookup.select(self.provider(), self.list()).await };
-        let Some(native) = self.fetch(T::ENDPOINT, &id).await? else { return Ok(None) };
-        T::observe(self, id, native).await?.map(Some).ok_or_else(|| self.provider().refuse(lookup, Refusal::Unsupported("it is of another kind")))
+        match lookup {
+            Lookup::Id(id) => OptionFuture::from(self.fetch(T::ENDPOINT, id).await?.map(|native| T::observe(self, native))).await.transpose(),
+            Lookup::Owner(_) => lookup.select(self.provider(), self.list()).await,
+        }
     }
 
     async fn recover(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { T::recover(self, request, owner).await }

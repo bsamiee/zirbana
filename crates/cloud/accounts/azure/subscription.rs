@@ -11,7 +11,7 @@ use super::{Client, PROVIDER, Resource, Revision, identified_url, resource_url};
 use crate::errors::ProviderError;
 use crate::http::stated;
 use crate::provider::{Operation, Progress, Provider, Submission};
-use crate::resource::{Location, Lookup, Observation, Owner};
+use crate::resource::{Location, Observation, Owner};
 use crate::rest::{Kind, Rest};
 use crate::supplier::Scope;
 
@@ -48,8 +48,14 @@ impl Subscription {
         stream::iter([first]).map_ok(|first| self.client.list(first)).try_flatten().boxed()
     }
 
+    pub fn tracked(&self, owner: Uuid, body: Value) -> Result<Value, ProviderError> {
+        let location = body.get("location").cloned().map_or_else(|| self.region().map(Value::from), Ok)?;
+        let stated = [json!({ "location": location, "tags": { (Owner::KEY): owner } }), body].into_iter().filter_map(|part| if let Value::Object(fields) = part { Some(fields) } else { None });
+        Ok(stated.flatten().collect())
+    }
+
     pub async fn put<T: Kind<Self>>(&self, name: &str, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
-        let url = self.url(T::ENDPOINT, name)?;
+        let (url, body) = (self.url(T::ENDPOINT, name)?, if T::MARKS { self.tracked(owner, body)? } else { body });
         let operation = self.client.change(Method::Put, &url, Some(Revision::New), owner, Some(&stated(body))).await?;
         Ok(Submission::new(url.path(), operation))
     }
@@ -77,17 +83,19 @@ impl Scope for Subscription {
 impl Resource<Value> {
     pub fn decode<P: DeserializeOwned>(&self) -> Result<P, ProviderError> { PROVIDER.decode(self.properties.as_ref().ok_or_else(|| self.incomplete())?) }
 
-    pub fn observe<T>(self, immutable: Option<String>, state: Option<&PollerStatus>, observed: T) -> Result<Option<Observation<T>>, ProviderError> {
+    pub fn observe<T>(self, immutable: Option<String>, state: Option<&PollerStatus>, observed: T) -> Result<Observation<T>, ProviderError> {
         let (id, immutable) = self.id.clone().zip(immutable).ok_or_else(|| self.incomplete())?;
         let owner = self.owner();
         let location = Location { region: self.location, zone: self.zones.into_iter().flatten().next() };
-        Ok(Some(Observation { name: self.name, location, revision: self.etag, failure: failure(state), ..Observation::new(id, immutable, owner, state == Some(&PollerStatus::Succeeded), observed) }))
+        Ok(Observation { name: self.name, location, revision: self.etag, failure: failure(state), ..Observation::new(id, immutable, owner, state == Some(&PollerStatus::Succeeded), observed) })
     }
 }
 
 impl<P> Resource<P> {
     #[must_use]
     pub fn owner(&self) -> Option<Owner> { self.tag(Owner::KEY).map(|mark| mark.to_owned().into()) }
+
+    pub fn path(&self) -> Result<&str, ProviderError> { self.id.as_deref().ok_or_else(|| self.incomplete()) }
 
     #[must_use]
     pub fn incomplete(&self) -> ProviderError { ProviderError::incomplete(PROVIDER, self.id.as_deref().or(self.name.as_deref()).unwrap_or("an Azure resource")) }
@@ -103,11 +111,9 @@ impl Rest for Subscription {
     type Endpoint = ResourceType;
     type Native = Resource<Value>;
 
-    fn rows(&self, endpoint: ResourceType) -> BoxStream<'_, Result<(String, Resource<Value>), ProviderError>> {
-        self.resources(endpoint).map_ok(|native| (native.id.clone().unwrap_or_default(), native)).boxed()
-    }
+    fn rows(&self, endpoint: ResourceType) -> BoxStream<'_, Result<Resource<Value>, ProviderError>> { self.resources(endpoint) }
 
-    fn id(&self, endpoint: ResourceType, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(self.named_url(endpoint, &Lookup::Owner(owner).name("resource"))?.path().to_owned())) }
+    fn id(&self, endpoint: ResourceType, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(self.named_url(endpoint, &Owner::name("resource", owner))?.path().to_owned())) }
 
     async fn fetch(&self, endpoint: ResourceType, id: &str) -> Result<Option<Resource<Value>>, ProviderError> {
         let url = self.url(endpoint, id)?;

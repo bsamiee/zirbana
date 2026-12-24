@@ -41,11 +41,14 @@ pub struct Request<'input> {
     pub machine: Option<&'input Observation<Machine>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum::IntoStaticStr, strum::VariantNames)]
 #[serde(rename_all = "kebab-case")]
 pub enum Change<'input> {
+    #[strum(serialize = "assigned")]
     Assign(Placement<'input>),
+    #[strum(serialize = "assigned")]
     Move { from: &'input str, to: Placement<'input> },
+    #[strum(serialize = "assigned")]
     Unassign(Placement<'input>),
 }
 
@@ -62,6 +65,8 @@ impl Address {
 impl Resource for Address {
     type Request<'input> = Request<'input>;
     type Change<'input> = Change<'input>;
+
+    const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
 
     fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
         let (Change::Assign(place) | Change::Move { to: place, .. } | Change::Unassign(place)) = change;

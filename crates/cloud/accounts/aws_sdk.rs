@@ -1,6 +1,7 @@
 use core::{error, iter};
 
 use aws_credential_types::provider::error::CredentialsError;
+use aws_runtime::retries::classifiers::THROTTLING_ERRORS;
 use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
@@ -42,7 +43,7 @@ pub fn status(code: &str) -> Option<StatusCode> {
         "MethodNotAllowed" => Some(StatusCode::METHOD_NOT_ALLOWED),
         "NotImplemented" => Some(StatusCode::NOT_IMPLEMENTED),
         "PreconditionFailed" => Some(StatusCode::PRECONDITION_FAILED),
-        _ => None,
+        code => THROTTLING_ERRORS.contains(&code).then_some(StatusCode::TOO_MANY_REQUESTS),
     }
 }
 

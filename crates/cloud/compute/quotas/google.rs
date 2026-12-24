@@ -12,14 +12,14 @@ use google_cloud_monitoring_v3::model::list_time_series_request::TimeSeriesView;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::prelude::ToPrimitive;
-use zirbana_accounts::compute_engine::zone_of;
+use zirbana_accounts::compute_engine::{region_of, zone_of};
 use zirbana_accounts::google::{Project, items};
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 
 use super::{Allowance, Quota, QuotaScope, Reservation};
 use crate::machines::Size;
 use crate::machines::google::PROVIDER;
-use crate::offers::google::{custom_machine_type, machine_type, region};
+use crate::offers::google::{custom_machine_type, machine_type};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,7 +37,7 @@ struct Demand {
 impl Allowance for Project {
     async fn quotas(&self, size: &Size, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
         let (client, account, name, zone) = (&self.client, &self.id, size.name(PROVIDER)?, zone_of(self, self.location())?);
-        let region = region(zone);
+        let region = region_of(self, self.location())?;
         let machine = machine_type(self, zone, name).await?.or_else(|| custom_machine_type(name)).ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("the zone lists no such machine type")))?;
         let everywhere = async { client.open(Projects::builder()).await?.get().set_project(account).send().await.map_err(ProviderError::sdk(PROVIDER, "read project-wide quotas")) };
         let regional = async { client.open(Regions::builder()).await?.get().set_project(account).set_region(region).send().await.map_err(ProviderError::sdk(PROVIDER, "read regional quotas")) };

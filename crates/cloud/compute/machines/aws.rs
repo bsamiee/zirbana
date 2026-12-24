@@ -22,7 +22,7 @@ use zirbana_accounts::ec2::{Kind, observation, owner_tags, tag};
 use zirbana_accounts::{Discovery, Location, Observation, Owner, Provider, ProviderError, Refusal, Replay, Scope};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, user_data};
-use crate::disks::{DiskKind, check_exclusive, gibibytes};
+use crate::disks::{DiskKind, check_exclusive};
 use crate::hardware::{Hardware, architecture};
 use crate::offers;
 
@@ -75,7 +75,7 @@ impl Kind for Machine {
         let ((kind, iops, throughput), (zone, zone_id)) = (performance(request.boot.kind), zone(account));
         let boot = EbsBlockDevice::builder()
             .encrypted(true)
-            .set_volume_size(request.boot.bytes.map(|bytes| gibibytes(PROVIDER, bytes)).transpose()?)
+            .set_volume_size(request.boot.bytes.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?)
             .volume_type(kind)
             .set_iops(iops)
             .set_throughput(throughput)

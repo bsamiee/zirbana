@@ -1,4 +1,6 @@
+use core::error::Error;
 use core::fmt;
+use core::num::NonZero;
 use core::time::Duration;
 
 use itertools::Itertools;
@@ -49,6 +51,11 @@ impl Provider {
     pub fn decode<'wire, T>(self, value: impl Deserializer<'wire, Error = serde_json::Error>) -> Result<T, ProviderError>
     where T: Deserialize<'wire> {
         serde_path_to_error::deserialize(value).map_err(ProviderError::sdk(self, "decode the resource"))
+    }
+
+    pub fn gibibytes<Count>(self, bytes: NonZero<u64>) -> Result<Count, ProviderError>
+    where Count: TryFrom<u64, Error: Into<Box<dyn Error + Send + Sync>>> {
+        bytes.get().div_ceil(1 << 30).try_into().map_err(ProviderError::sdk(self, "represent the size in GiB"))
     }
 
     pub fn unique<T>(self, resource: impl fmt::Display, found: impl IntoIterator<Item = T>) -> Result<Option<T>, ProviderError> {

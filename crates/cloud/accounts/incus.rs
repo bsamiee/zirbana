@@ -11,7 +11,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal};
-use crate::http::{self, path_of};
+use crate::http;
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Observation};
 use crate::rest::{Kind, Rest};
@@ -59,7 +59,7 @@ impl Client {
         self.api.get::<Envelope<T>>(path.iter().copied(), query).await.map(|answer| answer.metadata)
     }
 
-    pub fn rows<'client>(&'client self, path: Vec<&'client str>) -> BoxStream<'client, Result<(String, Value), ProviderError>> {
+    pub fn rows<'client>(&'client self, path: Vec<&'client str>) -> BoxStream<'client, Result<Row, ProviderError>> {
         let listed = async move { self.read::<Vec<Value>>(&path, &[("recursion", "2")]).await };
         listed.into_stream().map_ok(|rows| stream::iter(rows.into_iter().map(named))).try_flatten().boxed()
     }
@@ -82,11 +82,7 @@ impl Client {
 
     pub async fn submit(&self, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
         let request = self.api.request(method, path.iter().copied())?.headers(etag.map(|etag| (IF_MATCH, etag)).into_iter().collect());
-        let request = match body {
-            Some(body) => request.json(&body),
-            None => request,
-        };
-        let started = self.api.send(request).await.and_then(|response| match response.status {
+        let started = self.api.send(http::stating(request, body.as_ref())).await.and_then(|response| match response.status {
             StatusCode::OK => Ok(None),
             _ => response.decode::<Envelope<Background>>().map(|answer| Some(Operation::new(PROVIDER, answer.metadata.id.to_string().into()))),
         });
@@ -145,7 +141,7 @@ impl Project {
     #[must_use]
     pub const fn new(client: Client, pool: Option<String>) -> Self { Self { client, pool, location: Location { region: None, zone: None } } }
 
-    pub fn path<T: Kind<Self>>(id: &str) -> Result<Vec<&str>, ProviderError> { path_of(PROVIDER, T::ENDPOINT.names, id) }
+    pub fn path<T: Kind<Self>>(id: &str) -> Result<Vec<&str>, ProviderError> { T::ENDPOINT.at(id) }
 
     pub async fn unchanged<T: Kind<Self>, Native>(&self, found: &Observation<T>, immutable: impl FnOnce(&Native) -> Option<String>) -> Result<(Native, HeaderValue), ProviderError>
     where Native: DeserializeOwned {
@@ -172,23 +168,39 @@ impl Scope for Project {
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.client.project().to_owned())) }
 }
 
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub id: String,
+    pub native: Value,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Endpoint {
     pub names: &'static [&'static str],
     pub query: &'static [(&'static str, &'static str)],
 }
 
+impl Endpoint {
+    fn at(self, id: &str) -> Result<Vec<&str>, ProviderError> {
+        let names = id.split('/').collect::<Vec<_>>();
+        (names.len() == self.names.len()).ok_or_else(|| PROVIDER.refuse(id, "its ID names each resource that holds it, then the resource itself"))?;
+        Ok(self.names.iter().zip(names).flat_map(|(collection, name)| collection.split('/').chain([name])).collect())
+    }
+}
+
 #[async_trait]
 impl Rest for Project {
     type Endpoint = Endpoint;
-    type Native = Value;
+    type Native = Row;
 
-    fn rows(&self, endpoint: Endpoint) -> BoxStream<'_, Result<(String, Value), ProviderError>> { self.client.rows(endpoint.names.to_vec()) }
+    fn rows(&self, endpoint: Endpoint) -> BoxStream<'_, Result<Row, ProviderError>> { self.client.rows(endpoint.names.to_vec()) }
 
-    async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Value>, ProviderError> { self.client.find(&path_of(PROVIDER, endpoint.names, id)?, endpoint.query).await }
+    async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Row>, ProviderError> {
+        Ok(self.client.find(&endpoint.at(id)?, endpoint.query).await?.map(|native| Row { id: id.to_owned(), native }))
+    }
 
     async fn erase(&self, endpoint: Endpoint, id: &str, _: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.submit(Method::DELETE, &path_of(PROVIDER, endpoint.names, id)?, None, None).await
+        self.client.submit(Method::DELETE, &endpoint.at(id)?, None, None).await
     }
 
     async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
@@ -196,13 +208,13 @@ impl Rest for Project {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn named(row: Value) -> Result<(String, Value), ProviderError> { PROVIDER.decode::<Named>(&row).map(|held| (held.name, row)) }
+fn named(native: Value) -> Result<Row, ProviderError> { PROVIDER.decode::<Named>(&native).map(|held| Row { id: held.name, native }) }
 
-pub fn snapshots(holders: BoxStream<'_, Result<(String, Value), ProviderError>>) -> BoxStream<'_, Result<(String, Value), ProviderError>> {
+pub fn snapshots(holders: BoxStream<'_, Result<Row, ProviderError>>) -> BoxStream<'_, Result<Row, ProviderError>> {
     let taken = holders.map(|holder| {
-        let (id, native) = holder?;
+        let Row { id, native } = holder?;
         let held = PROVIDER.decode::<Named>(native)?.snapshots.unwrap_or_default().into_iter();
-        Ok(stream::iter(held.map(move |snapshot| named(snapshot).map(|(name, row)| (format!("{id}/{}", name.rsplit('/').next().unwrap_or_default()), row)))))
+        Ok(stream::iter(held.map(move |snapshot| named(snapshot).map(|taken| Row { id: format!("{id}/{}", taken.id.rsplit('/').next().unwrap_or_default()), ..taken }))))
     });
     taken.try_flatten().boxed()
 }

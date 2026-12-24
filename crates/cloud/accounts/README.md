@@ -65,18 +65,23 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 |  [06]   | `change`    | Compares the live resource with the change and submits it only when they differ                               |
 |  [07]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                               |
 |  [08]   | `status`    | Reports an operation as pending, awaiting a person, failed, finished or expired                               |
+|  [09]   | `survey`    | Every resource with its holder and, for each one a team declares, what the declaration changes or conflicts with |
 
 - `Recorded` holds the native identity and owner a caller stored. A change is refused when either no longer matches
 - `Observation::owner` is empty on an unmarked resource. It is `Owner::Request` for a UUID and `Owner::Other` for other text under the same key
 - `Resource::compare` states how a resource you read stands against one change. Compare each field you intend to manage before adopting it
 - `Supplier::marks` is false where the provider records no owner. An empty `Observation::revision` means that it reports no version
+- `survey` tells your project from another one, someone else and nobody by its `Records`, the objects it recorded and the requests it sent
+- `Resource::MANAGED` names the observed fields a change can write. `Surveyed::conflicts` lists the declared fields that are refused
+- `Survey::absent` lists declared IDs the account does not hold. `Survey::failures` lists failed reads beside the resources that were read
 - `Supplier::list` is the one method a resource needs. Creation, marks, changes and removal are refused until a provider supplies them
 - Implement `Kind` for a type to supply it from every account of a provider. It states the calls and fields that differ
 - `ec2::Kind` covers AWS accounts and `compute_engine::Kind` Google Cloud projects
 - `rest::Kind<Account>` covers DigitalOcean, Azure, Hostinger, Incus and any account that implements `rest::Rest`
 - `rest::Kind::delete` erases the object at `ENDPOINT`. Implement `Supplier` directly for a resource that is a part of another object
 - `aws::Account::writer` builds an EC2 client that repeats a throttled write and no other. Send every change that is not idempotent through it
-- `Subscription` accepts a name in place of an ID within its resource group, and `Project` accepts the path of a Compute Engine resource
+- `Subscription` accepts a name in place of an ID within its resource group
+- `Project` accepts the path of a Compute Engine resource, and its zone selects the region it names
 - Marks are stored as the tag, label or key `owning-request`. A team's own `owner` tag stays as it is
 
 ## [04]-[OUTCOMES]

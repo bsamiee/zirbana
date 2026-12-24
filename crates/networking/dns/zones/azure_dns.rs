@@ -92,8 +92,8 @@ impl Kind<Subscription> for Zone {
         Ok(account.find(Lookup::Id(domain)).await?.filter(|found| found.is_owned_by(owner)))
     }
 
-    async fn observe(_: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
-        let (id, properties) = (id.to_ascii_lowercase(), native.decode::<ZoneProperties>()?);
+    async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
+        let (id, properties) = (native.path()?.to_ascii_lowercase(), native.decode::<ZoneProperties>()?);
         let visibility = match properties.zone_type.as_deref() {
             Some("Public") => Some(Visibility::Public),
             Some("Private") => Some(Visibility::Private),
@@ -101,14 +101,14 @@ impl Kind<Subscription> for Zone {
         };
         let name = native.name.as_deref().ok_or_else(|| native.incomplete())?;
         let zone = Self { visibility, ..Self::new(name, Some(PROVIDER), &properties.name_servers) };
-        Ok(Some(Observation { revision: native.etag.clone(), ..Observation::new(&id, &id, native.owner(), true, zone) }))
+        Ok(Observation { revision: native.etag.clone(), ..Observation::new(&id, &id, native.owner(), true, zone) })
     }
 
     async fn create(account: &Subscription, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
         if let Some(made) = made(account, domain, owner).await? {
             return Ok(made);
         }
-        account.put::<Self>(domain, owner, json!({ "location": "global", "tags": { (Owner::KEY): owner }, "properties": { "zoneType": "Public" } })).await
+        account.put::<Self>(domain, owner, json!({ "location": "global", "properties": { "zoneType": "Public" } })).await
     }
 
     async fn delete(account: &Subscription, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {

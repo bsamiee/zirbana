@@ -7,7 +7,7 @@ use futures::{StreamExt, TryStreamExt};
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, items, write_error};
 use zirbana_accounts::ec2::{Kind, observation, owner_tags};
-use zirbana_accounts::{Discovery, Lookup, Observation, ProviderError, Refusal};
+use zirbana_accounts::{Discovery, Observation, Owner, ProviderError, Refusal};
 
 use super::Image;
 use crate::disks::bytes;
@@ -31,7 +31,7 @@ impl Kind for Image {
         let id = &machine.identity.id;
         (machine.observed.power == PowerState::Stopped).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("an image is captured from a stopped instance")))?;
         let tags = [ResourceType::Image, ResourceType::Snapshot].map(|kind| owner_tags(kind, owner)).to_vec();
-        let call = account.writer(&machine.location).create_image().instance_id(id).name(Lookup::Owner(owner).name("image")).no_reboot(true).set_tag_specifications(Some(tags));
+        let call = account.writer(&machine.location).create_image().instance_id(id).name(Owner::name("image", owner)).no_reboot(true).set_tag_specifications(Some(tags));
         call.send().await.map(|created| created.image_id).map_err(write_error("capture the EC2 image"))
     }
 

@@ -9,11 +9,11 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::{Method, Url};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::incus::{Endpoint, Project, snapshots};
+use zirbana_accounts::incus::{Endpoint, Project, Row, snapshots};
 use zirbana_accounts::rest::{Kind, Rest};
-use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot};
 use crate::machines::Machine;
@@ -60,9 +60,9 @@ impl Volume {
 impl Kind<Project> for Disk {
     const ENDPOINT: Endpoint = Endpoint { names: &["storage-pools", "volumes/custom"], query: &[] };
 
-    fn id(project: &Project, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(project.pool.as_ref().map(|pool| format!("{pool}/{}", Lookup::Owner(owner).name("volume")))) }
+    fn id(project: &Project, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(project.pool.as_ref().map(|pool| format!("{pool}/{}", Owner::name("volume", owner)))) }
 
-    fn rows(project: &Project) -> BoxStream<'_, Result<(String, Value), ProviderError>> {
+    fn rows(project: &Project) -> BoxStream<'_, Result<Row, ProviderError>> {
         let pools = async move {
             match &project.pool {
                 Some(pool) => Ok(vec![pool.clone()]),
@@ -72,19 +72,19 @@ impl Kind<Project> for Disk {
         let volumes = async move |pool: String| {
             let pool = pool.rsplit('/').next().unwrap_or_default();
             let rows = project.client.rows(vec!["storage-pools", pool, "volumes", "custom"]).map_err(ProviderError::unread(format!("storage pool {pool}")));
-            let volumes = rows.try_filter(|(name, _)| ready(!name.contains('/'))).map_ok(|(name, native)| (format!("{pool}/{name}"), native));
+            let volumes = rows.try_filter(|row| ready(!row.id.contains('/'))).map_ok(|row| Row { id: format!("{pool}/{}", row.id), ..row });
             Ok(stream::iter(volumes.collect::<Vec<_>>().await))
         };
         pools.into_stream().map_ok(|pools| stream::iter(pools.into_iter().map(Ok))).try_flatten().and_then(volumes).try_flatten().boxed()
     }
 
-    async fn observe(project: &Project, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(project: &Project, Row { id, native }: Row) -> Result<Observation<Self>, ProviderError> {
         let native = PROVIDER.decode::<Volume>(native)?;
         let attached = join_all(native.used_by.iter().flatten().map(async |user| attachments(project, user, &id).await)).await.into_iter().flatten_ok().collect::<Result<_, _>>()?;
         let (bytes, immutable) = (native.bytes()?, native.immutable(&id));
         let observed = Self { bytes, kind: Some(DiskKind { name: native.content_type, iops: None, throughput: None }), attached };
         let name = id.split_once('/').map(|(_, name)| name.to_owned());
-        Ok(Some(Observation { name, location: member(&native.location), ..Observation::new(id, immutable, marked(native.config.as_ref()), true, observed) }))
+        Ok(Observation { name, location: member(&native.location), ..Observation::new(id, immutable, marked(native.config.as_ref()), true, observed) })
     }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -101,7 +101,7 @@ impl Kind<Project> for Disk {
             }
         };
         let config = json!({ (mark_key()): owner, "size": format!("{}B", request.bytes) });
-        let body = json!({ "name": Lookup::Owner(owner).name("volume"), "type": "custom", "content_type": content, "source": source, "config": config });
+        let body = json!({ "name": Owner::name("volume", owner), "type": "custom", "content_type": content, "source": source, "config": config });
         project.post::<Self>(id, body).await
     }
 
@@ -187,17 +187,17 @@ impl Kind<Project> for Snapshot {
     const ENDPOINT: Endpoint = Endpoint { names: &["storage-pools", "volumes/custom", "snapshots"], query: &[] };
     const MARKS: bool = false;
 
-    fn rows(project: &Project) -> BoxStream<'_, Result<(String, Value), ProviderError>> { snapshots(Disk::rows(project)) }
+    fn rows(project: &Project) -> BoxStream<'_, Result<Row, ProviderError>> { snapshots(Disk::rows(project)) }
 
-    async fn observe(_: &Project, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Project, Row { id, native }: Row) -> Result<Observation<Self>, ProviderError> {
         let taken = PROVIDER.decode::<Volume>(native)?;
         let (source, name) = id.rsplit_once('/').unwrap_or_default();
         let observed = Self { bytes: taken.bytes()?, source: Some(source.to_owned()), created_at: Some(taken.created_at) };
-        Ok(Some(Observation { name: Some(name.to_owned()), ..Observation::new(&id, taken.immutable(&id), Owner::named("volume", name), true, observed) }))
+        Ok(Observation { name: Some(name.to_owned()), ..Observation::new(&id, taken.immutable(&id), Owner::named("volume", name), true, observed) })
     }
 
     async fn create(project: &Project, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let name = Lookup::Owner(owner).name("volume");
+        let name = Owner::name("volume", owner);
         project.post::<Self>(format!("{}/{name}", disk.identity.id), json!({ "name": name })).await
     }
 }
