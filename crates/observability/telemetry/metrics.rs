@@ -115,29 +115,22 @@ pub fn points<'metric>(metric: &'metric Metric) -> Vec<Point<'metric>> {
                 .collect()
         };
     }
+    let reading = |suffix: &str, unit, instrument, quantile, value| Reading {
+        name: if suffix.is_empty() { Cow::Borrowed(&*metric.name) } else { Cow::Owned(format!("{}{suffix}", metric.name)) },
+        unit,
+        instrument,
+        quantile,
+        value,
+    };
     let single = |instrument, point: &NumberDataPoint| {
         let value = point.value.map(|value| match value {
             Value::AsDouble(value) => value,
             Value::AsInt(value) => value as f64,
         });
-        [Reading { name: metric.name.as_str().into(), unit: &metric.unit, instrument, quantile: None, value }]
+        [reading("", &metric.unit, instrument, None, value)]
     };
-    let population = |instrument, count: u64, sum| {
-        [("count", "", Some(count as f64)), ("sum", &metric.unit, sum)].map(|(suffix, unit, value)| Reading {
-            name: format!("{}_{suffix}", metric.name).into(),
-            unit,
-            instrument,
-            quantile: None,
-            value,
-        })
-    };
-    let quantiles = |point: &SummaryDataPoint| {
-        point
-            .quantile_values
-            .iter()
-            .map(|held| Reading { name: metric.name.as_str().into(), unit: &metric.unit, instrument: Instrument::Gauge, quantile: Some(held.quantile), value: Some(held.value) })
-            .collect::<Vec<_>>()
-    };
+    let population = |instrument, count: u64, sum| [reading("_count", "", instrument, None, Some(count as f64)), reading("_sum", &metric.unit, instrument, None, sum)];
+    let quantiles = |point: &SummaryDataPoint| point.quantile_values.iter().map(|held| reading("", &metric.unit, Instrument::Gauge, Some(held.quantile), Some(held.value))).collect::<Vec<_>>();
     match &metric.data {
         None => Vec::new(),
         Some(Data::Gauge(gauge)) => read!(gauge, point => &point.exemplars, single(Instrument::Gauge, point)),

@@ -18,6 +18,6 @@ pub mod storage;
 pub use export::OtlpExporter;
 #[cfg(feature = "receive")]
 pub use receive::OtlpReceiver;
-pub use signals::{Batch, Signal};
+pub use signals::{Batch, Protocol, Signal};
 #[cfg(feature = "storage")]
 pub use storage::TelemetryStore;

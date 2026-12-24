@@ -143,9 +143,7 @@ impl ServiceLevelObjective {
             .into_iter()
             .filter_map(|result| u32::try_from(self.interval.index(result.started) - origin).ok().filter(|index| *index < intervals).map(|index| (index, result)))
             .collect::<Vec<_>>();
-        results.sort_unstable_by(|(left_index, left), (right_index, right)| {
-            (left_index, left.failure.is_none(), left.started, left.failure.as_deref()).cmp(&(right_index, right.failure.is_none(), right.started, right.failure.as_deref()))
-        });
+        results.sort_by_key(|(index, result)| (*index, result.failure.is_none(), result.started));
         results.dedup_by_key(|(index, _)| *index);
         let measure = |range: Range<u32>| {
             let edge = |bound| results.partition_point(|(index, _)| *index < bound);

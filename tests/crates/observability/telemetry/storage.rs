@@ -70,7 +70,7 @@ async fn read_only_history_observes_commits_and_leaves_an_absent_database_absent
     assert_matches!(reader.record(&Batch::Metrics(changed), at, None, &[]).await, Err(StoreError::ReadOnly));
 
     let committed_page = reader.batches(&query, at).await?;
-    assert_matches!(committed_page.records.as_slice(), [record] if Some(record.sequence) == retained.sequence && record.received == at && matches!(&record.batch, Batch::Metrics(batch) if *batch == request));
+    assert_matches!(committed_page.records.as_slice(), [record] if Some(record.sequence) == retained && record.received == at && matches!(&record.batch, Batch::Metrics(batch) if *batch == request));
     Ok(())
 }
 
@@ -89,16 +89,16 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
     let at = Timestamp::from_second;
     let original = history.record(&Batch::Metrics(first.clone()), at(30)?, identity, &[]).await?;
     let replay = history.record(&Batch::Metrics(first), at(31)?, identity, &[]).await?;
-    assert_matches!((original.sequence, original.evicted, replay.sequence, replay.evicted), (Some(_), 0, None, 0));
+    assert_matches!((original, replay), (Some(_), None));
 
     let mail = history.record(&Batch::Metrics(unrelated), at(32)?, None, &[]).await?;
     let current = history.record(&Batch::Metrics(changed.clone()), at(33)?, identity, &[]).await?;
-    assert_eq!((mail.evicted, current.evicted), (0, 0));
-    assert!(current.sequence > mail.sequence && mail.sequence > original.sequence);
+    assert!(current > mail && mail > original);
     let arrival = at(34)?;
     let shipped = history.record(&Batch::Metrics(newer.clone()), arrival, None, &[]).await?;
-    assert_eq!(shipped.evicted, 0);
-    assert_eq!(history.retain(Signal::Metrics, Duration::from_secs(1), arrival).await?, 1);
+    history.retain(Signal::Metrics, Duration::from_secs(1), arrival).await?;
+    let kept = history.batches(&Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, arrival).await?;
+    assert_eq!(kept.records.iter().map(|record| Some(record.sequence)).collect::<Vec<_>>(), [shipped, current]);
     history.retain(Signal::Metrics, Duration::from_secs(60), arrival).await?;
     drop(history);
 
@@ -106,25 +106,24 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
     let time = at(20)?;
     let filter = Query { signal: Some(Signal::Metrics), since: Some(time), until: Some(time), limit: Some(NonZero::<u32>::MIN), ..Query::default() };
     let first_page = reopened.batches(&filter, arrival).await?;
-    assert_eq!((first_page.since, first_page.until, first_page.before), (time, time, shipped.sequence));
+    assert_eq!((first_page.since, first_page.until, first_page.before), (time, time, shipped));
     assert_matches!(first_page.records.as_slice(), [record] if record.received == arrival && matches!(&record.batch, Batch::Metrics(metrics) if *metrics == newer));
     let filter = Query { before: first_page.before, ..filter };
     let earlier = reopened.batches(&filter, arrival).await?;
     assert_matches!(reopened.latencies(&filter, arrival).await, Err(StoreError::Query(_)));
     let remaining = gauge("cart", [(20_000_000_000, 13)]);
     assert_eq!(earlier.before, None);
-    assert_matches!(earlier.records.as_slice(), [record] if Some(record.sequence) == current.sequence && matches!(&record.batch, Batch::Metrics(metrics) if *metrics == remaining));
+    assert_matches!(earlier.records.as_slice(), [record] if Some(record.sequence) == current && matches!(&record.batch, Batch::Metrics(metrics) if *metrics == remaining));
 
     let selected = Query { before: None, service: Some("cart".to_owned()), ..filter.clone() };
     let cart_page = reopened.batches(&selected, arrival).await?;
-    assert_matches!(cart_page.records.as_slice(), [record] if Some(record.sequence) == current.sequence);
+    assert_matches!(cart_page.records.as_slice(), [record] if Some(record.sequence) == current);
 
     let later = at(95)?;
     let refreshed = reopened.record(&Batch::Metrics(changed), later, None, &[]).await?;
-    assert_eq!(refreshed.evicted, 2);
-    assert!(refreshed.sequence > shipped.sequence);
+    assert!(refreshed > shipped);
     let refreshed_page = reopened.batches(&selected, later).await?;
-    assert_matches!(refreshed_page.records.as_slice(), [record] if Some(record.sequence) == refreshed.sequence && record.received == later);
+    assert_matches!(refreshed_page.records.as_slice(), [record] if Some(record.sequence) == refreshed && record.received == later);
     Ok(())
 }
 
@@ -159,10 +158,10 @@ async fn history_correlates_a_spanning_trace_with_only_its_logs_in_the_measureme
 
     let query = Query { since: Some(at(20)?), until: Some(at(22)?), service: Some("cart".to_owned()), trace: Some(hex::encode(trace_id)), ..Query::default() };
     let as_of_logs = history.batches(&query, at(23)?).await?;
-    assert_matches!(as_of_logs.records.as_slice(), [record] if Some(record.sequence) == recorded_logs.sequence && matches!(&record.batch, Batch::Logs(matched_logs) if *matched_logs == selected_logs));
+    assert_matches!(as_of_logs.records.as_slice(), [record] if Some(record.sequence) == recorded_logs && matches!(&record.batch, Batch::Logs(matched_logs) if *matched_logs == selected_logs));
     let later = history.batches(&query, at(24)?).await?;
     assert_matches!(later.records.as_slice(), [trace_record, log_record]
-        if (Some(trace_record.sequence), Some(log_record.sequence)) == (recorded_trace.sequence, recorded_logs.sequence)
+        if (Some(trace_record.sequence), Some(log_record.sequence)) == (recorded_trace, recorded_logs)
         && matches!((&trace_record.batch, &log_record.batch), (Batch::Traces(matched_trace), Batch::Logs(matched_logs)) if (matched_trace, matched_logs) == (&selected_trace, &selected_logs)));
     Ok(())
 }

@@ -14,19 +14,30 @@ use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::SCHEMA_URL;
 use prost::Message;
 use serde::{Deserialize, Serialize};
+#[cfg(any(feature = "export", feature = "receive"))]
+use strum::VariantArray;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 macro_rules! signals {
-    ($($module:ident: $signal:ident($request:ident) $groups:ident: $group:ident, $scopes:ident: $scope:ident, $records:ident: $record:ident),+ $(,)?) => {
+    ($($module:ident: $signal:ident($request:ident, $service:literal) $groups:ident: $group:ident, $scopes:ident: $scope:ident, $records:ident: $record:ident),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::IntoStaticStr, strum::Display, strum::EnumString, strum::VariantArray)]
         #[serde(rename_all = "snake_case")]
         #[strum(serialize_all = "snake_case")]
         pub enum Signal { $($signal),+ }
 
+        #[cfg(any(feature = "export", feature = "receive"))]
+        impl Signal {
+            pub(crate) const fn grpc_path(self) -> &'static str { match self { $(Self::$signal => concat!("/opentelemetry.proto.collector.", stringify!($module), ".v1.", $service, "/Export")),+ } }
+        }
+
         #[derive(Debug, Clone, Serialize)]
         #[serde(tag = "signal", content = "data", rename_all = "snake_case")]
         pub enum Batch { $($signal($module::v1::$request)),+ }
+
+        $(impl From<$module::v1::$request> for Batch {
+            fn from(request: $module::v1::$request) -> Self { Self::$signal(request) }
+        })+
 
         impl Batch {
             #[must_use]
@@ -87,26 +98,50 @@ macro_rules! signals {
 }
 
 signals!(
-    metrics: Metrics(ExportMetricsServiceRequest) resource_metrics: ResourceMetrics, scope_metrics: ScopeMetrics, metrics: Metric,
-    logs: Logs(ExportLogsServiceRequest) resource_logs: ResourceLogs, scope_logs: ScopeLogs, log_records: LogRecord,
-    trace: Traces(ExportTraceServiceRequest) resource_spans: ResourceSpans, scope_spans: ScopeSpans, spans: Span,
+    metrics: Metrics(ExportMetricsServiceRequest, "MetricsService") resource_metrics: ResourceMetrics, scope_metrics: ScopeMetrics, metrics: Metric,
+    logs: Logs(ExportLogsServiceRequest, "LogsService") resource_logs: ResourceLogs, scope_logs: ScopeLogs, log_records: LogRecord,
+    trace: Traces(ExportTraceServiceRequest, "TraceService") resource_spans: ResourceSpans, scope_spans: ScopeSpans, spans: Span,
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
-#[strum(ascii_case_insensitive, const_into_str)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
-    #[strum(serialize = "application/x-protobuf")]
     Protobuf,
-    #[strum(serialize = "application/json")]
     Json,
 }
 
-impl Encoding {
-    #[must_use]
-    pub fn from_content_type(value: &str) -> Option<Self> { value.split(';').next()?.trim().parse().ok() }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum::Display, strum::EnumString, strum::VariantArray)]
+#[strum(ascii_case_insensitive)]
+pub enum Protocol {
+    #[strum(serialize = "grpc")]
+    Grpc,
+    #[default]
+    #[strum(serialize = "http/protobuf")]
+    HttpProtobuf,
+    #[strum(serialize = "http/json")]
+    HttpJson,
+}
 
-    #[must_use]
-    pub const fn content_type(self) -> &'static str { self.into_str() }
+#[cfg(any(feature = "export", feature = "receive"))]
+impl Protocol {
+    pub(crate) const fn content_type(self) -> &'static str {
+        match self {
+            Self::Grpc => "application/grpc",
+            Self::HttpProtobuf => "application/x-protobuf",
+            Self::HttpJson => "application/json",
+        }
+    }
+
+    pub(crate) const fn encoding(self) -> Encoding {
+        match self {
+            Self::Grpc | Self::HttpProtobuf => Encoding::Protobuf,
+            Self::HttpJson => Encoding::Json,
+        }
+    }
+
+    pub(crate) fn from_content_type(value: &str) -> Option<Self> {
+        let media = value.split([';', '+']).next()?.trim();
+        Self::VARIANTS.iter().copied().find(|protocol| media.eq_ignore_ascii_case(protocol.content_type()))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -123,7 +158,7 @@ macro_rules! metric_points {
     };
 }
 
-#[cfg(feature = "storage")]
+#[cfg(any(feature = "prometheus", feature = "storage"))]
 pub(crate) use metric_points;
 
 impl Batch {

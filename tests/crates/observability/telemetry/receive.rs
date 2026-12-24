@@ -34,7 +34,7 @@ const PROMETHEUS: &str = "text/plain; version=0.0.4; charset=utf-8";
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evictions() -> Result<(), Box<dyn Error>> {
+async fn receiver_scrape_distinguishes_accepted_points_from_refused_batches() -> Result<(), Box<dyn Error>> {
     let directory = TempDir::new()?;
     let history = TelemetryStore::open(&directory.path().join("events.sqlite")).await?;
     history.retain(Signal::Metrics, Duration::ZERO, Timestamp::now()).await?;
@@ -87,7 +87,6 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
             counters,
             BTreeMap::from([
                 (r#"otlp_receiver_accepted_records_total{signal="metrics"}"#, "6"),
-                ("otlp_receiver_evicted_batches_total", "2"),
                 (r#"otlp_receiver_refused_batches_total{signal="metrics"}"#, "1"),
             ])
         );
@@ -103,12 +102,11 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
         assert_eq!(group.resource.as_ref(), Some(&resource));
         let mut metrics = scope.metrics.iter().collect::<Vec<_>>();
         metrics.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-        let [accepted, evicted, duration, declined] = metrics.as_slice() else {
-            return Err(io::Error::other(format!("expected four receiver metrics, found {metrics:?}")).into());
+        let [accepted, duration, declined] = metrics.as_slice() else {
+            return Err(io::Error::other(format!("expected three receiver metrics, found {metrics:?}")).into());
         };
         for (metric, name, labels, value) in [
             (*accepted, "otlp_receiver_accepted_records", vec![attribute("signal", "metrics")], 6),
-            (*evicted, "otlp_receiver_evicted_batches", vec![], 2),
             (*declined, "otlp_receiver_refused_batches", vec![attribute("signal", "metrics")], 1),
         ] {
             assert_eq!(metric.name, name);

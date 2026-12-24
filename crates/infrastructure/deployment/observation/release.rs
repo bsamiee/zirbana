@@ -22,7 +22,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 use zirbana_telemetry::signals::{resource_logs, resource_spans, unix_nanos};
-use zirbana_telemetry::storage::{Export, WriteResult};
+use zirbana_telemetry::storage::Export;
 use zirbana_telemetry::{Batch, Signal, TelemetryStore};
 
 use super::Failure;
@@ -49,8 +49,7 @@ pub struct Deployment {
 #[derive(Debug, Serialize)]
 pub struct StoredSignal {
     pub signal: Signal,
-    #[serde(flatten)]
-    pub stored: WriteResult,
+    pub sequence: Option<i64>,
 }
 
 impl fmt::Display for Import<'_> {
@@ -58,11 +57,11 @@ impl fmt::Display for Import<'_> {
         writeln!(out, "{} · {} releases", self.environment, self.releases.len())?;
         self.releases.iter().try_for_each(|release| {
             writeln!(out, "  {} · {}", release.revision.at, release.revision.id)?;
-            release.signals.iter().try_for_each(|StoredSignal { signal, stored: WriteResult { sequence, evicted } }| {
+            release.signals.iter().try_for_each(|StoredSignal { signal, sequence }| {
                 write!(out, "    {signal} · ")?;
                 match sequence {
-                    Some(sequence) => writeln!(out, "stored as {sequence} · {evicted} expired"),
-                    None => writeln!(out, "already stored · {evicted} expired"),
+                    Some(sequence) => writeln!(out, "stored as {sequence}"),
+                    None => writeln!(out, "already stored"),
                 }
             })
         })?;
@@ -83,8 +82,8 @@ pub async fn import<'document>(store: &TelemetryStore, destination: Option<&str>
     let at = Timestamp::now();
     let releases = stream::iter(state.journal().releases().sorted_unstable_by_key(|(revision, _)| (revision.at, revision.id))).then(async |(revision, operations)| {
         let signals = stream::iter(signals(&document.backend, environment, revision, operations)).then(async |batch| {
-            let stored = store.record(&batch, at, Some(revision.id), destination.as_slice()).await?;
-            Ok::<_, Failure>(StoredSignal { signal: batch.signal(), stored })
+            let sequence = store.record(&batch, at, Some(revision.id), destination.as_slice()).await?;
+            Ok::<_, Failure>(StoredSignal { signal: batch.signal(), sequence })
         });
         Ok::<_, Failure>(Deployment { revision, signals: signals.try_collect().await? })
     });

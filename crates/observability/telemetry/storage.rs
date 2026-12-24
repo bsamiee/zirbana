@@ -48,12 +48,6 @@ pub struct TelemetryStore {
     database: Database,
 }
 
-#[derive(Debug, Default, Serialize)]
-pub struct WriteResult {
-    pub sequence: Option<i64>,
-    pub evicted: u64,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Query {
     pub signal: Option<Signal>,
@@ -170,13 +164,13 @@ impl TelemetryStore {
 impl TelemetryStore {
     pub async fn retention(&self) -> Result<BTreeMap<String, Duration>, StoreError> { self.database.retention().await }
 
-    pub async fn retain(&self, signal: Signal, age: Duration, now: Timestamp) -> Result<u64, StoreError> {
+    pub async fn retain(&self, signal: Signal, age: Duration, now: Timestamp) -> Result<(), StoreError> {
         self.database.retain(signal.into(), age).await?;
         evict(&mut *self.database.writer()?.acquire().await?, now).await
     }
 }
 
-async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> Result<u64, StoreError> {
+async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> Result<(), StoreError> {
     let expired = sqlx::query(
         "
         DELETE FROM telemetry_batch WHERE sequence IN (
@@ -192,16 +186,16 @@ async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> Result<u64,
     );
     let evicted = expired.bind(UnixNanos::from(now)).execute(&mut *connection).await?.rows_affected();
     sqlx::query("INSERT INTO telemetry_text (telemetry_text, rank) SELECT 'merge', 64 * ?1 WHERE ?1 > 0").bind(i64::try_from(evicted).unwrap_or(i64::MAX)).execute(connection).await?;
-    Ok(evicted)
+    Ok(())
 }
 
 // --- [WRITES]
 
 impl TelemetryStore {
-    pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>, destinations: &[&str]) -> Result<WriteResult, StoreError> {
+    pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>, destinations: &[&str]) -> Result<Option<i64>, StoreError> {
         let writer = self.database.writer()?;
         if batch.is_empty() {
-            return Ok(WriteResult::default());
+            return Ok(None);
         }
         let encoded = |source: serde_json::Error| sqlx::Error::Encode(source.into());
         let (plain, rows) = (batch.encode(Encoding::Protobuf).map_err(encoded)?, serde_json::to_string(&Rows::new(batch, received)).map_err(encoded)?);
@@ -209,7 +203,7 @@ impl TelemetryStore {
         ZlibEncoder::new(plain.as_slice(), Compression::default()).read_to_end(&mut payload).map_err(sqlx::Error::Io)?;
         let (signal, identity) = (Text(batch.signal()), identity.map(Text));
         let mut transaction = writer.begin().await?;
-        let evicted = evict(&mut transaction, received).await?;
+        evict(&mut transaction, received).await?;
         sqlx::query("DELETE FROM telemetry_batch WHERE (signal, identity) = (?, ?) AND payload <> ?").bind(signal).bind(identity).bind(&payload).execute(&mut *transaction).await?;
         let sequence = sqlx::query_scalar::<_, i64>(
             "
@@ -242,7 +236,7 @@ impl TelemetryStore {
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
-        Ok(WriteResult { sequence, evicted })
+        Ok(sequence)
     }
 }
 
