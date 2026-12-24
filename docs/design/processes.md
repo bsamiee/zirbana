@@ -6,18 +6,19 @@ Use the [definition model](../../crates/definition/project/README.md), [Docker p
 
 ## [01]-[DECLARATIONS]
 
-| [INDEX] | [FIELD]    | [DEFAULT]              | [EFFECT]                                 |
-| :-----: | :--------- | :--------------------- | :--------------------------------------- |
-|  [01]   | `command`  | Image or source entry  | Argument vector with executable and args |
-|  [02]   | `port`     | Source default or none | Listener exposed as `PORT`, if present   |
-|  [03]   | `ready`    | Process starts         | HTTP, TCP or command readiness           |
-|  [04]   | `restart`  | Always                 | Restart policy and applicable attempts   |
-|  [05]   | `stop`     | Runtime stop defaults  | Drain and signal budgets                 |
-|  [06]   | `replicas` | One                    | Fixed count or autoscaling configuration |
-|  [07]   | Limits     | Unspecified            | CPU, memory and accelerator requirements |
-|  [08]   | `volumes`  | None                   | Named mounts with explicit access        |
+| [INDEX] | [APP_PROCESS_FIELD]      | [DEFAULT]              | [EFFECT]                                        |
+| :-----: | :----------------------- | :--------------------- | :---------------------------------------------- |
+|  [01]   | `entry`                  | Image or source entry  | Executable and arguments                        |
+|  [02]   | `port`                   | Source default or none | Listener exposed as `PORT`, if present          |
+|  [03]   | `keep.ready`             | Process starts         | HTTP, TCP or command readiness                  |
+|  [04]   | `keep.stop.signal`       | Image signal or `TERM` | First signal during shutdown                    |
+|  [05]   | `keep.stop.within`       | Ten seconds            | Time to exit before forced termination          |
+|  [06]   | `once`                   | `false`                | `true` runs at release, `seed` names a database |
+|  [07]   | `memory`, `cpus`, `gpus` | Unspecified            | Memory, processor and accelerator requests      |
 
-Containers use an existing image under the process lifecycle. Daemons specify program, path, supervisor scope, start and restart policies. Tasks specify a command and trigger: release, database creation or schedule. Record output and exit status with workload identity.
+Run a queue handler as an app process. Give it an entry and receiver access. A worker that serves no HTTP traffic needs no route. A daemon's `command` runs under the host supervisor with its own start and restart policies. Named environments reserve `outbox-relay` for PostgreSQL delivery. App code talks to the service a daemon exposes through its native protocol.
+
+Remaining work covers replica counts, scheduled app tasks, process volume mounts and separate traffic drain budgets. Record output and exit status with the workload identity.
 
 ## [02]-[COMPUTE]
 

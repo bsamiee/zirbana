@@ -6,7 +6,9 @@ See [CLI usage](../../cli/README.md) and the [TypeScript fixture API](../../sdks
 
 ## [01]-[LOCAL_ENVIRONMENT]
 
-`zirbana up [app]` starts a session for the selected apps and their dependencies. `environment('local', …)` supplies local settings, placements and suppliers. Default services use pinned local implementations. The target local environment can select a hosted service explicitly. Mail, SMS, push and payment effects use captures or vendor test accounts. Captures provide receipt inspection and redelivery without contacting customers.
+`zirbana up [app]` starts a session for the selected apps and their dependencies. The backend's `local` option supplies instances, containers, daemons, Docker settings and PostgreSQL defaults. The engine reserves the name `local`. Omit this option to use the pinned local services.
+
+Future [local development work](../ROADMAP.md) adds hosted services and captures for mail, SMS, push and payment effects. Captures let developers inspect receipts and redeliver events without contacting customers.
 
 | [INDEX] | [OPERATION] | [LIFETIME]                                          |
 | :-----: | :---------- | :-------------------------------------------------- |

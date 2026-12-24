@@ -17,9 +17,9 @@ Write `backend.ts` in your project directory. Its default export is the backend.
 ```ts
 import { app, backend, node, postgres } from 'zirbana';
 
-export default backend('studio', {
-    apps: [app('portfolio', node('./apps/portfolio'), { needs: { db: postgres() } })],
-});
+const site = app('portfolio', node('./apps/portfolio'), { resources: { db: postgres() } });
+
+export default backend('studio', site);
 ```
 
 ```sh

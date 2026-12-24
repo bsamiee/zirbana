@@ -10,19 +10,20 @@ In `backend.ts`, the [guestbook](examples/guestbook/backend.ts) requests Postgre
 import { app, backend, node, postgres } from 'zirbana';
 
 const api = app('api', node('./api'), {
-    needs: { db: postgres({ structure: './sql', extensions: ['pg_trgm'] }) },
+    resources: { db: postgres({ structure: './sql', extensions: ['pg_trgm'] }) },
     processes: { web: { entry: ['node', 'server.ts'], port: 8080 } },
 });
 
-export default backend('guestbook', { apps: [api] });
+export default backend('guestbook', api);
 ```
 
 `./api` is an ordinary Node project with no Dockerfile. Its database gets its own roles, the tables in `api/sql`, and direct and pooled URLs. The app imports its typed connections from a generated file.
 
 ```ts
-import { resources } from './zirbana/resources.ts';
+import postgres from 'postgres';
+import { getDb } from './zirbana/resources.ts';
 
-const { db } = resources();
+const sql = postgres(getDb().poolUrl);
 ```
 
 ## [02]-[RUN]

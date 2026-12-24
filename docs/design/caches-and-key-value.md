@@ -1,6 +1,6 @@
 # [CACHES_AND_KEY_VALUE]
 
-`cache()` holds disposable values under an eviction policy. `keyValue()` keeps values under a declared persistence and failover policy. Both use the Redis protocol.
+`cache()` requests disposable storage with an eviction policy. `kv()` requests durable storage. Both use the Redis protocol.
 
 [Valkey package](../../crates/databases/valkey/README.md) operations administer ACLs and read statistics. Deployment runs self-hosted Valkey or Redis with distinct cache and key-value settings. Hosted suppliers, replication and live moves follow the target contract below.
 
@@ -8,7 +8,7 @@
 
 Omitting a service gives each request its own server. An explicit service can share one server among requests of the same kind. A cache and a durable request use separate servers because eviction and persistence apply server-wide. Plans show shared memory limits, latency and failure domains within each namespace arrangement.
 
-Apps read `<KEY>_URL` and `<KEY>_PREFIX`. The URL supplies a reachable Redis endpoint and the authentication and TLS settings the client needs. Keys and channels begin with the supplied prefix and delimiter. Shared services give each request a user scoped to its commands, keys and channels. Suppliers offering one unrestricted credential per server need dedicated instances for independent requests. Expiring tokens require compatible client refresh or a declared gateway. [Valkey ACLs](https://valkey.io/topics/acl/)
+Apps read `ZIRBANA_<KEY>_URL` and `ZIRBANA_<KEY>_PREFIX`. Open a native client with the URL and prepend the entire supplied prefix to each key and channel. A shared server assigns each app a user scoped to its commands, keys and channels. A supplier with one unrestricted credential per server needs separate instances for independent requests. Expiring tokens require client refresh or a gateway. [Valkey ACLs](https://valkey.io/topics/acl/)
 
 ## [02]-[SUPPLIERS_AND_LIMITS]
 

@@ -10,12 +10,13 @@ Python 3.15 or later runs the definition. Services run in Docker containers, on 
 
 ## [01]-[DECLARE]
 
-Write `backend.py` in your project directory. One module-level value is the backend.
+Write `backend.py` in your project directory. Export the backend as `project`.
 
 ```python
 from zirbana import app, backend, node, postgres
 
-studio = backend("studio", apps=[app("portfolio", node("./apps/portfolio"), needs={"db": postgres()})])
+site = app("portfolio", node("./apps/portfolio"), resources={"db": postgres()})
+project = backend("studio", site)
 ```
 
 ```sh

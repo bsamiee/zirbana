@@ -2,7 +2,7 @@
 
 `bucket({ public, expire, lock })` supplies an S3 endpoint, bucket name, region, addressing style and scoped app credentials. A deployable store includes an object interface, independent control of its bucket and an explicit retention policy.
 
-Current object storage operations include S3 reads, transfers, bucket operations and SeaweedFS tenancy. Portable provisioning, public routes, immutable keys and live moves follow the target contract below. [Object storage package](../../crates/storage/object-storage/README.md)
+Read the generated bucket connection in the app and pass its fields to the S3 client the app already uses. The [object storage package](../../crates/storage/object-storage/README.md) provides S3 reads, transfers, bucket operations and SeaweedFS tenancy. Portable provisioning, public routes, immutable keys and live moves follow the target contract below.
 
 ## [01]-[REQUEST]
 

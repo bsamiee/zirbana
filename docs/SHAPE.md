@@ -1,51 +1,78 @@
 # [SHAPE]
 
-Teams describe what their apps use. An environment assigns each workload and service to its destination. Processes read connection values through ordinary variables or through generated files in the app's language.
+Declare each app and its resources once. Environments select where to run them. Application code opens connections with its own drivers. Operators deploy and inspect the backend through one Rust engine.
 
 ## [01]-[DEFINITION]
 
-Zirbana evaluates a default export in `backend.ts` or a module value in `backend.py`. Rust callers can construct and compile a [document](../crates/definition/project/project.rs) directly. The [.NET package](../sdks/dotnet/Zirbana/) runs the engine. The [guestbook](../examples/guestbook/backend.ts) shows a complete TypeScript definition.
+Export `project` from `backend.py` or a default value from `backend.ts`. Pass apps and environments to `backend` in declaration order. Each name identifies a deployed resource independently of the local variable, import path and source folder.
+
+```python
+from zirbana import app, backend, node, postgres
+
+site = app("portfolio", node("./web"), resources={"db": postgres()})
+project = backend("studio", site)
+```
+
+Add a machine to deploy the [guestbook](../examples/guestbook/backend.ts). Pass options last in TypeScript and by keyword in Python.
 
 ```ts
-import { app, backend, environment, instance, machine, node, postgres, ssh } from 'zirbana';
+import { app, backend, environment, machine, node, postgres, ssh } from 'zirbana';
 
 const api = app('api', node('./api'), {
-    needs: { db: postgres({ structure: './sql', extensions: ['pg_trgm'] }) },
+    resources: { db: postgres({ structure: './sql', extensions: ['pg_trgm'] }) },
     processes: {
         web: { entry: ['node', 'server.ts'], port: 8080, keep: { ready: { http: '/' } } },
     },
 });
 
-const web = machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }));
+const host = machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }));
+const production = environment('production', host);
 
-export default backend('guestbook', {
-    apps: [api],
-    local: { instances: [instance(postgres, 'development', { serves: [api] })] },
-    environments: [environment('production', { machines: [web] })],
+export default backend('guestbook', api, production);
+```
+
+Put the Node project in `api` and its desired schema in `api/sql`. Removing the production environment leaves local development available. Declaring processes replaces the implicit web process.
+
+Pass machines, instances, containers and daemons to a named environment. Its `apps` option selects existing apps. Omit it to deploy all apps. Use `instance(postgres, 'primary', { serves: [api] })` to assign databases to a server. Sharing a server keeps databases distinct. Sharing a named resource gives consumers access to the same data.
+
+Use `local` to choose instances, standalone containers and daemons for the development computer. The deployment machine stays in `production`.
+
+```ts
+export default backend('guestbook', api, production, {
+    local: local(instance(postgres, 'development', { serves: [api] })),
 });
 ```
 
-Put the Node project in the app folder. The schema directory resolves to `api/sql`. Local placement assigns the database to the development instance. Removing the local override gives each independent request its own instance. A shared server can host isolated databases for different apps. A shared resource gives its consumers access to the same data.
-
-Use `hosted` to select managed services for the backend or a named environment. Use `selfHosted` to choose the implementation of a service on a machine. An `instance` names the `service` it provides, and a `place` rule selects a `workload` and its destination. The TypeScript builders take the service and workload as their first arguments. Python uses `self_hosted` for the same setting.
-
 - Sources include Node, Python, .NET, Rust, files and existing images. A .NET source names its project file
-- Apps group processes, settings and requests. A process runs continuously, once per release or once for a database
-- Named queues connect their producers to consumers through `receive`. A process reference identifies an app that must be reachable
-- Environments can contain a standalone container or daemon. An app is optional
-- Provider offers describe what a supplier sells. Planning refuses a placement the engine cannot apply
+- Use `place(api, { on: host })` and `route(api)` with a single process. Evaluation lists the choices when an app has more
+- Select one process by name with `route(api.processes.web)` in TypeScript or `route(api["processes"]["web"])` in Python
+- Use `hosted` to select a supplier and `selfHosted` or Python's `self_hosted` to select a service implementation on a machine
+- Standalone containers and daemons can run without an app. A daemon remains installed when a development session ends
+- Build a [document](../crates/definition/project/project.rs) in Rust. Use [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/) from .NET
 
 ## [02]-[APP_ACCESS]
 
-`zirbana generate` writes the app interface without starting services. A TypeScript process can read the guestbook database with the following code.
+`zirbana generate` writes typed access without starting services. Read one connection inside a handler or when opening a pool. Imports acquire no connections and require no environment values.
 
 ```ts
-import { resources } from './zirbana/resources.ts';
+import postgres from 'postgres';
+import { getDb } from './zirbana/resources.ts';
 
-const { db } = resources();
+const sql = postgres(getDb().poolUrl);
+const search = (query: string) => sql`SELECT message FROM entries ORDER BY similarity(message, ${query}) DESC LIMIT 50`;
 ```
 
-Processes can also read `ZIRBANA_DB_URL` from their environment. The app key stays the same when the provider or address changes. Generated access covers TypeScript, Python, C# and Rust. [Definition](design/definition.md) describes file placement and variable names.
+PostgreSQL executes [`similarity`](https://www.postgresql.org/docs/current/pgtrgm.html) from `pg_trgm`. Declare an extension by catalog name or by name and version. The selected server must supply it and the app role must be able to use it. Drivers own SQL, native types and pooling.
+
+Read just the database with `get_db()` in Python, `resources::DB.read()?` in Rust or `Resources.Db.Read()` in C#. Rust and .NET libraries can accept shared connection types from [zirbana-resources](../crates/definition/resources/) and [Zirbana](../sdks/dotnet/Zirbana/). PostgreSQL supplies a direct URL for session state, a pooled URL for transactions and a read-role URL that can reach the primary. [App access](design/definition.md) covers generated paths and reading all values together.
+
+Work with each resource through its own interface.
+
+- Open a Redis client with the generated URL and apply its prefix to keys and channels
+- Pass the bucket endpoint, credentials, region, addressing and checksum options to an S3 client
+- Call a referenced HTTP process through its private URL. Both processes need the same host for direct access
+- Publish inside an app transaction with [`send`](design/jobs-and-streams.md). Run `work` in a process with receiver access
+- Manage installed daemons through [host services](../crates/hosts/service-manager/README.md). Apps use the protocol their daemon serves
 
 `zirbana/testing` starts an isolated PostgreSQL database for a TypeScript test. A generated fixture includes the declared schema, settings and extensions.
 

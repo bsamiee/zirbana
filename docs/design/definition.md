@@ -2,14 +2,14 @@
 
 One executable project produces a versioned document and source positions. Resolution binds its app requests to services in one environment. The generated app interface follows the requests.
 
-Available definitions use `backend.ts`, `backend.py` and the Rust document library. See the [SDKs](../../sdks/) for entry points and the [product shape](../SHAPE.md) for the target builders. The CLI's .NET package operates the engine. C# and Rust definition discovery belong to the target contract below.
+Write `backend.ts` or `backend.py`, or construct a document with the Rust library. The [product shape](../SHAPE.md) shows the current builders. [Zirbana.Engine](../../sdks/dotnet/Zirbana.Engine/) runs the engine from .NET. Discovering and evaluating C# and Rust definition files remains [roadmap work](../ROADMAP.md).
 
 ## [01]-[EVALUATION]
 
 | [INDEX] | [LANGUAGE] | [PROJECT_VALUE]      | [SOURCE_POSITION]   |
 | :-----: | :--------- | :------------------- | :------------------ |
 |  [01]   | TypeScript | Default export       | V8 call site        |
-|  [02]   | Python     | Module-level value   | Python caller frame |
+|  [02]   | Python     | `project` value      | Python caller frame |
 |  [03]   | C#         | File-based app value | Caller attributes   |
 |  [04]   | Rust       | Named Cargo target   | Tracked caller      |
 
@@ -50,15 +50,21 @@ Supplier errors retain their request identity. Unknown observations block conclu
 
 ## [05]-[APP_ACCESS]
 
-Each kind publishes its connection properties with their types and meaning. Variables are named from the app key and property in upper snake case. Explicit `env` entries keep their spelling. Replacing a runtime value updates the processes that consume it. App code can read values directly or through the generated interface.
+Each kind publishes its connection properties with their types and meaning. Variables are named from the app key and property in upper snake case. Explicit `env` entries keep their spelling. Replacing a runtime value updates the processes that consume it. App code can read values directly or through the generated interface. In a Python package named `shop`, import a reader with `from shop.app_resources import get_db`.
 
-| [INDEX] | [LANGUAGE] | [GENERATED_FILE]       | [LOCATION]             |
-| :-----: | :--------- | :--------------------- | :--------------------- |
-|  [01]   | TypeScript | `zirbana/resources.ts` | Compiler root          |
-|  [02]   | Python     | `zirbana/__init__.py`  | Importable app package |
-|  [03]   | C#         | `zirbana/Zirbana.g.cs` | Compile items of app   |
-|  [04]   | Rust       | `resources/mod.rs`     | Relative to crate root |
+| [INDEX] | [LANGUAGE] | [GENERATED_FILE]            | [LOCATION]             |
+| :-----: | :--------- | :-------------------------- | :--------------------- |
+|  [01]   | TypeScript | `zirbana/resources.ts`      | Compiler root          |
+|  [02]   | Python     | `app_resources/__init__.py` | Importable app package |
+|  [03]   | C#         | `zirbana/Zirbana.g.cs`      | Compile items of app   |
+|  [04]   | Rust       | `resources/mod.rs`          | Relative to crate root |
 
-Generation uses the app's compiler configuration, including inherited projects and workspaces. Generated files change when their bytes change and have an ignore rule. A file owned by the app stays under its owner's control. Generated readers need no SDK at runtime, report all missing or malformed values together and redact credentials in diagnostics and serialization. C# access includes connection strings accepted by Npgsql.
+Generation follows the app's compiler configuration, including inherited projects and workspaces. It leaves app-owned files alone. Reading a single resource reports the missing or malformed fields of that resource. Loading all resources collects every such fault.
+
+- TypeScript uses `getDb()` and Python uses `get_db()`. Both expose `resources()` to load the full set
+- Rust uses `resources::DB.read()?` or `resources::RESOURCES.read()?`. Use `read_from` to supply another source
+- C# uses `Resources.Db.Read()` or `Resources.Load()`. Pass a lookup to read values from application configuration
+
+Rust and C# apps that depend on [zirbana-resources](../../crates/definition/resources/) or [Zirbana](../../sdks/dotnet/Zirbana/) use those shared types. Other apps receive self-contained readers. TypeScript hides connection credentials in default JSON and Node inspection output. Python excludes them from generated representations. Drivers receive the actual values. Custom serializers can expose them.
 
 Builds receive the interface without environment values. File apps expose public settings through the file server at runtime. A binding that would publish credentials fails before any file or image is published.

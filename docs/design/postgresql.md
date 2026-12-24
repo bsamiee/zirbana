@@ -24,9 +24,13 @@ Observe cluster identity alongside volume identity and server configuration befo
 
 - Apply structure as schema owner. Grant runtime, reader, relay and replication roles only the privileges each needs
 - Reconcile each database's login, grants and defaults. Retiring access disables login and drains sessions before reclaiming the role
-- Extensions resolve from actual availability, dependency and upgrade catalogs. Preload requirements and native libraries belong to their server
+- Resolve extensions from the server's availability, dependency and upgrade catalogs. Preloads and native libraries belong to the server
 - Extensions needing a designated database (`pg_cron`, `pg_net`) report conflicting requests on a shared server
-- Preserve extension-owned objects during schema comparison. Removing a declaration alone leaves previously installed extensions and retained data
+- Preserve extension-owned objects during schema comparison. Removing a declaration leaves installed extensions and retained data
+
+Declare `pg_trgm` on the app's database and call `similarity` in parameterized SQL through the [generated connection](../SHAPE.md#02-app_access). The [guestbook](../../examples/guestbook/api/server.ts) uses the result to rank messages. A native driver handles execution and result conversion. An extension can add indexes, operators, types and background work without exposing a function that a language package can import.
+
+New DigitalOcean orders with extension requests stop before purchase because the offer supplies no matching extension catalog. Existing clusters expose their own catalog. Dispatched orders still follow their recorded requests through recovery. The [roadmap](../ROADMAP.md) covers supplier evidence and generating imports for SQL queries the app actually uses.
 - Spatial or other native libraries remain associated with a volume's requirements through image changes and restores
 
 ## [03]-[DECLARATIVE_SCHEMA]

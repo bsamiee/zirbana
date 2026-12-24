@@ -1414,7 +1414,7 @@ class VirtualNetwork(TypedDict):
     """Nonoverlapping IPv4 or IPv6 CIDR blocks for the network."""
     name: str
     operators: NotRequired[Sequence[IpNet]]
-    """Source CIDRs for public SSH on a virtual network this environment creates. Defaults to the caller's address when a machine exposes SSH."""
+    """Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH."""
     peers: NotRequired[Sequence[str]]
     """Other networks in this environment to peer with. Declare each peering once."""
     provider: NotRequired[NetworkProvider | None]

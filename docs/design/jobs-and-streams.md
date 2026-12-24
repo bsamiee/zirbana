@@ -2,11 +2,67 @@
 
 Queues lease jobs to workers. Streams retain records for independent consumer groups. Schedules create identifiable occurrences. Workers and stores own work state independently of process supervisors.
 
-[Jobs package](../../crates/messaging/jobs/README.md) operations cover the Rust worker, memory and PostgreSQL stores, transactional steps, streams, schedules and outbox relay. Current deployment groups an outbox relay's databases on one machine. Cross-machine relays, hosted and device brokers, and other workflow libraries follow the target contract below.
+[Jobs](../../crates/messaging/jobs/README.md) owns leasing, retries, schedules, streams and the outbox relay. A deployed relay reaches databases on one machine. The [roadmap](../ROADMAP.md) covers cross-machine delivery, additional brokers and workflow clients.
+
+Declare a named queue once. The publisher stores messages alongside orders. The receiving app can run a worker independently.
+
+```ts
+import { app, backend, node, postgres, queue, receive } from 'zirbana';
+
+const receipts = queue('receipts');
+const shop = app('shop', node('./shop'), { resources: { db: postgres(), receipts } });
+const mail = app('mail', node('./mail'), { resources: { receipts: receive(receipts) } });
+export default backend('orders', shop, mail);
+```
+
+In the shop, pass the open PostgreSQL transaction to `send`. The insert and the message commit together. The returned ID identifies acceptance in the sending database. A receiver can have a different job ID.
+
+```ts
+import postgres from 'postgres';
+import { send } from 'zirbana/jobs';
+import { getDb, getReceipts } from './zirbana/resources.ts';
+
+const sql = postgres(getDb().poolUrl);
+const receipts = getReceipts();
+const submit = (id: string) => sql.begin(async transaction => {
+    await transaction`INSERT INTO orders (id) VALUES (${id})`;
+    return send(transaction, receipts, { order: id });
+});
+```
+
+Give the mail process a receiver. Its handler finishes after the effect succeeds.
+
+```ts
+import { work } from 'zirbana/jobs';
+import { getReceipts } from './zirbana/resources.ts';
+
+await work(getReceipts(), async (job, signal) => {
+    await deliverReceipt(job.payload, signal);
+});
+```
+
+Here `deliverReceipt` is the app's delivery function. Use a business identifier such as the order ID to make an external effect safe to repeat after a lost reply. An exception requests a retry. If the engine cancels an attempt, stop the effect and release its resources before returning.
+
+In Python, install `zirbana[postgres]` to send through an async Psycopg connection. This example uses a package named `shop`. Raise an exception in the transaction to roll back both writes.
+
+```python
+from psycopg import AsyncConnection
+from shop.app_resources import get_db, get_receipts
+from zirbana.jobs import send
+
+async def submit(order_id: int):
+    async with await AsyncConnection.connect(get_db().pool_url) as db:
+        await db.execute("INSERT INTO orders (id) VALUES (%s)", (order_id,))
+        return await send(db, get_receipts(), {"order": order_id})
+```
+
+In Python, import `work` from `zirbana.jobs` and pass an async handler to `await work(get_receipts(), handler)`. Use `timedelta` for timeouts and delays. Cancellation reaches the handler through its task. Each Python or TypeScript worker runs one delivery at a time. The packaged Rust engine leases through the pooled URL and listens through the direct URL. Ask it to drain with an `asyncio.Event` in Python or an `AbortSignal` in TypeScript. A drain stops new leases. Losing the parent in the middle of a delivery counts as a failed attempt.
+
+Local `up` runs the relay for the session. Local `apply` alone leaves cross-database work in its outbox. A named deployment installs the relay on the machine that can reach both databases.
 
 ## [01]-[OWNERSHIP]
 
-Unnamed queues belong to their app. A named queue has one app declaring `receive(queue)` and any number of sending apps. If the receiver declares more than one PostgreSQL request, it sets `database`. Senders in that case set `from` independently. When the receiver has no database, PostgreSQL work gets its own. A stream owns its history and can specify a publishing database. Senders, receivers and relays use distinct roles.
+Unnamed queues belong to one app. Named queues have one receiving app declaring `receive(queue)` and any number of senders. Apps with more than one database select their own. Set `database` on `receive` and `from` on the sending queue (`from_` in Python). The receiver inherits the queue name and retention. The sender's choice of database stays with the sender. A receiver without a database gets dedicated storage. A stream owns its history and can specify a publishing database.
 
 Send in the same transaction as the app writes. If the destination has another store, the same transaction records an outbox entry and a relay delivers it later. A send without an app transaction uses the selected store's own acceptance semantics. Native brokers cannot participate in the app database commit. The relay records a scope-qualified source and delivery identity that remains stable across retries. The receiving side keeps the receipt until a source restore can no longer replay it. The same identity with different content requires reconciliation.
 
@@ -14,7 +70,9 @@ Send in the same transaction as the app writes. If the destination has another s
 
 Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. Retry, failure and dead lettering retain the cause and identity for inspection or replay.
 
-- Apply job priority and `perGroup` concurrency and rate limits while keeping unrelated groups eligible
+Future [delivery work](../ROADMAP.md) extends the PostgreSQL worker.
+
+- Apply job priority and per-group concurrency and rate limits while keeping unrelated groups eligible
 - Define when deduplication stops suppressing a pending job's duplicates
 - Commit effects with completion when the handler and job share one transactional store
 - Give external calls stable per-step idempotency keys and keep native receipts. Lost replies without a repeat guarantee remain unresolved
@@ -40,13 +98,15 @@ Scheduled tasks start app workloads. Queue schedules enqueue jobs. Both use sche
 
 ## [04]-[STREAMS]
 
-PostgreSQL, NATS JetStream, Kafka and its hosted suppliers, Kinesis and Event Hubs provide different partition, retention and ordering controls. A stream declares ordering by key, retention and any byte limit. A consumer position includes source generation and partition or native cursor. A new consumer group starts at the oldest retained position unless it requests the end or a position. Same-key work preserves order across replicas. A stalled record holds back the appropriate ordering scope through retries, then follows its failure policy.
+PostgreSQL streams retain records for independent consumer groups. The Rust jobs library provides delivery, durable positions and seeking. The Python and TypeScript `work` functions currently consume queues. Extending the clients to stream subscriptions requires lossless positions, a stable group identity and an explicit starting position.
 
-PostgreSQL partitions can age or size out as units. Durable consumer positions, dead letters and source retention are independent. If retention outruns a consumer, report the missing span. Resume at an explicitly chosen available position or rebuild from an authoritative source. `changes(db)` inherits the snapshot, commit and replication-slot semantics of [PostgreSQL](postgresql.md).
+Planned broker clients cover NATS JetStream, Kafka, Kinesis and Event Hubs. Keep the native cursor, source generation and partition. Preserve same-key order across replicas and hold back the affected ordering scope through retries.
+
+PostgreSQL partitions can age or size out as units. Durable consumer positions, dead letters and source retention are independent. If retention outruns a consumer, report the missing span. Resume at an explicitly chosen available position or rebuild from an authoritative source. Database change streams require the snapshot, commit and replication-slot semantics in [PostgreSQL](postgresql.md).
 
 ## [05]-[DEVICE_BROKERS]
 
-`mqtt()` declares topic patterns and permissions and can feed a stream from a subscriber. Mosquitto and clustered self-hosted brokers, AWS IoT Core, Azure Event Grid and HiveMQ Cloud expose different limits for QoS, sessions, retained messages, TLS identity and topic filters. Bind each device's topic rights to its authenticated identity. Confirm the application's durable stream append under its subscriber policy. MQTT delivery acknowledgements alone describe the broker link. [AWS IoT MQTT](https://docs.aws.amazon.com/iot/latest/developerguide/mqtt.html)
+Device subscriptions need topic patterns, permissions and durable delivery to the consuming app. Mosquitto, AWS IoT Core, Azure Event Grid and HiveMQ Cloud expose different limits for QoS, sessions, retained messages, TLS identity and topic filters. Bind each device's topic rights to its authenticated identity. Confirm the application's durable stream append separately from the [MQTT delivery acknowledgement](https://docs.aws.amazon.com/iot/latest/developerguide/mqtt.html).
 
 ## [06]-[MOVEMENT_AND_RETIREMENT]
 

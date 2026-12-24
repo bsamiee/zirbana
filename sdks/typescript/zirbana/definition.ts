@@ -1294,7 +1294,7 @@ export type VirtualNetwork = {
     /** Nonoverlapping IPv4 or IPv6 CIDR blocks for the network. */
     readonly blocks: readonly [IpNet, ...ReadonlyArray<IpNet>];
     readonly name: string;
-    /** Source CIDRs for public SSH on a virtual network this environment creates. Defaults to the caller's address when a machine exposes SSH. */
+    /** Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH. */
     readonly operators?: ReadonlyArray<IpNet>;
     /** Other networks in this environment to peer with. Declare each peering once. */
     readonly peers?: ReadonlyArray<string>;
