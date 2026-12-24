@@ -22,7 +22,7 @@ use zirbana_deployment::development::sessions;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::requests::{
     Adopt, Apply, ApplyPlan, BackupCreate, BackupList, BackupTest, Connect, Cost, Daemon, Delivery, Destroy, Exec, FailureClass, Generate, Inspect, Logs, Metrics, Objective, Plan, Probe, Query,
-    ReleaseImport, Repair, Reply, Request, Revisions, Rollback, Unlock, defined,
+    ReleaseImport, Repair, Reply, Request, Retention, Revisions, Rollback, Unlock, defined,
 };
 use zirbana_deployment::{Cancel, DeploymentError};
 use zirbana_terminal::capture::{Capture, Contents};
@@ -322,6 +322,7 @@ pub(crate) fn router() -> ToolRouter<Session> {
         .with_route(request::<Probe>(change(), false))
         .with_route(request::<Objective>(change(), false))
         .with_route(request::<ReleaseImport>(change(), true))
+        .with_route(request::<Retention>(replace(), false))
         .with_route(request::<Daemon>(command(), false))
         .with_route(route(tool::<Logs>(Logs::NAME, Logs::ABOUT, inspect()).with_output_schema::<Streams>(), (Logs::NAME, false), logs))
         .with_route(route(tool::<Exec>(Exec::NAME, Exec::ABOUT, command()).with_output_schema::<Execution>(), (Exec::NAME, false), async |exec: Exec, run: &mut Run, host: &Host| {

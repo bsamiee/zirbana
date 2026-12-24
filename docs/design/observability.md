@@ -2,7 +2,7 @@
 
 Metrics, logs, traces, exceptions and operational history share a project, environment, app, resource and release identity. The definition supplies collection, retention, objectives and destinations.
 
-Today the [telemetry package](../../crates/observability/telemetry/README.md) exchanges OTLP, scrapes Prometheus and keeps a bounded SQLite store. The [monitoring package](../../crates/observability/monitoring/README.md) runs HTTP probes and evaluates availability and burn rates. Deployment samples machines and services, imports release events, reads supported charges and accepts explicit export destinations. The unattended deployment, service catalog and alert contracts below are the target.
+Today the [telemetry package](../../crates/observability/telemetry/README.md) exchanges OTLP, scrapes Prometheus and keeps a SQLite store with separate limits for each signal. It reads metrics back as series and sends a collector what it has yet to accept. The [monitoring package](../../crates/observability/monitoring/README.md) probes HTTP, TCP and TLS endpoints, keeps their checks apart from telemetry, evaluates availability and burn rates, and alerts on thresholds over metric series or other samples. Deployment samples machines and services, imports release events, reads supported charges, accepts explicit export destinations and sends availability alerts to one webhook. It has no command for threshold alerts. The unattended deployment, service catalog and remaining alert contracts below are the target.
 
 ## [01]-[COLLECTION]
 
@@ -35,6 +35,7 @@ Evaluate error-budget burn using paired windows. Multiply budget fraction by obj
 
 - Derive alerts for unreachable routes, missed work, database saturation, dead letters, replication lag, disks and backup age
 - Support environment overrides and rules for count, ratio, percentile, current value and absence
+- Identify an alert by its rule name and subject. Changed settings continue it, and each receiver told that it fires learns when it ends
 - Correlate alerts by subject and condition. Record state changes, notification attempts and receipts
 - Mute dependent notifications under declared correlation while keeping their evidence
 - Route notifications to Alertmanager, PagerDuty, incident.io, Slack, Microsoft Teams, email or webhooks. Expose unresolved deliveries

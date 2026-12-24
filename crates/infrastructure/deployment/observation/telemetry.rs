@@ -42,7 +42,7 @@ pub(crate) const APPLICATION: &str = "zirbana.application";
 pub(crate) const EXPORT_PREFIX: &str = "OTEL_EXPORTER_OTLP_";
 pub const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
 
-// --- [INSTRUMENTATION] ------------------------------------------------------------------
+// --- [INSTRUMENTATION] -----------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Instrumentation<'service> {
