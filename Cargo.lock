@@ -10572,6 +10572,8 @@ dependencies = [
 name = "zirbana-valkey"
 version = "0.0.0"
 dependencies = [
+ "bollard",
+ "derive_more",
  "futures",
  "hex",
  "hmac-sha256",
@@ -10586,6 +10588,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "zirbana-docker",
  "zirbana-telemetry",
 ]
 

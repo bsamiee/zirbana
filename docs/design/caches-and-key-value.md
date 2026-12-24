@@ -2,7 +2,7 @@
 
 `cache()` requests disposable storage with an eviction policy. `kv()` requests durable storage. Both use the Redis protocol.
 
-[Valkey package](../../crates/databases/valkey/README.md) operations administer ACLs and read statistics. Deployment runs self-hosted Valkey or Redis with distinct cache and key-value settings. Hosted suppliers, replication and live moves follow the target contract below.
+[Valkey package](../../crates/databases/valkey/README.md) operations run a server, administer ACLs, rotate passwords, copy a live dataset and read statistics. Deployment runs self-hosted Valkey or Redis with distinct cache and key-value settings. Hosted suppliers, replication and live moves follow the target contract below.
 
 ## [01]-[REQUESTS]
 
@@ -41,13 +41,14 @@ Admission based on the presence of replicas does not establish that they hold a 
 ## [04]-[CHANGES_AND_RECOVERY]
 
 - Reconcile and persist ACLs on every serving node before exposing the service
-- Rotate credentials by moving consumers to the successor, then drain or end sessions before revoking the old credential
+- Rotate credentials by accepting the former and next password, moving consumers to the next one, then ending sessions before revoking the former
 - Apply dynamic settings where supported and report the interruption for restarts
 - Refuse durable capacity reductions that would strand existing data
 - Restore a compatible snapshot or AOF and observe key types, expirations and module data before enabling writes
+- Start a new durable server from an RDB copy of the former one
 - Prefer native replication or snapshot and replay for a compatible pair. Report source format, module and provider restrictions before moving
 - For protocol copies, preserve absolute expiry and supported values. Reconcile deletes and observe final state under a write fence
 - Start moved caches empty unless retention is explicit and report warm-up load
 - Removing a cache releases disposable storage. Removing a durable store revokes access and lists retained data and recovery copies
 
-Durable stores use the [backup policy](backup-and-movement.md).
+Durable stores use the [backup policy](backup-and-movement.md). Scheduled archives of deployed key-value stores belong to the target contract.

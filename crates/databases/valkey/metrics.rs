@@ -1,55 +1,59 @@
+use core::iter;
+
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
-use zirbana_telemetry::metrics::Instrument::{Counter, Gauge, UpDownCounter};
+use zirbana_telemetry::metrics::Instrument::{self, Counter, Gauge, UpDownCounter};
 use zirbana_telemetry::metrics::{Series, number};
 
-use crate::statistics::{Keyspace, ServerSample};
+use crate::statistics::ServerSample;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const READINGS: [(&str, &str, Instrument, &str); 20] = [
+    ("redis.uptime", "s", Counter, "uptime_in_seconds"),
+    ("redis.clients.connected", "{client}", UpDownCounter, "connected_clients"),
+    ("redis.clients.blocked", "{client}", UpDownCounter, "blocked_clients"),
+    ("redis.clients.limit", "{client}", Gauge, "maxclients"),
+    ("redis.connections.rejected", "{connection}", Counter, "rejected_connections"),
+    ("redis.memory.used", "By", Gauge, "used_memory"),
+    ("redis.memory.rss", "By", Gauge, "used_memory_rss"),
+    ("redis.maxmemory", "By", Gauge, "maxmemory"),
+    ("redis.commands.processed", "{command}", Counter, "total_commands_processed"),
+    ("redis.keys.evicted", "{key}", Counter, "evicted_keys"),
+    ("redis.keys.expired", "{event}", Counter, "expired_keys"),
+    ("redis.keyspace.hits", "{hit}", Counter, "keyspace_hits"),
+    ("redis.keyspace.misses", "{miss}", Counter, "keyspace_misses"),
+    ("redis.net.input", "By", Counter, "total_net_input_bytes"),
+    ("redis.net.output", "By", Counter, "total_net_output_bytes"),
+    ("redis.slaves.connected", "{replica}", UpDownCounter, "connected_slaves"),
+    ("redis.replication.last_primary_io.age", "s", Gauge, "master_last_io_seconds_ago"),
+    ("redis.rdb.changes_since_last_save", "{change}", UpDownCounter, "rdb_changes_since_last_save"),
+    ("redis.aof.enabled", "1", Gauge, "aof_enabled"),
+    ("redis.aof.size", "By", Gauge, "aof_current_size"),
+];
+
+const FLAGS: [(&str, &str, &str); 3] =
+    [("redis.replication.primary_link_up", "master_link_status", "up"), ("redis.rdb.last_save_ok", "rdb_last_bgsave_status", "ok"), ("redis.aof.last_write_ok", "aof_last_write_status", "ok")];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServerSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
-        let started = self.uptime.and_then(|uptime| Timestamp::from_second(self.time.as_second().checked_sub(i64::try_from(uptime).ok()?)?).ok());
-        let reading = |name, unit, instrument, value: Option<u64>| Series { time: self.time, start: started.filter(|_| instrument == Counter), name, unit }.reading(number(value?), instrument);
-        let gauge = |name, unit, value: Option<f64>| Series { time: self.time, start: None, name, unit }.reading(Value::AsDouble(value?), Gauge);
-        let flag = |name, value: Option<bool>| reading(name, "1", Gauge, value.map(u64::from));
-        let database = |name, unit, read: fn(&Keyspace) -> Option<u64>| {
-            let series = Series { time: self.time, start: None, name, unit };
-            series.metric(self.databases.iter().filter_map(|(id, space)| Some(series.point(number(read(space)?), [KeyValue::new("db", id.to_string())]))).collect(), Gauge)
-        };
-        [
-            reading("redis.uptime", "s", Counter, self.uptime),
-            reading("redis.clients.connected", "{client}", UpDownCounter, self.clients),
-            reading("redis.clients.blocked", "{client}", UpDownCounter, self.blocked_clients),
-            reading("redis.clients.limit", "{client}", Gauge, self.max_clients),
-            reading("redis.connections.rejected", "{connection}", Counter, self.rejected),
-            reading("redis.memory.used", "By", Gauge, self.used_memory),
-            reading("redis.memory.rss", "By", Gauge, self.resident_memory),
-            gauge("redis.memory.fragmentation_ratio", "1", self.fragmentation),
-            reading("redis.maxmemory", "By", Gauge, self.max_memory),
-            reading("redis.commands.processed", "{command}", Counter, self.commands),
-            reading("redis.keys.evicted", "{key}", Counter, self.evicted),
-            reading("redis.keys.expired", "{event}", Counter, self.expired),
-            reading("redis.keyspace.hits", "{hit}", Counter, self.hits),
-            reading("redis.keyspace.misses", "{miss}", Counter, self.misses),
-            reading("redis.net.input", "By", Counter, self.received),
-            reading("redis.net.output", "By", Counter, self.transmitted),
-            reading("redis.slaves.connected", "{replica}", UpDownCounter, self.replicas),
-            reading("redis.replication.last_primary_io.age", "s", Gauge, self.last_primary_io),
-            flag("redis.replication.primary_link_up", self.primary_link_up),
-            reading("redis.rdb.changes_since_last_save", "{change}", UpDownCounter, self.changes),
-            gauge("redis.rdb.last_save.age", "s", self.last_save.map(|at| self.time.duration_since(at).as_secs_f64())),
-            flag("redis.rdb.last_save_ok", self.rdb_save_ok),
-            flag("redis.aof.enabled", self.aof_enabled),
-            reading("redis.aof.size", "By", Gauge, self.append_only_bytes),
-            flag("redis.aof.last_write_ok", self.aof_write_ok),
-            database("redis.db.keys", "{key}", |space| space.keys),
-            database("redis.db.expires", "{key}", |space| space.expires),
-            database("redis.db.avg_ttl", "ms", |space| space.average_ttl_ms),
-        ]
-        .into_iter()
-        .flatten()
+        let started = self.get::<i64>("uptime_in_seconds").and_then(|uptime| Timestamp::from_second(self.time.as_second() - uptime).ok());
+        let series = |name, unit| Series { time: self.time, start: None, name, unit };
+        let readings = READINGS
+            .into_iter()
+            .filter_map(move |(name, unit, instrument, field)| Series { start: started.filter(|_| instrument == Counter), ..series(name, unit) }.reading(number(self.get::<u64>(field)?), instrument));
+        let flags = FLAGS.into_iter().filter_map(move |(name, field, on)| series(name, "1").reading(number(u64::from(self.info.get(field)? == on)), Gauge));
+        let fragmentation = self.get::<f64>("mem_fragmentation_ratio").filter(|ratio| ratio.is_finite());
+        let saved = self.get("rdb_last_save_time").and_then(|time| Timestamp::from_second(time).ok()).map(|at| self.time.duration_since(at).as_secs_f64());
+        let ratios = [("redis.memory.fragmentation_ratio", "1", fragmentation), ("redis.rdb.last_save.age", "s", saved)];
+        let databases = [("redis.db.keys", "{key}", "keys"), ("redis.db.expires", "{key}", "expires"), ("redis.db.avg_ttl", "ms", "avg_ttl")].into_iter().filter_map(move |(name, unit, field)| {
+            let points = self.databases.iter().filter_map(|(id, space)| Some(series(name, unit).point(number(*space.get(field)?), [KeyValue::new("db", id.to_string())])));
+            series(name, unit).metric(points.collect(), Gauge)
+        });
+        iter::chain(readings, flags).chain(ratios.into_iter().filter_map(move |(name, unit, value)| series(name, unit).reading(Value::AsDouble(value?), Gauge))).chain(databases)
     }
 }

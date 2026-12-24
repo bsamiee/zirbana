@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use std::io;
 
 use redis::RedisError;
 
@@ -10,6 +11,8 @@ pub enum ValkeyError {
     Connection { port: NonZero<u16>, source: RedisError },
     #[error("`{command}` of user `{user}` failed")]
     Command { user: String, command: &'static str, source: RedisError },
+    #[error("could not copy the server's dataset")]
+    Snapshot { source: io::Error },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

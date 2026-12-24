@@ -76,7 +76,7 @@ enum Provider {
 fn provider(engine: ServiceEngine) -> Option<Provider> {
     match engine {
         ServiceEngine::Postgres => Some(postgres::Postgres.into()),
-        ServiceEngine::Redis | ServiceEngine::Valkey => Some(valkey::Valkey { engine }.into()),
+        ServiceEngine::Redis | ServiceEngine::Valkey => valkey::engine(engine).map(|engine| valkey::Valkey(engine).into()),
         ServiceEngine::Seaweedfs => Some(seaweedfs::Seaweedfs.into()),
         ServiceEngine::Traefik => Some(traefik::Traefik.into()),
         ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => None,

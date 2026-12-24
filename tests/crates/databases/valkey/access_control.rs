@@ -41,10 +41,10 @@ fn a_matching_user_keeps_its_password_and_literal_prefix(#[case] user: &str, #[c
     let password = SecretString::from(PASSWORD);
     let expected = granted("on", pattern);
     let observed = Users::new([format!("user {user} {}", granted(flags, pattern)).into_bytes(), b"user another on ~\xff -@all".to_vec()], &[]);
-    assert_eq!(observed.plan(user, Some(&password)), None);
+    assert_eq!(observed.plan(user, &[&password]), None);
 
     let empty = Users::new([], &[]);
-    let Some(AccessChange::Set { user: requested, rules, .. }) = empty.plan(user, Some(&password)) else { return Err(format!("missing ACL grant for {user}").into()) };
+    let Some(AccessChange::Set { user: requested, rules, .. }) = empty.plan(user, &[&password]) else { return Err(format!("missing ACL grant for {user}").into()) };
     assert_eq!(requested, user);
     assert_eq!(rules.to_redis_args().join(&b' '), expected.into_bytes());
     Ok(())
@@ -65,7 +65,7 @@ fn a_changed_user_is_restored_to_the_declaration(#[case] drift: fn(String) -> St
     let expected = granted("on", "portfolio_cache:*");
     let line = drift(format!("user {USER} {expected}"));
     let users = Users::new([line.into_bytes()], &[]);
-    let Some(AccessChange::Set { user, rules, .. }) = users.plan(USER, Some(&SecretString::from(PASSWORD))) else { return Err("drift needs a replacement ACL entry".into()) };
+    let Some(AccessChange::Set { user, rules, .. }) = users.plan(USER, &[&SecretString::from(PASSWORD)]) else { return Err("drift needs a replacement ACL entry".into()) };
     assert_eq!(user, USER);
     assert_eq!(rules.to_redis_args().join(&b' '), expected.into_bytes());
     Ok(())
@@ -78,11 +78,11 @@ fn observed_time_series_discovery_commands_are_removed_in_acl_order() -> Result<
     let commands = ["ts.mrevrange", "TS.GET", "TS.QUERYLABELS", "ts.queryindex_preview", "ts.mrange", "TS.QUERYINDEX", "ts.mget"].map(str::to_owned);
     let password = SecretString::from(PASSWORD);
     let redis = Users::new([entry(&base)], &commands);
-    let Some(AccessChange::Set { rules, .. }) = redis.plan(USER, Some(&password)) else { return Err("the ACL must account for installed time series discovery commands".into()) };
+    let Some(AccessChange::Set { rules, .. }) = redis.plan(USER, &[&password]) else { return Err("the ACL must account for installed time series discovery commands".into()) };
     let restricted = format!("{base} -ts.queryindex -ts.querylabels -ts.mget -ts.mrange -ts.mrevrange");
     assert_eq!(rules.to_redis_args().join(&b' '), restricted.as_bytes());
-    assert_eq!(Users::new([entry(&restricted)], &commands).plan(USER, Some(&password)), None);
-    assert_eq!(Users::new([entry(&base)], &[]).plan(USER, Some(&password)), None);
+    assert_eq!(Users::new([entry(&restricted)], &commands).plan(USER, &[&password]), None);
+    assert_eq!(Users::new([entry(&base)], &[]).plan(USER, &[&password]), None);
     Ok(())
 }
 
@@ -90,12 +90,12 @@ fn observed_time_series_discovery_commands_are_removed_in_acl_order() -> Result<
 fn retirement_keeps_the_administrator_roles_and_other_user_names() {
     let lines = [b"user default on nopass ~* &* +@all".to_vec(), b"role portfolio_cache -@all".to_vec(), b"user portfolio_cache_archive on nopass ~* &* +@all".to_vec()];
     let role_and_neighbor = Users::new(lines.clone(), &[]);
-    assert_eq!(role_and_neighbor.plan(USER, None), None);
-    assert_eq!(role_and_neighbor.plan("default", None), None);
-    assert_eq!(role_and_neighbor.plan("default", Some(&SecretString::from(PASSWORD))), None);
+    assert_eq!(role_and_neighbor.plan(USER, &[]), None);
+    assert_eq!(role_and_neighbor.plan("default", &[]), None);
+    assert_eq!(role_and_neighbor.plan("default", &[&SecretString::from(PASSWORD)]), None);
 
     let users = Users::new(lines.into_iter().chain([b"user portfolio_cache off -@all".to_vec()]), &[]);
-    assert_matches!(users.plan(USER, None), Some(AccessChange::Delete { user, .. }) if user == USER);
+    assert_matches!(users.plan(USER, &[]), Some(AccessChange::Delete { user, .. }) if user == USER);
 }
 
 // --- [TRANSACTIONS]
@@ -166,7 +166,7 @@ async fn each_acl_command_and_durability_have_independent_outcomes() -> Result<(
     let applied = async {
         let server = Server::connect(port, &password, budget).await?;
         let observed = server.observe().await?;
-        let changes = [observed.plan(USER, Some(&password)).ok_or("missing grant")?, observed.plan("old_cache", None).ok_or("held user")?];
+        let changes = [observed.plan(USER, &[&password]).ok_or("missing grant")?, observed.plan("old_cache", &[]).ok_or("held user")?];
         let failures = async |requested: &[AccessChange]| server.apply(requested).await.err().map_or_default(Vec::from);
         assert_matches!(failures(&changes).await.as_slice(), [ValkeyError::Command { user, command: "ACL SETUSER", source }]
             if user == USER && source.code() == Some("ERR") && source.detail() == Some("Error in ACL SETUSER modifier"));
