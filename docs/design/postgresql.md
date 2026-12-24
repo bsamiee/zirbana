@@ -2,13 +2,15 @@
 
 PostgreSQL requests provide an isolated database and roles, with selectable server, publication, pooling and recovery policies. Archive, restore and transfer operations follow [backup and movement](backup-and-movement.md).
 
-[Definition model](../../crates/definition/project/resource/postgres.rs) accepts `structure` as a folder or an object with `folder`, `allow` and `lockTimeout`. The lock timeout defaults to 3 seconds. On machine-hosted servers, reconciliation applies the folder with pgschema. DigitalOcean deployments exclude `structure`, queues, streams and moves. Only existing clusters can supply evidence of available extensions. Explicit renames, backfills, hosted schema changes, replication and failover below specify the target. [PostgreSQL package](../../crates/databases/postgres/README.md) · [Managed database package](../../crates/databases/managed-databases/README.md)
+[Definition model](../../crates/definition/project/resource/postgres.rs) accepts `structure` as a folder or an object with `folder`, `allow` and `lockTimeout`. The lock timeout defaults to 3 seconds. On machine-hosted servers, reconciliation applies the folder with pgschema. DigitalOcean deployments exclude `structure`, queues, streams and moves. Only existing clusters can supply evidence of available extensions. Explicit renames, backfills, hosted schema changes, replication and failover below specify the target. The PostgreSQL package owns the server, its pooler, reconciliation, archives and disposable databases on Docker. The [engine](../../crates/infrastructure/deployment/services/postgres.rs) maps a definition to that API and adds queue access. [PostgreSQL package](../../crates/databases/postgres/README.md) · [Managed database package](../../crates/databases/managed-databases/README.md)
 
 ## [01]-[SERVER_AND_CONNECTIONS]
 
 Unassigned requests get their own pinned server. Named services can serve databases with separate roles, settings and resource accounting. Self-hosted instances own storage and PgBouncer. The [deployment engine](../../crates/infrastructure/deployment/hosted.rs) manages DigitalOcean PostgreSQL within those deployment limits. The managed database library reads offers and servers on RDS, Cloud SQL and Azure Flexible Server. Neon and Supabase remain planned. Select version and settings from the installed catalog and observed support. Resolve required extensions and workload compatibility independently.
 
 Set `idle_in_transaction_session_timeout` in database `settings` (or in server `postgres` settings on self-hosted instances) to change the one-minute idle transaction limit. [PostgreSQL](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT) accepts a duration such as `5min` or `0` to disable it. `limits.reservedConnections` defaults to one extra direct connection per database. `limits.tempFilePercent` assigns that database a percentage of free disk for temporary files. By default the databases share half the free space.
+
+On named machines, `shared_buffers`, `effective_cache_size` and `maintenance_work_mem` derive from machine memory shared among its PostgreSQL servers. A stated value takes precedence. Adding a server to a machine changes each share, and the plan names the restart.
 
 | [INDEX] | [CONNECTION]          | [USE]                                                     |
 | :-----: | :-------------------- | :-------------------------------------------------------- |
@@ -18,26 +20,30 @@ Set `idle_in_transaction_session_timeout` in database `settings` (or in server `
 
 Poolers can be self-hosted or supplied by the provider. Use a compatible pool where supported and report any difference in prepared statements, session features, authentication or connection budgets. The read endpoint can resolve to the primary when the policy allows it. Role budgets include direct sessions, pooled backends, administrative slots, pooler file descriptors, waiters and workload replicas. Connections and queueing capacity are separate.
 
-Observe cluster identity alongside volume identity and server configuration before changing startup settings. Reuse initialized storage after failed first boot. Refuse a foreign or missing cluster under an existing address. PostgreSQL catalog context determines reload or restart. Compare the accepted settings and reconnect affected pooled sessions where database defaults change. An invalid change retains the previous working configuration.
+Observe cluster identity alongside volume identity and server configuration before changing startup settings. Reuse initialized storage after failed first boot. Refuse a foreign or missing cluster under an existing address. PostgreSQL catalog context determines reload or restart. Compare the accepted settings and reconnect affected pooled sessions where database defaults change. Reconciliation waits up to 30 seconds for pooled connections to drain. Remaining connections close when their transactions end, and the next reconciliation confirms the drain. An invalid change retains the previous working configuration.
 
 ## [02]-[ROLES_AND_EXTENSIONS]
 
 - Apply structure as schema owner. Grant runtime, reader, relay and replication roles only the privileges each needs
+- Let the app role refresh materialized views. Let the reader call functions that neither write nor run with their owner's rights
 - Reconcile each database's login, grants and defaults. Retiring access disables login and drains sessions before reclaiming the role
 - Resolve extensions from the server's availability, dependency and upgrade catalogs. Preloads and native libraries belong to the server
 - Extensions needing a designated database (`pg_cron`, `pg_net`) report conflicting requests on a shared server
 - Preserve extension-owned objects during schema comparison. Removing a declaration leaves installed extensions and retained data
+- Rebuild text indexes concurrently when a server update changes the sort order they were built with
 - Retain a volume's native library requirements, including spatial extensions, through image changes and restores
 
 Set `queries` relative to the app folder. Zirbana accepts this field only for Node and Python apps. Put one statement per `<name>.sql` file using `$1`, `$2` for parameters. Under `db`, `recordSale.sql` gives Node `queries.db.recordSale` and Python `queries.db.record_sale`, and Python names must remain distinct after conversion. During [generation](../SHAPE.md#02-app_access), PostgreSQL parses and describes each statement as the app role in an isolated database. A parse error identifies the query and, when PostgreSQL supplies a position, the line and column. A successful description leaves execution privileges, runtime values and result conversion to the real connection.
 
-Pass a Postgres.js client or transaction to the generated Node operation. It disables transforms and preserves SQL column labels. Give each result column a distinct alias. TypeScript allows null columns and uses `unknown` for unsupported types or clients with custom codecs. Psycopg's `RawCursor` and `AsyncRawCursor` accept the statement and arguments without rewriting placeholders. Python uses the cursor's row factory.
+Pass a Postgres.js client or transaction to the generated Node operation. It disables transforms and preserves SQL column labels. Give each result column a distinct alias. TypeScript omits `null` for a column declared `NOT NULL` when the statement cannot add nulls. It uses `unknown` for unsupported types or clients with custom codecs. Psycopg's `RawCursor` and `AsyncRawCursor` accept the statement and arguments without rewriting placeholders. Python uses the cursor's row factory.
 
 New DigitalOcean orders with extension requests stop before purchase because the offer supplies no matching extension catalog. Existing clusters expose their own catalog. Dispatched orders still follow their recorded requests through recovery. The [roadmap](../ROADMAP.md) covers supplier evidence and additional query targets.
 
 ## [03]-[DECLARATIVE_SCHEMA]
 
 SQL files under `structure.folder` describe the desired objects. `structure.allow` permits kinds of change such as `drop-column` across that database. Evaluate the definition in a scratch database with matching engine, extensions, encoding, collation and relevant settings. Compare native catalogs with the live database. Model dependent views, functions, roles, grants and extension members before ordering DDL. For a hosted target, verify the API and SQL role support the same required features.
+
+Reconciliation applies storage parameters, column storage, compression and statistics targets, replica identity, clustering and function cost after the structural changes. It refuses rules and `NOT ENFORCED` checks by name.
 
 | [INDEX] | [CHANGE]             | [PLAN]                                                 |
 | :-----: | :------------------- | :----------------------------------------------------- |
@@ -69,4 +75,4 @@ Use [standby servers](https://www.postgresql.org/docs/19/warm-standby.html) and 
 
 ## [05]-[MAINTENANCE_AND_UPGRADE]
 
-Maintenance applies the declared write-pause window. Concurrent index, vacuum and `REPACK` decisions follow the live object's version support, keys, available disk, locks and blocked work. Report progress and the affected targets. A major upgrade records extension builds, data format changes, replica rebuilds and index compatibility. Use the provider's native upgrade, `pg_upgrade` with a recoverable source, or a logical transfer. Reversal after writes at the new major needs a supported reverse transfer or restore. [PostgreSQL REPACK](https://www.postgresql.org/docs/19/sql-repack.html) and [pg_upgrade](https://www.postgresql.org/docs/current/pgupgrade.html)
+Maintenance applies the declared write-pause window. `REPACK (CONCURRENTLY)` rewrites a table online through the PostgreSQL package. It needs a primary key or an index-based replica identity. Concurrent index, vacuum and `REPACK` decisions follow the live object's version support, keys, available disk, locks and blocked work. Report progress and the affected targets. A major upgrade records extension builds, data format changes, replica rebuilds and index compatibility. Use the provider's native upgrade, `pg_upgrade` with a recoverable source, or a logical transfer. Reversal after writes at the new major needs a supported reverse transfer or restore. [PostgreSQL REPACK](https://www.postgresql.org/docs/19/sql-repack.html) and [pg_upgrade](https://www.postgresql.org/docs/current/pgupgrade.html)
