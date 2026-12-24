@@ -14,7 +14,7 @@ use zirbana_placement::connection::Bindings;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, resource_name};
 use zirbana_postgres::databases::ChangeTarget;
-use zirbana_postgres::roles::privileges::SchemaGrant;
+use zirbana_postgres::roles::privileges::{SchemaGrant, grant_schema};
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
 use zirbana_postgres::schema::installation::{is_current, reconcile_owned};
 use zirbana_postgres::server::LiveState;
@@ -122,7 +122,7 @@ fn relay_login(roles: &RoleNames, targets: usize) -> Option<LoginSpec<'_>> {
     roles.additional.first().map(|role| LoginSpec { role, direct_connections, pooled_clients: BTreeMap::from([(roles.writer.as_str(), 1)]) })
 }
 
-const fn grant(Privileges { tables, sequences, routines }: Privileges) -> SchemaGrant<'static> { SchemaGrant { schema: SCHEMA, tables, sequences, routines } }
+const fn grant(Privileges { tables, sequences, routines }: Privileges) -> SchemaGrant<'static> { SchemaGrant { tables, sequences, routines } }
 
 const WORKER: SchemaGrant<'static> = grant(Privileges::WORKER);
 const PRODUCER: SchemaGrant<'static> = grant(Privileges::PRODUCER);
@@ -197,21 +197,8 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<
         }
         let is_declared = is_draining || wanted.iter().any(|queue| matches!(queue.location, QueueLocation::Local { .. }));
         let receives = is_declared || schema.has_worker_work(&mut *transaction).await?;
-        let grantees = PRODUCER.grantees(&mut transaction, server.owner).await?;
-        for former in grantees.iter().filter(|role| !expected.contains(role.as_str()) && !roles.iter().any(|own| own == *role)) {
-            PRODUCER.revoke(&mut transaction, database, former).await?;
-        }
-        if !receives {
-            PRODUCER.revoke_excess_object_privileges(&mut transaction, writer).await?;
-        }
-        if !receives && !sends && grantees.iter().any(|role| role == writer) {
-            PRODUCER.revoke_in_schema(&mut transaction, writer).await?;
-        }
-        let (workers, senders) = (WORKER.holders(&mut transaction).await?, PRODUCER.holders(&mut transaction).await?);
-        let granted = expected.iter().filter(|role| !receives || **role != writer).map(|&role| (PRODUCER, role, &senders)).chain(receives.then_some((WORKER, writer, &workers)));
-        for (access, role, _) in granted.filter(|(_, role, holders)| !holders.iter().any(|holder| holder == role)) {
-            access.grant(&mut transaction, database, role).await?;
-        }
+        let granted = expected.iter().map(|&role| (role, PRODUCER)).chain(receives.then_some((writer, WORKER))).collect::<BTreeMap<_, _>>();
+        grant_schema(&mut transaction, SCHEMA, server.owner, (&granted, &roles.iter().collect::<Vec<_>>())).await?;
         Ok(transaction.commit().await?)
     };
     let attempt =
