@@ -7,16 +7,18 @@ use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_docker::projects::plan::{Change, Plan, Progress, Resource, Run, Step};
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_postgres::installation::Installation;
 use zirbana_postgres::{PostgresError, docker};
+use zirbana_provisioning::execution::{self as provisioning, Outputs};
 
-use super::ServiceTarget;
 use super::postgres::InstalledServer;
-use crate::record::{Instance, Record, created};
+use super::{ServiceTarget, record_instance};
+use crate::record::{Record, created};
+use crate::state::Claim;
 use crate::{DeploymentError, RecordError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -112,18 +114,18 @@ pub(crate) async fn start(
     bound: NonZero<usize>,
     refused: BTreeSet<NonZero<u16>>,
     prepare: impl AsyncFn(&BTreeSet<NonZero<u16>>, Option<&BTreeSet<Address>>) -> Result<(Record, Operations), DeploymentError>,
-    record: impl AsyncFn(&Name, &Instance) -> Result<(), DeploymentError>,
-    settled: impl Fn(&Address, Result<(), DeploymentError>),
+    claim: &Claim,
+    step: &provisioning::Step<'_, Address, DeploymentError>,
 ) -> Result<(), DeploymentError> {
     let (drawn, planned) = prepare(&refused, None).await?;
     let (networks, groups) = planned.separated();
     docker.apply_plan(project, networks, bound).await?;
-    let (drawn, refused, prepare, record) = (&drawn, &refused, &prepare, &record);
+    let (drawn, refused, prepare) = (&drawn, &refused, &prepare);
     let started = join_all(groups.into_iter().map(async |Group { owners, mut operations }| {
         let (mut held, mut taken) = (drawn.clone(), refused.clone());
         let instances = owners.iter().filter_map(|owner| if let [Segment::Instance(name)] = owner.segments() { Some(name) } else { None }).collect::<Vec<_>>();
         let (changed, failures, withheld) = loop {
-            let changed = operations.plan.steps.iter().filter(|step| is_changing(step)).flat_map(|step| step.change.resources());
+            let changed = operations.plan.steps.iter().filter(|action| is_changing(action)).flat_map(|action| action.change.resources());
             let changed = changed.filter_map(|resource| operations.units.get(resource.name())).cloned().collect::<BTreeSet<_>>();
             let Progress { failed, withheld, .. } = docker.advance_plan(project, core::mem::take(&mut operations.plan), bound).await;
             let pending = instances.iter().filter_map(|name| held.instances.get(*name)).flat_map(|instance| instance.ports.values()).collect::<BTreeSet<_>>();
@@ -164,15 +166,21 @@ pub(crate) async fn start(
         failures.extend(record_volumes(docker, &mut held, volumes, bound, is_complete).await);
         for name in instances {
             if let Some(instance) = held.instances.get(name) {
-                record(name, instance).await?;
+                record_instance(claim, name, instance).await?;
             }
         }
         for address in &owners {
-            settled(address, DeploymentError::all(failures.extract_if(.., |(failed, _)| failed.as_ref() == Some(address)).map(|(_, error)| error)));
+            settle(step, address, DeploymentError::all(failures.extract_if(.., |(failed, _)| failed.as_ref() == Some(address)).map(|(_, error)| error)));
         }
         DeploymentError::all(failures.into_iter().map(|(_, error)| error))
     }));
     DeploymentError::all(started.await.into_iter().filter_map(Result::err))
+}
+
+pub(crate) fn part(owner: &Address) -> Address { if owner.kind() == Kind::Instance { owner.child(Segment::Runtime) } else { owner.clone() } }
+
+pub(crate) fn settle(step: &provisioning::Step<'_, Address, DeploymentError>, owner: &Address, result: Result<(), DeploymentError>) {
+    step.settle_part(&part(owner), result.map(|()| Outputs::default()));
 }
 
 async fn record_volumes(docker: &Docker, record: &mut Record, volumes: Vec<ServiceVolume>, bound: NonZero<usize>, complete: bool) -> Vec<(Option<Address>, DeploymentError)> {

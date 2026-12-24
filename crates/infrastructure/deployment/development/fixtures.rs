@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,6 +15,8 @@ use zirbana_placement::postgres::{POOLER_PORT, PORT, installation};
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
 use zirbana_postgres::schema::read;
 
+use crate::development::checkouts::registered;
+use crate::development::cleanup::entries;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::services::postgres::schemas::SchemaInput;
 use crate::services::postgres::{self, InstalledServer, RESERVED_SCHEMAS, requested_extensions, written};
@@ -65,29 +66,17 @@ pub(crate) fn connection(fixture: &Fixture) -> Result<Vec<(Property, SecretStrin
     Ok(outputs(connection, category, &instance(category), ServiceEngine::Postgres, &ports)?)
 }
 
-pub(crate) async fn source_root(home: &Path) -> io::Result<PathBuf> {
-    let home = home.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let working = fs_err::canonicalize(".")?;
-        let layout = EngineHome::User(&home);
-        let checkouts = match fs_err::read_dir(layout.path(Location::Directory(Directory::Checkouts))) {
-            Err(absent) if absent.kind() == io::ErrorKind::NotFound => Vec::new(),
-            listed => listed?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?,
-        };
-        for ancestor in working.ancestors() {
-            let digest = path_digest(ancestor);
-            let projects = checkouts.iter().filter_map(|name| name.to_str()).filter(|name| name.ends_with(&digest));
-            for project in projects {
-                match fs_err::read(layout.path(Location::CheckoutFolder { project })) {
-                    Ok(bytes) if bytes == ancestor.as_os_str().as_encoded_bytes() => return Ok(ancestor.to_owned()),
-                    Ok(_) => (),
-                    Err(absent) if matches!(absent.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => (),
-                    Err(failure) => return Err(failure),
-                }
+pub(crate) async fn source_root(home: &Path) -> Result<PathBuf, DeploymentError> {
+    let working = fs_err::tokio::canonicalize(".").await?;
+    let listed = entries(EngineHome::User(home).path(Location::Directory(Directory::Checkouts))).await?;
+    let projects = listed.iter().filter_map(|(path, _)| path.file_name()?.to_str()).collect::<Vec<_>>();
+    for ancestor in working.ancestors() {
+        let digest = path_digest(ancestor);
+        for project in projects.iter().filter(|project| project.ends_with(&digest)) {
+            if registered(home, project).await?.is_some_and(|checkout| checkout.folder == *ancestor) {
+                return Ok(ancestor.to_owned());
             }
         }
-        Ok(working)
-    })
-    .await
-    .map_err(io::Error::from)?
+    }
+    Ok(working)
 }

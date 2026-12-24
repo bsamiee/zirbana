@@ -5,40 +5,35 @@ use std::collections::BTreeMap;
 
 use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum, PortBinding};
 use itertools::Itertools;
-use serde::Serialize;
+use serde_json::Value;
+use zirbana::errors::grouped;
+use zirbana::project::Document;
 use zirbana_docker::Label;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{self, Change, Plan, Run};
+use zirbana_docker::projects::plan::{self, Change, Run};
+use zirbana_placement::{PlanError, resources};
 
-use super::{Local, ObservedContainer};
+use super::ObservedContainer;
+use crate::development::guest::Needed;
 use crate::machines::bootstrap::Installation;
 use crate::ownership::{WorkloadLabel, labelled};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
-pub struct Effects {
-    pub guest: Option<Action>,
-    pub restarted: Vec<Effect>,
-    pub engine: Vec<Effect>,
-    pub containers: Option<Vec<Effect>>,
-    pub services: Vec<Effect>,
-    pub daemons: Vec<Effect>,
-}
-
-#[derive(Debug, Serialize, derive_more::Display)]
-#[display("{kind} {name}: {change}")]
+#[derive(Debug, Clone, derive_more::Display)]
+#[display("{kind} {name}")]
 pub struct Effect {
     pub kind: Resource,
     pub name: String,
     pub change: Action,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "lowercase")]
 pub enum Resource {
+    Program,
+    Guest,
     Engine,
     Timer,
     Container,
@@ -49,8 +44,7 @@ pub enum Resource {
     Image,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "lowercase")]
 pub enum Action {
     Create,
@@ -63,6 +57,7 @@ pub enum Action {
     Remove,
     Unchanged,
     Pull,
+    Install,
     Load,
     Reload,
     Write,
@@ -72,13 +67,21 @@ pub enum Action {
     Blocked,
     #[display("settle an unfinished replacement")]
     Settle,
-    #[display("reconcile shares")]
-    Reconcile,
-    #[display("reconcile once Docker and published ports are known")]
+    #[display("planned once its programs are installed")]
     Deferred,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn runs(document: &Document) -> Result<Vec<resources::Run<()>>, PlanError> {
+    document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| resources::Run::local(app, name, process))).collect()
+}
+
+#[must_use]
+pub fn work<'effect>(effects: impl IntoIterator<Item = &'effect Effect>) -> Value {
+    let changing = effects.into_iter().filter(|effect| effect.is_changing()).map(|effect| (effect.change.to_string(), [effect.to_string()]));
+    grouped::<_, _, Vec<_>>(changing).into_iter().collect()
+}
 
 pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer> {
     let named = seen.containers.iter().filter_map(|container| {
@@ -112,26 +115,26 @@ impl From<&ContainerInspectResponse> for ObservedContainer {
     }
 }
 
-pub(super) fn effects(local: &Local) -> Effects {
-    let Local { guest, restarted, install, containers, services, deferred_services, daemons } = local;
-    let engine = |Installation { version, scope, differs, timer }: &Installation| {
-        let copy = Effect::new(Resource::Engine, format_args!("{version} {scope}"), if *differs { Action::Write } else { Action::Unchanged });
-        iter::chain([copy], timer.stages().flatten().map(|change| Effect::new(Resource::Timer, &change.service.name, (&change.action).into()))).collect::<Vec<_>>()
-    };
-    let reconcile = if *deferred_services { Action::Deferred } else { Action::Reconcile };
-    Effects {
-        guest: guest.as_ref().map(Action::from),
-        restarted: restarted.iter().map(|name| Effect::new(Resource::Container, name, Action::Restart)).collect(),
-        engine: install.iter().flat_map(engine).collect(),
-        containers: containers.as_ref().map(actions),
-        services: services.iter().map(|name| Effect::new(Resource::Service, name, reconcile)).collect(),
-        daemons: daemons.stages().flatten().map(|change| Effect::new(Resource::Daemon, &change.service.name, (&change.action).into())).collect(),
-    }
+pub(crate) fn guest(name: &str, Needed { needs_tools, change }: &Needed, restarted: &[String]) -> Vec<Effect> {
+    let tools = needs_tools.then(|| Effect::new(Resource::Program, "Lima", Action::Install));
+    let change = change.as_ref().map(Action::from).or_else(|| needs_tools.then_some(Action::Deferred)).map(|change| Effect::new(Resource::Guest, name, change));
+    tools.into_iter().chain(change).chain(restarted.iter().map(|container| Effect::new(Resource::Container, container, Action::Restart))).collect()
 }
 
-fn actions(plan: &Plan) -> Vec<Effect> { plan.steps.iter().map(|step| (&step.change).into()).collect() }
+#[must_use]
+pub fn installed(Installation { version, scope, differs, timer }: &Installation) -> Vec<Effect> {
+    let copy = Effect::new(Resource::Engine, format_args!("{version} {scope}"), if *differs { Action::Write } else { Action::Unchanged });
+    iter::once(copy).chain(supervised(Resource::Timer, timer)).collect()
+}
+
+#[must_use]
+pub fn supervised(kind: Resource, plan: &zirbana_service_manager::plan::Plan) -> Vec<Effect> {
+    plan.stages().flatten().map(|change| Effect::new(kind, &change.service.name, (&change.action).into())).collect()
+}
 
 impl Effect {
+    pub(crate) fn is_changing(&self) -> bool { self.change != Action::Unchanged }
+
     fn new(kind: Resource, name: impl fmt::Display, change: Action) -> Self { Self { kind, name: name.to_string(), change } }
 }
 
@@ -186,23 +189,5 @@ impl From<&zirbana_service_manager::plan::Action> for Action {
             zirbana_service_manager::plan::Action::Remove(_) => Self::Remove,
             zirbana_service_manager::plan::Action::Overridden(_) => Self::Blocked,
         }
-    }
-}
-
-impl Effects {
-    pub(super) fn executing(&mut self, operations: &crate::services::ports::Operations) { self.containers = Some(actions(&operations.plan)); }
-}
-
-// --- [DISPLAY] -------------------------------------------------------------------------
-
-impl fmt::Display for Effects {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.guest.iter().try_for_each(|change| writeln!(f, "guest: {change}"))?;
-        self.restarted.iter().chain(&self.engine).try_for_each(|effect| writeln!(f, "{effect}"))?;
-        match &self.containers {
-            Some(effects) => effects.iter().try_for_each(|effect| writeln!(f, "{effect}"))?,
-            None => writeln!(f, "containers: planned once Docker answers")?,
-        }
-        self.services.iter().chain(&self.daemons).try_for_each(|effect| writeln!(f, "{effect}"))
     }
 }

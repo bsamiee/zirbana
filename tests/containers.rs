@@ -127,8 +127,9 @@ pub(crate) fn holding(spec: &ContainerSpec) -> Result<ContainerInspectResponse, 
     Ok(ContainerInspectResponse {
         id: Some(format!("id-{name}")),
         name: Some(format!("/{name}")),
+        image: Some(image.digest.to_string()),
         config: Some(ContainerConfig {
-            image: Some(image.reference.clone()),
+            image: Some(image.digest.to_string()),
             labels: Some(spec.labels()?),
             env: body.env.clone(),
             cmd: body.cmd.clone(),
@@ -271,7 +272,7 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
     });
     ContainerInspectResponse { network_settings, ..held }
 }, |spec| recreated(spec, Difference::NETWORKS))]
-#[case::made_from_another_image(identity, |held| relabelled(held, "zirbana.image", &format!("sha256:{}", "a".repeat(64))), |spec| recreated(spec, Difference::IMAGE))]
+#[case::made_from_another_image(identity, |held| ContainerInspectResponse { image: Some(format!("sha256:{}", "a".repeat(64))), ..held }, |spec| recreated(spec, Difference::IMAGE))]
 #[case::unrelated_label(identity, |held| relabelled(held, "com.example.owner", "ops"), unchanged)]
 #[case::restore_default_restart_policy(
     identity,

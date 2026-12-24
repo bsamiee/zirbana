@@ -14,6 +14,11 @@ test = false
 doctest = false
 bench = false
 
+[[test]]
+name = "servers"
+path = "../../../tests/crates/databases/managed-databases/servers.rs"
+required-features = ["digitalocean"]
+
 [features]
 aws = [
     "dep:aws-sdk-rds",
@@ -49,9 +54,15 @@ rust_decimal = { workspace = true, optional = true }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
+strum.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
 zirbana-costs.workspace = true
+
+[dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
+tokio = { workspace = true, features = ["macros", "net", "rt"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [lints]
 workspace = true

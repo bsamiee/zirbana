@@ -8,11 +8,11 @@ use futures::future::join_all;
 use itertools::Itertools;
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::incus::{Endpoint, Project};
+use zirbana_accounts::incus::{Endpoint, Project, Row};
 use zirbana_accounts::rest::{Kind, Rest};
-use zirbana_accounts::{Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, Size, user_data};
 use crate::disks::check_exclusive;
@@ -119,9 +119,9 @@ struct InterfaceAddress {
 impl Kind<Project> for Machine {
     const ENDPOINT: Endpoint = Endpoint { names: &["instances"], query: &[("recursion", "1")] };
 
-    fn id(_: &Project, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Lookup::Owner(owner).name("vm").into_owned())) }
+    fn id(_: &Project, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name("vm", owner))) }
 
-    async fn observe(_: &Project, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Project, Row { id, native }: Row) -> Result<Observation<Self>, ProviderError> {
         let instance = PROVIDER.decode::<Instance>(native)?;
         let (immutable, power) = (instance.immutable().ok_or_else(|| ProviderError::incomplete(PROVIDER, &id))?, instance.power());
         let (config, devices, state) = (instance.expanded_config.unwrap_or_default(), instance.expanded_devices.unwrap_or_default(), instance.state.unwrap_or_default());
@@ -152,7 +152,7 @@ impl Kind<Project> for Machine {
         };
         let name = Some(instance.settings.description).filter(|text| !text.is_empty()).unwrap_or_else(|| id.clone());
         let owner = marked(instance.settings.config.as_ref());
-        Ok(Some(Observation { name: Some(name), location: member(&instance.location), ..Observation::new(id, immutable, owner, power.is_settled(), observed) }))
+        Ok(Observation { name: Some(name), location: member(&instance.location), ..Observation::new(id, immutable, owner, power.is_settled(), observed) })
     }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -165,7 +165,7 @@ impl Kind<Project> for Machine {
         let (source, image_profiles) = launch_source(project, requested).await?;
         let profiles = launch.profiles.clone().or(image_profiles).unwrap_or_else(|| vec!["default".to_owned()]);
         let identity = [(mark_key(), owner.to_string()), ("cloud-init.user-data".to_owned(), user_data(&launch.user, request.public_key))];
-        let name = Lookup::Owner(owner).name("vm").into_owned();
+        let name = Owner::name("vm", owner);
         let body = json!({
             "name": name,
             "description": request.name,

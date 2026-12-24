@@ -4,7 +4,6 @@ use std::process::ExitCode;
 use std::{env, io};
 
 use futures::future::LocalBoxFuture;
-use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::SecretString;
 use zirbana::project::Document;
@@ -84,10 +83,8 @@ fn up(project: Project) -> Result<ExitCode, CliError> {
         "up",
         Box::new(|lifetime, host| {
             Box::pin(defined(lifetime, host, async |run, definition| {
-                let session = run.bounded(async || Session::start(definition.document(), host, run.parallel).await).await?;
-                let files = session.files.iter().format_with("", |path, line| line(&format_args!("file {}\n", path.display())));
-                let processes = session.processes.iter().format_with("", |process, line| line(&format_args!("{process}\n")));
-                print(format!("{}{files}{processes}", session.services()).as_bytes())?;
+                let session = Box::pin(Session::start(run, definition.document(), host)).await?;
+                print(session.to_string().as_bytes())?;
                 session.hold(run).await.map(|()| ExitCode::SUCCESS)
             }))
         }),

@@ -130,8 +130,8 @@ impl Supplier<Tunnel> for Tunnels {
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Tunnel>>, ProviderError> {
         let found = match lookup {
             Lookup::Id(id) => self.client.find::<Native>(["accounts", &self.account, "cfd_tunnel", id]).await?.filter(|found| found.deleted_at.is_none()),
-            Lookup::Owner(_) => {
-                let name = lookup.name("tunnel");
+            Lookup::Owner(owner) => {
+                let name = Owner::name("tunnel", owner);
                 PROVIDER.unique(lookup, self.natives(Some(&name)).await?.into_iter().filter(|found| found.name == name))?
             }
         };
@@ -144,7 +144,7 @@ impl Supplier<Tunnel> for Tunnels {
     fn replay(&self) -> Replay { Replay::Name }
 
     async fn create(&self, (): <Tunnel as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let name = Lookup::Owner(owner).name("tunnel");
+        let name = Owner::name("tunnel", owner);
         let created = self.client.write::<Native>(self.request(Method::POST, &[])?.json(&json!({ "name": name, "config_src": MANAGED }))).await?;
         Ok(Submission::new(created.id, None))
     }

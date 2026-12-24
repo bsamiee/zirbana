@@ -3,7 +3,7 @@ use std::io;
 use bollard::body_try_stream;
 use bollard::container::PathStatResponse;
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
+use bollard::models::{ExecConfig, HostConfig};
 use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContainerOptions, UploadToContainerOptions};
 use futures::TryStreamExt;
 use secrecy::{ExposeSecret, SecretSlice};
@@ -13,10 +13,9 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 
 use crate::client::{Docker, joined};
-use crate::containers::connections::probe_image;
 use crate::containers::exec::Limits;
+use crate::containers::helpers::HelperContainer;
 use crate::containers::id_of;
-use crate::containers::temporary::Temporary;
 use crate::errors::{DockerError, found};
 use crate::projects::Namespace;
 
@@ -131,15 +130,13 @@ impl Docker {
         let own = ExecConfig { user: Some("0".to_owned()), cmd: Some(words("")), ..ExecConfig::default() };
         match self.output(container, own).await {
             Err(DockerError::Exited { status, .. }) if NOT_FOUND.contains(&status) => {
-                let image = self.acquire(&probe_image()?, None).await?.id.to_string();
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
-                let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
-                let helper = Temporary::start(self, namespace, body, None).await?;
-                let moved = async { helper.run(words(ROOT), Limits { .. }).await?.success(container, words("").join(" ")) }.await;
-                DockerError::cleaned(moved.map(drop), helper.close().await)
+                let started = HelperContainer::with_curl(self, namespace, host).await?;
+                started.scoped(async |helper| helper.run(words(ROOT), Limits { .. }).await?.success(container, words("").join(" "))).await
             }
-            moved => moved.map(drop),
+            moved => moved,
         }
+        .map(drop)
     }
 }
 

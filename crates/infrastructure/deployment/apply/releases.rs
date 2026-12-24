@@ -27,11 +27,11 @@ use super::Deploying;
 use super::hosts::Host;
 use crate::DeploymentError;
 use crate::application::configuration::{self, Configuration};
-use crate::application::container::process_name;
+use crate::application::container::{Mode, process_name};
 use crate::application::image::{Engine, Runnable};
-use crate::application::process::Launch;
+use crate::application::process::{Launch, Launcher};
 use crate::application::task::{Attempt, Purpose};
-use crate::application::{Runtime, deployed, finish, seeds, task, withdraw};
+use crate::application::{Runtime, finish, seeds, task, withdraw};
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, dns, origin, publications, routed};
 use crate::network::connectivity::Connectivity;
 use crate::release::{Contents, Replica, Running, is_resumed};
@@ -176,9 +176,11 @@ impl<'run> Deploying<'run> {
         let is_routed = self.placement.routes.iter().any(|route| matches!(&route.route.target, zirbana::route::Target::Declared(address) if *address == Address::from(reference)));
         let origin = self.paths(|paths| origin(paths, on))?;
         let running = Runtime { is_routed, origin, devices: &runtime.devices, release: self.release.identity.revision };
-        let target = (&runtime.docker, &runtime.daemon, &self.operator.project);
-        let row = (state.app, &reference.process, copies);
-        let (launched, failed) = deployed(target, (self.operator.document, self.named, self.host), row, (image, &configuration), (observed, &self.desired), &running).await?;
+        let target = (&self.operator.project, &runtime.daemon);
+        let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
+        let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
+        let row = (state.app, &reference.process, replicas.as_slice(), mode);
+        let (launched, failed) = Launcher { docker: &runtime.docker, observed, desired: &self.desired }.replicas(target, row, (image, &configuration)).await?;
         let images = state.runnable.get().into_iter().flatten().map(|(machine, (_, digest))| (machine.clone(), digest.clone())).collect::<BTreeMap<_, _>>();
         let placed = launched.iter().filter_map(|launch| Some((launch.name.clone(), replica(on.name(), launch)?))).collect::<Vec<_>>();
         let advancing = state.record.advance(self.claim, |held| {
@@ -201,28 +203,14 @@ impl<'run> Deploying<'run> {
         let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some());
         let is_here = sent.as_ref().is_none_or(|sent| sent.machine.as_ref() == Some(on));
         is_here.ok_or_else(|| refused(&step.change.address, "was started on a different machine"))?;
-        let attempt = match &process.run {
+        let due = match &process.run {
             Trigger::Continuous => return Ok(Outputs::default()),
-            Trigger::Release => {
-                let purpose = Purpose::Release(state.identity);
-                let is_finished = Attempt::finished(step)?.is_some_and(|finished| finished.purpose == purpose);
-                match sent {
-                    Some(sent) if sent.purpose == purpose => sent,
-                    None if is_finished => return Ok(step.standing().cloned().unwrap_or_default()),
-                    earlier => {
-                        OptionFuture::from(earlier.as_ref().map(|earlier| task::finish_earlier(&runtime.docker, &step.change.address, earlier))).await.transpose()?;
-                        Attempt::new(purpose, Some(on.clone()))
-                    }
-                }
-            }
-            Trigger::Seed(key) => {
-                let unbound = || DeploymentError::Unsupported { target: app.id.name().clone(), reason: format!("{name} has no bound database request {key} on {on}") };
-                let bound = seeds::binding(app, &zirbana_placement::connection::Bindings::new(&host.target.instances), key)?.ok_or_else(unbound)?;
-                match seeds::attempt((&runtime.docker, project), &self.claim.state().contents.record, bound, step).await? {
-                    Either::Left(outputs) => return Ok(outputs),
-                    Either::Right(attempt) => attempt,
-                }
-            }
+            Trigger::Release => task::released(&runtime.docker, (Purpose::Release(state.identity), Some(on.clone())), step).await?,
+            Trigger::Seed(key) => seeds::attempt((&runtime.docker, project), app, (name, key), (&host.target.instances, &self.claim.state().contents.record), step).await?,
+        };
+        let attempt = match due {
+            Either::Left(outputs) => return Ok(outputs),
+            Either::Right(attempt) => attempt,
         };
         let prepare = async { Ok((state.runnable(on.name())?, self.configured(state, host).await?)) };
         let device = runtime.devices.get(&(ProcessReference { app: app.id.clone(), process: name.clone() }, NonZero::<usize>::MIN));

@@ -70,11 +70,28 @@ Store `owner` before the call. After a lost reply, read `Lookup::Owner(owner)`. 
 - `Address::moves_directly` is true on AWS and DigitalOcean. Elsewhere, unassign the address before assigning it
 - `Observation::failure` holds the reason a provider gives for a resource that will never become ready
 
-## [04]-[OFFERS]
+## [04]-[SURVEY_AN_ACCOUNT]
+
+`inventory::Compute` belongs to the same accounts. Its `survey` reads the machines, disks, snapshots, images and addresses of an account and location before a team adopts any of them.
+
+```rust
+use zirbana_accounts::{Declaration, Records};
+use zirbana_compute::inventory::{Compute, Declared, Inventory};
+use zirbana_compute::machines::{Change, Size};
+
+pub async fn review(account: &dyn Compute, records: &Records, machine: &str, size: &Size) -> Inventory {
+    let machines = vec![Declaration { id: machine, changes: vec![Change::Resize(size)] }];
+    account.survey(records, &Declared { machines, ..Declared::default() }).await
+}
+```
+
+`Inventory` serializes whole and prints one line per resource with its holder, its changes and its conflicts. A kind the provider does not offer is `None`. `Declared` names a disk or address with the machine it attaches to, which the survey reads first.
+
+## [05]-[OFFERS]
 
 `offers::Catalog` belongs to the same accounts. `offers` reads every size a location sells, or the one it is given, and `offer` returns that one. From `quotas::Allowance`, `quotas` and `reservations` state how much of a size the account can still start. A quota the provider reports in part is an error beside the complete ones. `warnings` and `price_warnings` list each fact the provider left out of an offer.
 
-## [05]-[PROVIDER_DETAILS]
+## [06]-[PROVIDER_DETAILS]
 
 - Azure needs a resource group to create, and reads and changes resources in any group. Interfaces created with a machine are deleted with it
 - For an Azure address, name the full IP configuration ID and use its address family. Images come from generalized machines

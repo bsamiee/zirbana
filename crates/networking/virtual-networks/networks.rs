@@ -1,7 +1,7 @@
 use futures::{StreamExt, TryStreamExt, stream};
-use zirbana_accounts::{Discovery, ProviderError, Supplier};
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::{Lookup, Owner};
+use zirbana_accounts::Owner;
+use zirbana_accounts::{Discovery, ProviderError, Supplier};
 
 use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Peering, Resource, RouteTable, Subnet};
 use crate::topology::NetworkSpec;
@@ -49,7 +49,7 @@ impl dyn Networks + '_ {
 }
 
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
-fn named(owner: uuid::Uuid) -> String { Lookup::Owner(owner).name(NAME).into_owned() }
+fn named(owner: uuid::Uuid) -> String { Owner::name(NAME, owner) }
 
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
 fn named_owner(name: &str) -> Option<Owner> { Owner::named(NAME, name) }

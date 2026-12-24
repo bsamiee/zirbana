@@ -48,7 +48,7 @@ async fn runners_that_publish_one_capture_together_end_with_one_image() -> Resul
     let registry = Client::new(AuthConfig::default());
     let found = Capture::find(&registry, &repository, &capture.definition().digest()).await?;
     assert!(matches!(&found, Some(Artifact::Image(image)) if *image == first), "a third runner finds {first}, got {found:?}");
-    let inspected = registry.find(&capture.definition().published_in(&repository)).await?.ok_or("the capture's tag names no image")?;
+    let inspected = registry.inspect(&capture.definition().published_in(&repository)).await?;
     let runs = inspected.variants.iter().map(|variant| platforms::display(&variant.platform).to_string()).collect::<BTreeSet<_>>();
     assert_eq!(runs, BTreeSet::from(["linux/amd64", "linux/arm64"].map(str::to_owned)), "platforms of {first}");
     let platform = &docker.daemon().await?.platform;

@@ -28,7 +28,8 @@ impl Supplier<Zone> for Project {
     fn list(&self) -> Discovery<'_, Zone> { zones(self, None) }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> {
-        let answer = self.client.open(ManagedZones::builder()).await?.get().set_project(&self.id).set_managed_zone(lookup.name("zone")).send().await;
+        let Lookup::Id(name) = lookup else { return lookup.select(PROVIDER, self.list()).await };
+        let answer = self.client.open(ManagedZones::builder()).await?.get().set_project(&self.id).set_managed_zone(name).send().await;
         optional(answer, "read the Cloud DNS managed zone")?.map(|held| observed(self, &held)).transpose()
     }
 
@@ -36,7 +37,7 @@ impl Supplier<Zone> for Project {
         if let Some(made) = made(self, domain, owner).await? {
             return Ok(made);
         }
-        let body = ManagedZone::new().set_name(Lookup::Owner(owner).name("zone")).set_dns_name(dns_name(domain)?).set_description(format!("Records of {domain}"));
+        let body = ManagedZone::new().set_name(Owner::name("zone", owner)).set_dns_name(dns_name(domain)?).set_description(format!("Records of {domain}"));
         let body = body.set_labels([(Owner::KEY, owner.to_string())]).set_visibility(managed_zone::Visibility::Public);
         let made = self.client.open(ManagedZones::builder()).await?.create().set_project(&self.id).set_body(body).set_client_operation_id(owner).send().await;
         let id = made.map_err(write_error("create a public Cloud DNS zone"))?.name.ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed())?;

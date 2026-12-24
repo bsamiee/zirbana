@@ -15,7 +15,7 @@ use zirbana_accounts::azure::{Reference, Resource as Native, ResourceType, Revis
 use zirbana_accounts::rest::Rest;
 use zirbana_accounts::{Discovery, Observation, Operation, Owner, Progress, ProviderError, Refusal, Supplier};
 
-use super::{NETWORKS, NativeSubnet, PROVIDER, SUBNETS, VirtualNetwork, attached, detach, edit, sibling, tagged};
+use super::{NETWORKS, NativeSubnet, PROVIDER, SUBNETS, VirtualNetwork, attached, detach, edit, sibling};
 use crate::networks::part_name;
 use crate::resources::{Firewall, IngressRule, Perimeter, Ports, Protocol};
 
@@ -88,7 +88,7 @@ impl Supplier<Firewall> for Subscription {
         let owner = found.owning_request().ok_or_else(|| PROVIDER.refuse(&found.identity.id, "its rules need an owner"))?;
         let (held, group) = (&found.observed, sibling(self, GROUPS, owner)?);
         let Some(covered) = &held.subnets else {
-            return self.client.change(Method::Put, &self.url(GROUPS, &group)?, Some(Revision::New), attempt, Some(&tagged(self, owner, &json!({}))?)).await;
+            return self.client.change(Method::Put, &self.url(GROUPS, &group)?, Some(Revision::New), attempt, Some(&self.tracked(owner, json!({ "properties": {} }))?)).await;
         };
         if let Some((_, subnet)) = wanted.subnets.iter().find(|(range, _)| !covered.contains(*range)) {
             let guard = self.client.resource::<NativeSubnet>(&self.url(SUBNETS, subnet)?).await?.and_then(|native| attached(native.properties?.network_security_group.as_ref()));

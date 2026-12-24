@@ -40,7 +40,7 @@ impl Catalog for Account {
         let unreported = replicas.is_none().then(|| format!("Read replica support differs or is unreported for {}", terms.size));
         let warnings = failures.chain(unpriced).chain(unreported).collect();
         Ok(Some(Offer {
-            engine: terms.engine,
+            engine: terms.engine.clone(),
             versions,
             zones: options.iter().flat_map(|row| row.availability_zones()).filter_map(|zone| zone.name().map(str::to_owned)).collect(),
             storage: options.iter().filter_map(|row| row.storage_type().map(str::to_owned)).collect(),

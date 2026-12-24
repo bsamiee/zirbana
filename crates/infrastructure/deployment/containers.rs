@@ -14,6 +14,7 @@ use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, 
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::quantities::Size;
+use zirbana::reference::Address;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
 use zirbana_docker::containers::name_of;
@@ -25,7 +26,7 @@ use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Gateway, Host, Label, Project};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
-use zirbana_registry::{Client, PinnedImage};
+use zirbana_registry::{Client, PinnedImage, RegistryError};
 
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
@@ -121,8 +122,8 @@ pub(crate) async fn planned(
     observed: &Observation,
     (host, docker, daemon): (&crate::host::Host, &Docker, &Daemon),
     lifetime: ServiceLifetime<'_>,
-    (resolved, bound): (Option<&HashMap<Reference, PinnedImage>>, NonZero<usize>),
-) -> Result<Plan, DeploymentError> {
+    images: impl Fn(&Reference) -> Result<PinnedImage, DeploymentError>,
+) -> Result<(Plan, Vec<(Address, DeploymentError)>), DeploymentError> {
     let (machine, home, privilege) = match docker.host() {
         Host::Ssh(connection) => (Machine::from(connection.clone()), EngineHome::System, Privilege::Root),
         _ => (Machine::Local, EngineHome::User(&host.home), Privilege::User),
@@ -139,15 +140,11 @@ pub(crate) async fn planned(
     let read = read.into_iter().map(|(file, bytes)| Deadline::decode(&file, &bytes).map(|deadline| (file, deadline))).collect::<Validated<BTreeMap<_, _>, _>>().ok()?;
     let deadlines = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect::<BTreeMap<_, _>>();
     let has_expired = |container: &Container<_>| expired.get(&project.container_name(container.id.name())).is_some_and(|file| read.contains_key(file));
-    let pending = containers.iter().filter(|container| !has_expired(container)).collect::<Vec<_>>();
-    let unresolved = pending.iter().map(|container| &container.image).filter(|_| resolved.is_none());
-    let found = resolve_images((docker, &daemon.platform), unresolved, host, bound).await?;
     let protected = observed.containers.iter().filter(|container| ingress.is_some_and(|scope| scope.protects(container)));
     let handed = protected.filter_map(|container| ContainerScope::declared(project, container)).collect::<BTreeSet<_>>();
     let now = Timestamp::now();
-    let wanted = pending.into_iter().map(|container| {
-        let image = resolved.and_then(|images| images.get(&container.image)).or_else(|| found.get(&container.image)).ok_or_else(|| DockerError::Missing { subject: container.image.whole() })?;
-        let mut row = declared(project, container, daemon.gateway, image, now, (&observed.containers, &deadlines))?;
+    let specified = |container: &Container<_>| {
+        let mut row = declared(project, container, daemon.gateway, &images(&container.image)?, now, (&observed.containers, &deadlines))?;
         let routed = ingress.filter(|scope| scope.routed.contains(&container.id));
         if routed.is_some() || handed.contains(&container.id) {
             row.retention = Retention::KeepRunning;
@@ -165,8 +162,10 @@ pub(crate) async fn planned(
             row.project = row.project.owned_by(owner.clone());
         }
         Ok::<_, DeploymentError>(row)
-    });
-    Ok(Plan::new(project, &wanted.collect::<Result<Vec<_>, _>>()?, parts, observed)?)
+    };
+    let pending = containers.iter().filter(|container| !has_expired(container));
+    let (wanted, refused): (Vec<_>, Vec<_>) = pending.map(|container| specified(container).map_err(|error| Box::new((Address::from(&container.id), error)))).partition_result();
+    Ok((Plan::new(project, &wanted, parts, observed)?, refused.into_iter().map(|refused| *refused).collect()))
 }
 
 pub(crate) async fn resolve_images<'read>(
@@ -174,14 +173,14 @@ pub(crate) async fn resolve_images<'read>(
     references: impl IntoIterator<Item = &'read Reference>,
     host: &crate::host::Host,
     bound: NonZero<usize>,
-) -> Result<HashMap<&'read Reference, PinnedImage>, DeploymentError> {
+) -> Result<HashMap<&'read Reference, Result<PinnedImage, RegistryError>>, DeploymentError> {
     let registry = Client::new(host.registries(None));
     let (mut images, missing): (HashMap<_, _>, Vec<_>) = stream::iter(references.into_iter().unique())
         .map(async |reference| {
             if reference.digest().is_some() {
                 let pinned = PinnedImage::parse(&reference.whole())?;
                 if docker.image(&pinned.reference, Some(platform)).await?.is_some_and(|image| image.has_digest(&pinned.digest)) {
-                    return Ok(Either::Left((reference, pinned.with_credentials(registry.credentials()).await?)));
+                    return Ok(Either::Left((reference, Ok(pinned.with_credentials(registry.credentials()).await?))));
                 }
             }
             Ok::<_, DeploymentError>(Either::Right(reference))
@@ -191,13 +190,8 @@ pub(crate) async fn resolve_images<'read>(
         .await?
         .into_iter()
         .partition_map(core::convert::identity);
-    let (resolved, failures): (Vec<_>, Vec<_>) =
-        registry.resolve_all(missing).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
-            Ok((image, _)) => Either::Left((reference, image)),
-            Err(error) => Either::Right(error),
-        });
-    images.extend(resolved);
-    NEVec::try_from_vec(failures).map_or(Ok(images), |errors| Err(errors.into()))
+    images.extend(registry.resolve_all(missing).await.into_iter().map(|(reference, result)| (reference, result.map(|(image, _)| image))));
+    Ok(images)
 }
 
 fn check(probe: &Probe<NonZero<u16>>) -> Check {

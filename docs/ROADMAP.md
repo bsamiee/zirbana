@@ -6,13 +6,13 @@ Paths start at `crates/` unless they name a repository root. `deployment/` means
 
 ## [01]-[EXECUTABLE_CHANGES]
 
-Run every operation through one graph. Named apply, with the previews, promotions and rollbacks that use it, and removal run on [`infrastructure/provisioning`](../crates/infrastructure/deployment/README.md#01-named_apply). Move local apply onto it, and delete the order it keeps. Pass native identities and host keys as typed outputs of their producers. Each effect reports its reason, interruption, cost, data impact and result.
+Pass native identities and host keys as typed outputs of their producers, in place of reads from the state during a run.
 
 Compare what a plan can only assume today. A review states a schema by its digest and calls its interruption unknown. Show the statements `databases/postgres` would run. Read the live unit of each daemon before the review, and the digest of a program that is already on its host. Bind an app whose machine does not exist yet to its own capture in place of the whole checkout.
 
-State and concurrency. Rollback, removal, repair and previews still claim a whole environment. Claim what they write and read, as `apply` does.
+State and concurrency. Previews, backups, daemon restarts and `state repair` without a machine still claim a whole environment. Claim what they write and read, as `apply` does.
 
-Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Show in the plan what `cloud/accounts` discovers in an account, with its owners, managed fields and conflicts, before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
+Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Call `survey` of `cloud/compute` and `databases/managed-databases` from `deployment/inventory`, so the plan shows what an account holds, with owners, managed fields and conflicts, before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
 
 ## [02]-[OPERABLE_RELEASES]
 

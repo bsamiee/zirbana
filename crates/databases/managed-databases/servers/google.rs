@@ -17,7 +17,7 @@ use zirbana_accounts::cloud_sql::submit;
 use zirbana_accounts::google::{Project, items, optional};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Submission, Supplier};
 
-use super::{Access, Backup, Capacity, Change, Connection, Engine, Request, Restore, Role, Server, Source, gibibytes, is_standby, networks, postgres_endpoint, reachable};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Request, Restore, Role, Server, Source, check_engine, is_standby, networks, reachable};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -32,20 +32,20 @@ impl Supplier<Server> for Project {
             let client = self.client.open(SqlInstancesService::builder()).await?;
             Ok::<_, ProviderError>(items(client.list().set_project(&self.id).by_item()).map_err(ProviderError::sdk(PROVIDER, "list the Cloud SQL instances")))
         };
-        rows.into_stream().try_flatten().try_filter_map(|native| core::future::ready(describe(native).transpose())).boxed()
+        rows.into_stream().try_flatten().and_then(async |native| describe(native)).boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Server>>, ProviderError> {
         match lookup {
             Lookup::Owner(_) => lookup.select(PROVIDER, self.list()).await,
-            Lookup::Id(id) => native(self, id).await?.and_then(describe).transpose(),
+            Lookup::Id(id) => native(self, id).await?.map(describe).transpose(),
         }
     }
 
     fn replay(&self) -> Replay { Replay::Name }
 
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        (request.engine == Engine::Postgres).ok_or_else(|| PROVIDER.refuse(request.engine, Refusal::Unsupported("Cloud SQL runs no such engine")))?;
+        check_engine(&request, PROVIDER)?;
         let region = self.location.region.as_deref().ok_or_else(|| PROVIDER.refuse(request.name, "a Cloud SQL instance needs a region"))?;
         let addresses = IpConfiguration::new()
             .set_ipv4_enabled(request.network.is_none())
@@ -56,7 +56,7 @@ impl Supplier<Server> for Project {
             .set_tier(&request.capacity.size)
             .set_edition(edition(&request.capacity.size))
             .set_availability_type(availability(request.capacity)?)
-            .set_or_clear_data_disk_size_gb(gibibytes::<i64>(PROVIDER, request.capacity.storage_bytes)?)
+            .set_or_clear_data_disk_size_gb(request.capacity.storage_bytes.map(|bytes| PROVIDER.gibibytes::<i64>(bytes)).transpose()?)
             .set_user_labels([(Owner::KEY, owner.to_string())])
             .set_ip_configuration(addresses)
             .set_or_clear_location_preference(self.location.zone.as_ref().map(|zone| LocationPreference::new().set_zone(zone)))
@@ -93,7 +93,7 @@ impl Supplier<Server> for Project {
     async fn apply(&self, found: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let changed = |settings: Settings| match change {
             Change::Resize(capacity) => {
-                let size = gibibytes(PROVIDER, capacity.growth(found))?.or(settings.data_disk_size_gb);
+                let size = capacity.growth(found).map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?.or(settings.data_disk_size_gb);
                 Ok(settings.set_tier(&capacity.size).set_edition(edition(&capacity.size)).set_availability_type(availability(capacity)?).set_or_clear_data_disk_size_gb(size))
             }
             Change::Admit(sources) => {
@@ -149,8 +149,14 @@ async fn patch(project: &Project, found: &Observation<Server>, change: impl FnOn
     submit(project, "change the Cloud SQL instance", |client| client.patch().set_project(&project.id).set_instance(id).set_body(body).send().boxed()).await.map(Some)
 }
 
-fn describe(native: DatabaseInstance) -> Option<Result<Observation<Server>, ProviderError>> {
-    let version = native.database_version.name()?.strip_prefix("POSTGRES_")?.to_owned();
+fn describe(native: DatabaseInstance) -> Result<Observation<Server>, ProviderError> {
+    let release = native.database_version.name().and_then(|release| release.split_once('_'));
+    let (family, version) = release.map(|(family, version)| (family, version.to_owned())).ok_or_else(|| ProviderError::incomplete(PROVIDER, &native.name))?;
+    let (engine, port) = match family {
+        "POSTGRES" => (Engine::Postgres, 5432),
+        "MYSQL" => (Engine::Other("mysql".to_owned()), 3306),
+        family => (Engine::Other(family.to_ascii_lowercase()), 1433),
+    };
     let present = |text: String| (!text.is_empty()).then_some(text);
     let immutable = immutable(&native);
     let role = match (native.master_instance_name.is_empty(), &native.instance_type) {
@@ -168,14 +174,14 @@ fn describe(native: DatabaseInstance) -> Option<Result<Observation<Server>, Prov
         (DnsScope::Instance, ConnectionType::PrivateServicesAccess | ConnectionType::PrivateServiceConnect) => Some((mapping.name, true)),
         _ => None,
     });
-    let endpoints = addresses.chain(names).filter(|(host, _)| !host.is_empty()).map(|(host, private)| postgres_endpoint(host, role, Some(private))).collect();
+    let endpoints = addresses.chain(names).filter(|(host, _)| !host.is_empty()).map(|(host, private)| Endpoint { host, port, role, private: Some(private), tls: None }).collect();
     let settings = native.settings.unwrap_or_default();
     let owner = Owner::among(settings.user_labels.iter().map(|(key, value)| (key.as_str(), value.as_str())));
     let has_standby = settings.availability_type == SqlAvailabilityType::Regional;
     let access = settings.ip_configuration.unwrap_or_default();
     let state = native.state.name().filter(|_| native.state != SqlInstanceState::Unspecified).map(str::to_owned);
     let observed = Server {
-        engine: Engine::Postgres,
+        engine,
         version: Some(version),
         capacity: present(settings.tier).map(|size| Capacity::observed(size, has_standby, settings.data_disk_size_gb)),
         state,
@@ -185,13 +191,13 @@ fn describe(native: DatabaseInstance) -> Option<Result<Observation<Server>, Prov
         endpoints,
         connection_name: present(native.connection_name),
     };
-    Some(Ok(Observation {
+    Ok(Observation {
         name: Some(native.name.clone()),
         location: Location { region: present(native.region), zone: present(native.gce_zone) },
         revision: present(native.etag),
         failure: (native.state == SqlInstanceState::Failed).then(|| "the Cloud SQL instance failed".to_owned()),
         ..Observation::new(native.name, immutable, owner, native.state == SqlInstanceState::Runnable, observed)
-    }))
+    })
 }
 
 fn immutable(native: &DatabaseInstance) -> String { native.create_time.as_ref().map_or_else(|| native.name.clone(), |at| format!("{}@{}.{:09}", native.name, at.seconds(), at.nanos())) }

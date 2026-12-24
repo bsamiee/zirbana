@@ -116,8 +116,8 @@ pub enum DockerError {
     Lifetime { time: jiff::SignedDuration },
     #[error("`{image}` is not the image {digest}")]
     ImageChanged { image: String, digest: Digest },
-    #[error("Docker has no runnable image {digest}")]
-    ImageMissing { digest: Digest },
+    #[error("Docker has no runnable image `{image}`")]
+    ImageMissing { image: String },
     #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
     Cleanup {
         #[source]

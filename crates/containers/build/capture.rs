@@ -12,7 +12,7 @@ use secrecy::SecretString;
 use tokio::sync::OnceCell;
 use zirbana_docker::{Docker, DockerError};
 use zirbana_registry::layout::{Kind, Layer};
-use zirbana_registry::{Client, InspectedImage, Layout, PinnedImage, RegistryError, platforms};
+use zirbana_registry::{Client, Layout, PinnedImage, RegistryError, platforms};
 
 use crate::buildkit::{Builder, FileTree, Observer};
 use crate::definition::{Image, ImageDefinition, Recipe, part, tagged};
@@ -104,10 +104,10 @@ impl Capture {
 
     pub async fn find(registry: &Client, repository: &Reference, digest: &Digest) -> Result<Option<Artifact>, BuildError> {
         let target = tagged(repository, digest.digest().to_owned());
-        if let Some(InspectedImage { image, .. }) = registry.find(&target).await? {
+        if let Some(image) = registry.find(&target).await? {
             return Ok(Some(Artifact::Image(image)));
         }
-        let Some(InspectedImage { image, .. }) = registry.find(&part(&target, CAPTURE)).await? else { return Ok(None) };
+        let Some(image) = registry.find(&part(&target, CAPTURE)).await? else { return Ok(None) };
         let capture = Self::unpack(registry, &image).await?;
         let found = capture.definition.digest();
         if found == *digest { Ok(Some(Artifact::Capture(capture))) } else { Err(RegistryError::Content { expected: digest.clone(), found }.into()) }
@@ -116,7 +116,7 @@ impl Capture {
     pub async fn publish(&self, registry: &Client, repository: &Reference) -> Result<PinnedImage, BuildError> {
         let target = part(&self.definition.published_in(repository), CAPTURE);
         match registry.find(&target).await? {
-            Some(InspectedImage { image, .. }) => Ok(image),
+            Some(image) => Ok(image),
             None => Ok(registry.publish(&self.pack().await?, &target).await?),
         }
     }
@@ -136,18 +136,20 @@ impl Capture {
 
     async fn push(&self, builders: &[Builder], target: &Reference, build: &Build<'_>) -> Result<PinnedImage, NEVec<BuildError>> {
         let registry = build.registry;
-        if let Some(InspectedImage { image, .. }) = registry.find(target).await.map_err(BuildError::from)? {
+        if let Some(image) = registry.find(target).await.map_err(BuildError::from)? {
             return Ok(image);
         }
-        let files = FileTree::read(&self.source).await?;
-        self.publish(registry, build.repository).await?;
+        let (files, packed, capture) = (FileTree::read(&self.source).await?, self.pack().await?, part(target, CAPTURE));
+        if registry.find(&capture).await.map_err(BuildError::from)?.is_none() {
+            registry.publish(&packed, &capture).await.map_err(BuildError::from)?;
+        }
         let tag = |platform: &Platform| part(target, &platforms::display(platform).to_string());
         let attempted = future::join_all(self.definition.platforms.iter().map(async |platform| {
             let (tag, definition) = (tag(platform), self.definition.clone().on(NEVec::new(platform.clone())));
             let offers = |builder: &Builder| builder.platforms().iter().position(|offered| platforms::matches(offered, platform)).or(definition.cross.then_some(usize::MAX));
             let nearest = builders.iter().filter_map(|builder| Some((offers(builder)?, builder))).min_by_key(|(rank, _)| *rank);
             match (registry.find(&tag).await?, nearest) {
-                (Some(InspectedImage { image, .. }), _) => Ok::<_, BuildError>(Some(image.digest)),
+                (Some(image), _) => Ok::<_, BuildError>(Some(image.digest)),
                 (None, Some((_, builder))) => {
                     let digest = builder.image(&tag.whole(), &definition, files.clone(), build).await?;
                     let pushed = PinnedImage::new(&target.clone_with_digest(digest.to_string()), digest, None).with_credentials(registry.credentials()).await?;
@@ -158,16 +160,16 @@ impl Capture {
         }));
         let settled = future::join_all(iter::zip(&self.definition.platforms, attempted.await).map(async |(platform, digest)| match digest? {
             Some(digest) => Ok(digest),
-            None => Ok(registry.find(&tag(platform)).await?.ok_or_else(|| BuildError::Unoffered { platform: platforms::display(platform).to_string() })?.image.digest),
+            None => Ok(registry.find(&tag(platform)).await?.ok_or_else(|| BuildError::Unoffered { platform: platforms::display(platform).to_string() })?.digest),
         }));
         let (digests, failed): (Vec<Digest>, Vec<BuildError>) = settled.await.into_iter().partition_result();
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)?;
         let named = async {
             let image = registry.join(target, &digests).await?;
-            registry.attach(&image, &self.pack().await?).await?;
-            Ok::<_, BuildError>(registry.copy(&image, target).await?)
+            registry.attach(&image, &packed).await?;
+            registry.copy(&image, target).await
         };
-        Ok(named.await?)
+        Ok(named.await.map_err(BuildError::from)?)
     }
 
     // --- [ENGINES]
@@ -192,7 +194,7 @@ impl Capture {
         let layout = OnceCell::new();
         let lacking = iter::zip(engines, held).filter(|(docker, held)| !ptr::eq(**docker, origin) && held.as_ref() != Some(&digest));
         let copied = stream::iter(lacking).map(async |(docker, _)| {
-            let layout = layout.get_or_try_init(|| origin.export_image(&digest, platforms)).await?;
+            let layout = layout.get_or_try_init(|| origin.export_image(&name, platforms)).await?;
             stream::iter(platforms).map(Ok).try_for_each(async |platform| docker.import_image(layout, platform).await.map(drop)).await
         });
         copied.buffer_unordered(bound).try_collect::<()>().await?;

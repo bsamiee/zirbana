@@ -17,7 +17,7 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 
 `Host` identifies the project directory, user home, engine executable and program search path. `Run` holds the cancellation, time limit and concurrency limit of one request. Clone it to share them between operations. Choose `Target::Local` for this computer or `Target::Named` for an environment in the definition.
 
-- `inspect` returns a report. Use `Plan::partial()` to distinguish incomplete observations and `Plan::changes()` to read the graph `apply` runs
+- `inspect` returns a report. Use `Plan::partial()` to distinguish incomplete observations and `Plan::changes` to read the graph `apply` runs
 - Name apps in `Apps` to plan and apply those alone. An empty set covers the environment
 - `rollout::apply` plans and applies a change from the document
 - `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
@@ -60,6 +60,8 @@ Services, databases, queues, containers, daemons and processes have a record too
 
 Runs for chosen apps change what [placement](../placement/README.md#02-selections) includes. What those apps need and already have stays as it is. Undeclared apps, containers and open ports are left to a run for the whole environment. Runs for different apps claim different addresses and proceed at the same time, unless both change something they share.
 
+Rollback is an apply of the apps it moves. Removing what a definition no longer names claims those objects and the owners of their containers. `state settle` and `state adopt` claim their object, and `state repair` with a machine claims what runs there. Removing every workload or an app that an earlier release did not have needs the whole environment.
+
 Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.
 
 Each supplier object has one record at its address, with its declared settings, native identity and open request. `app:<name>/release` records what an app runs, with its images, containers and loaded routes. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
@@ -72,3 +74,25 @@ Repeating `apply` continues with what is missing. Release tasks interrupted unde
 - `released` and `removed` name apps
 - `withheld` names changes with what each waits for. An empty wait means that the run ended first
 - `failures` hold the address each error belongs to
+
+## [02]-[LOCAL_APPLY]
+
+`Session::start` and `rollout::apply` on `Target::Local` build the same changes for this computer, `machine:local`, with the same records. A session also starts the apps. Its containers, except those that a local apply made, end with its last holder.
+
+| [INDEX] | [ADDRESS]                           | [STARTS_AFTER]                                       | [LEFT_OUT]                      |
+| :-----: | :---------------------------------- | :--------------------------------------------------- | :------------------------------ |
+|  [01]   | `machine:local`                     | Nothing. Installs the engine that daemons need       | Same engine and timer           |
+|  [02]   | `machine:local/daemons`             | Engine. Each daemon by itself                        | Units as declared               |
+|  [03]   | `machine:local/runtime`             | Nothing. Starts the Mac guest or Docker              | Nothing here uses Docker        |
+|  [04]   | `machine:local/services`            | Runtime. Each service and container by itself        | Nothing here uses Docker        |
+|  [05]   | `instance`, databases and queues    | Own service, and services it exchanges messages with | Never, as it reads live state   |
+|  [06]   | `machine:local/daemon:outbox-relay` | Databases that exchange messages                     | Local apply, no messages        |
+|  [07]   | Image of an app                     | Runtime                                              | Local apply                     |
+|  [08]   | Tasks and processes of an app       | Image, own databases, called processes, tasks        | Local apply, tasks already done |
+|  [09]   | Release of an app, `machine:local`  | Processes of that app, then every app                | Nothing obsolete                |
+
+`plan` shows these changes. The work of `machine:local` and its parts names each native object they create, replace, start or remove, and programs to install such as Lima. It needs no running Docker.
+
+Tasks are recorded with the digest of their image, their declaration, their settings and the identity of each database they use. They run again when one of these differs, or when the last run failed or was interrupted. A seed runs once in each database that local apply or a session created. When `up` is killed, the lease process records finished tasks before it removes the containers of the session.
+
+`Session::outcome` holds `withheld` and `failures`. `Session::start` returns an error when nothing serves. `Session::hold` returns the failures once the session ends.

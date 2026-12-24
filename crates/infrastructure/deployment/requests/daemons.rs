@@ -132,7 +132,7 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         let ownership = checkout(&document.backend, &host.root);
         let _holding = match ACTION {
             DaemonAction::Status => None,
-            DaemonAction::Restart => Some(run.bounded(async || host.register(&ownership).await).await?),
+            DaemonAction::Restart => Some(run.bounded(async || host.lock(&ownership).await.map_err(DeploymentError::from)).await?),
         };
         let name = format!("{}{}", service_prefix(&ownership), self.name.name());
         run.bounded(async || self.complete(run, report, installed(None, &manager(Machine::Local, &host.home), &name).await).await).await
@@ -143,7 +143,7 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         match ACTION {
             DaemonAction::Status => run.bounded(async || self.remote(run, (&operator, named), &operator.state().await?, report).await).await,
             DaemonAction::Restart => {
-                let restarted = operator.claimed(run, format_args!("daemon restart {}", self.name), async |claim| self.remote(run, (&operator, named), &claim.state(), report).await).await;
+                let restarted = operator.claimed(run, (zirbana_state::Scope::everything(), format_args!("daemon restart {}", self.name)), async |claim| self.remote(run, (&operator, named), &claim.state(), report).await).await;
                 match restarted {
                     Err(error) if !report.instances.is_empty() => Ok(Some(error)),
                     outcome => outcome,

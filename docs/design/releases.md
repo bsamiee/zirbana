@@ -1,8 +1,8 @@
 # [RELEASES]
 
-Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes named releases, previews, promotion, rollback and removal, and is the target for local apply.
+Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes named releases, previews, promotion, rollback, removal and local apply.
 
-Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub. [Named apply](../../crates/infrastructure/deployment/README.md#01-named_apply) runs one graph of changes. Local apply through that graph, weighted and blue-green rollout, artifact promotion and other code hosts define the target.
+Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub. [Named apply](../../crates/infrastructure/deployment/README.md#01-named_apply) and [local apply](../../crates/infrastructure/deployment/README.md#02-local_apply) run one graph of changes. Weighted and blue-green rollout, artifact promotion and other code hosts define the target.
 
 ## [01]-[PLANS]
 

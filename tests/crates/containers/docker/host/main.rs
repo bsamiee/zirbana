@@ -2,5 +2,6 @@
 
 mod ending;
 mod files;
+mod images;
 mod replacement;
 mod restarts;

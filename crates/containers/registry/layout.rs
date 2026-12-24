@@ -20,7 +20,7 @@ use tokio::task;
 use tokio_util::io::ReaderStream;
 
 use crate::errors::RegistryError;
-use crate::index::{Chunks, Content, Document, Manifest, Variant, decode, select, sha256, variants};
+use crate::index::{Chunks, Content, Document, Manifest, Variant, decode, encoded, select, sha256, variants};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -137,7 +137,7 @@ impl Blobs {
         let refers = |entry: &&Descriptor| entry.annotations().as_ref().is_some_and(|stated| stated.contains_key(SUBJECT));
         let root = match index.manifests().iter().filter(|entry| !refers(entry)).unique_by(|entry| entry.digest().as_ref()).exactly_one() {
             Ok(only) => self.manifest(only).await?,
-            Err(_) => Document { digest: sha256(Hash::hash(&listed)), bytes: listed.into(), manifest: Manifest::Index(Box::new(index)) },
+            Err(_) => Document { digest: sha256(&listed), bytes: listed.into(), manifest: Manifest::Index(Box::new(index)) },
         };
         Ok((root, named))
     }
@@ -162,7 +162,7 @@ impl Blobs {
 
     pub(crate) async fn document(&self, id: &Digest, size: Option<u64>) -> Result<Document, RegistryError> {
         let bytes = self.read(&blob(id), size).await?;
-        let found = sha256(Hash::hash(&bytes));
+        let found = sha256(&bytes);
         (found == *id).then_some(()).ok_or_else(|| RegistryError::Content { expected: id.clone(), found })?;
         Document::decode(id.clone(), bytes.into())
     }
@@ -219,14 +219,14 @@ fn package(archive: &mut Builder<NamedTempFile>, kind: Kind, write: impl FnOnce(
     drop(layer);
     let Digesting { inner: encoder, hash: unpacked, .. } = content;
     let Digesting { inner: mut compressed, hash, length } = encoder.finish()?;
-    let packed = Descriptor::new(MediaType::ImageLayerGzip, length, sha256(hash.finalize()));
+    let packed = Descriptor::new(MediaType::ImageLayerGzip, length, encoded(hash.finalize()));
     compressed.rewind()?;
     archive.append_data(&mut header(length), blob(packed.digest()), compressed)?;
     let (platform, configuration) = match kind {
         Kind::Artifact(media_type, configuration) => (None, store(archive, media_type, &configuration)?),
         Kind::Image(platform, config) => {
             let (mut root, mut configuration) = (RootFs::default(), ImageConfiguration::default());
-            root.set_diff_ids(vec![sha256(unpacked.finalize()).to_string()]);
+            root.set_diff_ids(vec![encoded(unpacked.finalize()).to_string()]);
             configuration.set_architecture(platform.architecture().clone()).set_os(platform.os().clone()).set_variant(platform.variant().clone()).set_config(Some(*config)).set_rootfs(root);
             (Some(platform), store(archive, MediaType::ImageConfig, &json(&configuration)?)?)
         }
@@ -240,7 +240,7 @@ fn package(archive: &mut Builder<NamedTempFile>, kind: Kind, write: impl FnOnce(
 fn json(value: &impl Serialize) -> io::Result<Vec<u8>> { Ok(serde_jcs::to_vec(value)?) }
 
 fn store(archive: &mut Builder<NamedTempFile>, media_type: MediaType, bytes: &[u8]) -> io::Result<Descriptor> {
-    let descriptor = Descriptor::new(media_type, u64::try_from(bytes.len()).map_err(io::Error::other)?, sha256(Hash::hash(bytes)));
+    let descriptor = Descriptor::new(media_type, u64::try_from(bytes.len()).map_err(io::Error::other)?, sha256(bytes));
     append(archive, &blob(descriptor.digest()), bytes)?;
     Ok(descriptor)
 }

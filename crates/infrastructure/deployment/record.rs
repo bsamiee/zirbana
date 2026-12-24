@@ -27,6 +27,7 @@ use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::record::Record as Requests;
 
 use crate::RecordError;
+use crate::development::checkouts::Checkout;
 use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -45,27 +46,30 @@ pub struct Deployed {
     pub record: Record,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared: Option<Box<Environment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<Checkout>,
 }
 
 impl Deployed {
     pub(crate) fn split(self) -> BTreeMap<Address, Self> {
-        let Self { hosts, volumes, record, declared } = self;
+        let Self { hosts, volumes, record, declared, checkout } = self;
         let hosts = hosts.into_iter().map(|(name, held)| (Segment::Machine(name.clone()).into(), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
         let volumes = volumes.into_iter().map(|(name, held)| (Segment::Instance(name.clone()).into(), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
         let instances =
             record.instances.into_iter().map(|(name, held)| (Segment::Instance(name.clone()).into(), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
-        let environment = Self { declared, ..Self::default() };
+        let environment = Self { declared, checkout, ..Self::default() };
         hosts.chain(volumes).chain(instances).chain([(Segment::Release.into(), environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
             parts.entry(target).or_insert_with(Self::default).join(part);
             parts
         })
     }
 
-    pub(crate) fn join(&mut self, Self { hosts, volumes, record, declared }: Self) {
+    pub(crate) fn join(&mut self, Self { hosts, volumes, record, declared, checkout }: Self) {
         self.hosts.extend(hosts);
         self.volumes.extend(volumes);
         self.record.instances.extend(record.instances);
         self.declared = declared.or_else(|| self.declared.take());
+        self.checkout = checkout.or_else(|| self.checkout.take());
     }
 
     pub(crate) fn declaration(&self, records: &BTreeMap<Address, Requests<Address>>, current: &Environment) -> Environment {

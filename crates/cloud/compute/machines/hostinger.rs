@@ -1,4 +1,3 @@
-use core::future::ready;
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::sync::Arc;
@@ -18,7 +17,7 @@ use uuid::Uuid;
 use zirbana_accounts::hostinger::{Client, cents};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::rest::{Kind, Rest};
-use zirbana_accounts::{Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::{Location, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, Machine, MachineDisk, Power, PowerState, Request};
 use crate::hardware::Hardware;
@@ -53,8 +52,18 @@ pub struct Launch {
 #[serde(rename_all = "kebab-case")]
 enum Receipt {
     Action { machine: String, action: NonZero<u64> },
-    Purchase { order: Option<NonZero<u64>>, subscription: Option<String>, setup: Value },
+    Purchase { order: Option<NonZero<u64>>, subscription: Option<String>, setup: Setup },
     Ending { machine: String, subscription: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Setup {
+    template_id: NonZero<u64>,
+    data_center_id: NonZero<u64>,
+    hostname: String,
+    ssh_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_install_script_id: Option<NonZero<u64>>,
 }
 
 impl From<Receipt> for Operation {
@@ -177,8 +186,8 @@ impl Account {
         Ok(Receipt::Action { machine: id.to_owned(), action: started.id }.into())
     }
 
-    async fn follow_purchase(&self, order: Option<NonZero<u64>>, subscription: Option<&str>, setup: &Value) -> Result<Progress, ProviderError> {
-        let hostname = setup.get("hostname").and_then(Value::as_str);
+    async fn follow_purchase(&self, order: Option<NonZero<u64>>, subscription: Option<&str>, setup: &Setup) -> Result<Progress, ProviderError> {
+        let hostname = Some(setup.hostname.as_str());
         let ordered = |server: &VirtualMachine| subscription.is_some() && server.subscription_id.as_deref() == subscription || server.hostname.as_deref() == hostname;
         let order = order.map_or_else(|| "the order".to_owned(), |order| format!("order {order}"));
         let Some(server) = PROVIDER.unique(&order, self.client.get::<Vec<VirtualMachine>>(SERVERS, &[]).await?.into_iter().filter(ordered))? else {
@@ -217,9 +226,8 @@ impl Rest for Account {
     type Endpoint = ();
     type Native = Value;
 
-    fn rows(&self, (): ()) -> BoxStream<'_, Result<(String, Value), ProviderError>> {
-        let listed = async move { self.client.get::<Vec<Value>>(SERVERS, &[]).await }.into_stream().map_ok(|servers| stream::iter(servers.into_iter().map(Ok))).try_flatten();
-        listed.and_then(|server| ready(PROVIDER.decode::<VirtualMachine>(&server).map(|held| (held.id.to_string(), server)))).boxed()
+    fn rows(&self, (): ()) -> BoxStream<'_, Result<Value, ProviderError>> {
+        async move { self.client.get::<Vec<Value>>(SERVERS, &[]).await }.into_stream().map_ok(|servers| stream::iter(servers.into_iter().map(Ok))).try_flatten().boxed()
     }
 
     async fn fetch(&self, (): (), id: &str) -> Result<Option<Value>, ProviderError> { self.server(id).await }
@@ -257,9 +265,9 @@ impl Kind<Account> for Machine {
     const REPLAY: Replay = Replay::Mark;
     const MARKS: bool = false;
 
-    async fn observe(account: &Account, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(account: &Account, native: Value) -> Result<Observation<Self>, ProviderError> {
         let server = PROVIDER.decode::<VirtualMachine>(native)?;
-        let state = server.state.unwrap_or_default();
+        let (id, state) = (server.id.to_string(), server.state.unwrap_or_default());
         let power = match state.as_str() {
             "initial" | "creating" | "starting" | "recreating" | "restoring" | "unsuspending" => PowerState::Starting,
             "running" => PowerState::Running,
@@ -286,7 +294,7 @@ impl Kind<Account> for Machine {
         };
         let owner = server.hostname.as_ref().and_then(|name| Owner::named("vm", &name.to_ascii_lowercase()));
         let location = Location { region: server.data_center_id.map(|center| center.to_string()), zone: None };
-        Ok(Some(Observation { name: server.hostname, location, ..Observation::new(id.clone(), id, owner, power.is_settled(), observed) }))
+        Ok(Observation { name: server.hostname, location, ..Observation::new(id.clone(), id, owner, power.is_settled(), observed) })
     }
 
     async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -296,13 +304,13 @@ impl Kind<Account> for Machine {
         is_plain.ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the plan fixes a VPS's network and disk")))?;
         let data_center = account.location.region.as_ref().and_then(|center| center.parse::<NonZero<u64>>().ok()).ok_or_else(|| PROVIDER.refuse(plan, "a VPS order needs a data center"))?;
         price(&account.client, plan, &launch.price).await?;
-        let setup = stated(json!({
-            "template_id": launch.template,
-            "data_center_id": data_center,
-            "hostname": Lookup::Owner(owner).name("vm"),
-            "ssh_keys": [request.public_key],
-            "post_install_script_id": launch.post_install_script,
-        }));
+        let setup = Setup {
+            template_id: launch.template,
+            data_center_id: data_center,
+            hostname: Owner::name("vm", owner),
+            ssh_keys: vec![request.public_key.to_owned()],
+            post_install_script_id: launch.post_install_script,
+        };
         let body = stated(json!({ "item_id": launch.price, "setup": setup, "payment_method_id": launch.payment_method }));
         let Purchased { pending, order, virtual_machine } = account.client.write(Method::POST, SERVERS, &body).await?;
         let Order { id: order, subscription_id: subscription } = order.unwrap_or(pending);

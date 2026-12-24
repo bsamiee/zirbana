@@ -18,6 +18,10 @@ use crate::networks;
 use crate::projects::replacement::{Handover, Member, Occupancy, Record, Transaction};
 use crate::projects::{Label, Observation, Project};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const BOUND: NonZero<usize> = NonZero::new(8).unwrap();
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -195,7 +199,7 @@ impl<'plan> Index<'plan> {
         index.transactions = Transaction::read(project, index.ours.iter().map(|(&address, held)| (address, held.id.as_deref(), labels(held))));
         let networks = index.requests.values().filter(|request| !index.networks.contains_key(request.name.as_str())).map(|request| Change::CreateNetwork(Box::new(request.clone())));
         let volumes = index.volumes().filter(|(volume, _)| !observed.volumes.iter().any(|held| held.name == *volume)).unique_by(|(volume, _)| *volume).map(|(volume, spec)| {
-            let labels = project.labels().into_iter().chain([(project.namespace.key(Label::Name), spec.identity.clone())]).collect();
+            let labels = project.labels().into_iter().chain(project.namespace.keyed([(Label::Name, &spec.identity)])).collect();
             Change::CreateVolume(Box::new(VolumeCreateRequest { name: Some(volume.to_owned()), labels: Some(labels), ..VolumeCreateRequest::default() }))
         });
         index.missing = volumes.chain(networks).map(|change| (change.resources().first().clone(), change)).collect();
@@ -204,7 +208,7 @@ impl<'plan> Index<'plan> {
 
     fn is_outside(&self, labels: Option<&HashMap<String, String>>, home: Option<&str>) -> bool {
         let scoped = !self.specs.is_empty() || self.observed.home.is_some();
-        !self.project.owns(labels) || scoped && self.project.label(labels, Label::Home).is_some_and(|held| Some(held) != home)
+        !self.project.owns(labels) || scoped && self.project.namespace.value(labels, Label::Home).is_some_and(|held| Some(held) != home)
     }
 
     fn home(&self) -> Option<&str> { self.specs.iter().find_map(|spec| Some(spec.project.owner.as_ref()?.home.as_str())) }
@@ -222,7 +226,7 @@ impl<'plan> Index<'plan> {
     // --- [CONFLICTS]
 
     fn conflicts(&self) -> Result<Vec<Conflict>, DockerError> {
-        let manager = |labels| self.project.label(labels, Label::Manager);
+        let manager = |labels| self.project.namespace.value(labels, Label::Manager);
         let listed = self.observed.listed.iter().flat_map(|held| held.names.iter().flatten().map(move |name| (name.trim_start_matches('/'), held.id.as_ref(), held.labels.as_ref())));
         let named = listed.chain(self.observed.containers.iter().filter_map(|held| Some((name_of(held)?, held.id.as_ref(), labels(held)))));
         let taken = named.filter(|&(name, _, labels)| self.specs.iter().any(|spec| spec.name == name && (self.is_foreign(labels) || manager(labels) != manager(spec.body.labels.as_ref()))));
@@ -322,7 +326,7 @@ impl<'plan> Index<'plan> {
     fn is_separate(&self, held: &ContainerInspectResponse) -> bool {
         self.observed.retain_others
             || held.id.as_ref().is_some_and(|id| self.observed.serving.contains(id))
-            || [Label::Session, Label::Manager].into_iter().any(|label| self.project.label(labels(held), label).is_some())
+            || [Label::Session, Label::Manager].into_iter().any(|label| self.project.namespace.value(labels(held), label).is_some())
     }
 
     fn orphans(&self, standing: &BTreeMap<&str, Standing<'_>>) -> Result<Vec<Step>, DockerError> {
@@ -386,13 +390,11 @@ fn ordered(steps: Vec<Step>) -> Vec<Step> {
 
 impl Docker {
     pub async fn converge(&self, spec: &ContainerSpec) -> Result<String, NEVec<DockerError>> {
-        const BOUND: NonZero<usize> = NonZero::new(8).unwrap();
         let observed = Observation { retain_others: true, ..Box::pin(self.observe_project(&spec.project, BOUND)).await? };
         self.converge_from(spec, &observed).await
     }
 
     pub async fn converge_from(&self, spec: &ContainerSpec, observed: &Observation) -> Result<String, NEVec<DockerError>> {
-        const BOUND: NonZero<usize> = NonZero::new(8).unwrap();
         let plan = Plan::new(&spec.project, core::slice::from_ref(spec), &[], observed)?;
         let mut applied = Box::pin(self.apply_plan(&spec.project, plan, BOUND)).await?;
         Ok(applied.remove(&Resource::Container(spec.name.clone())).ok_or_else(|| DockerError::missing(&spec.name))?)
@@ -423,7 +425,7 @@ impl Docker {
             },
             Change::Keep { id, spec, update, run } => {
                 if let Some(body) = update {
-                    self.update(&id, *body).await?;
+                    self.api().update_container(&id, *body).await.map_err(DockerError::from)?;
                 }
                 match run {
                     Some(Run::Start) => {

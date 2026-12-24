@@ -11,6 +11,7 @@ use zirbana_costs::prices::digitalocean::skus;
 
 use super::{Catalog, Offer, Terms};
 use crate::servers::Engine;
+use crate::servers::digitalocean::slug;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,11 +20,7 @@ impl Catalog for Team {
     fn engines(&self) -> &'static [Engine] { &[Engine::Postgres, Engine::Valkey] }
 
     async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
-        let (region, size) = (self.region()?, terms.size);
-        let group = match terms.engine {
-            Engine::Postgres => "pg",
-            Engine::Valkey => "valkey",
-        };
+        let (region, size, group) = (self.region()?, terms.size, slug(&terms.engine));
         let (response, listing) = join(self.client.get::<Listed>(["databases", "options"], &[]), skus(&self.client, &[group])).await;
         let Listed { mut options, version_availability } = response?;
         let Some(offered) = options.remove(group).filter(|engine| engine.regions.iter().any(|listed| listed == region)) else { return Ok(None) };
@@ -35,7 +32,7 @@ impl Catalog for Team {
         let ended = ended.filter(|row| [row.end_of_availability, row.end_of_life].into_iter().flatten().any(|end| end <= terms.at)).filter_map(|row| row.release.as_ref()).collect::<BTreeSet<_>>();
         let (prices, warnings) = listing.quote(size, |product| is_priced_by(size, product));
         Ok(Some(Offer {
-            engine: terms.engine,
+            engine: terms.engine.clone(),
             versions: offered.versions.into_iter().filter(|version| !ended.contains(version)).collect(),
             high_availability: if nodes.iter().flatten().any(|&count| count > 1) { Some(true) } else { nodes.iter().all(Option::is_some).then_some(false) },
             prices,

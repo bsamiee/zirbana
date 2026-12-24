@@ -17,7 +17,7 @@ use zirbana_docker::DockerError;
 use zirbana_docker::containers::{is_running, labels};
 use zirbana_provisioning::execution::{Execution, Failure, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Change, Graph};
-use zirbana_state::StateFailure;
+use zirbana_state::{Scope, StateFailure};
 use zirbana_state::records::{Fingerprint, Revision};
 
 use self::discovery::{Discovery, Inputs, Runtime};
@@ -29,7 +29,7 @@ use crate::accounts::AccountError;
 use crate::host::{Host, Run};
 use crate::machines::connections::Connections;
 use crate::ownership::{WorkloadLabel, labelled};
-use crate::state::{Claim, Snapshot};
+use crate::state::{Claim, Snapshot, claimed, environment};
 use crate::suppliers::{Suppliers, change};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,7 +44,7 @@ pub struct Retirement {
     backend: Name,
     pub(crate) environment: Name,
     selection: Selection,
-    basis: Fingerprint,
+    basis: BTreeMap<Address, Fingerprint>,
     engines: BTreeMap<Id<{ Kind::Machine }>, String>,
     actions: Vec<(Target, Effect)>,
     outcomes: Vec<Outcome>,
@@ -85,6 +85,13 @@ impl From<RemovalError> for DeploymentError {
     fn from(error: RemovalError) -> Self { Self::Retirement(Box::new(error)) }
 }
 
+impl Selection {
+    fn require_settled(&self, state: &Snapshot, scope: &Scope) -> Result<(), RemovalError> {
+        let pending = state.unsettled(scope).filter(|_| matches!(self, Self::Obsolete { .. }));
+        pending.map_or(Ok(()), |pending| Err(RemovalError::Deploying(pending.revision)))
+    }
+}
+
 impl Retirement {
     pub fn actions(&self) -> impl Iterator<Item = (&Target, &Effect)> { self.actions.iter().map(|(target, effect)| (target, effect)) }
 
@@ -93,18 +100,25 @@ impl Retirement {
 
     pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::blocks_retirement) }
 
+    fn scope(selection: &Selection, actions: &[(Target, Effect)]) -> Scope {
+        let touched = actions.iter().map(|(target, effect)| match effect {
+            Effect::Docker(Removal { owner: Some(owner), .. }) => owner.clone(),
+            _ => claimed(&part_of(target, effect)),
+        });
+        if matches!(selection, Selection::Workloads) { Scope::everything() } else { Scope::write(touched).reading([environment()]) }
+    }
+
     pub async fn apply(&self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
         (document.backend == self.backend)
             .then_some(())
             .ok_or_else(|| RemovalError::refused(format!("this retirement plan belongs to backend {}, current backend is {}", self.backend, document.backend)))?;
         let inputs = Inputs::read(run, document, &self.environment, host, &self.selection).await?;
+        let scope = Self::scope(&self.selection, &self.actions);
         inputs
             .operator
-            .claimed(run, format_args!("destroy {}", self.environment), async |claim| {
-                claim.require_basis(self.basis).await?;
-                if let (Selection::Obsolete { .. }, Some(pending)) = (&self.selection, claim.state().pending()) {
-                    return Err(RemovalError::Deploying(pending.revision).into());
-                }
+            .claimed(run, (scope.clone(), format_args!("destroy {}", self.environment)), async |claim| {
+                claim.require_parts(&scope, &self.basis).await?;
+                self.selection.require_settled(&claim.state(), &scope)?;
                 let recorded = recorded(&claim.state(), inputs.named);
                 let accounts = resources::accounts(document, inputs.named, &recorded, &claim.state(), host).await?;
                 let removal = Resources { project: &inputs.operator.project, backend: &self.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
@@ -331,15 +345,14 @@ fn recorded(state: &Snapshot, named: &Environment) -> Environment { state.conten
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
     let inputs = Inputs::read(run, document, environment, host, &selection).await?;
     let state = inputs.operator.state().await?;
-    if let (Selection::Obsolete { .. }, Some(pending)) = (&selection, state.pending()) {
-        return Err(RemovalError::Deploying(pending.revision).into());
-    }
     let recorded = recorded(&state, inputs.named);
     let accounts = resources::accounts(document, inputs.named, &recorded, &state, host).await?;
     let removal = Resources { project: &inputs.operator.project, backend: &document.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
     let Discovery { machines, actions, outcomes } = inputs.discover(&removal, &state, &selection, run.parallel).await?;
+    let scope = Retirement::scope(&selection, &actions);
+    selection.require_settled(&state, &scope)?;
     let engines = machines.into_iter().map(|(machine, runtime)| (machine, runtime.engine)).collect();
-    Ok(Retirement { backend: document.backend.clone(), environment: environment.clone(), selection, basis: state.basis()?, engines, actions, outcomes })
+    Ok(Retirement { backend: document.backend.clone(), environment: environment.clone(), selection, basis: state.parts(&scope)?, engines, actions, outcomes })
 }
 
 fn unavailable(location: Location, error: impl Error) -> Outcome { Outcome::Unavailable { location, error: Report::new(error).to_string() } }

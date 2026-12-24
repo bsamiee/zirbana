@@ -20,7 +20,6 @@ use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Daemon, Label, Project};
 use zirbana_placement::resources::Run;
-use zirbana_registry::PinnedImage;
 
 use super::Runtime;
 use super::configuration::Configuration;
@@ -53,7 +52,7 @@ impl ProcessSettings {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Mode<'run> {
+pub(crate) enum Mode<'run> {
     Session,
     Release { runtime: &'run Runtime<'run>, document: &'run Document, environment: &'run Environment },
     Task(Option<&'run DeviceRequest>),
@@ -63,7 +62,6 @@ pub(super) struct ProcessContainer {
     pub(super) reference: ProcessReference,
     pub(super) replica: Option<NonZero<usize>>,
     pub(super) spec: Box<ContainerSpec>,
-    pub(super) once: bool,
     pub(super) port: Option<NonZero<u16>>,
 }
 
@@ -145,13 +143,13 @@ impl ProcessContainer {
         let keep = Supervision { start: Start::Manual, restart: if once { Restart::Never } else { Restart::Always }, ready, stop: stated.keep.stop, .. };
         let container = Container { id: Id::try_from(process.clone())?, image: (), lifetime: Lifetime::Stable, keep, port, on: (), .. };
         let endpoint = EndpointSettings { aliases: (!once && copies > 1).then(|| vec![address]), ..EndpointSettings::default() };
-        let pinned = PinnedImage { reference: image.reference.name.clone(), digest: image.reference.digest.clone(), credential: None };
+        let pinned = image.reference.clone();
         let mut spec = spec(project, &container, base, daemon.gateway, &pinned, &nev![bridge.clone()])?;
         spec.body.networking_config.iter_mut().for_each(|config| config.endpoints_config = Some(HashMap::from([(bridge.clone(), endpoint.clone())])));
         let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), exclusive: true, .. }).collect();
         let (retention, drain) = release.map_or((Retention::Remove, Duration::ZERO), |_| (Retention::Keep, spec.drain));
         let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, retention, drain, provenance, ..spec });
-        Ok(Self { reference, replica, spec, once, port })
+        Ok(Self { reference, replica, spec, port })
     }
 }
 
@@ -164,7 +162,7 @@ pub(crate) fn process_name(project: &Project, app: &Name, process: &Name, replic
     }
 }
 
-pub(super) fn gpu_request(devices: NonZero<u16>) -> DeviceRequest {
+pub(crate) fn gpu_request(devices: NonZero<u16>) -> DeviceRequest {
     DeviceRequest { count: Some(NonZero::<i64>::from(devices).get()), capabilities: Some(vec![vec!["gpu".to_owned()]]), ..DeviceRequest::default() }
 }
 
