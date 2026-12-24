@@ -5,24 +5,24 @@
     "apps": [
         {
             "id": "app:portfolio",
-            "source": { "node": { "folder": "./apps/portfolio" } },
+            "source": { "node": { "path": "./apps/portfolio" } },
             "resources": {
                 "db": { "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["drop-column"] } } },
                 "files": { "bucket": {} },
-                "cache": "cache",
+                "cache": { "cache": {} },
                 "events": { "stream": {} },
-                "jobs": "queue",
+                "jobs": { "queue": {} },
                 "uploads": { "queue": { "name": "uploads" } }
             }
         },
         {
             "id": "app:resize",
-            "source": { "node": { "folder": "./apps/resize" } },
+            "source": { "node": { "path": "./apps/resize" } },
             "resources": {
                 "db": { "postgres": { "extensions": ["postgis", "pg_partman"] } },
                 "thumbs": { "bucket": {} },
-                "cache": "cache",
-                "inbox": { "receive": { "queue": { "queue": { "name": "uploads" } } } }
+                "cache": { "cache": {} },
+                "inbox": { "receive": { "queue": { "name": "uploads" } } }
             }
         }
     ]

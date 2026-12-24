@@ -46,6 +46,7 @@ prometheus = ["dep:hex", "dep:http-body-util", "dep:itertools", "dep:prometheus-
 receive = [
     "storage",
     "dep:axum",
+    "dep:futures",
     "dep:negotiator",
     "dep:prometheus-client",
     "dep:tonic",
@@ -57,7 +58,7 @@ receive = [
     "tokio/sync",
     "tokio/time",
 ]
-storage = ["dep:flate2", "dep:fs-err", "dep:hex", "dep:sqlx", "dep:uuid", "fs-err/tokio"]
+storage = ["dep:flate2", "dep:fs-err", "dep:hex", "dep:sqlx", "dep:sqlx-sqlite", "dep:uuid", "fs-err/tokio"]
 viewer = ["receive"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
@@ -67,6 +68,7 @@ axum = { workspace = true, features = ["http1", "http2", "json", "query", "tokio
 backon = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err = { workspace = true, optional = true }
+futures = { workspace = true, features = ["alloc", "async-await"], optional = true }
 hex = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
@@ -86,7 +88,8 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with = { workspace = true, optional = true }
-sqlx = { workspace = true, features = ["json", "sqlite"], optional = true }
+sqlx = { workspace = true, features = ["json"], optional = true }
+sqlx-sqlite = { workspace = true, features = ["json"], optional = true }
 strum = { workspace = true, features = ["std"] }
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }

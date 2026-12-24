@@ -28,7 +28,7 @@ if __name__ == "__main__":
         sys.excepthook(type(error), error.with_traceback(writers), writers)
         sys.exit(1)
     sys.stdout.flush()
-    if not isinstance(project, _values.Declared):
+    if not (isinstance(project, _values.Written) and project.kind == "backend"):
         sys.exit(f"`{definition}` must export `{export}` as a value returned by `backend(...)`")
     try:
         document, sites = _values.serialize(project, root)

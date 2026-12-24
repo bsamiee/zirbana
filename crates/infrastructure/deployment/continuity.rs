@@ -8,12 +8,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
-use zirbana::environment::{BackupPolicy, Environment};
+use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::provider::ExistingBucket;
-use zirbana::reference::{Id, Kind, Owner};
+use zirbana::provider::Store;
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_backup::{ArchiveFormat, Repository, RepositoryError, Subject};
 use zirbana_docker::Docker;
 use zirbana_placement::PlanError;
@@ -70,7 +70,7 @@ pub struct Coverage {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[display("{resource} on {instance} ({reason})")]
 pub struct Exclusion {
-    pub resource: Owner,
+    pub resource: Address,
     pub instance: Name,
     pub reason: ExclusionReason,
 }
@@ -230,7 +230,7 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
             let accounts = Accounts::new(&held.names, native);
             let project = project(&document.backend, environment);
             let archive = ArchiveSource { project: &project, environment: named, held: &held, accounts: &accounts, storage: &storage, deadline };
-            Box::pin(saved(requested, &storage, named.backup_policy, async |database| Box::pin(archive.save(database, &mut claim)).await)).await
+            Box::pin(saved(requested, &storage, named.backup.as_ref().and_then(|backups| backups.schedule), async |database| Box::pin(archive.save(database, &mut claim)).await)).await
         })
         .await;
     crate::host::released(claim, result).await
@@ -239,7 +239,7 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
 async fn saved(
     Coverage { databases, excluded }: Coverage,
     storage: &Repository<Metadata>,
-    policy: Option<BackupPolicy>,
+    schedule: Option<BackupSchedule>,
     mut save: impl AsyncFnMut(&Database) -> Result<zirbana_backup::Archive, DeploymentError>,
 ) -> Result<Backups, DeploymentError> {
     let bound = processors()?;
@@ -247,7 +247,7 @@ async fn saved(
     for database in databases {
         let failure = match save(&database).await {
             Ok(saved) => {
-                let expired = futures::future::OptionFuture::from(policy.map(|policy| storage.retain(&saved.subject, policy.keep, bound))).await.transpose();
+                let expired = futures::future::OptionFuture::from(schedule.map(|schedule| storage.retain(&saved.subject, schedule.keep, bound))).await.transpose();
                 report.archives.extend(Archive::new(saved));
                 expired.err().map(DeploymentError::from)
             }
@@ -397,11 +397,11 @@ async fn inputs(document: &Document, named: &Environment, host: &Host) -> (Secre
 }
 
 async fn storage(document: &Document, named: &Environment, accounts: &Accounts) -> Result<Repository<Metadata>, DeploymentError> {
-    let bucket = named.backup.as_ref().ok_or_else(|| BackupError::NoBucket(named.id.name().clone()))?;
-    repository((&document.backend, named.id.name()), bucket, accounts).await
+    let backups = named.backup.as_ref().ok_or_else(|| BackupError::NoBucket(named.id.name().clone()))?;
+    repository((&document.backend, named.id.name()), &backups.store, accounts).await
 }
 
-async fn repository((backend, environment): (&Name, &Name), bucket: &ExistingBucket, accounts: &Accounts) -> Result<Repository<Metadata>, DeploymentError> {
+async fn repository((backend, environment): (&Name, &Name), bucket: &Store, accounts: &Accounts) -> Result<Repository<Metadata>, DeploymentError> {
     Ok(Repository::new(accounts.bucket_storage(bucket).await?, bucket.name().to_owned(), format!("{backend}/{environment}/backups/"), FORMAT))
 }
 

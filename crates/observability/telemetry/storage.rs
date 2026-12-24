@@ -9,9 +9,9 @@ use flate2::bufread::{ZlibDecoder, ZlibEncoder};
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry::trace::TraceId;
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::SqliteRow;
 use sqlx::types::{Json, Text};
-use sqlx::{AssertSqlSafe, FromRow, Row, SqliteConnection};
+use sqlx::{AssertSqlSafe, FromRow, Row};
+use sqlx_sqlite::{SqliteConnection, SqliteRow};
 use uuid::Uuid;
 
 pub use self::database::{Database, Queued, UnixNanos};

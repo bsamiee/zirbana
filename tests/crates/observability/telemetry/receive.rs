@@ -83,13 +83,7 @@ async fn receiver_scrape_distinguishes_accepted_points_from_refused_batches() ->
             .filter_map(|line| line.rsplit_once(' '))
             .filter(|(series, _)| !series.starts_with('#') && series.split('{').next().is_some_and(|name| name.ends_with("_total")))
             .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            counters,
-            BTreeMap::from([
-                (r#"otlp_receiver_accepted_records_total{signal="metrics"}"#, "6"),
-                (r#"otlp_receiver_refused_batches_total{signal="metrics"}"#, "1"),
-            ])
-        );
+        assert_eq!(counters, BTreeMap::from([(r#"otlp_receiver_accepted_records_total{signal="metrics"}"#, "6"), (r#"otlp_receiver_refused_batches_total{signal="metrics"}"#, "1"),]));
 
         let resource = Resource { attributes: vec![attribute("service.name", "observation-receiver")], ..Resource::default() };
         let scrape_started = Timestamp::now();
@@ -105,10 +99,9 @@ async fn receiver_scrape_distinguishes_accepted_points_from_refused_batches() ->
         let [accepted, duration, declined] = metrics.as_slice() else {
             return Err(io::Error::other(format!("expected three receiver metrics, found {metrics:?}")).into());
         };
-        for (metric, name, labels, value) in [
-            (*accepted, "otlp_receiver_accepted_records", vec![attribute("signal", "metrics")], 6),
-            (*declined, "otlp_receiver_refused_batches", vec![attribute("signal", "metrics")], 1),
-        ] {
+        for (metric, name, labels, value) in
+            [(*accepted, "otlp_receiver_accepted_records", vec![attribute("signal", "metrics")], 6), (*declined, "otlp_receiver_refused_batches", vec![attribute("signal", "metrics")], 1)]
+        {
             assert_eq!(metric.name, name);
             assert_matches!(metric.data.as_ref(), Some(metric::Data::Sum(sum))
                 if sum.is_monotonic && sum.aggregation_temporality() == AggregationTemporality::Cumulative

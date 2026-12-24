@@ -2,7 +2,7 @@
 
 One executable project produces a versioned document and source positions. Resolution binds its app requests to services in one environment. The generated app interface follows the requests.
 
-Write `backend.ts` or `backend.py`, or construct a document with the Rust library. The [product shape](../SHAPE.md) shows the current builders. [Zirbana.Engine](../../sdks/dotnet/Zirbana.Engine/) runs the engine from .NET. [Planned definition hosts](../ROADMAP.md) add a C# file-based app with caller attributes and a named Rust target with caller tracking alongside aliases and typed outputs.
+Write `backend.ts` or `backend.py`, or construct a document with the Rust library. The [product shape](../SHAPE.md) shows the current builders. [Zirbana.Engine](../../sdks/dotnet/Zirbana.Engine/) runs the engine from .NET. [Planned definition hosts](../ROADMAP.md) add a C# file-based app with caller attributes and a named Rust target with caller tracking alongside typed outputs.
 
 ## [01]-[EVALUATION]
 
@@ -13,21 +13,58 @@ Write `backend.ts` or `backend.py`, or construct a document with the Rust librar
 
 Projects compose ordinary modules under one entry point. Discovery reports every candidate when the directory supplies competing entry points. Each host runs in the project directory with its toolchain and writes a document and source positions to the supplied output directory. Compiler errors and user logs stay separate from the document. Container-only and daemon-only definitions use the same entry point.
 
-Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders preserve omission, empty collections and null wherever the schema distinguishes them. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
+Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders leave out an omitted option and keep an empty collection. TypeScript evaluation refuses an undefined variable or an uncalled builder and names the path that holds it. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
 
 ## [02]-[IDENTITY]
 
-- Apps, environments, machines and named resources have typed logical addresses. An unnamed request takes its app and key
-- Name shared resources and agree on interface and options at one address. Services can serve distinct addresses
-- Record native ID and ownership receipt per address. Display names and output hostnames can change independently
-- Planned aliases move recorded identity and references. Report both declarations on a conflict or simultaneous claim on the former address
-- Preserve request addresses and app names across supplier moves. Apply release rules to end access and retain data on removal
+Declarations and recorded parts each have one address: `<kind>:<name>` parts from owner to part, joined by `/`. Plans, reports, records and references write the same text. Display names, supplier names and output hostnames can change independently.
 
-Names follow the shared model's DNS label grammar. Resolution derives supplier names within the selected API's rules and detects collisions after normalization and truncation. App keys follow the identifier and environment variable rules of every generated language. Checks include collisions after conversion, including keys whose properties become the same variable.
+| [INDEX] | [SUBJECT]            | [ADDRESS]                                                                 |
+| :-----: | :------------------- | :------------------------------------------------------------------------ |
+|  [01]   | App and its process  | `app:shop`, `app:shop/process:web`                                        |
+|  [02]   | App's own request    | `app:shop/database:db`, `app:shop/cache:sessions`, `app:shop/queue:email` |
+|  [03]   | Shared request       | `bucket:media`, `queue:orders`                                            |
+|  [04]   | Machine parts        | `machine:web`, `disk:data`, `snapshot:before`, `address:edge`             |
+|  [05]   | Network and its part | `network:main`, `network:main/subnet:10.0.1.0/24`                         |
+|  [06]   | Service and workload | `instance:primary`, `container:search`, `daemon:agent`                    |
+|  [07]   | Domain               | `zone:example.com`, `route:shop.example.com`                              |
+|  [08]   | Environment          | `environment:production`                                                  |
+
+- Unnamed requests take their app and key. Named buckets and queues share one address across apps
+- Address parts sort and compare by kind. `Address::contains` holds for an address and everything below it
+- Resolution derives supplier names within the selected API's rules and detects collisions after normalization and truncation
+
+Declarations that own a native object or data accept the same options:
+
+| [INDEX] | [OPTION]   | [VALUE]           | [EFFECT]                                                             |
+| :-----: | :--------- | :---------------- | :------------------------------------------------------------------- |
+|  [01]   | `aliases`  | Former addresses  | Moves recorded identity and everything below it to the new address   |
+|  [02]   | `protect`  | `true` or `false` | Refuses disposal after the declaration is gone, until set to `false` |
+|  [03]   | `existing` | Native ID         | Reads the object and leaves its management alone                     |
+|  [04]   | `adopt`    | Native ID         | Takes over management of the object as declared                      |
+
+```ts
+const orders = app('orders', node('./orders'), {
+    aliases: ['app:shop'],
+    resources: { db: postgres({ aliases: ['app:shop/database:main'], protect: true }) },
+});
+
+const production = environment(
+    'production',
+    machine('web', digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb' }), { adopt: '481516234' }),
+    override(orders, { resources: { db: { existing: 'orders' } } }),
+);
+```
+
+Compilation refuses a former address claimed by more than one declaration, an alias of a live declaration and an alias of another kind. `override` selects the native object of an app request in one environment. An environment can state `existing` or `adopt` for a declaration, never both.
+
+Names follow the shared model's DNS label grammar. App keys follow the environment variable rules of every generated language, and readers spell a key that a language reserves as `class_`, `r#type` or `self_`. Checks include keys that become the same variable or property.
 
 ## [03]-[REFERENCES]
 
-Apps can reference a process by declaration. The [planned operation graph](releases.md) extends references to typed outputs. Consumers wait for producer results. Resolution orders references and reports cycles with source positions. Plans retain expressions and expected types for unresolved outputs. Interpolation preserves identity and sensitivity in each language.
+Builders accept a declaration wherever another refers to it and write its address. An app passed where a process belongs selects its only process, and an app with more reports the choices. A request repeated under other keys of its app needs a key as text.
+
+Each `resources` entry holds a request or another app's process. `resources: { catalog: api }` supplies the URL of `api`. The [planned operation graph](releases.md) extends references to typed outputs. Consumers wait for producer results. Resolution orders references and reports cycles with source positions. Plans retain expressions and expected types for unresolved outputs. Interpolation preserves identity and sensitivity in each language.
 
 - Resolve process addresses for the caller's host, remote machine or cluster
 - External outputs name the project, environment and recorded revision. Retaining the dependency prevents disposal while a consumer uses it
@@ -46,7 +83,21 @@ Apps can reference a process by declaration. The [planned operation graph](relea
 
 Supplier errors retain their request identity. Unknown observations block conclusions that depend on them. Text, JSON, automation clients and MCP report the same logical address and outcome. An operator request identifying more than one target reports the candidates.
 
-## [05]-[APP_ACCESS]
+## [05]-[STORES]
+
+`state` on the backend and `backups(store)` in an environment take the same store builders. `registry` names the repository that receives built images, such as `ghcr.io/acme/shop`, and an environment can state its own. Credentials come from the environment, under a prefix the store's `credential` can change.
+
+| [INDEX] | [STORE]          | [STATE]                              | [BACKUPS]         |
+| :-----: | :--------------- | :----------------------------------- | :---------------- |
+|  [01]   | `aws.s3`         | Available                            | Available         |
+|  [02]   | `cloudflare.r2`  | Available                            | Available         |
+|  [03]   | `s3Compatible`   | With conditional writes              | Available         |
+|  [04]   | `backblaze.b2`   | Refused, it lacks conditional writes | Available         |
+|  [05]   | `google.storage` | Unavailable                          | Unavailable       |
+|  [06]   | `azure.blob`     | Unavailable                          | Unavailable       |
+|  [07]   | `postgresStore`  | Unavailable                          | Refused, no files |
+
+## [06]-[APP_ACCESS]
 
 Read variables directly or import generated readers. A database under `resources.db` supplies `ZIRBANA_DB_POOL_URL` for pooled connections. App setting `profile` supplies `ZIRBANA_PROFILE`. In `node('./web', { env: { BUILD_PROFILE: 'profile' } })`, the build receives `BUILD_PROFILE` from that plain setting. In a Python package named `shop`, import a reader with `from shop.app_resources import get_db`.
 
@@ -65,6 +116,6 @@ Node projects with `jsconfig.json` alone and static `files(...)` apps emit `zirb
 
 Rust and C# apps that depend on [zirbana-resources](../../crates/definition/resources/) or [Zirbana](../../sdks/dotnet/Zirbana/) use those shared types. Other apps receive self-contained readers. TypeScript hides connection credentials in default JSON and Node inspection output. Python excludes them from generated representations. Drivers receive the actual values. Custom serializers can expose them.
 
-Use plain text for app settings and `secret()` for runtime values from the selected secret store. The text `"secret"` stays literal. Browser code in a file app calls `await loadResources()` to read public settings from the file server.
+Use text, numbers and booleans for plain app settings and `secret()` for runtime values from the selected secret store. Readers return a number or a boolean for a setting declared as one, and an environment overrides it with the same type. The text `"secret"` stays literal. Browser code in a file app calls `await loadResources()` to read public settings from the file server.
 
 Builds receive the same generated interface as the checkout, without environment values. [Named PostgreSQL statements](postgresql.md) travel with the app that declared them. A binding that would publish credentials fails before publication.

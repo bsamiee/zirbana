@@ -10,7 +10,7 @@ use zirbana::errors::Refusal;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Kind, Owner, reserved};
+use zirbana::reference::{Address, Kind, reserved};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
@@ -101,9 +101,9 @@ pub enum DriverError {
     #[error(transparent)]
     Checkout(#[from] crate::ownership::CheckoutError),
     #[error("{queue} has no receiving database on the same machine as {database}")]
-    MissingReceiver { queue: Owner, database: String },
+    MissingReceiver { queue: Address, database: String },
     #[error("{owner} requests a {category} without a provisioning driver")]
-    Unshared { owner: Owner, category: ServiceKind },
+    Unshared { owner: Address, category: ServiceKind },
     #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
         [] => String::new(),
         names => format!(" after applying {}", names.iter().format(", ")),

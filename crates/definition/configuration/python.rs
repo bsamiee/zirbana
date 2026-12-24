@@ -5,6 +5,7 @@ use genco::quote;
 use genco::tokens::quoted;
 use heck::AsSnakeCase;
 use zirbana::app::App;
+use zirbana::names::PYTHON_KEYWORDS;
 use zirbana::resource::connection::{Connection, Encoding, Field, Property};
 
 use crate::variables::{RESOURCES_HEADING, SettingBinding, Variables, fixture, form, formatted, malformed, record, records, unread, unset};
@@ -33,7 +34,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>, queries: Option<python
                 let name = spelled(property);
                 match encoding {
                     Encoding::Text | Encoding::Store => text(&name, confidential),
-                    Encoding::Port => quote!($name: int),
+                    Encoding::Port | Encoding::Integer => quote!($name: int),
                     Encoding::Flag => quote!($name: bool),
                 }
             })
@@ -54,19 +55,32 @@ pub(crate) fn render(app: &App, variables: Variables<'_>, queries: Option<python
         Encoding::Text | Encoding::Store => quote!(read.text($(quoted(variable)))),
         Encoding::Port => quote!(read.port($(quoted(variable)))),
         Encoding::Flag => quote!(read.flag($(quoted(variable)))),
+        Encoding::Integer => quote!(read.integer($(quoted(variable)))),
     };
-    let resources = variables.resources.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), record(need), need)).collect::<Vec<_>>();
+    let named = |key: &str| {
+        let name = AsSnakeCase(key).to_string();
+        if PYTHON_KEYWORDS.binary_search(&name.as_str()).is_ok() { format!("{name}_") } else { name }
+    };
+    let resources = variables.resources.iter().map(|(key, need)| (named(key.as_ref()), record(need), need)).collect::<Vec<_>>();
     let fixtures = resources.iter().filter_map(|(name, class, need)| Some((name, class, need, fixture(app, need)?))).collect::<Vec<_>>();
-    let settings = variables.settings.into_iter().map(|SettingBinding { key, variable, hidden }| (AsSnakeCase(key.as_ref()).to_string(), variable, hidden)).collect::<Vec<_>>();
+    let settings = variables.settings.into_iter().map(|SettingBinding { key, variable, hidden, encoding }| {
+        let value = match encoding {
+            Encoding::Text | Encoding::Store => "str",
+            Encoding::Port | Encoding::Integer => "int",
+            Encoding::Flag => "bool",
+        };
+        (named(key.as_ref()), variable, hidden, encoding, value)
+    });
+    let settings = settings.collect::<Vec<_>>();
     let reads = variables.readers;
     let typed = resources.iter().map(|(name, class, _)| quote!($name: $class));
-    let typed = typed.chain(settings.iter().map(|(name, _, hidden)| text(name, *hidden))).collect::<Vec<_>>();
+    let typed = typed.chain(settings.iter().map(|(name, _, hidden, _, value)| if *hidden { text(name, true) } else { quote!($name: $(*value)) })).collect::<Vec<_>>();
     let resources = resources.iter().map(|(name, class, need)| {
         let values = need.fields.iter().map(|read| (spelled(read.property), reader(read.variable.as_ref(), read.encoding)));
         let value = quote!($class($(for (property, value) in values join (, ) => $property=$value)));
         (name.as_str(), class.as_str(), !need.fields.is_empty(), value)
     });
-    let setting_readers = settings.iter().map(|(name, variable, _)| (name.as_str(), "str", true, reader(variable.as_ref(), Encoding::Text)));
+    let setting_readers = settings.iter().map(|(name, variable, _, encoding, value)| (name.as_str(), *value, true, reader(variable.as_ref(), *encoding)));
     let readers = resources.chain(setting_readers).map(|(name, class, uses_values, value)| (name, class, uses_values, value, format!("_decode_{name}"))).collect::<Vec<_>>();
     let found = readers.iter().map(|(name, _, uses_values, _, decode)| {
         let argument = uses_values.then(|| quote!(read));
@@ -91,7 +105,7 @@ pub(crate) fn render(app: &App, variables: Variables<'_>, queries: Option<python
     });
     let refused = format!(r#"raise LookupError(f"{}")"#, unread(app.id.name(), "{', '.join(self.refused)}"));
     let formed = |read: Encoding| form(read).map(|form| quote!($(quoted(form))));
-    let (port, flag) = (formed(Encoding::Port), formed(Encoding::Flag));
+    let [port, flag, integer] = [Encoding::Port, Encoding::Flag, Encoding::Integer].map(formed);
     let parser = (!reads.is_empty()).then(|| {
         quote! {
             class _Reader:
@@ -124,6 +138,18 @@ pub(crate) fn render(app: &App, variables: Variables<'_>, queries: Option<python
                                 return port
                             case value:
                                 self._malformed(name, value, $port)
+                                return 0
+                })
+                $(if reads.contains(&Encoding::Integer) {
+                    $['\n']
+                    def integer(self, name: str, /) -> int:
+                        match self._read(name):
+                            case None:
+                                return 0
+                            case value if (digits := value.removeprefix("-")).isascii() and digits.isdecimal():
+                                return int(value)
+                            case value:
+                                self._malformed(name, value, $integer)
                                 return 0
                 })
                 $(if reads.contains(&Encoding::Flag) {

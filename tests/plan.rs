@@ -13,7 +13,7 @@ use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::DocumentError;
-use zirbana::reference::Kind;
+use zirbana::reference::Segment;
 use zirbana_deployment::accounts::credentials::{Secret, TAILSCALE};
 use zirbana_deployment::accounts::requirements::unheld;
 use zirbana_deployment::development::cleanup::{Installation, timer};
@@ -32,6 +32,7 @@ use zirbana_placement::PlanError;
 use zirbana_placement::placement::placed;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::scheduling::{Evidence, Limits};
+use zirbana_placement::selection::Change;
 use zirbana_project_tests::decode;
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
@@ -88,7 +89,7 @@ fn credentials_require_one_complete_set_in_scope_and_keep_each_missing_owner(#[c
     let account = Secret::credential(Some(&literal!(VariableName, "EU")), TAILSCALE);
     let owner = |name: &str| match name {
         "backend" => Ok((root.clone(), Subject::Backend)),
-        name => Ok::<_, InvalidValue>((account.clone(), Subject::Named { kind: Kind::Machine, name: Name::try_new(name)? })),
+        name => Ok::<_, InvalidValue>((account.clone(), Segment::Machine(Name::try_new(name)?).into())),
     };
     let wanted = [owner("backend")?, owner("primary")?, owner("standby")?];
     let expected = missing.iter().map(|name| owner(name).map(|(_, subject)| Site::from(subject))).collect::<Result<Vec<_>, _>>()?;
@@ -284,10 +285,10 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
 fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -> Result<(), Failure> {
     let document = decode(
         r#"{"schema":"<version>","backend":"tools","apps":[
-        {"id":"app:web","source":{"node":{"folder":"./web"}},
+        {"id":"app:web","source":{"node":{"path":"./web"}},
          "resources":{"db":{"postgres":{}},"messages":{"queue":{"name":"inbox"}}},"settings":{"private":{"secret":{}},"banner":"value withheld"},
          "processes":{"web":{"port":4000,"keep":{"ready":{"http":"/ready"}}}}},
-        {"id":"app:jobs","source":{"python":{"folder":"./jobs"}},"resources":{"db":{"postgres":{}},"messages":{"receive":{"queue":{"queue":{"name":"inbox"}}}}}}
+        {"id":"app:jobs","source":{"python":{"path":"./jobs"}},"resources":{"db":{"postgres":{}},"messages":{"receive":{"queue":{"name":"inbox"}}}}}
     ]}"#,
     )?;
     let resources = resolved(&document, SYSTEM).map_err(Failure::Refused)?;
@@ -314,15 +315,18 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
             ("/applications/jobs/resources/messages/role", json!("receiver")),
             ("/applications/web/settings/ZIRBANA_PRIVATE/input", json!("ZIRBANA_APP_WEB__PRIVATE")),
             ("/applications/web/processes/web/policy/ready/http", json!(":4000/ready")),
-            ("/applications/jobs/processes/web/unavailable", json!("process `web` of `app:jobs` needs an `entry`")),
+            ("/applications/jobs/processes/web/unavailable", json!("`app:jobs/process:web` needs an `entry`")),
         ],
     );
     let instances = rows.get("instances").and_then(Value::as_array).ok_or(Failure::Missing("service instances"))?;
     let instance = |name| instances.iter().find(|instance| instance.get("name").and_then(Value::as_str) == Some(name));
     let home = instance("main-app-jobs-db").ok_or(Failure::Missing("the receiver's database"))?;
     let forwarding = instance("main-app-web-db").ok_or(Failure::Missing("the sender's database"))?;
-    assert_fields(home, &[("/shares/0/owner", json!("jobs.db")), ("/shares/0/queues", json!([{"name":"inbox","retention":"168h","senders":[]}]))]);
-    assert_fields(forwarding, &[("/shares/0/owner", json!("web.db")), ("/shares/0/queues", json!([{"name":"inbox","receiver":"jobs"}])), ("/shares/0/roles/mover", json!(["web_db_mover"]))]);
+    assert_fields(home, &[("/shares/0/owner", json!("app:jobs/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","retention":"168h","senders":[]}]))]);
+    assert_fields(
+        forwarding,
+        &[("/shares/0/owner", json!("app:web/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","receiver":"jobs"}])), ("/shares/0/roles/mover", json!(["web_db_mover"]))],
+    );
     let text = plan.to_string();
     assert!(text.contains("once Docker answers") && text.contains("main-app-web-db:5432"));
     assert!(!text.contains("value withheld") && !rows.to_string().contains("value withheld"));
@@ -374,28 +378,28 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
 #[test]
 fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() -> Result<(), Box<dyn Error>> {
     let document = decode(&format!(
-        r#"{{"schema":"<version>","backend":"studio","hosted":["doppler.project","cloudflare.r2"],
-        "apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},
+        r#"{{"schema":"<version>","backend":"studio","hosted":[{{"doppler.project":{{}}}},{{"cloudflare.objectStorage":{{}}}}],
+        "apps":[{{"id":"app:portfolio","source":{{"node":{{"path":"./apps/portfolio"}}}},
             "resources":{{"db":{{"postgres":{{"extensions":[{{"name":"vector","version":"0.8.7"}}],"settings":{{"statement_timeout":"2s","jit":false}}}}}},"files":{{"bucket":{{}}}}}},
             "settings":{{"banner":"base banner"}},
-            "processes":{{"web":{{"port":3000,"memory":"512MiB","cpus":2}},"work":{{"entry":["node","dist/work.js","--queue","mail jobs"],"once":true,"gpus":1}}}}}}],
-        "environments":[{{"id":"environment:production","label":"prod","zone":{{"cloudflare.zone":{{"id":"zone:example.com"}}}},"hosted":["cloudflare.r2"],
-            "settings":[{{"app":"app:portfolio","values":{{"banner":"environment banner"}}}}],
+            "processes":{{"web":{{"port":3000,"memory":"512MiB","cpus":2}},"work":{{"entry":["node","dist/work.js","--queue","mail jobs"],"run": "release","gpus":1}}}}}}],
+        "environments":[{{"id":"environment:production","label":"prod","zone":{{"cloudflare.zone":{{"id":"zone:example.com"}}}},"hosted":[{{"cloudflare.objectStorage":{{}}}}],
+            "overrides":[{{"app":"app:portfolio","settings":{{"banner":"environment banner"}}}}],
             "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}},{{"id":"machine:box","capacity":{{"ssh":{{"host":"203.0.113.8"}}}}}}],
             "networks":[
-                {{"name":"office","blocks":["10.20.0.0/16"],"subnets":[
+                {{"id":"network:office","blocks":["10.20.0.0/16"],"subnets":[
                     {{"cidr":"10.20.1.0/24","machines":["machine:web"]}},{{"cidr":"10.20.2.0/24","machines":["machine:box"]}}
                 ]}},
-                {{"name":"service","blocks":["10.21.0.0/16"],"subnets":[
+                {{"id":"network:service","blocks":["10.21.0.0/16"],"subnets":[
                     {{"cidr":"10.21.3.0/24","machines":["machine:web"]}},{{"cidr":"10.21.4.0/24","machines":["machine:box"]}}
                 ]}}
             ],
             "instances":[{{"service":"postgres","id":"instance:main"}}],
             "containers":[{{"id":"container:search","image":"busybox@sha256:{}","port":8080}},{{"id":"container:index","image":"ghcr.io/bsamiee/index:2"}}],
-            "routes":[{{"target":"container:search","subdomain":"search"}},{{"target":{{"app":"app:portfolio","process":"web"}},"subdomain":"api","path":"/v1"}}],
+            "routes":[{{"target":"container:search","subdomain":"search"}},{{"target":"app:portfolio/process:web","subdomain":"api","path":"/v1"}}],
             "daemons":[{{"id":"daemon:sync","command":["sync"]}}],
-            "place":[{{"workload":{{"app":"app:portfolio","process":"web"}},"on":["machine:web","machine:box"],"replicas":3}},
-                     {{"workload":{{"app":"app:portfolio","process":"work"}},"on":"machine:box"}},
+            "place":[{{"workload":"app:portfolio/process:web","on":["machine:web","machine:box"],"replicas":3}},
+                     {{"workload":"app:portfolio/process:work","on":"machine:box"}},
                      {{"workload":"instance:main","on":"machine:box"}},{{"workload":"container:search","on":"machine:box"}},{{"workload":"container:index","on":"machine:web"}},
                      {{"workload":"daemon:sync","on":"machine:web"}}]}}]}}"#,
         "8".repeat(64),
@@ -415,7 +419,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         ]),
         ..Evidence::default()
     };
-    let placement = candidates.schedule(&document, environment, evidence)?.solve(microlp::SolveOptions::default())?;
+    let placement = candidates.schedule(&document, environment, Change::default(), evidence).solve(microlp::SolveOptions::default())?;
     let (busybox, index) = (format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)), "ghcr.io/bsamiee/index:2");
     let images = vec![signed(index, "ghcr.io", &format!("sha256:{}", "9".repeat(64)))?, PinnedImage::parse(&busybox)?];
     let plan = Plan::named(&document, environment, &placement, &images, Inventory::default());
@@ -440,14 +444,14 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         &[
             ("/scope", json!("named")),
             ("/applications/portfolio/resources/db/instance", json!("main")),
-            ("/applications/portfolio/resources/db/owner", json!("portfolio.db")),
+            ("/applications/portfolio/resources/db/owner", json!("app:portfolio/database:db")),
             ("/applications/portfolio/settings/ZIRBANA_BANNER/source", json!("environment")),
             ("/applications/portfolio/processes/web/on", json!({"box":2,"web":1})),
             ("/applications/portfolio/processes/web/port", json!(3000)),
             ("/applications/portfolio/processes/web/unavailable", Value::Null),
             ("/applications/portfolio/processes/work/on", json!({"box":1})),
             ("/applications/portfolio/processes/work/gpus", json!(1)),
-            ("/applications/portfolio/processes/work/once", json!(true)),
+            ("/applications/portfolio/processes/work/run", json!("release")),
             ("/applications/portfolio/processes/work/entry", json!(["node", "dist/work.js", "--queue", "mail jobs"])),
             (
                 "/privatePaths",
@@ -459,9 +463,9 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
             (
                 "/routes",
                 json!([
-                    {"name":"prod-api.example.com/v1","to":"portfolio.web","visibility":"public"},
+                    {"name":"prod-api.example.com/v1","to":"app:portfolio/process:web","visibility":"public"},
                     {"name":"prod-search.example.com","to":"container:search","visibility":"public"},
-                    {"name":"prod.example.com","to":"portfolio.web","visibility":"public"},
+                    {"name":"prod.example.com","to":"app:portfolio/process:web","visibility":"public"},
                 ]),
             ),
             ("/images/0", json!({"reference":format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)),"registry":null,"digest":format!("sha256:{}", "8".repeat(64))})),

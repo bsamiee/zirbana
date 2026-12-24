@@ -122,7 +122,8 @@ async fn an_export_past_a_stated_limit_is_refused_before_it_is_sent_or_read() ->
 #[test]
 fn a_batch_is_refused_unless_its_receiver_can_take_it_later() {
     let limited = Status::with_error_details(Code::ResourceExhausted, "quota", ErrorDetails::with_retry_info(Some(DEADLINE)));
-    let answers = [(Status::new(Code::InvalidArgument, "malformed"), true), (Status::new(Code::ResourceExhausted, "too large"), true), (limited, false), (Status::new(Code::Unavailable, "busy"), false)];
+    let answers =
+        [(Status::new(Code::InvalidArgument, "malformed"), true), (Status::new(Code::ResourceExhausted, "too large"), true), (limited, false), (Status::new(Code::Unavailable, "busy"), false)];
     for (status, is_refused) in answers {
         assert_eq!(DeliveryError::from(status.clone()).refuses_batch(), is_refused, "{status}");
     }

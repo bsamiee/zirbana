@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
 use uuid::Uuid;
-use zirbana::machine::AssetKey;
+use zirbana::machine::Asset;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Id, Kind};
 
@@ -139,13 +139,13 @@ pub enum OperationTarget {
     Backup { instance: Name, database: String },
 }
 
-impl From<AssetKey> for OperationTarget {
-    fn from(key: AssetKey) -> Self {
-        match key {
-            AssetKey::Disk(name) => Self::Disk(name),
-            AssetKey::Snapshot(name) => Self::Snapshot(name),
-            AssetKey::Address(name) => Self::Address(name),
-            AssetKey::Image(name) => Self::Image(name),
+impl From<Asset<'_>> for OperationTarget {
+    fn from(asset: Asset<'_>) -> Self {
+        match asset {
+            Asset::Disk(disk) => Self::Disk(disk.id.name().clone()),
+            Asset::Snapshot(snapshot) => Self::Snapshot(snapshot.id.name().clone()),
+            Asset::Address(address) => Self::Address(address.id.name().clone()),
+            Asset::Image(image) => Self::Image(image.id.name().clone()),
         }
     }
 }

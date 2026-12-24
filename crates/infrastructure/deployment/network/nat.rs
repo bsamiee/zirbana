@@ -31,13 +31,13 @@ struct Gateway<'desired> {
 impl<'desired> Gateway<'desired> {
     fn of(topology: &Topology<'_>, vpc: &ProviderNetwork<'desired>, subnet: &'desired Subnet) -> Result<Option<Self>, DeploymentError> {
         let Some(desired) = &subnet.nat else { return Ok(None) };
-        let network = &vpc.declared.name;
+        let network = vpc.declared.id.name();
         let api = vpc.networks.nat_gateways().ok_or_else(|| refuse(network, "the declared provider has no NAT deployment path"))?;
         Ok(Some(Self { api, name: name(topology, network, subnet.cidr), network, subnet, desired }))
     }
 
     async fn read(&self, known: Option<zirbana_accounts::Lookup<'_>>) -> Result<Option<NatGateway>, ProviderError> {
-        let id = self.desired.existing.as_deref().or(match known {
+        let id = self.desired.origin.id().or(match known {
             Some(zirbana_accounts::Lookup::Id(id)) => Some(id),
             _ => None,
         });
@@ -48,7 +48,7 @@ impl<'desired> Gateway<'desired> {
         let target = OperationTarget::Nat { network: self.network.clone(), subnet: self.subnet.cidr };
         let placement = self.placement(run.state(), parent)?;
         let is_placed = |found: &NatGateway| self.spec(&placement, Some(found)).is_ok_and(|spec| found.matches(&NatSpec { size: found.size, ..spec }));
-        let acquisition = if self.desired.existing.is_some() { OperationAction::Adopt } else { OperationAction::Create };
+        let acquisition = if self.desired.origin.id().is_some() { OperationAction::Adopt } else { OperationAction::Create };
         let read = async |known: Option<zirbana_accounts::Lookup<'_>>| match self.read(known).await? {
             Some(found) if !matches!(found.state, NatState::Provisioning | NatState::Active) => Err(refused(&target, "is no longer provisioning or active")),
             found => Ok(found),
@@ -84,12 +84,12 @@ impl<'desired> Gateway<'desired> {
     }
 
     fn placement(&self, state: &Snapshot<Deployed>, parent: &networks::Network) -> Result<Placement, DeploymentError> {
-        let (_, segment) = segment(state, self.network, self.desired.uplink.map_or(self.subnet.cidr, IpNet::V4))?;
+        let (_, segment) = segment(state, self.network, self.subnet.cidr)?;
         Ok(Placement { network: parent.id.clone(), subnet: Some(segment.id), default_gateway: false })
     }
 
     fn spec(&self, placement: &Placement, current: Option<&NatGateway>) -> Result<NatSpec, DeploymentError> {
-        let adopted = current.filter(|_| self.desired.existing.is_some());
+        let adopted = current.filter(|_| self.desired.origin.id().is_some());
         let default = Placement { default_gateway: true, ..placement.clone() };
         Ok(NatSpec {
             name: adopted.map_or_else(|| self.name.clone(), |gateway| gateway.name.clone()),
@@ -129,7 +129,7 @@ pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>) 
 
 pub(super) async fn find(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, state: &Snapshot<Deployed>, subnet: IpNet) -> Result<Option<NatGateway>, DeploymentError> {
     let Some(api) = vpc.networks.nat_gateways() else { return Ok(None) };
-    let network = &vpc.declared.name;
+    let network = vpc.declared.id.name();
     let held = allocation(state, &OperationTarget::Nat { network: network.clone(), subnet })?;
     let id = held.as_ref().and_then(|held| held.identity.as_ref().map(|identity| identity.id.as_str()).or(held.submitted.as_deref()));
     let name = name(topology, network, subnet);
@@ -139,7 +139,7 @@ pub(super) async fn find(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, sta
 pub(super) async fn reconcile(topology: &Topology<'_>, planned: &BTreeMap<Name, Network>, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
     let mut failures = Vec::new();
     for declared in topology.environment.networks.iter().filter(|network| network.subnets.iter().any(|subnet| subnet.nat.is_some())) {
-        let name = &declared.name;
+        let name = declared.id.name();
         let Some(vpc) = topology.open(declared).await? else { continue };
         for subnet in &declared.subnets {
             let Some(gateway) = Gateway::of(topology, &vpc, subnet)? else { continue };

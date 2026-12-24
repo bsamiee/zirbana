@@ -1,53 +1,50 @@
 use core::iter;
+use core::mem::discriminant;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use itertools::Itertools;
-use nonempty_collections::{NEBTreeSet, NEVec};
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
-use serde::de::Error;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_with::{MapPreventDuplicates, SetPreventDuplicates, serde_as};
-use strum::VariantArray;
+use serde::{Deserialize, Serialize};
+use serde_with::{MapPreventDuplicates, serde_as};
 
 use crate::app::process::{Process, Restart};
+use crate::app::source::ImageRepository;
 use crate::app::{App, Setting};
-use crate::container::{Container, Lifetime};
+use crate::container::{Container, Lifetime, Volume};
 use crate::daemon::{Binary, Daemon, OUTBOX_RELAY};
-use crate::decoding::Text;
+use crate::decoding::Distinct;
 use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, listed, repeated};
 use crate::hosting::{HostedService, Instance, Place, SelfHostedService};
-use crate::machine::{Capacity, Docker, Machine, Retirement, check_jumps};
+use crate::machine::{Asset, Capacity, Disk, DiskSnapshot, Docker, Image, Machine, ReservedAddress, Retirement, check_assets, check_jumps};
 use crate::names::{Domain, Key, Name};
 use crate::network::{Subnet, Vpc};
-use crate::project::{Document, cycles};
-use crate::provider::{DnsZone, ExistingBucket};
+use crate::project::{Declaration, Document, cycles};
+use crate::provider::{DnsZone, Store};
 use crate::quantities::Duration;
-use crate::reference::{Id, Kind, ProcessReference};
-use crate::route::{Address, Ingress, Route, Target, Visibility};
+use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
+use crate::resource::{Request, postgres};
+use crate::route::{Edge, Hostname, Ingress, Route, Target, Visibility};
 use crate::schema::Annotation;
 use crate::{hosting, literal, network, route};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const WINDOW: &str = "a window: at least one weekday from `mon` to `sun`, and whole UTC hours `start` and `end` from 0 to 23 that differ, `end` excluded";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "Deployment environment with its own machines, services, application settings, and routes.")]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(transform = Annotation::Builder { name: "environment", module: "zirbana", positional: vec!["id"] })]
 pub struct Environment {
-    #[schemars(description = "Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default.")]
-    #[serde(default)]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
-    pub postgres: BTreeMap<String, crate::resource::postgres::Setting> = BTreeMap::new(),
     #[schemars(description = "Environment name. The serialized ID starts with `environment:`. `local` is reserved for development.")]
     #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Environment }>,
+    #[schemars(description = "Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default.")]
+    #[serde(default)]
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    pub postgres: BTreeMap<String, postgres::Setting> = BTreeMap::new(),
     #[schemars(description = "Default DNS zone for routes that omit their own zone.")]
     pub zone: Option<DnsZone> = None,
     #[schemars(description = "Label added to route subdomains so environments can share a DNS zone.")]
@@ -56,14 +53,29 @@ pub struct Environment {
     #[serde(default)]
     #[schemars(transform = Annotation::Declarations)]
     pub machines: Vec<Machine> = Vec::new(),
-    #[schemars(description = "Disks, snapshots, addresses, and images owned independently of any machine.")]
-    #[serde(default, rename = "machineAssets")]
-    pub machine_assets: crate::machine::Assets = crate::machine::Assets(Vec::new()),
+    #[schemars(description = "Disks owned independently of any machine.")]
+    #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
+    pub disks: Vec<Disk> = Vec::new(),
+    #[schemars(description = "Copies of disks.")]
+    #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
+    pub snapshots: Vec<DiskSnapshot> = Vec::new(),
+    #[schemars(description = "Public addresses owned independently of any machine.")]
+    #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
+    pub addresses: Vec<ReservedAddress> = Vec::new(),
+    #[schemars(description = "Images captured from machines.")]
+    #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
+    pub images: Vec<Image> = Vec::new(),
     #[schemars(description = "Recorded machines to retire explicitly. Removing a machine from `machines` leaves it in place.")]
-    #[serde(default, rename = "retireMachines")]
+    #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub retire_machines: Vec<Retirement> = Vec::new(),
     #[schemars(description = "Private address spaces, subnet membership and static routes. Each network has its own routing table.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub networks: Vec<Vpc> = Vec::new(),
     #[schemars(description = "Scheduling mode. The current engine supports `machine`, which runs workloads on Docker Engine.")]
     #[serde(default)]
@@ -72,41 +84,48 @@ pub struct Environment {
     #[serde(default)]
     pub hosted: Vec<HostedService> = Vec::new(),
     #[schemars(description = "Secrets configuration name. Defaults to the environment name.")]
-    #[serde(rename = "secretConfig")]
     pub secret_config: Option<Name> = None,
     #[schemars(description = "Overrides for default self-hosted service implementations.")]
     #[serde(default)]
-    #[serde(rename = "selfHosted")]
     pub self_hosted: Vec<SelfHostedService> = Vec::new(),
-    #[schemars(description = "Existing bucket for database recovery copies. Required when `backupPolicy` is set.")]
-    pub backup: Option<ExistingBucket> = None,
-    #[schemars(description = "Scheduled backup frequency and retained copies.")]
-    #[serde(rename = "backupPolicy")]
-    pub backup_policy: Option<BackupPolicy> = None,
+    #[schemars(description = "Repository that receives images built for this environment. Defaults to the backend's `registry`. Publishing to it is unavailable.")]
+    pub registry: Option<ImageRepository> = None,
+    #[schemars(description = "Destination and schedule of database recovery copies.")]
+    #[schemars(transform = Annotation::Declarations)]
+    pub backup: Option<Backups> = None,
     #[schemars(description = "Named service instances that can serve requests from more than one app.")]
     #[serde(default)]
     #[schemars(transform = Annotation::Declarations)]
     pub instances: Vec<Instance> = Vec::new(),
+    #[schemars(description = "Docker volumes that outlive the containers using them.")]
+    #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
+    pub volumes: Vec<Volume> = Vec::new(),
     #[schemars(description = "Nonempty list of apps to run in this environment. Omit to run every app in the backend.")]
-    #[schemars(with = "Option<Vec<Id<{ Kind::App }>>>", length(min = 1))]
-    #[serde_as(deserialize_as = "Option<crate::decoding::Distinct>")]
+    #[serde_as(as = "Option<Distinct>")]
+    #[serde(default)]
     pub apps: Option<NEVec<Id<{ Kind::App }>>> = None,
     #[schemars(description = "Explicit workload and service placement rules. Omit a rule to let the engine choose placement.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub place: Vec<Place> = Vec::new(),
     #[schemars(description = "Explicit hostname and path mappings for app processes, containers, and identity endpoints.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub routes: Vec<Route> = Vec::new(),
     #[schemars(description = "Stable entry point for routes in this environment.")]
+    #[schemars(transform = Annotation::Declarations)]
     pub ingress: Option<Ingress> = None,
     #[schemars(description = "Override the telemetry collector for this environment.")]
     pub telemetry: Option<crate::telemetry::Telemetry> = None,
     #[schemars(description = "Prometheus endpoints to scrape while observing the environment.")]
     #[serde(default)]
+    #[schemars(transform = Annotation::Declarations)]
     pub prometheus: Vec<crate::telemetry::Scrape> = Vec::new(),
-    #[schemars(description = "Plain setting overrides, grouped by app. Secret settings come from the secret store.")]
+    #[schemars(description = "Settings and native resources of one app that differ in this environment.")]
     #[serde(default)]
-    pub settings: Vec<Override> = Vec::new(),
+    #[schemars(transform = Annotation::Declarations)]
+    pub overrides: Vec<Override> = Vec::new(),
     #[schemars(description = "Containers deployed in this environment.")]
     #[serde(default)]
     #[schemars(transform = Annotation::Declarations)]
@@ -115,13 +134,62 @@ pub struct Environment {
     #[serde(default)]
     #[schemars(transform = Annotation::Declarations)]
     pub daemons: Vec<Daemon> = Vec::new(),
-    #[schemars(description = "UTC maintenance window for operations that pause writes.")]
-    pub window: Option<Window> = None,
+}
+
+macro_rules! declared {
+    ($scope:expr, $root:expr, $($list:ident),+ $(,)?) => {
+        iter::empty()$(.chain($scope.$list.iter().enumerate().map({
+            let at = $root.key(stringify!($list));
+            move |(index, item)| Declaration { options: Some(&item.options), origin: &item.origin, ..Declaration::new(Address::from(&item.id), at.index(index)) }
+        })))+
+    };
 }
 
 impl Environment {
     #[must_use]
     pub const fn new(id: Id<{ Kind::Environment }>) -> Self { Self { id, .. } }
+
+    pub(crate) fn asset_sites(&self) -> impl Iterator<Item = (Site, Asset<'_>)> {
+        let root = Site::from(&self.id);
+        let [disks, snapshots, addresses, images] = ["disks", "snapshots", "addresses", "images"].map(|list| root.key(list));
+        let disks = self.disks.iter().enumerate().map(move |(index, disk)| (disks.index(index), Asset::Disk(disk)));
+        let snapshots = self.snapshots.iter().enumerate().map(move |(index, snapshot)| (snapshots.index(index), Asset::Snapshot(snapshot)));
+        let addresses = self.addresses.iter().enumerate().map(move |(index, address)| (addresses.index(index), Asset::Address(address)));
+        let images = self.images.iter().enumerate().map(move |(index, image)| (images.index(index), Asset::Image(image)));
+        disks.chain(snapshots).chain(addresses).chain(images)
+    }
+
+    pub fn assets(&self) -> impl Iterator<Item = Asset<'_>> { self.asset_sites().map(|(_, asset)| asset) }
+
+    pub(crate) fn declarations(&self) -> Vec<Declaration<'_>> {
+        let root = &Site::from(&self.id);
+        let networks = self.networks.iter().enumerate().flat_map(|(position, network)| {
+            let (at, address) = (root.key("networks").index(position).key("subnets"), Address::from(&network.id));
+            network.subnets.iter().enumerate().flat_map(move |(index, subnet)| {
+                let (at, address) = (at.index(index), address.child(Segment::Subnet(subnet.cidr)));
+                let nat = subnet.nat.as_ref().map(|nat| Declaration { options: Some(&nat.options), origin: &nat.origin, ..Declaration::new(address.child(Segment::Gateway), at.key("nat")) });
+                iter::once(Declaration { options: Some(&subnet.options), origin: &subnet.origin, ..Declaration::new(address, at) }).chain(nat)
+            })
+        });
+        let routes = self.routes.iter().enumerate().flat_map(|(index, route)| {
+            let at = root.key("routes").index(index);
+            let address = self.route_address(route).ok().flatten().map(|address| Address::from(Segment::Route(address.fqdn)));
+            let tunnel = route.edge.as_ref().zip(address.as_ref()).map(|(Edge::Tunnel(tunnel), address)| Declaration {
+                options: Some(&tunnel.options),
+                origin: &tunnel.origin,
+                ..Declaration::new(address.child(Segment::Tunnel), at.keys(&["edge", "cloudflare.tunnel"]))
+            });
+            let own = address.map(|address| Declaration { options: Some(&route.options), ..Declaration::new(address, at) });
+            own.into_iter().chain(tunnel)
+        });
+        let own = self.zone.iter().map(|zone| (root.key("zone"), zone));
+        let zones = own.chain(self.routes.iter().enumerate().filter_map(|(index, route)| Some((root.key("routes").index(index).key("zone"), route.zone.as_ref()?))));
+        let zones = zones.map(|(at, zone)| {
+            let (origin, options) = zone.managed().unzip();
+            Declaration { options, origin: origin.unwrap_or(&Origin::Create), ..Declaration::new(Address::from(zone.id()), at) }
+        });
+        declared!(self, root, machines, disks, snapshots, addresses, images, networks, instances, volumes, containers, daemons).chain(networks).chain(routes).chain(zones).collect()
+    }
 
     #[must_use]
     pub fn secret_configuration(&self) -> &Name { self.secret_config.as_ref().unwrap_or_else(|| self.id.name()) }
@@ -130,12 +198,12 @@ impl Environment {
         self.networks.iter().flat_map(move |network| network.subnets.iter().filter(move |subnet| subnet.machines.contains(machine)).map(move |subnet| (network, subnet)))
     }
 
-    pub fn public_ssh_ports<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = NonZero<u16>> + 'environment { self.public_ssh(network).map(|(_, _, port)| port) }
+    pub fn public_ssh_ports<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = NonZero<u16>> + 'environment { self.public_ssh(network).map(|(_, port)| port) }
 
-    pub(crate) fn public_ssh<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = (usize, &'environment Machine, NonZero<u16>)> {
-        self.machines.iter().enumerate().filter(|(_, machine)| network.contains(&machine.id)).filter_map(|(index, machine)| {
+    pub(crate) fn public_ssh<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = (&'environment Machine, NonZero<u16>)> {
+        self.machines.iter().filter(|machine| network.contains(&machine.id)).filter_map(|machine| {
             let connection = machine.server_connection()?;
-            (!connection.private).then_some((index, machine, connection.port))
+            (!connection.private).then_some((machine, connection.port))
         })
     }
 
@@ -161,7 +229,7 @@ impl Environment {
     #[must_use]
     pub fn route_zone<'zone>(&'zone self, route: &'zone Route) -> Option<&'zone DnsZone> { route.zone.as_ref().or(self.zone.as_ref()) }
 
-    pub fn route_address(&self, route: &Route) -> Result<Option<Address>, InvalidValue> {
+    pub fn route_address(&self, route: &Route) -> Result<Option<Hostname>, InvalidValue> {
         self.route_zone(route)
             .map(|zone| {
                 let subdomain = match (&self.label, &route.subdomain, matches!(route.target, Target::Identity)) {
@@ -176,7 +244,7 @@ impl Environment {
                     Some(subdomain) => Domain::try_new(format!("{subdomain}.{}", zone.id().domain))?,
                     None => zone.id().domain.clone(),
                 };
-                Ok(Address { zone: zone.id().clone(), subdomain, fqdn })
+                Ok(Hostname { zone: zone.id().clone(), subdomain, fqdn })
             })
             .transpose()
     }
@@ -187,8 +255,8 @@ impl Environment {
         let stated = self.routes.iter().enumerate().map(|(index, route)| (list.index(index), route.clone()));
         let derived = apps.iter().filter(|app| self.runs(&app.id)).filter_map(|app| {
             let (process, _) = app.processes().filter(|(_, process)| app.serving_port(process).is_some()).exactly_one().ok()?;
-            let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
-            Some((Site::from(Subject::Process(reference.clone())), Route { target: Target::Process(reference), .. }))
+            let reference = Address::from(&app.id).child(Segment::Process(process.clone()));
+            Some((Site::from(reference.clone()), Route { target: Target::Declared(reference), .. }))
         });
         let resolve = |(at, route): (Site, Route)| match self.route_address(&route) {
             Ok(address) => Ok(address.map(|address| (at, AddressedRoute { address, route }))),
@@ -210,7 +278,7 @@ impl Environment {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressedRoute {
-    pub address: Address,
+    pub address: Hostname,
     pub route: Route,
 }
 
@@ -228,15 +296,20 @@ pub enum Scheduling {
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Overrides for one app's plain settings in an environment.")]
+#[schemars(description = "Values of one app that differ in an environment.")]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = Annotation::Builder { name: "override", module: "zirbana", positional: vec!["app", "values"] })]
+#[schemars(transform = Annotation::Builder { name: "override", module: "zirbana", positional: vec!["app"] })]
 pub struct Override {
     #[schemars(description = "App receiving the overrides.")]
     pub app: Id<{ Kind::App }>,
-    #[schemars(description = "Replacement values keyed by the app's declared setting names.")]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
-    pub values: BTreeMap<Key, String>,
+    #[schemars(description = "Replacement values keyed by the app's plain setting names.")]
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde(default)]
+    pub settings: BTreeMap<Key, postgres::Setting> = BTreeMap::new(),
+    #[schemars(description = "Existing databases and buckets by the app's resource key. Using them is unavailable.")]
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde(default)]
+    pub resources: BTreeMap<Key, Origin> = BTreeMap::new(),
 }
 
 #[serde_as]
@@ -254,8 +327,11 @@ pub struct Local {
     #[schemars(description = "Docker startup and macOS Linux guest settings.")]
     pub docker: Docker = Docker { .. },
     #[schemars(description = "Startup settings for local PostgreSQL servers. Idle transactions time out after one minute by default.")]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
-    pub postgres: BTreeMap<String, crate::resource::postgres::Setting> = BTreeMap::new(),
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    pub postgres: BTreeMap<String, postgres::Setting> = BTreeMap::new(),
+    #[schemars(description = "Docker volumes that outlive the containers using them.")]
+    #[schemars(transform = Annotation::Declarations)]
+    pub volumes: Vec<Volume> = Vec::new(),
     #[schemars(description = "Containers to run on the development computer.")]
     #[schemars(transform = Annotation::Declarations)]
     pub containers: Vec<Container> = Vec::new(),
@@ -264,92 +340,28 @@ pub struct Local {
     pub daemons: Vec<Daemon> = Vec::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-#[schemars(description = "Weekly UTC maintenance window for operations that pause writes.")]
-#[schemars(deny_unknown_fields)]
-pub struct Window {
-    #[schemars(description = "Weekdays on which the window starts. Specify at least one.")]
-    #[schemars(with = "BTreeSet<Weekday>", length(min = 1))]
-    weekdays: NEBTreeSet<Weekday>,
-    #[schemars(description = "Inclusive start hour in UTC, from 0 through 23.")]
-    #[schemars(range(max = 23))]
-    start: u8,
-    #[schemars(description = "Exclusive end hour in UTC, from 0 through 23. An earlier end crosses midnight. Start and end must differ.")]
-    #[schemars(range(max = 23))]
-    end: u8,
-}
-
-impl Window {
-    pub fn new(weekdays: NEBTreeSet<Weekday>, start: u8, end: u8) -> Result<Self, InvalidValue> {
-        (start != end && start < 24 && end < 24).then_some(Self { weekdays, start, end }).ok_or_else(|| InvalidValue::new(WINDOW, format!("{start} to {end}")))
-    }
-
-    #[must_use]
-    pub const fn weekdays(&self) -> &NEBTreeSet<Weekday> { &self.weekdays }
-
-    #[must_use]
-    pub const fn start(&self) -> u8 { self.start }
-
-    #[must_use]
-    pub const fn end(&self) -> u8 { self.end }
-
-    #[must_use]
-    pub fn is_open(&self, at: jiff::Timestamp) -> bool {
-        let at = jiff::tz::Offset::UTC.to_datetime(at);
-        let hour = at.hour().cast_unsigned();
-        let weekday = match (self.start < self.end, hour) {
-            (true, hour) if (self.start..self.end).contains(&hour) => Some(at.weekday()),
-            (false, hour) if hour >= self.start => Some(at.weekday()),
-            (false, hour) if hour < self.end => Some(at.weekday().previous()),
-            _ => None,
-        };
-        weekday.and_then(|day| Weekday::VARIANTS.get(usize::from(day.to_monday_zero_offset().unsigned_abs()))).is_some_and(|day| self.weekdays.contains(day))
+impl Local {
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = Declaration<'_>> {
+        let root = Site::from(Subject::Local);
+        declared!(self, root, instances, volumes, containers, daemons)
     }
 }
 
-impl<'de> Deserialize<'de> for Window {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        let Hours { weekdays, start, end } = Hours::deserialize(deserializer)?;
-        let weekdays = NEBTreeSet::try_from_set(weekdays).ok_or_else(|| D::Error::custom(InvalidValue::new(WINDOW, "[]")))?;
-        Self::new(weekdays, start, end).map_err(D::Error::custom)
-    }
-}
-
-#[serde_as]
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Hours {
-    #[serde_as(deserialize_as = "SetPreventDuplicates<_>")]
-    weekdays: BTreeSet<Weekday>,
-    start: u8,
-    end: u8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, VariantArray)]
-#[schemars(description = "A day of the week, by its first three letters.")]
-#[serde(rename_all = "lowercase")]
-pub enum Weekday {
-    #[schemars(description = "Monday.")]
-    Mon,
-    #[schemars(description = "Tuesday.")]
-    Tue,
-    #[schemars(description = "Wednesday.")]
-    Wed,
-    #[schemars(description = "Thursday.")]
-    Thu,
-    #[schemars(description = "Friday.")]
-    Fri,
-    #[schemars(description = "Saturday.")]
-    Sat,
-    #[schemars(description = "Sunday.")]
-    Sun,
+#[schemars(description = "Bucket and schedule for database recovery copies.")]
+#[schemars(transform = Annotation::Builder { name: "backups", module: "zirbana", positional: vec!["store"] })]
+pub struct Backups {
+    #[schemars(description = "Existing bucket, separate from the backend's state.")]
+    pub store: Store,
+    #[schemars(description = "Copies to take while the engine keeps running. Omit to take copies on request.")]
+    pub schedule: Option<BackupSchedule> = None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(description = "An explicit schedule and retention policy for database recovery copies in the selected bucket.")]
-pub struct BackupPolicy {
+pub struct BackupSchedule {
     #[schemars(description = "Time between scheduled backup attempts for one database.")]
     pub every: Duration,
     #[schemars(description = "Number of completed recovery copies kept for each database.")]
@@ -358,31 +370,15 @@ pub struct BackupPolicy {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn declarations(environments: &[Environment]) -> impl Iterator<Item = (Site, &Environment)> + Clone {
-    let list = Site::from(Subject::Backend).key("environments");
-    environments.iter().enumerate().map(move |(index, environment)| (list.index(index).declaration(&environment.id), environment))
-}
-
 pub(crate) fn check(document: &Document, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
-    let environments = declarations(&document.environments);
-    let machines = environments.clone().flat_map(|(root, environment)| {
-        let list = root.key("machines");
-        environment.machines.iter().enumerate().map(move |(index, machine)| (&machine.id, list.index(index)))
-    });
-    let hosts = environments.clone().flat_map(|(root, environment)| route::hosts(&root, environment));
-    let hosts = repeated(hosts, |(_, host)| format!("`{host}` answers in more than one environment"));
-    listed(&Site::from(Subject::Backend).key("environments"), document.environments.iter().map(|environment| &environment.id))
-        .into_iter()
-        .chain(repeated(machines, |machine| format!("`{machine}` is stated more than once")))
-        .chain(hosts)
-        .chain(environments.flat_map(|(root, environment)| check_environment(document, environment, declared, &root)))
-        .collect()
+    let environments = || document.environments.iter().map(|environment| (Site::from(&environment.id), environment));
+    let hosts = repeated(environments().flat_map(|(root, environment)| route::hosts(&root, environment)), |(_, host)| format!("`{host}` answers in more than one environment"));
+    hosts.into_iter().chain(environments().flat_map(|(root, environment)| check_environment(document, environment, declared, &root))).collect()
 }
 
 fn check_environment(document: &Document, environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>, root: &Site) -> Vec<Refusal> {
     let has_machine = |id: &Id<{ Kind::Machine }>| environment.machines.iter().any(|machine| machine.id == *id);
     let apps = environment.apps.iter().flatten().enumerate().filter_map(|(index, app)| environment.app(declared, app).err().map(|reason| root.key("apps").index(index).refuse(reason)));
-    let backup = (environment.backup_policy.is_some() && environment.backup.is_none()).then(|| root.key("backupPolicy").refuse("scheduled backups need a `backup` bucket"));
     let prometheus = root.key("prometheus");
     let endpoints = |field: &'static str, read: fn(&crate::telemetry::Scrape) -> String| {
         let rows = environment.prometheus.iter().enumerate().map(|(index, scrape)| (read(scrape), prometheus.index(index).key(field)));
@@ -400,17 +396,20 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
     let retiring = root.key("retireMachines");
     let retirements = environment.retire_machines.iter().enumerate().filter_map(|(index, retired)| {
         let at = retiring.index(index);
-        let declaration = environment.machines.iter().enumerate().find(|(_, machine)| machine.id == retired.machine);
-        match (declaration, &retired.capacity) {
-            (Some((position, machine)), _) =>
-                Some(Refusal { related: Box::new([root.key("machines").index(position).declaration(&machine.id)]), ..at.key("machine").refuse("a machine to retire is still declared") }),
-            (None, Capacity::Ssh(_)) => Some(at.key("capacity").refuse("a machine reached over SSH alone has no provider to retire it")),
-            (None, _) => None,
+        match (has_machine(&retired.machine), &retired.capacity) {
+            (true, _) => Some(Refusal { related: Box::new([Site::from(&retired.machine)]), ..at.key("machine").refuse("a machine to retire is still declared") }),
+            (false, Capacity::Ssh(_)) => Some(at.key("capacity").refuse("a machine reached over SSH alone has no provider to retire it")),
+            (false, _) => None,
         }
     });
-    let overrides = root.key("settings");
+    let overrides = root.key("overrides");
     let machines = root.key("machines");
-    let machine_faults = environment.machines.iter().enumerate().flat_map(|(index, machine)| machine.check(&machines.index(index).declaration(&machine.id), environment));
+    let machine_faults = environment.machines.iter().enumerate().flat_map(|(index, machine)| machine.check(&machines.index(index), environment));
+    let unlocated = environment.volumes.iter().enumerate().filter_map(|(index, volume)| {
+        let machine = volume.on.as_ref().filter(|machine| !has_machine(machine))?;
+        Some(root.key("volumes").index(index).key("on").refuse(format!("`{}` holds no `{machine}`", environment.id)))
+    });
+    let zone = environment.zone.as_ref().and_then(|zone| zone.check(&root.key("zone")));
     let reserved = environment
         .daemons
         .iter()
@@ -421,7 +420,6 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
         .into_iter()
         .chain(reserved)
         .chain(apps)
-        .chain(backup)
         .chain(endpoints("service", |scrape| scrape.service.to_string()))
         .chain(endpoints("endpoint", |scrape| scrape.endpoint.to_string()))
         .chain(ingress)
@@ -429,30 +427,43 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
         .chain(listed(&retiring, environment.retire_machines.iter().map(|retired| &retired.machine)))
         .chain(retirements)
         .chain(machine_faults)
-        .chain(check_jumps(&machines, environment))
-        .chain(environment.machine_assets.check(root, environment))
+        .chain(unlocated)
+        .chain(zone)
+        .chain(check_jumps(environment))
+        .chain(check_assets(environment))
         .chain(network::check(root, environment, &document.apps))
         .chain(hosting::check(root, environment, &document.apps, declared))
-        .chain(listed(&overrides, environment.settings.iter().map(|row| &row.app)))
-        .chain(environment.settings.iter().enumerate().flat_map(|(index, row)| check_override(environment, declared, &overrides.index(index), row)))
+        .chain(listed(&overrides, environment.overrides.iter().map(|row| &row.app)))
+        .chain(environment.overrides.iter().enumerate().flat_map(|(index, row)| check_override(environment, declared, &overrides.index(index), row)))
         .chain(route::check(root, environment, declared))
         .collect()
 }
 
-fn check_override(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>, at: &Site, Override { app, values }: &Override) -> Vec<Refusal> {
+fn check_override(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>, at: &Site, Override { app, settings, resources }: &Override) -> Vec<Refusal> {
     let found = match environment.app(declared, app) {
-        Ok(found) => found,
+        Ok(Some(found)) => found,
+        Ok(None) => return Vec::new(),
         Err(reason) => return vec![at.key("app").refuse(reason)],
     };
-    let refused = found.into_iter().flat_map(|stated| values.keys().map(move |key| (stated, key))).filter_map(|(stated, key)| {
-        let reason = match stated.settings.get(key) {
-            Some(Setting::Plain(_)) => return None,
+    let settings = settings.iter().filter_map(|(key, value)| {
+        let reason = match found.settings.get(key) {
+            Some(Setting::Plain(default)) if discriminant(default) == discriminant(value) => return None,
+            Some(Setting::Plain(_)) => format!("`{key}` holds another type of value in `{app}`, whose generated reader expects that type"),
             Some(Setting::Secret {}) => format!("`{key}` is a secret, never written in code"),
             None => format!("`{app}` has no setting `{key}`"),
         };
-        Some(at.key("values").key(key).refuse(reason))
+        Some(at.key("settings").key(key).refuse(reason))
     });
-    refused.collect()
+    let resources = resources.iter().filter_map(|(key, origin)| {
+        let reason = match (found.resources.get(key), origin) {
+            (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Existing(_) | Origin::Adopt(_)) => return None,
+            (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Create) => format!("state the native ID of `{key}` as `existing` or `adopt`"),
+            (Some(_), _) => format!("`{key}` is neither a database nor a bucket"),
+            (None, _) => format!("`{app}` requests no `{key}`"),
+        };
+        Some(at.key("resources").key(key).refuse(reason))
+    });
+    settings.chain(resources).collect()
 }
 
 pub(crate) fn check_workloads(within: &Site, containers: &[Container], daemons: &[Daemon]) -> Vec<Refusal> {
@@ -473,6 +484,5 @@ pub(crate) fn check_workloads(within: &Site, containers: &[Container], daemons: 
         let absent = daemon.after.iter().filter(|&id| !after.contains_key(id)).map(|id| format!("`{}` starts after `{id}`, which is not declared beside it", daemon.id));
         absent.chain(looped.contains(daemon.id.name()).then(|| format!("`{}` starts after itself", daemon.id))).map(|reason| at.clone().refuse(reason)).collect_vec()
     });
-    let repeats = iter::chain(listed(&held, containers.iter().map(|container| &container.id)), listed(&supervised, daemons.iter().map(|daemon| &daemon.id)));
-    repeats.chain(ordered).chain(restarts).chain(renamed).collect()
+    ordered.chain(restarts).chain(renamed).collect()
 }

@@ -28,14 +28,15 @@ ipnet = { workspace = true, features = ["serde", "schemars1"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-nutype.workspace = true
+nutype = { workspace = true, features = ["serde"] }
 oci-spec.workspace = true
 petgraph = { workspace = true, features = ["graphmap", "std"] }
 schemars = { workspace = true, features = ["derive", "std", "url2"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-serde_with.workspace = true
+serde-untagged.workspace = true
+serde_with = { workspace = true, features = ["schemars_1"] }
 strum.workspace = true
 thiserror.workspace = true
 url = { workspace = true, features = ["serde"] }

@@ -38,8 +38,8 @@ enum Request {
 
 fn definition(networks: &[&str], peerings: &[[&str; 2]]) -> Result<Document, DocumentError> {
     let networks = networks.iter().enumerate().map(|(index, name)| {
-        let peers = peerings.iter().filter_map(|[from, to]| (from == name).then_some(to)).collect_vec();
-        json!({"name": name, "blocks": [format!("10.{index}.0.0/16")], "peers": peers, "provider": {"aws.vpc": {"region": "eu-west-1", "credential": "UNSET"}}})
+        let peers = peerings.iter().filter(|[from, _]| from == name).map(|[_, to]| format!("network:{to}")).collect_vec();
+        json!({"id": format!("network:{name}"), "blocks": [format!("10.{index}.0.0/16")], "peers": peers, "provider": {"aws.vpc": {"region": "eu-west-1", "credential": "UNSET"}}})
     });
     let document = json!({"schema": env!("CARGO_PKG_VERSION"), "backend": "tools", "environments": [{"id": "environment:production", "networks": networks.collect_vec()}]});
     Project::from_json(document.to_string().as_bytes()).map(Project::into_document)

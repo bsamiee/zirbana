@@ -1,6 +1,7 @@
 use core::fmt::{self, Display, Formatter};
 use std::path::PathBuf;
 
+use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -95,11 +96,12 @@ pub enum DaemonError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[async_trait(?Send)]
 impl Request for Daemon {
     const NAME: &'static str = "daemon";
     const ABOUT: &'static str = "Read the state of an installed project daemon or restart it";
 
-    async fn answer(self, runtime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+    async fn answer(self, runtime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(runtime, host, async |run, definition| {
             let document = definition.document();
             let named = self.environment.environment(document)?;

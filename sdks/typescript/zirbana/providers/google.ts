@@ -1,44 +1,94 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import {named, written} from "#/values";
+import {written} from "#/values";
 
-/** A Compute Engine machine type in a Google Cloud project and zone. */
-function compute(options: import("#/definition").GoogleCompute): {
-    readonly "google.compute": import("#/definition").GoogleCompute;
+/** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
+export type GoogleCloudSql = {
+    readonly credential?: string;
+    /** The Google Cloud project ID. */
+    readonly project: string;
+    /** The Google Cloud region. */
+    readonly region: string;
+    /** The Cloud SQL instance tier. */
+    readonly tier: string;
+};
+
+/** A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing. */
+export type GoogleCompute = {
+    /** Credential variable prefix for Google Cloud. */
+    readonly credential?: string;
+    readonly externalIp?: boolean;
+    /** The source image resource path for the boot disk. */
+    readonly image?: string;
+    /** The Compute Engine machine type name. */
+    readonly machineType: string;
+    /** An existing network resource path. Omit when a subnetwork identifies its network. */
+    readonly network?: string;
+    /** The Google Cloud project ID. */
+    readonly project: string;
+    readonly subnetwork?: string;
+    /** The Compute Engine zone. */
+    readonly zone: string;
+};
+
+/** Cloud DNS managed zone. State the managed zone name or ID in the project as `existing` or `adopt`. */
+export type GoogleDnsZone = {
+    /** Native ID of an existing object to take over. The engine then manages it as one it created. */
+    readonly adopt?: string;
+    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
+    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
+    readonly credential?: string;
+    /** Native ID of an object to read. The engine uses it and never changes or removes it. */
+    readonly existing?: string;
+    /** Zone domain, serialized as `zone:<domain>`. */
+    readonly id: `zone:${string}`;
+    readonly project: string;
+    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
+    readonly protect?: boolean;
+};
+
+/** Existing Google Cloud Storage bucket for remote state. */
+export type GoogleStorage = {
+    /** Globally unique bucket name. */
+    readonly bucket: string;
+    /** Credential variable prefix for Google Cloud. */
+    readonly credential?: string;
+};
+
+/** A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing. */
+function compute(options: GoogleCompute): {
+    readonly "google.compute": GoogleCompute;
 } {
-    return written({ "google.compute": { ...options } });
+    return written("Capacity", { "google.compute": { ...options } });
 }
 
 /** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
-function cloudSql(options: import("#/definition").GoogleCloudSql): {
-    readonly "google.cloudSql": import("#/definition").GoogleCloudSql;
+function cloudSql(options: GoogleCloudSql): {
+    readonly "google.cloudSql": GoogleCloudSql;
 } {
-    return written({ "google.cloudSql": { ...options } });
+    return written("HostedService", { "google.cloudSql": { ...options } });
 }
 
 function vpc(project: string, options: {
-    readonly credential?: string | null;
-    readonly existing?: string | null;
+    readonly credential?: string;
 } = {}): {
     readonly "google.vpc": {
-        readonly credential?: string | null;
-        readonly existing?: string | null;
+        readonly credential?: string;
         readonly project: string;
     };
 } {
-    return written({ "google.vpc": { ...options, project: project } });
+    return written("NetworkProvider", { "google.vpc": { ...options, project } });
 }
 
 /**
- * Provision a Compute Engine instance and boot disk on a selected network.
+ * Existing Google Cloud Storage bucket for remote state. State and backups on it are unavailable.
  *
- * @param image The source image resource path for the boot disk.
- * @param user The SSH user enrolled through instance metadata.
+ * @param bucket Globally unique bucket name.
  */
-function instance(image: string, user: import("#/definition").UserName, options: Omit<import("#/definition").GoogleLaunch, "image" | "user"> = {}): {
-    readonly "google.instance": import("#/definition").GoogleLaunch;
+function storage(bucket: string, options: Omit<GoogleStorage, "bucket"> = {}): {
+    readonly "google.storage": GoogleStorage;
 } {
-    return written({ "google.instance": { ...options, image: image, user: user } });
+    return written("Store", { "google.storage": { ...options, bucket } });
 }
 
 /**
@@ -46,10 +96,11 @@ function instance(image: string, user: import("#/definition").UserName, options:
  *
  * @param domain Zone domain, serialized as `zone:<domain>`.
  */
-function dns(domain: string, options: Omit<import("#/definition").GoogleDnsZone, "id">): {
-    readonly "google.dns": import("#/definition").GoogleDnsZone;
+function dns(domain: string, options: Omit<GoogleDnsZone, "id">): {
+    readonly "google.dns": GoogleDnsZone;
 } {
-    return written({ "google.dns": { ...options, id: named("zone", domain, "google.dns", "domain") } });
+    const id = `zone:${domain}` as const;
+    return written("Zone", { "google.dns": { ...options, id } });
 }
 
-export const google: { readonly compute: typeof compute; readonly cloudSql: typeof cloudSql; readonly vpc: typeof vpc; readonly instance: typeof instance; readonly dns: typeof dns } = { compute, cloudSql, vpc, instance, dns };
+export const google: { readonly compute: typeof compute; readonly cloudSql: typeof cloudSql; readonly vpc: typeof vpc; readonly storage: typeof storage; readonly dns: typeof dns } = { compute, cloudSql, vpc, storage, dns };
