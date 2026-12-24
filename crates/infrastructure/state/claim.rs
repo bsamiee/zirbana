@@ -46,11 +46,6 @@ impl Scope {
     #[must_use]
     pub fn covers(&self, address: &impl Display) -> bool { [&self.write, &self.read].into_iter().any(|held| within(held, address)) }
 
-    pub(crate) fn meets(&self, address: &impl Display) -> bool {
-        let address = BTreeSet::from([address.to_string()]);
-        [&self.write, &self.read].into_iter().any(|held| overlap(held, &address).is_some())
-    }
-
     pub(crate) fn contested<'scope>(&'scope self, other: &'scope Self) -> Option<&'scope str> {
         [(&self.write, &other.write), (&self.write, &other.read), (&self.read, &other.write)].into_iter().find_map(|(ours, theirs)| overlap(ours, theirs))
     }

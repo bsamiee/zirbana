@@ -95,15 +95,16 @@ pub(crate) struct Vault {
     key: Vec<u8>,
 }
 
-#[derive(Clone, Default, derive_more::Debug)]
+#[derive(derive_more::Debug)]
 #[debug("Seal")]
 pub(crate) struct Seal(Option<XChaCha20Poly1305>);
 
 impl Vault {
-    pub(crate) fn create(readers: Readers) -> Result<(Self, Seal), StateFailure> {
+    pub(crate) fn create(readers: Option<Readers>) -> Result<(Option<Self>, Seal), StateFailure> {
+        let Some(readers) = readers else { return Ok((None, Seal(None))) };
         let key = Key::generate();
         let sealed = readers.seal(&key)?;
-        Ok((Self { readers, key: sealed }, Seal(Some(XChaCha20Poly1305::new(&key)))))
+        Ok((Some(Self { readers, key: sealed }), Seal(Some(XChaCha20Poly1305::new(&key)))))
     }
 }
 

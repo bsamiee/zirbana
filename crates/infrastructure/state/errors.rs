@@ -16,8 +16,6 @@ pub enum StateFailure {
     Ended { environment: String },
     #[error("{address} in `{environment}` changed after the plan was made")]
     Changed { environment: String, address: String },
-    #[error("{address} is outside the claimed addresses")]
-    Unclaimed { address: String },
     #[error("{subject} {reason}")]
     Conflict { subject: String, reason: String },
     #[error("the state of `{environment}` moved to {to}")]

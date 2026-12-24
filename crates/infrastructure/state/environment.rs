@@ -214,17 +214,16 @@ impl Environment {
     }
 
     pub(crate) async fn fold<A: Address, V: Value>(&self, claim: Uuid, readers: Option<&Readers>) -> Result<bool, StateFailure> {
-        let fresh = readers.cloned().map(Vault::create).transpose()?;
         let is_done = |held: &Claimed| held.ended || held.id == claim;
         while let Some(Loaded { version, head, seal, state, is_folded }) = self.load::<A, V>(is_done).await? {
             if !head.is_held(claim) {
                 return Ok(false);
             }
-            let (vault, seal) = fresh.as_ref().map_or((head.vault.as_ref(), &seal), |(vault, seal)| (Some(vault), seal));
+            let (vault, seal) = if readers.is_some() { Vault::create(readers.cloned())? } else { (head.vault.clone(), seal) };
             let listed = self.listed().await?;
-            let checkpoint = if is_folded && fresh.is_none() { head.checkpoint } else { self.save(&state, seal).await? };
+            let checkpoint = if is_folded && readers.is_none() { head.checkpoint } else { self.save(&state, &seal).await? };
             let claims = head.claims.iter().filter(|held| !is_done(held)).cloned().collect();
-            let mut next = Head { claims, checkpoint, vault: vault.cloned(), ..head.clone() };
+            let mut next = Head { claims, checkpoint, vault, ..head };
             if self.replace(Some(&version), &mut next).await? {
                 self.sweep(listed, &next, claim).await;
                 return Ok(true);
@@ -263,7 +262,7 @@ impl Environment {
     async fn depart<A: Address, V: Value>(&self, claim: &Claim<A, V>, to: &Self) -> Result<(), StateFailure> {
         let (from, transfer, state) = (self.to_string(), Some(claim.id), claim.state());
         let readers = self.open().await?.and_then(|(_, head)| head.vault).map(|vault| vault.readers).or_else(|| to.key.as_deref().map(StateKey::readers).cloned());
-        let (vault, seal) = readers.map(Vault::create).transpose()?.unzip();
+        let (vault, seal) = Vault::create(readers)?;
         to.initialize(None).await?;
         loop {
             let (version, head) = to.open().await?.ok_or_else(|| to.ended())?;
@@ -273,7 +272,7 @@ impl Environment {
                 Standing::Active => to.load::<A, V>(|_| true).await?.is_some_and(|held| held.head.claims.iter().all(|held| held.ended) && held.state.is_empty()),
             };
             is_free.ok_or_else(|| StateFailure::conflict(to, "already holds state"))?;
-            let checkpoint = to.save(&state, seal.as_ref().unwrap_or(&Seal::default())).await?;
+            let checkpoint = to.save(&state, &seal).await?;
             claim.require_current().await?;
             if to.replace(Some(&version), &mut Head { standing: Standing::Arriving { from: from.clone() }, transfer, claims: Vec::new(), checkpoint, vault: vault.clone(), ..head }).await? {
                 break;
@@ -307,10 +306,10 @@ impl Environment {
 
     async fn initialize(&self, readers: Option<&Readers>) -> Result<(), StateFailure> {
         if self.store.read(&self.head()).await?.is_none() {
-            let (vault, seal) = readers.cloned().map(Vault::create).transpose()?.unzip();
+            let (vault, seal) = Vault::create(readers.cloned())?;
             let checkpoint = Uuid::new_v4();
             let key = self.checkpoint(checkpoint);
-            let empty = seal.unwrap_or_default().seal(&key, b"[]".to_vec())?;
+            let empty = seal.seal(&key, b"[]".to_vec())?;
             let first = put(&*self.store, &key, None, &CLOSED).await?;
             let repeated = put(&*self.store, &key, None, &empty).await?;
             let replaced = put(&*self.store, &key, first.as_ref(), &empty).await?;
@@ -351,7 +350,8 @@ impl Environment {
 
     async fn discard(&self, keys: Vec<Path>) {
         let (checkpoints, logs) = keys.into_iter().partition::<Vec<_>, _>(|key| key.prefix_matches(&self.checkpoints()));
-        let remove = async |batch: Vec<Path>| stream::iter(batch).map(async |key| self.store.remove(&key).await.is_ok()).buffer_unordered(REQUESTS).fold(true, |done, removed| ready(done && removed)).await;
+        let remove =
+            async |batch: Vec<Path>| stream::iter(batch).map(async |key| self.store.remove(&key).await.is_ok()).buffer_unordered(REQUESTS).fold(true, |done, removed| ready(done && removed)).await;
         if remove(checkpoints).await {
             remove(logs).await;
         }

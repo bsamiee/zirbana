@@ -46,7 +46,7 @@ async fn a_write_outside_the_claim_is_refused() -> Result<(), StateFailure> {
             draft.set("app/api".into(), Some("a1".into()))
         })
         .await;
-    assert_matches!(refused, Err(StateFailure::Unclaimed { address }) if address == "app/api");
+    assert_matches!(refused, Err(StateFailure::Conflict { subject, .. }) if subject == "app/api");
     assert!(claim.state().is_empty(), "a refused change leaves nothing behind");
     Ok(())
 }
