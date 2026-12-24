@@ -1,6 +1,6 @@
 # [MESH_NETWORKS]
 
-`zirbana-mesh-networks` manages WireGuard mesh networks through their control planes. It lists and removes peers, issues single-use enrollment keys and reads and enables the routes a peer advertises.
+`zirbana-mesh-networks` manages WireGuard mesh networks through their control planes. It finds and removes peers, issues single-use enrollment keys and reads and enables the routes a peer advertises.
 
 Each control plane is a feature: `tailscale`, and `netbird` hosted or self-managed. No feature is on by default.
 
@@ -27,9 +27,10 @@ pub async fn enroll(token: &str) -> Result<EnrollmentKey, ProviderError> {
 }
 ```
 
-- `peers::Peers` lists and deletes peers and issues enrollment keys on either control plane, or on any other `MeshProvider`
+- `Peers::discover` streams every peer, `read` finds one by its ID and `delete` removes an observed peer
+- `Peers` also holds any other `MeshProvider`
 - Enrollment keys enroll one peer each into their groups: tags at Tailscale, group IDs at NetBird
-- Peer records and enrollment key identities carry their mesh scope for subsequent operations
+- Peers and enrollment keys name their network, and another network refuses them
 - `tailscale::Client` takes an access token or an OAuth client, and renews the OAuth grant before it expires
 - `tailscale::Tailnet` reads and enables the routes a peer advertises
 - `netbird::Client` takes the URL of the management API and a token

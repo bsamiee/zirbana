@@ -15,18 +15,21 @@ doctest = false
 bench = false
 
 [features]
-cloudflare = ["dep:itertools", "dep:reqwest", "dep:secrecy", "dep:serde_json", "dep:url", "dep:uuid", "dep:zirbana-accounts", "zirbana-accounts/cloudflare"]
+cloudflare = ["dep:async-trait", "dep:backon", "dep:futures", "dep:itertools", "dep:reqwest", "dep:serde_json", "dep:uuid", "zirbana-accounts/cloudflare"]
 
 [dependencies]
+async-trait = { workspace = true, optional = true }
+backon = { workspace = true, optional = true }
+futures = { workspace = true, features = ["std"], optional = true }
 itertools = { workspace = true, features = ["use_std"], optional = true }
 reqwest = { workspace = true, features = ["json", "query"], optional = true }
-secrecy = { workspace = true, optional = true }
+secrecy.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
+url.workspace = true
 uuid = { workspace = true, features = ["serde"], optional = true }
 
-zirbana-accounts = { workspace = true, optional = true }
+zirbana-accounts.workspace = true
 
 [lints]
 workspace = true
