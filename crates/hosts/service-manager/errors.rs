@@ -1,11 +1,9 @@
-use core::fmt;
 use core::time::Duration;
 use std::io;
 use std::path::PathBuf;
 
 use itertools::Itertools;
-use jiff::fmt::StdFmtWrite;
-use jiff::fmt::friendly::SpanPrinter;
+use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use zirbana_machine::MachineError;
 
@@ -82,7 +80,4 @@ impl From<io::Error> for ServiceError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn duration(within: Duration) -> impl fmt::Display {
-    const PRINTER: SpanPrinter = SpanPrinter::new();
-    fmt::from_fn(move |formatter| PRINTER.print_unsigned_duration(&within, StdFmtWrite(formatter)).map_err(|_| fmt::Error))
-}
+pub(crate) fn duration(within: Duration) -> String { SignedDuration::try_from(within).map_or_else(|_| format!("{within:?}"), |within| format!("{within:#}")) }

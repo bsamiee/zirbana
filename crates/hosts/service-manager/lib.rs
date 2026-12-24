@@ -17,6 +17,7 @@ cfg_select! {
         mod transaction;
 
         pub use errors::{Field, ServiceError};
+        pub use logs::{LogEntry, Severity};
         pub use manager::{Control, Folders, InstalledService, Manager, ServiceManager};
         pub use schedule::Schedule;
         pub use service::{FileKind, Readiness, Service, ServiceId};

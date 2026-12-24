@@ -12,7 +12,7 @@ use tokio::time::timeout;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Check, Restart, Scope, Signal, Stop};
-use zirbana_service_manager::{Control, Folders, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::{Control, Folders, LogEntry, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, Severity};
 use zirbana_ssh_tests::Container;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -96,18 +96,21 @@ async fn a_unit_starts_once_returns_from_drift_and_a_failed_change_and_leaves_no
 async fn a_service_is_stopped_signalled_and_read_by_name() -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
-    let script = "trap 'echo hangup' HUP; echo started; while :; do sleep 0.1; done";
+    let script = "trap 'echo hangup' HUP; printf '%05000d\\n' 0; echo '<4>started'; while :; do sleep 0.1; done";
     let web = Service { program: "/bin/sh".to_owned(), arguments: vec!["-c".to_owned(), script.to_owned()], ..sleeper(Scope::System, "") };
     converge(&services, core::slice::from_ref(&web)).await.map_err(first)?;
     let mut lines = services.logs(&web.id, 10, true).await?;
     let mut seen = async |message: &str| {
-        let mut journal = String::new();
-        while !journal.contains(message) {
-            journal.push_str(str::from_utf8(&lines.next().await.ok_or("the journal ended")??)?);
+        loop {
+            let entry = lines.next().await.ok_or("the journal ended")??;
+            if entry.message == message {
+                break Ok::<_, Box<dyn Error>>(entry);
+            }
         }
-        Ok::<_, Box<dyn Error>>(())
     };
-    timeout(Duration::from_secs(10), seen("started")).await??;
+    timeout(Duration::from_secs(10), seen(&"0".repeat(5000))).await??;
+    let started = timeout(Duration::from_secs(10), seen("started")).await??;
+    assert_matches!(started, LogEntry { at: Some(_), severity: Some(Severity::Warning), pid: Some(_), .. });
     services.control(&web.id, Control::Signal(Signal::Hup)).await?;
     timeout(Duration::from_secs(10), seen("hangup")).await??;
     let process = async || services.status(Scope::System, &web.id.name).await.map(|status| status.unwrap_or_default().process);
@@ -160,6 +163,13 @@ async fn a_timer_is_armed_once_and_removed_with_its_units() -> Result<(), Box<dy
     assert_eq!(reconcile(core::slice::from_ref(&timer)).await?, [Action::Unchanged]);
     let armed = services.status(Scope::System, &id.name).await?.ok_or("systemd runs in the container")?;
     assert!(armed.is_active() && armed.enabled == Some(true) && armed.next.is_some(), "{armed:?}");
+    for (action, enabled) in [(Control::Disable, false), (Control::Enable, true)] {
+        services.control(&id, action).await?;
+        assert_eq!(services.status(Scope::System, &id.name).await?.unwrap_or_default().enabled, Some(enabled), "{action:?} reaches the timer");
+    }
+    services.control(&id, Control::Stop).await?;
+    assert!(!services.status(Scope::System, &id.name).await?.unwrap_or_default().is_active(), "a stopped service runs no longer on its schedule");
+    assert_eq!(reconcile(core::slice::from_ref(&timer)).await?, [Action::Unchanged]);
     let daemon = Service { schedule: None, background: false, program: "/usr/bin/sleep".to_owned(), arguments: vec!["600".to_owned()], ..timer.clone() };
     assert_eq!(reconcile(core::slice::from_ref(&daemon)).await?, [Action::Unchanged]);
     assert_matches!(services.status(Scope::System, &id.name).await?.unwrap_or_default().process, ProcessState::Running { .. }, "a service took over the timer's name");

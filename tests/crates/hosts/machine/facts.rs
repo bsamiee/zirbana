@@ -177,9 +177,9 @@ fn linux(command: &str) -> (u32, Vec<u8>) {
         ]"#,
         ),
         _ => match words.as_slice() {
-            ["sh", "-c", _, "sh", stat, find, "/srv/data"] if stat.starts_with("exec stat -f ") && find.starts_with("exec findmnt ") =>
+            ["sh", "-c", _, "sh", "2", stat, find, "/srv/data"] if stat.starts_with("exec stat -f ") && find.starts_with("exec findmnt ") =>
                 return (0, format!("{ok}\0{capacity}\0\0{ok}\0{mount}\n\0\0", ok = 0).into_bytes()),
-            ["sh", "-c", _, "sh", commands @ ..] => {
+            ["sh", "-c", _, "sh", _, commands @ ..] => {
                 let reads = commands
                     .iter()
                     .map(|probe| match *probe {

@@ -67,11 +67,10 @@ impl<'manager, 'plan> Transaction<'manager, 'plan> {
         self.live.retain(|unit| !self.failed.contains(&unit.id.name));
     }
 
-    async fn run(&mut self) {
+    async fn change(&mut self) {
         let Self { manager, .. } = *self;
-        let (whole, name) = (|_: &Unit<'plan>| (), |unit: &Unit<'plan>| unit.id.name.clone());
         self.step(whole, async |scope, supervisor, units| {
-            let observed = units.iter().filter(|unit| !unit.changes.is_empty()).map(async |&unit| {
+            let observed = units.iter().map(async |&unit| {
                 let status = OptionFuture::from(supervisor.map(|supervisor| supervisor.status(&unit.id.name))).await.transpose()?;
                 Ok::<_, ServiceError>(Unit { active: status.is_some_and(|status| status.is_active()), ..unit.clone() })
             });
@@ -79,38 +78,55 @@ impl<'manager, 'plan> Transaction<'manager, 'plan> {
         })
         .await;
         self.step(name, async |_, supervisor, units| {
-            for Unit { id, changes, .. } in units {
-                let retired = changes.iter().any(|change| matches!(change.action, Action::Remove(_)));
-                OptionFuture::from(supervisor.filter(|_| retired || changes.is_empty()).map(|supervisor| supervisor.stop(&id.name, retired))).await.transpose()?;
-            }
-            Ok(())
+            let retired = units.iter().flat_map(|unit| &unit.changes).find(|change| matches!(change.action, Action::Remove(_)));
+            OptionFuture::from(supervisor.zip(retired).map(|(supervisor, change)| supervisor.stop(&change.service.name, true))).await.transpose().map(drop)
         })
         .await;
         self.step(whole, async |scope, supervisor, units| {
-            match units {
-                [Unit { changes, .. }, ..] if changes.is_empty() => manager.journal(scope, "restore", units.iter().copied()).await?,
-                units => manager.machine.place(&units.iter().copied().flat_map(placements).collect::<Vec<_>>(), scope.into()).await?,
-            }
+            manager.machine.place(&units.iter().copied().flat_map(placements).collect::<Vec<_>>(), scope.into()).await?;
             OptionFuture::from(supervisor.map(Supervisor::reload)).await.transpose().map(drop)
         })
         .await;
         self.step(name, async |scope, supervisor, units| {
-            for Unit { id, active, changes, .. } in units {
-                OptionFuture::from(supervisor.filter(|_| *active && changes.is_empty()).map(|supervisor| supervisor.start(&id.name, false))).await.transpose()?;
-                for Change { action, upload, readiness, .. } in changes {
-                    if let Some((copy, source)) = upload {
-                        manager.machine.upload(source, copy, 0o755, scope.into()).await?;
-                    }
-                    let restart = matches!(action, Action::Restart(_));
-                    OptionFuture::from(supervisor.filter(|_| restart || matches!(action, Action::Start(_))).map(|supervisor| supervisor.start(&id.name, restart))).await.transpose()?;
-                    OptionFuture::from(readiness.as_ref().map(|readiness| wait(&manager.machine, scope, &id.name, readiness))).await.transpose()?;
+            for Change { service, action, upload, readiness } in units.iter().flat_map(|unit| &unit.changes) {
+                if let Some((copy, source)) = upload {
+                    manager.machine.upload(source, copy, 0o755, scope.into()).await?;
                 }
+                match (supervisor, action) {
+                    (Some(supervisor), Action::Start(_)) => supervisor.start(&service.name, false).await?,
+                    (Some(supervisor), Action::Restart(_)) => supervisor.start(&service.name, true).await?,
+                    (None, _) | (_, Action::Install(_) | Action::Unchanged | Action::Remove(_) | Action::Overridden(_)) => (),
+                }
+                OptionFuture::from(readiness.as_ref().map(|readiness| wait(&manager.machine, scope, &service.name, readiness))).await.transpose()?;
             }
             Ok(())
         })
         .await;
     }
+
+    async fn revert(&mut self) {
+        let Self { manager, .. } = *self;
+        self.step(name, async |_, supervisor, units| {
+            let stopping = supervisor.into_iter().flat_map(|supervisor| units.iter().map(|unit| supervisor.stop(&unit.id.name, false)));
+            join_all(stopping).await.into_iter().collect()
+        })
+        .await;
+        self.step(whole, async |scope, supervisor, units| {
+            manager.journal(scope, "restore", units.iter().copied()).await?;
+            OptionFuture::from(supervisor.map(Supervisor::reload)).await.transpose().map(drop)
+        })
+        .await;
+        self.step(name, async |_, supervisor, units| {
+            let starting = supervisor.into_iter().flat_map(|supervisor| units.iter().filter(|unit| unit.active).map(|unit| supervisor.start(&unit.id.name, false)));
+            join_all(starting).await.into_iter().collect()
+        })
+        .await;
+    }
 }
+
+const fn whole(_: &Unit<'_>) {}
+
+fn name(unit: &Unit<'_>) -> String { unit.id.name.clone() }
 
 fn placements(Unit { paths, changes, .. }: &Unit<'_>) -> Vec<Placement> {
     let kept = changes.iter().filter_map(|change| change.upload.as_ref()).map(|(copy, _)| copy).collect::<Vec<_>>();
@@ -131,18 +147,17 @@ impl ServiceManager {
         let work = async {
             let mut transaction = Transaction::open(self, &scopes, bound).await?;
             for stage in &plan.stages {
-                let refused = stage.iter().filter_map(|change| Some((vec![change.service.name.clone()], self.refusal(plan, change, &transaction.failed)?))).unique_by(|(name, _)| name.clone());
-                let refused = refused.collect::<Vec<_>>();
-                transaction.fail(refused);
-                let changed = stage.iter().filter(|change| change.is_effective() && !transaction.failed.contains(&change.service.name));
-                let units = grouped::<_, _, Vec<_>>(changed.map(|change| (&change.service, [change]))).into_iter().map(|(id, changes)| Unit {
+                let units = grouped::<_, _, Vec<_>>(stage.iter().filter(|change| change.is_effective()).map(|change| (&change.service, [change]))).into_iter().map(|(id, changes)| Unit {
                     id: id.clone(),
                     active: false,
                     paths: self.owned_paths(id).into_iter().chain([self.uploads(id)]).collect(),
                     changes,
                 });
                 transaction.live = units.collect();
-                transaction.run().await;
+                let refused = stage.iter().filter_map(|change| Some((vec![change.service.name.clone()], self.refusal(plan, change, &transaction.failed)?))).unique_by(|(name, _)| name.clone());
+                let refused = refused.collect::<Vec<_>>();
+                transaction.fail(refused);
+                transaction.change().await;
                 let left = self.settle(&transaction).await;
                 transaction.errors.extend(left);
             }
@@ -172,7 +187,7 @@ impl ServiceManager {
         let lost = |failures: &[ServiceError]| failures.iter().any(ServiceError::is_connection_lost);
         let settling = async |manager: &Self| {
             let forgotten = manager.forget(live).await;
-            iter::chain(forgotten.err(), manager.revert(failed, *bound).await.err().into_iter().flatten()).collect::<Vec<_>>()
+            iter::chain(forgotten, manager.revert(failed, *bound).await.err().into_iter().flatten()).collect::<Vec<_>>()
         };
         let settled = OptionFuture::from((!lost(errors)).then(|| settling(self))).await.filter(|left| !lost(left));
         match settled {
@@ -207,9 +222,9 @@ impl ServiceManager {
         }
         let mut transaction = Transaction::open(self, &units.iter().map(|unit| unit.id.scope).collect(), bound).await?;
         transaction.live = units;
-        transaction.run().await;
-        let forgotten = self.forget(&transaction.live).await;
-        NEVec::try_from_vec(iter::chain(transaction.errors, forgotten.err()).collect()).map_or(Ok(()), Err)
+        transaction.revert().await;
+        transaction.errors.extend(self.forget(&transaction.live).await);
+        NEVec::try_from_vec(transaction.errors).map_or(Ok(()), Err)
     }
 
     async fn exclusive(&self, owners: &BTreeSet<String>, scopes: &BTreeSet<Scope>, work: LocalBoxFuture<'_, Result<(), NEVec<ServiceError>>>) -> Result<(), NEVec<ServiceError>> {
@@ -222,11 +237,13 @@ impl ServiceManager {
 // --- [JOURNAL]
 
 impl ServiceManager {
-    async fn forget(&self, units: &[Unit<'_>]) -> Result<(), ServiceError> {
-        for scope in Scope::ALL {
-            self.journal(scope, "forget", units.iter().filter(|unit| unit.id.scope == scope)).await?;
-        }
-        Ok(())
+    async fn forget(&self, units: &[Unit<'_>]) -> Vec<ServiceError> {
+        let forgetting = Scope::ALL.map(async |scope| {
+            let owned = units.iter().filter(|unit| unit.id.scope == scope);
+            let left = owned.flat_map(|unit| ["journal", "backup"].map(|extension| Placement { path: self.state_path(&unit.id, extension), entry: None, mode: 0 }));
+            self.machine.place(&left.collect::<Vec<_>>(), scope.into()).await
+        });
+        join_all(forgetting).await.into_iter().filter_map(Result::err).map(ServiceError::from).collect()
     }
 
     async fn journal<'unit>(&self, scope: Scope, operation: &str, units: impl IntoIterator<Item = &'unit Unit<'unit>>) -> Result<(), ServiceError> {
@@ -252,7 +269,6 @@ impl ServiceManager {
                         rm -rf -- "$backup"
                         mkdir -m 700 -- "$backup"
                         (umask 077; printf '%s' "$encoded" > "$written");;
-                    forget) rm -f -- "$record"; persist "$state"; rm -rf -- "$backup";;
                 esac
                 while test "$count" -gt 0; do
                     case $operation in

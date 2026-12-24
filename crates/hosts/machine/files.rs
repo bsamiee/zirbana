@@ -186,12 +186,12 @@ impl Machine {
                 shift 4
                 case $target in /*) ;; *) target=./$target;; esac
                 case ${target##*/} in ''|.|..) printf '%s: not a file path\n' "$target" >&2; exit 1;; esac
-                if test "$kind" = absent; then rm -rf -- "$target"; continue; fi
+                parent=${target%/*}
+                parent=${parent:-/}
+                if test "$kind" = absent; then rm -rf -- "$target"; test ! -d "$parent" || persist "$parent"; continue; fi
                 if test "$kind" = fetch && test -x "$target" && test ! -L "$target"; then
                     case $(sha256 < "$target") in "${detail%% *}"*) continue;; esac
                 fi
-                parent=${target%/*}
-                parent=${parent:-/}
                 mkdir -p -- "$parent"
                 staged=$(mktemp "$parent/.${target##*/}.XXXXXX")
                 case $kind in

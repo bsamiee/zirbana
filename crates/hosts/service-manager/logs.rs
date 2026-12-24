@@ -1,13 +1,21 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use itertools::Itertools;
+use jiff::Timestamp;
 use nonempty_collections::NEVec;
+use serde::Serialize;
+use serde_json::{Map, Value};
 use tokio::task::spawn_blocking;
 use validated::Validated;
 use zirbana_filesystem::existing;
+use zirbana_machine::MachineError;
 use zirbana_machine::files::Entry;
 
 use crate::errors::ServiceError;
@@ -15,9 +23,64 @@ use crate::manager::{Manager, ServiceManager};
 use crate::service::{FileKind, ServiceId, grouped};
 use crate::supervision::{Logs, Scope};
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogEntry {
+    pub message: String,
+    pub at: Option<Timestamp>,
+    pub severity: Option<Severity>,
+    pub pid: Option<NonZero<u32>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, strum::FromRepr)]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Severity {
+    Emergency,
+    Alert,
+    Critical,
+    Error,
+    Warning,
+    Notice,
+    Info,
+    Debug,
+}
+
+impl From<Map<String, Value>> for LogEntry {
+    fn from(mut journaled: Map<String, Value>) -> Self {
+        let message = journaled.remove("MESSAGE").map_or_default(text);
+        let field = |name| journaled.get(name)?.as_str()?.parse::<i64>().ok();
+        Self {
+            message,
+            at: field("__REALTIME_TIMESTAMP").and_then(|at| Timestamp::from_microsecond(at).ok()),
+            severity: field("PRIORITY").and_then(|level| Severity::from_repr(level.try_into().ok()?)),
+            pid: field("_PID").and_then(|pid| NonZero::new(pid.try_into().ok()?)),
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServiceManager {
+    pub async fn logs(&self, service: &ServiceId, tail: usize, follow: bool) -> Result<BoxStream<'static, Result<LogEntry, MachineError>>, ServiceError> {
+        let (machine, privilege, tail) = (self.machine.clone(), service.scope.into(), tail.to_string());
+        Ok(match self.manager {
+            Manager::Launchd => {
+                let words = ["tail", "-n", &tail].into_iter().chain(follow.then_some("-F")).map(OsString::from).chain([self.log_path(service).into()]);
+                let written = machine.lines(words, privilege).await?;
+                written.map(|line| line.map(|line| LogEntry { message: String::from_utf8_lossy_owned(line), at: None, severity: None, pid: None })).boxed()
+            }
+            Manager::Systemd => {
+                let unit = format!("--unit={}.service", service.name);
+                let words = ["journalctl", "--quiet", "--all", "--output=json", "--output-fields=MESSAGE,PRIORITY,_PID", "--lines", &tail, &unit];
+                let words = words.into_iter().chain(follow.then_some("--follow")).chain((service.scope == Scope::User).then_some("--user"));
+                let entries = machine.lines(words, privilege).await?;
+                entries.map(move |line| machine.decode::<Map<_, _>>("journal entry", &line?).map(LogEntry::from)).boxed()
+            }
+        })
+    }
+
     pub async fn rotate_logs(&self, prefix: &str, scope: Scope) -> Result<(), NEVec<ServiceError>> {
         if self.manager == Manager::Systemd {
             return Ok(());
@@ -62,6 +125,15 @@ impl Logs {
             zirbana_filesystem::replace(&archive(1), open.metadata()?.permissions().mode() & 0o777, &mut open)?;
         }
         open.set_len(0)
+    }
+}
+
+fn text(field: Value) -> String {
+    match field {
+        Value::String(text) => text,
+        Value::Array(bytes) if bytes.iter().all(Value::is_u64) => String::from_utf8_lossy_owned(bytes.iter().filter_map(|byte| byte.as_u64()?.try_into().ok()).collect()),
+        Value::Array(repeated) => repeated.into_iter().map(text).join("\n"),
+        _ => String::new(),
     }
 }
 

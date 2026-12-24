@@ -1,16 +1,15 @@
+use core::iter;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use bytes::Bytes;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, stream};
 use itertools::Itertools;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio_util::io::ReaderStream;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
 
 use crate::errors::MachineError;
@@ -61,10 +60,10 @@ impl Machine {
         self.open(command, privilege).await?.success(input).await
     }
 
-    pub async fn stream(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<BoxStream<'static, Result<Bytes, MachineError>>, MachineError> {
+    pub async fn lines(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<BoxStream<'static, Result<Vec<u8>, MachineError>>, MachineError> {
         let mut process = self.open(command, privilege).await?.fail_on_exit_status();
         process.shutdown().await?;
-        Ok(ReaderStream::new(process).map(|bytes| bytes.map_err(MachineError::from)).boxed())
+        Ok(stream::try_unfold(BufReader::new(process).split(b'\n'), async |mut lines| Ok(lines.next_segment().await?.map(|line| (line, lines)))).boxed())
     }
 
     pub fn require_success(&self, output: CommandOutput, command: impl FnOnce() -> String) -> Result<Vec<u8>, MachineError> {
@@ -131,8 +130,10 @@ impl Machine {
 
 impl Machine {
     pub async fn batch<const N: usize>(&self, commands: [&str; N], arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<[CommandOutput; N], MachineError> {
-        const SCRIPT: &str = r#"
+        const BATCH: &str = r#"
             exec 3>&1
+            count=$1 index=0
+            shift
             probe() {
                 errors=$(
                     {
@@ -143,11 +144,14 @@ impl Machine {
                     printf .
                 )
                 printf '%s\0' "${errors%.}"
-            }"#;
-        let probes = (1..=N).map(|index| format!(r#"command=${{{index}}}; run "$@""#)).join("\n");
-        let script = format!("{SCRIPT}\nrun() {{ shift {N}; probe \"$command\" sh \"$@\"; }}\n{probes}");
-        let arguments = arguments.into_iter().map(|argument| argument.as_ref().to_owned());
-        let reply = self.exec(shell(&script, commands.into_iter().map(OsString::from).chain(arguments)), &[], Privilege::User).await?;
+            }
+            while test "$index" -lt "$count"; do
+                index=$((index + 1))
+                eval "command=\${$index}"
+                (shift "$count"; probe "$command" sh "$@")
+            done"#;
+        let words = iter::chain([N.to_string().into()], commands.map(OsString::from)).chain(arguments.into_iter().map(|argument| argument.as_ref().to_owned()));
+        let reply = self.exec(shell(BATCH, words), &[], Privilege::User).await?;
         let malformed = || self.malformed("command batch", None);
         let outputs = self.records("command batch", &reply)?.into_iter().map(|[status, stdout, stderr]| {
             let status = str::from_utf8(status).ok().and_then(|text| text.parse().ok()).ok_or_else(malformed)?;

@@ -31,7 +31,6 @@ ssh = ["dep:zirbana-ssh"]
 [dependencies]
 backon.workspace = true
 base64 = { workspace = true, features = ["std"] }
-bytes.workspace = true
 bytesize.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
@@ -55,7 +54,6 @@ shlex.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "rt", "time"] }
-tokio-util = { workspace = true, features = ["io"] }
 uuid = { workspace = true, features = ["serde"] }
 zirbana-filesystem = { workspace = true, features = ["async-locks", "downloads"] }
 zirbana-ssh = { workspace = true, optional = true }
