@@ -184,7 +184,7 @@ fn is_owned(tags: &[Tag], owner: &str) -> bool { tags.iter().any(|tag| tag.key()
 fn network_range(spec: &NetworkSpec) -> Result<Ipv4Net, ProviderError> {
     match spec.prefixes.as_slice() {
         [IpNet::V4(prefix)] => Ok(*prefix),
-        _ => Err(ProviderError::configuration(PROVIDER, spec.prefixes.iter().format(", "), "creation requires one IPv4 range")),
+        _ => Err(PROVIDER.refuse(spec.prefixes.iter().format(", "), "creation requires one IPv4 range")),
     }
 }
 
@@ -207,4 +207,4 @@ where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
 
 fn missing(resource: &str) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
 
-fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+fn refused(resource: &str, reason: &'static str) -> ProviderError { PROVIDER.refuse(resource, reason) }

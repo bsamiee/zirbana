@@ -12,8 +12,9 @@ use zirbana_deployment::host::paths::EngineHome;
 use zirbana_deployment::machines::daemons::wait_ready;
 use zirbana_deployment::requests::Reply;
 use zirbana_deployment::{DeploymentError, Exchange, worker};
+use zirbana_jobs::bindings::serve;
 use zirbana_leases::Process;
-use zirbana_leases::server::Readiness;
+use zirbana_leases::server::report_ready;
 use zirbana_terminal::process::{detach, raise_file_limit, wait_for_signal};
 use zirbana_terminal::standard_streams::{Reader, Writer};
 
@@ -21,10 +22,6 @@ use super::{blocked, engine};
 use crate::arguments::{Internal, Project};
 use crate::errors::CliError;
 use crate::output::Output;
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod jobs;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -52,7 +49,10 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
                 Ok(sessions::attach(&home, &engine, holder, streams).await.map_err(DeploymentError::from)?)
             })
         }
-        Internal::Work => blocked(jobs::run()),
+        Internal::Work => blocked(async {
+            let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
+            Ok(serve(Reader::stdin()?, Writer::stdout()?, stopped.map(drop)).await?)
+        }),
         Internal::Ready { name, ready } => blocked(async { Ok(wait_ready(&name, &ready).await?) }),
         Internal::OutboxRelay { encoded } => blocked(async {
             let mut run = Run::new("outbox-relay", Timestamp::now()).with_signals()?;
@@ -73,4 +73,4 @@ pub(super) fn prune(project: Project, system: bool) -> Result<ExitCode, CliError
     blocked(async { Ok(cleanup::collect(home).await?) }).map(|()| ExitCode::SUCCESS)
 }
 
-fn unready(error: &CliError) { Readiness::new(io::stdout()).failed(error).unwrap_or_else(|source| tracing::warn!(error = %source, "could not report the session startup failure")); }
+fn unready(error: &CliError) { report_ready(io::stdout(), Err(error)).unwrap_or_else(|source| tracing::warn!(error = %source, "could not report the session startup failure")); }

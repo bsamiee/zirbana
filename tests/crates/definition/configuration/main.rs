@@ -1,6 +1,8 @@
+#![feature(default_field_values)]
+
 mod placement;
 
-use core::net::{Ipv6Addr, SocketAddr};
+use core::net::Ipv6Addr;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -57,10 +59,10 @@ const QUEUE_HOMES: &str = include_str!("../../../fixtures/definitions/queue-home
 const STOREFRONT: &str = r#"{
     "schema": "<version>", "backend": "studio",
     "apps": [
-        { "id": "app:catalog", "source": { "node": { "folder": "./apps/catalog" } }, "processes": { "http": { "port": 8188 }, "health": { "port": 8299 } } },
-        { "id": "app:storefront", "source": { "node": { "folder": "./apps/storefront" } }, "resources": {
-            "catalog": { "app": "app:catalog", "process": "http" },
-            "status": { "app": "app:catalog", "process": "health" }
+        { "id": "app:catalog", "source": { "node": { "path": "./apps/catalog" } }, "processes": { "http": { "port": 8188 }, "health": { "port": 8299 } } },
+        { "id": "app:storefront", "source": { "node": { "path": "./apps/storefront" } }, "resources": {
+            "catalog": { "process": "app:catalog/process:http" },
+            "status": { "process": "app:catalog/process:health" }
         } }
     ]
 }"#;
@@ -450,7 +452,7 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[values(TypeScr
     let refused = ran(language, &stated(PORTFOLIO, "portfolio")?, variables(&changes), language.of(FAULTY));
     let causes = match &refused {
         Err(Failure::Thrown { message }) =>
-            message.strip_prefix("app portfolio cannot read its resources: ").and_then(|message| message.strip_suffix(": start it with `zirbana exec portfolio -- <command>`")),
+            message.strip_prefix("app portfolio cannot read its resources: ").and_then(|message| message.strip_suffix(": start it with `zirbana exec app:portfolio -- <command>`")),
         _ => None,
     }
     .map(|message| message.replace("\\u002B", "+").replace(", ZIRBANA_", "\nZIRBANA_"));
@@ -553,14 +555,14 @@ fn app_process_connections_use_observed_addresses_or_the_declared_peer_without_a
     let project = definition(STOREFRONT)?;
     let app = named(&project, "storefront")?;
     let process = ProcessReference { app: named(&project, "catalog")?.id.clone(), process: Name::try_new("http")? };
-    let socket = SocketAddr::new(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x25).into(), 9188);
+    let host = url::Host::Ipv6(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x25));
     let resources = resolved(project.document(), Os::Linux).map_err(Failure::Resources)?;
     let values =
-        Bindings::new(&resources.instances).connect(project.document(), app, &BTreeMap::new(), Access::Bridge { proxy: None }, &BTreeMap::from([(process, socket)])).map_err(Failure::Connections)?;
+        Bindings::new(&resources.instances).connect(project.document(), app, &BTreeMap::new(), Access::Bridge { proxy: None }, &BTreeMap::from([(process, host)])).map_err(Failure::Connections)?;
     let found = ran(language, app, values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())), language.of(CONNECTIONS))?;
     assert_eq!(
         zirbana::decoding::read::<Value>(found.as_bytes())?,
-        json!([["2001:db8::25", 9188, "http://[2001:db8::25]:9188/"], ["catalog.health", 8299, "http://catalog.health:8299/"], false]),
+        json!([["2001:db8::25", 8188, "http://[2001:db8::25]:8188/"], ["catalog.health", 8299, "http://catalog.health:8299/"], false]),
         "{language:?}"
     );
     Ok(())
@@ -737,7 +739,7 @@ fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(),
     let found = ran(Rust, &stated(PORTFOLIO, "portfolio")?, [], RECORD)?;
     let want = concat!(
         r#"app portfolio cannot read its resources: ZIRBANA_DB_HOST is not set, ZIRBANA_DB_PORT holds "0", not a port from 1 to 65535, ZIRBANA_DB_TLS holds "1", not true or false: "#,
-        "start it with `zirbana exec portfolio -- <command>`",
+        "start it with `zirbana exec app:portfolio -- <command>`",
     );
     assert_eq!(found, format!("{want}\n{want}"), "`Display` and the `Debug` a `main` prints");
     Ok(())

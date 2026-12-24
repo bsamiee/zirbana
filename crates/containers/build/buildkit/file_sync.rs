@@ -1,7 +1,4 @@
 use core::num::NonZero;
-use core::ops::ControlFlow;
-use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{io, thread};
@@ -9,21 +6,18 @@ use std::{io, thread};
 use bollard_buildkit_proto::fsutil::types::packet::PacketType;
 use bollard_buildkit_proto::fsutil::types::{Packet, Stat};
 use bollard_buildkit_proto::moby::filesync::v1::file_sync_server::FileSync;
-use fs_err::os::unix::fs::OpenOptionsExt;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
-use gix::bstr::{BStr, BString, ByteSlice};
+use gix::bstr::ByteSlice;
 use gix::object::tree::EntryKind;
-use gix::objs::tree::EntryRef;
+use gix::traverse::tree::recorder::Entry;
 use gix::{ObjectId, Repository, ThreadSafeRepository};
-use nonempty_collections::NEVec;
-use tempfile::TempDir;
 use tokio::sync::Semaphore;
 use tokio::task;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::{Response, Status, Streaming};
 
 use crate::definition::CONTEXT;
-use crate::source::{Refusal, Snapshot, SourceError, TreeWalk};
+use crate::source::{Snapshot, SourceError, entries, permissions};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -34,78 +28,29 @@ const CHUNK: usize = 32 * 1024;
 
 struct SourceFile {
     stat: Stat,
-    content: Option<(usize, ObjectId)>,
+    content: Option<ObjectId>,
 }
 
 #[derive(Clone)]
-pub(super) struct FileTree {
-    repositories: Arc<[ThreadSafeRepository]>,
+pub(crate) struct FileTree {
+    repository: ThreadSafeRepository,
     files: Arc<[SourceFile]>,
 }
 
-impl Snapshot {
-    pub(crate) async fn checkout(&self, view: TempDir) -> Result<TempDir, SourceError> {
-        let tree = FileTree::read(self).await?;
-        task::spawn_blocking(move || {
-            let mut opened = core::iter::repeat_with(|| None).take(tree.repositories.len()).collect::<Vec<_>>();
-            for SourceFile { stat, content } in &*tree.files {
-                let file = view.path().join(&stat.path);
-                match content {
-                    Some((repository, object)) => {
-                        let source = tree.repositories.get(*repository).ok_or_else(|| io::Error::other("missing repository handle"))?;
-                        let slot = opened.get_mut(*repository).ok_or_else(|| io::Error::other("missing repository slot"))?;
-                        let git = slot.get_or_insert_with(|| source.to_thread_local());
-                        let blob = git.find_blob(*object)?.take_data();
-                        fs_err::OpenOptions::new().create_new(true).write(true).mode(stat.mode).open(file)?.write_all(&blob)?;
-                    }
-                    None if stat.linkname.is_empty() => fs_err::create_dir(file)?,
-                    None => fs_err::os::unix::fs::symlink(&stat.linkname, file)?,
-                }
-            }
-            Ok(view)
-        })
-        .await
-        .map_err(io::Error::from)?
-    }
-}
-
 impl FileTree {
-    pub(super) async fn read(snapshot: &Snapshot) -> Result<Self, SourceError> {
-        let snapshot = snapshot.clone();
-        let reading = task::spawn_blocking(move || {
-            let top = gix::open(snapshot.repository())?.into_sync();
-            let git = top.to_thread_local();
-            let root = git.find_tree(snapshot.tree())?;
-            let prefix = snapshot.prefix();
-            let selected = if prefix.as_os_str().is_empty() { root.id } else { root.lookup_entry_by_path(prefix)?.ok_or_else(|| SourceError::Missing { path: prefix.to_owned() })?.object_id() };
-            let mut repositories = vec![top];
-            let mut entries = Vec::new();
-            let mut pending = vec![(BString::default(), 0_usize, selected)];
-            while let Some((folder, repository, tree)) = pending.pop() {
-                let current = repositories.get(repository).ok_or_else(|| io::Error::other("missing repository handle"))?;
-                let (files, submodules) = list(current, repository, tree, folder.as_ref())?;
-                entries.extend(files);
-                for (path, commit) in submodules {
-                    let checkout = snapshot.submodule(&path).ok_or_else(|| SourceError::Refused { paths: NEVec::new((path.clone(), Refusal::Uninitialized)) })?;
-                    let nested = gix::open(checkout)?;
-                    let committed = nested.find_commit(commit)?.tree_id()?.detach();
-                    let next = repositories.len();
-                    repositories.push(nested.into_sync());
-                    pending.push((path, next, committed));
-                }
-            }
-            entries.sort_unstable_by(|left: &SourceFile, right| Path::new(&left.stat.path).cmp(Path::new(&right.stat.path)));
-            Ok(Self { repositories: repositories.into(), files: entries.into() })
+    pub(crate) async fn read(snapshot: &Snapshot) -> Result<Self, SourceError> {
+        let listing = snapshot.open(|git, tree| {
+            let mut files = entries(&git, tree)?.into_iter().map(|entry| file(&git, entry)).collect::<Result<Vec<_>, _>>()?;
+            files.sort_unstable_by(|left, right| Path::new(&left.stat.path).cmp(Path::new(&right.stat.path)));
+            Ok(Self { repository: git.into_sync(), files: files.into() })
         });
-        reading.await.map_err(io::Error::from)?
+        listing.await
     }
 
-    fn lookup(&self, id: u32) -> Result<(usize, ObjectId, u32), Status> {
+    fn lookup(&self, id: u32) -> Result<(ObjectId, u32), Status> {
         let file = usize::try_from(id).ok().and_then(|index| self.files.get(index));
-        let (repository, object, size) =
-            file.and_then(|file| file.content.map(|(repository, object)| (repository, object, file.stat.size))).ok_or_else(|| Status::invalid_argument(format!("no source file with ID {id}")))?;
-        let cost = u32::try_from(size.max(0)).unwrap_or(u32::MAX).clamp(1, IN_FLIGHT_BYTES);
-        Ok((repository, object, cost))
+        let (object, size) = file.and_then(|file| Some((file.content?, file.stat.size))).ok_or_else(|| Status::invalid_argument(format!("no source file with ID {id}")))?;
+        Ok((object, u32::try_from(size.max(0)).unwrap_or(u32::MAX).clamp(1, IN_FLIGHT_BYTES)))
     }
 }
 
@@ -131,14 +76,11 @@ impl FileSync for FileTree {
             match PacketType::try_from(packet.r#type) {
                 Ok(PacketType::PacketReq) => {
                     let id = packet.id;
-                    let (repository, object, cost) = tree.lookup(id)?;
+                    let (object, cost) = tree.lookup(id)?;
                     let permit = Arc::clone(&budget).acquire_many_owned(cost).await.map_err(|error| Status::internal(error.to_string()))?;
-                    let sources = Arc::clone(&tree.repositories);
+                    let source = tree.repository.clone();
                     let read = async move {
-                        let reading = task::spawn_blocking(move || {
-                            let git = sources.get(repository).ok_or_else(|| Status::internal("missing repository handle"))?.to_thread_local();
-                            git.find_blob(object).map(|mut blob| blob.take_data()).map_err(|error| Status::data_loss(error.to_string()))
-                        });
+                        let reading = task::spawn_blocking(move || source.to_thread_local().find_blob(object).map(|mut blob| blob.take_data()).map_err(|error| Status::data_loss(error.to_string())));
                         let bytes = AbortOnDropHandle::new(reading).await.map_err(|error| Status::internal(error.to_string()))??;
                         Ok((id, bytes, permit))
                     };
@@ -172,52 +114,18 @@ impl FileSync for FileTree {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn list(repository: &ThreadSafeRepository, index: usize, tree: ObjectId, folder: &BStr) -> Result<(Vec<SourceFile>, BTreeMap<BString, ObjectId>), SourceError> {
-    let git = repository.to_thread_local();
-    let (mut files, mut submodules, mut stopped) = (Vec::new(), BTreeMap::new(), None);
-    let within = |path: &BStr| if folder.is_empty() { path.to_owned() } else { BString::from([folder.as_bytes(), b"/", path.as_bytes()].concat()) };
-    let mut entry = |path: &BStr, entry: &EntryRef<'_>| -> Result<(), SourceError> {
-        let path = within(path);
-        let object = entry.oid.to_owned();
-        if entry.mode.kind() == EntryKind::Commit {
-            files.push(SourceFile { stat: directory(&path)?, content: None });
-            submodules.insert(path, object);
-            return Ok(());
-        }
-        files.push(file(&git, index, &path, (entry.mode.kind(), object))?);
-        Ok(())
-    };
-    let observe = |path: &BStr, held: &EntryRef<'_>| match entry(path, held) {
-        Ok(()) => ControlFlow::Continue(true),
-        Err(failure) => {
-            stopped = Some(failure);
-            ControlFlow::Break(())
-        }
-    };
-    let walked = git.find_tree(tree)?.traverse().depthfirst(&mut TreeWalk::new(observe)).map_err(SourceError::from);
-    stopped.map_or(walked, Err)?;
-    Ok((files, submodules))
-}
-
-fn file(git: &Repository, repository: usize, path: &BString, (kind, object): (EntryKind, ObjectId)) -> Result<SourceFile, SourceError> {
+fn file(git: &Repository, Entry { mode, filepath, oid }: Entry) -> Result<SourceFile, SourceError> {
+    const DIRECTORY: u32 = 1 << 31;
     const SYMLINK: u32 = 1 << 27;
-    Ok(match kind {
-        EntryKind::Tree | EntryKind::Commit => SourceFile { stat: directory(path)?, content: None },
-        EntryKind::Link => {
-            let target = utf8(&git.find_blob(object)?.data)?;
-            SourceFile { stat: Stat { path: utf8(path)?, mode: SYMLINK | 0o777, linkname: target, ..Stat::default() }, content: None }
-        }
-        EntryKind::Blob | EntryKind::BlobExecutable => {
-            let mode = if kind == EntryKind::BlobExecutable { 0o755 } else { 0o644 };
-            let size = i64::try_from(git.find_header(object)?.size()).map_err(io::Error::other)?;
-            SourceFile { stat: Stat { path: utf8(path)?, mode, size, ..Stat::default() }, content: Some((repository, object)) }
+    let path = utf8(&filepath)?;
+    Ok(match mode.kind() {
+        EntryKind::Tree | EntryKind::Commit => SourceFile { stat: Stat { path, mode: DIRECTORY | 0o755, ..Stat::default() }, content: None },
+        EntryKind::Link => SourceFile { stat: Stat { path, mode: SYMLINK | 0o777, linkname: utf8(&git.find_blob(oid)?.data)?, ..Stat::default() }, content: None },
+        kind @ (EntryKind::Blob | EntryKind::BlobExecutable) => {
+            let size = i64::try_from(git.find_header(oid)?.size()).map_err(io::Error::other)?;
+            SourceFile { stat: Stat { path, mode: permissions(kind), size, ..Stat::default() }, content: Some(oid) }
         }
     })
-}
-
-fn directory(path: &BString) -> Result<Stat, SourceError> {
-    const DIRECTORY: u32 = 1 << 31;
-    Ok(Stat { path: utf8(path)?, mode: DIRECTORY | 0o755, ..Stat::default() })
 }
 
 fn utf8(bytes: &[u8]) -> Result<String, SourceError> { bytes.to_str().map(str::to_owned).map_err(|_| SourceError::NonUtf8 { path: PathBuf::from(bytes.to_str_lossy().into_owned()) }) }

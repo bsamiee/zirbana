@@ -10,7 +10,7 @@ use zirbana::errors::Refusal;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Kind, Owner, reserved};
+use zirbana::reference::{Address, Kind, reserved};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
@@ -84,8 +84,6 @@ pub enum Cancel {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
-    #[error("{engine} has no supported client for this account")]
-    UnsupportedClient { engine: ServiceEngine },
     #[error("the store's record of `{instance}` holds no {field}")]
     Missing { instance: Name, field: String },
     #[error("cannot transfer data implicitly. {}", _0.iter().format("\n"))]
@@ -101,9 +99,9 @@ pub enum DriverError {
     #[error(transparent)]
     Checkout(#[from] crate::ownership::CheckoutError),
     #[error("{queue} has no receiving database on the same machine as {database}")]
-    MissingReceiver { queue: Owner, database: String },
+    MissingReceiver { queue: Address, database: String },
     #[error("{owner} requests a {category} without a provisioning driver")]
-    Unshared { owner: Owner, category: ServiceKind },
+    Unshared { owner: Address, category: ServiceKind },
     #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
         [] => String::new(),
         names => format!(" after applying {}", names.iter().format(", ")),
@@ -321,6 +319,7 @@ impl DeploymentError {
             Self::Machines(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
             Self::Provisioning(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
             Self::Observations(errors) => errors.iter().find_map(Self::recovery),
+            Self::PartialPlan(plan) => plan.inventory()?.unread().find_map(Self::recovery),
             Self::Cleanup { source, cleanup } => source.recovery().or_else(|| cleanup.recovery()),
             _ => None,
         }
@@ -442,6 +441,9 @@ converted! {
     LimaError => |value| DriverError::from(value).into(),
     ServiceError => |value| DriverError::from(value).into(),
     zirbana_machine::MachineError => |value| DriverError::from(value).into(),
+    zirbana_monitoring::InvalidSetting => |value| Self::Observation(value.into()),
+    zirbana_telemetry::export::DeliveryError => |value| Self::Observation(value.into()),
+    zirbana_telemetry::storage::StoreError => |value| Self::Observation(value.into()),
     PostgresError => |value| DriverError::from(value).into(),
     StorageError => |value| DriverError::from(value).into(),
     RouteError => |value| DriverError::from(value).into(),

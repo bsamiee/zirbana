@@ -57,7 +57,7 @@ async fn provision(claim: &Claim<String, Record<String>>, disks: &dyn Supplier<D
     let graph = Graph::new([disk, backup], state.iter())?;
     println!("{graph}");
 
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: claim.into(), events: &|address, event| println!("{address}: {event:?}"), .. };
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: claim.into(), events: Some(&|address, event| println!("{address}: {event:?}")), .. };
     let execution = graph.execute(&run, async |step, work| match work {
         Work::Disk { bytes } => {
             let created = step.create(disks, disks::Request { bytes, kind: None, snapshot: None }).await?;

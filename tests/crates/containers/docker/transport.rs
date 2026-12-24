@@ -157,8 +157,8 @@ async fn a_stale_or_missing_configured_docker_socket_reports_its_path() -> Resul
 }
 
 #[rstest]
-#[case::basic(Credential::new("Aladdin".to_owned(), "open sesame".into()), [Some("Aladdin"), Some("open sesame"), None])]
-#[case::bearer(Credential::bearer("fixture-bearer-scope:pull".into()), [None, None, Some("fixture-bearer-scope:pull")])]
+#[case::basic(Credential::Password("Aladdin".to_owned(), "open sesame".into()), [Some("Aladdin"), Some("open sesame"), None])]
+#[case::bearer(Credential::Bearer("fixture-bearer-scope:pull".into()), [None, None, Some("fixture-bearer-scope:pull")])]
 #[tokio::test]
 async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_identity(#[case] credential: Credential, #[case] expected: [Option<&str>; 3]) -> Result<(), Box<dyn core::error::Error>> {
     let image = PinnedImage { credential: Some(HostCredential { host: zirbana_registry::Host::DOCKER_HUB, credential }), ..PinnedImage::parse(IMAGE)? };
@@ -175,7 +175,7 @@ async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_id
         let replies = [
             (404, r#"{"message":"No such image"}"#.to_owned()),
             (200, "{\"status\":\"Pull complete\"}\n".to_owned()),
-            (200, json!({"Id": format!("sha256:{}", "1".repeat(64)), "RepoDigests": [IMAGE]}).to_string()),
+            (200, json!({"Id": IMAGE.split_once('@').map(|(_, digest)| digest), "RepoDigests": [IMAGE]}).to_string()),
         ];
         replies
             .into_iter()
@@ -227,6 +227,14 @@ fn docker_older_than_the_api_the_engine_names_is_known_by_its_refusal(#[case] st
      Bind for 127.0.0.1:54321 failed: port is already allocated",
     None
 )]
+#[case::port_of_another_process(
+    500,
+    "failed to set up container networking: driver failed programming external connectivity on endpoint zirbana.shop.local.postgres (8d3f0e5a7c1b): \
+     failed to bind host port 127.0.0.1:44565/tcp: address already in use",
+    Some(const { NonZero::new(44_565).unwrap() })
+)]
+#[case::ipv6_port_of_another_process(500, "failed to bind host port [::1]:44566/tcp: address already in use", Some(const { NonZero::new(44_566).unwrap() }))]
+#[case::privileged_port(500, "failed to bind host port 0.0.0.0:80/tcp: permission denied", None)]
 #[case::an_older_daemon(500, "client version 1.53 is too new. Maximum supported API version is 1.47", None)]
 fn loopback_port_another_container_holds_is_named_by_dockers_refused_start(#[case] status: u16, #[case] message: &str, #[case] port: Option<NonZero<u16>>) {
     let refusal = DockerError::from(Error::DockerResponseServerError { status_code: status, message: message.to_owned() });

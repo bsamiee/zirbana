@@ -38,10 +38,8 @@ pub enum ProviderError {
     Unconfirmed(Box<Self>),
     #[error("{provider} cannot use {resource}: {refusal}")]
     Refused { provider: Provider, resource: String, refusal: Refusal },
-    #[error("{provider} returned more than one resource for {resource}")]
-    Ambiguous { provider: Provider, resource: String },
-    #[error("{provider} returned incomplete identity or address data for {resource}")]
-    Incomplete { provider: Provider, resource: String },
+    #[error("{provider} returned {defect} for {resource}")]
+    Unusable { provider: Provider, defect: &'static str, resource: String },
     #[error("{location} was not read: {source}")]
     Unread { location: String, source: Box<Self> },
     #[error("no HTTPS client starts on this host")]
@@ -53,7 +51,7 @@ pub enum ProviderError {
     #[error("{call} answered unreadable JSON: {source}")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{provider} failed to {operation}: {}", causes(source.as_ref()))]
-    Sdk { provider: Provider, operation: &'static str, status: Option<StatusCode>, after: Option<Duration>, code: Option<String>, source: Box<dyn error::Error + Send + Sync> },
+    Sdk { provider: Provider, operation: &'static str, status: Option<StatusCode>, after: Option<Duration>, source: Box<dyn error::Error + Send + Sync> },
 }
 
 impl ProviderError {
@@ -61,14 +59,14 @@ impl ProviderError {
     where E: Into<Box<dyn error::Error + Send + Sync>> {
         move |source| {
             let source = source.into();
-            let Answer { status, after, code, .. } = answer(source.as_ref());
-            Self::Sdk { provider, operation, status, after, code, source }
+            let Answer { status, after, .. } = answer(source.as_ref());
+            Self::Sdk { provider, operation, status, after, source }
         }
     }
 
-    pub fn ambiguous(provider: Provider, resource: impl fmt::Display) -> Self { Self::Ambiguous { provider, resource: resource.to_string() } }
+    pub fn ambiguous(provider: Provider, resource: impl fmt::Display) -> Self { Self::Unusable { provider, defect: "more than one resource", resource: resource.to_string() } }
 
-    pub fn incomplete(provider: Provider, resource: impl fmt::Display) -> Self { Self::Incomplete { provider, resource: resource.to_string() } }
+    pub fn incomplete(provider: Provider, resource: impl fmt::Display) -> Self { Self::Unusable { provider, defect: "incomplete identity or address data", resource: resource.to_string() } }
 
     pub fn unread(location: impl fmt::Display) -> impl Fn(Self) -> Self { move |source| Self::Unread { location: location.to_string(), source: Box::new(source) } }
 
@@ -96,38 +94,26 @@ impl ProviderError {
 
     #[must_use]
     pub fn status(&self) -> Option<StatusCode> {
-        match self {
+        match self.origin() {
             Self::Answered { status, .. } => Some(*status),
-            Self::Unconfirmed(source) | Self::Unread { source, .. } => source.status(),
             Self::Sdk { status, .. } => *status,
             _ => None,
         }
     }
 
     #[must_use]
-    pub fn retry_after(&self) -> Option<Duration> {
-        match self {
-            Self::Answered { after, .. } | Self::Sdk { after, .. } => *after,
-            Self::Unconfirmed(source) | Self::Unread { source, .. } => source.retry_after(),
-            _ => None,
-        }
-    }
+    pub fn retry_after(&self) -> Option<Duration> { if let Self::Answered { after, .. } | Self::Sdk { after, .. } = self.origin() { *after } else { None } }
 
     #[must_use]
-    pub fn refusal(&self) -> Option<Refusal> {
-        match self {
-            Self::Refused { refusal, .. } => Some(*refusal),
-            Self::Unconfirmed(source) | Self::Unread { source, .. } => source.refusal(),
-            _ => None,
-        }
-    }
+    pub fn refusal(&self) -> Option<Refusal> { if let Self::Refused { refusal, .. } = self.origin() { Some(*refusal) } else { None } }
+
+    fn origin(&self) -> &Self { if let Self::Unconfirmed(source) | Self::Unread { source, .. } = self { source.origin() } else { self } }
 }
 
 #[derive(Default)]
 pub(crate) struct Answer {
     pub status: Option<StatusCode>,
     pub after: Option<Duration>,
-    pub code: Option<String>,
     pub unsent: bool,
 }
 
@@ -136,8 +122,6 @@ pub(crate) struct Answer {
 fn answer(source: &(dyn error::Error + 'static)) -> Answer {
     let providers: [fn(&(dyn error::Error + 'static)) -> Option<Answer>; _] = [
         |failure| Some(Answer { unsent: failure.downcast_ref::<reqwest::Error>()?.is_builder(), ..Answer::default() }),
-        #[cfg(feature = "azure")]
-        crate::azure::answer,
         #[cfg(feature = "google")]
         crate::google::answer,
     ];

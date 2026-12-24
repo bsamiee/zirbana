@@ -48,7 +48,7 @@ const CREATED: Timestamp = Timestamp::constant(1_795_592_607, 0);
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Config {
-    #[serde(rename = "user.owner")]
+    #[serde(rename = "user.owning-request")]
     owner: Uuid,
     size: String,
 }
@@ -111,6 +111,10 @@ impl Incus {
                 self.volume.answer()
             }
             (Method::GET, ["storage-pools", "fast", "volumes", "custom", _, "snapshots", _]) => Reply::Absent.answer(),
+            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=2") => match &self.volume {
+                Reply::Found(volume) => incus::found(&json!([volume])),
+                held => held.answer(),
+            },
             (Method::GET, _) => incus::refused(StatusCode::NOT_IMPLEMENTED, "Unexpected read"),
             (change, _) => {
                 let receipt = self.operation.filter(|_| self.writes.is_empty());
@@ -137,13 +141,12 @@ impl Studio {
     fn project(home: &Path, size: &str) -> Result<Project, DocumentError> {
         let web = json!({
             "id": "machine:web",
-            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio"}},
-            "server": {"incus.instance": {"image": "debian/13", "pool": "fast"}},
+            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
             "connection": {"identity": {"sshAgent": {}}},
         });
-        let data = json!({"disk": {"name": "data", "scope": "machine:web", "source": {"newDisk": {"size": size}}}});
-        let first = json!({"diskSnapshot": {"name": "first", "source": {"copyDisk": {"disk": "data"}}}});
-        let production = json!({"id": "environment:production", "machines": [web], "machineAssets": [data, first]});
+        let data = json!({"id": "disk:data", "on": "machine:web", "detached": true, "size": size});
+        let first = json!({"id": "snapshot:first", "source": "disk:data"});
+        let production = json!({"id": "environment:production", "machines": [web], "disks": [data], "snapshots": [first]});
         Project::from_json(json!({"schema": Version::VERSION, "backend": "tools", "environments": [production]}).to_string().as_bytes())
     }
 

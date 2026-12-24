@@ -2,13 +2,14 @@ use core::fmt::Display;
 use core::num::NonZero;
 use core::str::FromStr;
 
+use async_trait::async_trait;
 use jiff::Timestamp;
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
 use uuid::Uuid;
 use zirbana::quantities::Duration;
-use zirbana_monitoring::objectives::AlertRule;
 use zirbana_monitoring::probes::ProbeIdentity;
 
 use crate::host::{Host, Run};
@@ -28,25 +29,51 @@ pub use access::{Connect, Exec, Logs};
 pub use backups::{BackupCreate, BackupList, BackupTest};
 pub use daemons::{Daemon, DaemonAction, DaemonError, DaemonInstance, DaemonReport};
 pub use failures::FailureClass;
-pub use releases::{Apply, ApplyPlan, Delivery, Destroy, Generate, Plan, Proposal, Review, Rollback};
+pub(crate) use releases::deployed;
+pub use releases::{Apply, Delivery, Destroy, Generate, Plan, Review, Rollback};
 pub use state::{Adopt, Inspect, Repair, Revisions, Unlock};
-pub use telemetry::{BillingPeriod, Cost, History, Metrics, Objective, Probe, Query, ReleaseImport};
+pub use telemetry::{BillingPeriod, Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub trait Request: Sized {
+#[async_trait(?Send)]
+pub trait Request: clap::Args + DeserializeOwned + JsonSchema + 'static {
     const NAME: &'static str;
     const ABOUT: &'static str;
+    const EFFECT: Effect;
     const REPEATS: bool = false;
 
-    fn answer(self, run: &mut Run, host: &Host, reply: &mut impl Reply) -> impl Future<Output = Result<(), DeploymentError>>;
+    async fn answer(self, run: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
 }
 
-pub trait Reply {
-    fn send(&mut self, value: &(impl Serialize + Display)) -> Result<(), DeploymentError>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Read,
+    ReadLocal,
+    Create,
+    Change,
+    Replace,
+    Run,
+}
 
-    fn send_partial(&mut self, value: &(impl Serialize + Display), failures: impl IntoIterator<Item = DeploymentError>) -> Result<(), DeploymentError> {
-        DeploymentError::all(self.send(value).err().into_iter().chain(failures))
+pub trait Visitor {
+    fn visit<R: Request>(&mut self);
+}
+
+pub trait Answer: erased_serde::Serialize + Display {}
+
+impl<T: Serialize + Display> Answer for T {}
+
+erased_serde::serialize_trait_object!(Answer);
+
+pub trait Reply {
+    fn send(&mut self, value: &dyn Answer) -> Result<(), DeploymentError>;
+}
+
+impl dyn Reply + '_ {
+    pub(crate) fn send_partial<T: Answer, F: IntoIterator<Item = DeploymentError>>(&mut self, value: T, failures: impl FnOnce(T) -> F) -> Result<(), DeploymentError> {
+        let sent = self.send(&value).err();
+        DeploymentError::all(sent.into_iter().chain(failures(value)))
     }
 }
 
@@ -80,21 +107,6 @@ impl FromStr for ArchiveId {
             Self::LATEST => Ok(Self::Latest),
             _ => text.parse().map(Self::Exact),
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, DeserializeFromStr, JsonSchema)]
-#[schemars(with = "String", description = "An alert budget, short window and long window as budget:short:long")]
-pub struct AlertArgument(pub AlertRule);
-
-impl FromStr for AlertArgument {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let mut parts = text.split(':');
-        let (Ok([budget, short, long]), None) = (parts.next_chunk(), parts.next()) else { return Err("expected budget:short-window:long-window, such as 0.02:5m:1h".to_owned()) };
-        let window = |stated: &str| stated.parse::<Duration>().map(core::time::Duration::from).map_err(|error| error.to_string());
-        Ok(Self(AlertRule { budget: budget.parse::<f64>().map_err(|error| error.to_string())?, short: window(short)?, long: window(long)? }))
     }
 }
 
@@ -135,6 +147,32 @@ impl ProbeArguments {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn each(visitor: &mut impl Visitor) {
+    visitor.visit::<Generate>();
+    visitor.visit::<Plan>();
+    visitor.visit::<Apply>();
+    visitor.visit::<Rollback>();
+    visitor.visit::<Destroy>();
+    visitor.visit::<Daemon<{ DaemonAction::Status }>>();
+    visitor.visit::<Daemon<{ DaemonAction::Restart }>>();
+    visitor.visit::<Inspect>();
+    visitor.visit::<Revisions>();
+    visitor.visit::<Repair>();
+    visitor.visit::<Adopt>();
+    visitor.visit::<Unlock>();
+    visitor.visit::<BackupCreate>();
+    visitor.visit::<BackupList>();
+    visitor.visit::<BackupTest>();
+    visitor.visit::<Delivery>();
+    visitor.visit::<Metrics>();
+    visitor.visit::<Query>();
+    visitor.visit::<Probe>();
+    visitor.visit::<Objective>();
+    visitor.visit::<ReleaseImport>();
+    visitor.visit::<Retention>();
+    visitor.visit::<Cost>();
+}
 
 pub async fn defined<T>(run: &mut Run, host: &Host, work: impl AsyncFnOnce(&mut Run, &Definition) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let within = run.limit();

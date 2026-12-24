@@ -10,7 +10,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{OnceCell, Semaphore};
-use zirbana::app::process::Once;
+use zirbana::app::process::Trigger;
 use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
@@ -26,7 +26,6 @@ use zirbana_state::records::Revision;
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::application::LaunchFailure;
-use crate::application::configuration::plain;
 use crate::application::container::process_name;
 use crate::application::image::{self, BuildInput, Runnable};
 use crate::host::Host;
@@ -190,11 +189,11 @@ impl<'definition> Release<'definition> {
             let state = claim.state();
             let replicas = targets
                 .iter()
-                .map(|&(machine, docker, daemon)| {
+                .map(|&(machine, docker, _)| {
                     let target = OperationTarget::ArtifactReplica { app: app.id.clone(), platform: platform.clone(), at: machine.name().clone() };
                     let operation = self.operation(target, OperationAction::Adopt);
                     let saved = self.artifact_digest(&state, &operation);
-                    (machine, docker, daemon, operation, saved)
+                    (machine, docker, operation, saved)
                 })
                 .collect::<Vec<_>>();
             let recorded_digest = self.artifact_digest(&state, &build);
@@ -203,14 +202,13 @@ impl<'definition> Release<'definition> {
         };
         let (machine, builder, platform_host) = *targets.first();
         let assembled = Box::pin(async {
-            let evidence = replicas.iter().filter_map(|(_, docker, _, _, native)| native.as_ref().or(recorded_digest.as_ref()).map(|digest| (*docker, digest)));
+            let evidence = replicas.iter().filter_map(|(_, docker, _, native)| native.as_ref().or(recorded_digest.as_ref()).map(|digest| (*docker, digest)));
             match resident(platform, evidence).await? {
                 Some(artifact) => Ok(artifact),
                 None => {
                     let _building = OptionFuture::from(builders.get(machine.name()).map(Semaphore::acquire)).await.transpose().map_err(io::Error::other)?;
-                    let settings = plain(app, Some(self.environment));
                     let project = crate::ownership::project(&self.document.backend, self.environment.id.name());
-                    let image = Box::pin(image::image((builder, platform_host), host, (&self.document.backend, &project), app, self.input.as_ref(), &settings, (Some(images), bound))).await?;
+                    let image = Box::pin(image::image((builder, platform_host), host, (&self.document.backend, &project), app, self.input.as_ref(), (Some(images), bound))).await?;
                     match recorded_digest.as_ref() {
                         Some(digest) if digest != &image.reference.digest => Err(DockerError::ImageChanged { image: app.id.to_string(), digest: digest.clone() }.into()),
                         _ => Ok((builder, image)),
@@ -226,13 +224,13 @@ impl<'definition> Release<'definition> {
         let digest = &image.reference.digest;
         {
             claim.complete(&build, NativeReceipt::Artifact { digest: recorded_digest.unwrap_or_else(|| digest.clone()) }, Timestamp::now()).await?;
-            for (replica, _, _, operation, _) in &replicas {
+            for (replica, _, operation, _) in &replicas {
                 claim.intend(operation, Timestamp::now(), Some((*replica).clone())).await?;
             }
         }
         let (layout, platforms) = (OnceCell::new(), nev![platform.clone()]);
         stream::iter(replicas)
-            .map(async |(replica, destination, daemon, operation, saved)| {
+            .map(async |(replica, destination, operation, saved)| {
                 let resident: Result<_, DockerError> = try {
                     let known = OptionFuture::from(saved.as_ref().map(|expected| image::resident(destination, expected, platform))).await.transpose()?.flatten();
                     let runnable = match (known, &app.source) {
@@ -245,7 +243,7 @@ impl<'definition> Release<'definition> {
                         }
                         (None, _) => {
                             let layout = layout.get_or_try_init(|| source.export_image(digest, &platforms)).await?;
-                            destination.import_image(layout, daemon).await?.into()
+                            destination.import_image(layout, platform).await?.into()
                         }
                     };
                     match saved {
@@ -279,9 +277,9 @@ pub(crate) async fn capture(document: &Document, host: &Host, runs: &[Run], boun
 
 fn reusable_seed(state: &Snapshot, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {
     resumed
-        && runs
-            .iter()
-            .any(|run| run.process.app == *app && run.process.process == *process && matches!(run.once, Once::Seed { .. }) && entry.machine().is_some_and(|machine| run.on.keys().next().0 == machine))
+        && runs.iter().any(|run| {
+            run.process.app == *app && run.process.process == *process && matches!(run.trigger, Trigger::Seed(_)) && entry.machine().is_some_and(|machine| run.on.keys().next().0 == machine)
+        })
         && state.journal().latest_where(&id.target, |other, _| other.action == OperationAction::Run).is_some_and(|(latest, _)| latest == id)
         && state.journal().for_revision(id.revision).try_fold(false, |seeded, (entry_id, _)| match entry_id.target {
             OperationTarget::DatabaseSeed { .. } => Some(true),
@@ -315,10 +313,10 @@ fn recreated(state: &Snapshot, inventory: &Inventory, project: &zirbana_docker::
     for (id, entry) in state.journal().for_revision(revision) {
         let changed = match (&id.target, id.action, entry.receipts().last()) {
             (OperationTarget::Process { machine, app, process, replica }, OperationAction::Apply, Some(NativeReceipt::Process { id: native, .. })) => host(machine.name())
-                .and_then(|host| host.containers.as_ref())
+                .and_then(|host| host.containers())
                 .is_some_and(|containers| containers.get(&process_name(project, app.name(), process, *replica)).map(|held| &held.id) != Some(native)),
             (OperationTarget::Machine(machine), OperationAction::Apply, Some(NativeReceipt::Machine { identity })) =>
-                host(machine.name()).is_some_and(|host| matches!(&host.docker, crate::inventory::ssh::Docker::Available { id: Some(native), .. } if native != identity)),
+                host(machine.name()).and_then(|host| host.engine()).is_some_and(|native| native != identity),
             (OperationTarget::Ingress(machine), OperationAction::Publish, _) => crate::ingress::recreated(entry, project, machine.name(), inventory)?,
             (OperationTarget::ManagedDatabase(name), action, _) if entry.outcome() == Some(&OperationOutcome::Applied) =>
                 inventory.managed.get(name).is_some_and(|change| change.requires_revision(action)),

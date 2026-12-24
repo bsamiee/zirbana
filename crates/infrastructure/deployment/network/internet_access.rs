@@ -49,7 +49,7 @@ impl fmt::Display for InternetAccess {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, instance: Option<&networks::Network>, ingress: Option<&Ingress>) -> Result<Option<InternetAccess>, DeploymentError> {
-    if vpc.existing().is_some() {
+    if vpc.declared.origin.id().is_some() {
         return Ok(None);
     }
     let observed = vpc.networks.internet_access(instance.filter(|instance| instance.ready), &vpc.spec, &vpc.owner).await?;
@@ -62,7 +62,7 @@ pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, 
 }
 
 pub(super) async fn reconcile(vpc: &ProviderNetwork<'_>, instance: &networks::Network, desired: &BTreeSet<IngressRule>, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
-    let target = OperationTarget::InternetAccess(vpc.declared.name.clone());
+    let target = OperationTarget::InternetAccess(vpc.declared.id.name().clone());
     let read = async || {
         let access = vpc.networks.internet_access(Some(instance), &vpc.spec, &vpc.owner).await?;
         Ok::<_, DeploymentError>(Some(Observation::new(&instance.id, &instance.identity, None, access.ready, access)))

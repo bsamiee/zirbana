@@ -10,7 +10,6 @@ use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::postgres::Installation;
-use zirbana_registry::PinnedImage;
 
 use super::postgres::configuration::Reload;
 use super::postgres::tools::system;
@@ -27,11 +26,9 @@ pub(crate) struct Volume {
 
 #[derive(Default)]
 pub(crate) struct Operations {
-    pub(crate) images: Vec<PinnedImage>,
     pub(crate) plan: Plan,
     pub(crate) reloads: Vec<Reload>,
     pub(crate) volumes: Vec<Volume>,
-    pub(crate) handovers: BTreeSet<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -45,9 +42,9 @@ pub(crate) async fn apply_with_ports(
     mut prepare: impl AsyncFnMut(&Docker, &Daemon, &BTreeSet<NonZero<u16>>, Record) -> Result<(Record, Operations), DeploymentError>,
 ) -> Result<(Record, Vec<DriverError>), DeploymentError> {
     loop {
-        let (mut next, Operations { images, plan, reloads, volumes, handovers }) = prepare(docker, daemon, &refused, record).await?;
-        let mut failed = match docker.apply_plan(project, plan, images, &handovers, bound).await {
-            Ok(()) => stream::iter(reloads).map(async |reload| reload.apply(docker).await).buffered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await,
+        let (mut next, Operations { plan, reloads, volumes }) = prepare(docker, daemon, &refused, record).await?;
+        let mut failed = match docker.apply_plan(project, plan, bound).await {
+            Ok(_) => stream::iter(reloads).map(async |reload| reload.apply(docker).await).buffered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await,
             Err(errors) => {
                 let pending = services.iter().filter_map(|instance| next.instances.get(instance)).flat_map(|instance| instance.ports.values()).collect::<BTreeSet<_>>();
                 let occupied = errors

@@ -17,8 +17,9 @@ use zirbana::errors::grouped;
 use zirbana::names::{Domain, Name};
 use zirbana::project::Document;
 use zirbana::provider::DnsZone;
-use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana::route::{Acme, Edge, Target, Visibility};
+use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Daemon, Docker, Label, Project};
 use zirbana_placement::placement::{AddressedRoute, Placement};
 use zirbana_reverse_proxy::traefik::Routes;
@@ -84,11 +85,11 @@ impl ContainerScope<'_> {
             if desired.contains(&owned) {
                 names.insert(owned);
             } else {
-                docker.remove_owned_container(project, id).await?;
+                docker.remove_owned(project, id).await?;
             }
         }
         for id in names {
-            docker.complete_handover(project, &project.container_name(id.name())).await?;
+            docker.settle(project, &project.container_name(id.name()), Handover::Complete).await?;
         }
         Ok(())
     }
@@ -121,8 +122,9 @@ pub(crate) fn preflight(environment: &Environment, placement: &Placement) -> Res
     let reachable = |machine: &Id<{ Kind::Machine }>| machine == owner || placement.path(owner, machine).is_some();
     placement.routes.iter().try_for_each(|route| {
         let placed = match &route.route.target {
-            Target::Process(reference) => placement.processes.iter().find(|run| run.process == *reference).is_some_and(|run| run.on.iter().all(|(machine, _)| reachable(machine))),
-            Target::Container(id) => placement.resources.containers.iter().find(|container| container.id == *id).is_some_and(|container| reachable(&container.on)),
+            Target::Declared(address) if address.kind() == Kind::Container =>
+                placement.resources.containers.iter().find(|container| Address::from(&container.id) == *address).is_some_and(|container| reachable(&container.on)),
+            Target::Declared(address) => placement.processes.iter().find(|run| Address::from(&run.process) == *address).is_some_and(|run| run.on.iter().all(|(machine, _)| reachable(machine))),
             Target::Identity => return Err(refused(owner.name(), "identity service routes require a deployed directory")),
         };
         placed.ok_or_else(|| refused(owner.name(), format!("no durable private network from the ingress machine to all backends of {}", route.address.zone.domain)))
@@ -132,9 +134,9 @@ pub(crate) fn preflight(environment: &Environment, placement: &Placement) -> Res
 pub(crate) fn origins(paths: &Paths<'_>) -> Result<BTreeMap<Name, IpAddr>, DeploymentError> {
     let placement = paths.placement;
     let Some(gateway) = placement.ingress.as_ref() else { return Ok(BTreeMap::new()) };
-    let routed = |target: &Target| placement.routes.iter().any(|route| route.route.target == *target);
-    let processes = placement.processes.iter().filter(|run| routed(&Target::Process(run.process.clone()))).flat_map(|run| run.on.iter().map(|(machine, _)| machine));
-    let containers = placement.resources.containers.iter().filter(|container| routed(&Target::Container(container.id.clone()))).map(|container| &container.on);
+    let routed = |address: Address| placement.routes.iter().any(|route| matches!(&route.route.target, Target::Declared(held) if *held == address));
+    let processes = placement.processes.iter().filter(|run| routed(Address::from(&run.process))).flat_map(|run| run.on.iter().map(|(machine, _)| machine));
+    let containers = placement.resources.containers.iter().filter(|container| routed(Address::from(&container.id))).map(|container| &container.on);
     processes.chain(containers).filter(|machine| *machine != gateway).unique().map(|machine| Ok((machine.name().clone(), *paths.between(gateway, machine)?.first()))).collect()
 }
 
@@ -151,7 +153,7 @@ pub(crate) async fn reconcile(
 ) -> Result<(), DeploymentError> {
     let (environment, placement) = (paths.environment, paths.placement);
     let Some(owner) = owner(environment, placement, claim)? else { return Ok(()) };
-    let (connection, docker, daemon) = engines.get(owner.name()).ok_or_else(|| refused(owner.name(), "the ingress machine has no running Docker engine"))?;
+    let (connection, docker, _) = engines.get(owner.name()).ok_or_else(|| refused(owner.name(), "the ingress machine has no running Docker engine"))?;
     let within = document.timeout.map_or_else(|| Duration::from(Ready::within()), Duration::from);
     if placement.routes.is_empty() {
         return detach(project, docker, &owner, claim, revision, within).await;
@@ -190,20 +192,20 @@ pub(crate) async fn reconcile(
         if certificates.is_some() {
             Box::pin(publish_direct(claim)).await?;
         }
-        let proxy = gateway.container(daemon, (&public, &private), certificates).await?;
+        let proxy = gateway.container((&public, &private), certificates).await?;
         let publish = async |writer: &Claim, expires: Instant| {
             if certificates.is_none() {
                 Box::pin(publish_direct(writer)).await?;
             }
-            edge::published(gateway, daemon, &tunnels, (writer, revision), accounts, expires).await
+            edge::published(gateway, &tunnels, (writer, revision), accounts, expires).await
         };
         gateway.switch(proxy, release, None, (claim, id.clone()), (deadline, within, bound), publish).await
     }
     .await;
     match published {
-        Ok(()) => Ok(docker.complete_handover(project, &gateway.name).await?),
+        Ok(()) => Ok(docker.settle(project, &gateway.name, Handover::Complete).await?),
         Err(error) if claim.state().journal().get(&id).is_some_and(|operation| operation.receipts().is_empty()) => {
-            let restored = Box::pin(docker.roll_back_handover(project, &gateway.name)).await.map_err(DeploymentError::from);
+            let restored = Box::pin(docker.settle(project, &gateway.name, Handover::RollBack)).await.map_err(DeploymentError::from);
             DeploymentError::cleaned(Err(error), restored)
         }
         Err(error) => Err(error),
@@ -241,19 +243,20 @@ impl<'deployment> Ingress<'deployment> {
     async fn upstream(&self, route: &'deployment AddressedRoute, assigned: &BTreeMap<Name, Vec<Backend>>) -> Result<Upstreams<'deployment>, DeploymentError> {
         let owner = self.gateway.owner.name();
         let sources = match &route.route.target {
-            Target::Process(reference) => {
-                let candidates = assigned.iter().flat_map(|(machine, backends)| backends.iter().filter(|backend| backend.process == *reference).map(move |backend| (machine, backend)));
+            Target::Declared(address) if address.kind() == Kind::Container => {
+                let container = self.placement.resources.containers.iter().find(|container| Address::from(&container.id) == *address);
+                let container = container.ok_or_else(|| refused(owner, format!("{address} has no deployment assignment")))?;
+                let machine = container.on.name();
+                let port = container.port.ok_or_else(|| refused(machine, format!("{address} has no ingress port")))?;
+                vec![self.gateway.endpoint(self.engine(machine)?, machine, &self.gateway.project.container_name(container.id.name()), port).await?]
+            }
+            Target::Declared(address) => {
+                let candidates = assigned.iter().flat_map(|(machine, backends)| backends.iter().filter(|backend| Address::from(&backend.process) == *address).map(move |backend| (machine, backend)));
                 stream::iter(candidates)
                     .map(async |(machine, backend)| self.gateway.endpoint(self.engine(machine)?, machine, &backend.id, backend.port).await)
                     .buffer_unordered(self.bound.get())
                     .try_collect()
                     .await?
-            }
-            Target::Container(id) => {
-                let container = self.placement.resources.containers.iter().find(|container| container.id == *id).ok_or_else(|| refused(owner, format!("{id} has no deployment assignment")))?;
-                let machine = container.on.name();
-                let port = container.port.ok_or_else(|| refused(machine, format!("{id} has no ingress port")))?;
-                vec![self.gateway.endpoint(self.engine(machine)?, machine, &self.gateway.project.container_name(id.name()), port).await?]
             }
             Target::Identity => return Err(refused(owner, "identity service routes require a deployed directory")),
         };

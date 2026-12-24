@@ -163,9 +163,7 @@ impl SubnetRoutes {
         matching.exactly_one().map_err(|_| refused(machine.id, "one interface in this subnet is required"))
     }
 
-    async fn routes(&self) -> Result<client::Routes, ProviderError> { self.networks.client.open(async |credentials| client::Routes::builder().with_credentials(credentials).build().await).await }
+    async fn routes(&self) -> Result<client::Routes, ProviderError> { self.networks.client.open(client::Routes::builder()).await }
 
-    async fn instances(&self) -> Result<client::Instances, ProviderError> {
-        self.networks.client.open(async |credentials| client::Instances::builder().with_credentials(credentials).build().await).await
-    }
+    async fn instances(&self) -> Result<client::Instances, ProviderError> { self.networks.client.open(client::Instances::builder()).await }
 }

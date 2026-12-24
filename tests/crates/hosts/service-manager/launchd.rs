@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_service_manager::{Limits, Manager, Restart, Scope, Service, Start, Stop};
+use zirbana_service_manager::supervision::{Limits, Restart, Scope, Start, Stop};
+use zirbana_service_manager::{Manager, Service};
 
 use super::fixtures::{property_list, service, services, sync};
 
@@ -23,7 +24,7 @@ use super::fixtures::{property_list, service, services, sync};
     Service {
         environment: [("QUERY", "a&b<c>d\"e'f"), ("CR", "a\rb"), ("PATH", "/opt/bin")].map(|(name, value)| (name.to_owned(), value.to_owned())).into(),
         working_directory: Some(PathBuf::from("/srv/sync")),
-        limits: Limits { open_files: NonZero::new(4096), ..Limits::default() },
+        limits: Limits { files: NonZero::new(4096), ..Limits::default() },
         restart: Restart::Always,
         stop: Stop { signal: None, within: Duration::new(1, 1_000) },
         ..service("sync", Scope::User, &["/opt/sync/sync", "--from", "a&b<c>", ""])

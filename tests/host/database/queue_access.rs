@@ -41,7 +41,7 @@ async fn a_withdrawn_receiver_finishes_a_job_still_waiting_at_its_source_then_lo
     let case = LocalServices::new("host-late-receiver").await?;
     let database = json!({"postgres":{}});
     let queue = |name: &str| json!({"queue":{"name":name,"retention":"3d"}});
-    let receive = |name, key| json!({"receive":{"queue":queue(name), "database":key}});
+    let receive = |name, key| json!({"receive":{"queue":{"name":name,"retention":"3d"}, "database":key}});
     let mut sender = BTreeMap::from([("db", database.clone()), ("alerts", queue("alerts"))]);
     let mut receiver = BTreeMap::from([("db", database.clone()), ("log", database), ("alerts", receive("alerts", "log"))]);
     let withdrawn = json!({"api":sender, "media":receiver});
@@ -61,7 +61,7 @@ async fn a_withdrawn_receiver_finishes_a_job_still_waiting_at_its_source_then_lo
         assert_eq!(access, [["JB006", "42501"], ["JB006", "00000"]], "api_db and media_db on uploads after {deployment}, with {upload} at api_db");
     }
     let alert = send(&api, "alerts").await?;
-    assert_eq!(relay(&outbox, &mover(&held, "media_db")?).await?, ["job"], "api_db forwards {upload} to the retired queue");
+    assert_eq!(relay(&outbox, &mover(&held, "media_db")?).await?, ["accepted"], "api_db forwards {upload} to the retired queue");
     let delivery = leased(&media, "uploads", "10 min").await?;
     assert_eq!(delivery.0, upload, "media_db leases the late upload");
     apply(withdrawn.clone()).await?;
@@ -69,7 +69,7 @@ async fn a_withdrawn_receiver_finishes_a_job_still_waiting_at_its_source_then_lo
 
     apply(withdrawn).await?;
     assert_eq!(send_and_lease(&media, "uploads").await?, ["42501"; 2], "media_db after its last upload, with {alert} pending for media_log");
-    assert_eq!(relay(&outbox, &mover(&held, "media_log")?).await?, ["job"], "api_db forwards {alert} to media_log");
+    assert_eq!(relay(&outbox, &mover(&held, "media_log")?).await?, ["accepted"], "api_db forwards {alert} to media_log");
     let notification = leased(&log, "alerts", "10 min").await?;
     assert_eq!(notification.0, alert, "media_log leases the alert sent after the withdrawal");
     assert!(complete(&log, &notification).await?, "media_log completes {alert}");
@@ -104,10 +104,10 @@ async fn a_publisher_finishes_its_retired_queue_and_its_events_keep_arriving() -
     retire().await?;
     assert_eq!(send_and_lease(&media, "media_jobs").await?, ["42501"; 2], "media_db after its last job");
     let drained = send(&media, "media_events").await?;
-    assert_eq!(relay(&outbox, &stream).await?, ["job", "job"], "media_db forwards {draining} and {drained}");
+    assert_eq!(relay(&outbox, &stream).await?, ["accepted", "accepted"], "media_db forwards {draining} and {drained}");
     let events = sqlx::query_scalar::<_, String>("SELECT id::text FROM jobs.stream_buffer WHERE stream = 'media_events'").fetch_all(&stream).await?;
     assert_eq!(BTreeSet::from_iter(events), BTreeSet::from([draining, drained]), "media_events holds the events sent while draining and afterwards");
-    let jobs = sqlx::query_as::<_, (String, String)>("SELECT id::text, state::text FROM jobs.job").fetch_all(&outbox).await?;
+    let jobs = sqlx::query_as::<_, (String, String)>("SELECT id::text, coalesce(outcome::text, 'waiting') FROM jobs.job").fetch_all(&outbox).await?;
     assert_eq!(BTreeMap::from_iter(jobs), BTreeMap::from([first, second].map(|id| (id, "done".to_owned()))), "media_db retains both completed jobs");
     Ok(case.closed().await?)
 }

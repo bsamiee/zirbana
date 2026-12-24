@@ -1,23 +1,25 @@
 mod operations;
-pub(crate) mod queue;
+mod queue;
 mod relay;
 pub mod schema;
+pub mod statistics;
+mod transactions;
 
 use core::convert::identity;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions};
-use sqlx::{PgPool, Transaction};
-use tokio::sync::{Notify, watch};
+use sqlx::{PgConnection, PgPool};
+use tokio::sync::watch;
 use tokio::time::error::Elapsed;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 
-use self::queue::{QueueConsumer, Target};
-pub use self::relay::{ConflictResolution, ConflictingMessage, OutboxRelay, RelayDestination};
+use self::queue::QueueConsumer;
+pub use self::relay::{ConflictResolution, ConflictingMessage, OutboxRelay, RelayGroup};
 use self::schema::Schema;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::InitialPosition;
@@ -35,15 +37,16 @@ pub struct Postgres(Arc<Database>);
 #[derive(Debug)]
 struct Database {
     pool: PgPool,
+    leases: PgPool,
     schema: Schema,
     listener: OnceLock<AbortOnDropHandle<()>>,
+    maintenance: OnceLock<AbortOnDropHandle<()>>,
     subscriptions: Arc<Subscriptions>,
 }
 
 #[derive(Debug, Default)]
 struct Subscriptions {
-    queues: Mutex<BTreeMap<String, watch::Sender<()>>>,
-    added: Notify,
+    queues: watch::Sender<BTreeMap<String, watch::Sender<()>>>,
     heard: watch::Sender<BTreeSet<String>>,
 }
 
@@ -57,7 +60,7 @@ impl From<sqlx::Error> for JobsError {
                 Some(b"JB004") => ErrorCode::NonDeterministic,
                 Some(b"JB005") => ErrorCode::WrongQueueKind,
                 Some(b"JB006") => ErrorCode::QueueRetired,
-                Some(b"25P03" | b"25P04" | [b'0', b'8', ..] | [b'4', b'0', ..] | [b'5', b'3' | b'5' | b'7' | b'8', ..]) => ErrorCode::Unavailable,
+                Some(b"25P03" | b"25P04" | b"3D000" | [b'0', b'8', ..] | [b'4', b'0', ..] | [b'5', b'3' | b'5' | b'7' | b'8', ..]) => ErrorCode::Unavailable,
                 Some(_) | None => ErrorCode::Refused,
             },
             sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) | sqlx::Error::PoolTimedOut | sqlx::Error::WorkerCrashed | sqlx::Error::BeginFailed => ErrorCode::Unavailable,
@@ -75,11 +78,16 @@ impl Postgres {
     pub const DEFAULT_POOL_CONNECTIONS: u32 = 4;
 
     pub async fn connect_with(options: PgConnectOptions) -> Result<Self, JobsError> {
-        Ok(Self::new(PgPoolOptions::new().max_connections(Self::DEFAULT_POOL_CONNECTIONS).connect_with(options).await?, Schema::default()))
+        let postgres = Self::new(PgPoolOptions::new().max_connections(Self::DEFAULT_POOL_CONNECTIONS).connect_lazy_with(options), Schema::default());
+        drop(postgres.0.leases.acquire().await?);
+        Ok(postgres)
     }
 
     #[must_use]
-    pub fn new(pool: PgPool, schema: Schema) -> Self { Self(Arc::new(Database { pool, schema, listener: OnceLock::new(), subscriptions: Arc::default() })) }
+    pub fn new(pool: PgPool, schema: Schema) -> Self {
+        let leases = PgPoolOptions::new().max_connections(Self::DEFAULT_POOL_CONNECTIONS).connect_lazy_with((*pool.connect_options()).clone());
+        Self(Arc::new(Database { pool, leases, schema, listener: OnceLock::new(), maintenance: OnceLock::new(), subscriptions: Arc::default() }))
+    }
 
     #[must_use]
     pub fn pool(&self) -> &PgPool { &self.0.pool }
@@ -94,10 +102,9 @@ impl Postgres {
             AbortOnDropHandle::new(tokio::spawn(async move {
                 let listening = async {
                     loop {
-                        let dedicated = PgPoolOptions::new().max_connections(1).connect_lazy_with(direct.clone());
-                        let Err(error) = subscriptions.listen(&dedicated, &schema).await;
+                        let Err(error) = subscriptions.listen(&direct, &schema).await;
                         subscriptions.heard.send_replace(BTreeSet::new());
-                        subscriptions.wake_all();
+                        subscriptions.queues.borrow().values().for_each(|workers| workers.send_replace(()));
                         tracing::warn!(%error, "PostgreSQL job notifications interrupted");
                         sleep(WorkerConfig::default().poll_interval.get()).await;
                     }
@@ -109,36 +116,48 @@ impl Postgres {
     }
 
     #[must_use]
-    pub fn queue(&self, name: String, config: WorkerConfig) -> Worker { self.worker(Target { name, group: None, version: config.version.clone() }, config) }
+    pub fn queue(&self, name: String, config: WorkerConfig) -> Worker { self.worker(name, None, config) }
 
     #[must_use]
-    pub fn stream(&self, name: String, group: String, from: InitialPosition, config: WorkerConfig) -> Worker {
-        self.worker(Target { name, group: Some((group, from)), version: config.version.clone() }, config)
-    }
+    pub fn stream(&self, name: String, group: String, from: InitialPosition, config: WorkerConfig) -> Worker { self.worker(name, Some((group, from)), config) }
 
-    fn worker(&self, target: Target, config: WorkerConfig) -> Worker {
-        let changed = self.0.subscriptions.subscribe(&target.name);
-        Worker::spawn(Arc::new(QueueConsumer::new(self.clone(), target, &config)), changed, config)
+    fn worker(&self, name: String, group: Option<(String, InitialPosition)>, config: WorkerConfig) -> Worker {
+        self.0.maintenance.get_or_init(|| {
+            let (pool, leases, schema) = (self.0.pool.clone(), self.0.leases.clone(), self.0.schema.clone());
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                let _closed = pool.close_event().do_until(schema.keep_maintained(&leases)).await;
+                leases.close().await;
+            }))
+        });
+        let changed = self.0.subscriptions.subscribe(&name);
+        let consumer = QueueConsumer { postgres: self.clone(), name, group, poll_interval: config.poll_interval.get(), limit: config.lease.get() };
+        let mut worker = Worker::spawn(consumer, changed, config);
+        worker.postgres = Some(self.clone());
+        worker
     }
 
     fn hears(&self, queue: &str) -> bool { self.0.subscriptions.heard.borrow().contains(queue) }
 }
 
-pub(crate) async fn commit(transaction: Transaction<'_, sqlx::Postgres>) -> Result<(), JobsError> { commit_within(transaction, REQUEST_LIMIT).await }
-
-async fn commit_within(transaction: Transaction<'_, sqlx::Postgres>, limit: Duration) -> Result<(), JobsError> {
-    timeout(limit, transaction.commit()).await.map_err(timed_out).and_then(identity).map_err(|source| {
-        let is_unknown = match source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref().map(str::as_bytes) {
-            Some(code) => matches!(code, b"40003" | [b'0', b'8', ..] | [b'5', b'7' | b'8', ..]),
-            None => is_unanswered(&source),
-        };
-        if is_unknown { JobsError::CommitUnknown { source: Arc::new(source) } } else { source.into() }
-    })
-}
-
 const fn is_unanswered(source: &sqlx::Error) -> bool { matches!(source, sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) | sqlx::Error::WorkerCrashed) }
 
-async fn bounded<T>(request: impl Future<Output = Result<T, sqlx::Error>>) -> Result<T, JobsError> { Ok(timeout(REQUEST_LIMIT, request).await.map_err(timed_out).and_then(identity)?) }
+async fn ask<T, E>(pool: &PgPool, limit: Duration, question: impl AsyncFnOnce(&mut PgConnection) -> Result<T, E>) -> Result<T, JobsError>
+where JobsError: From<E> {
+    let until = Instant::now() + limit;
+    let mut connection = timeout_at(until, pool.acquire()).await.map_err(timed_out)??;
+    let answer = timeout_at(until, question(&mut connection)).await.map_err(|elapsed| timed_out(elapsed).into()).and_then(|answer| Ok(answer?));
+    if let Err(JobsError::Store { source, .. }) = &answer
+        && is_unanswered(source)
+    {
+        connection.close_on_drop();
+    }
+    answer.inspect_err(|error| tracing::warn!(%error, "Job store did not answer"))
+}
+
+async fn bounded<T, E: From<sqlx::Error>>(request: impl Future<Output = Result<T, E>>) -> Result<T, JobsError>
+where JobsError: From<E> {
+    Ok(timeout(REQUEST_LIMIT, request).await.map_err(|elapsed| timed_out(elapsed).into()).and_then(identity)?)
+}
 
 fn timed_out(elapsed: Elapsed) -> sqlx::Error { sqlx::Error::Io(std::io::Error::new(ErrorKind::TimedOut, elapsed)) }
 
@@ -146,36 +165,45 @@ fn timed_out(elapsed: Elapsed) -> sqlx::Error { sqlx::Error::Io(std::io::Error::
 
 impl Subscriptions {
     fn subscribe(&self, queue: &str) -> watch::Receiver<()> {
-        let changes = self.queues.lock().unwrap_or_else(PoisonError::into_inner).entry(queue.to_owned()).or_default().subscribe();
-        self.added.notify_one();
-        changes
+        self.queues.send_modify(|queues| _ = queues.entry(queue.to_owned()).or_default());
+        self.queues.borrow().get(queue).map_or_else(|| watch::Sender::default().subscribe(), watch::Sender::subscribe)
     }
 
-    fn wake(&self, queue: &str) { self.queues.lock().unwrap_or_else(PoisonError::into_inner).get(queue).into_iter().for_each(|workers| workers.send_replace(())); }
-
-    fn wake_all(&self) { self.queues.lock().unwrap_or_else(PoisonError::into_inner).values().for_each(|workers| workers.send_replace(())); }
-
-    async fn listen(&self, direct: &PgPool, schema: &Schema) -> Result<!, JobsError> {
-        let mut listener = bounded(PgListener::connect_with(direct)).await?;
-        listener.eager_reconnect(false);
+    async fn listen(&self, direct: &PgConnectOptions, schema: &Schema) -> Result<!, JobsError> {
+        let mut listener = listener(direct).await?;
+        let mut subscribed = self.queues.subscribe();
         loop {
-            let subscribed = self.queues.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect::<BTreeSet<_>>();
-            let added = subscribed.difference(&self.heard.borrow()).cloned().collect::<Vec<_>>();
-            let channels = sqlx::query_scalar::<_, String>(schema.sql("SELECT jobs.channel(queue) FROM unnest($1::text[]) queue")).bind(&added);
-            let channels = bounded(channels.fetch_all(&mut listener)).await?;
-            bounded(listener.listen_all(channels.iter().map(String::as_str))).await?;
-            self.heard.send_replace(subscribed);
-            added.iter().for_each(|queue| self.wake(queue));
+            let names = subscribed.borrow_and_update().keys().cloned().collect::<BTreeSet<_>>();
+            let added = names.difference(&self.heard.borrow()).cloned().map(Some).collect::<Vec<_>>();
+            schema.listen(&mut listener, &added).await?;
+            self.heard.send_replace(names);
+            let wake = |queue: &str| self.queues.borrow().get(queue).into_iter().for_each(|workers| workers.send_replace(()));
+            added.iter().flatten().for_each(|queue| wake(queue));
             loop {
                 tokio::select! {
-                    () = self.added.notified() => break,
+                    _ = subscribed.changed() => break,
                     received = timeout(REQUEST_LIMIT, received(&mut listener)) => match received {
-                        Ok(notification) => self.wake(notification?.payload()),
+                        Ok(notification) => wake(notification?.payload()),
                         Err(Elapsed { .. }) => break,
                     },
                 }
             }
         }
+    }
+}
+
+async fn listener(options: &PgConnectOptions) -> Result<PgListener, JobsError> {
+    let dedicated = PgPoolOptions::new().max_connections(1).acquire_timeout(REQUEST_LIMIT).connect_lazy_with(options.clone());
+    let mut listener = bounded(PgListener::connect_with(&dedicated)).await?;
+    listener.eager_reconnect(false);
+    Ok(listener)
+}
+
+impl Schema {
+    async fn listen(&self, listener: &mut PgListener, queues: &[Option<String>]) -> Result<(), JobsError> {
+        let channels = sqlx::query_scalar::<_, String>(self.sql("SELECT jobs.channel(queue) FROM unnest($1::text[]) queue")).bind(queues);
+        let channels = bounded(channels.fetch_all(&mut *listener)).await?;
+        bounded(listener.listen_all(channels.iter().map(String::as_str))).await
     }
 }
 

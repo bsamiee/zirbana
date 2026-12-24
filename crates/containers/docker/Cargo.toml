@@ -27,7 +27,7 @@ test = false
 [features]
 default = ["ssh"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
-ssh = ["dep:zirbana-ssh"]
+ssh = ["dep:zirbana-ssh", "zirbana-registry/server"]
 
 [dependencies]
 backon.workspace = true
@@ -47,11 +47,13 @@ oci-spec.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+petgraph = { workspace = true, features = ["graphmap", "std"] }
 procfs-core.workspace = true
 regex-syntax.workspace = true
 rustix.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
+serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 smol-tar = { workspace = true, features = ["tokio"] }
@@ -61,7 +63,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io-util", "rt"] }
-tower-service.workspace = true
+tower.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }

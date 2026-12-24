@@ -8,8 +8,8 @@ use zirbana::app::source::{Base, Source};
 use zirbana::network::Endpoint;
 use zirbana::quantities::Size;
 use zirbana::telemetry::{OtlpProtocol, Telemetry};
-use zirbana_telemetry::export::{DeliveryError, Destination, Destinations, Protocol};
-use zirbana_telemetry::{OtlpExporter, Signal};
+use zirbana_telemetry::export::{DeliveryError, Destination, Destinations};
+use zirbana_telemetry::{OtlpExporter, Protocol, Signal};
 
 pub fn exporter(settings: Option<&Telemetry>) -> Result<OtlpExporter, DeliveryError> { OtlpExporter::new(&destinations(settings), env::vars_os()) }
 
@@ -42,7 +42,7 @@ pub(crate) const APPLICATION: &str = "zirbana.application";
 pub(crate) const EXPORT_PREFIX: &str = "OTEL_EXPORTER_OTLP_";
 pub const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
 
-// --- [INSTRUMENTATION] ------------------------------------------------------------------
+// --- [INSTRUMENTATION] -----------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Instrumentation<'service> {

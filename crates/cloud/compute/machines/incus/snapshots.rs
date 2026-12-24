@@ -1,0 +1,86 @@
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use jiff::Timestamp;
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+use zirbana_accounts::incus::{Endpoint, Project, snapshots};
+use zirbana_accounts::rest::Kind;
+use zirbana_accounts::{Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission};
+
+use super::{Instance, PROVIDER, Properties};
+use crate::machines::{Machine, PowerState};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstanceSnapshot {
+    pub instance: String,
+    pub created_at: Timestamp,
+    pub expires_at: Option<Timestamp>,
+    pub stateful: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotRequest<'input> {
+    pub machine: &'input Observation<Machine>,
+    pub stateful: bool,
+    pub expires_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StatefulRestore(pub bool);
+
+impl Resource for InstanceSnapshot {
+    type Request<'input> = SnapshotRequest<'input>;
+    type Change<'input> = StatefulRestore;
+
+    fn compare(found: &Observation<Self>, change: &StatefulRestore, _: Provider) -> Standing {
+        if change.0 && !found.observed.stateful { Standing::Refused(Refusal::Unsupported("the snapshot lacks the requested runtime state")) } else { Standing::Differs }
+    }
+}
+
+#[derive(Deserialize)]
+struct Taken {
+    created_at: Timestamp,
+    expires_at: Option<Timestamp>,
+    #[serde(default)]
+    stateful: bool,
+    config: Option<Properties>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[async_trait]
+impl Kind<Project> for InstanceSnapshot {
+    const ENDPOINT: Endpoint = Endpoint { names: &["instances", "snapshots"], query: &[] };
+    const MARKS: bool = false;
+
+    fn rows(project: &Project) -> BoxStream<'_, Result<(String, Value), ProviderError>> { snapshots(Machine::rows(project)) }
+
+    async fn observe(_: &Project, id: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+        let taken = PROVIDER.decode::<Taken>(native)?;
+        let (instance, name) = id.split_once('/').unwrap_or_default();
+        let origin = taken.config.as_ref().and_then(|config| config.get("volatile.uuid")).map_or(instance, String::as_str);
+        let immutable = format!("{origin}/{name}@{}", taken.created_at);
+        let expires_at = taken.expires_at.filter(|at| *at > taken.created_at);
+        let observed = Self { instance: instance.to_owned(), created_at: taken.created_at, expires_at, stateful: taken.stateful };
+        Ok(Some(Observation { name: Some(name.to_owned()), ..Observation::new(&id, immutable, Owner::named("snapshot", name), true, observed) }))
+    }
+
+    async fn create(project: &Project, request: SnapshotRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let (id, name) = (&request.machine.identity.id, Lookup::Owner(owner).name("snapshot"));
+        let (held, _) = project.unchanged(request.machine, Instance::immutable).await?;
+        (!request.stateful || held.power() == PowerState::Running).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("a stateful snapshot needs a running instance")))?;
+        project.post::<Self>(format!("{id}/{name}"), json!({ "name": name, "stateful": request.stateful, "expires_at": request.expires_at })).await
+    }
+
+    async fn apply(project: &Project, found: &Observation<Self>, change: &<Self as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (path, name) = (["instances", &found.observed.instance], &found.name);
+        let (held, etag) = project.client.versioned::<Instance>(&path, &[]).await?.ok_or_else(|| PROVIDER.refuse(&found.observed.instance, Refusal::Absent))?;
+        (held.power() == PowerState::Stopped).ok_or_else(|| PROVIDER.refuse(&found.observed.instance, Refusal::State("restoring a snapshot requires a stopped instance")))?;
+        let etag = etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, &found.observed.instance))?;
+        project.client.submit(Method::PUT, &path, Some(etag), Some(json!({ "restore": name, "stateful": change.0 }))).await
+    }
+}

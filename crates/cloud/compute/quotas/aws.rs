@@ -1,77 +1,55 @@
-use std::collections::BTreeMap;
-
-use aws_sdk_ec2::Client;
-use aws_sdk_ec2::types::{CapacityReservationState, CapacityReservationType, Filter, InstanceLifecycleType, InstanceStateName, InstanceType, Placement, Reservation, Tenancy};
+use async_trait::async_trait;
+use aws_sdk_cloudwatch::types::{Dimension, Statistic};
+use aws_sdk_ec2::types::{CapacityReservationInstancePlatform, CapacityReservationState, CapacityReservationTenancy, CapacityReservationType, Filter, InstanceMatchCriteria};
 use aws_sdk_servicequotas::types::ServiceQuota;
-use futures::future;
-use itertools::Itertools;
+use aws_smithy_types::DateTime;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::prelude::ToPrimitive;
-use zirbana_accounts::aws::read_error;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::aws::{Account, read_error};
+use zirbana_accounts::{ProviderError, Refusal, Scope};
 
-use super::{Quota, QuotaScope};
-use crate::machines::aws::Machines;
+use super::{Allowance, Quota, QuotaScope, Reservation};
+use crate::machines::Size;
+use crate::machines::aws::PROVIDER;
+use crate::offers::aws::{hardware, instance_types, sells_on_demand};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn read(machines: &Machines, vcpus: Option<u32>) -> Result<Quota, ProviderError> {
-    let quotas = aws_sdk_servicequotas::Client::new(&machines.region.config).list_service_quotas().service_code("ec2").into_paginator().items().send().try_collect().await;
-    let quotas: Vec<ServiceQuota> = quotas.map_err(read_error("list the EC2 quotas"))?;
-    let quota = on_demand(&quotas, &machines.instance_type)?;
-    let name = quota.quota_name().unwrap_or_default();
-    let missing = |field| ProviderError::sdk(Provider::Aws, "read the EC2 On-Demand quota")(format!("{name} did not report {field}"));
-    let account = quota.quota_arn().and_then(|arn| arn.split(':').nth(4)).filter(|account| !account.is_empty()).ok_or_else(|| missing("its account"))?;
-    let limit = quota.value().and_then(|limit| limit.to_u64()).ok_or_else(|| missing("an applied limit"))?;
-    let required = vcpus.map(u64::from).ok_or_else(|| missing("the instance type's vCPU count"))?;
-    let used = used(&machines.region.client, &quotas, quota, account).await?;
-    Ok(Quota { scope: QuotaScope { account: account.to_owned(), region: Some(machines.region.name().to_owned()) }, name: name.to_owned(), used, limit, required })
+#[async_trait]
+impl Allowance for Account {
+    async fn quotas(&self, size: &Size, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
+        let size = size.name(PROVIDER)?;
+        let types = instance_types(&aws_sdk_ec2::Client::new(self.config()), vec![size.into()]).await?;
+        let spec = types.get(size).ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("the region lists no such instance type")))?;
+        Ok(if sells_on_demand(spec) { vec![on_demand(self, size, hardware(spec).vcpus, at).await] } else { Vec::new() })
+    }
+
+    async fn reservations(&self, size: &Size, observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
+        let (size, selected) = (size.name(PROVIDER)?, self.location().zone.as_deref());
+        let filters = [("state", CapacityReservationState::Active.as_str()), ("instance-type", size), ("tenancy", CapacityReservationTenancy::Default.as_str())];
+        let filters = filters.into_iter().map(|(name, value)| Filter::builder().name(name).values(value).build()).collect();
+        let rows = aws_sdk_ec2::Client::new(self.config()).describe_capacity_reservations().set_filters(Some(filters)).into_paginator().items().send().try_collect().await;
+        let open = rows.map_err(read_error("observe available EC2 capacity reservation slots"))?.into_iter().filter(|row| {
+            matches!(row.reservation_type(), None | Some(CapacityReservationType::Default))
+                && row.interruptible() != Some(true)
+                && row.instance_platform() == Some(&CapacityReservationInstancePlatform::LinuxUnix)
+                && row.instance_match_criteria() == Some(&InstanceMatchCriteria::Open)
+                && row.placement_group_arn().is_none()
+                && row.outpost_arn().is_none()
+                && (selected.is_none() || [row.availability_zone(), row.availability_zone_id()].contains(&selected))
+        });
+        let slots = open.filter_map(|row| {
+            let zone = row.availability_zone_id.or(row.availability_zone)?;
+            Some(Reservation { id: row.capacity_reservation_id?, account: row.owner_id?, zone, available: row.available_instance_count?.try_into().ok()?, observed })
+        });
+        Ok(slots.collect())
+    }
 }
 
-async fn used(client: &Client, quotas: &[ServiceQuota], quota: &ServiceQuota, account: &str) -> Result<u64, ProviderError> {
-    let missing = ProviderError::sdk(Provider::Aws, "calculate EC2 quota usage from inventory");
-    let states = [InstanceStateName::Pending, InstanceStateName::Running].map(|state| state.as_str().to_owned()).to_vec();
-    let open = [CapacityReservationState::Assessing, CapacityReservationState::Scheduled, CapacityReservationState::Pending, CapacityReservationState::Active, CapacityReservationState::Delayed]
-        .map(|state| state.as_str().to_owned())
-        .to_vec();
-    let instances = client.describe_instances().filters(Filter::builder().name("instance-state-name").set_values(Some(states)).build()).into_paginator().items().send().try_collect();
-    let reservations = client.describe_capacity_reservations().filters(Filter::builder().name("state").set_values(Some(open)).build()).into_paginator().items().send().try_collect();
-    let (instances, reservations) = future::join(instances, reservations).await;
-    let instances = instances.map_err(read_error("list running EC2 instances"))?;
-    let reservations = reservations.map_err(read_error("list EC2 capacity reservations"))?;
-    let running = instances
-        .iter()
-        .flat_map(Reservation::instances)
-        .filter(|instance| {
-            !matches!(instance.instance_lifecycle(), Some(InstanceLifecycleType::Spot | InstanceLifecycleType::CapacityBlock))
-                && instance.placement().and_then(Placement::tenancy) != Some(&Tenancy::Host)
-        })
-        .map(|instance| (instance.instance_type().map(InstanceType::as_str), Some(1)));
-    let reserved = reservations.iter().filter(|held| held.reservation_type() != Some(&CapacityReservationType::CapacityBlock) && held.owner_id() == Some(account)).map(|held| {
-        let count = if held.state() == Some(&CapacityReservationState::Active) { held.available_instance_count() } else { held.total_instance_count() };
-        (held.instance_type(), count.and_then(|count| u64::try_from(count).ok()))
-    });
-    let counted = running.chain(reserved).map(|(name, count)| {
-        let (name, count) = name.zip(count).ok_or_else(|| missing("an instance or reservation omitted its type or count".to_owned()))?;
-        Ok::<_, ProviderError>((on_demand(quotas, name)?.quota_code() == quota.quota_code()).then_some((name, count)))
-    });
-    let counts = counted.filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?.into_iter().into_grouping_map().sum();
-    let names = counts.keys().map(|&name| InstanceType::from(name)).collect::<Vec<_>>();
-    let types = future::join_all(names.chunks(100).map(async |batch| {
-        let types = client.describe_instance_types().set_instance_types(Some(batch.to_vec())).include_unsupported_in_region(true).send().await;
-        types.map(|answer| answer.instance_types.unwrap_or_default()).map_err(read_error("read instance types for quota usage"))
-    }))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
-    let vcpus = types.iter().flatten().filter_map(|kind| Some((kind.instance_type()?.as_str(), u64::try_from(kind.v_cpu_info()?.default_v_cpus()?).ok()?))).collect::<BTreeMap<_, _>>();
-    counts.into_iter().try_fold(0_u64, |total, (name, count)| {
-        let used = vcpus.get(name).and_then(|vcpus| vcpus.checked_mul(count)).and_then(|used| used.checked_add(total));
-        used.ok_or_else(|| missing(format!("{name} omitted its vCPU count or exceeds the representable quota")))
-    })
-}
-
-fn on_demand<'quotas>(quotas: &'quotas [ServiceQuota], instance_type: &str) -> Result<&'quotas ServiceQuota, ProviderError> {
-    let family = match instance_type.split(|letter: char| !letter.is_ascii_alphabetic()).next().unwrap_or_default() {
+async fn on_demand(account: &Account, size: &str, vcpus: Option<u32>, at: Timestamp) -> Result<Quota, ProviderError> {
+    let quotas = aws_sdk_servicequotas::Client::new(account.config()).list_service_quotas().service_code("ec2").into_paginator().items().send().try_collect().await;
+    let quotas = quotas.map_err(read_error("list the EC2 quotas"))?;
+    let family = match size.split(|letter: char| !letter.is_ascii_alphabetic()).next().unwrap_or_default() {
         "u" => "high",
         family => family,
     };
@@ -79,10 +57,23 @@ fn on_demand<'quotas>(quotas: &'quotas [ServiceQuota], instance_type: &str) -> R
         let families = quota.quota_name()?.strip_prefix("Running On-Demand ")?.strip_suffix(" instances")?.to_ascii_lowercase();
         families.split(|letter: char| !letter.is_ascii_alphabetic()).filter(|prefix| !prefix.is_empty() && family.starts_with(prefix)).map(str::len).max()
     };
-    quotas
-        .iter()
-        .filter_map(|quota| Some((matched(quota)?, quota)))
-        .max_by_key(|(length, _)| *length)
-        .map(|(_, quota)| quota)
-        .ok_or_else(|| ProviderError::sdk(Provider::Aws, "identify the EC2 On-Demand quota")(format!("no quota names the family of {instance_type}")))
+    let named = quotas.iter().filter_map(|quota| Some((matched(quota)?, quota))).max_by_key(|(length, _)| *length);
+    let (_, quota) = named.ok_or_else(|| ProviderError::sdk(PROVIDER, "identify the EC2 On-Demand quota")(format!("no quota names the family of {size}")))?;
+    let (used, observed) = used(account, quota, at).await?.unzip();
+    let owner = quota.quota_arn().and_then(|arn| arn.split(':').nth(4)).ok_or_else(|| ProviderError::incomplete(PROVIDER, size))?;
+    let scope = QuotaScope { account: owner.to_owned(), region: account.location().region.clone() };
+    let limit = quota.value().and_then(|limit| limit.to_u64());
+    Quota { scope, name: quota.quota_name().unwrap_or_default().to_owned(), used, limit, required: vcpus.map(u64::from), observed: observed.flatten() }.complete(PROVIDER)
+}
+
+async fn used(account: &Account, quota: &ServiceQuota, at: Timestamp) -> Result<Option<(u64, Option<Timestamp>)>, ProviderError> {
+    let Some(metric) = quota.usage_metric() else { return Ok(None) };
+    let statistic = metric.metric_statistic_recommendation().map_or(Statistic::Maximum, Statistic::from);
+    let dimensions = metric.metric_dimensions().into_iter().flatten().map(|(name, value)| Dimension::builder().name(name).value(value).build()).collect();
+    let request = aws_sdk_cloudwatch::Client::new(account.config()).get_metric_statistics().set_namespace(metric.metric_namespace.clone()).set_metric_name(metric.metric_name.clone());
+    let request = request.set_dimensions(Some(dimensions)).statistics(statistic).period(300);
+    let request = request.start_time(DateTime::from_secs((at - SignedDuration::from_hours(1)).as_second())).end_time(DateTime::from_secs(at.as_second()));
+    let answer = request.send().await.map_err(read_error("read EC2 quota usage"))?;
+    let latest = answer.datapoints().iter().max_by_key(|point| point.timestamp().map(DateTime::secs));
+    Ok(latest.and_then(|point| Some((point.maximum().or(point.sum()).or(point.average())?.ceil().to_u64()?, point.timestamp().and_then(|sampled| Timestamp::from_second(sampled.secs()).ok())))))
 }

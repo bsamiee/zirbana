@@ -2,17 +2,20 @@ use std::io::{self, ErrorKind};
 
 use http::StatusCode;
 use serde::Serialize;
+use zirbana_accounts::Refusal;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_configuration::ProjectError;
 use zirbana_docker::DockerError;
 use zirbana_leases::LeaseError;
 use zirbana_machine::MachineError;
+use zirbana_monitoring::storage::WebhookError;
 use zirbana_object_storage::StorageError;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
+use zirbana_telemetry::storage::StoreError;
 use zirbana_terminal::TerminalError;
 
 use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Unlock};
@@ -99,10 +102,8 @@ impl DeploymentError {
             },
             Self::Delivery(error) => delivery(error),
             Self::Observation(error) => match error {
-                Failure::Io(source) => source.into(),
-                Failure::Webhook(status) => Some(*status).into(),
-                Failure::Environment | Failure::Setting(_) | Failure::Period { .. } => FailureClass::Refused,
-                Failure::NotificationPayload(_) => FailureClass::Defect,
+                Failure::Notification { source: WebhookError::Status(status), .. } => Some(*status).into(),
+                Failure::Environment | Failure::Setting(_) | Failure::Store(StoreError::Query(_)) => FailureClass::Refused,
                 _ => FailureClass::Unavailable,
             },
             Self::Store(error) => state(error),
@@ -138,6 +139,10 @@ fn most(classes: impl Iterator<Item = FailureClass>) -> FailureClass { classes.m
 fn account(error: &AccountError) -> FailureClass {
     match error {
         AccountError::MissingCredential { .. } => FailureClass::Forbidden,
+        AccountError::Provider(source) if let Some(refusal) = source.refusal() => match refusal {
+            Refusal::State(_) => FailureClass::Retry,
+            Refusal::Absent | Refusal::Replaced | Refusal::Foreign | Refusal::Unsupported(_) | Refusal::Invalid(_) => FailureClass::Refused,
+        },
         AccountError::Unavailable { .. } => FailureClass::Refused,
         _ => error.status().into(),
     }
@@ -184,7 +189,7 @@ fn storage(error: &StorageError) -> FailureClass {
 const fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
-        SshError::PrivateKey { .. } | SshError::Argument { .. } => FailureClass::Refused,
+        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }
@@ -206,7 +211,12 @@ fn docker(error: &DockerError) -> FailureClass {
         DockerError::Registry(source) => registry(source),
         DockerError::Ssh(source) => ssh(source),
         DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
-        DockerError::Conflict(_) | DockerError::DependencyCycle { .. } | DockerError::Exited { .. } | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
+        DockerError::Conflict(_)
+        | DockerError::Occupied { .. }
+        | DockerError::SharedUpload { .. }
+        | DockerError::Unretainable { .. }
+        | DockerError::Exited { .. }
+        | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
         DockerError::Encode(_) => FailureClass::Defect,
         _ => FailureClass::Unavailable,
     }
@@ -226,7 +236,7 @@ fn driver(error: &DriverError) -> FailureClass {
         DriverError::Machine(MachineError::Ssh(source)) => ssh(source),
         DriverError::Machine(MachineError::Timeout { .. }) => FailureClass::Retry,
         DriverError::Checkout(crate::ownership::CheckoutError::Daemon { .. } | crate::ownership::CheckoutError::Identity { .. } | crate::ownership::CheckoutError::Legacy { .. })
-        | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_))
+        | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. })
         | DriverError::Plan(_)
         | DriverError::Postgres(PostgresError::Hazards { .. } | PostgresError::Refused { .. } | PostgresError::Restore(_))
         | DriverError::Record(_)

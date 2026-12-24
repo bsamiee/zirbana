@@ -11,15 +11,14 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Serialize;
 use serde_with::serde_as;
-use zirbana::machine::{ExistingPolicy, Server};
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
-use zirbana_compute::offers::Offer;
+use zirbana::reference::Origin;
 use zirbana_costs::charges::Statement;
 
 use super::Failure;
 use crate::DeploymentError;
-use crate::accounts::{AccountError, Accounts, BillingScope};
+use crate::accounts::{AccountError, Accounts, BillingScope, Offering};
 use crate::host::Host;
 use crate::inventory::access_inputs;
 use crate::plan::Target;
@@ -41,7 +40,7 @@ pub struct Quote<'document> {
     pub machines: Vec<&'document Name>,
     pub account: Option<&'document VariableName>,
     #[serde_as(serialize_as = "Outcome")]
-    pub evidence: Result<Option<Offer>, AccountError>,
+    pub evidence: Result<Option<Offering>, AccountError>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,7 +74,7 @@ impl fmt::Display for Report<'_> {
             write!(out, "  {} · ", quote.machines.iter().format(", "))?;
             match &quote.evidence {
                 Ok(Some(offering)) => {
-                    write!(out, "{}", offering.provider)?;
+                    write!(out, "{}", offering.offer.provider)?;
                     quote.account.iter().try_for_each(|account| write!(out, " ({account})"))?;
                     writeln!(out, " · {offering}")
                 }
@@ -116,11 +115,11 @@ fn write_statement(out: &mut fmt::Formatter<'_>, statement: &Statement) -> fmt::
         [subscription.name.as_deref(), subscription.status.as_deref()].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
         [("total", subscription.total_price), ("renewal", subscription.renewal_price)].into_iter().filter_map(|(kind, amount)| Some((kind, amount?))).try_for_each(|(kind, amount)| {
             write!(out, " · {kind} {amount}")?;
-            subscription.currency.iter().try_for_each(|currency| write!(out, " {currency}"))
+            subscription.currency_code.iter().try_for_each(|currency| write!(out, " {currency}"))
         })?;
-        subscription.next_charge.iter().try_for_each(|at| write!(out, " · next charge {at}"))?;
-        subscription.ends.iter().try_for_each(|at| write!(out, " · ends {at}"))?;
-        subscription.renews.iter().try_for_each(|renews| write!(out, " · {}", if *renews { "auto-renew" } else { "no auto-renew" }))?;
+        subscription.next_billing_at.iter().try_for_each(|at| write!(out, " · next charge {at}"))?;
+        subscription.expires_at.iter().try_for_each(|at| write!(out, " · ends {at}"))?;
+        subscription.is_auto_renewed.iter().try_for_each(|renews| write!(out, " · {}", if *renews { "auto-renew" } else { "no auto-renew" }))?;
         writeln!(out)
     })?;
     statement.charges.iter().try_for_each(|charge| {
@@ -133,6 +132,7 @@ fn write_statement(out: &mut fmt::Formatter<'_>, statement: &Statement) -> fmt::
             charge.resource_group.as_deref(),
             charge.sub_account_id.as_deref(),
             charge.description.as_deref(),
+            charge.owner.as_ref().map(ToString::to_string).as_deref(),
             charge.estimated.then_some("estimated"),
         ]
         .into_iter()
@@ -148,19 +148,12 @@ pub async fn read<'document>(document: &'document Document, target: &Target, hos
     billed.as_ref().filter(|dates| dates.is_empty()).map_or(Ok(()), |_| Err(io::Error::new(io::ErrorKind::InvalidInput, "The first billing date must precede the exclusive end date")))?;
     let (held, native) = access_inputs(document, environment, host).await;
     let accounts = Accounts::new(&held.names, native);
-    let mut existing_machines = Vec::new();
-    let mut catalog = BTreeMap::<_, Vec<_>>::new();
-    environment.machines.iter().for_each(|machine| match &machine.server {
-        Some(Server::Existing { policy: ExistingPolicy::Observe | ExistingPolicy::Adopt, .. }) => existing_machines.push(machine.id.name()),
-        Some(Server::Existing { policy: ExistingPolicy::Resize, .. }) => {
-            existing_machines.push(machine.id.name());
-            catalog.entry(&machine.capacity).or_default().push(machine.id.name());
-        }
-        _ => catalog.entry(&machine.capacity).or_default().push(machine.id.name()),
-    });
+    let existing_machines = environment.machines.iter().filter(|machine| machine.origin.id().is_some()).map(|machine| machine.id.name()).collect();
+    let priced = environment.machines.iter().filter(|machine| !matches!(machine.origin, Origin::Existing(_)));
+    let catalog = zirbana::errors::grouped::<_, _, Vec<_>>(priced.map(|machine| (&machine.capacity, [machine.id.name()])));
     let at = Timestamp::now();
     let quotes = stream::iter(catalog)
-        .map(async |(capacity, machines)| Quote { machines, account: capacity.credential_scope(), evidence: accounts.offer(capacity, at).await })
+        .map(async |(capacity, machines)| Quote { machines, account: capacity.credential_scope(), evidence: accounts.offering(capacity, at).await })
         .buffered(parallel.get())
         .collect();
     let billing = OptionFuture::from(billed.map(async |dates| {
@@ -176,7 +169,7 @@ pub async fn read<'document>(document: &'document Document, target: &Target, hos
             .map(async |(scope, mut environment_machines)| {
                 environment_machines.sort_unstable();
                 environment_machines.dedup();
-                Account { scope, environment_machines, evidence: accounts.statement(scope, dates.clone()).await }
+                Account { scope, environment_machines, evidence: accounts.statement(scope, dates.clone(), at).await }
             })
             .buffered(parallel.get())
             .collect()

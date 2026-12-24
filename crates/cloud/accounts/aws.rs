@@ -3,22 +3,23 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
+use aws_config::meta::region::RegionProviderChain;
 use aws_config::provider_config::ProviderConfig;
 use aws_config::sts::AssumeRoleProvider;
 use aws_config::web_identity_token::{self, StaticConfiguration};
 use aws_credential_types::provider::error::CredentialsError;
 use aws_sdk_sts::config::{Credentials, Region};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
+use aws_smithy_async::future::pagination_stream::PaginationStream;
+use aws_smithy_types_convert::stream::PaginationStreamExt;
 use aws_types::SdkConfig;
-#[cfg(feature = "aws-regions")]
-use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream};
+use futures::{Stream, TryStreamExt};
 use reqwest::StatusCode;
 
 use crate::errors::ProviderError;
 use crate::provider::{Operation, Progress, Provider};
-#[cfg(feature = "aws-regions")]
-use crate::resource::{Discovery, Observation};
-use crate::resource::{Location, Scope};
+use crate::resource::Location;
+use crate::supplier::Scope;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -63,39 +64,6 @@ impl Account {
         let selected = |name: &&str| self.location.zone.as_deref() == Some(*name);
         names.into_iter().flatten().find(selected).or(names[0]).or(names[1]).map(str::to_owned)
     }
-
-    #[cfg(feature = "aws-regions")]
-    pub fn discover<'scope, T, Rows>(&'scope self, list: impl Fn(SdkConfig) -> Rows + Send + 'scope) -> Discovery<'scope, T>
-    where
-        T: Send + 'scope,
-        Rows: Stream<Item = Result<Observation<T>, ProviderError>> + Send + 'scope,
-    {
-        let regional = move |region: Result<String, ProviderError>| match region {
-            Ok(region) => {
-                let rows = list(self.at(&Location { region: Some(region.clone()), zone: None }));
-                rows.map(move |found| match found {
-                    Ok(found) => Ok(Observation { location: Location { region: Some(region.clone()), ..found.location }, ..found }),
-                    Err(error) => Err(ProviderError::unread(&region)(error)),
-                })
-                .boxed()
-            }
-            Err(error) => stream::iter([Err(error)]).boxed(),
-        };
-        let regions = self.regions().into_stream().map_ok(|regions| stream::iter(regions.into_iter().map(Ok))).try_flatten();
-        regions.flat_map_unordered(None, regional).boxed()
-    }
-
-    #[cfg(feature = "aws-regions")]
-    async fn regions(&self) -> Result<Vec<String>, ProviderError> {
-        match &self.location.region {
-            Some(region) => Ok(vec![region.clone()]),
-            None => {
-                let home = self.at(&Location { region: Some(home_region(self.config.region().map_or("", AsRef::as_ref)).to_owned()), zone: None });
-                let answer = aws_sdk_ec2::Client::new(&home).describe_regions().send().await.map_err(read_error("list the account's regions"))?;
-                Ok(answer.regions.into_iter().flatten().filter_map(|region| region.region_name).collect())
-            }
-        }
-    }
 }
 
 #[async_trait]
@@ -115,11 +83,7 @@ impl Scope for Account {
 
 pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkConfig {
     let region = region.map(|region| Region::new(region.to_owned()));
-    let loader = aws_config::defaults(BehaviorVersion::latest());
-    let loader = match &region {
-        Some(region) => loader.region(region.clone()),
-        None => loader,
-    };
+    let loader = aws_config::defaults(BehaviorVersion::latest()).region(RegionProviderChain::first_try(region.clone()).or_default_provider());
     match credential {
         Credential::Key { id, secret, session_token } => loader.credentials_provider(Credentials::new(id, secret, session_token.map(str::to_owned), None, "configured")),
         Credential::WebIdentity { role, token_file } => {
@@ -162,7 +126,12 @@ pub async fn account_id(config: &SdkConfig) -> Result<String, ProviderError> {
     caller.account.filter(|id| !id.is_empty()).ok_or_else(|| ProviderError::sdk(Provider::Aws, "identify the AWS account")("the caller identity omitted the account ID"))
 }
 
-// --- [FAILURES]
+// --- [ANSWERS]
+
+pub fn items<T, E>(pages: PaginationStream<Result<T, SdkError<E>>>, operation: &'static str) -> impl Stream<Item = Result<T, ProviderError>>
+where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
+    pages.into_stream_03x().map_err(read_error(operation))
+}
 
 pub fn read_error<E>(operation: &'static str) -> impl Fn(SdkError<E>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
@@ -173,7 +142,7 @@ where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
             Some("UnauthorizedOperation" | "AccessDenied" | "AccessDeniedException") => Some(StatusCode::FORBIDDEN),
             _ => source.raw_response().and_then(|response| StatusCode::from_u16(response.status().as_u16()).ok()),
         };
-        ProviderError::Sdk { provider: Provider::Aws, operation, status, after: None, code: code.map(str::to_owned), source: Box::new(source) }
+        ProviderError::Sdk { provider: Provider::Aws, operation, status, after: None, source: Box::new(source) }
     }
 }
 

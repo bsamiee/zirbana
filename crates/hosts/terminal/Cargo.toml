@@ -19,21 +19,21 @@ name = "terminal"
 path = "../../../tests/crates/hosts/terminal/main.rs"
 
 [features]
+serde = ["dep:serde"]
 program = ["dep:clap", "dep:sysexits", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
 
 [dependencies]
 clap = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["display"] }
+rlimit.workspace = true
 rustix = { workspace = true, features = ["param", "pty", "termios"] }
+serde = { workspace = true, optional = true }
 sysexits = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-sysctl.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

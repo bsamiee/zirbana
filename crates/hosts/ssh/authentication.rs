@@ -31,8 +31,8 @@ impl fmt::Debug for Auth {
 }
 
 impl Auth {
-    pub(crate) async fn login(&self, handle: &mut Handle<Handler>, user: &str, host: &str, state: &SessionState) -> Result<AuthResult, SshError> {
-        let protocol = |source| state.context(host, "authenticate", source);
+    pub(crate) async fn login(&self, handle: &mut Handle<Handler>, user: &str, state: &SessionState) -> Result<AuthResult, SshError> {
+        let protocol = |source| state.context("authenticate", source);
         let algorithm = match self {
             Self::Key(key) | Self::Certificate { key, .. } => key.algorithm(),
             Self::Agent { identity, .. } => identity.public_key().algorithm(),
@@ -42,7 +42,7 @@ impl Auth {
             Self::Key(key) => handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(key.clone(), hash)).await.map_err(protocol),
             Self::Certificate { key, certificate } => handle.authenticate_openssh_cert(user, PrivateKeyWithHashAlg::new(key.clone(), hash), certificate.as_ref().clone()).await.map_err(protocol),
             Self::Agent { socket, identity } => {
-                let failure = |source| SshError::Agent { host: host.to_owned(), user: user.to_owned(), source: Box::new(source) };
+                let failure = |source| SshError::Agent { host: state.host.to_string(), user: user.to_owned(), source: Box::new(source) };
                 let mut agent = match socket {
                     Some(path) => AgentClient::connect_uds(path).await,
                     None => AgentClient::connect_env().await,

@@ -76,7 +76,7 @@ async fn forward_guest(
         async |_| read().await,
         |found, _| found.is_some(),
         async |_, _| {
-            sysctl::reconcile(&host, &topology.owner(&network.name), &settings).await?;
+            sysctl::reconcile(&host, &topology.owner(network.id.name()), &settings).await?;
             Ok(submission(None, None))
         },
         async |_| Ok(Progress::Finished),
@@ -101,7 +101,7 @@ pub(super) async fn reconcile_interfaces(topology: &Topology<'_>, attachments: &
         for (subnet, member) in network.subnets.iter().flat_map(|subnet| subnet.machines.iter().map(move |member| (subnet, member))) {
             let Some(attachment) = attachments.get(member.name()).filter(|attachment| attachment.ip_forwarding == enabled) else { continue };
             let reconciled = Box::pin(forward_interface(topology, (network, subnet, member), Some(attachment), enabled, run)).await;
-            keep(&mut failures, &network.name, reconciled)?;
+            keep(&mut failures, network.id.name(), reconciled)?;
         }
     }
     settled(failures)
@@ -128,7 +128,7 @@ async fn forward_interface(
         return Ok(true);
     }
     let Some(vpc) = topology.open(network).await? else { return Ok(false) };
-    let (parent, gateway) = segment(&run.state(), &network.name, subnet.cidr)?;
+    let (parent, gateway) = segment(&run.state(), network.id.name(), subnet.cidr)?;
     attachment.is_none_or(|attachment| attachment.network == parent.id && attachment.subnet == gateway.id).ok_or_else(|| refuse(name, "the gateway subnet changed after provisioning"))?;
     let interfaces = vpc.subnet(&parent, subnet).routes(&gateway);
     let servers = run.state().contents.servers.clone();

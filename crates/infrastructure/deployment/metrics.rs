@@ -23,7 +23,7 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
-use zirbana_machine::facts;
+use zirbana_machine::{Machine, facts};
 use zirbana_telemetry::Batch;
 use zirbana_telemetry::signals::resource_metrics;
 
@@ -78,8 +78,10 @@ impl Collection {
     #[must_use]
     pub fn has_failures(&self) -> bool {
         let machine = |sample: &MachineSample| sample.containers.as_ref().map_or(true, ContainerSamples::has_failures) || matches!(sample.host, Some(Err(_)));
-        self.machines.values().any(machine) || self.prometheus.iter().any(|sample| sample.outcome.is_err())
+        self.machines.values().any(machine) || self.prometheus.iter().any(|sample| sample.outcome.is_err() || !sample.refused.is_empty())
     }
+
+    pub(crate) fn subject(&self) -> String { format!("{}/{}", self.namespace, self.environment) }
 
     #[must_use]
     pub fn batch(&self) -> Batch {
@@ -138,9 +140,12 @@ impl fmt::Display for Collection {
                 Err(error) => writeln!(out, "host metrics failed: {}", Report::new(error)),
             })
         })?;
-        self.prometheus.iter().try_for_each(|EndpointSample { service, endpoint, outcome }| match outcome {
-            Ok(_) => writeln!(out, "Prometheus {service} at {endpoint}"),
-            Err(error) => writeln!(out, "Prometheus {service} at {endpoint} failed: {}", Report::new(error)),
+        self.prometheus.iter().try_for_each(|EndpointSample { service, endpoint, outcome, refused }| {
+            match outcome {
+                Ok(_) => writeln!(out, "Prometheus {service} at {endpoint}"),
+                Err(error) => writeln!(out, "Prometheus {service} at {endpoint} failed: {}", Report::new(error)),
+            }?;
+            refused.iter().try_for_each(|error| writeln!(out, "  {}", Report::new(error)))
         })
     }
 }
@@ -154,6 +159,13 @@ impl fmt::Display for HostSample {
         match &self.facts.memory.0 {
             Ok(memory) => write!(out, " · {} memory", bytesize::ByteSize(memory.total.get())),
             Err(error) => write!(out, " · memory unknown ({})", Report::new(error)),
+        }?;
+        match &self.facts.activity.filesystems.0 {
+            Ok(held) => {
+                let used = |filesystem: &&facts::FilesystemUsage| filesystem.used_bytes.saturating_mul(100) / filesystem.capacity_bytes.max(1);
+                held.iter().max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
+            }
+            Err(error) => write!(out, " · filesystems unknown ({})", Report::new(error)),
         }
     }
 }
@@ -172,12 +184,12 @@ impl Sampling {
 
     async fn within<T, E>(&self, operation: &'static str, work: impl Future<Output = Result<T, E>>) -> Result<T, DeploymentError>
     where DeploymentError: From<E> {
-        Ok(timeout_at(self.deadline(), work).await.map_err(|source| CollectionError::Deadline { operation, source })??)
+        Ok(timeout_at(self.deadline(), work).await.map_err(|source| CollectionError { operation, source })??)
     }
 
     async fn slot(&self) -> Result<SemaphorePermit<'_>, DeploymentError> {
         let waiting = OptionFuture::from(self.until.map(|until| timeout_at(until, self.slots.acquire()))).await.transpose();
-        let waited = waiting.map_err(|source| CollectionError::Deadline { operation: "acquire a container sampling slot", source })?;
+        let waited = waiting.map_err(|source| CollectionError { operation: "acquire a container sampling slot", source })?;
         let slot = match waited {
             Some(slot) => slot,
             None => self.slots.acquire().await,
@@ -187,17 +199,10 @@ impl Sampling {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum CollectionError {
-    #[error("metrics deadline elapsed while attempting to {operation}")]
-    Deadline {
-        operation: &'static str,
-        #[source]
-        source: Elapsed,
-    },
-    #[error(transparent)]
-    Export(#[from] zirbana_telemetry::export::DeliveryError),
-    #[error("OTLP receiver rejected {points} measurements: {message}")]
-    Rejected { points: u64, message: String },
+#[error("metrics deadline elapsed while attempting to {operation}")]
+pub struct CollectionError {
+    operation: &'static str,
+    source: Elapsed,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -222,14 +227,15 @@ pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: 
 
 async fn local_machine(document: &Document, host: &Host, sampling: &Sampling) -> Result<MachineSample, DeploymentError> {
     let project = crate::ownership::checkout(&document.backend, &host.root);
-    let (docker, stored) = tokio::join!(
+    let (docker, stored, observed) = tokio::join!(
         sampling.within("reach local Docker", crate::development::guest::connect(EngineHome::User(&host.home))),
         sampling.within("read local service placements", local_services(host, &project, &document.backend)),
+        facts::Host::observe(&Machine::Local),
     );
     let docker = docker?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
     let mut containers = ContainerSamples::observe(&docker, &project, stored.as_ref().ok(), sampling).await?;
     containers.failures.extend(stored.err().map(|error| SampleFailure { subject: "service placements".to_owned(), error }));
-    Ok(MachineSample { containers: Ok(containers), host: Some(Ok(facts::Host::local().into())) })
+    Ok(MachineSample { containers: Ok(containers), host: Some(observed.map_err(DeploymentError::from).map(HostSample::from)) })
 }
 
 async fn remote_machines(document: &Document, environment: &Environment, controller: &Host, sampling: &Sampling) -> BTreeMap<Name, MachineSample> {
@@ -242,7 +248,7 @@ async fn remote_machines(document: &Document, environment: &Environment, control
     };
     let access = Box::pin(sampling.within("read machine access inputs", access)).await.map_err(Arc::new);
     let project = crate::ownership::project(&document.backend, environment.id.name());
-    let connections = access.as_ref().map(|(names, accounts, state)| (Connections::new(&project, environment, accounts, names), state));
+    let connections = access.as_ref().map(|(names, accounts, state)| (Connections::new(&controller.home, &project, environment, accounts, names), state));
     let sampled = stream::iter(&environment.machines).map(async |machine| {
         let name = machine.id.name();
         let reached = async {

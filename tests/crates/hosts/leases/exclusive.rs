@@ -58,11 +58,11 @@ async fn fixture_pipeline_preserves_input_order_and_releases_each_binding_on_its
         let (mut client, held) = Client::attach(transport, NonZero::<usize>::MIN.saturating_add(4095)).await?;
         assert_eq!(held, label);
         let results = client
-            .acquire_all::<_, String>([
-                LeaseRequest { ttl_ms: Some(expiry), ..LeaseRequest::exclusive("slow") },
-                LeaseRequest::shared("unavailable"),
-                LeaseRequest::shared("fast"),
-                LeaseRequest::shared("retained"),
+            .acquire::<_, String>([
+                LeaseRequest { ttl_ms: Some(expiry), ..LeaseRequest::new("slow", Isolation::Exclusive) },
+                LeaseRequest::new("unavailable", Isolation::Shared),
+                LeaseRequest::new("fast", Isolation::Shared),
+                LeaseRequest::new("retained", Isolation::Shared),
             ])
             .await;
         let [Ok(slow), Err(LeaseError::Refused(unavailable)), Ok(fast), Ok(retained)] = results.as_slice() else {

@@ -6,21 +6,23 @@ Use the [definition model](../../crates/definition/project/README.md), [Docker p
 
 ## [01]-[DECLARATIONS]
 
-| [INDEX] | [APP_PROCESS_FIELD]      | [DEFAULT]              | [EFFECT]                                        |
-| :-----: | :----------------------- | :--------------------- | :---------------------------------------------- |
-|  [01]   | `entry`                  | Image or source entry  | Executable and arguments                        |
-|  [02]   | `port`                   | Source default or none | Listener exposed as `PORT`, if present          |
-|  [03]   | `keep.ready`             | Process starts         | HTTP, TCP or command readiness                  |
-|  [04]   | `keep.stop.signal`       | Image signal or `TERM` | First signal during shutdown                    |
-|  [05]   | `keep.stop.within`       | Ten seconds            | Time to exit before forced termination          |
-|  [06]   | `once`                   | `false`                | `true` runs at release, `seed` names a database |
-|  [07]   | `memory`, `cpus`, `gpus` | Unspecified            | Memory, processor and accelerator requests      |
+| [INDEX] | [APP_PROCESS_FIELD]      | [DEFAULT]              | [EFFECT]                                                       |
+| :-----: | :----------------------- | :--------------------- | :------------------------------------------------------------- |
+|  [01]   | `entry`                  | Image or source entry  | Executable and arguments                                       |
+|  [02]   | `port`                   | Source default or none | Listener exposed as `PORT`, if present                         |
+|  [03]   | `keep.ready`             | Image check or start   | HTTP, TCP or command readiness                                 |
+|  [04]   | `keep.stop.signal`       | Image signal or `TERM` | First signal during shutdown                                   |
+|  [05]   | `keep.stop.within`       | Ten seconds            | Time to exit before forced termination                         |
+|  [06]   | `run`                    | `continuous`           | `release` runs at release, `{ seed: 'db' }` for a new database |
+|  [07]   | `memory`, `cpus`, `gpus` | Unspecified            | Memory, processor and accelerator requests                     |
 
 Run a queue handler as an app process. Give it an entry and receiver access. A worker that serves no HTTP traffic needs no route. A daemon's `command` runs under the host supervisor with its own start and restart policies. Named environments reserve `outbox-relay` for PostgreSQL delivery. App code talks to the service a daemon exposes through its native protocol.
 
-Set the copies of a continuous process with `place(process, { replicas: 2 })` in TypeScript or `place(process, replicas=2)` in Python. A rule without `replicas` runs one copy on each eligible machine, and without a rule one copy runs.
+Set the copies of a continuous process with `place(process, { replicas: 2 })` in TypeScript or `place(process, replicas=2)` in Python. `replicas: 'each'` runs one copy on each eligible machine. One copy runs without `replicas`.
 
 Remaining work covers scheduled app tasks, process volume mounts and separate traffic drain budgets. Record output and exit status with the workload identity.
+
+Docker Engine repeats a command probe, or the image's own check, for as long as the container runs. A process with one copy on a machine is reached by its container name, which moves to the new container within milliseconds. Its predecessor keeps accepted connections for up to `keep.stop.within` before the stop signal.
 
 ## [02]-[COMPUTE]
 

@@ -39,7 +39,7 @@ Use strings for plain settings and `secret()` for runtime secrets. A build varia
 
 `zirbana generate` writes the app's resource readers. Import `getDb` to read one connection. Install `postgres` (`^4.3.0`) for `send` and generated PostgreSQL queries. With `postgres({ queries: './queries' })`, generation needs Docker. Import `queries` from the same module, give duplicate result columns distinct aliases, and call `await queries.db.search(sql, term)` on a Postgres.js client or transaction for `search.sql`.
 
-Import `send` and `work` from `zirbana/jobs`. Call `await send(transaction, getReceipts(), payload)` inside the transaction that records the change. Use `bigint` for integers outside the safe `number` range. On the receiving side, `await work(getReceipts(), handler, { signal })` drains when the caller aborts. Use the handler's own signal to stop work when a delivery expires.
+Import `send` and `work` from `zirbana/jobs`. Call `await send(transaction, getReceipts(), payload)` inside the transaction that records the change. Use `bigint` for integers outside the safe `number` range. On the receiving side, `await work(getReceipts(), handler, { signal, slots: 10 })` runs up to ten handlers at once and drains when the caller aborts. Use the handler's own signal to stop work when a delivery expires.
 
 - `send` takes a `key` that suppresses duplicates of an unfinished job, `headers` and a `delay` in PostgreSQL interval text (`'1 hour'`)
 - `work` takes a handler `timeout` (`'2m'`), `retry` limits and a worker `version`

@@ -16,7 +16,7 @@ use zirbana::app::process::Ready;
 use zirbana::resource::Request;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_leases::endpoint::Endpoint;
-use zirbana_leases::server::{Exclusive, Policy, Readiness};
+use zirbana_leases::server::{Exclusive, Policy, report_ready};
 use zirbana_leases::{Client, LeaseKey, LeaseRequest, Process};
 
 use crate::development::fixtures::{Lease, source_root};
@@ -70,16 +70,11 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
         };
         Failure::Deployment(DeploymentError::Session { exchange, source })
     });
-    let mut failed = outcome.failed_requests;
-    failed.sort_by(|(first, _), (second, _)| first.cmp(second));
-    let mut unreleased = outcome.unreleased;
-    unreleased.sort_by_key(|(handle, _, _)| *handle);
-    settled(result, failed.into_iter().map(|(_, failure)| failure).chain(unreleased.into_iter().map(|(_, _, failure)| failure)))
+    settled(result, outcome.unreleased.into_iter().map(|(_, _, failure)| failure))
 }
 
-pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), Failure> {
+pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), Failure> {
     let home = EngineHome::User(home);
-    let report = Readiness::new(report);
     let listening = async {
         let claim = endpoint(home, &engine.version).claim()?;
         let bound = processors()?;
@@ -91,11 +86,11 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let (listener, docker, identity, bound) = match listening.await {
         Ok(ready) => ready,
         Err(error) => {
-            report.failed(&error).unwrap_or_else(|source| tracing::warn!(error = %Report::new(source), "could not report the session startup failure"));
+            report_ready(&mut report, Err(&error)).unwrap_or_else(|source| tracing::warn!(error = %Report::new(source), "could not report the session startup failure"));
             return Err(error);
         }
     };
-    report.listening()?;
+    report_ready(report, Ok(()))?;
     let clean = async |key: &LeaseKey| {
         docker.remove_scope(removable(&identity, engine, Some(key.as_ref())), bound).await.map_err(DeploymentError::from).inspect(|()| tracing::info!(%key, "removed its objects"))
     };
@@ -106,10 +101,10 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     match guard {
         Ok(_guard) => {
             let reaped = docker.remove_scope(removable(&identity, engine, None), bound).await;
-            settled(stop, outcome.failed_cleanups.into_iter().map(|(_, error)| error).chain(reaped.err().map(DeploymentError::from)))
+            settled(stop, outcome.failed_cleanups.into_values().chain(reaped.err().map(DeploymentError::from)))
         }
         Err(source) if stop.is_ok() && outcome.failed_cleanups.is_empty() => Err(Failure::Endpoint(source)),
-        Err(source) => settled(stop, outcome.failed_cleanups.into_iter().map(|(_, error)| error).chain([DeploymentError::Session { exchange: Exchange::Hold, source }])),
+        Err(source) => settled(stop, outcome.failed_cleanups.into_values().chain([DeploymentError::Session { exchange: Exchange::Hold, source }])),
     }
 }
 

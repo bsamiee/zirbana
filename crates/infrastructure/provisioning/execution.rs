@@ -144,7 +144,7 @@ pub struct Run<'run, Address, E> {
     pub stop: CancellationToken,
     pub limits: BTreeMap<Option<String>, NonZero<usize>> = BTreeMap::new(),
     pub records: Records<'run, Address, E> = Records(None),
-    pub events: &'run (dyn Fn(&Address, Event<'_, Address, E>) + Send + Sync) = &|_, _| (),
+    pub events: Option<&'run (dyn Fn(&Address, Event<'_, Address, E>) + Send + Sync)> = None,
 }
 
 impl<Address, E> Debug for Run<'_, Address, E> {
@@ -235,7 +235,8 @@ impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Wor
             (Change { work: (), ..change }, work)
         };
         let (changes, works): (Vec<Change<Address>>, Vec<Work>) = self.0.into_iter().map(split).unzip();
-        let submitted = |address: &Address, object: Option<&str>| (run.events)(address, Event::Submitted { object });
+        let report = |address: &Address, event: Event<'_, Address, E>| run.events.map_or((), |events| events(address, event));
+        let submitted = |address: &Address, object: Option<&str>| report(address, Event::Submitted { object });
         let (ledger, describe) = run.records.0.unzip();
         let places = |scope| Semaphore::new(run.limits.get(scope).unwrap_or(&run.limit).get().min(Semaphore::MAX_PERMITS));
         let scheduler = Scheduler {
@@ -253,7 +254,7 @@ impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Wor
                 ControlFlow::Continue(prepared) => prepared,
                 ControlFlow::Break(applied) => return applied.ok_or(Either::Right(BTreeSet::new())),
             };
-            (run.events)(&change.address, Event::Started { request: step.request.id, resumed });
+            report(&change.address, Event::Started { request: step.request.id, resumed });
             let result = apply(&mut step, work).await;
             step.conclude(result, describe).await.map_err(Either::Left)
         };
@@ -264,7 +265,7 @@ impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Wor
                 Err(Either::Left(failure)) => Event::Failed(failure),
                 Err(Either::Right(needs)) => Event::Withheld { needs },
             };
-            (run.events)(&change.address, event);
+            report(&change.address, event);
             let (outputs, incomplete) = outcome.map_or_else(|incomplete| (None, Some(incomplete)), |outputs| (Some(outputs), None));
             scheduler.finished.get(&change.address)?.set(outputs).ok()?;
             Some(incomplete?.map_either(|failure| (change.address.clone(), failure), |needs| (change.address.clone(), needs)))

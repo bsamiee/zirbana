@@ -1,40 +1,49 @@
 use core::num::NonZero;
 
+use futures::TryStreamExt;
 use uuid::Uuid;
-use zirbana_accounts::Lookup;
-use zirbana_compute::machines::MachineIdentity;
+use zirbana_accounts::{Lookup, Recorded, Refusal};
+use zirbana_compute::disks::{Change, Placement, Request};
 
-use crate::cloud::{Cloud, GIBIBYTE, Outcome, finished};
+use crate::cloud::{Cloud, GIBIBYTE, Outcome, settled};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_disk_keeps_its_owner_through_growth_attachment_and_snapshots() -> Outcome<()> {
     let cloud = Cloud::start().await?;
-    let (disks, owner, maker) = (cloud.disks(), Uuid::new_v4(), Uuid::new_v4());
-    let status = async |operation: &_| disks.status(operation).await;
-    let machine = cloud.adopted(maker).await?;
-    let holder = MachineIdentity { id: &machine.id, immutable: &machine.id, owner: Some(maker) };
+    let (disks, snapshots, owner, request) = (cloud.disks(), cloud.snapshots(), Uuid::new_v4(), Uuid::new_v4());
+    let holder = cloud.adopted(Uuid::new_v4()).await?;
+    let machine = cloud.machines().require(&holder).await?;
 
-    finished(disks.create(GIBIBYTE, None, owner).await?.operation, status).await?;
-    let disk = disks.read(Lookup::Owner(owner)).await?.ok_or("the disk has no owner")?;
-    assert_eq!((disk.observed.bytes, disk.observed.attached.len()), (Some(GIBIBYTE.get()), 0));
-    let doubled = GIBIBYTE.saturating_mul(const { NonZero::new(2).unwrap() });
-    assert!(disks.grow(&disk.identity, doubled, Some(Uuid::new_v4()), Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "another owner grows nothing");
-    finished(disks.grow(&disk.identity, doubled, Some(owner), Uuid::new_v4()).await?.operation, status).await?;
+    let created = disks.create(Request { bytes: GIBIBYTE, kind: None, snapshot: None }, owner).await?;
+    let id = created.id.ok_or("the disk has no ID")?;
+    let unattached = settled(disks, &id, |disk| disk.ready).await?;
+    assert_eq!((unattached.observed.bytes, unattached.observed.attached.len(), unattached.is_owned_by(owner)), (Some(GIBIBYTE.get()), 0, true));
+    let held = Recorded { identity: unattached.identity.clone(), owner: Some(owner) };
+    let doubled = Change::Grow(GIBIBYTE.saturating_mul(const { NonZero::new(2).unwrap() }));
+    let stranger = Recorded { owner: Some(Uuid::new_v4()), ..held.clone() };
+    assert_eq!(disks.change(&stranger, &doubled, request).await.err().and_then(|error| error.refusal()), Some(Refusal::Foreign), "another owner grows nothing");
+    disks.change(&held, &doubled, request).await?;
+    settled(disks, &id, |disk| disk.observed.bytes == Some(2 * GIBIBYTE.get())).await?;
 
-    finished(disks.attach(&disk.identity, holder, Some("/dev/sdf"), Some(owner), Uuid::new_v4()).await?.operation, status).await?;
-    let attached = disks.read(Lookup::Id(&disk.identity.id)).await?.ok_or("the disk is gone")?;
-    assert_eq!((attached.observed.bytes, attached.observed.attached.first().map(|held| held.machine.as_str())), (Some(doubled.get()), Some(machine.id.as_str())));
-    assert!(disks.delete(&attached, Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "an attached disk stays");
+    let place = Placement { machine: &machine, interface: Some("/dev/sdf") };
+    disks.change(&held, &Change::Attach(place), request).await?;
+    let attached = settled(disks, &id, |disk| disk.ready && !disk.observed.attached.is_empty()).await?;
+    assert_eq!(attached.observed.attached.first().map(|attachment| attachment.machine.as_str()), Some(machine.identity.id.as_str()));
+    assert!(disks.remove(&held, request).await.is_err_and(|error| error.rejected()), "an attached disk stays");
 
     let copy = Uuid::new_v4();
-    finished(disks.create_snapshot(&disk.identity, Some(owner), copy).await?.operation, status).await?;
-    let snapshot = disks.read_snapshot(Some(&disk.identity), Lookup::Owner(copy)).await?.ok_or("the snapshot has no owner")?;
-    finished(disks.detach(&disk.identity, holder, Some("/dev/sdf"), Some(owner), Uuid::new_v4()).await?.operation, status).await?;
-    finished(disks.delete_snapshot(Some(&disk.identity), &snapshot, Uuid::new_v4()).await?.operation, status).await?;
-    let detached = disks.read(Lookup::Id(&disk.identity.id)).await?.ok_or("the disk is gone")?;
-    finished(disks.delete(&detached, Uuid::new_v4()).await?.operation, status).await?;
+    let taken = snapshots.create(&attached, copy).await?.id.ok_or("the snapshot has no ID")?;
+    let snapshot = settled(snapshots, &taken, |snapshot| snapshot.ready).await?;
+    assert_eq!((snapshot.observed.source.as_deref(), snapshot.is_owned_by(copy)), (Some(id.as_str()), true));
+    snapshots.remove(&Recorded { identity: snapshot.identity, owner: Some(copy) }, request).await?;
+    disks.change(&held, &Change::Detach(place), request).await?;
+    settled(disks, &id, |disk| disk.ready && disk.observed.attached.is_empty()).await?;
+
+    let listed = disks.discover().try_collect::<Vec<_>>().await?;
+    assert!(listed.iter().any(|found| found.identity == held.identity) && listed.iter().any(|found| found.owner.is_none()), "discovery shows owned and unmarked disks");
+    disks.remove(&held, request).await?;
     assert_eq!(disks.read(Lookup::Owner(owner)).await?, None);
     Ok(())
 }

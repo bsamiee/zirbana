@@ -172,7 +172,7 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
     assert_eq!(joined, label);
     let socket = EngineHome::User(home.path()).path(Location::Socket { version: &Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?.version });
     let mut holder = Client::new(UnixStream::connect(socket).await?);
-    timeout(DEADLINE, holder.hold(&label)).await??;
+    timeout(DEADLINE, holder.hold(&label, None)).await??;
     let (one, two) = tokio::join!(first.fixture(&request, "shared"), second.fixture(&request, "shared"));
     let (one, two) = (one?, two?);
     let (one_names, two_names) = (&one.values, &two.values);
@@ -302,7 +302,7 @@ await lines.next();
     let project = tempfile::tempdir()?;
     let mut command = match target {
         Target::Python => {
-            let app = json!({"id":"app:shop","source":{"python":{"folder":"./shop"}},"resources":{"db":{"postgres":{"extensions":["vector"]}}}});
+            let app = json!({"id":"app:shop","source":{"python":{"path":"./shop"}},"resources":{"db":{"postgres":{"extensions":["vector"]}}}});
             let reader = target.render(&serde_path_to_error::deserialize(app)?);
             fs_err::tokio::write(project.path().join("resources.py"), reader).await?;
             fs_err::tokio::write(project.path().join("fixture.py"), PYTHON).await?;

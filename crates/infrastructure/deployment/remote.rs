@@ -8,12 +8,14 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::sync::OnceCell;
-use zirbana::app::process::Once;
+use zirbana::app::process::Trigger;
 use zirbana::environment::Environment;
+use zirbana::hosting::Workload;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::reference::{Id, Kind, ProcessReference, Segment};
+use zirbana::route::Target;
 use zirbana_docker::{Daemon, Docker};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::Resources;
@@ -71,7 +73,7 @@ pub(crate) async fn access<'machine>(
     let storage = environment_store(document, host, held).await?;
     let state = storage.read(named.id.name()).await?;
     let project = crate::ownership::project(&document.backend, named.id.name());
-    let connections = Connections::new(&project, named, accounts, &held.names);
+    let connections = Connections::new(&host.home, &project, named, accounts, &held.names);
     let reached = stream::iter(machines)
         .map(async |machine| {
             let opened = server::observe(&connections, machine, &state).await;
@@ -162,7 +164,6 @@ async fn deploy(
         None => (BTreeMap::new(), BTreeMap::new()),
     };
     let Resources { instances, containers, daemons } = &placement.resources;
-    let applications = placement.applications(document);
     let mut targets = named.machines.iter().map(|machine| (machine.id.name(), machines::Target::default())).collect::<BTreeMap<_, _>>();
     for instance in instances {
         let Hosting::Machine { engine, on } = &instance.placed.hosting else { continue };
@@ -284,7 +285,7 @@ async fn deploy(
         .routes
         .iter()
         .filter_map(|route| match &route.route.target {
-            zirbana::route::Target::Container(id) => Some(id.clone()),
+            Target::Declared(address) if let [Segment::Container(name)] = address.segments() => Id::try_from(name.clone()).ok(),
             _ => None,
         })
         .collect::<BTreeSet<_>>();
@@ -316,7 +317,7 @@ async fn deploy(
                         Some((resolved, installed))
                     }
                 };
-                engine.1.recover_replacements(project, None).await?;
+                engine.1.recover_replacements(project).await?;
                 Ok::<_, DeploymentError>((entry, engine.1.observe_project(project, bound).await?))
             }
             .await;
@@ -364,13 +365,13 @@ async fn deploy(
         .map(async |(id, outcome, mut workers, destination, has_apps, archived, entry)| {
             let result = async {
                 if outcome.replaced {
-                    outcome.docker.recover_replacements(project, None).await?;
+                    outcome.docker.recover_replacements(project).await?;
                 }
                 if has_apps {
                     crate::application::ready_bridge(&outcome.docker, project).await?;
                 }
                 if let Some((resolved, installed)) = entry {
-                    workers.retain(&outcome.docker, record, bound, |instance| deployed.volumes.get(instance) == Some(id.name())).await?;
+                    workers.retain(&outcome.docker, record, bound).await?;
                     let mover = match installed.as_deref() {
                         Some(version) => workers.daemon(id, record, version)?,
                         None => None,
@@ -440,9 +441,8 @@ async fn deploy(
         return Ok((release.identity, ready, failures));
     }
     let container_images = containers.iter().filter_map(|container| rollout.images.get(&container.image).map(|image| (&container.id, &image.digest))).collect::<Vec<_>>();
-    let place = named.place.iter().filter(|rule| !matches!(rule.workload, zirbana::hosting::WorkloadSelector::Process(_))).cloned().collect();
-    let infrastructure =
-        Environment { apps: None, place, routes: Vec::new(), settings: Vec::new(), telemetry: None, prometheus: Vec::new(), backup: None, backup_policy: None, window: None, ..named.clone() };
+    let place = named.place.iter().filter(|rule| !matches!(&rule.workload, Workload::Declared(address) if address.kind() == Kind::Process)).cloned().collect();
+    let infrastructure = Environment { apps: None, place, routes: Vec::new(), overrides: Vec::new(), telemetry: None, prometheus: Vec::new(), backup: None, ..named.clone() };
     let public = placement
         .routes
         .iter()
@@ -464,11 +464,11 @@ async fn deploy(
         .routes
         .iter()
         .filter_map(|route| match &route.route.target {
-            zirbana::route::Target::Process(process) => Some(process.clone()),
-            _ => None,
+            Target::Declared(address) => ProcessReference::try_from(address).ok(),
+            Target::Identity => None,
         })
         .collect();
-    for wave in &applications.waves {
+    for wave in &placement.dependencies.waves() {
         for machine in &named.machines {
             let id = &machine.id;
             let (Some(running), Some(outcome)) = (ready.get(id.name()), prepared.get_mut(id.name())) else { continue };
@@ -477,7 +477,7 @@ async fn deploy(
                 .iter()
                 .filter(|app| assigned.contains(app))
                 .filter_map(|app| {
-                    let failure = crate::application::missing_producer(app, applications.needs.get(app), &running.processes)?;
+                    let failure = crate::application::missing_producer(app, &placement.dependencies.producers(app), &running.processes)?;
                     outcome.blocked.insert(app.clone());
                     Some(failure)
                 })
@@ -506,7 +506,7 @@ async fn deploy(
                 for (machine, _, images, blocked) in &wave_hosts {
                     let assigned = placement
                         .runs_on(machine)
-                        .filter(|(run, _)| wave.contains(&run.process.app) && !run.once.is_task() && images.contains_key(&run.process.app) && !blocked.contains(&run.process.app));
+                        .filter(|(run, _)| wave.contains(&run.process.app) && !run.trigger.is_task() && images.contains_key(&run.process.app) && !blocked.contains(&run.process.app));
                     for (run, copies) in assigned {
                         for replica in (1..=copies.get()).filter_map(NonZero::new) {
                             journal.intend(&process_operation(&release, machine, &run.process, Some(replica)), today, Some((*machine).clone()))?;
@@ -800,7 +800,7 @@ async fn tasks(
     let placement = rollout.runs.iter().map(|run| (&run.process, &run.on)).collect::<BTreeMap<_, _>>();
     let mut blocked = BTreeSet::new();
     for app in rollout.document.apps.iter().filter(|app| wave.contains(&app.id)) {
-        for (name, process) in app.processes().filter(|(_, process)| process.once.is_task()) {
+        for (name, process) in app.processes().filter(|(_, process)| process.run.is_task()) {
             let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
             let Some((machine, _)) = placement.get(&reference).and_then(|assigned| assigned.iter().next()) else { continue };
             let id = machine.name();
@@ -810,9 +810,9 @@ async fn tasks(
             }
             let task = async {
                 let outcome = prepared.get(id).ok_or_else(|| DeploymentError::Unplaced { environment: id.clone() })?;
-                let operation = match &process.once {
-                    Once::Release => release.task(&claim.state(), OperationTarget::Task { app: app.id.clone(), process: reference.process.clone(), replica: None }),
-                    Once::Seed { database: key } => {
+                let operation = match &process.run {
+                    Trigger::Release => release.task(&claim.state(), OperationTarget::Task { app: app.id.clone(), process: reference.process.clone(), replica: None }),
+                    Trigger::Seed(key) => {
                         let target = targets.get(id).ok_or_else(|| DeploymentError::Unplaced { environment: id.clone() })?;
                         let (instance, native_name) = seeds::binding(app, &zirbana_placement::connection::Bindings::new(&target.instances), key)?
                             .ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("{reference} has no bound database request {key} on {machine}") })?;
@@ -824,7 +824,7 @@ async fn tasks(
                             None => return Ok(()),
                         }
                     }
-                    Once::Continuous => return Ok(()),
+                    Trigger::Continuous => return Ok(()),
                 };
                 let prepare = async {
                     let artifact = release.runnable.get(id).and_then(|images| images.get(&app.id)).ok_or_else(|| zirbana_docker::DockerError::Missing { subject: app.id.to_string() })?;
@@ -852,7 +852,7 @@ async fn tasks(
 
 async fn recover_machine(project: &zirbana_docker::Project, machine: &Name, docker: Docker) -> bool {
     let docker = docker.with_request_timeout(core::time::Duration::from(zirbana::app::process::Ready::within()));
-    let recovered = docker.recover_replacements(project, None).await;
+    let recovered = docker.recover_replacements(project).await;
     if let Err(errors) = &recovered {
         errors.iter().for_each(|error| tracing::error!(%machine, %error, "container recovery failed"));
     }

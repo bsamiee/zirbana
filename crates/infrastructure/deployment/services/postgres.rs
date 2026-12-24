@@ -12,9 +12,9 @@ use procfs_core::process::{LimitValue, Limits as ProcessLimits};
 use secrecy::SecretString;
 use strum::VariantArray;
 use zirbana::app::process::Ready;
-use zirbana::errors::{Site, Subject};
+use zirbana::errors::Site;
 use zirbana::names::Name;
-use zirbana::reference::{Kind, Owner};
+use zirbana::reference::{Address, Segment};
 use zirbana::resource::postgres::{Extension, InvalidSettings, Limits, Setting};
 use zirbana_docker::containers::files::Upload;
 use zirbana_placement::PlanError;
@@ -34,7 +34,6 @@ use super::containers::ServiceContainer;
 use super::{ContainerRequest, Service, ServiceShares, ServiceTarget, ShareRequest, raised};
 use crate::containers::write_file;
 use crate::record::{Instance, InstanceRecord};
-use crate::worker::QueueActivity;
 use crate::{DeploymentError, DriverError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -58,7 +57,7 @@ const SERVER_SETTINGS: [(&str, &str); MAINTENANCE_SETTINGS.len() + 1] = {
 
 #[derive(Debug)]
 pub(crate) struct DatabaseRequest<'request> {
-    pub(crate) owner: &'request Owner,
+    pub(crate) owner: &'request Address,
     pub(crate) native_name: &'request str,
     pub(crate) roles: RoleNames,
     pub(crate) extensions: BTreeMap<String, Option<String>>,
@@ -70,7 +69,7 @@ pub(crate) struct DatabaseRequest<'request> {
 }
 
 impl<'request> DatabaseRequest<'request> {
-    pub(crate) fn new((owner, native_name): (&'request Owner, &'request str), (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits, replicas: usize) -> Self {
+    pub(crate) fn new((owner, native_name): (&'request Address, &'request str), (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits, replicas: usize) -> Self {
         const NO_QUEUES: &QueueRequest = &QueueRequest { definitions: Vec::new(), relay_targets: 0, producers: BTreeMap::new() };
         let (extensions, settings) = (requested_extensions(extensions), written(settings));
         Self { owner, native_name, roles: role_names(native_name), extensions, settings, limits, replicas, schema: None, queues: NO_QUEUES }
@@ -104,7 +103,7 @@ impl Service for Postgres {
         shares: ServiceShares<'_>,
         before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
     ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
-        reconcile(target, &shares.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>(), shares.queue_activity, before).await
+        reconcile(target, &shares.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>(), shares.draining, before).await
     }
 }
 
@@ -155,8 +154,8 @@ pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desire
             DatabaseRefusal::SchemaManagement { database } => (database, "structure", "the database already took another folder".to_owned()),
             DatabaseRefusal::SchemaFile { database, path } => (database, "structure", format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())),
         };
-        let owner = desired.iter().find(|request| request.native_name == database).map(|request| Subject::Owner(request.owner.clone()));
-        Site::from(owner.unwrap_or_else(|| Subject::Named { kind: Kind::Instance, name: instance.clone() })).keys(&["postgres", field]).refuse(reason)
+        let owner = desired.iter().find(|request| request.native_name == database).map(|request| request.owner.clone());
+        Site::from(owner.unwrap_or_else(|| Segment::Instance(instance.clone()).into())).keys(&["postgres", field]).refuse(reason)
     });
     PlanError::Refused(refusals.collect())
 }
@@ -181,10 +180,10 @@ fn created<'change>(changes: impl IntoIterator<Item = &'change DatabaseChange>) 
 pub(crate) async fn reconcile(
     target: ServiceTarget<'_>,
     desired: &[DatabaseRequest<'_>],
-    activity: &BTreeMap<String, QueueActivity>,
+    draining: &BTreeSet<String>,
     before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
 ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
-    let (plan, work, mut refused) = match review(target, desired, activity).await {
+    let (plan, work, mut refused) = match review(target, desired, draining).await {
         Ok(reviewed) => reviewed,
         Err(failures) => return Ok((BTreeSet::new(), failures.into_iter().collect())),
     };
@@ -194,11 +193,7 @@ pub(crate) async fn reconcile(
     Ok((created, refused))
 }
 
-async fn review(
-    target: ServiceTarget<'_>,
-    desired: &[DatabaseRequest<'_>],
-    activity: &BTreeMap<String, QueueActivity>,
-) -> Result<(ServerPlan, BTreeMap<String, QueuePlan>, Vec<DriverError>), NEVec<DriverError>> {
+async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>], draining: &BTreeSet<String>) -> Result<(ServerPlan, BTreeMap<String, QueuePlan>, Vec<DriverError>), NEVec<DriverError>> {
     let ServiceTarget { stored, bound, .. } = target;
     let server = server(endpoints(stored).map_err(DriverError::from)?, bound);
     let (open_files, free_bytes) = tokio::join!(open_files(target), free_bytes(target));
@@ -214,10 +209,9 @@ async fn review(
         let recorded_relay = roles.additional.first().is_some_and(|relay| stored.instance.share_secret(relay, Generated::Password).is_some());
         (!wanted.is_empty() || recorded_relay && held.is_some_and(|state| state.is_marked)).then_some((database, roles, wanted, held.is_some()))
     });
-    let empty = &QueueActivity::default();
     let queueing = stream::iter(homes)
         .map(async |(database, roles, wanted, exists)| {
-            queues::plan(&server, roles, wanted, exists, activity.get(database).unwrap_or(empty)).await.map(|work| (database, roles, work)).map_err(|source| Box::new((database.clone(), source)))
+            queues::plan(&server, roles, wanted, exists, draining.contains(database.as_str())).await.map(|work| (database, roles, work)).map_err(|source| Box::new((database.clone(), source)))
         })
         .buffered(bound.get())
         .collect::<Vec<_>>();

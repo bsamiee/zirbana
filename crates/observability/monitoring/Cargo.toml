@@ -27,26 +27,30 @@ required-features = ["storage"]
 
 [features]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
-storage = ["dep:fs-err", "dep:sqlx"]
+storage = ["dep:serde_json", "dep:sqlx", "dep:zirbana-telemetry", "reqwest/json", "zirbana-telemetry/storage"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
 
 [dependencies]
-fs-err = { workspace = true, features = ["tokio"], optional = true }
 futures = { workspace = true, features = ["alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 reqwest = { workspace = true, features = ["gzip", "rustls"] }
+rustls-platform-verifier.workspace = true
 serde.workspace = true
-sqlx = { workspace = true, features = ["sqlite"], optional = true }
+serde_json = { workspace = true, optional = true }
+sqlx = { workspace = true, features = ["json"], optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["net", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 url.workspace = true
+x509-parser.workspace = true
 zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
+fs-err.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 

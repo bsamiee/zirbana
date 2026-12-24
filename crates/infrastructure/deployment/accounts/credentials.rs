@@ -8,7 +8,7 @@ use zirbana::hosting::HostedService;
 use zirbana::machine::Capacity;
 use zirbana::names::{Key, VariableName};
 use zirbana::network::{Mesh, Provider};
-use zirbana::provider::{DnsZone, ExistingBucket, incus};
+use zirbana::provider::{DnsZone, Store, incus};
 use zirbana::reference::{Id, Kind};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -20,8 +20,12 @@ impl CredentialSets {
     pub(super) fn iter(self) -> impl Iterator<Item = &'static [&'static str]> { self.0.iter().copied() }
 }
 
-pub const AWS: CredentialSets = CredentialSets(&[&["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]]);
+pub const AWS_ACCESS_KEY_ID: &str = "AWS_ACCESS_KEY_ID";
+pub const AWS_ROLE_ARN: &str = "AWS_ROLE_ARN";
+pub const AWS_SECRET_ACCESS_KEY: &str = "AWS_SECRET_ACCESS_KEY";
 pub const AWS_SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
+pub const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
+pub const AWS: CredentialSets = CredentialSets(&[&[AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY], &[AWS_ROLE_ARN, AWS_WEB_IDENTITY_TOKEN_FILE]]);
 
 pub const AZURE_AUTHORITY_HOST: &str = "AZURE_AUTHORITY_HOST";
 pub const AZURE_ACCESS_TOKEN: &str = "AZURE_ACCESS_TOKEN";
@@ -53,6 +57,8 @@ pub const INCUS: CredentialSets = CredentialSets(&[&["INCUS_CLIENT_IDENTITY"]]);
 pub const INCUS_SERVER_CA: &str = "INCUS_SERVER_CA";
 
 pub const NETBIRD: CredentialSets = CredentialSets(&[&["NETBIRD_TOKEN"]]);
+
+pub const POSTGRES: CredentialSets = CredentialSets(&[&["PGPASSWORD"]]);
 
 pub const S3: CredentialSets = CredentialSets(&[&["S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"]]);
 pub const S3_SESSION_TOKEN: &str = "S3_SESSION_TOKEN";
@@ -124,15 +130,18 @@ impl Secret {
     }
 }
 
-impl From<&ExistingBucket> for Secret {
-    fn from(bucket: &ExistingBucket) -> Self {
-        let sets = match bucket {
-            ExistingBucket::Aws(_) => AWS,
-            ExistingBucket::Backblaze(_) => BACKBLAZE,
-            ExistingBucket::Cloudflare(_) => R2,
-            ExistingBucket::Compatible(_) => S3,
+impl From<&Store> for Secret {
+    fn from(store: &Store) -> Self {
+        let sets = match store {
+            Store::Aws(_) => AWS,
+            Store::Azure(_) => AZURE,
+            Store::Backblaze(_) => BACKBLAZE,
+            Store::Cloudflare(_) => R2,
+            Store::Compatible(_) => S3,
+            Store::Google(_) => GOOGLE,
+            Store::Postgres(_) => POSTGRES,
         };
-        Self::credential(bucket.credential_scope(), sets)
+        Self::credential(store.credential_scope(), sets)
     }
 }
 
@@ -144,8 +153,8 @@ impl From<&HostedService> for Secret {
             HostedService::GoogleCloudSql(_) => GOOGLE,
             HostedService::DigitaloceanPostgres(_) => DIGITALOCEAN,
             HostedService::DigitaloceanSpaces(_) => SPACES,
-            HostedService::CloudflareR2 => R2,
-            HostedService::DopplerProject => DOPPLER,
+            HostedService::CloudflareR2 {} => R2,
+            HostedService::DopplerProject {} => DOPPLER,
         };
         Self::credential(offering.credential_scope(), sets)
     }

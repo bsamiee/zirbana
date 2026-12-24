@@ -1,21 +1,20 @@
 pub mod hosts;
-#[cfg(feature = "ssh")]
-mod ssh;
 pub(crate) mod transport;
 
 use core::net::IpAddr;
 use core::time::Duration;
 use std::io;
 
+use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{NetworkInspect, SystemInfo};
-use futures::future;
+use futures::{Stream, StreamExt, future, stream};
 use oci_spec::image::Platform;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::{sleep, timeout};
 
 pub use self::hosts::Host;
 use self::transport::Dialer;
 use crate::errors::DockerError;
-use crate::images::ImageStore;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -32,7 +31,6 @@ pub enum Gateway {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Daemon {
     pub platform: Platform,
-    pub store: ImageStore,
     pub gateway: Gateway,
     pub info: SystemInfo,
 }
@@ -45,12 +43,8 @@ pub struct Docker {
 
 impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
-        let dialer = Dialer {
-            host,
-            #[cfg(feature = "ssh")]
-            channels: ssh::Channels::default(),
-        };
-        Ok(Self { api: transport::connect(&dialer)?, dialer })
+        let dialer = Dialer::new(host);
+        Ok(Self { api: transport::connect(dialer.clone())?, dialer })
     }
 
     #[must_use]
@@ -59,16 +53,7 @@ impl Docker {
     #[must_use]
     pub const fn host(&self) -> &Host { &self.dialer.host }
 
-    #[cfg(feature = "ssh")]
-    pub(crate) fn allows_idle(&self) -> bool {
-        match self.host() {
-            Host::Socket(_) | Host::VirtualMachine(_) => true,
-            Host::Ssh(_) => self.dialer.channels.allows_idle(),
-        }
-    }
-
-    #[cfg(not(feature = "ssh"))]
-    pub(crate) const fn allows_idle(&self) -> bool { matches!(self.host(), Host::Socket(_) | Host::VirtualMachine(_)) }
+    pub(crate) fn allows_idle(&self) -> bool { self.dialer.allows_idle() }
 
     #[must_use]
     pub fn with_request_timeout(self, limit: Duration) -> Self {
@@ -91,7 +76,9 @@ impl Docker {
         let (platform, info, bridge) = future::join3(self.platform(), self.api.info(), bridge).await;
         let (platform, info) = (platform?, info?);
         let gateway = if matches!(info.operating_system.as_deref(), Some("Docker Desktop" | "OrbStack")) { Gateway::Native } else { bridge? };
-        Ok(Daemon { platform, store: ImageStore::from(&info), gateway, info })
+        let containerd = info.driver_status.iter().flatten().any(|pair| *pair == ["driver-type", "io.containerd.snapshotter.v1"]);
+        containerd.ok_or_else(|| DockerError::ImageStore { driver: info.driver.clone().unwrap_or_default() })?;
+        Ok(Daemon { platform, gateway, info })
     }
 
     pub(crate) async fn platform(&self) -> Result<Platform, DockerError> {
@@ -117,3 +104,18 @@ fn gateway(bridge: Option<NetworkInspect>) -> Result<Gateway, DockerError> {
 }
 
 pub(crate) fn joined<T>(task: Result<T, tokio::task::JoinError>) -> Result<T, DockerError> { task.map_err(|source| io::Error::from(source).into()) }
+
+pub(crate) async fn within<T, E: Into<DockerError>>(limit: Duration, subject: &str, work: impl Future<Output = Result<T, E>>) -> Result<T, DockerError> {
+    timeout(limit, work).await.map_err(|source| DockerError::TimedOut { subject: subject.to_owned(), source })?.map_err(E::into)
+}
+
+pub(crate) fn pauses(longest: Duration, changes: impl Stream) -> impl Stream<Item = ()> {
+    let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(longest).with_jitter().without_max_times().build().chain(core::iter::repeat(longest));
+    stream::unfold((delays, Box::pin(changes.fuse())), async |(mut waits, mut events)| {
+        tokio::select! {
+            Some(_) = events.next() => (),
+            () = sleep(waits.next()?) => (),
+        }
+        Some(((), (waits, events)))
+    })
+}

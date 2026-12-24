@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use zirbana::app::App;
-use zirbana::app::process::{Once, Process};
+use zirbana::app::process::{Process, Trigger};
 use zirbana::literal;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
@@ -206,7 +206,7 @@ pub(super) async fn run(
                 let operation = operation.clone();
                 let prepare = async {
                     let image = image(app).await?;
-                    let configuration = super::configuration::local(document, app, instances, &values, proxy)?;
+                    let configuration = super::configuration::local((document, project), app, instances, &values, proxy)?;
                     Ok((image, configuration))
                 };
                 Box::pin(task::run(target, app, (&name, process), prepare, (None, None), &operation, claim)).await
@@ -254,9 +254,9 @@ pub(crate) fn check_cluster(record: &Record, instance: &Name, native_name: &str,
 
 fn requests(document: &Document) -> impl Iterator<Item = (&App, Name, &Process, &Key)> {
     document.apps.iter().flat_map(|app| {
-        app.processes().filter_map(move |(name, process)| match &process.once {
-            Once::Seed { database } => Some((app, name.clone(), process, database)),
-            Once::Continuous | Once::Release => None,
+        app.processes().filter_map(move |(name, process)| match &process.run {
+            Trigger::Seed(database) => Some((app, name.clone(), process, database)),
+            Trigger::Continuous | Trigger::Release => None,
         })
     })
 }

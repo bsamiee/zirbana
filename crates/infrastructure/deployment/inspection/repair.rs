@@ -7,10 +7,11 @@ use jiff::Timestamp;
 use serde::Serialize;
 use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
-use zirbana::machine::{Machine, Server};
+use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Id, Kind, Origin};
+use zirbana_compute::machines::PowerState;
 use zirbana_docker::{Docker, Project};
 use zirbana_state::Holder;
 use zirbana_state::records::Revision;
@@ -157,13 +158,13 @@ pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment
                 let observed = server::repair(connections, target, claim, deadline).await?;
                 let connection = match observed.connection {
                     Ok(Some(connection)) => connection,
-                    _ if observed.instance.as_ref().is_some_and(zirbana_compute::machines::Machine::is_stopped) => return Ok(true),
+                    _ if observed.instance.as_ref().is_some_and(|instance| instance.observed.power == PowerState::Stopped) => return Ok(true),
                     Ok(None) => return Err(DeploymentError::Unsupported { target: name.clone(), reason: "awaiting native allocation evidence".to_owned() }),
                     Err(error) => return Err(error),
                 };
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
                 claim.require_current().await?;
-                let recovered = docker.recover_replacements(&project, None).await;
+                let recovered = docker.recover_replacements(&project).await;
                 engines.insert(name.clone(), docker);
                 recovered.map(|()| true).map_err(|failures| DeploymentError::Machines(nonempty_collections::nev![(name.clone(), failures.into())]))
             }
@@ -311,9 +312,9 @@ pub async fn adopt(run: &mut Run, document: &Document, host: &Host, environment:
     let deadline = run.readiness_deadline(document.timeout);
     locked(run, (document, named, host), owner, Scope::Access, async |claim, connections| {
         let name = machine.id.name();
-        let (ssh_host_key, changed) = match machine.server {
-            None => adopt_ssh(connections, machine, claim).await?,
-            Some(Server::Existing { .. }) => {
+        let (ssh_host_key, changed) = match (&machine.origin, &machine.capacity) {
+            (_, Capacity::Ssh(_)) => adopt_ssh(connections, machine, claim).await?,
+            (Origin::Existing(_) | Origin::Adopt(_), _) => {
                 let state = claim.state();
                 let recorded = state.contents.hosts.contains_key(name)
                     && state.contents.servers.get(name).and_then(|server| server.operation.as_ref()).and_then(|id| state.journal().get(id)).and_then(Operation::outcome)
@@ -321,7 +322,7 @@ pub async fn adopt(run: &mut Run, document: &Document, host: &Host, environment:
                 let host_key = server::adopt(connections, machine, Revision::new(Timestamp::now()), claim, deadline).await?;
                 (host_key, !recorded)
             }
-            Some(_) => return Err(DeploymentError::Unsupported { target: machine.id.name().clone(), reason: "adoption requires a declared existing machine".to_owned() }),
+            (Origin::Create, _) => return Err(DeploymentError::Unsupported { target: machine.id.name().clone(), reason: "adoption requires a machine declared with `adopt`".to_owned() }),
         };
         let allocation = claim.state().contents.servers.get(name).and_then(|server| server.id.clone());
         Ok(Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed })
@@ -345,7 +346,7 @@ async fn locked<T>(
         .await?;
     let claim = storage.open(named.id.name(), &owner).await?;
     let (accounts, project) = (Accounts::new(&held.names, native), project(&document.backend, named.id.name()));
-    let connections = Connections::new(&project, named, &accounts, &held.names);
+    let connections = Connections::new(&host.home, &project, named, &accounts, &held.names);
     let outcome = run.bounded(async || work(&claim, &connections).await).await;
     released(claim, outcome).await
 }

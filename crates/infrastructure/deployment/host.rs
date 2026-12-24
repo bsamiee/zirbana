@@ -16,11 +16,11 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Signal};
 use zirbana::project::Version;
-use zirbana::provider::ExistingBucket;
 use zirbana::quantities::Duration;
 use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_placement::resources::Os;
+use zirbana_registry::AuthConfig;
 use zirbana_state::Holder;
 
 use crate::accounts::credentials::Secret;
@@ -82,6 +82,8 @@ pub struct Host {
 }
 
 impl Host {
+    pub(crate) fn registries(&self, stated: Option<&SecretString>) -> AuthConfig { AuthConfig { document: stated.or(self.auth_config.as_ref()).cloned(), ..AuthConfig::user(&self.home) } }
+
     pub(crate) async fn register(&self, project: &Project) -> Result<Lock, DeploymentError> {
         let home = EngineHome::User(&self.home);
         let guard = Lock::acquire_async(home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await?;
@@ -198,7 +200,7 @@ impl Run {
     }
 
     pub(crate) async fn cancelled(&self) -> DeploymentError {
-        let cancel = stop(self.cancellation.as_ref(), None, self.budget()).await;
+        let cancel = stop(self.cancellation.as_ref(), None, None).await;
         DeploymentError::Ended { command: self.command, cancel }
     }
 
@@ -225,7 +227,7 @@ async fn stop(token: Option<&CancellationToken>, signals: Option<&mut Signals>, 
     }
 }
 
-pub(crate) async fn store(bucket: &ExistingBucket, held: &std::collections::BTreeMap<String, SecretString>) -> Result<AmazonS3, DeploymentError> {
+pub(crate) async fn store(bucket: &zirbana::provider::Store, held: &std::collections::BTreeMap<String, SecretString>) -> Result<AmazonS3, DeploymentError> {
     let secret = Secret::from(bucket);
     let credentials = secret
         .variables()

@@ -10,9 +10,8 @@ use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
-use zirbana_docker::containers::is_running;
-use zirbana_docker::projects::replacement::must_stop_before;
-use zirbana_docker::{Docker, DockerError};
+use zirbana_docker::Docker;
+use zirbana_docker::projects::replacement::Switch;
 use zirbana_state::StateFailure;
 use zirbana_state::records::{Fingerprint, Revision};
 
@@ -84,18 +83,9 @@ impl Rollback {
                 let restaged = stream::iter(&observed)
                     .map(async |(change, docker, _, current, retained)| {
                         let machine = change.slot.machine.name();
-                        match retained.as_ref() {
-                            None => Ok(None),
-                            Some(prior) => {
-                                let stopped = current.as_ref().filter(|current| must_stop_before(current, prior)).and_then(|held| held.id.as_deref());
-                                let started = !is_running(prior);
-                                docker
-                                    .switch_to_retained(&prepared.project, current.as_ref(), prior)
-                                    .await
-                                    .map(|()| (started || stopped.is_some()).then(|| prior.id.as_deref().map(|prior_id| (machine, *docker, prior_id, stopped))).flatten())
-                                    .map_err(|error| (machine.clone(), DeploymentError::from(error)))
-                            }
-                        }
+                        let Some(prior) = retained else { return Ok(None) };
+                        let switched = docker.switch_to_retained(&prepared.project, current.as_ref(), prior).await;
+                        switched.map(|switch| Some((machine, *docker, switch))).map_err(|error| (machine.clone(), DeploymentError::from(error)))
                     })
                     .buffered(prepared.bound.get())
                     .collect::<Vec<_>>()
@@ -217,14 +207,7 @@ pub async fn plan(run: &mut Run, document: &Document, environment: &Name, host: 
     run.bounded(async || prepare(document, environment, host, requested, None).await.map(|(plan, _)| plan)).await
 }
 
-async fn undo_restaged(restaged: &[(&Name, &Docker, &str, Option<&str>)], bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    gathered(restaged.iter().map(|&(machine, docker, prior, stopped)| (machine, (docker, prior, stopped))), bound, async |_, (docker, prior, stopped)| {
-        docker.stop(prior).await?;
-        if let Some(id) = stopped {
-            docker.api().start_container(id, None).await.map_err(DockerError::from)?;
-        }
-        Ok(())
-    })
-    .await
-    .map(drop)
+async fn undo_restaged(restaged: &[(&Name, &Docker, Switch)], bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let switched = restaged.iter().map(|(machine, docker, switch)| (*machine, (*docker, switch)));
+    gathered(switched, bound, async |_, (docker, switch)| Ok(docker.switch_back(switch).await?)).await.map(drop)
 }

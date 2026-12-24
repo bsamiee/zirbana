@@ -1,16 +1,26 @@
-mod errors;
-mod launchd;
-mod manager;
-pub mod plan;
-pub mod readiness;
-mod schedule;
-mod service;
-mod status;
-mod systemd;
-mod transaction;
+#![cfg_attr(feature = "manager", feature(default_field_values, iter_next_chunk))]
 
-pub use errors::{Field, ServiceError};
-pub use manager::{Control, Folders, InstalledService, Manager, ServiceManager};
-pub use schedule::{Schedule, ScheduleStatus, ScheduledService};
-pub use service::{Attempts, File, FileKind, Limits, Restart, Scope, Service, ServiceId, Signal, Start, Stop};
-pub use status::{ActiveState, Observation, ProcessState, ServiceStatus};
+pub mod supervision;
+
+cfg_select! {
+    feature = "manager" => {
+        mod errors;
+        mod launchd;
+        mod logs;
+        mod manager;
+        pub mod plan;
+        pub mod readiness;
+        mod schedule;
+        mod service;
+        mod status;
+        mod systemd;
+        mod transaction;
+
+        pub use errors::{Field, ServiceError};
+        pub use manager::{Control, Folders, InstalledService, Manager, ServiceManager};
+        pub use schedule::Schedule;
+        pub use service::{FileKind, Readiness, Service, ServiceId};
+        pub use status::{ActiveState, Observation, ProcessState, ServiceStatus};
+    }
+    _ => {}
+}

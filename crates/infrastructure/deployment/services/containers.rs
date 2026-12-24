@@ -9,15 +9,16 @@ use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::process::{Ready, Restart, Start, Stop, Supervision};
 use zirbana::container::{Container, Lifetime};
-use zirbana::errors::{InvalidValue, Refusal, Site, Subject, repeated};
+use zirbana::errors::{InvalidValue, Refusal, Site, repeated};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Id, Segment};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::Owner;
-use zirbana_docker::{ContainerSpec, Daemon, ImageReference, Project};
+use zirbana_docker::{ContainerSpec, Daemon, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
+use zirbana_registry::PinnedImage;
 
 use super::ServiceMode;
 use super::traefik::listeners;
@@ -54,7 +55,7 @@ pub(crate) struct ServiceContainer {
 #[derive(Debug)]
 pub(crate) struct ServiceInstance<'record> {
     pub(crate) name: Name,
-    pub(crate) image: ImageReference,
+    pub(crate) image: PinnedImage,
     pub(crate) category: ServiceKind,
     pub(crate) engine: ServiceEngine,
     pub(crate) containers: NEVec<ServiceContainer>,
@@ -118,7 +119,7 @@ pub(crate) fn specs(
         })
         .collect::<Vec<_>>();
     let units = services.iter().flat_map(|(name, _, _, units)| units.iter().map(move |unit| (name, unit))).collect::<Vec<_>>();
-    let service = |name: &Name| Site::from(Subject::Named { kind: Kind::Instance, name: name.clone() });
+    let service = |name: &Name| Site::from(Segment::Instance(name.clone()));
     let claims = iter::chain(declared.iter().map(|container| (container.id.name(), Site::from(&container.id))), units.iter().map(|(name, unit)| (&unit.alias, service(name))));
     let listening = units.iter().filter_map(|(_, unit)| match unit.exposure {
         Exposure::Proxied(port) | Exposure::Direct(port) => Some((port, service(&unit.alias))),
@@ -139,7 +140,7 @@ pub(crate) fn specs(
     let shared = project.network().name;
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|&(name, ..)| project.container_name(name)).unique().collect()));
     let published = fronts.into_iter().map(|(_, _, listen, _)| (listen, listen)).collect::<Vec<_>>();
-    let made = |(instance, engine, image): (&Name, ServiceEngine, &ImageReference), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
+    let made = |(instance, engine, image): (&Name, ServiceEngine, &PinnedImage), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
         let (lifetime, restart, owner) = lifetime.supervision(&project.container_name(instance));
         let ServiceContainer { name, mut command, env, variables, user, port, storage, ready, stop, mut uploads } = container;
         let (networks, bindings) = match exposure {

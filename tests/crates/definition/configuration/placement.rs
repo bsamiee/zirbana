@@ -27,7 +27,7 @@ fn project_tree(files: &[(&str, &str)]) -> Result<(TempDir, PathBuf), Failure> {
     Ok((temp, root))
 }
 
-fn source_tree(root: &Path) -> SourceTree<'_> { SourceTree::new(root).with_toolchain(Toolchain { compiler_root: Some(Path::new(ROOT)), ..Toolchain::default() }) }
+fn source_tree(root: &Path) -> SourceTree<'_> { SourceTree { root, toolchain: Toolchain { compiler_root: Some(Path::new(ROOT)), .. }, .. } }
 
 async fn rendered(root: &Path, app: &App) -> Result<(PathBuf, String), Failure> {
     let file = source_tree(root).locate(&app.source).await?.ok_or_else(|| Failure::Unplaced { project: root.to_owned() })?;
@@ -169,7 +169,7 @@ async fn python_places_resources_inside_the_backend_package(#[case] pyproject: &
         fs_err::create_dir_all(&dir)?;
         fs_err::write(dir.join("__init__.py"), "")
     })?;
-    let (path, source) = generated(&root, json!({"python": {"folder": API}})).await?;
+    let (path, source) = generated(&root, json!({"python": {"path": API}})).await?;
     let imports = Path::new(API).join(import_root);
     let expected = imports.join(package.replace('.', "/")).join("app_resources/__init__.py");
     assert_eq!(path, expected, "{pyproject}");
@@ -196,7 +196,7 @@ async fn python_places_resources_inside_the_backend_package(#[case] pyproject: &
 async fn python_project_refusals_name_the_file_and_wrong_value(#[case] pyproject: &str, #[case] words: &[&str]) -> Result<(), Failure> {
     let (_temp, root) = project_tree(&[("apps/api/pyproject.toml", pyproject)])?;
     let config = root.join(API).join("pyproject.toml");
-    let source: Source = serde_path_to_error::deserialize(json!({"python": {"folder": API}}))?;
+    let source: Source = serde_path_to_error::deserialize(json!({"python": {"path": API}}))?;
     assert_matches!(
         source_tree(&root).locate(&source).await,
         Err(ProjectError::Refused { project, reason }) if project == config && words.iter().all(|word| reason.contains(word)),
@@ -215,7 +215,7 @@ async fn csharp_namespaces_allow_an_app_to_reference_the_binding() -> Result<(),
     let (paths, bindings) = join_all(cases.map(async |(filename, configuration, ..)| {
         let (_temp, root) = project_tree(&[])?;
         write_csproj(&root.join(filename), "Exe", configuration)?;
-        generated(&root, json!({"dotnet": {"project": filename}})).await
+        generated(&root, json!({"dotnet": {"path": filename}})).await
     }))
     .await
     .into_iter()
@@ -240,7 +240,7 @@ async fn csharp_refuses_to_place_a_binding_when_msbuild_excludes_it(#[case] conf
     let project = root.join("Api.csproj");
     let target = root.join("zirbana/Zirbana.g.cs");
     write_csproj(&project, "Library", configuration)?;
-    let source: Source = serde_path_to_error::deserialize(json!({"dotnet": {"project": "Api.csproj"}}))?;
+    let source: Source = serde_path_to_error::deserialize(json!({"dotnet": {"path": "Api.csproj"}}))?;
     assert_matches!(
         source_tree(&root).locate(&source).await,
         Err(ProjectError::Refused { project: refused, reason })

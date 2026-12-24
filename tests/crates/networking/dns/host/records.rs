@@ -7,7 +7,7 @@ use std::{io, thread};
 use aws_types::SdkConfig;
 use uuid::Uuid;
 use zirbana_accounts::Progress;
-use zirbana_accounts::aws::{AccessKey, connect};
+use zirbana_accounts::aws::{Credential, connect};
 use zirbana_dns::DnsError;
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Zones, route53};
@@ -39,7 +39,7 @@ impl Cloud {
         });
         attempts.any(|ready| ready).ok_or("the cloud did not start")?;
         let address = docker(&["port", &cloud.0, "5000/tcp"])?;
-        let config = connect(Some(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("us-east-1")).await;
+        let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
         Ok((cloud, config.into_builder().endpoint_url(format!("http://{address}")).build()))
     }
 }

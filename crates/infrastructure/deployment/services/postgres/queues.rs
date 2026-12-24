@@ -19,7 +19,6 @@ use zirbana_postgres::{PostgresError, Server};
 
 use super::DatabaseRequest;
 use crate::DriverError;
-use crate::worker::QueueActivity;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -47,7 +46,7 @@ struct Observed {
 
 #[derive(Debug)]
 pub(super) enum QueuePlan {
-    Reconcile { roles: RoleNames, wanted: Vec<QueueDefinition>, activity: QueueActivity },
+    Reconcile { roles: RoleNames, wanted: Vec<QueueDefinition>, draining: bool },
     Change { changes: Vec<QueueChange>, retain_relay: bool },
 }
 
@@ -62,7 +61,6 @@ impl QueuePlan {
 
 #[derive(Debug)]
 pub(super) enum QueueChange {
-    RecordDestination { queue: String, app: String, database: RemoteDatabase },
     Retire { queue: String },
     Define { queue: QueueDefinition },
     GrantWorker { role: String },
@@ -76,11 +74,11 @@ impl QueueChange {
     pub(super) fn required_role(&self) -> Option<&str> {
         match self {
             Self::GrantWorker { role } | Self::GrantProducer { role } => Some(role),
-            Self::RecordDestination { .. } | Self::Retire { .. } | Self::Define { .. } | Self::RestrictWriter { .. } | Self::RevokeWriter { .. } | Self::RevokeProducer { .. } => None,
+            Self::Retire { .. } | Self::Define { .. } | Self::RestrictWriter { .. } | Self::RevokeWriter { .. } | Self::RevokeProducer { .. } => None,
         }
     }
 
-    const fn changes_queue(&self) -> bool { matches!(self, Self::RecordDestination { .. } | Self::Retire { .. } | Self::Define { .. }) }
+    const fn changes_queue(&self) -> bool { matches!(self, Self::Retire { .. } | Self::Define { .. }) }
 
     const fn restricts_writer(&self) -> bool { matches!(self, Self::RestrictWriter { .. } | Self::RevokeWriter { .. }) }
 }
@@ -166,16 +164,16 @@ const PRODUCER: SchemaGrant<'static> = grant(Privileges::PRODUCER);
 
 // --- [PLANNING]
 
-pub(super) async fn plan(server: &Server<'_>, roles: &RoleNames, wanted: &[QueueDefinition], exists: bool, activity: &QueueActivity) -> Result<QueuePlan, DriverError> {
+pub(super) async fn plan(server: &Server<'_>, roles: &RoleNames, wanted: &[QueueDefinition], exists: bool, draining: bool) -> Result<QueuePlan, DriverError> {
     let current = if exists { server.has_current_schema(&roles.writer, &DECLARED.schema_objects()).await } else { Ok(None) };
     match current {
         Ok(Some(true)) => {
             let (held, relay) = server.endpoints.with_session(&roles.writer, async |connection| Ok(observed(connection, server.owner, roles).await)).await??;
-            let retain_relay = relay.local || !relay.outbound.is_empty() || !relay.receivers.is_empty() || !held.queues.is_empty();
-            Ok(QueuePlan::Change { changes: changes(roles, wanted, &held, activity), retain_relay })
+            let retain_relay = relay.local || relay.queues.values().any(|queue| queue.retained || !queue.retired || queue.destination.is_none());
+            Ok(QueuePlan::Change { changes: changes(roles, wanted, &held, draining), retain_relay })
         }
         Ok(None) | Err(PostgresError::UnmanagedSchema { .. }) if wanted.is_empty() => Ok(QueuePlan::Change { changes: Vec::new(), retain_relay: false }),
-        Ok(Some(false) | None) => Ok(QueuePlan::Reconcile { roles: roles.clone(), wanted: wanted.to_vec(), activity: activity.clone() }),
+        Ok(Some(false) | None) => Ok(QueuePlan::Reconcile { roles: roles.clone(), wanted: wanted.to_vec(), draining }),
         Err(error) => Err(error.into()),
     }
 }
@@ -194,12 +192,11 @@ async fn observed(connection: &mut PgConnection, owner: &str, roles: &RoleNames)
     Ok((Observed { queues, workers, producers, grantees, writer_has_excess_privileges, worker_work }, relay))
 }
 
-fn changes(names: &RoleNames, wanted: &[QueueDefinition], held: &Observed, activity: &QueueActivity) -> Vec<QueueChange> {
-    let receives = activity.draining || wanted.iter().any(|queue| matches!(queue.location, QueueLocation::Local { .. })) || held.worker_work;
+fn changes(names: &RoleNames, wanted: &[QueueDefinition], held: &Observed, draining: bool) -> Vec<QueueChange> {
+    let receives = draining || wanted.iter().any(|queue| matches!(queue.location, QueueLocation::Local { .. })) || held.worker_work;
     let sends = wanted.iter().any(|queue| matches!(&queue.location, QueueLocation::Remote { senders, .. } if senders.contains(&names.writer)));
     let expected = producers(wanted).into_iter().chain(sends.then_some(names.writer.as_str())).collect::<BTreeSet<_>>();
     let own = names.iter().collect::<BTreeSet<_>>();
-    let destinations = activity.previous_destinations.iter().map(|(queue, (app, database))| QueueChange::RecordDestination { queue: queue.clone(), app: app.clone(), database: database.clone() });
     let retired = held.queues.iter().filter(|queue| !wanted.iter().any(|wanted| queue.name == wanted.name)).map(|queue| QueueChange::Retire { queue: queue.name.clone() });
     let defined = wanted.iter().filter(|queue| !held.queues.contains(queue)).map(|queue| QueueChange::Define { queue: queue.clone() });
     let worked = (receives && !held.workers.contains(&names.writer)).then(|| QueueChange::GrantWorker { role: names.writer.clone() });
@@ -213,7 +210,7 @@ fn changes(names: &RoleNames, wanted: &[QueueDefinition], held: &Observed, activ
         .filter(|role| !receives || *role != names.writer.as_str())
         .filter(|role| !held.producers.iter().any(|holder| holder.as_str() == *role))
         .map(|role| QueueChange::GrantProducer { role: role.to_owned() });
-    destinations.chain(retired).chain(defined).chain(worked).chain(restricted).chain(removed).chain(revoked).chain(granted).collect()
+    retired.chain(defined).chain(worked).chain(restricted).chain(removed).chain(revoked).chain(granted).collect()
 }
 
 // --- [EXECUTION]
@@ -231,11 +228,11 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, plan: &QueuePlan,
                     let mut transaction = connection.begin().await.map_err(PostgresError::from)?;
                     let refreshed;
                     let changes = match plan {
-                        QueuePlan::Reconcile { roles, wanted, activity } => {
+                        QueuePlan::Reconcile { roles, wanted, draining } => {
                             let Some(relay) = roles.additional.first().filter(|relay| ready(relay)) else { return Ok(()) };
                             Box::pin(reconcile_owned(&mut transaction, relay, &DECLARED.schema_objects())).await?;
                             let (held, _) = observed(&mut transaction, server.owner, roles).await?;
-                            refreshed = changes(roles, wanted, &held, activity);
+                            refreshed = changes(roles, wanted, &held, *draining);
                             &refreshed
                         }
                         QueuePlan::Change { changes, .. } => changes,
@@ -268,7 +265,6 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, plan: &QueuePlan,
 
 async fn apply_change(connection: &mut PgConnection, database_name: &str, schema: &Schema, change: &QueueChange) -> Result<(), JobsError> {
     match change {
-        QueueChange::RecordDestination { queue, app, database } => schema.record_destination(connection, queue, app, database).await,
         QueueChange::Retire { queue } => schema.retire(connection, queue).await.map(drop),
         QueueChange::Define { queue } => schema.define(connection, queue).await,
         QueueChange::GrantWorker { role } => Ok(WORKER.grant(connection, database_name, role).await?),

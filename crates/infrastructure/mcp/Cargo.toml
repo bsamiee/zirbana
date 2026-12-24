@@ -19,22 +19,19 @@ default = ["stdio"]
 stdio = ["rmcp/transport-io"]
 
 [dependencies]
+clap.workspace = true
 derive_more = { workspace = true, features = ["debug"] }
 fs-err = { workspace = true, features = ["tokio"] }
-futures = { workspace = true, features = ["std"] }
-itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 zirbana.workspace = true
 zirbana-deployment.workspace = true
-zirbana-leases.workspace = true
 zirbana-terminal.workspace = true
 
 [lints]

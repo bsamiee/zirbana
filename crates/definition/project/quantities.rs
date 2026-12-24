@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use core::str::FromStr;
 
-use bytesize::{ByteSize, Unit};
+use bytesize::ByteSize;
 use jiff::{SignedDuration, Span, SpanRelativeTo};
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
@@ -89,12 +89,8 @@ impl FromStr for Size {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let refused = || InvalidValue::new("a size above zero: a count of bytes, or a number and an SI or IEC unit", s);
-        let written = s.trim_matches([' ', '\t']);
-        let bytes = match written.parse::<ByteSize>().map_err(|_| refused())?.0 {
-            u64::MAX => unsaturated(written).ok_or_else(refused)?,
-            bytes => bytes,
-        };
-        NonZero::new(bytes).map(Self).ok_or_else(refused)
+        let ByteSize(bytes) = s.trim_matches([' ', '\t']).parse().map_err(|_| refused())?;
+        NonZero::new(bytes).filter(|bytes| *bytes < NonZero::<u64>::MAX).map(Self).ok_or_else(refused)
     }
 }
 
@@ -106,21 +102,4 @@ fn length(text: &str, expected: &'static str) -> Result<SignedDuration, InvalidV
         Ok(length) if length.is_positive() && length.subsec_nanos() % 1_000 == 0 => Ok(length),
         Ok(_) | Err(_) => Err(InvalidValue::new(expected, text)),
     }
-}
-
-fn unsaturated(text: &str) -> Option<u64> {
-    text.parse().ok().or_else(|| {
-        let end = text.bytes().position(|byte| !byte.is_ascii_digit() && byte != b'.').unwrap_or(text.len());
-        let (number, unit) = text.split_at(end);
-        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
-        let unit = unit.trim_start_matches([' ', '\t']);
-        let factor = match unit {
-            "" => Unit::Byte,
-            unit => unit.parse::<Unit>().ok()?,
-        }
-        .bytes();
-        let whole = if whole.is_empty() { 0 } else { whole.parse::<u64>().ok()? };
-        let fraction = fraction.bytes().rev().fold(0, |carry, digit| (u64::from(digit - b'0') * factor + carry) / 10);
-        whole.checked_mul(factor)?.checked_add(fraction)
-    })
 }

@@ -187,8 +187,8 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
         Some(_) => {
             let named = document.environment(environment);
             let managed = match named {
-                Some(named) => matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject)),
-                None => document.hosted.iter().any(|candidate| matches!(candidate, HostedService::DopplerProject)),
+                Some(named) => matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {})),
+                None => document.hosted.iter().any(|candidate| matches!(candidate, HostedService::DopplerProject {})),
             };
             let config = named.map_or(environment, Environment::secret_configuration);
             let root = std::env::var(ROOT_KEY).ok().filter(|value| !value.trim().is_empty());

@@ -1,25 +1,41 @@
 # --- [DECLARATIONS] ---------------------------------------------------------------------
 
 from collections.abc import MutableSequence
-from types import EllipsisType
+from typing import NotRequired, TypedDict, cast
 import zirbana
 import zirbana._values
 
-__all__ = ["instance", "machine"]
+__all__ = ["IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusMachine", "machine"]
 
-def machine(*, cpus: int | None | EllipsisType = ..., credential: str | None | EllipsisType = ..., endpoint: zirbana.IncusEndpoint, memory_bytes: int | None | EllipsisType = ..., project: str) -> zirbana.CapacityIncusMachine:
-    """Virtual machine capacity in an Incus project.
+type IncusEndpoint = IncusEndpointUnix | IncusEndpointHttps
 
-    Args:
-        memory_bytes: VM memory limit in bytes.
-    """
-    return zirbana._values.written({"incus.machine": {**({"cpus": cpus} if not (isinstance(cpus, EllipsisType)) else {}), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "endpoint": endpoint, **({"memoryBytes": memory_bytes} if not (isinstance(memory_bytes, EllipsisType)) else {}), "project": project}})
+class IncusEndpointUnix(TypedDict):
+    unix: str
 
-def instance(image: str, /, *, network: str | None | EllipsisType = ..., pool: str | None | EllipsisType = ..., private: bool | None | EllipsisType = ..., profiles: MutableSequence[str] | tuple[str, ...] | None = None, remote: zirbana.Endpoint | None | EllipsisType = ..., user: zirbana.UserName | None = None) -> zirbana.ServerIncusInstance:
-    """Provision a virtual machine from an Incus image.
+class IncusEndpointHttps(TypedDict):
+    https: str
+
+class IncusMachine(TypedDict):
+    """Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing."""
+
+    cpus: NotRequired[int]
+    credential: NotRequired[str]
+    endpoint: IncusEndpoint
+    image: NotRequired[str]
+    """The image fingerprint or alias."""
+    memoryBytes: NotRequired[int]
+    """VM memory limit in bytes."""
+    network: NotRequired[str]
+    pool: NotRequired[str]
+    profiles: NotRequired[MutableSequence[str] | tuple[str, ...]]
+    project: str
+    remote: NotRequired[str]
+
+def machine(*, cpus: int | None = None, credential: str | None = None, endpoint: IncusEndpoint, image: str | None = None, memory_bytes: int | None = None, network: str | None = None, pool: str | None = None, profiles: MutableSequence[str] | tuple[str, ...] | None = None, project: str, remote: str | None = None) -> zirbana.CapacityIncusMachine:
+    """Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing.
 
     Args:
         image: The image fingerprint or alias.
-        private: Use the guest's private address. Omit for the usual Incus private network.
+        memory_bytes: VM memory limit in bytes.
     """
-    return zirbana._values.written({"incus.instance": {"image": image, **({"network": network} if not (isinstance(network, EllipsisType)) else {}), **({"pool": pool} if not (isinstance(pool, EllipsisType)) else {}), **({"private": private} if not (isinstance(private, EllipsisType)) else {}), **({"profiles": profiles} if not (profiles is None) else {}), **({"remote": remote} if not (isinstance(remote, EllipsisType)) else {}), **({"user": user} if not (user is None) else {})}})
+    return cast(zirbana.CapacityIncusMachine, zirbana._values.build({"builder":"incus.machine","kind":"Capacity","tag":"incus.machine"}, {"cpus": cpus, "credential": credential, "endpoint": endpoint, "image": image, "memoryBytes": memory_bytes, "network": network, "pool": pool, "profiles": profiles, "project": project, "remote": remote}))

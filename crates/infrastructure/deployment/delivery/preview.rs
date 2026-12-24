@@ -231,8 +231,8 @@ fn scope(document: &mut Document, production: &Name, template: &Name, preview: P
     let original = document.environment(template).ok_or_else(|| DeploymentError::absent(document, template))?;
     let placement = zirbana_placement::placement::placed(document, original).map_err(|refusals| DeploymentError::Refused { environment: Some(template.clone()), refusals })?;
     let feasible = original.scheduling == Scheduling::Machine
-        && original.machines.iter().all(|machine| machine.uses_ssh() && machine.provisioning().is_none())
-        && original.machine_assets.0.is_empty()
+        && original.machines.iter().all(|machine| machine.uses_ssh() && !machine.capacity.launches())
+        && original.assets().next().is_none()
         && original.retire_machines.is_empty()
         && original.networks.is_empty()
         && original.backup.is_none()
@@ -281,7 +281,7 @@ async fn detach(run: &mut Run, document: &Document, environment: &Name, host: &H
     let result = run
         .bounded(async || {
             let accounts = Accounts::new(&held.names, native);
-            let connections = Connections::new(&project, preview, &accounts, &held.names);
+            let connections = Connections::new(&host.home, &project, preview, &accounts, &held.names);
             let connection = crate::remote::server::observe(&connections, machine, &claim.state()).await?.connected(machine.id.name())?;
             let docker = zirbana_docker::Docker::connect(zirbana_docker::Host::from(&connection))?;
             let within = deadline.saturating_duration_since(tokio::time::Instant::now());

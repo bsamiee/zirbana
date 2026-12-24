@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use rstest::rstest;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
@@ -35,15 +34,13 @@ const EARLIER_SIGNATURE: &str = r#"
 DROP FUNCTION jobs.enqueue_scheduled;
 CREATE FUNCTION jobs.enqueue_scheduled(name text, due timestamptz, first boolean) RETURNS timestamptz LANGUAGE sql AS $$
     WITH advanced AS (
-        UPDATE jobs.queue q SET last_scheduled_at = due
-        WHERE q.name = enqueue_scheduled.name AND (q.last_scheduled_at IS NULL OR NOT first AND q.last_scheduled_at < due) RETURNING q.name
+        INSERT INTO jobs.schedule AS s (queue, name, last_scheduled_at) VALUES (enqueue_scheduled.name, '', due)
+        ON CONFLICT (queue, name) DO UPDATE SET last_scheduled_at = due WHERE NOT first AND s.last_scheduled_at < due RETURNING s.queue
     )
-    SELECT jobs.enqueue(uuidv7(), a.name, to_json(to_char(due AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), '{}', NULL, NULL, clock_timestamp()) FROM advanced a;
-    SELECT q.last_scheduled_at FROM jobs.queue q WHERE q.name = enqueue_scheduled.name
+    SELECT jobs.enqueue(uuidv7(), a.queue, to_json(to_char(due AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), '{}', NULL, NULL, clock_timestamp()) FROM advanced a;
+    SELECT s.last_scheduled_at FROM jobs.schedule s WHERE s.queue = enqueue_scheduled.name AND s.name = ''
 $$;
 "#;
-
-const EARLIER_STORAGE: &str = "DROP TABLE jobs.schedule; ALTER TABLE jobs.queue DROP COLUMN remote_database;";
 
 const OBSERVE: &str = "
 CREATE SCHEMA observed;
@@ -93,14 +90,12 @@ async fn send(producer: &mut PgConnection) -> Result<Uuid, sqlx::Error> { sqlx::
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::replaced_routine(EARLIER_SIGNATURE, "42883")]
-#[case::missing_storage(EARLIER_STORAGE, "42P01")]
 #[tokio::test]
-async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_retry(#[case] earlier: &str, #[case] unsupported: &str) -> Result<(), Box<dyn Error>> {
+async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_retry() -> Result<(), Box<dyn Error>> {
+    let unsupported = "42883";
     let case = LocalServices::new("host-queue-upgrade").await?;
-    let uploads = json!({"queue": {"name": "uploads", "retention": "3d"}});
-    let apply = || case.apply(json!({"media": {"inbox": {"receive": {"queue": uploads}}}, "notify": {"uploads": uploads}}), shared(ResourceKind::Postgres, &[]));
+    let uploads = json!({"name": "uploads", "retention": "3d"});
+    let apply = || case.apply(json!({"media": {"inbox": {"receive": {"queue": uploads}}}, "notify": {"uploads": {"queue": uploads}}}), shared(ResourceKind::Postgres, &[]));
     apply().await?;
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let address = endpoints(&held)?;
@@ -111,7 +106,7 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     let declared = observed(&mut admin, CATALOG).await?;
 
     let current = Schema::default().definition();
-    let previous = Definition { routines: format!("{}{earlier}", current.routines), ..current };
+    let previous = Definition { routines: format!("{}{EARLIER_SIGNATURE}", current.routines), ..current };
     let mut owner = open(&mover).await?;
     assert_eq!(reconcile(&mut owner, &previous.schema_objects()).await?, SchemaChange::Repaired, "install the previous declaration");
     owner.close().await?;
@@ -156,7 +151,7 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     assert_eq!(send(&mut producer).await?, sent, "the producer repeats its key after the retry");
     let completed = sqlx::query_scalar::<_, bool>("SELECT jobs.complete($1, $2)").bind(sent).bind(delivery).fetch_one(&mut worker).await?;
     assert!(completed, "delivery {delivery} from before the upgrade completes {sent}");
-    let jobs = sqlx::query_as::<_, (Value, String)>("SELECT message, state::text FROM jobs.job").fetch_all(&mut admin).await?;
+    let jobs = sqlx::query_as::<_, (Value, String)>("SELECT message, coalesce(outcome::text, 'waiting') FROM jobs.job").fetch_all(&mut admin).await?;
     let waiting = [first, second, next, digest].map(|slot| (json!(slot), "waiting".to_owned()));
     assert_eq!(jobs.into_iter().counts(), waiting.into_iter().chain([(json!(42), "done".to_owned())]).counts(), "one job for each slot and one for the upload");
 

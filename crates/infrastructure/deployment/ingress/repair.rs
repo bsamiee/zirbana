@@ -1,5 +1,6 @@
 use jiff::Timestamp;
 use zirbana_docker::containers::is_running;
+use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Docker, Project};
 
 use super::gateway::{Gateway, observed, retained_proxy};
@@ -24,7 +25,7 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &Claim, op
             return Ok(false);
         }
         claim.require_current().await?;
-        Box::pin(docker.roll_back_handover(project, &gateway.name)).await?;
+        Box::pin(docker.settle(project, &gateway.name, Handover::RollBack)).await?;
         let reason = "ingress stopped before recording a configuration change".to_owned();
         claim.finish(operation, OperationOutcome::Rejected { reason }, Timestamp::now()).await?;
         return Ok(true);
@@ -42,7 +43,7 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &Claim, op
         };
         if retained_proxy(docker, project).await?.as_deref() == Some(&held.proxy) {
             claim.require_current().await?;
-            docker.complete_handover(project, &gateway.name).await?;
+            docker.settle(project, &gateway.name, Handover::Complete).await?;
         }
         finish(claim, operation, completion).await?;
         return Ok(true);
@@ -72,7 +73,7 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &Claim, op
     let Some(certificates) = held.active(&gateway, &routes).await? else { return Ok(false) };
     if held.retired.is_empty() {
         claim.require_current().await?;
-        docker.complete_handover(project, &gateway.name).await?;
+        docker.settle(project, &gateway.name, Handover::Complete).await?;
     }
     held.published(claim, operation, owner, certificates).await.map(|()| true)
 }

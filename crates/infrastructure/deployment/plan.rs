@@ -1,7 +1,6 @@
 mod saved;
 
 use core::iter;
-use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -16,7 +15,6 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 pub use saved::Executable;
 use schemars::JsonSchema;
-use secrecy::SecretString;
 use serde_with::DeserializeFromStr;
 use validated::Validated;
 use zirbana::app::process::{Restart, Start, Supervision};
@@ -24,29 +22,33 @@ use zirbana::app::source::Source;
 use zirbana::container::{Container, Lifetime};
 use zirbana::daemon::Scope;
 use zirbana::environment::Environment;
+use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::names::Name;
-use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana::project::{Declaration, Document};
+use zirbana::provider::{DnsZone, Store};
+use zirbana::reference::{Address, Kind, LOCAL, Origin, Segment};
 use zirbana_docker::containers::name_of;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::projects::Observation;
+use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Project};
 use zirbana_lima::Change;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::Hosting;
-use zirbana_registry::PinnedImage;
+use zirbana_registry::{Client, PinnedImage};
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
-use crate::application::image::{BuildInput, registry_client};
+use crate::application::image::BuildInput;
 use crate::containers::{declared, expiry};
 use crate::development::cleanup::{self, Installation};
 use crate::development::guest;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run, SYSTEM, processors};
-use crate::inventory::{inputs, inventory};
+use crate::ingress::ContainerScope;
+use crate::inventory::{Failure, inputs, inventory};
 use crate::machines::daemons::{find_programs, manager, refusals, resolve_programs, service, service_prefix};
 use crate::network::Topology;
 use crate::ownership::{checkout, home_identity, project};
@@ -54,7 +56,6 @@ use crate::record::Record;
 use crate::report::{Local, Plan};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
-use crate::services::ports::Operations;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::local_services;
 
@@ -170,7 +171,62 @@ pub(crate) fn environment<'document>(document: &'document Document, name: &Name)
     document.environment(name).ok_or_else(|| DeploymentError::absent(document, name))
 }
 
-pub(crate) fn local_resources(document: &Document) -> Result<Resources, DeploymentError> { resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None }) }
+pub(crate) fn local_resources(document: &Document) -> Result<Resources, DeploymentError> {
+    let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
+    let own = document.declarations(None).into_iter().filter(|declaration| declaration.at.subject == Subject::Local);
+    NEVec::try_from_vec(own.flat_map(|declaration| unavailable(&declaration)).collect()).map_or(Ok(()), |refusals| Err(refused(refusals)))?;
+    resolved(document, SYSTEM).map_err(refused)
+}
+
+fn unavailable(declaration: &Declaration<'_>) -> Vec<Refusal> {
+    let Declaration { address, at, origin, .. } = declaration;
+    let origin = match (address.kind(), origin) {
+        (Kind::Volume, _) => Some("this engine creates a volume for each service. A declared volume is unavailable"),
+        (_, Origin::Create) | (Kind::Machine | Kind::Zone, _) | (Kind::Disk | Kind::Snapshot | Kind::Address | Kind::Network | Kind::Subnet | Kind::Gateway, Origin::Adopt(_)) => None,
+        (Kind::Disk | Kind::Snapshot | Kind::Address | Kind::Network | Kind::Subnet | Kind::Gateway, Origin::Existing(_)) =>
+            Some("reading this object through `existing` is unavailable. `adopt` takes it over"),
+        (_, Origin::Existing(_) | Origin::Adopt(_)) => Some("using an existing object here is unavailable"),
+    };
+    let renamed = (!declaration.aliases().is_empty()).then_some("moving a recorded object to a new address through `aliases` is unavailable");
+    let protected = declaration.is_protected().then_some("protecting a recorded object through `protect` is unavailable");
+    [origin, renamed, protected].into_iter().flatten().map(|reason| at.clone().refuse(reason)).collect()
+}
+
+fn unavailable_options(document: &Document, named: &Environment) -> Vec<Refusal> {
+    let root = &Site::from(&named.id);
+    let zones = iter::chain(
+        named.zone.iter().map(|zone| (root.key("zone"), zone)),
+        named.routes.iter().enumerate().filter_map(|(index, route)| Some((root.key("routes").index(index).key("zone"), route.zone.as_ref()?))),
+    );
+    let zones = zones.filter_map(|(at, zone)| match (zone, zone.managed()?.0) {
+        (_, Origin::Create) | (DnsZone::Aws(_) | DnsZone::Google(_), Origin::Existing(_)) => None,
+        (DnsZone::Aws(_) | DnsZone::Google(_), Origin::Adopt(_)) => Some(at.refuse("managing a DNS zone through `adopt` is unavailable. `existing` reads it and manages the records of its routes")),
+        (_, Origin::Existing(_) | Origin::Adopt(_)) => Some(at.refuse("selecting a DNS zone by its native ID is unavailable at this provider. The engine finds the zone by its domain")),
+    });
+    let instances = named
+        .instances
+        .iter()
+        .enumerate()
+        .filter(|(_, instance)| instance.volume.is_some())
+        .map(|(index, _)| root.key("instances").index(index).key("volume").refuse("selecting a volume is unavailable"));
+    let overrides = named.overrides.iter().enumerate().flat_map(|(index, stated)| {
+        let at = root.key("overrides").index(index).key("resources");
+        stated.resources.keys().map(move |key| at.key(key).refuse("using an existing database or bucket is unavailable"))
+    });
+    let registry = document.registry(named).map(|repository| {
+        let at = if named.registry.is_some() { root.key("registry") } else { Site::from(Subject::Backend).key("registry") };
+        at.refuse(format!("publishing built images to `{repository}` is unavailable"))
+    });
+    let backup = named
+        .backup
+        .as_ref()
+        .filter(|backups| matches!(backups.store, Store::Google(_) | Store::Azure(_)))
+        .map(|backups| root.keys(&["backup", "store"]).refuse(format!("archiving databases to `{}` is unavailable", backups.store.name())));
+    let state = document.state.as_ref().filter(|store| matches!(store, Store::Google(_) | Store::Azure(_) | Store::Postgres(_)));
+    let state = state.map(|store| Site::from(Subject::Backend).key("state").refuse(format!("keeping state in `{}` is unavailable", store.name())));
+    let declared = document.declarations(Some(named)).into_iter().flat_map(|declaration| unavailable(&declaration));
+    declared.chain(zones).chain(instances).chain(overrides).chain(registry).chain(backup).chain(state).collect()
+}
 
 pub(crate) async fn local_workloads(document: &Document, host: &Host, bound: NonZero<usize>) -> Result<Resources, DeploymentError> {
     let resources = local_resources(document)?;
@@ -244,7 +300,7 @@ pub(crate) async fn local_daemons(
     let scopes = resources.daemons.iter().map(|daemon| daemon.scope).chain(scheduled).collect::<BTreeSet<_>>();
     let wanted = resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
     let (installed, proposed) = tokio::join!(cleanup::installations(&host.home, &host.engine, scopes), async {
-        let observation = services.observe(&prefix, &wanted, bound).await?;
+        let observation = services.observe(&prefix, &wanted).await?;
         services.plan(&prefix, &wanted, &observation)
     });
     let installed = installed.map_or_else(Validated::Fail, Validated::Good);
@@ -275,39 +331,37 @@ async fn observe<'project>(
         })
         .collect::<BTreeMap<_, _>>();
     let references = iter::chain(placement.resources.containers.iter().map(|container| &container.image), apps.values().copied());
-    let registry = registry_client(held.docker_auth_config.as_ref())?;
+    let registry = Client::new(host.registries(held.docker_auth_config.as_ref()))?;
     let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
         inventory(document, named, &placement, &accounts, bound, missing),
-        registry.inspect_all(references, bound),
+        registry.inspect_all(references),
         crate::remote::access(document, named, host, &held, &accounts, &named.machines, bound),
         SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );
-    inventory.failures.extend(schema_failures.into_iter().map(|error| std::error::Report::new(error).to_string()));
-    inventory.failures.extend(named.machines.iter().filter(|machine| !machine.uses_ssh()).map(|machine| format!("{} requires an existing server or an explicit provisioning request", machine.id)));
-    inventory.failures.extend(placement.resources.instances.iter().filter_map(crate::hosted::unsupported));
-    if named.scheduling == zirbana::environment::Scheduling::Cluster {
-        inventory.failures.push("K3s deployment is unavailable".into());
+    for error in schema_failures {
+        inventory.settle::<()>(&named.id, Err(error));
     }
+    let unstated = named.machines.iter().filter(|machine| !machine.uses_ssh());
+    let refusals = unstated
+        .map(|machine| Site::from(&machine.id).refuse("states neither the image a new server launches from nor the ID of an existing one"))
+        .chain(placement.resources.instances.iter().filter_map(crate::hosted::unsupported))
+        .chain(unavailable_options(document, named))
+        .chain((named.scheduling == zirbana::environment::Scheduling::Cluster).then(|| Site::from(&named.id).key("scheduling").refuse("K3s deployment is unavailable")));
+    inventory.failures.extend(refusals.map(Failure::Refused));
     let mut images = HashMap::with_capacity(discovered.len());
     for (reference, answer) in discovered.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()) {
-        match answer {
-            Ok(observed) => {
-                inventory.platforms.insert(reference.whole(), observed.linux_architectures());
-                images.insert(reference.clone(), observed.image);
-            }
-            Err(error) => inventory.failures.push(std::error::Report::new(error).to_string()),
+        if let Some(observed) = inventory.settle(&named.id, answer) {
+            inventory.platforms.insert(reference.whole(), observed.linux_architectures());
+            images.insert(reference.clone(), observed.image);
         }
     }
-    let (reached, state) = match reached {
-        Ok((connections, state)) => (connections, Some(state)),
-        Err(failure) => {
-            inventory.failures.push(format!("environment state: {}", std::error::Report::new(failure)));
-            (BTreeMap::new(), None)
-        }
-    };
+    let (reached, state) = inventory.settle(&named.id, reached).unzip();
+    let reached = reached.unwrap_or_default();
     if let Some(state) = &state {
-        let versions = placement.resources.instances.iter_mut().filter_map(|instance| crate::hosted::select_version(instance, &inventory.databases, state).err());
-        inventory.failures.extend(versions.map(|error| std::error::Report::new(error).to_string()));
+        for instance in &mut placement.resources.instances {
+            let selected = crate::hosted::select_version(instance, &inventory.databases, state);
+            inventory.settle(instance.address(), selected);
+        }
     }
     let project = project(&document.backend, named.id.name());
     let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
@@ -321,32 +375,12 @@ async fn observe<'project>(
         },
         topology.observe(state.as_ref(), named.public_ingress(&placement.routes), bound),
     );
-    inventory.connectivity = networks
-        .into_iter()
-        .filter_map(|(name, result)| match result {
-            Ok(network) => Some((name, network)),
-            Err(error) => {
-                inventory.failures.push(format!("network {name}: {}", std::error::Report::new(error)));
-                None
-            }
-        })
-        .collect();
-    inventory.assets = assets
-        .into_iter()
-        .filter_map(|(key, found)| match found {
-            Ok(resource) => Some((key, resource)),
-            Err(error) => {
-                inventory.failures.push(format!("{key}: {}", std::error::Report::new(error)));
-                None
-            }
-        })
-        .collect();
+    inventory.connectivity = networks.into_iter().filter_map(|(name, result)| inventory.settle(Address::from(Segment::Network(name.clone())), result).map(|network| (name, network))).collect();
+    inventory.assets = assets.into_iter().filter_map(|(key, found)| inventory.settle(key.clone(), found).map(|resource| (key, resource))).collect();
     let apps = apps.into_iter().map(|(id, image)| (id, image.whole())).collect();
     let assigned = inventory.assign(&placement, document, named, &apps, state.as_ref().map(|state| &state.contents.volumes), deadline).await;
     if let Some(accepted) = &assigned {
-        if let Err(error) = crate::ingress::preflight(named, accepted) {
-            inventory.failures.push(std::error::Report::new(error).to_string());
-        }
+        inventory.settle(&named.id, crate::ingress::preflight(named, accepted));
         if let Some(state) = &state {
             inventory.rollout(&project, accepted, &named.postgres, &machines, state, bound).await;
             let managed = accepted.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
@@ -356,38 +390,21 @@ async fn observe<'project>(
             let observed = stream::iter(managed)
                 .map(async |(instance, provider)| {
                     let change = crate::hosted::Change::observe(&document.backend, named.id.name(), instance, provider, &accounts, state).await;
-                    (instance.name(), change)
+                    (instance, change)
                 })
                 .buffered(bound.get())
                 .collect::<Vec<_>>()
                 .await;
-            for (name, change) in observed {
-                match change {
-                    Ok(change) => drop(inventory.managed.insert(name.clone(), change)),
-                    Err(error) => inventory.failures.push(std::error::Report::new(error).to_string()),
-                }
-            }
+            inventory.managed = observed.into_iter().filter_map(|(instance, change)| Some((instance.name().clone(), inventory.settle(instance.address(), change)?))).collect();
         }
     }
     if let Some(state) = &state {
         let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect();
-        match crate::retirement::resources::undeclared(state, named, &hosted, &accounts, &project).await {
-            Ok(undeclared) => inventory.undeclared = undeclared,
-            Err(error) => inventory.failures.push(std::error::Report::new(error).to_string()),
-        }
+        inventory.undeclared = inventory.settle(&named.id, crate::retirement::resources::undeclared(state, named, &hosted, &accounts, &project).await).unwrap_or_default();
     }
-    let basis = state.as_ref().and_then(|state| match state.basis() {
-        Ok(basis) => Some(basis),
-        Err(error) => {
-            inventory.failures.push(format!("environment state basis: {}", std::error::Report::new(error)));
-            None
-        }
-    });
+    let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     let input = match &assigned {
-        Some(accepted) if !inventory.partial() => crate::release::capture(document, host, &accepted.processes, bound).await.unwrap_or_else(|error| {
-            inventory.failures.push(std::error::Report::new(error).to_string());
-            None
-        }),
+        Some(accepted) if !inventory.partial() => inventory.settle(&named.id, crate::release::capture(document, host, &accepted.processes, bound).await).flatten(),
         _ => None,
     };
     let observed = images.values();
@@ -435,18 +452,13 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
                             services.credentials(local_services(host, &project, &document.backend).await?.place(placed)?, &observed)?
                         };
                         let missing = services.ports().any(|(name, port)| record.instances.get(name).is_none_or(|instance| !instance.ports.contains_key(&port)));
-                        let (images, plan) = if missing {
+                        effects.containers = Some(if missing {
                             effects.deferred_services = true;
                             observed.retain_others = true;
-                            let (images, plan) = container_plan(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), ServiceLifetime::Durable, (None, bound)).await?;
-                            (plan.images(&images)?, plan)
+                            container_plan(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), ServiceLifetime::Durable, (None, bound)).await?
                         } else {
-                            let Operations { images, plan, .. } =
-                                services.changes(&record, (host, &docker, &daemon), (&resources.containers, None, None), observed.clone(), ServiceLifetime::Durable, None).await?;
-                            (images, plan)
-                        };
-                        effects.acquisitions = images;
-                        effects.containers = Some(plan);
+                            services.changes(&record, (host, &docker, &daemon), (&resources.containers, None, None), observed.clone(), ServiceLifetime::Durable, None).await?.plan
+                        });
                         Some(observed)
                     }
                     None => {
@@ -457,7 +469,7 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
                         None
                     }
                 };
-                Ok(Plan::local(document, &resources, &effects, observed.as_ref()))
+                Ok(Plan::local(document, &resources, &effects, observed.as_ref())?)
             })
             .await
         }
@@ -472,13 +484,13 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
 
 pub(crate) async fn container_plan(
     project: &Project,
-    (containers, ingress): (&[Container<Supervision<Start, Restart, NonZero<u16>>>], Option<(IpAddr, &BTreeSet<Id<{ Kind::Container }>>)>),
+    (containers, ingress): (&[Container<Supervision<Start, Restart, NonZero<u16>>>], Option<ContainerScope<'_>>),
     parts: &[NEVec<ContainerSpec>],
     observed: &Observation,
     (host, docker, daemon): (&Host, &Docker, &Daemon),
     lifetime: ServiceLifetime<'_>,
     (resolved, bound): (Option<&HashMap<Reference, PinnedImage>>, NonZero<usize>),
-) -> Result<(Vec<PinnedImage>, zirbana_docker::projects::plan::Plan), DeploymentError> {
+) -> Result<zirbana_docker::projects::plan::Plan, DeploymentError> {
     let held = observed.containers.as_slice();
     let home = match docker.host() {
         zirbana_docker::Host::Ssh(_) => EngineHome::System,
@@ -501,21 +513,29 @@ pub(crate) async fn container_plan(
     let deadlines = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect::<BTreeMap<_, _>>();
     let has_expired = |container: &Container<Supervision<Start, Restart, NonZero<u16>>>| expired.get(&project.container_name(container.id.name())).is_some_and(|file| read.contains_key(file));
     let pending = containers.iter().filter(|container| !has_expired(container)).collect::<Vec<_>>();
-    let answers = OptionFuture::from(
-        (resolved.is_none() && !pending.is_empty()).then(|| resolve_images((docker, &daemon.platform), pending.iter().map(|container| &container.image), host.auth_config.as_ref(), bound)),
-    )
-    .await
-    .transpose()?;
+    let answers = OptionFuture::from((resolved.is_none() && !pending.is_empty()).then(|| resolve_images((docker, &daemon.platform), pending.iter().map(|container| &container.image), host, bound)))
+        .await
+        .transpose()?;
     let now = Timestamp::now();
-    let (wanted, acquired): (Vec<_>, Vec<_>) = pending
+    let handed = observed
+        .containers
+        .iter()
+        .filter(|container| ingress.is_some_and(|scope| scope.protects(container)))
+        .filter_map(|container| ContainerScope::declared(project, container))
+        .collect::<BTreeSet<_>>();
+    let wanted = pending
         .iter()
         .map(|container| {
             let image = resolved
                 .and_then(|images| images.get(&container.image))
                 .or_else(|| answers.as_ref()?.get(&container.image))
                 .ok_or_else(|| DockerError::Missing { subject: container.image.whole() })?;
-            let mut row = declared(project, container, daemon.gateway, &image.into(), now, (held, &deadlines))?;
-            if let Some((address, _)) = ingress.filter(|(_, routed)| routed.contains(&container.id))
+            let mut row = declared(project, container, daemon.gateway, image, now, (held, &deadlines))?;
+            let routed = ingress.filter(|scope| scope.routed.contains(&container.id));
+            if routed.is_some() || handed.contains(&container.id) {
+                row.retention = Retention::KeepRunning;
+            }
+            if let Some(address) = routed.and_then(|scope| scope.origin)
                 && let Some(port) = container.port
             {
                 let port = format!("{port}/tcp");
@@ -529,12 +549,10 @@ pub(crate) async fn container_plan(
             if let Some(owner) = lifetime.session().filter(|_| matches!(container.lifetime, Lifetime::Ephemeral)) {
                 row.project = row.project.owned_by(owner.clone());
             }
-            Ok::<_, DeploymentError>((row, image.clone()))
+            Ok::<_, DeploymentError>(row)
         })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .unzip();
-    Ok((acquired, zirbana_docker::projects::plan::Plan::new(project, &wanted, parts, observed)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(zirbana_docker::projects::plan::Plan::new(project, &wanted, parts, observed)?)
 }
 
 async fn read_deadlines(host: &zirbana_docker::Host, files: BTreeSet<&PathBuf>, bound: NonZero<usize>) -> Result<BTreeMap<PathBuf, Deadline>, DeploymentError> {
@@ -559,17 +577,16 @@ async fn read_deadlines(host: &zirbana_docker::Host, files: BTreeSet<&PathBuf>, 
 pub(crate) async fn resolve_images<'read>(
     (docker, platform): (&Docker, &Platform),
     references: impl IntoIterator<Item = &'read Reference>,
-    held: Option<&SecretString>,
+    host: &Host,
     bound: NonZero<usize>,
 ) -> Result<HashMap<&'read Reference, PinnedImage>, DeploymentError> {
-    let registry = registry_client(held)?;
+    let registry = Client::new(host.registries(None))?;
     let (mut images, missing): (HashMap<_, _>, Vec<_>) = stream::iter(references.into_iter().unique())
         .map(async |reference| {
             if reference.digest().is_some() {
-                let mut pinned = PinnedImage::parse(&reference.whole())?;
+                let pinned = PinnedImage::parse(&reference.whole())?;
                 if docker.image(&pinned.reference, Some(platform)).await?.is_some_and(|image| image.has_digest(&pinned.digest)) {
-                    pinned.credential = registry.credential(reference).ok().flatten();
-                    return Ok(Either::Left((reference, pinned)));
+                    return Ok(Either::Left((reference, pinned.with_credentials(registry.credentials()).await?)));
                 }
             }
             Ok::<_, DeploymentError>(Either::Right(reference))
@@ -580,7 +597,7 @@ pub(crate) async fn resolve_images<'read>(
         .into_iter()
         .partition_map(core::convert::identity);
     let (resolved, failures): (Vec<_>, Vec<_>) =
-        registry.inspect_all(missing, bound).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
+        registry.inspect_all(missing).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, result)| match result {
             Ok(found) => Either::Left((reference, found.image)),
             Err(error) => Either::Right(error),
         });
