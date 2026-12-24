@@ -15,6 +15,7 @@ use zirbana::hosting::HostedService;
 use zirbana::provider::Store;
 use zirbana_accounts::{Location, Provider, ProviderError, azure, google};
 use zirbana_backup::{Objects, S3};
+use zirbana_object_storage::buckets::backblaze::Buckets;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_state::{Postgres, StateFailure};
 
@@ -142,7 +143,7 @@ impl Accounts {
             }
             Store::Backblaze(_) => {
                 let [id, secret] = accounts.keys(BACKBLAZE, store)?;
-                let storage = ObjectStorage::backblaze(AccessKey { id, secret, session_token: None }).await?;
+                let storage = Buckets::open(AccessKey { id, secret, session_token: None }).await?.storage;
                 Opened { state: None, archives: Some(Arc::new(S3 { storage, bucket: name.to_owned() })) }
             }
             Store::Google(_) => {
