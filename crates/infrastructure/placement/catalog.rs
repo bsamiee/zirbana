@@ -8,7 +8,7 @@ use zirbana::hosting::{SelfHostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 
-use crate::postgres::{ENGINE_ROLE_SUFFIX, MAX_IDENTIFIER_LENGTH};
+use crate::postgres::longest_name;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -87,10 +87,10 @@ pub fn engines(selected: SelfHostedService) -> impl Iterator<Item = (ServiceKind
 }
 
 #[must_use]
-pub const fn interface(category: ServiceKind) -> Interface {
+pub fn interface(category: ServiceKind) -> Interface {
     let relational = Some((category.server(), ServiceEngine::Postgres));
     match category {
-        ServiceKind::RelationalDatabase => Interface { instance: relational, limit: Some(MAX_IDENTIFIER_LENGTH - ENGINE_ROLE_SUFFIX), .. },
+        ServiceKind::RelationalDatabase => Interface { instance: relational, limit: Some(longest_name()), .. },
         ServiceKind::ObjectStorage => Interface { instance: Some((category, ServiceEngine::Seaweedfs)), limit: Some(63), dot: '-', routing: Routing::Proxied },
         ServiceKind::Cache | ServiceKind::KeyValue => Interface { instance: Some((category, ServiceEngine::Valkey)), .. },
         ServiceKind::Queue | ServiceKind::Stream => Interface { instance: relational, .. },

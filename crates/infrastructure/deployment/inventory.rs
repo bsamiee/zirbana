@@ -233,7 +233,7 @@ impl fmt::Display for Inventory {
 
 // --- [READINGS] ------------------------------------------------------------------------
 
-async fn each<Subject, Found>(subjects: impl IntoIterator<Item = Subject>, bound: NonZero<usize>, read: impl AsyncFn(Subject) -> Found) -> Vec<Found> {
+pub(crate) async fn each<Subject, Found>(subjects: impl IntoIterator<Item = Subject>, bound: NonZero<usize>, read: impl AsyncFn(Subject) -> Found) -> Vec<Found> {
     stream::iter(subjects).map(|subject| read(subject)).buffered(bound.get()).collect().await
 }
 

@@ -3,7 +3,6 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
@@ -15,13 +14,13 @@ use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::postgres::installation;
-use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
+use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement, ShareKind};
 use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::databases::{Acquisition, DatabaseRefusal};
 use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::{Endpoints, PostgresError, Server, ServerSpec};
 
-use super::{Inventory, Reached};
+use super::{Inventory, Reached, each};
 use crate::containers::pinned;
 use crate::services::ServiceTarget;
 use crate::services::postgres::{DatabaseRequest, InstalledServer, invalid, passwords, recorded_roles};
@@ -179,40 +178,20 @@ impl Inventory {
         state: &Snapshot,
         bound: NonZero<usize>,
     ) {
+        let servers = placement.resources.instances.iter().filter(|instance| instance.placed.engine() == Some(ServiceEngine::Postgres)).filter_map(|instance| instance.placed.machine()).counts();
         let managed = placement.resources.instances.iter().filter_map(|instance| {
-            let Hosting::Machine { engine, on } = &instance.placed.hosting else { return None };
-            requirements(instance.category, *engine)?;
-            let host = self.machines.get(on.name())?.host.as_ref()?;
-            host.docker.is_ok().then_some((on, [(instance, *engine)]))
+            let (engine, on) = instance.placed.engine().zip(instance.placed.machine())?;
+            requirements(instance.category, engine)?;
+            let memory = (self.machines.get(on.name())?.host.as_ref()?.docker.as_ref().ok()?.memory_bytes, servers.get(on).copied().unwrap_or_default());
+            let (docker, _, observed) = machines.get(on.name())?.engine.as_ref()?;
+            Some((instance, engine, on, Machine { project, state, settings, docker, observed, memory, bound }))
         });
-        let grouped = zirbana::errors::grouped::<_, _, Vec<_>>(managed);
-        let results = stream::iter(grouped)
-            .map(async |(machine, instances)| {
-                let available = async {
-                    let reached = machines.get(machine.name()).and_then(|reached| reached.engine.as_ref());
-                    let (docker, _, observed) = reached.ok_or_else(|| DeploymentError::Unplaced { environment: machine.name().clone() })?;
-                    let memory = self.machines.get(machine.name()).and_then(|held| held.host.as_ref()?.docker.as_ref().ok()?.memory_bytes);
-                    let servers = instances.iter().filter(|(_, engine)| *engine == ServiceEngine::Postgres).count();
-                    let host = Machine { project, state, settings, docker, observed, memory: (memory, servers), bound };
-                    let results = stream::iter(instances).map(async |(instance, engine)| (instance, Box::pin(host.service(instance, engine)).await)).buffered(bound.get()).collect::<Vec<_>>().await;
-                    Ok::<_, DeploymentError>(results)
-                }
-                .await;
-                (machine, available)
-            })
-            .buffered(bound.get())
-            .collect::<Vec<_>>()
-            .await;
-        for (machine, services) in results {
-            let mut plans = BTreeMap::new();
-            for (instance, service) in self.settle(machine, services).into_iter().flatten() {
-                if let Some((service, failures)) = self.settle(instance.address(), service) {
-                    self.failures.extend(failures.into_iter().map(|error| error.at(instance.address())));
-                    plans.insert(instance.name().clone(), service);
-                }
-            }
-            if let Some(target) = self.machines.get_mut(machine.name()) {
-                target.services = plans;
+        let seen = each(managed, bound, async |(instance, engine, on, host)| (instance, on, Box::pin(host.service(instance, engine)).await)).await;
+        for (instance, on, service) in seen {
+            let Some((service, failures)) = self.settle(instance.address(), service) else { continue };
+            self.failures.extend(failures.into_iter().map(|error| error.at(instance.address())));
+            if let Some(machine) = self.machines.get_mut(on.name()) {
+                machine.services.insert(instance.name().clone(), service);
             }
         }
     }

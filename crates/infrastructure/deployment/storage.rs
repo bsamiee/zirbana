@@ -2,7 +2,6 @@ use core::num::NonZero;
 use std::borrow::Cow;
 
 use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zirbana::environment::Environment;
@@ -19,6 +18,7 @@ use zirbana_provisioning::supplier::Native;
 use crate::accounts::providers::Account;
 use crate::accounts::{Accounts, AssetDetails};
 use crate::changes::{joined, stated};
+use crate::inventory::each;
 use crate::machines::servers::located;
 use crate::suppliers::obtain;
 use crate::{DeploymentError, state};
@@ -316,7 +316,7 @@ pub(crate) async fn observe(
     state: &state::Snapshot,
     bound: NonZero<usize>,
 ) -> Vec<(reference::Address, Result<(Option<Observation<AssetDetails>>, Vec<reference::Address>), DeploymentError>)> {
-    let observed = stream::iter(environment.assets()).map(async |asset| {
+    each(environment.assets(), bound, async |asset| {
         let address = asset.address();
         let read = async {
             let work = AssetWork::open(&address, environment, accounts, state).await?;
@@ -326,8 +326,8 @@ pub(crate) async fn observe(
             Ok((found, stands.into_iter().chain(placed).collect()))
         };
         (address.clone(), read.await)
-    });
-    observed.buffered(bound.get()).collect().await
+    })
+    .await
 }
 
 fn interface(asset: Asset<'_>) -> Option<Cow<'_, str>> {

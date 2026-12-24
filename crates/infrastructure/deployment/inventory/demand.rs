@@ -111,54 +111,36 @@ fn shared(hosts: &BTreeMap<&Name, &ssh::Observation>) -> BTreeMap<Name, Vec<Stri
 
 impl Machine {
     fn limits(&self, declaration: &zirbana::machine::Machine) -> Limits {
-        let catalog = self.observed.as_ref().map(|offering| &offering.offer);
-        let actual = self.server.as_ref();
-        let domain = actual
-            .and_then(|instance| {
-                Some(FailureDomain { provider: provider(&declaration.capacity)?.to_string(), location: instance.location.zone.as_ref().or(instance.location.region.as_ref())?.clone() })
-            })
-            .or_else(|| {
-                let offering = catalog?;
-                let solely = offering.locations.iter().filter(|location| location.availability == Availability::Offered).exactly_one().ok()?;
-                Some(FailureDomain { provider: offering.provider.to_string(), location: solely.id.clone() })
-            });
-        let cost = catalog.and_then(|offering| {
-            let price = offering.prices.iter().filter_map(|price| Some(Price { currency: price.currency.clone(), per_second: price.unit_rate()? })).exactly_one().ok()?;
-            Some(price)
-        });
-        let resized = self.provision == Some(Provision::Resize);
-        let capacity = self.host.as_ref().filter(|_| !resized).map_or_else(
+        let (offered, server, is_resized) = (self.observed.as_ref().map(|offering| &offering.offer), self.server.as_ref(), self.provision == Some(Provision::Resize));
+        let located = server.and_then(|server| Some((provider(&declaration.capacity)?, server.location.zone.as_ref().or(server.location.region.as_ref())?)));
+        let located = located.or_else(|| Some((offered?.provider, &offered?.locations.iter().filter(|location| location.availability == Availability::Offered).exactly_one().ok()?.id)));
+        let cost = offered.and_then(|offer| offer.prices.iter().filter_map(|price| Some(Price { currency: price.currency.clone(), per_second: price.unit_rate()? })).exactly_one().ok());
+        let capacity = self.host.as_ref().filter(|_| !is_resized).map_or_else(
             || {
-                let hardware = actual.filter(|_| !resized).map(|server| &server.observed.hardware);
-                let needs_offering = matches!(self.provision, Some(Provision::Allocate | Provision::Resize)) || (self.provision.is_none() && actual.is_none());
+                let hardware = [server.filter(|_| !is_resized).map(|server| &server.observed.hardware), offered.map(|offer| &offer.hardware)];
+                let known = || hardware.into_iter().flatten();
+                let is_expected = !matches!(declaration.capacity, Capacity::Ssh(_)) && (self.provision.is_some() || server.is_some() || !declaration.uses_ssh() && offered.is_some());
+                let needs_offer = matches!(self.provision, Some(Provision::Allocate | Provision::Resize)) || self.provision.is_none() && server.is_none();
+                let disk = matches!(self.provision, Some(Provision::Allocate | Provision::Initialize)).then(|| if let Some(Storage::Included(bytes)) = offered?.storage { Some(bytes) } else { None });
                 Limits {
-                    available: !matches!(declaration.capacity, Capacity::Ssh(_))
-                        && (self.provision.is_some() || actual.is_some() || (!declaration.uses_ssh() && catalog.is_some()))
-                        && (!needs_offering || catalog.is_none_or(|offering| !offering.is_unavailable())),
-                    cpus: hardware.and_then(|bits| bits.vcpus).or_else(|| catalog?.hardware.vcpus),
-                    memory_bytes: hardware.and_then(|bits| bits.memory_bytes).or_else(|| catalog?.hardware.memory_bytes),
-                    gpus: self.provision.and_then(|_| hardware.and_then(|bits| bits.gpus).or_else(|| catalog?.hardware.gpus)),
-                    disk_bytes: self.provision.and_then(|provision| match (provision, catalog?.storage) {
-                        (Provision::Allocate | Provision::Initialize, Some(Storage::Included(bytes))) => Some(bytes),
-                        _ => None,
-                    }),
+                    available: is_expected && (!needs_offer || offered.is_none_or(|offer| !offer.is_unavailable())),
+                    cpus: known().find_map(|held| held.vcpus),
+                    memory_bytes: known().find_map(|held| held.memory_bytes),
+                    gpus: self.provision.and_then(|_| known().find_map(|held| held.gpus)),
+                    disk_bytes: disk.flatten(),
                     ..Limits::default()
                 }
             },
             ssh::Observation::limits,
         );
-        Limits { failure_domain: domain, cost, ..capacity }
+        Limits { failure_domain: located.map(|(provider, location)| FailureDomain { provider: provider.to_string(), location: location.clone() }), cost, ..capacity }
     }
 
     pub(crate) fn architectures(&self) -> &[Arch] {
-        let resized = self.provision == Some(Provision::Resize);
-        self.host
-            .as_ref()
-            .filter(|_| !resized)
-            .map(|host| core::slice::from_ref(&host.machine.architecture))
-            .or_else(|| self.server.as_ref().filter(|_| !resized).map(|instance| instance.observed.hardware.architectures.as_slice()).filter(|arches| !arches.is_empty()))
-            .or_else(|| self.observed.as_ref().map(|offering| offering.offer.hardware.architectures.as_slice()))
-            .unwrap_or_default()
+        let is_resized = self.provision == Some(Provision::Resize);
+        let host = self.host.as_ref().map(|host| core::slice::from_ref(&host.machine.architecture));
+        let server = self.server.as_ref().map(|server| server.observed.hardware.architectures.as_slice()).filter(|held| !held.is_empty());
+        host.or(server).filter(|_| !is_resized).or_else(|| self.observed.as_ref().map(|offering| offering.offer.hardware.architectures.as_slice())).unwrap_or_default()
     }
 }
 
@@ -195,35 +177,19 @@ impl Inventory {
                 Some((name.clone(), limits))
             })
             .collect::<BTreeMap<_, _>>();
-        let addresses = self
-            .machines
-            .iter()
-            .filter_map(|(name, machine)| {
-                let native = &machine.server.as_ref()?.observed.private;
-                (!native.is_empty()).then(|| (name.clone(), native.iter().copied().collect()))
-            })
-            .chain(observed.addresses)
-            .collect();
-        let pending_network = self
-            .machines
-            .iter()
-            .filter(|(_, machine)| machine.host.is_none() && matches!(machine.provision, Some(Provision::Allocate | Provision::Initialize)))
-            .map(|(name, _)| name.clone())
-            .collect();
+        let private = self.machines.iter().filter_map(|(name, machine)| Some((name.clone(), machine.server.as_ref()?.observed.private.iter().copied().collect::<BTreeSet<_>>())));
+        let addresses = private.filter(|(_, held)| !held.is_empty()).chain(observed.addresses).collect();
+        let is_starting = |machine: &Machine| machine.host.is_none() && matches!(machine.provision, Some(Provision::Allocate | Provision::Initialize));
+        let pending_network = self.machines.iter().filter(|(_, machine)| is_starting(machine)).map(|(name, _)| name.clone()).collect();
         let mut evidence = Evidence { machines, addresses, pending_network, quotas, allocating, compute: compute(reached), ..observed };
         state.iter().for_each(|state| recorded(&mut evidence, state));
-        let plan = async {
-            let schedule = requested.schedule(document, environment, change, evidence);
-            tokio::task::spawn_blocking(move || {
-                let mut options = SolveOptions::default();
-                options.time_limit = deadline.map(|end| end.saturating_duration_since(Instant::now()));
-                schedule.solve(options)
-            })
-            .await
-            .map_err(std::io::Error::from)?
-            .map_err(DeploymentError::from)
-        }
-        .await;
+        let schedule = requested.schedule(document, environment, change, evidence);
+        let solving = tokio::task::spawn_blocking(move || {
+            let mut options = SolveOptions::default();
+            options.time_limit = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            schedule.solve(options)
+        });
+        let plan = solving.await.map_err(|error| DeploymentError::from(std::io::Error::from(error))).and_then(|solved| Ok(solved?));
         let accepted = match plan {
             Ok(placement) => {
                 self.failures.extend(placement.refused.iter().map(|(address, conflicts)| unread(address.clone(), format!("withheld by {}", conflicts.iter().format(", ")))));
