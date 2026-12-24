@@ -351,7 +351,7 @@ async fn staged(case: &str, run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<
                 "capacity": { "ssh": { "host": "127.0.0.1", "port": machine.port } },
                 "connection": { "host": { "hostKey": host.public_key().to_openssh()? } }
             }],
-            "place": [{ "workload": { "app": "app:web", "process": "serve" }, "on": "machine:web", "replicas": 2 }]
+            "place": [{ "workload": "app:web/process:serve", "on": "machine:web", "replicas": 2 }]
         }]
     });
     [&author, &runner].into_iter().try_for_each(|checkout| fs_err::write(checkout.path().join("backend.ts"), format!("export default {definition};\n")))?;

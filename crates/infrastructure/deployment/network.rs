@@ -74,13 +74,13 @@ impl<'deployment> Topology<'deployment> {
     fn owner(&self, network: &Name) -> String { label(format_args!("{}/{}/{network}", self.backend, self.environment.id.name())) }
 
     fn declared(&self, name: &Name) -> Result<&'deployment Vpc, DeploymentError> {
-        self.environment.networks.iter().find(|network| network.name == *name).ok_or_else(|| refuse(name, "the environment declares no such network"))
+        self.environment.networks.iter().find(|network| network.id.name() == name).ok_or_else(|| refuse(name, "the environment declares no such network"))
     }
 
     async fn open(&self, declared: &'deployment Vpc) -> Result<Option<ProviderNetwork<'deployment>>, DeploymentError> {
-        let network = ProviderNetwork::open(self.accounts, declared, self.owner(&declared.name)).await?;
+        let network = ProviderNetwork::open(self.accounts, declared, self.owner(declared.id.name())).await?;
         match &network {
-            None if declared.subnets.iter().any(|subnet| !subnet.routes.is_empty()) => Err(refuse(&declared.name, "subnet-scoped routes need a provider")),
+            None if declared.subnets.iter().any(|subnet| !subnet.routes.is_empty()) => Err(refuse(declared.id.name(), "subnet-scoped routes need a provider")),
             _ => Ok(network),
         }
     }
@@ -88,7 +88,7 @@ impl<'deployment> Topology<'deployment> {
     // --- [OBSERVATION]
 
     pub(crate) async fn observe(&self, state: Option<&Snapshot<Deployed>>, ingress: Option<&Ingress>, bound: NonZero<usize>) -> BTreeMap<Name, Result<Network, DeploymentError>> {
-        stream::iter(&self.environment.networks).map(async |declared| (declared.name.clone(), self.observe_network(declared, state, ingress).await)).buffer_unordered(bound.get()).collect().await
+        stream::iter(&self.environment.networks).map(async |declared| (declared.id.name().clone(), self.observe_network(declared, state, ingress).await)).buffer_unordered(bound.get()).collect().await
     }
 
     async fn observe_network(&self, declared: &'deployment Vpc, state: Option<&Snapshot<Deployed>>, ingress: Option<&Ingress>) -> Result<Network, DeploymentError> {
@@ -130,14 +130,14 @@ impl<'deployment> Topology<'deployment> {
             (planned.get(&name) == Some(&observed?)).ok_or_else(|| refuse(&name, "the provider's network changed after planning"))?;
         }
         let provided = self.environment.networks.iter().filter(|network| network.provider.is_some());
-        let memberships = grouped::<_, _, Vec<_>>(provided.flat_map(|network| network.subnets.iter().flat_map(|subnet| &subnet.machines).map(|machine| (machine.name(), [&network.name]))));
+        let memberships = grouped::<_, _, Vec<_>>(provided.flat_map(|network| network.subnets.iter().flat_map(|subnet| &subnet.machines).map(|machine| (machine.name(), [network.id.name()]))));
         if let Some((machine, networks)) = memberships.into_iter().find(|(_, networks)| networks.len() > 1) {
             return Err(refuse(machine, format!("subnets of {} require multiple network interfaces", networks.into_iter().format(" and "))));
         }
         let (mut attachments, mut failures) = (BTreeMap::new(), Vec::new());
         for declared in &self.environment.networks {
-            let created = Box::pin(self.create(declared, planned.get(&declared.name), run)).await;
-            attachments.extend(keep(&mut failures, &declared.name, created)?.into_iter().flatten());
+            let created = Box::pin(self.create(declared, planned.get(declared.id.name()), run)).await;
+            attachments.extend(keep(&mut failures, declared.id.name(), created)?.into_iter().flatten());
         }
         settled(failures)?;
         let peerings = peering::reconcile(self, run).await?;
@@ -161,7 +161,7 @@ impl<'deployment> Topology<'deployment> {
         let (mut attachments, mut failures) = (Vec::new(), Vec::new());
         for subnet in &declared.subnets {
             let connected = vpc.subnet(&instance, subnet).ensure(run).await;
-            let Some(connected) = keep(&mut failures, &declared.name, connected)?.flatten() else { continue };
+            let Some(connected) = keep(&mut failures, declared.id.name(), connected)?.flatten() else { continue };
             attachments.extend(subnet.machines.iter().map(|machine| {
                 let ip_forwarding = gateways.contains(machine);
                 (machine.name().clone(), NetworkAttachment { provider: vpc.networks.provider(), network: instance.id.clone(), subnet: connected.id.clone(), ip_forwarding })

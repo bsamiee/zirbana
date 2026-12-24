@@ -13,19 +13,19 @@ use secrecy::ExposeSecret;
 use serde::Serialize;
 use serde_with::serde_as;
 use zirbana::environment::Environment;
-use zirbana::errors::Subject;
-use zirbana::hosting::{HostedService, ServiceKind};
-use zirbana::machine::{ExistingPolicy, Server};
+use zirbana::errors::{Refusal, Site, Subject};
+use zirbana::hosting::{HostedService, Replicas, ServiceKind};
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::project::Document;
+use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines;
 use zirbana_compute::offers::Offer;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::BucketState;
-use zirbana_placement::placement::{Candidates, Placement, Replicas};
+use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, hosted_service};
 use zirbana_state::journal::OperationTarget;
 
@@ -44,7 +44,7 @@ use crate::report::outcomes::ErrorReport;
 pub struct Inventory {
     pub machines: BTreeMap<Name, Machine>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub assets: Vec<(zirbana::machine::AssetKey, Option<Observation<AssetDetails>>)>,
+    pub assets: Vec<(Address, Option<Observation<AssetDetails>>)>,
     pub databases: BTreeMap<Name, offers::Offer>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) managed: BTreeMap<Name, crate::hosted::Change>,
@@ -72,9 +72,9 @@ pub struct Inventory {
 #[derive(Debug, thiserror::Error)]
 pub enum Failure {
     #[error("{subject}")]
-    Unread { subject: String, source: DeploymentError },
-    #[error("{_0}")]
-    Unsupported(String),
+    Unread { subject: Subject, source: DeploymentError },
+    #[error(transparent)]
+    Refused(#[from] Refusal),
 }
 
 #[derive(Debug, Serialize)]
@@ -160,12 +160,12 @@ impl fmt::Display for Inventory {
         self.buckets.iter().try_for_each(|BucketEvidence { offering, name, bucket }| writeln!(f, "bucket {name} in {offering}: {bucket}"))?;
         self.platforms.iter().try_for_each(|(image, arches)| writeln!(f, "{image} runs on Linux {}", arches.iter().format(", ")))?;
         self.networks.iter().try_for_each(|network| {
-            writeln!(f, "declared network {}: {}", network.name, network.blocks.iter().format(", "))?;
+            writeln!(f, "declared network {}: {}", network.id.name(), network.blocks.iter().format(", "))?;
             network.subnets.iter().try_for_each(|subnet| {
                 writeln!(f, "  {}: {}", subnet.cidr, subnet.machines.iter().format(", "))?;
                 subnet.routes.iter().try_for_each(|route| writeln!(f, "    {} via {}", route.to, route.via))
             })?;
-            self.connectivity.get(&network.name).and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.name))
+            self.connectivity.get(network.id.name()).and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.id.name()))
         })?;
         self.zones.iter().try_for_each(|zone| writeln!(f, "zone {zone}"))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
@@ -193,7 +193,7 @@ pub(crate) async fn access_inputs(document: &Document, named: &Environment, host
 }
 
 pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted: BTreeSet<(Secret, Subject)>, host: &Host) -> (Secrets, Vec<String>, bool) {
-    let managed = matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject));
+    let managed = matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {}));
     let (project, config) = (&document.backend, named.secret_configuration());
     let empty = || Secrets::default();
     let mut missing = Vec::new();
@@ -233,7 +233,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     bound: NonZero<usize>,
     missing: Vec<String>,
 ) -> Inventory {
-    let skips_catalog = |machine: &zirbana::machine::Machine| matches!(machine.server, Some(Server::Existing { policy: ExistingPolicy::Observe | ExistingPolicy::Adopt, .. }));
+    let skips_catalog = |machine: &zirbana::machine::Machine| matches!(machine.origin, Origin::Existing(_));
     let requests = named.machines.iter().filter(|machine| !skips_catalog(machine)).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
     let at = Timestamp::now();
     let capacities = stream::iter(requests).map(async |capacity| (capacity, accounts.offer(capacity, at).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
@@ -245,41 +245,18 @@ pub(crate) async fn inventory<Machines, Processes>(
         Hosting::Provider(offering) => Some((instance, offering)),
         Hosting::Machine { .. } => None,
     });
-    let relational =
-        hosted.clone().filter(|(instance, _)| instance.category == ServiceKind::RelationalDatabase).map(|(instance, offering)| ((offering, instance.placed.major), [instance.name().clone()]));
-    let catalogs = stream::iter(zirbana::errors::grouped::<_, _, Vec<_>>(relational))
-        .map(async |((offering, major), names)| (names, accounts.database_offer(offering, major, at).await))
+    let catalogs = stream::iter(hosted.clone().filter(|(instance, _)| instance.category == ServiceKind::RelationalDatabase))
+        .map(async |(instance, offering)| (instance, accounts.database_offer(offering, instance.placed.major, at).await))
         .buffered(bound.get())
         .collect::<Vec<_>>();
-    let bucket_requests = hosted.flat_map(|(instance, offering)| {
+    let buckets = hosted.flat_map(|(instance, offering)| {
         instance.shares.iter().filter_map(move |share| {
             let ShareKind::Bucket(policy) = &share.kind else { return None };
-            Some(((offering, &share.native_name), [policy]))
+            Some((share, offering, policy))
         })
     });
-    let objects = stream::iter(zirbana::errors::grouped::<_, _, Vec<&BucketPolicy>>(bucket_requests))
-        .map(async |((offering, name), policies)| {
-            (
-                (offering, name),
-                async {
-                    let Some(storage) = accounts.service_storage(offering).await? else { return Ok(None) };
-                    let mut observed = Box::pin(storage.observe_bucket(name)).await?;
-                    if policies.iter().any(|policy| policy.lock) {
-                        observed.unresolved.push("Version retention alone cannot prevent a new upload or delete marker from hiding an object".to_owned());
-                    }
-                    if policies.iter().any(|policy| policy.public) {
-                        observed.unresolved.push("Bucket policy status alone cannot establish anonymous object reads".to_owned());
-                    }
-                    if policies.iter().any(|policy| !observed.expiration_days.iter().copied().map(u64::from).eq(policy.expire.map(|days| days.0.get()))) {
-                        observed.unresolved.push("Current bucket expiration differs from the request".to_owned());
-                    }
-                    Ok::<_, DeploymentError>(Some(observed))
-                }
-                .await,
-            )
-        })
-        .buffered(bound.get())
-        .collect::<Vec<_>>();
+    let objects =
+        stream::iter(buckets).map(async |(share, offering, policy)| (share, offering, bucket(accounts, offering, &share.native_name, policy).await)).buffered(bound.get()).collect::<Vec<_>>();
     let (capacities, dns, access, catalogs, objects) = tokio::join!(capacities, dns, access, catalogs, objects);
     let capacities = capacities.into_iter().map(|(capacity, offer)| (capacity, offer.map_err(Arc::new))).collect::<BTreeMap<_, _>>();
     let machines = named.machines.iter().map(|machine| {
@@ -293,26 +270,37 @@ pub(crate) async fn inventory<Machines, Processes>(
     });
     let mut inventory = Inventory { machines: machines.collect(), missing, networks: named.networks.clone(), overlay: overlay.map(ToString::to_string), ..Inventory::default() };
     inventory.zones = dns.into_iter().filter_map(|(zone, answer)| inventory.settle(zone, credentialed(answer))?).collect();
-    for (names, offer) in catalogs {
-        let offer = inventory.settle(names.iter().format(", "), credentialed(offer)).flatten().flatten();
-        inventory.databases.extend(names.into_iter().filter_map(|name| Some((name, offer.clone()?))));
-    }
-    let observed = objects.into_iter().filter_map(|((offering, name), bucket)| {
-        let bucket = inventory.settle(format_args!("bucket {name} in {offering}"), credentialed(bucket))???;
-        Some(BucketEvidence { offering: offering.clone(), name: name.clone(), bucket })
+    let offers = catalogs.into_iter().filter_map(|(instance, offer)| Some((instance.name().clone(), inventory.settle(instance.address(), credentialed(offer))???)));
+    inventory.databases = offers.collect();
+    let observed = objects.into_iter().filter_map(|(share, offering, bucket)| {
+        let bucket = inventory.settle(share.owner.clone(), credentialed(bucket))???;
+        Some(BucketEvidence { offering: offering.clone(), name: share.native_name.clone(), bucket })
     });
     inventory.buckets = observed.collect();
-    if let Some(Some(Some(mut peers))) = inventory.settle("private network", credentialed(access.transpose())) {
+    if let Some(Some(Some(mut peers))) = inventory.settle(Subject::Backend, credentialed(access.transpose())) {
         peers.retain(|peer| inventory.machines.contains_key(peer.name.as_str()));
         let counts = peers.iter().map(|peer| peer.name.as_str()).counts();
         inventory.failures.extend(inventory.machines.keys().filter_map(|machine| match counts.get(machine.as_ref()).copied().unwrap_or_default() {
             1 => None,
-            0 => Some(Failure::Unsupported(format!("no private-network peer named {machine}"))),
-            count => Some(Failure::Unsupported(format!("{count} private-network peers named {machine}. A name alone cannot identify the machine"))),
+            0 => Some(Site::from(Address::from(Segment::Machine(machine.clone()))).refuse("no private-network peer has its name").into()),
+            count => Some(Site::from(Address::from(Segment::Machine(machine.clone()))).refuse(format!("{count} private-network peers have its name. A name alone cannot identify the machine")).into()),
         }));
         inventory.peers = peers.into_iter().collect();
     }
     inventory
+}
+
+async fn bucket(accounts: &Accounts, offering: &HostedService, name: &str, policy: &BucketPolicy) -> Result<Option<BucketState>, DeploymentError> {
+    let Some(storage) = accounts.service_storage(offering).await? else { return Ok(None) };
+    let mut observed = Box::pin(storage.observe_bucket(name)).await?;
+    let expires = observed.expiration_days.iter().copied().map(u64::from).eq(policy.expire.map(|days| days.0.get()));
+    let unresolved = [
+        policy.lock.then_some("Version retention alone cannot prevent a new upload or delete marker from hiding an object"),
+        policy.public.then_some("Bucket policy status alone cannot establish anonymous object reads"),
+        (!expires).then_some("Current bucket expiration differs from the request"),
+    ];
+    observed.unresolved.extend(unresolved.into_iter().flatten().map(str::to_owned));
+    Ok(Some(observed))
 }
 
 fn credentialed<T>(answer: Result<T, impl Into<DeploymentError>>) -> Result<Option<T>, DeploymentError> {
@@ -323,8 +311,8 @@ fn credentialed<T>(answer: Result<T, impl Into<DeploymentError>>) -> Result<Opti
 }
 
 impl Inventory {
-    pub(crate) fn settle<T>(&mut self, subject: impl fmt::Display, reading: Result<T, impl Into<DeploymentError>>) -> Option<T> {
-        reading.map_err(|source| self.failures.push(Failure::Unread { subject: subject.to_string(), source: source.into() })).ok()
+    pub(crate) fn settle<T>(&mut self, subject: impl Into<Subject>, reading: Result<T, impl Into<DeploymentError>>) -> Option<T> {
+        reading.map_err(|source| self.failures.push(Failure::Unread { subject: subject.into(), source: source.into() })).ok()
     }
 
     pub(crate) async fn observe_machines(
@@ -346,7 +334,7 @@ impl Inventory {
                                 project,
                                 useful.map(|run| {
                                     let copies = match run.on.replicas {
-                                        Replicas::Every => NonZero::<usize>::MIN,
+                                        Replicas::Each => NonZero::<usize>::MIN,
                                         Replicas::Count(count) => NonZero::<usize>::from(count),
                                     };
                                     (run, copies)
@@ -364,12 +352,13 @@ impl Inventory {
             .buffered(bound.get());
         let mut seen = core::pin::pin!(seen);
         while let Some((name, observed)) = seen.next().await {
-            let Some((server, connection, provision, evidence)) = self.settle(&name, observed) else { continue };
-            let host = self.settle(&name, evidence.transpose()).flatten();
-            let connection = self.settle(&name, connection).flatten();
+            let at = Address::from(Segment::Machine(name.clone()));
+            let Some((server, connection, provision, evidence)) = self.settle(at.clone(), observed) else { continue };
+            let host = self.settle(at.clone(), evidence.transpose()).flatten();
+            let connection = self.settle(at.clone(), connection).flatten();
             if let Some(machine) = self.machines.get_mut(&name) {
                 let unavailable = provision == Some(Provision::Allocate) && machine.observed.as_ref().is_some_and(Offer::is_unavailable);
-                self.failures.extend(unavailable.then(|| Failure::Unsupported(format!("{name}: the provider reports no available location for this allocation"))));
+                self.failures.extend(unavailable.then(|| Site::from(at).refuse("the provider reports no available location for this allocation").into()));
                 (machine.server, machine.provision, machine.host) = (server, provision, host);
                 machines.extend(connection.map(|connection| (name, connection)));
             }
@@ -379,7 +368,7 @@ impl Inventory {
 
     pub(crate) fn excludes_operators(&self) -> bool {
         self.networks.iter().any(|network| {
-            let access = self.connectivity.get(&network.name).and_then(|observed| observed.internet_access.as_ref());
+            let access = self.connectivity.get(network.id.name()).and_then(|observed| observed.internet_access.as_ref());
             let mut members = network.subnets.iter().flat_map(|subnet| &subnet.machines).filter_map(|id| self.machines.get(id.name()));
             access.is_some_and(|access| !access.admits_operators()) && members.any(|machine| machine.server.is_some() && machine.provision.is_none() && machine.host.is_none())
         })

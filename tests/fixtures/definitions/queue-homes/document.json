@@ -7,7 +7,7 @@
     "apps": [
         {
             "id": "app:billing",
-            "source": { "node": { "folder": "./apps/billing" } },
+            "source": { "node": { "path": "./apps/billing" } },
             "resources": {
                 "ledger": { "postgres": {
                     "structure": "./sql/ledger",
@@ -15,17 +15,21 @@
                     "settings": { "jit": false, "statement_timeout": "2s", "work_mem": 4096 }
                 } },
                 "warehouse": { "postgres": { "structure": "./sql/warehouse" } },
-                "invoices": { "receive": { "queue": { "queue": { "name": "invoices" } }, "database": "ledger" } },
+                "invoices": { "receive": { "queue": { "name": "invoices" }, "database": "ledger" } },
                 "imports": { "queue": { "database": "warehouse" } }
             },
-            "processes": { "work": { "entry": ["work.js"] } }
+            "processes": { "work": { "entry": ["work.js"], "port": 4000 } }
         },
         {
             "id": "app:shop",
-            "source": { "node": { "folder": "./apps/shop", "env": { "MODE": "chosen", "DEFAULT_MODE": "other" } } },
-            "resources": { "db": { "postgres": {} }, "invoices": { "queue": { "name": "invoices", "from": "db" } } },
-            "settings": { "chosen": "standard", "other": "standard" },
-            "processes": { "web": { "port": 3000 } }
+            "source": { "node": { "path": "./apps/shop", "env": { "MODE": "standard" } } },
+            "resources": {
+                "db": { "postgres": {} },
+                "invoices": { "queue": { "name": "invoices", "from": "db" } },
+                "billing": { "process": "app:billing/process:work" }
+            },
+            "settings": { "region": "eu", "retries": 3, "beta": false },
+            "processes": { "web": { "port": 3000 }, "fill": { "run": { "seed": "db" } } }
         }
     ],
     "environments": [{
@@ -33,10 +37,13 @@
         "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
         "apps": ["app:billing", "app:shop"],
         "machines": [{ "id": "machine:primary", "capacity": { "aws.ec2": { "instanceType": "c8g.large", "region": "us-east-1", "zone": "us-east-1a" } } }],
-        "place": [
-            { "workload": { "app": "app:billing", "process": "work" }, "on": "machine:primary" },
-            { "workload": "postgres", "on": { "azure.flexibleServer": { "subscription": "data-team", "region": "westus2", "tier": "GeneralPurpose", "size": "Standard_D2s_v3" } } }
-        ],
-        "routes": [{ "target": { "app": "app:shop", "process": "web" } }]
+        "instances": [{
+            "id": "instance:accounts",
+            "service": "postgres",
+            "serves": ["app:billing", "queue:invoices"],
+            "hosted": { "azure.flexibleServer": { "subscription": "data-team", "region": "westus2", "tier": "GeneralPurpose", "size": "Standard_D2s_v3" } }
+        }],
+        "place": [{ "workload": "app:billing/process:work", "on": "machine:primary" }],
+        "routes": [{ "target": "app:shop/process:web" }]
     }]
 }

@@ -9,7 +9,7 @@ use secrecy::{ExposeSecret, SecretString};
 use zirbana::errors::{InvalidValue, Subject};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind, Owner};
+use zirbana::reference::{Address, Segment};
 use zirbana::resource::connection::Property;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
@@ -26,16 +26,16 @@ struct Held {
     password: SecretString,
     secret: SecretString,
     app: Name,
-    queue: Owner,
-    sender: Owner,
-    home: Owner,
+    queue: Address,
+    sender: Address,
+    home: Address,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|&(container, published)| Some((NonZero::new(container)?, NonZero::new(published)?))).collect() }
 
-fn named(instance: &Name) -> Subject { Subject::Named { kind: Kind::Instance, name: instance.clone() } }
+fn named(instance: &Name) -> Subject { Segment::Instance(instance.clone()).into() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -105,14 +105,13 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
     #[case] ports: &[(u16, u16)],
     #[case] want: &[(Property, &str)],
 ) -> Result<(), Failure> {
-    let (shop, billing) = (Id::try_from(Name::try_new("shop")?)?, Id::try_from(Name::try_new("billing")?)?);
     let held = Held {
         password: SecretString::from("q8Lr2VxT"),
         secret: SecretString::from("e5Tg1NkV"),
-        app: shop.name().clone(),
-        queue: Owner::Backend { name: Name::try_new("mail")? },
-        sender: Owner::App { app: shop, key: "mailer".parse()? },
-        home: Owner::App { app: billing, key: "db".parse()? },
+        app: Name::try_new("shop")?,
+        queue: "queue:mail".parse()?,
+        sender: "app:shop/queue:mailer".parse()?,
+        home: "app:billing/database:db".parse()?,
     };
     let values = outputs(connection(&held), category, &Name::try_new("main")?, engine, &loopback(ports))?;
     let given = values.iter().map(|(property, value)| (*property, value.expose_secret())).sorted_unstable().collect::<Vec<_>>();
@@ -124,12 +123,12 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
 fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate() -> Result<(), Failure> {
     let document = decode(
         r#"{"schema":"<version>","backend":"studio","apps":[
-        {"id":"app:shop","source":{"node":{"folder":"./shop"}},"resources":{"db":{"postgres":{}},"assets":{"bucket":{}}}},
-        {"id":"app:billing","source":{"node":{"folder":"./billing"}},"resources":{"db":{"postgres":{}}}}
+        {"id":"app:shop","source":{"node":{"path":"./shop"}},"resources":{"db":{"postgres":{}},"assets":{"bucket":{}}}},
+        {"id":"app:billing","source":{"node":{"path":"./billing"}},"resources":{"db":{"postgres":{}}}}
     ],"environments":[{
         "id":"environment:production",
         "machines":[{"id":"machine:app","capacity":{"ssh":{"host":"192.0.2.10"}}}],
-        "hosted":["cloudflare.r2"]
+        "hosted":[{"cloudflare.objectStorage":{}}]
     }]}"#,
     )?;
     let (shop, billing) = (document.apps.first().ok_or(Failure::App)?, document.apps.get(1).ok_or(Failure::App)?);
@@ -239,8 +238,8 @@ fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate
 fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() -> Result<(), Failure> {
     let document = decode(
         r#"{"schema":"<version>","backend":"studio","apps":[
-        {"id":"app:studio","source":{"node":{"folder":"./studio"}},"resources":{"catalog":{"app":"app:catalog","process":"api"}}},
-        {"id":"app:catalog","source":{"node":{"folder":"./catalog"}},"processes":{"api":{"port":8080}}}
+        {"id":"app:studio","source":{"node":{"path":"./studio"}},"resources":{"catalog":{ "process": "app:catalog/process:api" }}},
+        {"id":"app:catalog","source":{"node":{"path":"./catalog"}},"processes":{"api":{"port":8080}}}
     ]}"#,
     )?;
     let app = document.apps.first().ok_or(Failure::App)?;
@@ -261,7 +260,7 @@ fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() ->
     let missing_port = BTreeMap::from([(target.clone(), (observed_host, 0).into())]);
     assert_matches!(
         bindings.connect(&document, app, &BTreeMap::new(), access, &missing_port),
-        Err(faults) if matches!(faults.as_ref().as_slice(), [PlanError::Unconnected { subject, .. }] if **subject == Subject::Process(target))
+        Err(faults) if matches!(faults.as_ref().as_slice(), [PlanError::Unconnected { subject, .. }] if **subject == Subject::from(&target))
     );
     Ok(())
 }
@@ -280,8 +279,8 @@ fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_e
 fn only_an_app_that_reaches_the_bucket_needs_its_proxy() -> Result<(), Failure> {
     let document = decode(
         r#"{"schema":"<version>","backend":"studio","apps":[
-        {"id":"app:shop","source":{"node":{"folder":"./shop"}},"resources":{"files":{"bucket":{}}}},
-        {"id":"app:blog","source":{"node":{"folder":"./blog"}},"resources":{"cache":"cache"}}
+        {"id":"app:shop","source":{"node":{"path":"./shop"}},"resources":{"files":{"bucket":{}}}},
+        {"id":"app:blog","source":{"node":{"path":"./blog"}},"resources":{"cache": { "cache": {} }}}
     ]}"#,
     )?;
     let resources = resolved(&document, Os::Linux).map_err(PlanError::Refused)?;

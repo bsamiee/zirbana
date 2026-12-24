@@ -13,7 +13,7 @@ use crate::app::process::Supervision;
 use crate::decoding::Text;
 use crate::names::ContainerVariable;
 use crate::quantities::{Duration, Size};
-use crate::reference::{Id, Kind};
+use crate::reference::{Id, Kind, Origin, ResourceOptions};
 use crate::schema::Annotation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -34,11 +34,11 @@ pub struct Container<K = Supervision, O = (), I = Reference> {
     #[serde_as(deserialize_as = "Pulled", serialize_as = "serde_with::DisplayFromStr")]
     pub image: I,
     #[schemars(description = "Command arguments replacing the image's default command. The image entry point still runs.")]
-    #[schemars(with = "Option<Vec<String>>", length(min = 1))]
-    #[serde_as(deserialize_as = "Option<Text>")]
+    #[serde_as(as = "Option<Text>")]
+    #[serde(default)]
     pub command: Option<NEVec<String>> = None,
     #[schemars(description = "Environment variables passed to the container.")]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
+    #[serde_as(as = "MapPreventDuplicates<_, Text>")]
     #[serde(default)]
     pub env: BTreeMap<ContainerVariable, String> = BTreeMap::new(),
     #[schemars(description = "Container removal policy. Defaults to `stable`.")]
@@ -52,10 +52,29 @@ pub struct Container<K = Supervision, O = (), I = Reference> {
     #[schemars(description = "Rotation policy for Docker's `json-file` logging driver.")]
     #[serde(default)]
     pub logs: Logs = Logs { .. },
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
     #[schemars(description = "Assigned machine, populated by the placement plan.")]
     #[serde(skip_deserializing, skip_serializing_if = "is_undeclared")]
     #[schemars(skip)]
     pub on: O,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "Docker volume that outlives the containers using it. Declared volumes are unavailable.")]
+#[schemars(transform = Annotation::Builder { name: "volume", module: "zirbana", positional: vec!["id"] })]
+pub struct Volume {
+    #[schemars(description = "Unique volume name within its environment. The serialized ID starts with `volume:`.", transform = Annotation::Identity)]
+    pub id: Id<{ Kind::Volume }>,
+    #[schemars(description = "Machine holding the volume. Omit to use the machine of the workload that mounts it.")]
+    pub on: Option<Id<{ Kind::Machine }>> = None,
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, strum::EnumDiscriminants)]
@@ -64,7 +83,6 @@ pub struct Container<K = Supervision, O = (), I = Reference> {
 #[strum_discriminants(derive(Deserialize, derive_more::Display), serde(rename_all = "lowercase"), display(rename_all = "lowercase"))]
 pub enum Lifetime {
     #[schemars(description = "Remove when the container stops or the last session connection closes.")]
-    #[schemars(transform = Annotation::Builder { name: "ephemeral", module: "zirbana", positional: vec![] })]
     Ephemeral,
     #[schemars(description = "Remove when the lifetime expires. The renewal rule can extend it.")]
     #[schemars(transform = Annotation::Builder { name: "expiring", module: "zirbana", positional: vec!["time"] })]
@@ -75,7 +93,6 @@ pub enum Lifetime {
         renew: Option<Renew>,
     },
     #[schemars(description = "Keep until explicitly removed.")]
-    #[schemars(transform = Annotation::Builder { name: "stable", module: "zirbana", positional: vec![] })]
     #[default]
     Stable,
 }

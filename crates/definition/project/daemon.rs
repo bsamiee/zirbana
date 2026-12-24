@@ -1,13 +1,14 @@
+use core::iter;
 use core::num::NonZero;
 use core::str::FromStr;
-use core::{fmt, iter};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nutype::nutype;
 use schemars::JsonSchema;
-use serde::de::{Error, SeqAccess, Visitor};
+use serde::de::{Error, SeqAccess};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_untagged::UntaggedEnumVisitor;
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
 
@@ -17,7 +18,7 @@ use crate::decoding::Text;
 use crate::errors::InvalidValue;
 use crate::names::{UserName, VariableName, text_schema};
 use crate::quantities::Size;
-use crate::reference::{Id, Kind};
+use crate::reference::{Id, Kind, Origin, ResourceOptions};
 use crate::schema::Annotation;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -51,7 +52,7 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[serde(default)]
     pub scope: S,
     #[schemars(description = "Process environment. The default `PATH` is used unless overridden here.")]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
+    #[serde_as(as = "MapPreventDuplicates<_, Text>")]
     #[serde(default)]
     pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
     #[schemars(description = "Working directory. Defaults to the engine directory for the service's scope.")]
@@ -62,16 +63,19 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[serde(default)]
     pub limits: Limits = Limits { .. },
     #[schemars(description = "Daemons that must start before this one.")]
-    #[serde_as(deserialize_as = "SetPreventDuplicates<_>")]
+    #[serde_as(as = "SetPreventDuplicates<_>")]
     #[serde(default)]
     pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
     #[schemars(description = "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.")]
-    #[schemars(with = "Logs")]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub logs: Option<Logs> = None,
     #[schemars(description = "Startup, restart, readiness, and shutdown settings.")]
     #[serde(default)]
     pub keep: K,
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
     #[schemars(description = "Assigned machine, populated by the placement plan.")]
     #[serde(skip_deserializing, skip_serializing_if = "crate::container::is_undeclared")]
     #[schemars(skip)]
@@ -99,7 +103,7 @@ pub enum Binary {
     Present,
     #[schemars(description = "Upload an executable from the specified file path.")]
     #[schemars(transform = Annotation::Builder { name: "file", module: "zirbana", positional: vec!["file"] })]
-    File(#[serde_as(deserialize_as = "Text")] String),
+    File(#[serde_as(as = "Text")] String),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -120,25 +124,16 @@ pub struct CommandLine {
     pub arguments: Vec<String>,
 }
 
-struct Line;
-
-impl<'de> Visitor<'de> for Line {
-    type Value = CommandLine;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("a program and its arguments, as a list of one item at least") }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<CommandLine, A::Error>
-    where A: SeqAccess<'de> {
-        let program = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
-        let arguments = iter::from_fn(|| seq.next_element::<DeserializeAsWrap<String, Text>>().transpose()).map(|argument| argument.map(DeserializeAsWrap::into_inner));
-        Ok(CommandLine { program, arguments: arguments.collect::<Result<_, _>>()? })
-    }
-}
-
 impl<'de> Deserialize<'de> for CommandLine {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        deserializer.deserialize_seq(Line)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        UntaggedEnumVisitor::new()
+            .expecting("a program and its arguments, as a list of one item at least")
+            .seq(|mut words| {
+                let program = words.next_element()?.ok_or_else(|| Error::invalid_length(0, &"a program and its arguments"))?;
+                let arguments = iter::from_fn(|| words.next_element::<DeserializeAsWrap<String, Text>>().transpose());
+                Ok(Self { program, arguments: arguments.map(|argument| argument.map(DeserializeAsWrap::into_inner)).collect::<Result<_, _>>()? })
+            })
+            .deserialize(deserializer)
     }
 }
 

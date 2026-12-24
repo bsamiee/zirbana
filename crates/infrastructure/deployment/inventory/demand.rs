@@ -5,19 +5,19 @@ use itertools::Itertools;
 use microlp::SolveOptions;
 use oci_spec::image::Arch;
 use zirbana::environment::Environment;
-use zirbana::errors::grouped;
+use zirbana::errors::{Site, grouped};
 use zirbana::machine::Capacity;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_compute::offers::{Availability, Storage};
 use zirbana_mesh_networks::peers::Peer;
-use zirbana_placement::address::Address;
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::scheduling::{Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::{Change, Role};
 
-use super::{Demand, Failure, Inventory, Machine, Provision, ssh};
+use super::{Demand, Inventory, Machine, Provision, ssh};
 use crate::DeploymentError;
 use crate::accounts::compute::provider;
 
@@ -97,7 +97,7 @@ impl Machine {
                 let needs_offering = matches!(self.provision, Some(Provision::Allocate | Provision::Resize)) || (self.provision.is_none() && actual.is_none());
                 Limits {
                     available: !matches!(declaration.capacity, Capacity::Ssh(_))
-                        && (self.provision.is_some() || actual.is_some() || (declaration.server.is_none() && catalog.is_some()))
+                        && (self.provision.is_some() || actual.is_some() || (!declaration.uses_ssh() && catalog.is_some()))
                         && (!needs_offering || catalog.is_none_or(|offering| !offering.is_unavailable())),
                     cpus: hardware.and_then(|bits| bits.vcpus).or_else(|| catalog?.hardware.vcpus),
                     memory_bytes: hardware.and_then(|bits| bits.memory_bytes).or_else(|| catalog?.hardware.memory_bytes),
@@ -140,7 +140,8 @@ impl Inventory {
         let (quotas, diagnostics) = self.quotas(&allocating);
         self.quota_diagnostics = diagnostics;
         let (observed, shared) = evidence(self.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?))), &self.peers);
-        self.failures.extend(shared.values().flatten().unique().cloned().map(Failure::Unsupported));
+        let refused = |name: &Name, reason: &String| Site::from(Address::from(Segment::Machine(name.clone()))).refuse(reason.as_str());
+        self.failures.extend(shared.iter().flat_map(|(name, reasons)| reasons.iter().map(move |reason| refused(name, reason).into())));
         let images = requested
             .resources
             .containers
@@ -194,7 +195,7 @@ impl Inventory {
         .await;
         let accepted = match plan {
             Ok(placement) => {
-                self.failures.extend(placement.refused.iter().map(|(address, conflicts)| Failure::Unsupported(format!("{address} is withheld: {}", conflicts.iter().format(", ")))));
+                self.failures.extend(placement.refused.iter().map(|(address, conflicts)| Site::from(address.clone()).refuse(format!("withheld by {}", conflicts.iter().format(", "))).into()));
                 Some(placement)
             }
             Err(error) => {
@@ -240,10 +241,10 @@ pub(crate) fn demands(placement: &Placement) -> BTreeMap<&Name, Demand> {
         .filter(|allocation| placement.selection.role(allocation.workload) == Some(Role::Included))
         .map(|allocation| {
             let mut demand = Demand::requested(allocation.copies, allocation.compute);
-            match allocation.workload {
-                Address::Process(_) => demand.replicas = allocation.copies as u128,
-                Address::Container(_) => demand.containers = 1,
-                Address::Daemon(_) => demand.daemons = 1,
+            match allocation.workload.kind() {
+                Kind::Process => demand.replicas = allocation.copies as u128,
+                Kind::Container => demand.containers = 1,
+                Kind::Daemon => demand.daemons = 1,
                 _ => demand.services = 1,
             }
             (allocation.machine.name(), demand)

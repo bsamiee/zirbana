@@ -9244,10 +9244,13 @@ dependencies = [
  "jsonc-parser",
  "oci-spec",
  "semver",
+ "serde_json",
+ "serde_path_to_error",
  "tokio",
  "toml_edit 0.25.22+spec-1.1.0",
  "zirbana",
  "zirbana-bindings",
+ "zirbana-configuration",
  "zirbana-registry",
 ]
 
@@ -9407,6 +9410,7 @@ dependencies = [
  "petgraph",
  "schemars 1.2.3",
  "serde",
+ "serde-untagged",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
@@ -9486,10 +9490,8 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "serde_with",
  "tempfile",
  "thiserror 2.0.21",
- "validated",
  "zirbana",
 ]
 
@@ -9682,6 +9684,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "syn 3.0.10",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -10182,7 +10185,6 @@ dependencies = [
  "rust_decimal",
  "secrecy",
  "serde",
- "serde_with",
  "strum 0.28.0",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",

@@ -19,7 +19,7 @@ impl Accounts {
                 (Box::new(azure::Offers { client: accounts.azure(offering)?, subscription: spec.subscription.clone(), region: spec.region.clone(), tier: spec.tier.clone() }), &spec.size),
             HostedService::GoogleCloudSql(spec) => (Box::new(google::Offers { client: accounts.google(offering)?, project: spec.project.clone(), region: spec.region.clone() }), &spec.tier),
             HostedService::DigitaloceanPostgres(spec) => (Box::new(digitalocean::Offers { client: accounts.digitalocean(offering)?, region: spec.region.clone(), at }), &spec.size),
-            HostedService::AwsObjectStorage(_) | HostedService::DigitaloceanSpaces(_) | HostedService::CloudflareR2 | HostedService::DopplerProject => return Ok(None),
+            HostedService::AwsObjectStorage(_) | HostedService::DigitaloceanSpaces(_) | HostedService::CloudflareR2 {} | HostedService::DopplerProject {} => return Ok(None),
         };
         Ok(offers.read(size, major).await.map(Some)?)
     }

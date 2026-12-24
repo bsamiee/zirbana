@@ -1,43 +1,34 @@
 use core::fmt;
 use core::net::IpAddr;
 use core::num::NonZero;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use email_address::{EmailAddress, Options};
 use itertools::Itertools;
-use schemars::transform::Transform;
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{Error, IntoDeserializer, MapAccess, Unexpected, value};
+use schemars::JsonSchema;
+use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_with::serde_as;
 use strum::VariantArray;
 
 use crate::app::App;
 use crate::app::process::{HttpPath, optional_route_path};
-use crate::decoding::{ExternallyTagged, Tagged};
 use crate::environment::Environment;
-use crate::errors::{InvalidValue, Refusal, Site, repeated};
-use crate::hosting::ResourceKind;
+use crate::errors::{Refusal, Site, repeated};
 use crate::names::Domain;
 use crate::network::Endpoint;
 use crate::provider::{DnsZone, cloudflare};
 use crate::quantities::Duration;
-use crate::reference::{Id, Kind, ProcessReference, ZoneId};
-use crate::resource::Request;
+use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment, ZoneId};
 use crate::schema::{Annotation, builder};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "Map a hostname and path to an app process, container, or identity endpoint.")]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Annotation::Builder { name: "route", module: "zirbana", positional: vec!["target"] })]
 pub struct Route {
     #[schemars(description = "Process, container, or identity endpoint that receives matching requests.")]
-    #[serde_as(deserialize_as = "ExternallyTagged<Target>")]
     pub target: Target,
     #[schemars(description = "Subdomain within the DNS zone. Defaults to the zone apex for workloads and `auth` for identity.")]
     pub subdomain: Option<Domain> = None,
@@ -52,10 +43,12 @@ pub struct Route {
     #[serde(default)]
     pub visibility: Visibility = Visibility::Public,
     pub edge: Option<Edge> = None,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Address {
+pub struct Hostname {
     pub zone: ZoneId,
     pub subdomain: Option<Domain>,
     pub fqdn: Domain,
@@ -70,47 +63,15 @@ pub enum Visibility {
     Private,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[serde(rename_all = "lowercase", expecting = "expected a declared process or container, or `identity`")]
+#[schemars(inline)]
 pub enum Target {
-    #[display("identity")]
+    #[display("`identity`")]
     Identity,
     #[serde(untagged)]
-    #[display("{}", _0.hostname())]
-    Process(ProcessReference),
-    #[serde(untagged)]
-    Container(Id<{ Kind::Container }>),
-}
-
-impl JsonSchema for Target {
-    fn inline_schema() -> bool { true }
-
-    fn schema_name() -> Cow<'static, str> { "Target".into() }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let (process, container) = (generator.subschema_for::<ProcessReference>(), generator.subschema_for::<Id<{ Kind::Container }>>());
-        let mut identity = json_schema!({ "type": "string", "const": "identity" });
-        Annotation::Uncalled(&Request::schema_name()).transform(&mut identity);
-        json_schema!({ "anyOf": [process, container, identity] })
-    }
-}
-
-impl<'de> Tagged<'de> for Target {
-    const EXPECTED: &'static str = "a process, one object of `app` and `process`, a container's identity, or `identity`";
-
-    fn word<E>(word: &str) -> Result<Self, E>
-    where E: Error {
-        match ResourceKind::deserialize(word.into_deserializer()) {
-            Ok(ResourceKind::Identity) => Ok(Self::Identity),
-            Ok(ResourceKind::Postgres | ResourceKind::Bucket | ResourceKind::Cache | ResourceKind::Kv | ResourceKind::Stream) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
-            Err(value::Error { .. }) => word.parse().map(Self::Container).map_err(E::custom::<InvalidValue>),
-        }
-    }
-
-    fn entries<A>(map: A) -> Result<Self, A::Error>
-    where A: MapAccess<'de> {
-        ProcessReference::deserialize(MapAccessDeserializer::new(map)).map(Self::Process)
-    }
+    #[display("`{_0}`")]
+    Declared(#[schemars(transform = Annotation::Reference(vec!["process", "container"]))] Address),
 }
 
 // --- [EDGE]
@@ -183,18 +144,22 @@ pub(crate) fn hosts(root: &Site, environment: &Environment) -> impl Iterator<Ite
 pub(crate) fn check(root: &Site, environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
     let list = root.key("routes");
     let rows = environment.routes.iter().enumerate().map(|(index, route)| (list.index(index), route, environment.route_address(route))).collect_vec();
-    let unported = |target: &Target| match target {
-        Target::Process(reference) => match environment.process(declared, reference) {
-            Ok(Some((app, process))) if app.serving_port(process).is_none() => Some(format!("{reference} listens on no port")),
-            Ok(_) => None,
-            Err(reason) => Some(reason),
-        },
-        Target::Container(id) => match environment.containers.iter().filter(|container| container.id == *id).at_most_one() {
-            Ok(None) => Some(format!("`{}` holds no `{id}`", environment.id)),
-            Ok(Some(container)) if container.port.is_none() => Some(format!("`{id}` states no `port`")),
-            Ok(Some(_)) | Err(_) => None,
-        },
-        Target::Identity => None,
+    let unported = |target: &Target| {
+        let Target::Declared(address) = target else { return None };
+        match address.segments() {
+            [Segment::App(_), Segment::Process(_)] =>
+                match ProcessReference::try_from(address).map_err(|invalid| invalid.to_string()).and_then(|reference| environment.process(declared, &reference)) {
+                    Ok(Some((app, process))) if app.serving_port(process).is_none() => Some(format!("`{address}` listens on no port")),
+                    Ok(_) => None,
+                    Err(reason) => Some(reason),
+                },
+            [Segment::Container(name)] => match environment.containers.iter().filter(|container| container.id.name() == name).at_most_one() {
+                Ok(None) => Some(format!("`{}` holds no `{address}`", environment.id)),
+                Ok(Some(container)) if container.port.is_none() => Some(format!("`{address}` states no `port`")),
+                Ok(Some(_)) | Err(_) => None,
+            },
+            _ => Some(format!("a route reaches a process, a container or `identity`, and `{address}` is none of them")),
+        }
     };
     let refused = rows.iter().flat_map(|(at, route, address)| {
         let public = route.visibility == Visibility::Public && matches!(environment.route_zone(route), Some(DnsZone::Cloudflare(_)));
@@ -205,7 +170,8 @@ pub(crate) fn check(root: &Site, environment: &Environment, declared: &BTreeMap<
         };
         let edge = (route.edge.is_some() && !public).then(|| at.key("edge").refuse("a tunnel needs a public route in a Cloudflare zone"));
         let query = route.path.as_ref().is_some_and(HttpPath::has_query).then(|| at.key("path").refuse("a route path holds no query string"));
-        [named, edge, unported(&route.target).map(|reason| at.key("target").refuse(reason)), query].into_iter().flatten()
+        let zone = route.zone.as_ref().and_then(|zone| zone.check(&at.key("zone")));
+        [zone, named, edge, unported(&route.target).map(|reason| at.key("target").refuse(reason)), query].into_iter().flatten()
     });
     let addressed = rows.iter().filter_map(|(at, route, address)| Some(((route.visibility, &address.as_ref().ok()?.as_ref()?.fqdn), route, at)));
     let directories = addressed.clone().filter(|(_, route, _)| matches!(route.target, Target::Identity)).map(|(host, ..)| host).collect::<BTreeSet<_>>();

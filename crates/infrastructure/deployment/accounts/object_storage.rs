@@ -1,9 +1,9 @@
 use zirbana::hosting::HostedService;
-use zirbana::provider::ExistingBucket;
+use zirbana::provider::Store;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 
-use super::Accounts;
 use super::credentials::{BACKBLAZE, R2, R2_SESSION_TOKEN, S3, S3_SESSION_TOKEN, SPACES};
+use super::{AccountError, Accounts};
 use crate::DeploymentError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -17,27 +17,29 @@ impl Accounts {
                 let [id, secret] = accounts.keys(SPACES, offering)?;
                 ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None })
             }
-            HostedService::CloudflareR2 => accounts.r2(offering)?,
-            HostedService::AwsRds(_) | HostedService::AzurePostgres(_) | HostedService::GoogleCloudSql(_) | HostedService::DigitaloceanPostgres(_) | HostedService::DopplerProject => return Ok(None),
+            HostedService::CloudflareR2 {} => accounts.r2(offering)?,
+            HostedService::AwsRds(_) | HostedService::AzurePostgres(_) | HostedService::GoogleCloudSql(_) | HostedService::DigitaloceanPostgres(_) | HostedService::DopplerProject {} =>
+                return Ok(None),
         };
         Ok(Some(storage))
     }
 
-    pub(crate) async fn bucket_storage(&self, bucket: &ExistingBucket) -> Result<ObjectStorage, DeploymentError> {
+    pub(crate) async fn bucket_storage(&self, bucket: &Store) -> Result<ObjectStorage, DeploymentError> {
         let accounts = self.scope(bucket.credential_scope());
         let name = bucket.name();
         match bucket {
-            ExistingBucket::Aws(spec) => Ok(ObjectStorage::aws(&accounts.aws_in(spec.region.as_deref(), name).await?)),
-            ExistingBucket::Cloudflare(_) => accounts.r2(name),
-            ExistingBucket::Compatible(spec) => {
+            Store::Aws(spec) => Ok(ObjectStorage::aws(&accounts.aws_in(spec.region.as_deref(), name).await?)),
+            Store::Cloudflare(_) => accounts.r2(name),
+            Store::Compatible(spec) => {
                 let [id, secret] = accounts.keys(S3, name)?;
                 let key = AccessKey { id, secret, session_token: accounts.value(S3_SESSION_TOKEN) };
                 Ok(ObjectStorage::compatible(spec.endpoint.as_ref().as_str(), &spec.region, key, AddressingStyle::Path))
             }
-            ExistingBucket::Backblaze(_) => {
+            Store::Backblaze(_) => {
                 let [id, secret] = accounts.keys(BACKBLAZE, name)?;
                 Ok(ObjectStorage::backblaze(AccessKey { id, secret, session_token: None }).await?)
             }
+            Store::Google(_) | Store::Azure(_) | Store::Postgres(_) => Err(AccountError::Unavailable { target: name.to_owned(), missing: "a store this engine can open" }.into()),
         }
     }
 

@@ -177,18 +177,17 @@ impl Inventory {
             let Hosting::Machine { engine, on } = &instance.placed.hosting else { return None };
             requirements(instance.category, *engine)?;
             let host = self.machines.get(on.name())?.host.as_ref()?;
-            host.docker.is_ok().then_some((on.name(), [(instance, *engine)]))
+            host.docker.is_ok().then_some((on, [(instance, *engine)]))
         });
         let grouped = zirbana::errors::grouped::<_, _, Vec<_>>(managed);
         let results = stream::iter(grouped)
             .map(async |(machine, instances)| {
                 let available = async {
-                    let connection = machines.get(machine).ok_or_else(|| DeploymentError::Unplaced { environment: machine.clone() })?;
+                    let connection = machines.get(machine.name()).ok_or_else(|| DeploymentError::Unplaced { environment: machine.name().clone() })?;
                     let docker = Docker::connect(Host::from(connection))?;
                     let observed = docker.observe_project(project, bound).await?;
                     let host = Machine { project, state, settings, docker, observed, bound };
-                    let results =
-                        stream::iter(instances).map(async |(instance, engine)| (instance.name().clone(), host.service(instance, engine).await)).buffered(bound.get()).collect::<Vec<_>>().await;
+                    let results = stream::iter(instances).map(async |(instance, engine)| (instance, host.service(instance, engine).await)).buffered(bound.get()).collect::<Vec<_>>().await;
                     Ok::<_, DeploymentError>(results)
                 }
                 .await;
@@ -199,14 +198,13 @@ impl Inventory {
             .await;
         for (machine, services) in results {
             let mut plans = BTreeMap::new();
-            for (id, service) in self.settle(machine, services).into_iter().flatten() {
-                let subject = format!("{machine}/{id}");
-                if let Some((service, failures)) = self.settle(&subject, service) {
-                    self.failures.extend(failures.into_iter().map(|source| Failure::Unread { subject: subject.clone(), source }));
-                    plans.insert(id, service);
+            for (instance, service) in self.settle(machine, services).into_iter().flatten() {
+                if let Some((service, failures)) = self.settle(instance.address(), service) {
+                    self.failures.extend(failures.into_iter().map(|source| Failure::Unread { subject: instance.address().into(), source }));
+                    plans.insert(instance.name().clone(), service);
                 }
             }
-            if let Some(target) = self.machines.get_mut(machine) {
+            if let Some(target) = self.machines.get_mut(machine.name()) {
                 target.services = plans;
             }
         }

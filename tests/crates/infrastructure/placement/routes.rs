@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEBTreeMap, nev};
 use rstest::rstest;
-use zirbana::app::process::{HttpPath, Once, Probe, Ready, Restart, Start, Supervision};
+use zirbana::app::process::{HttpPath, Probe, Ready, Restart, Start, Supervision, Trigger};
 use zirbana::errors::InvalidValue;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Domain, Name};
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
-use zirbana::reference::{Id, Kind, ZoneId};
-use zirbana::route::{Address, Route, Target};
+use zirbana::reference::{Id, Kind, ResourceOptions, ZoneId};
+use zirbana::route::{Hostname, Route, Target};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::{AddressedRoute, placed};
 use zirbana_placement::resources::Run;
@@ -32,7 +32,11 @@ const SEARCH: &str = r#","containers":[{"id":"container:search","image":"busybox
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn backend(apps: &[String], environments: &[String]) -> Result<Document, DocumentError> {
-    decode(&format!(r#"{{"schema":"<version>","backend":"studio","hosted":["cloudflare.r2","doppler.project"],"apps":[{}],"environments":[{}]}}"#, apps.join(","), environments.join(",")))
+    decode(&format!(
+        r#"{{"schema":"<version>","backend":"studio","hosted":[{{"cloudflare.objectStorage":{{}}}},{{"doppler.project":{{}}}}],"apps":[{}],"environments":[{}]}}"#,
+        apps.join(","),
+        environments.join(",")
+    ))
 }
 
 fn environment(name: &str, fields: &str) -> String { format!(r#"{{"id":"environment:{name}"{fields}}}"#) }
@@ -75,8 +79,8 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
     let document = backend(&[app("portfolio", &format!(r#","processes":{processes}"#))], &[production])?;
     let expected = |(container, subdomain, path, host): &(Option<&str>, Option<&str>, Option<&str>, Option<&str>)| -> Result<AddressedRoute, InvalidValue> {
         let target = match container {
-            Some(name) => Target::Container(Id::try_from(Name::try_new(*name)?)?),
-            None => Target::Process(process("portfolio", "web")?),
+            Some(name) => Target::Declared(format!("container:{name}").parse()?),
+            None => Target::Declared("app:portfolio/process:web".parse()?),
         };
         let route = Route {
             target,
@@ -86,9 +90,10 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
             zone: None,
             visibility: zirbana::route::Visibility::Public,
             edge: None,
+            options: ResourceOptions { .. },
         };
         let fqdn = Domain::try_new(host.map_or_else(|| "example.com".to_owned(), |host| format!("{host}.example.com")))?;
-        Ok(AddressedRoute { address: Address { zone: ZoneId { domain: Domain::try_new("example.com")? }, subdomain: host.map(Domain::try_new).transpose()?, fqdn }, route })
+        Ok(AddressedRoute { address: Hostname { zone: ZoneId { domain: Domain::try_new("example.com")? }, subdomain: host.map(Domain::try_new).transpose()?, fqdn }, route })
     };
     let address = |routed: &AddressedRoute| (routed.address.subdomain.clone(), routed.route.path.clone());
     let environment = document.environments.first().ok_or(Failure::Environment)?;
@@ -101,9 +106,9 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
 }
 
 #[rstest]
-#[case::two_apps_derive_it_in_one_environment(r#","processes":{"web":{"port":4000}}"#, "", None, &["process `web` of `app:resize` <- process `web` of `app:portfolio`"], &[])]
+#[case::two_apps_derive_it_in_one_environment(r#","processes":{"web":{"port":4000}}"#, "", None, &["`app:resize/process:web` <- `app:portfolio/process:web`"], &[])]
 #[case::its_environment_runs_one_of_the_two(r#","processes":{"web":{"port":4000}}"#, r#","apps":["app:portfolio"]"#, None, &[], &[("production", "example.com", None)])]
-#[case::another_environment_derives_it("", "", Some(""), &["process `web` of `app:portfolio` <- process `web` of `app:portfolio`"], &[])]
+#[case::another_environment_derives_it("", "", Some(""), &["`app:portfolio/process:web` <- `app:portfolio/process:web`"], &[])]
 #[case::one_environment_states_one_name_at_two_paths(
     "",
     r#","routes":[{"target":"container:search","subdomain":"search","path":"/a"},{"target":"container:search","subdomain":"search","path":"/b"}]"#,
@@ -145,12 +150,12 @@ fn route_conflicts_follow_the_hostname_and_path_in_each_environment(
 // --- [RUNS]
 
 #[rstest]
-#[case::each_when_replicas_are_omitted("", "", [4, 4, 4], [1, 1, 1])]
-#[case::each_explicit_candidate(r#", "on":["machine:web","machine:box"]"#, "", [4, 4, 4], [1, 0, 1])]
+#[case::each("", r#", "replicas":"each""#, [4, 4, 4], [1, 1, 1])]
+#[case::each_explicit_candidate(r#", "on":["machine:web","machine:box"]"#, r#", "replicas":"each""#, [4, 4, 4], [1, 0, 1])]
 #[case::seven_using_all_observed_cpu_slots("", r#", "replicas":7"#, [3, 2, 2], [3, 2, 2])]
 #[case::two_when_another_host_has_no_capacity("", r#", "replicas":2"#, [1, 1, 0], [1, 1, 0])]
 fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &str, #[case] replicas: &str, #[case] capacity: [u32; 3], #[case] want: [usize; 3]) -> Result<(), Failure> {
-    let row = format!(r#","place":[{{"workload":{{"app":"app:portfolio","process":"work"}}{on}{replicas}}}]"#);
+    let row = format!(r#","place":[{{"workload":"app:portfolio/process:work"{on}{replicas}}}]"#);
     let document = backend(&[app("portfolio", r#","processes":{"work":{"cpus":1}}"#)], &[environment("production", &format!("{}{row}", machines(&["web", "edge", "box"])))])?;
     let environment = document.environments.first().ok_or(Failure::Environment)?;
     let mut evidence = observed(environment);
@@ -164,7 +169,7 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
 
 #[rstest]
 #[case::continuous_with_what_one_copy_runs_and_needs(
-    r#"{"node":{"folder":"./apps/portfolio"}}"#,
+    r#"{"node":{"path":"./apps/portfolio"}}"#,
     r#","processes":{"work":{"entry":["dist/work.js"],"port":8080,"memory":"512MiB","cpus":2,"gpus":1}}"#,
     || Ok(Run {
         process: process("portfolio", "work")?,
@@ -174,14 +179,14 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
         memory: Some(Size(const { NonZero::new(536_870_912).unwrap() })),
         cpus: Some(const { NonZero::new(2).unwrap() }),
         gpus: Some(NonZero::<u16>::MIN),
-        once: Once::Continuous,
+        trigger: Trigger::Continuous,
         on: NEBTreeMap::new(machine("web")?, NonZero::<usize>::MIN),
         keep: Supervision { start: Start::Boot, restart: Restart::Always, .. },
     })
 )]
 #[case::once_a_release_starts_it_and_never_again(
-    r#"{"node":{"folder":"./apps/portfolio"}}"#,
-    r#","processes":{"seed":{"once":true}}"#,
+    r#"{"node":{"path":"./apps/portfolio"}}"#,
+    r#","processes":{"seed":{"run": "release"}}"#,
     || Ok(Run {
         process: process("portfolio", "seed")?,
         entry: None,
@@ -190,7 +195,7 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
         memory: None,
         cpus: None,
         gpus: None,
-        once: Once::Release,
+        trigger: Trigger::Release,
         on: NEBTreeMap::new(machine("web")?, NonZero::<usize>::MIN),
         keep: Supervision { start: Start::Manual, restart: Restart::Never, .. },
     })
@@ -206,7 +211,7 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
         memory: None,
         cpus: None,
         gpus: None,
-        once: Once::Continuous,
+        trigger: Trigger::Continuous,
         on: NEBTreeMap::new(machine("web")?, NonZero::<usize>::MIN),
         keep: Supervision { start: Start::Boot, restart: Restart::Always, ready: Some(Ready::Probe { probe: Probe::Tcp(const { NonZero::new(8787).unwrap() }), within: "60s".parse()? }), .. },
     })
@@ -230,8 +235,8 @@ fn process_runs_as_its_writer_states_each_copy(#[case] source: &str, #[case] pro
     &["box"]
 )]
 fn storage_proxy_follows_the_bucket_home(#[case] resources: &str, #[case] placement: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    let rows = format!(r#","place":[{{"workload":{{"app":"app:portfolio","process":"web"}},"on":"machine:web"}},{{"workload":"container:search","on":"machine:box"}}{placement}]"#);
-    let network = r#","networks":[{"name":"office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web","machine:box"]}]}]"#;
+    let rows = format!(r#","place":[{{"workload":"app:portfolio/process:web","on":"machine:web"}},{{"workload":"container:search","on":"machine:box"}}{placement}]"#);
+    let network = r#","networks":[{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web","machine:box"]}]}]"#;
     let production = environment("production", &format!("{ZONE}{}{SEARCH}{network}{rows}", machines(&["web", "box"])));
     let document = backend(&[app("portfolio", &format!(r#","processes":{{"web":{{"port":3000}}}}{resources}"#))], &[production])?;
     let environment = document.environments.first().ok_or(Failure::Environment)?;
@@ -243,7 +248,7 @@ fn storage_proxy_follows_the_bucket_home(#[case] resources: &str, #[case] placem
     let expected_proxies = want.iter().map(|host| Ok(Hosting::Machine { engine: ServiceEngine::Traefik, on: machine(host)? })).collect::<Result<Vec<_>, InvalidValue>>()?;
     assert_eq!(proxies, expected_proxies.iter().collect::<Vec<_>>());
     let addresses = plan.routes.iter().map(|route| (route.address.fqdn.as_ref(), route.route.path.as_ref(), &route.route.target)).collect::<Vec<_>>();
-    assert_eq!(addresses, [("example.com", None, &Target::Process(process("portfolio", "web")?))]);
+    assert_eq!(addresses, [("example.com", None, &Target::Declared("app:portfolio/process:web".parse()?))]);
     let storage_address = plan.path(&web, &box_host).and_then(|path| path.observed);
     let expected = want.first().map(|_| Ipv4Addr::new(10, 30, 1, 8).into());
     assert_eq!(storage_address, expected);

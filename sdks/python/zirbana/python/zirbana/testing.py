@@ -1,10 +1,12 @@
-"""Use isolated databases described by generated application resources."""
+"""Use isolated databases described by a request or by generated application resources."""
 
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 import json
 from subprocess import CalledProcessError, PIPE
-from typing import IO, Literal, Protocol, TypeGuard
+from typing import IO, Literal, overload, Protocol, TypeGuard
+from zirbana import RequestPostgres
+from zirbana.database import fixtures, RelationalDatabase
 from zirbana.engine import Engine
 
 # --- [TYPES] ----------------------------------------------------------------------------
@@ -47,9 +49,14 @@ def _settings(values: object) -> TypeGuard[Mapping[str, str]]:
     return isinstance(values, dict) and all(isinstance(key, str) and isinstance(value, str) for key, value in values.items())
 
 
+@overload
+def fixture(source: RequestPostgres, *, engine: Engine | None = None, instance: Literal["shared", "own"] = "shared") -> AbstractContextManager[RelationalDatabase]: ...
+@overload
+def fixture[Resource](source: _Fixture[Resource], *, engine: Engine | None = None, instance: Literal["shared", "own"] = "shared") -> AbstractContextManager[Resource]: ...
 @contextmanager
-def fixture[Resource](source: _Fixture[Resource], *, engine: Engine | None = None, instance: Literal["shared", "own"] = "shared") -> Generator[Resource]:
+def fixture(source: RequestPostgres | _Fixture[object], *, engine: Engine | None = None, instance: Literal["shared", "own"] = "shared") -> Generator[object]:
     """Lease a fresh database and release it on scope exit, including when reading its settings fails."""
+    request, read = (source, fixtures.database.read) if isinstance(source, Mapping) else (json.loads(source.request), source.read)
     with (engine or Engine()).start("internal", "hold", stdin=PIPE, stdout=PIPE) as child:
         reader, writer = child.stdout, child.stdin
         if reader is None or writer is None:
@@ -62,12 +69,12 @@ def fixture[Resource](source: _Fixture[Resource], *, engine: Engine | None = Non
             return _reply(reader, identity)
 
         _reply(reader, 0)
-        match ask(1, "fixture", request=json.loads(source.request), instance=instance):
+        match ask(1, "fixture", request=request, instance=instance):
             case {"handle": int(handle), **lease}:
                 try:
                     if not _settings(values := lease.get("values")):
                         raise ValueError("The engine returned invalid connection settings")
-                    yield source.read(values)
+                    yield read(values)
                 finally:
                     ask(2, "release", handle=handle)
             case _:

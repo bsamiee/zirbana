@@ -10,13 +10,12 @@ use zirbana::app::process::{Ready, Restart, Start, Supervision};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
-use zirbana::environment::{AddressedRoute, BackupPolicy, Environment, Scheduling};
+use zirbana::environment::{AddressedRoute, Backups, Environment, Scheduling};
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
-use zirbana::provider::ExistingBucket;
-use zirbana::reference::{Id, Kind, Owner, ProcessReference};
+use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana_docker::projects::Observation;
 use zirbana_lima::Change;
 use zirbana_placement::PlanError;
@@ -75,9 +74,7 @@ pub enum Scope {
         #[serde(rename = "privatePaths")]
         private_paths: zirbana_placement::network::Routes,
         #[serde(skip_serializing_if = "Option::is_none")]
-        backup: Option<Box<ExistingBucket>>,
-        #[serde(rename = "backupPolicy", skip_serializing_if = "Option::is_none")]
-        backup_policy: Option<BackupPolicy>,
+        backup: Option<Box<Backups>>,
         #[serde(rename = "backupCoverage", skip_serializing_if = "Option::is_none")]
         backup_coverage: Option<Coverage>,
         routes: Vec<AddressedRoute>,
@@ -92,7 +89,7 @@ pub enum Scope {
 #[serde(deny_unknown_fields)]
 pub struct Schema {
     pub instance: Name,
-    pub owner: Owner,
+    pub owner: Address,
     pub digest: String,
 }
 
@@ -119,11 +116,7 @@ pub struct Resource {
 #[serde(untagged)]
 pub enum Supplier {
     #[display("on {instance}")]
-    Service {
-        instance: Name,
-        #[serde_as(as = "DisplayFromStr")]
-        owner: Owner,
-    },
+    Service { instance: Name, owner: Address },
     #[display("from {process}")]
     Process { process: ProcessReference },
     #[display("unresolved ({unresolved})")]
@@ -195,7 +188,7 @@ impl Plan {
     }
 
     #[must_use]
-    pub fn assets(&self) -> &[(zirbana::machine::AssetKey, Option<zirbana_accounts::Observation<crate::accounts::AssetDetails>>)] { self.inventory().map_or(&[], |inventory| &inventory.assets) }
+    pub fn assets(&self) -> &[(Address, Option<zirbana_accounts::Observation<crate::accounts::AssetDetails>>)] { self.inventory().map_or(&[], |inventory| &inventory.assets) }
 
     #[must_use]
     pub fn partial(&self) -> bool {
@@ -209,7 +202,7 @@ impl Plan {
     }
 
     pub(crate) fn backup_unavailable(&self) -> bool {
-        matches!(&self.scope, Scope::Named { backup_policy: Some(_), backup_coverage, .. } if backup_coverage.as_ref().is_none_or(|coverage| coverage.databases.is_empty()))
+        matches!(&self.scope, Scope::Named { backup: Some(backups), backup_coverage, .. } if backups.schedule.is_some() && backup_coverage.as_ref().is_none_or(|coverage| coverage.databases.is_empty()))
     }
 
     pub(crate) fn record_inputs(&mut self, state: Option<StateBasis>, input: Option<&BuildInput>, definitions: &SchemaInputs) {
@@ -251,7 +244,7 @@ impl Plan {
         };
         let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
         let scope = Scope::Local { apply: effects(local), exec, observed: seen.map(observed) };
-        let placed = |&engine: &_| InstancePlacement { hosting: Hosting::Machine { engine, on: None }, major: None, r#move: None };
+        let placed = |&engine: &_| InstancePlacement { hosting: Hosting::Machine { engine, on: None }, major: None };
         Ok(Self::new((document, None), resources, runs, |()| None, placed, scope))
     }
 
@@ -290,16 +283,15 @@ impl Plan {
             source_tree: None,
             schemas: Vec::new(),
             backup: environment.backup.clone().map(Box::new),
-            backup_policy: environment.backup_policy,
             backup_coverage: environment.backup.as_ref().map(|_| Coverage::of(&placement.resources.instances)),
         };
         let runs = placement.processes.iter().map(|run| Run { on: copies(&run.on), ..run.clone() });
-        let placed = |InstancePlacement { hosting, major, r#move }: &_| {
+        let placed = |InstancePlacement { hosting, major }: &_| {
             let hosting = match hosting {
                 Hosting::Machine { engine, on } => Hosting::Machine { engine: *engine, on: machine(on) },
                 Hosting::Provider(offering) => Hosting::Provider(offering.clone()),
             };
-            InstancePlacement { hosting, major: *major, r#move: *r#move }
+            InstancePlacement { hosting, major: *major }
         };
         Self::new((document, Some(environment)), &placement.resources, runs, &machine, placed, scope)
     }
@@ -348,11 +340,11 @@ fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZe
         let role = need.client_type.map(|client| client.to_string()).or_else(|| need.request.queue_role().map(|role| role.to_string()));
         Some((key.to_string(), Resource { category: need.kind, role, variables: need.fields.into_iter().map(|field| field.variable).collect(), supplier }))
     });
-    let overrides = environment.and_then(|environment| environment.settings.iter().find(|set| set.app == app.id));
+    let overrides = environment.and_then(|environment| environment.overrides.iter().find(|stated| stated.app == app.id));
     let settings = app.settings.iter().map(|(key, setting)| {
         let origin = match setting {
             zirbana::app::Setting::Secret {} => SettingSource::Input(app_variable(&app.id, key)),
-            zirbana::app::Setting::Plain(_) if overrides.is_some_and(|set| set.values.contains_key(key)) => SettingSource::Environment,
+            zirbana::app::Setting::Plain(_) if overrides.is_some_and(|stated| stated.settings.contains_key(key)) => SettingSource::Environment,
             zirbana::app::Setting::Plain(_) => SettingSource::Declaration,
         };
         (VariableName::from(key), origin)

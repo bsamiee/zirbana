@@ -9,15 +9,14 @@ use validated::Validated;
 use zirbana::app::App;
 use zirbana::environment::Environment;
 use zirbana::errors::{InvalidValue, Refusal, Site, Subject, grouped, repeated};
-use zirbana::hosting::{Consumer, HostedService, Move, PlacementTarget, SelfHostedService, ServiceKind, WorkloadSelector};
+use zirbana::hosting::{HostedService, Replicas, SelfHostedService, ServiceKind, Workload};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::aws;
-use zirbana::reference::{Id, Kind, Owner};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::resource::postgres::InvalidSettings;
 
 use self::shares::{RequestedShare, requested};
-use crate::address::Address;
 use crate::catalog::{ServiceEngine, engines, instance, interface, major, requirements};
 use crate::placement::{Candidates, candidates};
 use crate::postgres::{Installation, POOLER};
@@ -27,7 +26,7 @@ use crate::postgres::{Installation, POOLER};
 mod shares;
 
 pub use shares::{BucketPolicy, DeliveryMode, MessageBinding, Share, ShareKind, resource_name};
-pub(crate) use shares::{connection_copies, requested_owner};
+pub(crate) use shares::{connection_copies, owned};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,7 +56,7 @@ impl<P> Instance<P> {
     }
 
     #[must_use]
-    pub fn address(&self) -> Address { self.name().into() }
+    pub fn address(&self) -> Address { Segment::Instance(self.name().clone()).into() }
 
     pub(crate) fn site(&self, within: &Subject) -> Site { site(self.declared(), &self.shares, within) }
 
@@ -71,10 +70,10 @@ impl<P> Instance<P> {
 }
 
 impl Instance<InstancePlacement<Candidates>> {
-    pub(crate) fn assigned(self, machine: impl FnOnce(&Name) -> Option<Id<{ Kind::Machine }>>) -> Option<Instance<InstancePlacement>> {
+    pub(crate) fn assigned(self, machine: impl FnOnce(&Address) -> Option<Id<{ Kind::Machine }>>) -> Option<Instance<InstancePlacement>> {
         let hosting = match &self.placed.hosting {
             Hosting::Provider(offering) => Hosting::Provider(offering.clone()),
-            Hosting::Machine { engine, .. } => Hosting::Machine { engine: *engine, on: machine(self.name())? },
+            Hosting::Machine { engine, .. } => Hosting::Machine { engine: *engine, on: machine(&self.address())? },
         };
         Some(Instance { placed: InstancePlacement { hosting, ..self.placed }, ..self })
     }
@@ -85,7 +84,6 @@ pub struct InstancePlacement<Machine = Id<{ Kind::Machine }>> {
     #[serde(flatten)]
     pub hosting: Hosting<Machine>,
     pub major: Option<NonZero<u16>>,
-    pub r#move: Option<Move>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -177,18 +175,18 @@ impl Group<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn site(declared: Option<&Id<{ Kind::Instance }>>, shares: &[Share], within: &Subject) -> Site {
-    let owner = || shares.first().map(|share| Site::from(Subject::Owner(share.owner.clone())));
+    let owner = || shares.first().map(|share| Site::from(share.owner.clone()));
     declared.map(Site::from).or_else(owner).unwrap_or_else(|| Site::from(within.clone()))
 }
 
 fn pooler(category: ServiceKind, name: &str) -> Option<String> { (category == ServiceKind::RelationalDatabase).then(|| format!("{name}-{POOLER}")) }
 
-fn derived(category: ServiceKind, owner: Option<&Owner>) -> Result<Name, InvalidValue> {
+fn derived(category: ServiceKind, owner: Option<&Address>) -> Result<Name, InvalidValue> {
     let service = instance(category);
     let Some(owner) = owner else { return Ok(service) };
-    let claim = match owner {
-        Owner::App { app, key } => format!("app-{}-{}", app.name(), key.as_ref().replace('_', "-").to_ascii_lowercase()),
-        Owner::Backend { name } => format!("shared-{name}"),
+    let claim = match owner.segments() {
+        [Segment::App(app), request] => format!("app-{app}-{}", request.name().into_iter().format("")).replace('_', "-").to_ascii_lowercase(),
+        shared => format!("shared-{}", shared.iter().filter_map(Segment::name).format("-")),
     };
     Name::derived(&service, &claim, (category == ServiceKind::RelationalDatabase).then_some(POOLER))
 }
@@ -206,14 +204,14 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
             Some(offering) => offering.to_string(),
             None => format!("`{}`", instance.name()),
         };
-        instance.shares.iter().map(move |share| ((namespace.clone(), &share.native_name), Site::from(Subject::Owner(share.owner.clone()))))
+        instance.shares.iter().map(move |share| ((namespace.clone(), &share.native_name), Site::from(share.owner.clone())))
     });
     let reserved = instances.iter().filter(|instance| matches!(instance.placed.provider(), Some(HostedService::AwsObjectStorage(_)))).flat_map(|instance| {
         instance
             .shares
             .iter()
             .filter(|share| aws::reserves_bucket_name(&share.native_name))
-            .map(|share| Site::from(Subject::Owner(share.owner.clone())).refuse(format!("Amazon S3 reserves the bucket name {} in its global namespace", share.native_name)))
+            .map(|share| Site::from(share.owner.clone()).refuse(format!("Amazon S3 reserves the bucket name {} in its global namespace", share.native_name)))
     });
     let names = repeated(claims, |name| format!("another instance is named `{name}`"));
     let long = instances.iter().filter(|instance| instance.placed.engine().is_some()).filter_map(|instance| {
@@ -252,10 +250,9 @@ fn grouped_shares<'definition>(
     let duplicates = defaults.iter().flat_map(|(kind, indices)| indices.iter().skip(1).map(move |&index| at(index).refuse(format!("another {kind} instance has no `serves` list"))));
     let queues = requested.iter().filter_map(RequestedShare::standalone_queue).collect::<BTreeSet<_>>();
     let misplaced = declarations.clone().filter_map(|(index, kind, instance)| {
-        let reason = instance.serves.iter().flatten().find_map(|serve| match serve {
-            Consumer::Queue(name) if kind != ServiceKind::RelationalDatabase => Some(format!("queue `{name}` needs a PostgreSQL instance")),
-            Consumer::Queue(name) if !queues.contains(name) => Some(format!("choose the receiving app to place queue `{name}` with its database")),
-            _ => None,
+        let reason = instance.serves.iter().flatten().filter(|serve| serve.kind() == Kind::Queue).find_map(|queue| match kind {
+            ServiceKind::RelationalDatabase => (!queues.contains(queue)).then(|| format!("choose the receiving app to place `{queue}` with its database")),
+            _ => Some(format!("`{queue}` needs a PostgreSQL instance")),
         });
         Some(at(index).refuse(reason?))
     });
@@ -264,16 +261,16 @@ fn grouped_shares<'definition>(
     let assignments = requested.into_iter().map(|request| {
         let (kind, server) = (request.kind, request.kind.server());
         let claimed = |category, consumer| claims.get(&(category, consumer)).into_iter().flatten().copied();
-        let serving = |category| request.consumers.iter().flat_map(move |app| claimed(category, Consumer::App((*app).clone()))).collect_vec();
+        let serving = |category| request.consumers.iter().flat_map(move |app| claimed(category, Address::from(*app))).collect_vec();
         let consumers = [kind, server].into_iter().map(serving).find(|indices| !indices.is_empty()).unwrap_or_default();
-        let queue = request.standalone_queue().into_iter().flat_map(|name| claimed(ServiceKind::RelationalDatabase, Consumer::Queue(name.clone())));
+        let queue = request.standalone_queue().into_iter().flat_map(|name| claimed(ServiceKind::RelationalDatabase, name.clone()));
         let stated = consumers
             .into_iter()
             .chain(queue)
             .unique()
             .sorted_unstable()
             .at_most_one()
-            .map_err(|choices| Refusal { related: choices.map(at).collect(), ..Site::from(Subject::Owner(request.share.owner.clone())).refuse("more than one instance serves it") })?;
+            .map_err(|choices| Refusal { related: choices.map(at).collect(), ..Site::from(request.share.owner.clone()).refuse("more than one instance serves it") })?;
         let default = || [kind, server].iter().find_map(|category| defaults.get(category)?.first().copied());
         Ok((stated.or_else(default), request))
     });
@@ -295,16 +292,16 @@ fn grouped_shares<'definition>(
 
 pub(crate) fn local_instances(document: &Document) -> (Vec<Instance>, Vec<Refusal>) {
     let root = Site::from(Subject::Local);
-    let (requests, unshared) = requested(&document.apps, &root.subject, |app| connection_copies(app.processes().map(|(_, process)| (&process.once, 1))));
+    let (requests, unshared) = requested(&document.apps, &root.subject, |app| connection_copies(app.processes().map(|(_, process)| (&process.run, 1))));
     let (groups, unassigned) = grouped_shares(requests, &document.local.self_hosted, &document.local.instances, &root);
     let (instances, unplaced): (Vec<_>, Vec<_>) = groups.into_iter().map(|group| group.into_instance(&root, Group::self_hosted)).partition_result();
     (instances, unshared.into_iter().chain(unassigned).chain(unplaced.into_iter().flatten()).collect())
 }
 
-pub(crate) fn instances<'app>(
-    document: &Document,
-    environment: &Environment,
-    apps: impl IntoIterator<Item = &'app App>,
+pub(crate) fn instances<'scope>(
+    document: &'scope Document,
+    environment: &'scope Environment,
+    apps: impl IntoIterator<Item = &'scope App>,
     weight: impl Fn(&App) -> usize,
 ) -> (Vec<Instance<InstancePlacement<Candidates>>>, Vec<Refusal>) {
     let root = Site::from(&environment.id);
@@ -312,15 +309,14 @@ pub(crate) fn instances<'app>(
     let (groups, unassigned) = grouped_shares(requests, &environment.self_hosted, &environment.instances, &root);
     let rows = environment.place.iter().enumerate().map(|(index, row)| (root.key("place").index(index), row)).collect_vec();
     let placing = |group: &Group<'_>| {
-        let matching = |kind| rows.iter().filter(move |(_, row)| matches!(row.workload, WorkloadSelector::Service(part) if ServiceKind::from(part) == kind)).collect_vec();
-        let named = group.declaration.into_iter().flat_map(|instance| rows.iter().filter(move |(_, row)| matches!(&row.workload, WorkloadSelector::Instance(id) if *id == instance.id)));
+        let matching = |kind| rows.iter().filter(move |(_, row)| matches!(row.workload, Workload::Service(part) if ServiceKind::from(part) == kind)).collect_vec();
+        let named = group.declaration.into_iter().flat_map(|instance| rows.iter().filter(move |(_, row)| row.workload == Workload::from(&instance.id)));
         let general = group.declaration.is_none_or(|instance| instance.serves.is_none()).then(|| [group.kind, group.kind.server()].map(matching).into_iter().find(|matched| !matched.is_empty()));
         named.chain(general.flatten().into_iter().flatten()).collect_vec()
     };
-    let hosted = |group: &Group<'_>| match placing(group).first().and_then(|(_, row)| row.on.as_ref()) {
-        Some(PlacementTarget::Hosted(offering)) => Some(offering),
-        Some(PlacementTarget::Machines(_)) => None,
-        None => hosted_service(document, environment, group.kind.server()),
+    let hosted = |group: &Group<'scope>| {
+        let unplaced = placing(group).first().is_none_or(|(_, row)| row.on.is_none());
+        group.declaration.and_then(|instance| instance.hosted.as_ref()).or_else(|| hosted_service(document, environment, group.kind.server()).filter(|_| unplaced))
     };
     let used = groups.iter().filter(|group| hosted(group).is_none()).map(|group| (group.kind.server(), group.engine)).collect::<BTreeSet<_>>();
     let (instances, unplaced): (Vec<_>, Vec<_>) = groups
@@ -337,12 +333,12 @@ pub(crate) fn instances<'app>(
                 };
                 let hosting = match hosted(group) {
                     Some(offering) => {
-                        let copied = row.filter(|(_, row)| row.replicas.is_some_and(|count| count.get() > 1));
+                        let copied = row.filter(|(_, row)| row.replicas != Replicas::default());
                         Validated::from(copied.map_or(Ok(Hosting::Provider(offering.clone())), |(site, _)| Err(site.key("replicas").refuse("a hosted service keeps its own copies"))))
                     }
                     None => group.self_hosted(at).map2(Validated::from(candidates(environment, &at.subject, row.map(|(site, row)| (site, *row)), 1)), |engine, on| Hosting::Machine { engine, on }),
                 };
-                hosting.map(|hosting| InstancePlacement { hosting, major: group.declaration.and_then(|instance| instance.major), r#move: group.declaration.and_then(|instance| instance.r#move) })
+                hosting.map(|hosting| InstancePlacement { hosting, major: group.declaration.and_then(|instance| instance.major) })
             })
         })
         .partition_result();

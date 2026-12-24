@@ -44,20 +44,19 @@ impl fmt::Display for Plan {
             let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string())), ("files", files.map(|count| count.to_string()))];
             writeln!(f, "{} ({keep})", stated(limits))
         })?;
-        if let Scope::Named { scheduling, routes, images, inventory, basis, source_tree, schemas, ingress, private_paths, backup, backup_policy, backup_coverage } = &self.scope {
+        if let Scope::Named { scheduling, routes, images, inventory, basis, source_tree, schemas, ingress, private_paths, backup, backup_coverage } = &self.scope {
             writeln!(f, "Scheduling {scheduling}")?;
             basis.iter().try_for_each(|basis| writeln!(f, "State revision {basis}"))?;
             source_tree.iter().try_for_each(|tree| writeln!(f, "Source tree {tree}"))?;
             schemas.iter().try_for_each(|schema| writeln!(f, "Schema {} on {} at {}", schema.owner, schema.instance, schema.digest))?;
             ingress.iter().try_for_each(|ingress| writeln!(f, "Ingress on {ingress}"))?;
             private_paths.iter().try_for_each(|(from, to, path)| writeln!(f, "Private route from {from} to {to}, {path}"))?;
-            backup.iter().try_for_each(|bucket| writeln!(f, "PostgreSQL archive bucket {}", bucket.name()))?;
-            match (backup_policy, backup_coverage) {
-                (Some(_), None) => writeln!(f, "Scheduled backups require an archive bucket")?,
+            backup.iter().try_for_each(|backups| writeln!(f, "PostgreSQL archive bucket {}", backups.store.name()))?;
+            match (backup.as_ref().and_then(|backups| backups.schedule), backup_coverage) {
                 (Some(_), Some(coverage)) if coverage.databases.is_empty() => writeln!(f, "Scheduled backups require a host-managed PostgreSQL database")?,
                 (Some(policy), Some(_)) => writeln!(f, "Archive each covered database every {}, retain {} per database", policy.every, policy.keep)?,
                 (None, Some(coverage)) if coverage.databases.is_empty() => writeln!(f, "No host-managed PostgreSQL databases to archive")?,
-                (None, _) => {}
+                (_, None) | (None, _) => {}
             }
             backup_coverage.iter().try_for_each(|coverage| {
                 coverage.databases.iter().try_for_each(|database| writeln!(f, "  Archive {database}"))?;
@@ -96,12 +95,12 @@ impl fmt::Display for Application {
 
 impl fmt::Display for Process {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Run { entry, once, on, port, published, memory, cpus, gpus, keep, .. } = &self.run;
+        let Run { entry, trigger, on, port, published, memory, cpus, gpus, keep, .. } = &self.run;
         if let Some(reason) = &self.unavailable {
             return write!(f, "cannot start ({reason})");
         }
         let command = entry.as_ref().map(|words| Quoter::new().allow_nul(true).join(words.iter().map(String::as_str))).transpose().map_err(|_| fmt::Error)?;
-        write!(f, "runs {} {once}", command.as_deref().unwrap_or("its image entry"))?;
+        write!(f, "runs {} {trigger}", command.as_deref().unwrap_or("its image entry"))?;
         if !on.is_empty() {
             write!(f, " on {}", on.iter().format_with(", ", |(machine, copies), line| line(&format_args!("{} ({copies})", machine.name()))))?;
         }
@@ -118,7 +117,7 @@ impl fmt::Display for Process {
 
 impl fmt::Display for Service {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { instance: Instance { category, shares, placed: InstancePlacement { hosting, major, r#move }, .. }, bridge, proxy, ready, roles } = self;
+        let Self { instance: Instance { category, shares, placed: InstancePlacement { hosting, major }, .. }, bridge, proxy, ready, roles } = self;
         write!(f, "({category})")?;
         if let Hosting::Machine { engine, .. } = hosting {
             write!(f, " {engine}")?;
@@ -128,7 +127,6 @@ impl fmt::Display for Service {
             Hosting::Machine { on, .. } => on.iter().try_for_each(|on| write!(f, " on {}", on.name()))?,
             Hosting::Provider(offering) => write!(f, " at {offering}")?,
         }
-        r#move.iter().try_for_each(|movement| write!(f, ", {movement} move"))?;
         if !bridge.is_empty() {
             write!(f, ", bridge {}", bridge.iter().format_with(", ", |(port, host), line| line(&format_args!("{host}:{port}"))))?;
         }

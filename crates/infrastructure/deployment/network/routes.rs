@@ -140,7 +140,7 @@ pub(super) fn destinations(environment: &Environment, vpc: &ProviderNetwork<'_>,
 
 pub(super) fn undeclared(environment: &Environment, vpc: &ProviderNetwork<'_>, state: &Snapshot<Deployed>) -> BTreeMap<IpNet, BTreeSet<IpNet>> {
     let recorded = grouped::<_, _, BTreeSet<_>>(state.journal().iter().filter_map(|(id, _)| match &id.target {
-        OperationTarget::SubnetRoute { network, subnet, destination } if *network == vpc.declared.name && state.journal().current(&id.target).is_some() => Some((*subnet, [*destination])),
+        OperationTarget::SubnetRoute { network, subnet, destination } if network == vpc.declared.id.name() && state.journal().current(&id.target).is_some() => Some((*subnet, [*destination])),
         _ => None,
     }));
     let retired = recorded.into_iter().filter_map(|(prefix, held)| Some((prefix, &held - &destinations(environment, vpc, vpc.declared_subnet(prefix)?))));
@@ -157,7 +157,7 @@ pub(super) async fn reconcile(
 ) -> Result<(), DeploymentError> {
     let mut failures = Vec::new();
     for declared in &topology.environment.networks {
-        let name = &declared.name;
+        let name = declared.id.name();
         let Some(vpc) = topology.open(declared).await? else { continue };
         let report = planned.get(name).ok_or_else(|| refuse(name, "the plan has no observations for this network"))?;
         let peered = if vpc.networks.routes_peerings() { peering::routes(topology.environment, declared, run.state()) } else { Ok(BTreeMap::new()) };
@@ -223,7 +223,7 @@ pub(super) fn find(table: &RouteTable, destination: IpNet) -> Result<Option<&Rou
 }
 
 async fn next_hop(routes: &Routes, environment: &Environment, network: &Name, route: &StaticRoute, state: &Snapshot<Deployed>) -> Result<NextHop, DeploymentError> {
-    let declared = environment.networks.iter().filter(|declaration| declaration.name == *network).flat_map(|declaration| &declaration.subnets);
+    let declared = environment.networks.iter().filter(|declaration| declaration.id.name() == network).flat_map(|declaration| &declaration.subnets);
     let gateway = declared.filter(|subnet| subnet.machines.contains(&route.via)).exactly_one();
     let gateway = gateway.map_err(|_| refuse(network, format!("{} must belong to a single gateway subnet of the network", route.via)))?;
     let (_, subnet) = segment(state, network, gateway.cidr)?;

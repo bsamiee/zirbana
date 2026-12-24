@@ -21,7 +21,17 @@ async fn a_cached_aws_identity_cannot_supply_another_accounts_billing() -> Resul
         true,
     );
     let region = "us-east-1";
-    let machine = Capacity::Aws(Ec2 { instance_type: "c8g.large".into(), region: region.into(), zone: Some("us-east-1b".into()), credential: Some("CAPACITY".parse()?) });
+    let machine = Capacity::Aws(Ec2 {
+        instance_type: "c8g.large".into(),
+        region: region.into(),
+        zone: Some("us-east-1b".into()),
+        ami: None,
+        subnet: None,
+        security_groups: Vec::new(),
+        ssh_key: None,
+        public_ip: None,
+        credential: Some("CAPACITY".parse()?),
+    });
     let scope = BillingScope::of(&machine).ok_or_else(|| io::Error::other("EC2 has no billing account"))?;
     assert_eq!(serde_json::to_value(scope)?, json!({"provider": "aws", "credential": "CAPACITY", "region": "us-east-1"}), "Cost Explorer uses the capacity credential as its billing scope");
     let start = "2026-02-01".parse::<Date>()?;
