@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -30,6 +31,14 @@ const CURRENCY: &str = "USD";
 
 #[derive(Clone)]
 struct Catalog(Arc<[Sku]>);
+
+struct Rate<'catalog> {
+    subject: &'catalog str,
+    group: &'catalog str,
+    dimension: &'catalog str,
+    amount: Decimal,
+    units: Decimal,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -125,42 +134,104 @@ pub(crate) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
 async fn price(client: &Client, machine: &MachineType, hardware: &Hardware, region: &str) -> Result<Price, ProviderError> {
     let name = machine.name.as_deref().unwrap_or_default();
     let unpriced = |reason| ProviderError::configuration(Provider::Google, name, reason);
-    let bundles_disks = machine.bundled_local_ssds.as_ref().and_then(|disks| disks.partition_count).is_some_and(|count| count > 0);
-    (!bundles_disks && !name.ends_with("-ext") && machine.is_shared_cpu != Some(true)).ok_or_else(|| unpriced("the billed share of its vCPUs, extended memory or local SSD is not reported"))?;
-    let Catalog(skus) = client.cached("", async || Skus { client: client.clone() }.list(COMPUTE_ENGINE, None, CURRENCY).await.map(|skus| Catalog(skus.into()))).await?;
-    let offered = skus.iter().filter(|sku| sku.usage.as_deref() == Some("OnDemand") && sku.regions.iter().any(|id| id == region));
-    let rate = |unit: &str, billed: &dyn Fn(&str) -> Option<usize>| {
-        let (_, sku, subject) = offered
-            .clone()
-            .filter_map(|sku| sku.description.split_once(" running").map(|(subject, _)| (sku, subject)))
-            .filter_map(|(sku, subject)| Some((billed(subject)?, sku, subject)))
-            .max_by_key(|(length, ..)| *length)?;
-        let amount = sku.prices.last().filter(|price| price.unit == unit)?.tiers.last()?.unit_price;
-        Some((subject, amount))
+    if machine.bundled_local_ssds.as_ref().and_then(|disks| disks.partition_count).is_some_and(|count| count > 0) {
+        return Err(unpriced("the billed capacity of the bundled local SSDs is unknown"));
+    }
+    let Catalog(skus) = client.cached(COMPUTE_ENGINE, async || Skus { client: client.clone() }.list(COMPUTE_ENGINE, None, CURRENCY).await.map(|skus| Catalog(skus.into()))).await?;
+    let rates = skus
+        .iter()
+        .filter(|sku| sku.usage.as_deref() == Some("OnDemand") && sku.family.as_deref() == Some("Compute") && sku.regions.iter().any(|id| id == region))
+        .filter_map(|sku| {
+            let (subject, _) = sku.description.split_once(" running in ")?;
+            let price = sku.prices.iter().max_by_key(|price| price.effective)?;
+            let rate = price.tiers.iter().max_by_key(|tier| tier.usage_start)?;
+            let units = price.base_units_per_unit?.checked_div(Duration::from_hours(1).as_secs().into())?;
+            (rate.currency == CURRENCY && price.unit.rsplit('.').next() == Some("h")).then_some(Rate {
+                subject,
+                group: sku.group.as_deref()?,
+                dimension: &price.base_unit,
+                amount: rate.unit_price,
+                units,
+            })
+        })
+        .collect::<Vec<_>>();
+    let parts = charges(&rates, name, machine, hardware).ok_or_else(|| unpriced("the regional catalog has no unique on-demand price for every part of the machine"))?;
+    let product = format!("{name} ({}, {region})", parts.iter().map(|(subject, _)| subject).format(", "));
+    Ok(Price::public(product, CURRENCY.to_owned(), parts.iter().map(|(_, amount)| amount).sum(), Charge::Usage, Period::Hour))
+}
+
+fn charges<'catalog>(rates: &[Rate<'catalog>], name: &str, machine: &MachineType, hardware: &Hardware) -> Option<Vec<(&'catalog str, Decimal)>> {
+    let cost = |rate: &Rate<'catalog>, quantity: Decimal| Some((rate.subject, rate.amount.checked_mul(quantity)?.checked_div(rate.units)?));
+    let billed = |unit: &str, quantity, select: &dyn Fn(&Rate<'_>) -> bool| {
+        let rate = rates.iter().filter(|rate| rate.dimension == unit && select(rate)).exactly_one().ok()?;
+        cost(rate, quantity)
     };
-    let (series, compact) = (name.split('-').next().unwrap_or_default(), name.replace('-', ""));
-    let of_series = |kind: &'static str| {
-        let (compact, custom) = (compact.as_str(), name.contains("custom-"));
-        move |subject: &str| {
-            let words = subject.to_ascii_lowercase();
-            let words = words.strip_suffix(kind)?.split_whitespace().collect::<Vec<_>>();
-            let family = words.first()?.replace('-', "");
-            (family.starts_with(series) && (family == series || compact.starts_with(&family)) && words.contains(&"custom") == custom && !words.iter().any(|word| matches!(*word, "sole" | "extended")))
-                .then_some(family.len())
-        }
+    if matches!(name, "f1-micro" | "g1-small") {
+        let group = name.replace('-', "");
+        return Some(vec![billed("s", Decimal::ONE, &|rate| rate.group.eq_ignore_ascii_case(&group))?]);
+    }
+    let cores = match shared_cores(name) {
+        Some(fraction) => fraction,
+        None if machine.is_shared_cpu == Some(true) => return None,
+        None => Decimal::from(hardware.vcpus?),
     };
+    let memory = Decimal::from(hardware.memory_bytes?);
+    let series = name.split('-').next()?;
+    let custom = name.contains("custom-");
+    let normal = match (name.ends_with("-ext"), series) {
+        (false, _) => memory,
+        (true, "n1" | "custom") => (cores * Decimal::new(65, 1) * Decimal::from(GIB)).min(memory),
+        (true, _) => return None,
+    };
+    let compact = name.replace('-', "");
+    let family = |label: &str| {
+        let fixed = match series {
+            "c2" => matches!(label, "Compute optimized" | "Compute optimized Instance"),
+            "m1" | "m2" => label == "Memory-optimized Instance",
+            "custom" | "n1" if custom => label == "Custom Instance",
+            _ => {
+                let text = label.strip_suffix("Instance")?.to_ascii_lowercase();
+                let mut words = text.split_whitespace();
+                let prefix = words.next()?.replace('-', "");
+                let compatible = compact.starts_with(&prefix) && prefix.starts_with(series);
+                return (compatible && words.clone().any(|word| word == "custom") == custom && !words.any(|word| matches!(word, "sole" | "extended"))).then_some(prefix.len());
+            }
+        };
+        fixed.then_some(0)
+    };
+    let piece = |unit: &str, suffix: &str, quantity| {
+        let matches = rates.iter().filter(|rate| rate.dimension == unit).filter_map(|rate| Some((family(rate.subject.strip_suffix(suffix)?)?, rate)));
+        let (specificity, rate) = matches.max_set_by_key(|(specificity, _)| *specificity).into_iter().exactly_one().ok()?;
+        Some((specificity, cost(rate, quantity)?))
+    };
+    let (cpu_series, cpu) = piece("s", " Core", cores)?;
+    let (ram_series, ram) = piece("By.s", " Ram", normal)?;
+    (cpu_series == ram_series).then_some(())?;
+    let mut parts = vec![cpu, ram];
+    if memory > normal {
+        parts.push(billed("By.s", memory - normal, &|rate| rate.subject == "Custom Extended Instance Ram")?);
+    }
+    if series == "m2" {
+        parts.push(billed("s", cores, &|rate| rate.subject == "Memory Optimized Upgrade Premium for Memory-optimized Instance Core")?);
+        parts.push(billed("By.s", memory, &|rate| rate.subject == "Memory Optimized Upgrade Premium for Memory-optimized Instance Ram")?);
+    }
     let model = |text: &str| text.to_ascii_lowercase().split(['-', ' ']).filter(|word| !matches!(*word, "tesla" | "gpu" | "")).map(str::to_owned).collect::<BTreeSet<_>>();
-    let memory = hardware.memory_bytes.map(|bytes| Decimal::from(bytes) / Decimal::from(GIB));
-    let accelerators = machine.accelerators.iter().map(|unit| {
+    for unit in &machine.accelerators {
         let wanted = model(unit.guest_accelerator_type.as_deref()?);
-        Some((unit.guest_accelerator_count?.into(), rate("h", &|subject| (subject.ends_with(" GPU") && model(subject) == wanted).then_some(0))?))
-    });
-    let rates = rate("h", &of_series(" instance core")).zip(rate("GiBy.h", &of_series(" instance ram")));
-    let rates = rates.filter(|((core, _), (ram, _))| core.strip_suffix("Core") == ram.strip_suffix("Ram"));
-    let parts = [hardware.vcpus.map(Decimal::from).zip(rates.map(|(core, _)| core)), memory.zip(rates.map(|(_, ram)| ram))];
-    let parts = parts.into_iter().chain(accelerators).collect::<Option<Vec<_>>>().ok_or_else(|| unpriced("the Cloud Billing catalog names no on-demand rate for one of its parts"))?;
-    let product = format!("{name} ({}, {region})", parts.iter().map(|(_, (subject, _))| subject).format(", "));
-    Ok(Price::public(product, CURRENCY.to_owned(), parts.iter().map(|(count, (_, amount)): &(Decimal, _)| *count * *amount).sum(), Charge::Usage, Period::Hour))
+        let count = u32::try_from(unit.guest_accelerator_count?).ok()?;
+        parts.push(billed("s", count.into(), &|rate| rate.group == "GPU" && model(rate.subject) == wanted)?);
+    }
+    Some(parts)
+}
+
+fn shared_cores(name: &str) -> Option<Decimal> {
+    let kind = name.strip_prefix("e2-")?;
+    match kind.strip_prefix("custom-").unwrap_or(kind).split('-').next()? {
+        "micro" => Some(Decimal::new(25, 2)),
+        "small" => Some(Decimal::new(5, 1)),
+        "medium" => Some(Decimal::ONE),
+        _ => None,
+    }
 }
 
 pub(crate) async fn machine_type(zone: &Zone, name: &str) -> Result<Option<MachineType>, ProviderError> {
@@ -174,8 +245,10 @@ pub(crate) fn custom_machine_type(name: &str) -> Option<MachineType> {
     let shape = shape.strip_suffix("-ext").unwrap_or(shape);
     let (cpus, memory) = shape.split_once('-')?;
     let parse = |digits: &str| (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then(|| digits.parse::<i32>().ok()).flatten();
-    let (cpus, memory) = (parse(cpus)?, parse(memory)?);
-    (cpus > 0 && memory > 0).then(|| MachineType::new().set_name(name).set_guest_cpus(cpus).set_memory_mb(memory))
+    let shared = shared_cores(name).is_some();
+    (!shared || !name.ends_with("-ext")).then_some(())?;
+    let (cpus, memory) = (if shared { 2 } else { parse(cpus)? }, parse(memory)?);
+    (cpus > 0 && memory > 0).then(|| MachineType::new().set_name(name).set_guest_cpus(cpus).set_memory_mb(memory).set_is_shared_cpu(shared))
 }
 
 pub(crate) fn hardware(found: &MachineType) -> Hardware {
