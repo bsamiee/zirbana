@@ -4,10 +4,9 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 
 use aws_sdk_iam::types::StatusType;
+use aws_sdk_s3::config::IdentityCache;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
-use aws_sdk_s3::config::{IdentityCache, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
-use aws_types::SdkConfig;
 use futures::{StreamExt, future, stream};
 use nonempty_collections::NEVec;
 use percent_encoding::percent_decode_str;
@@ -19,7 +18,7 @@ use zirbana_accounts::{Provider, ProviderError};
 
 use crate::buckets::access::decode;
 use crate::buckets::{Bucket, BucketChange, BucketSpec};
-use crate::client::{AccessKey, ObjectStorage, has_code, http_client};
+use crate::client::{AccessKey, ObjectStorage, compatible};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -83,15 +82,7 @@ impl Server {
 
     #[must_use]
     pub fn connect(endpoint: &str, region: &str, administrator: AccessKey<'_>, timeout: Duration) -> Self {
-        let shared = SdkConfig::builder()
-            .http_client(http_client())
-            .region(Region::new(region.to_owned()))
-            .endpoint_url(endpoint.to_owned())
-            .credentials_provider(SharedCredentialsProvider::new(administrator.credentials()))
-            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-            .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
-            .timeout_config(TimeoutConfig::builder().operation_timeout(timeout).build())
-            .build();
+        let shared = compatible(endpoint, region, administrator).timeout_config(TimeoutConfig::builder().operation_timeout(timeout).build()).build();
         Self::new(aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).build()), aws_sdk_iam::Client::new(&shared))
     }
 
@@ -145,10 +136,10 @@ impl Server {
     }
 
     async fn identity(&self, name: &str) -> Validated<Option<Identity>, ProviderError> {
-        match self.iam.get_user().user_name(name).send().await {
-            Ok(_) => (),
-            Err(error) if has_code(&error, "NoSuchEntity") => return Validated::Good(None),
-            Err(error) => return Validated::fail(self.storage.read_error("find the user")(error)),
+        match self.storage.setting(self.iam.get_user().user_name(name).send().await, "NoSuchEntity", "find the user") {
+            Ok(Some(_)) => {}
+            Ok(None) => return Validated::Good(None),
+            Err(error) => return Validated::fail(error),
         }
         let (keys, policy) = future::join(self.access_keys(name), self.user_policy(name)).await;
         Validated::from(keys).map2(Validated::from(policy), |keys, policy| Some(Identity { keys, policy }))
@@ -162,11 +153,8 @@ impl Server {
 
     async fn user_policy(&self, name: &str) -> Result<Option<Value>, ProviderError> {
         const READ: &str = "read the user's policy";
-        let document = match self.iam.get_user_policy().user_name(name).policy_name(name).send().await {
-            Ok(output) => output.policy_document,
-            Err(error) if has_code(&error, "NoSuchEntity") => return Ok(None),
-            Err(error) => return Err(self.storage.read_error(READ)(error)),
-        };
+        let answer = self.iam.get_user_policy().user_name(name).policy_name(name).send().await;
+        let Some(document) = self.storage.setting(answer, "NoSuchEntity", READ)?.map(|answer| answer.policy_document) else { return Ok(None) };
         let trimmed = document.trim_start();
         let decoded = (!trimmed.starts_with('{')).then(|| percent_decode_str(trimmed).decode_utf8()).transpose().map_err(ProviderError::sdk(PROVIDER, READ))?;
         decode(decoded.as_deref().unwrap_or(&document)).map(Some).map_err(ProviderError::sdk(PROVIDER, READ))
