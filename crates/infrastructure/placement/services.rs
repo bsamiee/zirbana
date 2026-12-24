@@ -218,7 +218,7 @@ pub fn hosted_service<'scope>(document: &'scope Document, environment: &'scope E
     iter::chain(&environment.hosted, &document.hosted).find(|offering| offering.serves() == category)
 }
 
-pub(crate) fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngine) -> P) -> Result<Instance<P>, Refusal> {
+pub fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngine) -> P) -> Result<Instance<P>, Refusal> {
     let base = instance(ServiceKind::ReverseProxy);
     let name = machine.map_or_else(|| Ok(base.clone()), |machine| Name::derived(&base, machine.as_ref(), None))?;
     Ok(Instance { name, declared: None, category: ServiceKind::ReverseProxy, shares: Vec::new(), placed: placed(ServiceEngine::Traefik) })

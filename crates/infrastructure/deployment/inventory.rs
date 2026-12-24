@@ -68,14 +68,26 @@ pub struct Inventory {
     #[serde_as(as = "BTreeMap<DisplayFromStr, _>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub renamed: BTreeMap<Address, Address>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub undeclared: Vec<Address>,
+    #[serde_as(as = "BTreeMap<DisplayFromStr, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub undeclared: BTreeMap<Address, Stays>,
     #[serde(skip)]
     instances: BTreeMap<Name, Address>,
     #[serde(skip)]
     pub(crate) standing: BTreeSet<Address>,
     #[serde(skip)]
     outside: BTreeSet<Name>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+pub enum Stays {
+    #[display(" until `destroy` removes it")]
+    Undeclared,
+    #[display(" with its data until `destroy --delete` names it")]
+    Data,
+    #[display(", as {_0} is protected")]
+    Protected(Address),
 }
 
 #[derive(Debug, Serialize)]
@@ -194,7 +206,7 @@ impl fmt::Display for Inventory {
             writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name.as_deref().unwrap_or_default(), peer.identity.id, peer.observed.addresses.iter().format(", "))
         })?;
         self.renamed.iter().try_for_each(|(former, current)| writeln!(f, "rename {former} to {current}, with everything recorded below it"))?;
-        self.undeclared.iter().try_for_each(|target| writeln!(f, "undeclared: {target} left the definition and stays"))?;
+        self.undeclared.iter().try_for_each(|(target, stays)| writeln!(f, "undeclared: {target} stays{stays}"))?;
         self.quota_diagnostics.iter().try_for_each(|error| writeln!(f, "quota: {error}"))?;
         self.unscheduled.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
         self.failures.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
@@ -280,7 +292,14 @@ pub(crate) async fn inventory<Machines, Processes>(
         let capacity = machine.capacity.to_string();
         (machine.id.name().clone(), Machine { capacity, requested: Demand::default(), observed, catalog_error, server: None, provision: None, host: None, services: BTreeMap::new() })
     });
-    let mut inventory = Inventory { machines: machines.collect(), missing, networks: named.networks.clone(), overlay: overlay.map(ToString::to_string), instances: placement.resources.instances.iter().map(|instance| (instance.name().clone(), instance.address())).collect(), ..Inventory::default() };
+    let mut inventory = Inventory {
+        machines: machines.collect(),
+        missing,
+        networks: named.networks.clone(),
+        overlay: overlay.map(ToString::to_string),
+        instances: placement.resources.instances.iter().map(|instance| (instance.name().clone(), instance.address())).collect(),
+        ..Inventory::default()
+    };
     inventory.zones = dns.into_iter().filter_map(|(zone, answer)| inventory.settle(zone, credentialed(answer))?).collect();
     let offers = catalogs.into_iter().filter_map(|(instance, offer)| Some((instance.name().clone(), inventory.settle(instance.address(), credentialed(offer))???)));
     inventory.databases = offers.collect();

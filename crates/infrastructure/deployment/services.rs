@@ -48,7 +48,7 @@ use crate::{DeploymentError, RecordError};
 pub(crate) mod containers;
 pub(crate) mod ports;
 pub(crate) mod postgres;
-mod seaweedfs;
+pub(crate) mod seaweedfs;
 pub(crate) mod traefik;
 pub(crate) mod valkey;
 
@@ -311,7 +311,14 @@ impl<'definition> Services<'definition> {
         });
         let containers = declared.iter().map(|container| (self.project.container_name(container.id.name()), Address::from(&container.id)));
         let installed = postgres.into_values().map(|(name, _, installed)| (name.clone(), installed));
-        Ok(Operations { plan, servers: installed.collect(), volumes, instances: self.entries.iter().map(|entry| (entry.source.name().clone(), entry.source.address())).collect(), units: services.chain(containers).collect(), unread })
+        Ok(Operations {
+            plan,
+            servers: installed.collect(),
+            volumes,
+            instances: self.entries.iter().map(|entry| (entry.source.name().clone(), entry.source.address())).collect(),
+            units: services.chain(containers).collect(),
+            unread,
+        })
     }
 
     pub(crate) async fn reconcile(

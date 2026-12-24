@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyArrayExt};
 use secrecy::ExposeSecret;
+use uuid::Uuid;
 use zirbana::app::process::{Http, HttpPath, Probe, Ready, Stop};
+use zirbana_accounts::{Lookup, Supplier};
 use zirbana_object_storage::AccessKey;
-use zirbana_object_storage::buckets::BucketSpec;
+use zirbana_object_storage::buckets::{Bucket, BucketSpec};
 use zirbana_object_storage::seaweedfs::Server;
 use zirbana_placement::catalog::{Generated, REGION};
 use zirbana_placement::services::{BucketPolicy, ShareKind};
@@ -73,11 +75,27 @@ impl Service for Seaweedfs {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn reconcile_buckets(target: ServiceTarget<'_>, wanted: &BTreeMap<&str, BucketSpec>) -> Result<Vec<DeploymentError>, DeploymentError> {
+async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let stored = target.stored;
     let administrator = AccessKey { id: stored.secret(Generated::AccessKeyId)?.expose_secret(), secret: stored.secret(Generated::SecretAccessKey)?.expose_secret(), session_token: None };
-    let reconciling = target.docker.with_loopback(stored.port(PORT)?, async |port| {
-        let server = Server::connect(&format!("http://{}:{port}", Ipv4Addr::LOCALHOST), REGION, administrator, Ready::within().into());
+    let opened = |port| Server::connect(&format!("http://{}:{port}", Ipv4Addr::LOCALHOST), REGION, administrator, Ready::within().into());
+    target.docker.with_loopback(stored.port(PORT)?, async |port| work(opened(port)).await).await
+}
+
+pub(crate) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> {
+    let deleting = connected(target, async |server| {
+        let storage: &dyn Supplier<Bucket> = server.storage();
+        match storage.find(Lookup::Id(name)).await? {
+            Some(found) => Ok(storage.delete(&found, Uuid::nil()).await.map(drop)?),
+            None => Ok(()),
+        }
+    });
+    deleting.await
+}
+
+async fn reconcile_buckets(target: ServiceTarget<'_>, wanted: &BTreeMap<&str, BucketSpec>) -> Result<Vec<DeploymentError>, DeploymentError> {
+    let stored = target.stored;
+    let reconciling = connected(target, async |server| {
         let observed = server.observe(target.shares(wanted.keys().copied()), target.bound).await;
         let planned = observed.into_iter().map(|(bucket, observed)| {
             let key = wanted.get(bucket).map(|&spec| stored.credential(bucket, Generated::AccessKeyId).map(|key| (key.expose_secret(), spec))).transpose()?;

@@ -58,6 +58,12 @@ const production = environment(
 
 Compilation refuses a former address claimed by more than one declaration, an alias of a live declaration and an alias of another kind. `override` selects the native object of an app request in one environment. An environment can state `existing` or `adopt` for a declaration, never both.
 
+Aliases take effect in the first apply that reads them. One write moves what the former address holds, and everything below it. The object keeps its native ID, name and data. An app keeps serving and keeps its releases. The plan lists each move. A second apply changes nothing, and the alias can then go. A cache starts empty under its new name. `rollback` refuses a release from before the rename of a request.
+
+`protect` covers the declaration and everything below it. The plan refuses a replacement of a protected object. `apply` and `destroy` keep one whose declaration is gone and name it. Declare it again with `protect: false` and apply that before it can go.
+
+Data outlasts the last app that uses it. Removing a database, key-value store or bucket from the definition leaves the data and its credentials. The plan lists them. `zirbana destroy production --delete app:shop/database:db` disposes of one. On a shared server that drops the database and its roles. A server of its own goes with its volume.
+
 Names follow the shared model's DNS label grammar. App keys follow the environment variable rules of every generated language, and readers spell a key that a language reserves as `class_`, `r#type` or `self_`. Checks include keys that become the same variable or property.
 
 ## [03]-[REFERENCES]

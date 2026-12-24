@@ -94,6 +94,11 @@ impl Dependencies {
 
     pub(crate) fn addresses(&self) -> impl Iterator<Item = &Address> { self.links.iter().flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
 
+    pub fn declared(&self) -> impl Iterator<Item = &Address> { self.links.iter().filter(|link| link.relation != Relation::RunsOn).flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
+
+    #[must_use]
+    pub fn declares(&self, address: &Address) -> bool { self.declared().any(|declared| declared == address) }
+
     pub(crate) fn units(&self, change: &Change) -> BTreeSet<Address> {
         let everything = || self.roots.iter().filter(|root| !change.removed || !self.retained.contains(*root)).cloned().collect();
         change.chosen.as_ref().map_or_else(everything, |chosen| chosen.iter().cloned().collect())

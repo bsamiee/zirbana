@@ -24,7 +24,8 @@ use zirbana::project::{Document, Renames};
 use zirbana::reference::{Address, Kind, LOCAL, Segment};
 use zirbana_accounts::Recorded;
 use zirbana_docker::Project;
-use zirbana_placement::services::NativeNames;
+use zirbana_placement::postgres::POOLER;
+use zirbana_placement::services::{NativeNames, reverse_proxy};
 use zirbana_provisioning::execution::{Ledger, Outputs};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Draft, Fingerprint, Revision};
@@ -35,6 +36,7 @@ use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Accounts, Secrets};
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
+use crate::ownership::unit;
 use crate::record::{Deployed, Identified};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -127,8 +129,31 @@ impl Snapshot {
     pub(crate) fn standing(&self) -> impl Iterator<Item = &Address> { self.records.iter().filter(|(_, record)| record.standing.is_some()).map(|(address, _)| address) }
 
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
-        let is_workload = |address: &Address| matches!(address.segments().first(), Some(Segment::App(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_)));
-        self.records.retain(|address, record| record.open().is_some() || !is_workload(address) || is_declared(address));
+        let is_workload =
+            |address: &Address| matches!(address.segments().first(), Some(Segment::App(_) | Segment::Bucket(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_)));
+        let is_kept = |record: &Record<Address>| record.open().is_some() || record.standing.as_ref().is_some_and(|request| request.protected);
+        let stored = &self.contents.record;
+        self.records.retain(|address, record| is_kept(record) || !is_workload(address) || is_declared(address) || stored.home(address).is_some());
+    }
+
+    pub(crate) fn protection(&self, address: &Address) -> Option<&Address> {
+        let holds = |held: &Address| address.contains(held) || self.contents.record.home(held).is_some_and(|(instance, _)| self.contents.record.address(instance).contains(address));
+        let protected = self.records.iter().filter(|(_, record)| record.standing.as_ref().is_some_and(|request| request.protected));
+        protected.map(|(held, _)| held).find(|held| holds(held))
+    }
+
+    pub(crate) fn kept_units(&self, project: &Project, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
+        let is_kept = |address: &Address| !is_declared(address) && self.protection(address).is_some();
+        let containers = self.records.keys().filter_map(|address| if let [Segment::Container(name)] = address.segments() { is_kept(address).then_some(name) } else { None });
+        let instances = self.contents.record.instances.keys().filter(|name| is_kept(&self.contents.record.address(name)));
+        let units = instances.flat_map(|name| [None, Some(POOLER)].into_iter().filter_map(|part| unit(project, name, part).ok()));
+        let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
+        containers.map(|name| project.container_name(name)).chain(units).chain(proxies.map(|proxy| project.container_name(proxy))).collect()
+    }
+
+    pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
+        let fronted = self.contents.record.proxied().filter(|name| is_kept(&self.contents.record.address(name)));
+        fronted.filter_map(|name| Some(reverse_proxy(self.contents.volumes.get(name), |engine| engine).ok()?.name().clone())).collect()
     }
 
     pub(crate) fn output<T: DeserializeOwned>(&self, address: &Address, name: &str) -> Result<Option<T>, DeploymentError> {
@@ -176,7 +201,8 @@ impl Snapshot {
 
     pub fn history(&self) -> impl DoubleEndedIterator<Item = Committed> + use<> {
         let committed = self.releases.iter().flat_map(|(holder, held)| held.iter().map(move |committed| (*holder == environment(), committed)));
-        let committed = committed.sorted_by_key(|(is_whole, committed)| (committed.at, !is_whole)).dedup_by(|(_, one), (_, other)| (one.release.revision, one.at) == (other.release.revision, other.at));
+        let committed =
+            committed.sorted_by_key(|(is_whole, committed)| (committed.at, !is_whole)).dedup_by(|(_, one), (_, other)| (one.release.revision, one.at) == (other.release.revision, other.at));
         let running = committed.scan(BTreeMap::new(), |running, (is_whole, committed)| {
             let earlier = core::mem::take(running);
             *running = if is_whole { committed.apps.clone() } else { earlier.into_iter().chain(committed.apps.clone()).collect() };
@@ -204,9 +230,14 @@ impl Snapshot {
         let retiring = self.contents.declared.iter().flat_map(|declared| &declared.retire_machines).map(|request| Address::from(&request.machine)).collect::<BTreeSet<_>>();
         self.records.retain(|address, record| !record.is_vacant() || retiring.contains(address) || !is_covered(address));
         let apps = self.records.iter().filter(|(address, _)| is_covered(address));
-        let apps = apps.filter_map(|(address, record)| if let [Segment::App(name), Segment::Release] = address.segments() { Some((name.clone(), record.basis()?)) } else { None }).collect::<BTreeMap<_, _>>();
+        let apps =
+            apps.filter_map(|(address, record)| if let [Segment::App(name), Segment::Release] = address.segments() { Some((name.clone(), record.basis()?)) } else { None }).collect::<BTreeMap<_, _>>();
         let committed = Committed { release: identity.clone(), at: Timestamp::now(), covers: apps.keys().cloned().collect(), apps };
-        let is_known = |last: &Committed| last.release == identity && (committed.apps.iter().all(|(app, request)| last.apps.get(app) == Some(request))) && (!covered.contains(&environment()) || last.apps.len() == committed.apps.len());
+        let is_known = |last: &Committed| {
+            last.release == identity
+                && (committed.apps.iter().all(|(app, request)| last.apps.get(app) == Some(request)))
+                && (!covered.contains(&environment()) || last.apps.len() == committed.apps.len())
+        };
         if self.history().next().is_some_and(|last| is_known(&last)) {
             return Ok(identity);
         }
@@ -313,11 +344,7 @@ impl ClaimStore {
         }
     }
 
-    fn renamed(
-        &self,
-        environment: &Name,
-        held: zirbana_state::Snapshot<Address, Snapshot>,
-    ) -> Result<(zirbana_state::Snapshot<Address, Snapshot>, BTreeMap<Address, Address>), StateFailure> {
+    fn renamed(&self, environment: &Name, held: zirbana_state::Snapshot<Address, Snapshot>) -> Result<(zirbana_state::Snapshot<Address, Snapshot>, BTreeMap<Address, Address>), StateFailure> {
         let Some(renames) = self.renames.get(environment).filter(|renames| renames.iter().next().is_some()) else { return Ok((held, BTreeMap::new())) };
         let moving = RefCell::new(BTreeMap::new());
         let current = |address: &Address| {
@@ -483,7 +510,10 @@ pub(crate) fn environment() -> Address { Segment::Release.into() }
 
 fn readdressed(value: Value, current: &impl Fn(&Address) -> Address) -> Value {
     let moved = |text: String| match text.parse::<Address>() {
-        Ok(address) if let next = current(&address) && next != address => next.to_string(),
+        Ok(address)
+            if let next = current(&address)
+                && next != address =>
+            next.to_string(),
         _ => text,
     };
     match value {
@@ -502,9 +532,9 @@ pub(crate) fn claimed(address: &Address) -> Address {
 }
 
 fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, is_included: impl Fn(&Address) -> bool) -> Snapshot {
-    let requests = state
-        .releases()
-        .flat_map(|release| release.addresses.iter().filter(|app| is_included(app)).filter_map(|app| Some((app.clone(), [release.values.get(&app.child(Segment::Release))?.records.values().next()?.standing.clone()?]))));
+    let requests = state.releases().flat_map(|release| {
+        release.addresses.iter().filter(|app| is_included(app)).filter_map(|app| Some((app.clone(), [release.values.get(&app.child(Segment::Release))?.records.values().next()?.standing.clone()?])))
+    });
     let released = beside.released.into_iter().chain(grouped(requests)).collect();
     state.iter().filter(|(address, _)| is_included(address)).fold(Snapshot { released, ..beside }, |held, (_, part)| held.with(part.clone()))
 }

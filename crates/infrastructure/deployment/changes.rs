@@ -9,8 +9,10 @@ use zirbana::app::App;
 use zirbana::app::process::{Restart, Start, Supervision, Trigger};
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
+use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
+use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_costs::prices::{Measure, Period, Price};
 use zirbana_placement::catalog::{Routing, interface};
@@ -21,9 +23,14 @@ use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Int
 use zirbana_provisioning::record::Record;
 
 use crate::DeploymentError;
+use crate::ingress::edge::tunnels;
 use crate::state::Snapshot;
 use crate::suppliers::change;
 use crate::worker::exchanges;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const PROTECT: &str = "protect";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,6 +40,7 @@ pub(crate) struct Changes<'run> {
     pub state: &'run Snapshot,
     pub works: &'run BTreeMap<Address, Value>,
     pub refusals: BTreeMap<Address, String>,
+    pub protected: &'run BTreeSet<Address>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -66,7 +74,11 @@ impl Changes<'_> {
     pub(crate) fn part(&mut self, address: Address, whole: &Address, stated: Value) { self.workload(address, [], stated).part_of = Some(whole.clone()); }
 
     fn converge(&mut self, address: Address, (acquisition, settled): (Action, Action), needs: impl IntoIterator<Item = Address>, work: Value) -> &mut Change<Address, Value> {
-        let standing = self.state.record(&address).and_then(|record| record.standing.as_ref()).map(|request| fields(&request.work, &work));
+        let protected = self.is_protected(&address);
+        let standing = self.state.record(&address).and_then(|record| record.standing.as_ref()).map(|request| {
+            let changed = (request.protected != protected).then(|| PROTECT.to_owned());
+            fields(&request.work, &work).into_iter().chain(changed).collect::<BTreeSet<_>>()
+        });
         let (action, reason) = match standing {
             None => (acquisition, Reason::Missing),
             Some(changed) if !changed.is_empty() => (Action::Update, Reason::Declared(changed)),
@@ -76,9 +88,11 @@ impl Changes<'_> {
         let planned = change(self.state, address.clone(), action, work);
         let reason = if planned.reason == Reason::Unfinished { planned.reason } else { reason };
         let is_recorded = planned.action != Action::Check;
-        let change = Change { dependencies: needs.into_iter().collect(), recorded: is_recorded, basis: planned.basis.filter(|_| is_recorded), reason, ..planned };
+        let change = Change { dependencies: needs.into_iter().collect(), recorded: is_recorded, basis: planned.basis.filter(|_| is_recorded), reason, protected, ..planned };
         self.ordered.entry(address).insert_entry(change).into_mut()
     }
+
+    pub(crate) fn is_protected(&self, address: &Address) -> bool { self.protected.iter().any(|held| held.contains(address)) }
 
     pub(crate) fn withdraw(&mut self, address: Address, needs: impl IntoIterator<Item = Address>) {
         let removal = change(self.state, address.clone(), Action::Remove, Value::Null);
@@ -244,6 +258,12 @@ impl Changes<'_> {
 
 // --- [ADDRESSES]
 
+pub(crate) fn protected(document: &Document, environment: Option<&Environment>) -> BTreeSet<Address> {
+    let declared = document.declarations(environment).into_iter().filter(Declaration::is_protected).map(|declaration| declaration.address);
+    let tunnels = environment.map(tunnels).into_iter().flatten().filter(|(_, (_, tunnel))| tunnel.options.protect).map(|(address, _)| address);
+    declared.chain(tunnels).collect()
+}
+
 pub(crate) fn machine(name: &Name, part: Option<Segment>) -> Address { part.into_iter().fold(Segment::Machine(name.clone()).into(), |address: Address, part| address.child(part)) }
 
 pub(crate) fn app(app: &App, part: Segment) -> Address { Address::from(&app.id).child(part) }
@@ -274,6 +294,7 @@ fn effects(change: &Change<Address, Value>, prices: Option<&[Price]>) -> (Interr
     let free = Some(Vec::new());
     match (change.address.segments(), change.action, prices) {
         (_, Action::Keep | Action::Check, _) => (Interruption::None, DataEffect::None, free),
+        _ if matches!(&change.reason, Reason::Declared(fields) if fields.iter().eq([PROTECT])) => (Interruption::None, DataEffect::None, free),
         (_, Action::Create | Action::Adopt, Some(prices)) => (Interruption::None, DataEffect::None, charges(prices)),
         ([Segment::Machine(_)], _, Some(prices)) => (Interruption::Service, DataEffect::Retained, charges(prices)),
         (_, _, Some(prices)) => (Interruption::Connections, DataEffect::Retained, charges(prices)),

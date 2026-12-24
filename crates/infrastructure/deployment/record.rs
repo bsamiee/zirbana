@@ -22,7 +22,7 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Route;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
+use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface, requirements};
 use zirbana_placement::services::NativeNames;
 use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::record::Record as Requests;
@@ -122,6 +122,17 @@ impl Record {
 
     pub(crate) fn address(&self, name: &Name) -> Address { self.instances.get(name).map_or_else(|| Segment::Instance(name.clone()).into(), |held| held.address(name)) }
 
+    pub(crate) fn home(&self, owner: &Address) -> Option<(&Name, &str)> {
+        self.instances.iter().find_map(|(name, held)| {
+            let ownership = held.ownership.as_deref().filter(|held| is_durable(held.category, held.engine))?;
+            Some((name, ownership.shares.iter().find(|(_, share)| *share == owner)?.0.as_str()))
+        })
+    }
+
+    pub(crate) fn proxied(&self) -> impl Iterator<Item = &Name> {
+        self.instances.iter().filter(|(_, held)| held.ownership.as_ref().is_some_and(|held| interface(held.category).routing == Routing::Proxied)).map(|(name, _)| name)
+    }
+
     pub(crate) fn native(&self) -> NativeNames {
         let owned = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref()?)));
         let instances = owned.clone().flat_map(|(name, held)| match &held.declared {
@@ -137,7 +148,6 @@ impl Record {
     }
 
     pub(crate) fn place<'part, P: 'part>(mut self, placed: impl IntoIterator<Item = (&'part zirbana_placement::services::Instance<P>, ServiceEngine)>) -> (Self, Vec<(Address, RecordError)>) {
-        let is_durable = |category, engine| requirements(category, engine).is_some_and(|service| service.volume.is_some());
         let placed = placed.into_iter().collect::<Vec<_>>();
         let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|held| is_durable(held.category, held.engine))?))).collect::<BTreeMap<_, _>>();
         let holders = stored.iter().flat_map(|(&name, held)| held.shares.values().map(move |owner| (owner, name))).collect::<BTreeMap<_, _>>();
@@ -171,10 +181,10 @@ impl Record {
 #[serde(deny_unknown_fields)]
 pub struct Ownership {
     category: ServiceKind,
-    engine: ServiceEngine,
+    pub(crate) engine: ServiceEngine,
     declared: Option<Id<{ Kind::Instance }>>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    shares: BTreeMap<String, Address>,
+    pub(crate) shares: BTreeMap<String, Address>,
 }
 
 #[serde_as]
@@ -261,6 +271,8 @@ pub struct CredentialRequest<'part> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn is_durable(category: ServiceKind, engine: ServiceEngine) -> bool { requirements(category, engine).is_some_and(|service| service.volume.is_some()) }
 
 pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
 

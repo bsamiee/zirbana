@@ -8,8 +8,8 @@ use zirbana::reference::{Address, Segment};
 use zirbana_accounts::Recorded;
 use zirbana_provisioning::graph::Action;
 
-use super::RemovalError;
 use super::report::ProviderImpact;
+use super::{RemovalError, protected};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::compute::{deletes_boot_disk, is_ordered, provider};
@@ -24,6 +24,9 @@ const UNMATCHED: &str = "the machine has no matching native allocation or adopti
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
 pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &Snapshot) -> Result<ProviderImpact, DeploymentError> {
+    if let Some(held) = state.protection(&(&request.machine).into()) {
+        return Err(RemovalError::refused(protected(held)).into());
+    }
     let (target, origin) = owned(request, state)?;
     let provider = provider(&request.capacity).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
     let storage = request.storage;

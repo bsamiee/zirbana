@@ -14,7 +14,7 @@ use zirbana::container;
 use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::Address;
+use zirbana::reference::{Address, Segment};
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
@@ -24,6 +24,7 @@ use zirbana_leases::Client;
 use zirbana_machine::Machine;
 use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
+use zirbana_service_manager::ServiceId;
 use zirbana_service_manager::plan::Plan as Supervision;
 
 use self::start::Starting;
@@ -43,7 +44,7 @@ use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::Operations;
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::state::{Claim, ClaimStore, local};
+use crate::state::{Claim, ClaimStore, Snapshot, local};
 use crate::worker::finish;
 use crate::{DeploymentError, Exchange};
 
@@ -234,13 +235,24 @@ impl<'run> LocalEnvironment<'run> {
         Services::resolve(&self.project, &self.resources.instances, &self.document.local.postgres, self.bound, inputs)
     }
 
-    async fn supervision(&self) -> Result<(Vec<Installation>, Supervision), DeploymentError> {
+    fn keeps(&self, state: &Snapshot, address: &Address) -> bool { state.protection(address).is_some() && !self.resources.dependencies(self.document).declares(address) }
+
+    async fn supervision(&self, state: &Snapshot) -> Result<(Vec<Installation>, Supervision), DeploymentError> {
         let (host, prefix, services) = (self.host, service_prefix(&self.project), manager(Machine::Local, &self.host.home));
         let wanted = self.resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
+        let is_kept = |service: &ServiceId| service.name.strip_prefix(&prefix).and_then(|name| Some(Segment::Daemon(name.parse().ok()?))).is_some_and(|daemon| self.keeps(state, &daemon.into()));
         let scopes = self.scopes();
-        let (installed, planned) = tokio::join!(installations(host, &scopes), async { services.plan(&prefix, &wanted, &services.observe(&prefix, &wanted).await?) });
+        let (installed, planned) =
+            tokio::join!(installations(host, &scopes), async { Ok(services.plan(&prefix, &wanted, &services.observe(&prefix, &wanted).await?)?.of(|service| !is_kept(service))) });
         let installed = installed.map_or_else(Validated::Fail, Validated::Good);
         installed.map2(planned.map_or_else(Validated::Fail, Validated::Good), |installed, planned| (installed, planned)).ok().map_err(|failures| refused(failures, &prefix, None))
+    }
+
+    fn disposable(&self, observed: Observation, state: &Snapshot) -> Observation {
+        let declared = self.resources.dependencies(self.document);
+        let kept = state.kept_units(&self.project, |address| declared.declares(address));
+        let containers = observed.containers.into_iter().filter(|held| name_of(held).is_none_or(|name| !kept.contains(name)));
+        Observation { containers: containers.collect(), ..observed }
     }
 
     async fn operations(

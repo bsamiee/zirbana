@@ -59,6 +59,14 @@ pub(crate) const fn engine(placed: ServiceEngine) -> Option<Engine> {
     }
 }
 
+pub(crate) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> {
+    let clearing = target.docker.with_loopback(target.stored.port(PORT)?, async |port| {
+        let server = Server::connect(port, target.stored.secret(Generated::Password)?, Ready::within().into()).await?;
+        Ok::<_, DeploymentError>(server.clear(name).await?)
+    });
+    clearing.await
+}
+
 async fn reconcile_users(target: ServiceTarget<'_>, wanted: &BTreeSet<&str>) -> Result<Vec<DeploymentError>, DeploymentError> {
     let users = target.shares(wanted.iter().copied()).into_iter().map(|user| {
         let password = wanted.contains(user).then(|| target.stored.credential(user, Generated::Password)).transpose()?;

@@ -271,6 +271,14 @@ impl Trial {
         Ok(options.password(secret(&instance, Generated::Password)?.expose_secret()).database("web_db").ssl_mode(PgSslMode::Disable).connect().await?)
     }
 
+    async fn shared_databases(&self) -> Result<Vec<String>, Box<dyn Error>> {
+        let record = self.state().await?.contents.record;
+        let instance = record.instances.into_iter().find(|(name, _)| name.as_ref() == "rows").map(|(_, held)| held).ok_or("no shared server is recorded")?;
+        let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(recorded_port(&instance, PORT)?.get()).username("postgres");
+        let mut server = options.password(secret(&instance, Generated::Password)?.expose_secret()).database("postgres").ssl_mode(PgSslMode::Disable).connect().await?;
+        Ok(sqlx::query_scalar("SELECT datname::text FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'").fetch_all(&mut server).await?)
+    }
+
     async fn insert(&self) -> Result<i64, Box<dyn Error>> {
         let mut database = self.database(PORT).await?;
         sqlx::query("CREATE TABLE sentinel (project text NOT NULL)").execute(&mut database).await?;
@@ -817,8 +825,85 @@ async fn a_rename_keeps_the_database_the_routes_and_the_releases_of_an_app(#[cas
             Err(refused) => refused.to_string().contains("app:shop/database:db was renamed or removed after that release").then_some("other"),
         };
         let expected = if key == "db" { "first" } else { "other" };
-        assert_eq!((word, served().await.as_deref(), services(&running().await?)), (Some(expected), Some(expected), services(&first)), "a release from before the rename returns with its database, or not at all");
+        assert_eq!(
+            (word, served().await.as_deref(), services(&running().await?)),
+            (Some(expected), Some(expected), services(&first)),
+            "a release from before the rename returns with its database, or not at all"
+        );
         Ok(())
+    }))
+    .await
+}
+
+// --- [DISPOSAL]
+
+#[rstest]
+#[case::on_servers_of_its_own("dispose-alone", json!([]), false)]
+#[case::on_shared_servers(
+    "dispose-shared",
+    json!([
+        { "service": "postgres", "id": "instance:rows", "serves": ["app:web", "app:blog"] },
+        { "service": "bucket", "id": "instance:files", "serves": ["app:web", "app:blog"] },
+        { "service": "kv", "id": "instance:keys", "serves": ["app:web", "app:blog"] }
+    ]),
+    true
+)]
+#[tokio::test]
+async fn data_outlasts_its_app_until_a_removal_names_it_and_protection_is_gone(#[case] case: &str, #[case] instances: Value, #[case] is_shared: bool) -> Result<(), Box<dyn Error>> {
+    let resources = json!({ "db": { "postgres": { "protect": true } }, "files": { "bucket": {} }, "keys": { "kv": {} } });
+    let app = |name: &str, held: Value| json!({ "id": format!("app:{name}"), "source": source(), "resources": held, "processes": { "serve": { "entry": ENTRY } } });
+    let blog = app("blog", if is_shared { json!({ "db": { "postgres": {} }, "files": { "bucket": {} }, "keys": { "kv": {} } }) } else { json!({}) });
+    let web = app("web", resources);
+    Box::pin(prepared(case, (json!([web.clone(), blog]), instances, None), async |trial| {
+        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
+        let declared = fs_err::read_to_string(&definition)?;
+        let (stated, placed) = (format!("{web},"), r#""place":[{"on":"machine:web","replicas":2,"workload":"app:web/process:serve"}]"#);
+        let gone = declared.replace(&stated, "").replace(r#""app:web","#, "").replace(placed, r#""place":[]"#);
+        assert!(!gone.contains("app:web"), "{gone}");
+        let run = async |arguments: &[&str]| -> Result<String, Box<dyn Error>> { Ok(String::from_utf8(succeeded(timeout(WITHIN, trial.command(&trial.author, arguments).output()).await??)?)?) };
+        let apply = async |text: &str| -> Result<(), Box<dyn Error>> {
+            fs_err::write(&definition, text)?;
+            assert_eq!(read::<Partial>(run(&["apply", "--json", &environment]).await?.as_bytes())?.failures, Vec::<String>::new());
+            Ok(())
+        };
+        let servers = async || -> Result<BTreeSet<String>, Box<dyn Error>> {
+            Ok(trial.workloads().await?.into_iter().filter(|(name, held)| held.state == RUNNING && !name.contains(".app.")).map(|(name, _)| name).collect())
+        };
+        let volumes = async || -> Result<BTreeSet<String>, Box<dyn Error>> {
+            Ok(trial.docker.observe_project(&trial.project, NonZero::<usize>::MIN).await.map_err(|failed| format!("{failed:?}"))?.volumes.into_iter().map(|volume| volume.name).collect())
+        };
+        let requests = ["app:web/bucket:files", "app:web/database:db", "app:web/kv:keys"];
+        let recorded = async || -> Result<BTreeSet<String>, Box<dyn Error>> {
+            Ok(trial.state().await?.records.iter().filter(|(_, record)| !record.is_vacant()).map(|(address, _)| address.to_string()).filter(|address| address.starts_with("app:web/")).collect())
+        };
+        let destroy = async |data: &[&str]| run(&[&["destroy", &environment, "--apply"][..], &data.iter().flat_map(|name| ["--delete", *name]).collect::<Vec<_>>()].concat()).await;
+
+        apply(&declared).await?;
+        let (first, held) = (servers().await?, volumes().await?);
+        apply(&gone).await?;
+        let plan = run(&["plan", &environment]).await?;
+        assert!(plan.contains("app:web/database:db stays, as app:web/database:db is protected"), "{plan}");
+        assert!(plan.contains("app:web/bucket:files stays with its data until `destroy --delete` names it"), "{plan}");
+        let kept = servers().await?;
+        assert!(kept.iter().any(|name| name.ends_with(if is_shared { ".rows" } else { "-app-web-db" })), "the server of the protected database runs on: {kept:?}");
+        assert_eq!((volumes().await?, recorded().await?), (held.clone(), requests.map(str::to_owned).into()));
+        let refused = destroy(&["app:web/database:db"]).await.err().map_or_default(|error| error.to_string());
+        assert!(refused.contains("only retained data can be selected"), "{refused}");
+        assert!(destroy(&[]).await?.contains("app:web/database:db is protected"), "a removal names what protection keeps");
+
+        apply(&declared.replace(r#""protect":true"#, r#""protect":false"#)).await?;
+        assert_eq!(servers().await?, first, "the app finds its servers and their data again");
+        apply(&gone).await?;
+        assert_eq!(volumes().await?, held);
+        let removed = destroy(&requests).await?;
+        assert!(requests.iter().all(|address| removed.contains(&format!("removed {address}"))), "{removed}");
+        assert_eq!((recorded().await?, volumes().await?.len()), (BTreeSet::new(), if is_shared { held.len() } else { 0 }));
+        if is_shared {
+            let mut rows = trial.shared_databases().await?;
+            rows.sort_unstable();
+            assert_eq!(rows, ["blog_db"], "the neighbor keeps its database");
+        }
+        apply(&gone).await
     }))
     .await
 }

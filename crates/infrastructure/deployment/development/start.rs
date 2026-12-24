@@ -198,7 +198,7 @@ impl<'run> Starting<'run> {
 
     async fn supervise(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { host, resources, project, bound, .. } = self.environment;
-        supervise((Machine::Local, &host.home), &host.root, (project, None), (&resources.daemons, &|_| true), *bound).await
+        supervise((Machine::Local, &host.home), &host.root, (project, None), (&resources.daemons, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into())), *bound).await
     }
 
     // --- [SERVICES]
@@ -214,7 +214,8 @@ impl<'run> Starting<'run> {
                 None => observed.clone(),
                 Some(_) => docker.observe_project(project, *bound).await?,
             };
-            let (record, replaced, operations) = self.environment.operations(&services, (docker, daemon), observed, self.claim.state().contents.record.clone(), taken).await?;
+            let (record, replaced, operations) =
+                self.environment.operations(&services, (docker, daemon), self.environment.disposable(observed, &self.claim.state()), self.claim.state().contents.record.clone(), taken).await?;
             let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&services.address(name))));
             let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
             let drawing = |state: &mut crate::state::Snapshot| {
@@ -333,7 +334,8 @@ impl<'run> Starting<'run> {
         let state = self.app(app)?;
         let launched = core::mem::take(&mut *state.launched.lock().unwrap_or_else(PoisonError::into_inner));
         let kept = launched.iter().collect::<Vec<_>>();
-        let retired = retire(docker, &self.project, &kept, listed.iter().filter(|held| application(held).is_some_and(|held| state.app.names().any(|name| *name == held))), false, self.environment.bound).await;
+        let retired =
+            retire(docker, &self.project, &kept, listed.iter().filter(|held| application(held).is_some_and(|held| state.app.names().any(|name| *name == held))), false, self.environment.bound).await;
         *state.launched.lock().unwrap_or_else(PoisonError::into_inner) = launched;
         retired
     }

@@ -12,7 +12,6 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Visibility;
 use zirbana_docker::Docker;
 use zirbana_docker::projects::Observation;
-use zirbana_placement::services::Hosting;
 
 use super::observation::{Desired, observed};
 use super::report::{Effect, Location, Outcome, Retained, Stage, Target};
@@ -30,7 +29,7 @@ use crate::state::Snapshot;
 pub(super) struct Inputs<'definition> {
     pub(super) named: &'definition Environment,
     pub(super) operator: Operator<'definition>,
-    desired: Desired,
+    pub(super) desired: Desired,
 }
 
 impl<'definition> Inputs<'definition> {
@@ -43,13 +42,15 @@ impl<'definition> Inputs<'definition> {
             (Selection::Obsolete { .. }, []) if named.instances.is_empty() && named.place.is_empty() && named.hosted.is_empty() && document.hosted.is_empty() => Desired::default(),
             (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::refused("workload retirement cannot retire a provider machine").into()),
             (Selection::Obsolete { .. } | Selection::Workloads, _) => {
-                let placed = crate::plan::placement(document, named, &operator.state().await?.native())?;
+                let state = operator.state().await?;
+                let placed = crate::plan::placement(document, named, &state.native())?;
+                let proxies = state.proxies(|address| placed.dependencies.declares(address) || state.protection(address).is_some());
                 let published = placed.routes.iter().filter(|route| matches!(selection, Selection::Obsolete { .. }) && route.route.visibility == Visibility::Public);
                 Desired {
                     applications: placed.processes.into_iter().map(|placed| placed.process).collect(),
                     containers: placed.resources.containers.into_iter().map(|container| container.id).collect(),
-                    instances: placed.resources.instances.iter().map(|instance| instance.name().clone()).collect(),
-                    hosted: placed.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect(),
+                    instances: placed.resources.instances.iter().map(|instance| instance.name().clone()).chain(proxies).collect(),
+                    declared: placed.dependencies.declared().cloned().collect(),
                     public_domains: published.map(|route| route.address.fqdn.clone()).collect(),
                 }
             }
@@ -120,7 +121,7 @@ impl Inputs<'_> {
             }
         });
         let (dns, providers) = tokio::join!(
-            stream::iter(state.records.iter().filter(|(address, record)| !record.is_vacant() && self.is_obsolete_route(address)))
+            stream::iter(state.records.iter().filter(|(address, record)| !record.is_vacant() && self.is_obsolete_route(address) && state.protection(address).is_none()))
                 .map(async |(address, _)| {
                     let docker = |machine: &Id<{ Kind::Machine }>| machines.get(machine).map(|runtime| &runtime.docker);
                     (address.clone(), dns::withdrawn(recorded, project, accounts, docker, (address, state)).await)
@@ -176,7 +177,7 @@ impl Inputs<'_> {
             }
         }
         if let Selection::Obsolete { data } = selection {
-            let (effects, kept) = Box::pin(removal.discover(state, &self.desired.hosted, data)).await?;
+            let (effects, kept) = Box::pin(removal.discover(state, (&self.desired.declared, &machines), data)).await?;
             actions.extend(effects);
             outcomes.extend(kept);
         }

@@ -452,6 +452,15 @@ fn by_database(failures: impl IntoIterator<Item = (String, PostgresError)>) -> B
 // --- [EXECUTION]
 
 impl Server<'_> {
+    pub async fn drop_database(&self, database: &str, roles: &RoleNames) -> Result<(), PostgresError> {
+        let dropping = self.endpoints.with_session(self.endpoints.database, async |connection| {
+            execute_formatted(connection, sqlx::query_scalar("SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', $1::text)").bind(database)).await?;
+            let logins = "SELECT format('DROP ROLE IF EXISTS %s', string_agg(quote_ident(role), ', ')) FROM unnest($1::text[]) role";
+            Ok(execute_formatted(connection, sqlx::query_scalar(logins).bind(roles.iter().collect::<Vec<_>>())).await?)
+        });
+        dropping.await
+    }
+
     pub async fn apply<'credentials, E: From<PostgresError>>(
         &self,
         plan: &ServerPlan,

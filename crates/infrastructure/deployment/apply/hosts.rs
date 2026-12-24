@@ -11,6 +11,7 @@ use zirbana::daemon::{Daemon, OUTBOX_RELAY};
 use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
+use zirbana_docker::containers::name_of;
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::images::Image;
 use zirbana_docker::projects::Observation;
@@ -34,8 +35,8 @@ use crate::machines::daemons::{located, supervise};
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::record::Record;
-use crate::services::Services;
 use crate::release::{Running, containers, images, kept};
+use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
 use crate::storage::refused;
@@ -224,6 +225,8 @@ impl<'run> Deploying<'run> {
                 None => observed.clone(),
                 Some(_) => docker.observe_project(project, self.bound).await?,
             };
+            let kept = self.planning.kept_units();
+            observed.containers.retain(|held| name_of(held).is_none_or(|name| !kept.contains(name)));
             observed.retain_others = !self.planning.is_complete();
             let (mut record, refused) = services.credentials(self.claim.state().contents.record.clone(), &observed);
             let is_drawn = |instance: &Name| {
@@ -307,7 +310,7 @@ impl<'run> Deploying<'run> {
         let desired = self.placement.resources.daemons.iter().cloned().chain(relay);
         let archived = continuity::schedule::required(self.named, &host.target.instances);
         let secrets = &self.operator.held.names;
-        let is_included = |daemon: &Id<{ Kind::Daemon }>| daemon.name().as_ref() == OUTBOX_RELAY || self.planning.includes(&daemon.into());
+        let is_included = |daemon: &Id<{ Kind::Daemon }>| daemon.name().as_ref() == OUTBOX_RELAY || self.planning.includes(&daemon.into()) && !self.planning.keeps(&daemon.into());
         let wanted = desired.into_iter().filter(|daemon| daemon.on == host.machine.id).map(|daemon| Daemon { on: (), ..daemon }).collect();
         let supervising = async {
             let machine = zirbana_machine::Machine::from(runtime.connection.clone());

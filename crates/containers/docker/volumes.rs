@@ -23,7 +23,7 @@ impl Docker {
         Ok(observed)
     }
 
-    pub(crate) async fn remove_volume(&self, name: &str) -> Result<(), DockerError> { found(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await).map(drop) }
+    pub async fn remove_volume(&self, name: &str) -> Result<(), DockerError> { found(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await).map(drop) }
 
     pub(crate) async fn volumes(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> { Ok(self.volume_inventory(filters).await?.0) }
 

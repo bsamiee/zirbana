@@ -48,7 +48,9 @@ struct Group {
 
 impl Operations {
     pub(crate) fn removals(self) -> Plan {
-        Plan { steps: self.plan.steps.into_iter().filter(|step| matches!(step.change, Change::Remove { .. })).map(|step| Step { change: step.change, needs: BTreeSet::new() }).collect() }
+        let steps = self.plan.steps.into_iter().filter(|step| matches!(step.change, Change::Remove { .. })).collect::<Vec<_>>();
+        let leaving = steps.iter().flat_map(|step| step.change.resources()).collect::<BTreeSet<_>>();
+        Plan { steps: steps.into_iter().map(|step| Step { needs: &step.needs & &leaving, ..step }).collect() }
     }
 
     pub(crate) fn without_removals(self) -> Self {
@@ -187,7 +189,13 @@ pub(crate) fn settle(step: &provisioning::Step<'_, Address, DeploymentError>, ow
     step.settle_part(&part(owner), result.map(|()| Outputs::default()));
 }
 
-async fn record_volumes(docker: &Docker, (record, instances): (&mut Record, &BTreeMap<Name, Address>), volumes: Vec<ServiceVolume>, bound: NonZero<usize>, complete: bool) -> Vec<(Option<Address>, DeploymentError)> {
+async fn record_volumes(
+    docker: &Docker,
+    (record, instances): (&mut Record, &BTreeMap<Name, Address>),
+    volumes: Vec<ServiceVolume>,
+    bound: NonZero<usize>,
+    complete: bool,
+) -> Vec<(Option<Address>, DeploymentError)> {
     let held = &*record;
     let observing = stream::iter(volumes)
         .map(async |ServiceVolume { instance, unit, postgres }| {

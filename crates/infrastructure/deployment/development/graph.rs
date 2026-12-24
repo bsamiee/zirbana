@@ -36,7 +36,9 @@ impl LocalEnvironment<'_> {
     pub(super) fn graph(&self, state: &Snapshot, is_docker_used: bool, effects: &BTreeMap<Address, Vec<Effect>>) -> Result<Graph<Address, Value>, DeploymentError> {
         let (name, resources, works) = (&literal!(Name, LOCAL), &self.resources, self.works()?);
         let is_standing = |address: &&Address| effects.get(*address).is_none_or(|held| !held.iter().any(Effect::is_changing));
-        let mut changes = Changes { ordered: BTreeMap::new(), standing: state.standing().filter(is_standing).cloned().collect(), state, works: &works, refusals: BTreeMap::new() };
+        let protected = crate::changes::protected(self.document, None);
+        let mut changes =
+            Changes { ordered: BTreeMap::new(), standing: state.standing().filter(is_standing).cloned().collect(), state, works: &works, refusals: BTreeMap::new(), protected: &protected };
         if self.lifetime != Lifetime::Command {
             let engine = (!self.scopes().is_empty()).then(|| here(None));
             engine.iter().for_each(|engine| _ = changes.add(engine.clone(), Action::Check, []));
@@ -108,7 +110,7 @@ impl LocalEnvironment<'_> {
             };
             Ok::<_, DeploymentError>((needed, restarted, agent, engine))
         };
-        let (planned, reached, inputs) = tokio::join!(self.supervision(), Box::pin(observing), self.schemas());
+        let (planned, reached, inputs) = tokio::join!(self.supervision(state), Box::pin(observing), self.schemas());
         let ((install, supervision), (needed, restarted, agent, engine)) = both(planned, reached)?;
         let runtime = local::guest(LIMA_INSTANCE, &needed, &restarted).into_iter().chain(local::supervised(Resource::Daemon, &agent)).collect::<Vec<_>>();
         let is_docker_used = self.needs_docker() || runtime.iter().any(Effect::is_changing) || engine.as_ref().is_some_and(|(.., observed)| self.owns_objects(observed));
@@ -123,7 +125,7 @@ impl LocalEnvironment<'_> {
         let mut effects = prepared.into_iter().chain(supervised).collect::<Vec<_>>();
         if let Some((docker, daemon, observed)) = engine.as_ref().filter(|_| is_docker_used) {
             let record = state.contents.record.clone();
-            let (_, _, Operations { plan, units, unread, .. }) = self.operations(&services, (docker, daemon), observed.clone(), record, &services.reserved_ports()).await?;
+            let (_, _, Operations { plan, units, unread, .. }) = self.operations(&services, (docker, daemon), self.disposable(observed.clone(), state), record, &services.reserved_ports()).await?;
             refused.extend(unread);
             let owner = |name: &str| units.get(name).map_or_else(|| here(Some(Segment::Services)), part);
             effects.extend(plan.steps.iter().map(|step| (owner(step.change.resources().first().name()), vec![Effect::from(&step.change)])));

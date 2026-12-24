@@ -69,6 +69,30 @@ impl Server {
     }
 }
 
+impl Server {
+    pub async fn clear(&self, user: &str) -> Result<(), ValkeyError> {
+        const PAGE: usize = 1_000;
+        let mut cursor = 0;
+        loop {
+            let mut scan = cmd("SCAN");
+            scan.arg(cursor).arg("MATCH").arg(key_pattern(user)).arg("COUNT").arg(PAGE);
+            let (next, keys) = scan.query_async::<(u64, Vec<Vec<u8>>)>(&mut self.0.clone()).await.map_err(ValkeyError::command(user, "SCAN"))?;
+            if !keys.is_empty() {
+                Cmd::unlink(keys).query_async::<u64>(&mut self.0.clone()).await.map_err(ValkeyError::command(user, "UNLINK"))?;
+            }
+            cursor = next;
+            if cursor == 0 {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn key_pattern(user: &str) -> String {
+    let escaped = user.chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter]));
+    escaped.chain([':', '*']).collect()
+}
+
 fn unscoped(commands: Vec<CommandEntry>) -> Vec<String> {
     let is_unscoped = |(name, _, flags, first_key, _, _, categories, _, keys, _): CommandEntry| {
         let reaches_data = flags.iter().any(|flag| matches!(flag.as_str(), "readonly" | "write"));
@@ -96,8 +120,7 @@ fn changes(user: &str, passwords: &[&SecretString], held: Option<&[u8]>, unscope
 }
 
 fn scoped(user: &str, unscoped: &[String]) -> Vec<Rule> {
-    let escaped = user.chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter]));
-    let pattern = escaped.chain([':', '*']).collect::<String>();
+    let pattern = key_pattern(user);
     let scope = [Rule::Pattern(pattern.clone()), Rule::ResetChannels, Rule::Channel(pattern), Rule::RemoveCategory("all".to_owned())];
     let granted = ["read", "write", "hash", "connection", "transaction", "scripting", "pubsub"].map(|category| Rule::AddCategory(category.to_owned()));
     let global =

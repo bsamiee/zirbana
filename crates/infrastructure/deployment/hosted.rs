@@ -22,7 +22,7 @@ use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Lookup, Observation, Recorded, Scope, Supplier};
 use zirbana_managed_databases::offers::Offer;
 use zirbana_managed_databases::pools::{self, Pool};
-use zirbana_managed_databases::servers::{self, Access, Capacity, Endpoint, Engine, Server};
+use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
@@ -143,8 +143,8 @@ impl Cluster<'_> {
     ) -> Result<(HostedEndpoint, BTreeMap<Address, DeploymentError>), DeploymentError> {
         let (name, pools) = (self.name, self.team as &dyn Supplier<Pool>);
         let access = self.team.connection(cluster, false).await?;
-        let administrator = access.login.as_ref().ok_or_else(|| refuse(name, "the provider supplied no administrator"))?;
         let (host, port) = endpoint(name, &access.endpoint)?;
+        let endpoints = administered(name, &access)?;
         let logins = instance.shares.iter().flat_map(|share| [share.native_name.clone(), engine_role(&share.native_name, EngineRole::Reader)]).collect::<Vec<_>>();
         claim
             .update(|state| {
@@ -167,17 +167,6 @@ impl Cluster<'_> {
         let databases = requests.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
         let recorded = postgres::recorded_roles(&requests, record);
         let spec = zirbana_postgres::ServerSpec { databases: &databases, logins: &[], recorded: &recorded, .. };
-        let endpoints = Endpoints {
-            host: &access.endpoint.host,
-            server: port,
-            ssl_mode: PgSslMode::Require,
-            authority: access.authority.as_deref(),
-            administrator: &administrator.user,
-            superuser: false,
-            password: &administrator.password,
-            database: access.database.as_deref().ok_or_else(|| refuse(name, "the provider supplied no maintenance database"))?,
-            ..
-        };
         let server = postgres::server(endpoints, bound);
         let (observed, unread) = server.observe(&spec, &postgres::passwords(record)).await?;
         let is_selected = |database: &str| postgres::owner(&requests, database).is_none_or(is_included);
@@ -347,6 +336,15 @@ pub(crate) async fn find(accounts: &Accounts, state: &Snapshot, address: &Addres
     is_same.then_some(found).ok_or_else(|| refused(address, "differs from its recorded owner"))
 }
 
+pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let address = instance.child(Segment::Runtime);
+    let (configuration, held) = configuration(state, &address)?.zip(state.held(&address)?).ok_or_else(|| refused(&address, "has no recorded database"))?;
+    let team = configuration.account(accounts).await?;
+    let access = team.connection(&configuration.recorded(&team, &address, &held).await?, false).await?;
+    let name = Name::try_new(&*configuration.resource)?;
+    Ok(postgres::server(administered(&name, &access)?, bound).drop_database(database, &postgres::role_names(database)).await?)
+}
+
 pub(crate) async fn remove(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address.clone();
     let (configuration, held) = configuration(state, address)?.zip(state.held(address)?).ok_or_else(|| refused(address, "has no recorded database"))?;
@@ -369,6 +367,21 @@ fn endpoint(name: &Name, Endpoint { host, port, .. }: &Endpoint) -> Result<(Host
         Err(_) => Host::parse(host).map_err(|source| refuse(name, source.to_string()))?,
     };
     Ok((host, port))
+}
+
+fn administered<'access>(name: &Name, access: &'access Connection) -> Result<Endpoints<'access>, DeploymentError> {
+    let administrator = access.login.as_ref().ok_or_else(|| refuse(name, "the provider supplied no administrator"))?;
+    Ok(Endpoints {
+        host: &access.endpoint.host,
+        server: endpoint(name, &access.endpoint)?.1,
+        ssl_mode: PgSslMode::Require,
+        authority: access.authority.as_deref(),
+        administrator: &administrator.user,
+        superuser: false,
+        password: &administrator.password,
+        database: access.database.as_deref().ok_or_else(|| refuse(name, "the provider supplied no maintenance database"))?,
+        ..
+    })
 }
 
 fn refuse(name: &Name, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: name.clone(), reason: reason.into() } }

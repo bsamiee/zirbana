@@ -36,7 +36,7 @@ use crate::application::image::Builds;
 use crate::apply::graph::{Planning, Proposed};
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run, SYSTEM};
-use crate::inventory::{Reached, inventory, unread};
+use crate::inventory::{Reached, Stays, inventory, unread};
 use crate::network::Topology;
 use crate::operator::Operator;
 use crate::release::{Contents, Running};
@@ -198,8 +198,7 @@ fn unavailable(declaration: &Declaration<'_>) -> Vec<Refusal> {
             Some("reading this object through `existing` is unavailable. `adopt` takes it over"),
         (_, Origin::Existing(_) | Origin::Adopt(_)) => Some("using an existing object here is unavailable"),
     };
-    let protected = declaration.is_protected().then_some("protecting a recorded object through `protect` is unavailable");
-    [origin, protected].into_iter().flatten().map(|reason| at.clone().refuse(reason)).collect()
+    origin.into_iter().map(|reason| at.clone().refuse(reason)).collect()
 }
 
 fn unavailable_options(document: &Document, named: &Environment) -> Vec<Refusal> {
@@ -353,9 +352,15 @@ async fn observe<'project>(
         }
     }
     if let Some(state) = &state {
-        let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect();
         inventory.renamed.clone_from(&state.moving);
-        inventory.undeclared = crate::retirement::resources::undeclared(state, named, &hosted);
+        inventory.undeclared = crate::retirement::resources::undeclared(state, named, |address| placement.dependencies.declares(address))
+            .into_iter()
+            .map(|address| {
+                let reason =
+                    state.protection(&address).map_or_else(|| state.contents.record.home(&address).map_or(Stays::Undeclared, |_| Stays::Data), |protected| Stays::Protected(protected.clone()));
+                (address, reason)
+            })
+            .collect();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     let (backend, repository) = (&document.backend, document.registry(named).map(AsRef::as_ref));
@@ -399,6 +404,7 @@ async fn observe<'project>(
             let covered = document.apps.iter().filter(|app| accepted.processes.iter().any(|placed| placed.process.app == app.id) && (chosen.is_empty() || chosen.contains(&app.id)));
             let contents = covered.map(|app| Ok((app.id.name().clone(), Contents::new(app, (named, &accepted, &stated), (&builds, &operator.held.names), &mut keyed)?)));
             let contents = contents.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
+            let protected = crate::changes::protected(document, Some(named));
             let planning = Planning {
                 document,
                 named,
@@ -411,6 +417,7 @@ async fn observe<'project>(
                 works: &works.known,
                 contents: &contents,
                 gateway: crate::ingress::owner(named, &accepted, state)?,
+                protected: &protected,
                 is_whole: chosen.is_empty(),
             };
             let Proposed { graph, scope, refusals: refused } = planning.proposed()?;
