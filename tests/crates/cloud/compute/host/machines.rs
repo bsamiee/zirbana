@@ -17,10 +17,10 @@ async fn an_adopted_machine_changes_for_its_owner_and_leaves_with_its_disk() -> 
     let larger = Size::Named("t3.small".to_owned());
     let resize = Change::Resize(&larger);
 
-    let found = machines.read(Lookup::Id(id)).await?.ok_or("the machine is gone")?;
-    let standings = [resize, Change::Power(Power::On)].map(|change| Machine::compare(&found, &change, Provider::Aws));
+    let running = machines.read(Lookup::Id(id)).await?.ok_or("the machine is gone")?;
+    let standings = [resize, Change::Power(Power::On)].map(|change| Machine::compare(&running, &change, Provider::Aws));
     assert_eq!(standings, [Standing::Refused(Refusal::State("it changes size while stopped")), Standing::Settled]);
-    assert_eq!((found.owner, machines.read(Lookup::Owner(owner)).await?), (None, None), "a machine someone else made carries no owner");
+    assert_eq!((running.owner, machines.read(Lookup::Owner(owner)).await?), (None, None), "a machine someone else made carries no owner");
     machines.adopt(&held).await?;
     assert_eq!(machines.read(Lookup::Owner(owner)).await?.map(|found| found.identity), Some(held.identity.clone()));
     assert_eq!(refusal(machines.adopt(&stranger).await), Some(Refusal::Foreign), "an owned machine is not adopted again");
