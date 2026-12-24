@@ -9709,6 +9709,7 @@ dependencies = [
 name = "zirbana-deployment"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-types",
  "axum",
  "backon",
@@ -9718,6 +9719,7 @@ dependencies = [
  "clap",
  "derive_more",
  "enum_dispatch",
+ "erased-serde",
  "fs-err",
  "futures",
  "gix",
