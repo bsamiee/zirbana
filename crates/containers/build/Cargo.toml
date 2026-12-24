@@ -23,7 +23,7 @@ bollard-buildkit-proto = { workspace = true, features = ["grpc"] }
 bollard.workspace = true
 bytes.workspace = true
 cargo-util-schemas.workspace = true
-derive_more = { workspace = true, features = ["display", "from_str"] }
+derive_more = { workspace = true, features = ["debug", "display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
 gix = { workspace = true, features = ["parallel"] }
@@ -48,7 +48,6 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
 shlex.workspace = true
-static-toml.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -60,7 +59,6 @@ tonic-health.workspace = true
 tower-service.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
-validated.workspace = true
 zirbana-docker.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-registry = { workspace = true, features = ["layout"] }

@@ -6,9 +6,10 @@ use nodejs_semver::{Range, Version};
 use serde::Deserialize;
 use serde::de::Error;
 use serde_with::{OneOrMany, serde_as};
+use zirbana_registry::sha256;
 
-use crate::definition::{Steps, cache_mount, hash, packaged};
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Images, Workspace, decode, in_repository, join, join_within, reachable_from, release};
+use crate::definition::{Steps, cache_mount, packaged};
+use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, Workspace, decode, in_repository, join, join_within, reachable_from, releases};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -130,13 +131,12 @@ pub(super) fn read(application: &Application, workspace: &Workspace<'_>) -> Resu
     let patches = settings.unwrap_or_default().patched_dependencies.into_values().map(|path| join_within(root, &path)).collect::<Result<Vec<_>, _>>()?;
     let members = projects.keys().filter(|at| *at != root && !copied.contains(at)).map(|at| join(at, MANIFEST)).collect::<Vec<_>>();
     let files = workspace.present(&FILES).into_iter().chain(copied.iter().map(|at| join(at, MANIFEST))).chain(archives).chain(patches).collect();
-    let images = images(application, workspace, recorded)?;
-    let steps = steps(application, workspace, &images)?;
-    Ok(BuildInputs { root: root.clone(), files, manifests: iter::chain(members, copied).collect(), sources, images, steps, .. })
+    let (images, manager) = toolchain(application, workspace, recorded)?;
+    let steps = steps(application, workspace, (&images, &manager))?;
+    Ok(BuildInputs { root: root.clone(), files, manifests: iter::chain(members, copied).collect(), sources, images, package_manager: Some(manager), steps, .. })
 }
 
-fn images(application: &Application, workspace: &Workspace<'_>, recorded: Option<&str>) -> Result<Images, EcosystemError> {
-    const NODE: [&str; 4] = [IMAGES.node_27, IMAGES.node_26, IMAGES.node_24, IMAGES.node_22];
+fn toolchain(application: &Application, workspace: &Workspace<'_>, recorded: Option<&str>) -> Result<(BaseImages, Version), EcosystemError> {
     let exact = |version: &str| version.split('+').next()?.parse::<Version>().ok();
     let manifest = |folder: &str| {
         let path = join(folder, MANIFEST);
@@ -146,10 +146,11 @@ fn images(application: &Application, workspace: &Workspace<'_>, recorded: Option
     let ((root, stated), (member, own)) = (manifest(&workspace.root)?, manifest(&workspace.folder)?);
     let engine = own.engines.node.map(|range| (member, range)).or_else(|| Some((root.clone(), stated.engines.node?)));
     let images = application.images(|| {
-        let [newest, ..] = NODE;
-        let Some((path, range)) = engine else { return Ok([newest, newest]) };
-        let satisfying = NODE.into_iter().find(|image| release::<Version>(image).is_some_and(|held| range.satisfies(&held)));
-        satisfying.map(|image| [image, image]).ok_or_else(|| EcosystemError::Unsatisfied { path, tool: "Node", range: Box::new(range) })
+        let satisfying = releases::<Version>("node_").rev().find(|(held, _)| engine.as_ref().is_none_or(|(_, range)| range.satisfies(held)));
+        satisfying.map(|(_, image)| [image, image]).ok_or_else(|| {
+            let (path, range) = engine.unwrap_or_else(|| (root.clone(), Range::any()));
+            EcosystemError::Unsatisfied { path, tool: "Node", range: Box::new(range) }
+        })
     })?;
     let unmanaged = |field| EcosystemError::Unmanaged { path: root.clone(), field };
     let manager = match stated.dev_engines.package_manager.as_slice() {
@@ -161,23 +162,20 @@ fn images(application: &Application, workspace: &Workspace<'_>, recorded: Option
             held.ok_or_else(|| EcosystemError::Unsatisfied { path: root.clone(), tool: "pnpm", range: Box::new(range) })?
         }
     };
-    Ok(Images { package_manager: Some(manager), ..images })
+    Ok((images, manager))
 }
 
-fn steps(application: &Application, workspace: &Workspace<'_>, images: &Images) -> Result<Steps, shlex::QuoteError> {
+fn steps(application: &Application, workspace: &Workspace<'_>, (images, manager): (&BaseImages, &Version)) -> Result<Steps, shlex::QuoteError> {
     const OUT: &str = "/out";
     const STORE: &str = "/store";
     let Workspace { root, folder, member, held } = workspace;
     let filter = shlex::try_quote(&format!("./{member}"))?.into_owned();
     let standalone = member.is_empty() && !held.contains_key(&join(root, WORKSPACE));
     let package = if standalone { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
-    let prelude = images.package_manager.as_ref().map(|manager| {
-        let mount = cache_mount("/root/.npm", &hash(images.builder.as_bytes()), false);
-        format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nRUN {mount} npm install --global pnpm@{manager}")
-    });
+    let mount = cache_mount("/root/.npm", &sha256(images.builder.reference.as_bytes()), false);
     Ok(Steps {
         lockfile_only: true,
-        prelude,
+        prelude: Some(format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nRUN {mount} npm install --global pnpm@{manager}")),
         install: Some(format!("pnpm fetch --prefer-offline --store-dir {STORE}")),
         prepare: Some(format!("pnpm install --prefer-offline --frozen-lockfile --store-dir {STORE}")),
         stores: &[STORE],

@@ -1,5 +1,4 @@
 use std::ffi::OsStr;
-use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -7,6 +6,7 @@ use std::process::Stdio;
 use gix::bstr::{BString, ByteSlice};
 use gix::{ObjectId, Repository};
 use tokio::process::Command;
+use zirbana_filesystem::existing;
 
 use crate::source::{Captured, Refusal, SourceError};
 
@@ -43,11 +43,8 @@ pub(super) async fn working_copy(folder: &Path) -> Result<Option<WorkingCopy>, S
 
 fn workspace(folder: &Path) -> Result<Option<&Path>, SourceError> {
     for root in folder.ancestors() {
-        match fs_err::metadata(root.join(".jj")) {
-            Ok(found) if found.is_dir() => return Ok(Some(root)),
-            Ok(_) => (),
-            Err(absent) if absent.kind() == ErrorKind::NotFound => (),
-            Err(source) => return Err(source.into()),
+        if existing(fs_err::metadata(root.join(".jj")))?.is_some_and(|found| found.is_dir()) {
+            return Ok(Some(root));
         }
         if fs_err::exists(root.join(".git"))? {
             return Ok(None);

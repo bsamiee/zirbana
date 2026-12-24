@@ -10,10 +10,11 @@ use semver::Version;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_with::{BorrowCow, DisplayFromStr, Map, serde_as};
+use zirbana_registry::PinnedImage;
 
 use crate::definition::{Steps, packaged};
 use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, decode, from_repository, in_repository, join, release, text};
+use crate::ecosystems::{Application, BuildInputs, EcosystemError, Workspace, decode, from_repository, in_repository, join, pinned, releases, text};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -72,8 +73,7 @@ pub(super) fn is_input(path: &Path) -> bool {
 
 fn folder(path: &str) -> &str { Path::new(path).parent().and_then(Path::to_str).unwrap_or_default() }
 
-fn select(path: &str, Sdk { version, roll_forward, allow_prerelease }: Sdk) -> Result<[&'static str; 2], EcosystemError> {
-    const ASCENDING: [[&str; 2]; 2] = [[IMAGES.dotnet_sdk_10, IMAGES.dotnet_runtime_10], [IMAGES.dotnet_sdk_11, IMAGES.dotnet_runtime_11]];
+fn select(path: &str, Sdk { version, roll_forward, allow_prerelease }: Sdk) -> Result<[&'static PinnedImage; 2], EcosystemError> {
     let roll = roll_forward.unwrap_or(if version.is_some() { RollForward::Patch } else { RollForward::LatestMajor });
     let wanted = version.unwrap_or(Version::new(0, 0, 0));
     let admits = |held: &Version| match roll {
@@ -83,14 +83,13 @@ fn select(path: &str, Sdk { version, roll_forward, allow_prerelease }: Sdk) -> R
         RollForward::Minor | RollForward::LatestMinor => held.major == wanted.major,
         RollForward::Major | RollForward::LatestMajor => true,
     };
-    let mut satisfying = ASCENDING
-        .into_iter()
-        .filter(|[sdk, _]| release::<Version>(sdk).is_some_and(|held| (allow_prerelease.unwrap_or(true) || held.pre.is_empty()) && held.cmp_precedence(&wanted).is_ge() && admits(&held)));
+    let mut satisfying = releases::<Version>("dotnet_sdk_").filter(|(held, _)| (allow_prerelease.unwrap_or(true) || held.pre.is_empty()) && held.cmp_precedence(&wanted).is_ge() && admits(held));
     let found = match roll {
         RollForward::LatestPatch | RollForward::LatestFeature | RollForward::LatestMinor | RollForward::LatestMajor => satisfying.next_back(),
         RollForward::Disable | RollForward::Patch | RollForward::Feature | RollForward::Minor | RollForward::Major => satisfying.next(),
     };
-    found.ok_or_else(|| EcosystemError::Unrolled { path: PathBuf::from(path), version: wanted.clone(), roll })
+    let images = found.map(|(held, sdk)| [sdk, pinned(&format!("dotnet_runtime_{}", held.major))]);
+    images.ok_or_else(|| EcosystemError::Unrolled { path: PathBuf::from(path), version: wanted, roll })
 }
 
 pub(super) async fn read<E: From<EcosystemError>>(application: &Application, workspace: &Workspace<'_>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E> {
@@ -111,7 +110,7 @@ cat "$tmp/restore.ProjectImports.zip""#;
         None => Global::default(),
     };
     let images = application.images(|| select(&global, sdk))?;
-    let printed = workspace.ask(run, &images.builder, is_input, SCRIPT, [in_repository(project)]).await?;
+    let printed = workspace.ask(run, &images.builder.reference, is_input, SCRIPT, [in_repository(project)]).await?;
     let (graph, imports) = printed.split_once_str("\0").unwrap_or_default();
     let Graph { restore } = decode(&format!("the restore graph of `{project}`"), graph)?;
     let manifests = restore.into_iter().map(|(key, IgnoredAny)| from_repository(Path::new(&*key))).collect::<Result<BTreeSet<_>, _>>()?;

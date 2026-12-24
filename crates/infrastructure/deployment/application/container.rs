@@ -20,7 +20,6 @@ use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Daemon, Label, Project};
 use zirbana_placement::resources::Run;
-use zirbana_registry::PinnedImage;
 
 use super::Runtime;
 use super::configuration::Configuration;
@@ -144,7 +143,7 @@ impl ProcessContainer {
         let keep = Supervision { start: Start::Manual, restart: if once { Restart::Never } else { Restart::Always }, ready, stop: stated.keep.stop, .. };
         let container = Container { id: Id::try_from(process.clone())?, image: (), lifetime: Lifetime::Stable, keep, port, on: (), .. };
         let endpoint = EndpointSettings { aliases: (!once && copies > 1).then(|| vec![address]), ..EndpointSettings::default() };
-        let pinned = PinnedImage { reference: image.reference.name.clone(), digest: image.reference.digest.clone(), credential: None };
+        let pinned = image.reference.clone();
         let mut spec = spec(project, &container, base, daemon.gateway, &pinned, &nev![bridge.clone()])?;
         spec.body.networking_config.iter_mut().for_each(|config| config.endpoints_config = Some(HashMap::from([(bridge.clone(), endpoint.clone())])));
         let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), exclusive: true, .. }).collect();

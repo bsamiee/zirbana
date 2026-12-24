@@ -21,7 +21,7 @@ use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
 use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, WorkingTree};
 use zirbana_configuration::{GeneratedFile, ProjectError, SourceTree};
-use zirbana_docker::images::{Image, ImageReference};
+use zirbana_docker::images::Image;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_registry::{AuthConfig, Client, PinnedImage, platforms};
 
@@ -194,7 +194,7 @@ impl Builds<'_> {
         let capture = source.definition().digest();
         let Some(repository) = self.repository else { return Ok(Some(Planned { capture, artifact: Artifact::Capture(source) })) };
         let artifact = match self.registry.find(&source.definition().published_in(repository)).await? {
-            Some(found) => Artifact::Image(found.image),
+            Some(image) => Artifact::Image(image),
             None => {
                 OptionFuture::from(saves.then(|| source.publish(&self.registry, repository))).await.transpose()?;
                 Artifact::Capture(source)
@@ -240,7 +240,7 @@ impl Builds<'_> {
 
 #[derive(Clone)]
 pub(crate) struct Runnable {
-    pub reference: ImageReference,
+    pub reference: PinnedImage,
     pub volumes: BTreeSet<String>,
 }
 

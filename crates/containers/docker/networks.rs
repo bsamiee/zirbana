@@ -45,7 +45,7 @@ pub(crate) fn conflict(
     (id, labels): (Option<&String>, Option<&HashMap<String, String>>),
     observed: &impl Serialize,
 ) -> Result<Option<ConflictOwner>, DockerError> {
-    if !namespace.admits(request.labels.as_ref(), labels) {
+    if !namespace.accepts(request.labels.as_ref(), labels) {
         return Ok(Some(ConflictOwner::Network(id.cloned())));
     }
     let (wanted, held) = (serde_json::to_value(NetworkCreateRequest { labels: None, ..request.clone() })?, serde_json::to_value(observed)?);

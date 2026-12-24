@@ -33,7 +33,7 @@ impl<'copy, S: Content> Transfer<'copy, S> {
     }
 
     pub(crate) async fn publish(&self, document: &Document) -> Result<PinnedImage, RegistryError> {
-        let Repository { reference, credential, .. } = self.target;
+        let reference = &self.target.reference;
         if let Some(expected) = reference.digest().filter(|expected| *expected != document.digest.as_ref()) {
             return Err(RegistryError::Content { expected: digest(&reference.whole(), expected)?, found: document.digest.clone() });
         }
@@ -41,7 +41,7 @@ impl<'copy, S: Content> Transfer<'copy, S> {
             self.children(&document.manifest).await?;
         }
         self.target.write(&reference.tag().map_or_else(|| self.target.at(&document.digest), |tag| self.target.tagged(tag.to_owned())), document).await?;
-        Ok(PinnedImage::new(reference, document.digest.clone(), credential.clone()))
+        Ok(self.target.pinned(document.digest.clone()))
     }
 
     pub(crate) fn manifest<'part>(&'part self, descriptor: &'part Descriptor) -> BoxFuture<'part, Result<(), RegistryError>> {

@@ -54,7 +54,7 @@ impl Transaction {
                     let [transaction, stage, position, name] = staged.splitn(4, '.').collect_array()?;
                     (transaction, position, Some(stage.parse().ok()?), name)
                 }
-                None => project.label(labels, Label::Replacement)?.split_once('.').map(|(transaction, position)| (transaction, position, None, address))?,
+                None => project.namespace.value(labels, Label::Replacement)?.split_once('.').map(|(transaction, position)| (transaction, position, None, address))?,
             };
             Some((transaction, Record { id: id?.to_owned(), address: address.to_owned(), name: name.to_owned(), position: position.parse().ok()?, stage }))
         });
