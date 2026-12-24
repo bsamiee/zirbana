@@ -24,7 +24,7 @@ use zirbana_deployment::state::ClaimStore;
 use zirbana_docker::containers::labels;
 use zirbana_docker::{Docker, Label};
 use zirbana_placement::catalog::Generated;
-use zirbana_state::environment::Files;
+use zirbana_state::Files;
 
 use super::fixture::{BASE, id, running};
 use crate::support::cleanup::Cleanup;
@@ -119,7 +119,6 @@ impl Trial {
         assert_eq!(status, ExitCode::Ok, "{report}");
         let project = checkout(&self.backend, folder);
         let store = EngineHome::User(self.home.path()).path(Location::Checkout { project: &project.name });
-        let store = ClaimStore::File { store, backend: self.backend.clone() };
         let record = ClaimStore::new(Files::new(store), &self.backend, None).read(&literal!(Name, LOCAL)).await?.contents.record;
         let (name, sessions) = record.instances.iter().exactly_one().map_err(|_| format!("session stores: {:?}", record.instances.keys()))?;
         let inspect = async |unit: &str| self.docker.api().inspect_container(&project.container_name(unit), None).await;

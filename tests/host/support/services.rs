@@ -24,7 +24,6 @@ use zirbana_placement::catalog::{Generated, instance};
 use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_postgres::Endpoints;
 use zirbana_state::Files;
-use zirbana_state::environment::ClaimStore;
 
 use super::cleanup::Cleanup;
 use super::endpoint::local_docker;
@@ -71,7 +70,6 @@ impl LocalServices {
 
     pub(crate) async fn stored(&self, category: ServiceKind) -> io::Result<Instance> {
         let store = ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name })), &self.backend, None);
-        let store = ClaimStore::File { store, backend: self.backend.clone() };
         let mut state = store.read(&literal!(Name, LOCAL)).await.map_err(io::Error::other)?;
         let name = instance(category);
         state.contents.record.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
