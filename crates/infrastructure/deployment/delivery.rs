@@ -88,7 +88,8 @@ impl Report {
         match self {
             Self::Applied(report) => report.into_failure(),
             Self::Plan(plan) => plan.partial().then(|| DeploymentError::PartialPlan(plan)),
-            Self::Pipeline(_) | Self::Removed(_) => None,
+            Self::Removed(removed) => removed.partial().then_some(DeploymentError::Unresolved("preview removals")),
+            Self::Pipeline(_) => None,
         }
     }
 }
@@ -216,7 +217,7 @@ async fn promote(
     (checkout.head(run, branch).await? == source).ok_or(DeliveryError::RevisionAdvanced)?;
     let applied = async {
         let proposal = Proposal::prepare(run, prepared.definition.document(), environment, &prepared.host, None).await?;
-        report(Box::pin(proposal.apply(run, Some(Promotion { source, expected: Some(state.basis) }))).await, emit)
+        publish(Report::Applied(ApplyReport::of(Box::pin(proposal.apply(run, Some(Promotion { source, expected: Some(state.basis) }))).await)?), emit)
     };
     Box::pin(applied).await.map_err(|error| prepared.definition.with_source(error))
 }
@@ -246,7 +247,7 @@ async fn reconcile_preview(
             let basis = observed.generations.get(&preview.pull).copied();
             let host = Host { root: source.path().to_owned(), ..trusted.host };
             let applied = Box::pin(apply_preview(run, (trusted.definition.into_document(), trusted.document), (environment, &observed.storage), &host, template, preview, basis)).await?;
-            report(Ok(applied), emit)
+            publish(Report::Applied(ApplyReport::Applied(Box::new(applied))), emit)
         }
         Pull::Retire(promotion) => {
             let prepared = async {
@@ -285,14 +286,8 @@ async fn retire(
     active: &ActivePreview,
     emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>,
 ) -> Result<(), DeploymentError> {
-    match Box::pin(retire_preview(run, (trusted.definition.document(), &trusted.document), (environment, storage), &trusted.host, active)).await? {
-        Some(applied) => {
-            let partial = applied.partial().then_some(DeploymentError::Unresolved("preview removals"));
-            let printed = emit(&Report::Removed(Box::new(applied))).err();
-            DeploymentError::all(printed.into_iter().chain(partial))
-        }
-        None => Ok(()),
-    }
+    let removed = Box::pin(retire_preview(run, (trusted.definition.document(), &trusted.document), (environment, storage), &trusted.host, active)).await?;
+    removed.map_or(Ok(()), |removed| publish(Report::Removed(Box::new(removed)), emit))
 }
 
 async fn watch(run: &mut Run, checkout: &Checkout<'_>, branch: &str, environment: &Name, emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
@@ -314,16 +309,13 @@ async fn watch(run: &mut Run, checkout: &Checkout<'_>, branch: &str, environment
         let actual = &applied.definition.document().backend;
         (*actual == state.backend).ok_or_else(|| DeliveryError::CheckoutBackend { expected: state.backend.clone(), actual: actual.clone() })?;
         let plan = crate::plan::inspect(run, applied.definition.document(), &Target::Named(environment.clone()), &applied.host).await.map_err(|error| applied.definition.with_source(error))?;
-        let report = Report::Plan(Box::new(plan));
-        let printed = emit(&report).err();
-        DeploymentError::all(printed.into_iter().chain(report.into_failure()))
+        publish(Report::Plan(Box::new(plan)), emit)
     }
     .await;
     DeploymentError::all(drift.err().into_iter().chain(failures))
 }
 
-fn report(result: Result<crate::rollout::Applied, DeploymentError>, emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-    let report = Report::Applied(ApplyReport::of(result)?);
+fn publish(report: Report, emit: &mut impl FnMut(&Report) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
     let printed = emit(&report).err();
     DeploymentError::all(printed.into_iter().chain(report.into_failure()))
 }
@@ -367,7 +359,7 @@ impl Checkout<'_> {
 
 impl Prepared {
     async fn state(&self, run: &mut Run, environment: &Name, repository: NonZero<u64>) -> Result<State, DeploymentError> {
-        let read = run.bounded(async || Box::pin(preview::state(self.definition.document(), environment, &self.host, repository)).await.map_err(DeploymentError::from));
+        let read = run.bounded(async || Box::pin(preview::state(self.definition.document(), environment, &self.host, repository)).await);
         read.await.map_err(|error| self.definition.with_source(error))
     }
 }

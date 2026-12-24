@@ -6,7 +6,6 @@ use std::path::Path;
 use std::process::Stdio;
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
@@ -17,7 +16,7 @@ use zirbana::resource::Request;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::server::{Exclusive, Policy, Readiness};
-use zirbana_leases::{Client, LeaseKey, LeaseRequest, Process};
+use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest, Process};
 
 use crate::development::fixtures::{Lease, source_root};
 use crate::development::guest;
@@ -40,18 +39,18 @@ pub async fn held(home: &Path, engine: &Engine, key: &LeaseKey) -> Result<Client
         Command::new(&engine.path).args(["internal", "leases", "--home"]).arg(home).stdin(Stdio::null()).stdout(report).stderr(log).spawn()
     };
     endpoint(user, &engine.version).hold_or_start(key, Ready::within().into(), start).await.map_err(|source| match source {
-        zirbana_leases::LeaseError::Admission(source) => DeploymentError::Session { exchange: Exchange::Hold, source: *source },
+        LeaseError::Admission(source) => DeploymentError::Session { exchange: Exchange::Hold, source: *source },
         source => DeploymentError::Session { exchange: Exchange::Start, source },
     })
 }
 
-pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), Failure> {
+pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), DeploymentError> {
     let key = LeaseKey::from(holder);
     let mut lease = held(home, engine, &key).await?;
     let host = EngineHome::User(home);
-    let docker = guest::connect(host).await.map_err(DeploymentError::from)?.ok_or_else(|| DeploymentError::from(guest::stopped(host)))?;
+    let docker = guest::reached(host).await?;
     let root = OnceCell::new();
-    let (bound, owner) = (processors()?, session(host, &engine.version, key.as_ref()).map_err(DeploymentError::from)?);
+    let (bound, owner) = (processors()?, session(host, &engine.version, key.as_ref())?);
     let acquire = async |asked: LeaseRequest<Request>, _| {
         let root = match &asked.request {
             Request::Postgres(postgres) if postgres.structure.is_some() => root.get_or_try_init(|| source_root(home)).await?.as_path(),
@@ -63,30 +62,27 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
     let decode = |bytes: &[u8]| zirbana::decoding::read(bytes).map_err(|error| error.path().to_string());
     let server = Exclusive { concurrency: bound, .. };
     let outcome = server.serve(stream, &key, lease.closed(), decode, acquire, Lease::release).await;
-    let result = outcome.result.map_err(|source| {
+    let ended = outcome.result.map_err(|source| {
         let exchange = match source {
-            zirbana_leases::LeaseError::LeaseLost(_) => Exchange::Hold,
+            LeaseError::LeaseLost(_) => Exchange::Hold,
             _ => Exchange::Fixture,
         };
-        Failure::Deployment(DeploymentError::Session { exchange, source })
+        DeploymentError::Session { exchange, source }
     });
-    let mut failed = outcome.failed_requests;
-    failed.sort_by(|(first, _), (second, _)| first.cmp(second));
-    let mut unreleased = outcome.unreleased;
-    unreleased.sort_by_key(|(handle, _, _)| *handle);
-    settled(result, failed.into_iter().map(|(_, failure)| failure).chain(unreleased.into_iter().map(|(_, _, failure)| failure)))
+    let failed = outcome.failed_requests.into_iter().sorted_by(|(first, _), (second, _)| first.cmp(second)).map(|(_, failure)| failure);
+    let unreleased = outcome.unreleased.into_iter().sorted_by_key(|(handle, _, _)| *handle).map(|(_, _, failure)| failure);
+    DeploymentError::all(ended.err().into_iter().chain(failed).chain(unreleased))
 }
 
-pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), Failure> {
+pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
     let home = EngineHome::User(home);
     let report = Readiness::new(report);
+    let failed = |source| DeploymentError::Session { exchange: Exchange::Serve, source };
     let listening = async {
-        let claim = endpoint(home, &engine.version).claim()?;
-        let bound = processors()?;
-        let identity = home_identity(home).map_err(DeploymentError::from)?;
-        let docker = guest::connect(home).await.map_err(DeploymentError::from)?.ok_or_else(|| DeploymentError::from(guest::stopped(home)))?;
-        docker.remove_scope(removable(&identity, engine, None), bound).await.map_err(DeploymentError::from)?;
-        Ok::<_, Failure>((claim.bind()?, docker, identity, bound))
+        let claim = endpoint(home, &engine.version).claim().map_err(failed)?;
+        let (bound, identity, docker) = (processors()?, home_identity(home)?, guest::reached(home).await?);
+        docker.remove_scope(removable(&identity, engine, None), bound).await?;
+        Ok::<_, DeploymentError>((claim.bind().map_err(failed)?, docker, identity, bound))
     };
     let (listener, docker, identity, bound) = match listening.await {
         Ok(ready) => ready,
@@ -95,50 +91,20 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
             return Err(error);
         }
     };
-    report.listening()?;
+    report.listening().map_err(failed)?;
     let clean = async |key: &LeaseKey| {
         docker.remove_scope(removable(&identity, engine, Some(key.as_ref())), bound).await.map_err(DeploymentError::from).inspect(|()| tracing::info!(%key, "removed its objects"))
     };
     let transfer = Ready::within().into();
     let policy = Policy { grace: due, idle: Some(idle), cleanup_concurrency: bound, connection_timeout: Some(transfer), write_timeout: Some(transfer), .. };
     let (outcome, guard) = listener.serve(policy, clean, shutdown).await;
-    let stop = outcome.stop.map(drop).map_err(Failure::from);
-    match guard {
-        Ok(_guard) => {
-            let reaped = docker.remove_scope(removable(&identity, engine, None), bound).await;
-            settled(stop, outcome.failed_cleanups.into_iter().map(|(_, error)| error).chain(reaped.err().map(DeploymentError::from)))
-        }
-        Err(source) if stop.is_ok() && outcome.failed_cleanups.is_empty() => Err(Failure::Endpoint(source)),
-        Err(source) => settled(stop, outcome.failed_cleanups.into_iter().map(|(_, error)| error).chain([DeploymentError::Session { exchange: Exchange::Hold, source }])),
-    }
+    let ended = match guard {
+        Ok(_guard) => docker.remove_scope(removable(&identity, engine, None), bound).await.map_err(DeploymentError::from),
+        Err(source) => Err(failed(source)),
+    };
+    DeploymentError::all(outcome.stop.err().map(failed).into_iter().chain(outcome.failed_cleanups.into_iter().map(|(_, error)| error)).chain(ended.err()))
 }
 
 fn removable<'scope>(home: &'scope str, engine: &'scope Engine, session: Option<&'scope str>) -> Scope<'scope> {
     Scope { namespace: const { &NAMESPACE }, home, engine: &engine.version, session, project: None }
-}
-
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum Failure {
-    #[error("{}", operation_report(preceding.as_deref(), failures))]
-    Operations { preceding: Option<Box<Self>>, failures: NEVec<DeploymentError> },
-    #[error(transparent)]
-    Deployment(#[from] DeploymentError),
-    #[error(transparent)]
-    Endpoint(#[from] zirbana_leases::LeaseError),
-}
-
-fn operation_report<'report>(prior: Option<&'report Failure>, failures: &'report NEVec<DeploymentError>) -> impl core::fmt::Display + 'report {
-    core::fmt::from_fn(move |writer| {
-        let errors = prior.into_iter().map(|error| Report::new(error).to_string()).chain(failures.iter().map(|error| Report::new(error).to_string()));
-        write!(writer, "{}", errors.format("\n"))
-    })
-}
-
-fn settled(outcome: Result<(), Failure>, failures: impl IntoIterator<Item = DeploymentError>) -> Result<(), Failure> {
-    match NEVec::try_from_vec(failures.into_iter().collect()) {
-        Some(failures) => Err(Failure::Operations { preceding: outcome.err().map(Box::new), failures }),
-        None => outcome,
-    }
 }

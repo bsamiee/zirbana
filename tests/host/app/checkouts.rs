@@ -17,13 +17,14 @@ use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use zirbana::literal;
 use zirbana::names::Name;
+use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::{checkout, labelled};
-use zirbana_deployment::record::Record;
+use zirbana_deployment::record::Deployed;
 use zirbana_docker::containers::labels;
 use zirbana_docker::{Docker, Label};
 use zirbana_placement::catalog::Generated;
-use zirbana_state::file;
+use zirbana_state::environment::ClaimStore;
 
 use super::fixture::{BASE, id, running};
 use crate::support::cleanup::Cleanup;
@@ -116,7 +117,8 @@ impl Trial {
         assert_eq!(status, ExitCode::Ok, "{report}");
         let project = checkout(&self.backend, folder);
         let store = EngineHome::User(self.home.path()).path(Location::Checkout { project: &project.name });
-        let record = file::read::<Record>(&store, &self.backend).await?;
+        let store = ClaimStore::File { store, backend: self.backend.clone() };
+        let record = store.read::<Deployed>(&literal!(Name, LOCAL)).await?.contents.record;
         let (name, sessions) = record.instances.iter().exactly_one().map_err(|_| format!("session stores: {:?}", record.instances.keys()))?;
         let inspect = async |unit: &str| self.docker.api().inspect_container(&project.container_name(unit), None).await;
         let (service, search) = tokio::join!(inspect(name.as_ref()), inspect("search"));

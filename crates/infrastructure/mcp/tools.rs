@@ -389,6 +389,6 @@ async fn fixtures(Fixtures { stdin }: Fixtures, run: &mut Run, host: &Host) -> R
     let holder = zirbana_leases::Process::current().map_err(io::Error::other)?;
     let mut stdout = capture();
     let exchange = tokio::io::join(Cursor::new(stdin.unwrap_or_default().into_bytes()), &mut stdout);
-    let attached = run.bounded(async || sessions::attach(&host.home, &host.engine, holder, exchange).await.map_err(DeploymentError::from)).await;
+    let attached = run.bounded(async || sessions::attach(&host.home, &host.engine, holder, exchange).await).await;
     Ok(Answer::of(Some(serde_json::to_value(Output::documents(stdout))?), attached))
 }

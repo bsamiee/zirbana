@@ -17,7 +17,7 @@ use zirbana::decoding::read;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, Replaced, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
+use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 use zirbana_deployment::{DeploymentError, RecordError, site_configuration};
 use zirbana_placement::catalog::Generated;
 
@@ -160,7 +160,7 @@ fn every_wanted_port_takes_one_loopback_port_of_its_own() -> Result<(), Failure>
     assert_eq!(ports.values().collect::<BTreeSet<_>>().len(), ports.len(), "each publisher gets a distinct loopback port");
     assert_eq!(ports.iter().filter(|((_, port), bound)| *port == container && **bound == was).count(), 1, "one existing publisher keeps the contested port");
     let displaced = names.iter().filter(|&name| ports.get(&(name, container)) != Some(&was)).cloned();
-    assert_eq!(replaced, displaced.map(|instance| Replaced { instance, port: container, was }).collect(), "the duplicate assignment identifies the displaced publisher");
+    assert_eq!(replaced, displaced.map(|instance| ((instance, container), was)).collect(), "the duplicate assignment identifies the displaced publisher");
     Ok(())
 }
 
@@ -181,7 +181,7 @@ fn a_kept_port_another_process_holds_is_replaced_where_its_instance_is_wanted(
     let (asked, port) = (Name::try_new(asking.0)?, NonZero::<u16>::try_from(asking.1)?);
     let (after, named) = assign_ports(held, [(&asked, port)], &published.then_some(was).into_iter().collect(), &BTreeSet::new())?;
     let now = after.instances.get(&postgres).and_then(|kept| kept.ports.get(&server)).copied();
-    let want = replaced.then(|| Replaced { instance: postgres.clone(), port: server, was }).into_iter().collect::<BTreeSet<_>>();
+    let want = replaced.then(|| ((postgres.clone(), server), was)).into_iter().collect::<BTreeMap<_, _>>();
     assert_matches!(now, Some(assigned) if (assigned != was) == replaced, "the prior binding is replaced only for a requested unpublished port held on {holder}");
     assert_eq!(named, want, "replacement identifies the instance, container port and previous loopback port");
     Ok(())
@@ -195,7 +195,7 @@ fn a_docker_refusal_overrides_an_existing_publisher() -> Result<(), Failure> {
     let (after, replaced) = assign_ports(held, [(&postgres, server)], &BTreeSet::from([was]), &BTreeSet::from([was]))?;
     let now = after.instances.get(&postgres).and_then(|kept| kept.ports.get(&server)).copied();
     assert_matches!(now, Some(assigned) if assigned != was, "a new loopback port replaces the one Docker refused");
-    assert_eq!(replaced, BTreeSet::from([Replaced { instance: postgres, port: server, was }]), "the refusal records the actual replaced binding");
+    assert_eq!(replaced, BTreeMap::from([((postgres, server), was)]), "the refusal records the actual replaced binding");
     Ok(())
 }
 

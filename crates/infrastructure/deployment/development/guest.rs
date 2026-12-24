@@ -54,6 +54,8 @@ fn host(home: EngineHome<'_>) -> Result<Host, DockerError> {
 
 pub async fn connect(home: EngineHome<'_>) -> Result<Option<Docker>, DockerError> { host(home)?.answer().await }
 
+pub(crate) async fn reached(home: EngineHome<'_>) -> Result<Docker, DockerError> { connect(home).await?.ok_or_else(|| stopped(home)) }
+
 #[must_use]
 pub fn stopped(home: EngineHome<'_>) -> DockerError {
     match host(home) {
@@ -167,38 +169,38 @@ pub(crate) async fn needed(document: &Document, client: &crate::host::Host, need
     }
 }
 
-pub(crate) async fn prepare_guest(document: &Document, client: &crate::host::Host, needs: bool, bound: NonZero<usize>) -> Result<(Option<Change>, Option<Lock>), DeploymentError> {
-    collect_if_due(&client.home, bound).await;
+pub(crate) async fn converge(document: &Document, client: &crate::host::Host, needs: bool, bound: NonZero<usize>) -> Result<(Option<Change>, Vec<String>), DeploymentError> {
+    collect_if_due(&client.home).await;
     let home = EngineHome::User(&client.home);
-    let managed = SYSTEM == Os::Macos && endpoint(home)?.is_none();
-    let lock = OptionFuture::from(managed.then(|| Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive))).await.transpose()?;
-    if managed {
-        manager(Machine::Local, &client.home).recover(&service_name("lima"), bound).await?;
+    if SYSTEM == Os::Linux || endpoint(home)?.is_some() {
+        return Ok((None, Vec::new()));
     }
+    let _starting = Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive).await?;
+    let services = manager(Machine::Local, &client.home);
+    services.recover(&service_name("lima"), bound).await?;
+    let (http, release) = (reqwest::Client::new(), home.path(Location::LimaRelease));
     let change = match needed(document, client, needs).await {
         Err(DriverError::Lima(LimaError::NotInstalled { .. })) => {
-            Lima::install(&reqwest::Client::new(), &home.path(Location::LimaRelease)).await?;
+            Lima::install(&http, &release).await?;
             needed(document, client, needs).await?
         }
         change => change?,
     };
-    Ok((change, lock))
+    let restarted = restarted(home, change.as_ref()).await?;
+    if let Some(change) = change.as_ref().filter(|change| !matches!(change, Change::Unchanged)) {
+        services.apply(&agent(client, None).await?, bound).await?;
+        Lima::install(&http, &release).await?;
+        let installing = matches!(change, Change::Create).then(|| INSTALLER.read(&http));
+        let installer = OptionFuture::from(installing).await.transpose().map_err(LimaError::from)?.map(String::from_utf8_lossy_owned);
+        let configuration = Configuration { provision: installer.map_or_default(provision), ..configuration(&document.local.docker) };
+        let canonical = fs_err::tokio::canonicalize(&client.home).await?;
+        lima(EngineHome::User(&canonical), &client.path)?.apply(LIMA_INSTANCE, &configuration, change).await?;
+    }
+    Ok((change, restarted))
 }
 
-pub(crate) async fn start_guest(document: &Document, client: &crate::host::Host, change: Option<&Change>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let Some(change) = change.filter(|change| !matches!(change, Change::Unchanged)) else { return Ok(()) };
-    let canonical = fs_err::tokio::canonicalize(&client.home).await?;
-    let home = EngineHome::User(&canonical);
-    manager(Machine::Local, &client.home).apply(&agent(client, None).await?, bound).await?;
-    let http = reqwest::Client::new();
-    Lima::install(&http, &home.path(Location::LimaRelease)).await?;
-    let installing = matches!(change, Change::Create).then(|| INSTALLER.read(&http));
-    let installer = OptionFuture::from(installing).await.transpose().map_err(LimaError::from)?.map(String::from_utf8_lossy_owned);
-    let configuration = Configuration { provision: installer.map_or_default(provision), ..configuration(&document.local.docker) };
-    Ok(lima(home, &client.path)?.apply(LIMA_INSTANCE, &configuration, change).await?)
-}
-
-pub(crate) async fn running(docker: &Docker) -> Result<Vec<String>, DockerError> {
+pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> Result<Vec<String>, DockerError> {
+    let Some(docker) = OptionFuture::from(change.filter(|change| change.restarts()).map(|_| connect(home))).await.transpose()?.flatten() else { return Ok(Vec::new()) };
     let listed = docker.api().list_containers(None::<ListContainersOptions>).await?;
     Ok(listed.into_iter().flat_map(|held| held.names.unwrap_or_default()).map(|name| name.trim_start_matches('/').to_owned()).collect())
 }

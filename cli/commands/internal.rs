@@ -41,7 +41,7 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
             blocked(async {
                 let stopped = wait_for_signal([SignalKind::terminate(), SignalKind::hangup()]).map_err(CliError::from).inspect_err(unready)?;
                 let served = sessions::serve(&home, &engine, grace.unsigned_abs(), idle.unsigned_abs(), io::stdout(), stopped.map(|_| ())).await;
-                Ok(served.map_err(DeploymentError::from)?)
+                Ok(served?)
             })
         }
         Internal::Hold => {
@@ -49,7 +49,7 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
             blocked(async {
                 let holder = Process::caller().map_err(|source| DeploymentError::Session { exchange: Exchange::Start, source })?;
                 let streams = tokio::io::join(Reader::stdin()?, Writer::stdout()?);
-                Ok(sessions::attach(&home, &engine, holder, streams).await.map_err(DeploymentError::from)?)
+                Ok(sessions::attach(&home, &engine, holder, streams).await?)
             })
         }
         Internal::Work => blocked(jobs::run()),

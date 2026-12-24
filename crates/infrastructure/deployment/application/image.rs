@@ -20,10 +20,10 @@ use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_registry::{Client, PinnedImage};
 
 use crate::DeploymentError;
+use crate::containers::resolve_images;
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
-use crate::plan::resolve_images;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

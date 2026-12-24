@@ -8,14 +8,17 @@ use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
-use zirbana::names::{Key, Name, VariableName};
+use zirbana::hosting::ServiceKind;
+use zirbana::names::{Key, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::Owner;
-use zirbana_placement::connection::{Access, Bindings, Serving};
+use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::services::Instance;
 
 use crate::accounts::credentials::{Secret, app_variable};
 use crate::accounts::requirements::unset;
+use crate::record::Record;
+use crate::services::serving;
 use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -48,9 +51,10 @@ pub(crate) fn deployed(app: &App, environment: &Environment, provided: Vec<(Vari
     Ok(Configuration::from_variables(iter::chain(provided.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())), stated)))
 }
 
-pub(crate) fn local(document: &Document, app: &App, instances: &[Instance], serving: &BTreeMap<Name, Serving<'_>>, proxy: Option<&Name>) -> Result<Configuration, DeploymentError> {
+pub(crate) fn local(document: &Document, app: &App, instances: &[Instance], record: &Record) -> Result<Configuration, DeploymentError> {
+    let proxy = instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::name);
     let connected = |access| {
-        let values = Bindings::new(instances).connect(document, app, serving, access, &BTreeMap::new());
+        let values = Bindings::new(instances).connect(document, app, &serving(record), access, &BTreeMap::new());
         values.map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(DriverError::from).collect()))
     };
     if matches!(app.source, Source::Files(_)) {

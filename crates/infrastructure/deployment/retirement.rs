@@ -130,6 +130,11 @@ impl Retirement {
             Some(expected) => Some(unavailable(Location::Machine(machine.name().clone()), RemovalError::DifferentEngine { expected: expected.clone(), actual: live.engine.clone() })),
             None => Some(unavailable(Location::Machine(machine.name().clone()), RemovalError::Drift)),
         }));
+        if matches!(self.selection, Selection::Workloads) {
+            for (machine, runtime) in machines.iter().filter(|(machine, live)| self.engines.get(*machine) == Some(&live.engine)) {
+                crate::ingress::detach(project, &runtime.docker, machine, claim, self.revision, deadline.saturating_duration_since(Instant::now())).await?;
+            }
+        }
         let mut failed = BTreeSet::new();
         for (target, observed) in &actions {
             let included = self.actions.iter().any(|(approved, _)| approved == target);

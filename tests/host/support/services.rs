@@ -8,18 +8,21 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
+use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Project as Definition;
+use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::plan::Target;
-use zirbana_deployment::record::{Instance, Record};
+use zirbana_deployment::record::{Deployed, Instance};
 use zirbana_deployment::{DeploymentError, DriverError, rollout};
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::catalog::{Generated, instance};
 use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_postgres::Endpoints;
+use zirbana_state::environment::ClaimStore;
 
 use super::cleanup::Cleanup;
 use super::endpoint::local_docker;
@@ -66,7 +69,8 @@ impl LocalServices {
 
     pub(crate) async fn stored(&self, category: ServiceKind) -> io::Result<Instance> {
         let store = EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name });
-        let mut record = zirbana_state::file::read::<Record>(&store, &self.backend).await.map_err(io::Error::other)?;
+        let store = ClaimStore::File { store, backend: self.backend.clone() };
+        let mut record = store.read::<Deployed>(&literal!(Name, LOCAL)).await.map_err(io::Error::other)?.contents.record;
         let name = instance(category);
         record.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
     }

@@ -287,7 +287,7 @@ pub async fn verify(run: &mut Run, document: &Document, environment: &Name, host
             ArchiveId::Latest => storage.list(Some(&subject)).await?.first().map(|latest| latest.id).ok_or_else(|| BackupError::NoArchive(database.clone()))?,
         };
         let destination = match declared {
-            None => itertools::Either::Left(guest::connect(EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?),
+            None => itertools::Either::Left(guest::reached(EngineHome::User(&host.home)).await?),
             Some(declared) => itertools::Either::Right(declared),
         };
         let file = NamedTempFile::new()?;
@@ -420,8 +420,8 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 let resources = crate::plan::local_resources(document)?;
                 let database = selected(document, &resources.instances, request)?;
                 let project = checkout(&document.backend, &host.root);
-                let record = zirbana_state::file::read(&host.records(&project), &document.backend).await?;
-                (guest::connect(home).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?, project, database, record, host.auth_config.clone(), None)
+                let record = host.recorded(&document.backend, &project).await?.contents.record;
+                (guest::reached(home).await?, project, database, record, host.auth_config.clone(), None)
             }
             Some(named) => {
                 let placement = placement(document, named)?;

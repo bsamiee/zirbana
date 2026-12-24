@@ -256,7 +256,7 @@ async fn fixture_server(
         let parameters = installation.parameters(&BTreeMap::new()).map_err(postgres::invalid(instance))?;
         containers.first_mut().command.extend(parameters.into_iter().flat_map(|(name, value)| ["-c".to_owned(), format!("{name}={value}")]));
         let service = ServiceInstance { name: instance.clone(), image: ImageReference::from(&image), category, engine, containers, ports: &stored.ports };
-        let plan = Plan::new(project, &[], &specs(project, vec![service], &[], runtime, ServiceLifetime::Session(owner))?, &live)?;
+        let plan = Plan::new(project, &[], &specs(project, vec![service], &[], runtime, ServiceLifetime::Session { owner, durable: &BTreeSet::new() })?, &live)?;
         allocation.take().into_iter().for_each(|slot| *slot = Some(Allocation::Server(project.clone())));
         Ok((record, Operations { images: plan.images([&image])?, plan, ..Operations::default() }))
     });

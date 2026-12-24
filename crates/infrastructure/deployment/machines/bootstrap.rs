@@ -1,29 +1,37 @@
+use core::iter;
 use core::num::NonZero;
-use std::collections::BTreeSet;
-use std::env;
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::{env, io};
 
+use futures::future::join_all;
 use hex::FromHex;
 use itertools::Itertools;
+use nonempty_collections::NEVec;
 use oci_spec::image::Arch;
 use tokio::sync::OnceCell;
-use zirbana::daemon::{Daemon, Scope};
+use validated::Validated;
+use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::WriteOptions;
+use zirbana_service_manager::plan::Change;
+use zirbana_service_manager::{Manager, Schedule, ScheduledService, ServiceError, ServiceId, ServiceManager};
 
-use super::daemons::{manager, scope_of};
+use super::daemons::{manager, scope_of, service_name};
 use crate::DeploymentError;
-use crate::development::cleanup::{self, Installation};
-use crate::host::paths::{Directory, EngineHome, Location};
+use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::host::{Engine, Host};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CURRENT: &str = "current";
+
+pub(crate) const CLEANUP_INTERVAL: Duration = Duration::from_mins(15);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,6 +41,43 @@ pub(crate) struct Destination {
     pub(crate) architecture: Arch,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Installation {
+    pub version: String,
+    pub differs: bool,
+    pub timer: Change,
+}
+
+impl Installation {
+    async fn observe(services: &ServiceManager, home: EngineHome<'_>, version: &str, expected: &[u8; 32]) -> Result<Self, ServiceError> {
+        let selected = services.machine.executable_digest(&engine_path(home), scope_of(home.scope()).into()).await?;
+        Ok(Self { version: version.to_owned(), differs: selected.as_ref() != Some(expected), timer: services.plan_schedule(&timer(services, home)?).await? })
+    }
+
+    async fn install(
+        services: &ServiceManager,
+        home: EngineHome<'_>,
+        version: &str,
+        expected: &[u8; 32],
+        acquire: impl AsyncFnOnce(&Path, Privilege) -> Result<(), DeploymentError>,
+    ) -> Result<(), DeploymentError> {
+        let (machine, privilege) = (&services.machine, Privilege::from(scope_of(home.scope())));
+        let installing = async {
+            services.recover(&cleanup_name(home), NonZero::<usize>::MIN).await?;
+            let Self { differs, timer, .. } = Self::observe(services, home, version, expected).await?;
+            if differs {
+                let (copy, link) = (home.path(Location::Engine { version }), current_engine(home));
+                if machine.executable_digest(&copy, privilege).await?.as_ref() != Some(expected) {
+                    acquire(&copy, privilege).await?;
+                }
+                machine.exec(["ln", "-sfn", "--", version].map(OsStr::new).into_iter().chain([link.as_os_str()]), &[], privilege).await?;
+            }
+            Ok(services.apply_change(&timer).await?)
+        };
+        machine.while_locked(&home.path(Location::InstallLock), privilege, installing, DeploymentError::from).await
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
@@ -40,47 +85,64 @@ pub(crate) fn engine_path(home: EngineHome<'_>) -> PathBuf { home.path(Location:
 
 pub(crate) fn current_engine(home: EngineHome<'_>) -> PathBuf { home.path(Location::Directory(Directory::Engine)).join(CURRENT) }
 
-async fn select(machine: &Machine, home: EngineHome<'_>, version: &str) -> Result<(), DeploymentError> {
-    let link = current_engine(home);
-    let command = ["ln", "-sfn", "--", version].map(OsStr::new).into_iter().chain([link.as_os_str()]);
-    Ok(machine.exec(command, &[], scope_of(home.scope()).into()).await.map(drop)?)
+#[must_use]
+pub fn cleanup_name(home: EngineHome<'_>) -> String { service_name(&format!("prune.{}", path_digest(&home.path(Location::Data)))) }
+
+pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<ScheduledService, ServiceError> {
+    let id = ServiceId::new(cleanup_name(home), scope_of(home.scope()));
+    let text = |path: &Path| path.to_str().map(str::to_owned).ok_or_else(|| ServiceError::from(io::Error::new(io::ErrorKind::InvalidFilename, path.display().to_string())));
+    let units = services.schedule_paths(&id);
+    let (retired, owned) = match services.manager {
+        Manager::Launchd => (
+            r#"rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0""#,
+            units.into_iter().chain([services.log_path(&id), home.path(Location::Directory(Directory::Logs)), home.path(Location::Data)]).collect::<Vec<_>>(),
+        ),
+        Manager::Systemd => (
+            r#"systemctl "$1" stop "$0.timer"; systemctl "$1" clean --what=state "$0.timer"; rm -f "$2" "$3" "$4"; exec systemctl "$1" daemon-reload"#,
+            iter::chain([PathBuf::from(format!("--{}", home.scope()))], units).collect(),
+        ),
+    };
+    let script = format!(r#"test -e "$5" || {{ {retired}; }}; shift 4; exec "$@""#);
+    let selection = match home {
+        EngineHome::User(folder) => vec!["--home".to_owned(), text(folder)?],
+        EngineHome::System => vec!["--system".to_owned()],
+    };
+    let paths = owned.iter().map(PathBuf::as_path).chain([engine_path(home).as_path()]).map(text).collect::<Result<Vec<_>, _>>()?;
+    let arguments = ["-c".to_owned(), script, id.name.clone()].into_iter().chain(paths).chain(["prune".to_owned()]).chain(selection).collect();
+    Ok(ScheduledService { id, schedule: Schedule::Interval(CLEANUP_INTERVAL), program: "/bin/sh".to_owned(), arguments, environment: BTreeMap::new(), working_directory: None, background: true })
 }
 
-pub(crate) async fn install_local<K, O>(host: &Host, installations: Vec<Installation>, daemons: &[Daemon<K, Scope, O>], prefix: &str) -> Result<(), DeploymentError> {
-    if installations.is_empty() {
-        return Ok(());
+fn versioned(arch: &str, system: &str, abi: &str, digest: &[u8; 32]) -> String { format!("{}+{arch}-{system}-{abi}.{}", Version::VERSION, hex::encode(digest)) }
+
+async fn local_version(engine: &Engine) -> io::Result<(String, &[u8; 32])> {
+    let abi = cfg_select! {
+        target_env = "musl" => "musl",
+        target_env = "gnu" => "gnu",
+        _ => env::consts::FAMILY,
+    };
+    let digest = engine.digest().await?;
+    Ok((versioned(env::consts::ARCH, env::consts::OS, abi, digest), digest))
+}
+
+pub(crate) async fn installations(host: &Host, scopes: &BTreeSet<Scope>) -> Result<Vec<Installation>, NEVec<ServiceError>> {
+    if scopes.is_empty() {
+        return Ok(Vec::new());
     }
     let services = manager(Machine::Local, &host.home);
-    for planned in installations {
-        let scope = match planned.timer.service.scope {
-            zirbana_service_manager::Scope::User => Scope::User,
-            zirbana_service_manager::Scope::System => Scope::System,
-        };
-        let home = EngineHome::new(scope, &host.home);
-        Machine::Local
-            .while_locked(
-                &home.path(Location::InstallLock),
-                scope_of(scope).into(),
-                async {
-                    services.recover(&cleanup::service_name(home), NonZero::<usize>::MIN).await?;
-                    for Installation { version, differs, timer } in cleanup::installations(&host.home, &host.engine, [scope]).await? {
-                        if differs {
-                            let options = WriteOptions { mode: 0o755, privilege: timer.service.scope.into(), create_new: false };
-                            Machine::Local.upload(&host.engine.path, &home.path(Location::Engine { version: &version }), options).await?;
-                            select(&Machine::Local, home, &version).await?;
-                        }
-                        services.apply_change(&timer).await?;
-                    }
-                    cleanup::record_log_limits(home, daemons, prefix).await
-                },
-                DeploymentError::from,
-            )
-            .await?;
+    let (version, digest) = local_version(&host.engine).await.map_err(ServiceError::from)?;
+    let observed = scopes.iter().map(async |&scope| Installation::observe(&services, EngineHome::new(scope, &host.home), &version, digest).await);
+    join_all(observed).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()
+}
+
+pub(crate) async fn install_local(host: &Host, scopes: &BTreeSet<Scope>) -> Result<(), DeploymentError> {
+    let services = manager(Machine::Local, &host.home);
+    for &scope in scopes {
+        let (version, digest) = local_version(&host.engine).await?;
+        let upload = async |copy: &Path, privilege| Ok(Machine::Local.upload(&host.engine.path, copy, WriteOptions { mode: 0o755, privilege, create_new: false }).await?);
+        Installation::install(&services, EngineHome::new(scope, &host.home), &version, digest, upload).await?;
     }
     Ok(())
 }
-
-pub(crate) fn installation(arch: &str, system: &str, abi: &str, digest: &[u8; 32]) -> String { format!("{}+{arch}-{system}-{abi}.{}", Version::VERSION, hex::encode(digest)) }
 
 pub(crate) async fn install_remote(
     connection: &zirbana_ssh::Client,
@@ -118,7 +180,8 @@ pub(crate) async fn install_remote(
         let reason = format!("an engine built from source runs on another host as a static build alone, built with `--target {local}-unknown-linux-musl`");
         DeploymentError::Unsupported { target: target.clone(), reason }
     })?;
-    let machine = &Machine::from(connection.clone());
+    let services = manager(Machine::from(connection.clone()), &destination.home);
+    let machine = &services.machine;
     let asset_name = format!("zirbana-linux-{cpu}");
     let release = format!("{}/releases/download/v{}", env!("CARGO_PKG_REPOSITORY"), Version::VERSION);
     let expected = if portable {
@@ -143,35 +206,17 @@ pub(crate) async fn install_remote(
             .and_then(|value| <[u8; 32]>::from_hex(value).ok());
         digest.ok_or_else(|| DeploymentError::Unsupported { target: target.clone(), reason: format!("release v{} lists no SHA-256 digest for {asset_name}", Version::VERSION) })?
     };
-    let installed = installation(local, "linux", "musl", &expected);
+    let installed = versioned(local, "linux", "musl", &expected);
     for &scope in scopes {
-        let home = EngineHome::new(scope, &destination.home);
-        let copy = home.path(Location::Engine { version: &installed });
-        let privilege = Privilege::from(scope_of(scope));
-        machine
-            .while_locked(
-                &home.path(Location::InstallLock),
-                privilege,
-                async {
-                    if machine.executable_digest(&copy, privilege).await? != Some(expected) {
-                        if portable {
-                            machine.upload(&engine.path, &copy, WriteOptions { mode: 0o755, privilege, create_new: false }).await?;
-                        } else {
-                            let asset = format!("{release}/{asset_name}");
-                            let checksum = hex::encode(expected);
-                            let arguments = ["sh", "-c", ACQUIRE, "sh"].map(OsStr::new).into_iter().chain([copy.as_os_str(), OsStr::new(Version::VERSION), OsStr::new(&asset), OsStr::new(&checksum)]);
-                            machine.exec(arguments, &[], privilege).await?;
-                        }
-                    }
-                    select(machine, home, &installed).await?;
-                    let services = manager(machine.clone(), &destination.home);
-                    services.recover(&cleanup::service_name(home), NonZero::<usize>::MIN).await?;
-                    let timer = services.plan_schedule(&cleanup::timer(&services, home)?).await?;
-                    Ok(services.apply_change(&timer).await?)
-                },
-                DeploymentError::from,
-            )
-            .await?;
+        let acquire = async |copy: &Path, privilege| {
+            if portable {
+                return Ok(machine.upload(&engine.path, copy, WriteOptions { mode: 0o755, privilege, create_new: false }).await?);
+            }
+            let (asset, checksum) = (format!("{release}/{asset_name}"), hex::encode(expected));
+            let arguments = ["sh", "-c", ACQUIRE, "sh"].map(OsStr::new).into_iter().chain([copy.as_os_str(), OsStr::new(Version::VERSION), OsStr::new(&asset), OsStr::new(&checksum)]);
+            Ok(machine.exec(arguments, &[], privilege).await.map(drop)?)
+        };
+        Installation::install(&services, EngineHome::new(scope, &destination.home), &installed, &expected, acquire).await?;
     }
     Ok(Some(installed))
 }

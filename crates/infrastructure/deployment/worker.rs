@@ -366,11 +366,14 @@ impl Maintenance {
 
     async fn next(&mut self) -> Option<Result<(), DriverError>> { self.tasks.join_next().await.map(|task| task.map_err(|error| DriverError::Io(error.into())).flatten()) }
 
-    pub(crate) async fn wait(&mut self) -> Result<(), DeploymentError> {
-        while let Some(result) = self.next().await {
-            result?;
+    pub(crate) async fn wait(&mut self) -> DeploymentError {
+        loop {
+            match self.next().await {
+                Some(Ok(())) => (),
+                Some(Err(failure)) => break failure.into(),
+                None => pending().await,
+            }
         }
-        pending().await
     }
 
     pub(crate) async fn finish<T>(mut self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -396,6 +399,6 @@ pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<(), DeploymentErro
         return Ok(());
     }
     let mut work = Maintenance::start(&bindings)?;
-    let result = lifetime.held(async || work.wait().await).await;
+    let result = lifetime.held(async || Err(work.wait().await)).await;
     work.finish(result).await
 }

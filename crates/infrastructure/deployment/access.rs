@@ -209,12 +209,7 @@ impl Subject {
 }
 
 impl Container {
-    async fn execution(&self, document: &Document, target: &Target, host: &Host, snapshot: Record) -> Result<ExecConfig, DeploymentError> {
-        let record = match (&self.client, target) {
-            (Client::Postgres(Some(_)) | Client::Redis { account: Some(_), .. }, Target::Local) =>
-                zirbana_state::file::read(&host.records(&checkout(&document.backend, &host.root)), &document.backend).await?,
-            _ => snapshot,
-        };
+    fn execution(&self, record: &Record) -> Result<ExecConfig, DeploymentError> {
         let environment = |variable: &str, Login { instance, user }: &Login| {
             let password = record.stored(instance)?.credential(user, Generated::Password)?;
             Ok::<_, DeploymentError>(Some(vec![format!("{variable}={}", password.expose_secret())]))
@@ -260,8 +255,10 @@ impl Address {
                 if let Some(name) = selected.filter(|&name| explicit.is_some() || name != &here) {
                     return Err(missing(name));
                 }
-                let docker = crate::development::guest::connect(EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
-                (checkout(&document.backend, &host.root), vec![(here, Ok(docker))], None, Snapshot::default())
+                let docker = crate::development::guest::reached(EngineHome::User(&host.home)).await?;
+                let project = checkout(&document.backend, &host.root);
+                let state = host.recorded(&document.backend, &project).await?;
+                (project, vec![(here, Ok(docker))], None, state)
             }
             Some(named) => {
                 let machines = named.machines.iter().filter(|node| selected.is_none_or(|name| node.id.name() == name));
@@ -472,7 +469,7 @@ impl Connect {
             Destination::Machine { connection, .. } => Ok(Channel::Machine(connection)),
             Destination::Container(container) => {
                 let execution = match self.command.as_slice() {
-                    [] => container.execution(document, &self.environment, host, record).await?,
+                    [] => container.execution(&record)?,
                     words => {
                         let argv = words.iter().map(|word| word.to_str().map(str::to_owned).ok_or_else(|| unavailable(&self.name.written, "Docker commands require UTF-8 arguments")));
                         ExecConfig { cmd: Some(argv.collect::<Result<_, _>>()?), ..ExecConfig::default() }

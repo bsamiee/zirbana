@@ -104,8 +104,8 @@ fn up(project: Project) -> Result<ExitCode, CliError> {
         .run("up", async |lifetime, host| {
             defined(lifetime, host, async |run, definition| {
                 let session = run.bounded(async || Session::start(definition.document(), host, processors()?).await).await?;
-                let files = session.files().iter().format_with("", |path, line| line(&format_args!("file {}\n", path.display())));
-                let processes = session.processes().iter().format_with("", |process, line| line(&format_args!("{process}\n")));
+                let files = session.files.iter().format_with("", |path, line| line(&format_args!("file {}\n", path.display())));
+                let processes = session.processes.iter().format_with("", |process, line| line(&format_args!("{process}\n")));
                 print(format!("{}{files}{processes}", session.services()).as_bytes())?;
                 session.hold(run).await
             })

@@ -1,7 +1,6 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
 use std::sync::Arc;
 
 use enum_dispatch::enum_dispatch;
@@ -26,17 +25,17 @@ use zirbana_placement::connection::{Bindings, Credential, ServiceEndpoint, Servi
 use zirbana_placement::postgres::{EngineRole, Installation, engine_role};
 use zirbana_placement::services::{Instance, Share, ShareKind};
 use zirbana_registry::PinnedImage;
+use zirbana_state::environment::Claim;
 
 use self::containers::{ServiceContainer, ServiceInstance, ServiceLifetime, specs};
 use self::ports::{Operations, Volume};
 use self::postgres::DatabaseRequest;
 use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
-use crate::containers::pinned;
+use crate::containers::{pinned, planned};
 use crate::host::Host;
 use crate::ingress::ContainerScope;
-use crate::plan::container_plan;
-use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
+use crate::record::{CredentialKind, CredentialRequest, Deployed, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::worker::{QueueActivity, queue_activity};
 use crate::{DeploymentError, DriverError, RecordError};
 
@@ -180,19 +179,7 @@ pub(crate) struct Services<'definition> {
 }
 
 impl<'definition> Services<'definition> {
-    pub(crate) async fn resolve(
-        root: &Path,
-        project: &'definition Project,
-        instances: &'definition [Instance],
-        postgres: &'definition BTreeMap<String, Setting>,
-        bound: NonZero<usize>,
-    ) -> Result<Self, DeploymentError> {
-        let (inputs, failures) = SchemaInputs::capture(root, instances, bound).await;
-        NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
-        Self::resolve_captured(project, instances, postgres, bound, &inputs)
-    }
-
-    pub(crate) fn resolve_captured(
+    pub(crate) fn resolve(
         project: &'definition Project,
         instances: &'definition [Instance],
         postgres: &'definition BTreeMap<String, Setting>,
@@ -292,7 +279,7 @@ impl<'definition> Services<'definition> {
         let reloads = postgres::configuration::configure(docker, &mut parts, &mut observed, servers, self.bound).await?;
         observed.retained_containers.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
         let origin = ingress.and_then(|scope| Some((scope.origin?, scope.routed)));
-        let (pulled, plan) = container_plan(self.project, (declared, origin), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
+        let (pulled, plan) = planned(self.project, (declared, origin), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
         let handovers = ingress
             .into_iter()
             .flat_map(|scope| {
@@ -386,6 +373,15 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
 pub(crate) fn raised<E>(failures: NEVec<E>) -> NEVec<DriverError>
 where DriverError: From<E> {
     failures.into_nonempty_iter().map(DriverError::from).collect()
+}
+
+pub(crate) async fn record_services(claim: &mut Claim<'_, Deployed>, record: &Record) -> Result<(), DeploymentError> {
+    claim
+        .update(|state| {
+            state.contents.record.clone_from(record);
+            Ok(())
+        })
+        .await
 }
 
 pub(crate) fn serving(record: &Record) -> BTreeMap<Name, Serving<'_>> {

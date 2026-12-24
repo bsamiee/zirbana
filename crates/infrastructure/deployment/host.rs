@@ -16,15 +16,17 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Signal};
 use zirbana::errors::{Site, Subject};
+use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana::provider::ExistingBucket;
 use zirbana::quantities::Duration;
+use zirbana::reference::LOCAL;
 use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_placement::resources::Os;
 use zirbana_state::bucket::Store;
-use zirbana_state::environment::Holder;
+use zirbana_state::environment::{ClaimStore, Holder, Snapshot};
 use zirbana_state::errors::StateFailure;
 
 use crate::accounts::credentials::Secret;
@@ -93,7 +95,6 @@ impl Host {
         let root = self.root.clone();
         Ok(task::spawn_blocking(move || {
             fs_err::metadata(&root)?.is_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotADirectory, root.display().to_string()))?;
-            crate::ownership::CheckoutDocker::initialize(&folder)?;
             zirbana_filesystem::replace(&folder, 0o644, root.as_os_str().as_encoded_bytes())?;
             Ok::<_, io::Error>(guard)
         })
@@ -102,6 +103,10 @@ impl Host {
     }
 
     pub(crate) fn records(&self, project: &Project) -> PathBuf { EngineHome::User(&self.home).path(Location::Checkout { project: &project.name }) }
+
+    pub(crate) fn state(&self, backend: &Name, project: &Project) -> ClaimStore { ClaimStore::File { store: self.records(project), backend: backend.clone() } }
+
+    pub(crate) async fn recorded(&self, backend: &Name, project: &Project) -> Result<Snapshot<Deployed>, StateFailure> { self.state(backend, project).read(&literal!(Name, LOCAL)).await }
 
     pub(crate) fn claimant(&self, command: impl Display) -> Result<Holder, io::Error> {
         Ok(Holder {

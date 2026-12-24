@@ -11,7 +11,7 @@ use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_registry::PinnedImage;
 
 use super::{Local, ObservedContainer};
-use crate::development::cleanup::Installation;
+use crate::machines::bootstrap::Installation;
 use crate::ownership::{WorkloadLabel, labelled};
 
 // --- [MODELS] --------------------------------------------------------------------------
