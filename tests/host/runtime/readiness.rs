@@ -16,6 +16,7 @@ use zirbana::project;
 use zirbana_deployment::containers::declared;
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::ownership::NAMESPACE;
+use zirbana_docker::containers::helpers::IMAGES;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, NotReady, Project};
 use zirbana_placement::resources::resolved;
 use zirbana_registry::PinnedImage;
@@ -23,7 +24,6 @@ use zirbana_registry::PinnedImage;
 use super::SOCAT;
 use crate::support::endpoint::local_docker;
 use crate::support::{own_project, unique};
-use zirbana_docker::containers::helpers::IMAGES;
 
 const WHOAMI: &str = "traefik/whoami@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44";
 
