@@ -7,6 +7,7 @@
 
 use core::num::NonZero;
 
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use zirbana_accounts::{ProviderError, Recorded, Supplier};
 use zirbana_compute::disks::{self, Disk};
@@ -15,8 +16,9 @@ use zirbana_provisioning::graph::{Action, Change, Graph, Input, Invalid, Output,
 use zirbana_provisioning::record::Record;
 use zirbana_state::Claim;
 
+#[derive(Serialize)]
 enum Work {
-    Disk(NonZero<u64>),
+    Disk { bytes: NonZero<u64> },
     Backup,
 }
 
@@ -37,7 +39,7 @@ async fn provision(claim: &Claim<String, Record<String>>, disks: &dyn Supplier<D
         address: "disk/data".to_owned(),
         action: Action::Create,
         reason: Reason::Missing,
-        work: Work::Disk(bytes),
+        work: Work::Disk { bytes },
         outputs: [("disk".to_owned(), Output::of::<Recorded>())].into(),
         basis: basis("disk/data"),
         scope: Some("digitalocean".to_owned()),
@@ -48,7 +50,7 @@ async fn provision(claim: &Claim<String, Record<String>>, disks: &dyn Supplier<D
         action: Action::Create,
         reason: Reason::Missing,
         work: Work::Backup,
-        inputs: [("disk".to_owned(), Input::output::<Recorded>(disk.address.clone(), "disk"))].into(),
+        inputs: [("disk".to_owned(), Input::of::<Recorded>(disk.address.clone(), "disk"))].into(),
         basis: basis("backup/data"),
         ..
     };
@@ -57,7 +59,7 @@ async fn provision(claim: &Claim<String, Record<String>>, disks: &dyn Supplier<D
 
     let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: claim.into(), events: &|address, event| println!("{address}: {event:?}"), .. };
     let execution = graph.execute(&run, async |step, work| match work {
-        Work::Disk(bytes) => {
+        Work::Disk { bytes } => {
             let created = step.create(disks, disks::Request { bytes, kind: None, snapshot: None }).await?;
             Ok(Outputs::default().with("disk", &Recorded { identity: created.identity, owner: Some(step.request.id) })?)
         }
@@ -74,8 +76,10 @@ Leave out `records` to run a graph without keeping any.
 
 ## [01]-[GRAPHS]
 
-Graphs hold one change per address. `Change::work` is the caller's own value, which the graph hands over when the change runs. Give a part its own address when something else waits for it, such as `disk/data/attachment` beside `disk/data`.
+Graphs hold one change per address. Give a part its own address when something else waits for it, such as `disk/data/attachment` beside `disk/data`.
 
+- `Change::work` states what a change orders, in any `Serialize` type. The review prints it, the record keeps it and the running change receives it
+- `Change::inputs` names outputs of earlier changes that complete the work, such as a generated password
 - `Graph::new` takes the changes and the records of what already stands
 - Unknown producers, mismatched output types and cycles are refused, and so is removal or replacement of a protected address
 - Removals wait for the changes that stop using them. One that would strand a consumer is refused
@@ -88,12 +92,11 @@ Graphs hold one change per address. `Change::work` is the caller's own value, wh
 Every change starts once the changes it needs are done. A failure withholds its dependents alone. `Execution` always returns completed changes with their outputs, failed ones with their errors, and withheld ones with what they waited for.
 
 - `Step::input` and `Step::secret` read outputs of earlier changes
-- Plans, events and recorded inputs name a secret and leave out its value
+- Plans, events and debug output leave out the value of a secret
 - `Change::scope` names the supplier account or host a change works in. No scope means this computer
 - `Run::limit` bounds the changes at work in each scope, and `limits` holds exceptions
 - `Step::idle` waits for something else to finish. It gives up its place in the scope while it waits
 - `Change::within` limits how long one change waits
-- `Graph::execute_batches` hands over the changes of a scope that are ready together and takes a result for each. `limit` then counts batches
 - Any type can be the failure of a change. A run that keeps records needs an `Error`, whose text it records
 - Cancelling `Run::stop` starts nothing new and ends each wait. Submissions under way still get their reply recorded
 - Executing with a cancelled token settles what has finished and submits nothing
@@ -101,21 +104,20 @@ Every change starts once the changes it needs are done. A failure withholds its 
 
 ## [03]-[RECORDS]
 
-Feature `state` keeps one `Record` per address in a [`zirbana-state`](../state/README.md) claim: the request that stands there and the latest one, each with its inputs, dependencies, receipt and outputs. Outputs include their secrets, so give the environment a key.
+Feature `state` keeps one `Record` per address in a [`zirbana-state`](../state/README.md) claim: the request that stands there and the latest one, each with its work, inputs, dependencies, receipt and outputs. Inputs and outputs include their secrets, so give the environment a key.
 
-`Change::basis` is the `Record::basis` its plan was made from. Execution compares both with the record:
+Requests answer a change when their action, basis, scope, work and inputs are equal, and once applied their protection too. `Change::basis` is the `Record::basis` its plan was made from:
 
-| [INDEX] | [RECORD]                                      | [RESULT]                                     |
-| :-----: | :-------------------------------------------- | :------------------------------------------- |
-|  [01]   | Holds this change, applied                    | Return its outputs                           |
-|  [02]   | Holds this change, open                       | Resume its request                           |
-|  [03]   | Holds this change, rejected                   | Send a new request                           |
-|  [04]   | Holds another open request                    | `Fault::Open`                                |
-|  [05]   | Stands on another request than the plan names | `Fault::Stale`                               |
-|  [06]   | Stands on the request the plan names          | Send a new request, which also repairs drift |
+| [INDEX] | [LATEST_REQUEST]                     | [RESULT]                                     |
+| :-----: | :----------------------------------- | :------------------------------------------- |
+|  [01]   | Answers the change, applied          | Return its outputs                           |
+|  [02]   | Answers the change, open             | Resume it                                    |
+|  [03]   | Another one, open at a supplier      | `Fault::Open`                                |
+|  [04]   | Another one, while the basis changed | `Fault::Stale`                               |
+|  [05]   | Another one, while the basis stands  | Send a new request, which also repairs drift |
 
+- Requests that sent nothing to a supplier give way to a corrected plan. Work without supplier calls must read the live state before it acts
 - `Change::observed` holds the live state a plan was reviewed with. A different one at the first submission is `Fault::Stale`
-- Changes that fail before they submit anything settle as rejected, so a corrected plan can follow
 - Pass `Graph::carries` to `Claim::require_basis` to run a saved plan again, as it accepts what the plan has already changed or tried
 - Removals leave a settled record, which shows an interrupted plan that they are done
 - When a plan is complete, drop the records that `Record::is_vacant` names
@@ -129,11 +131,11 @@ Creations are found again by their owner, which is the request ID. After a lost 
 | [INDEX] | [FAULT]      | [MEANING]                                                      | [NEXT]                                         |
 | :-----: | :----------- | :------------------------------------------------------------- | :--------------------------------------------- |
 |  [01]   | `Stale`      | Record or live resource changed since the review               | Plan again                                     |
-|  [02]   | `Open`       | Another request of the address is open                         | Finish or settle that one                      |
+|  [02]   | `Open`       | Another order of the address may exist at its supplier         | Finish or settle that one                      |
 |  [03]   | `Unfinished` | Supplier accepted it, and the run or its time limit ended      | Execute again                                  |
 |  [04]   | `Unresolved` | No answer, no visible object, and a repeat could make a second | `Record::decide` with the object, or as absent |
 |  [05]   | `Rejected`   | Supplier refused it after accepting it                         | Correct the change                             |
 |  [06]   | `Unrecorded` | Claim ended or its store cannot be written                     | Claim again, then execute again                |
 |  [07]   | `Unusable`   | Input, output or receipt is missing or has another type        | Correct the program                            |
 
-Refusals of the supplier itself, such as an object with another owner, arrive as `Failure::Effect` with its `ProviderError`. Implement `supplier::Goal` for a resource that has no `Supplier`, and pass it to `Step::converge`.
+Refusals of the supplier itself, such as an object with another owner, arrive as `Failure::Effect` with its `ProviderError`.

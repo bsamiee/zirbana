@@ -81,18 +81,18 @@ pub struct Charge {
 
 // --- [VALUES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub enum Input<Address> {
-    Known(Value),
-    Output { producer: Address, name: String, r#type: Cow<'static, str> },
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[serde(deny_unknown_fields)]
+#[display("`{name}` of {producer}")]
+pub struct Input<Address> {
+    pub producer: Address,
+    pub name: String,
+    pub r#type: Cow<'static, str>,
 }
 
 impl<Address> Input<Address> {
-    pub fn known(value: &impl Serialize) -> Result<Self, serde_json::Error> { serde_json::to_value(value).map(Self::Known) }
-
     #[must_use]
-    pub fn output<T>(producer: Address, name: impl Into<String>) -> Self { Self::Output { producer, name: name.into(), r#type: type_name::<T>().into() } }
+    pub fn of<T>(producer: Address, name: impl Into<String>) -> Self { Self { producer, name: name.into(), r#type: type_name::<T>().into() } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,10 +135,7 @@ pub struct Change<Address, Work = ()> {
 
 impl<Address: Ord, Work> Change<Address, Work> {
     #[must_use]
-    pub fn needs(&self) -> BTreeSet<&Address> {
-        let producers = self.inputs.values().filter_map(|input| if let Input::Output { producer, .. } = input { Some(producer) } else { None });
-        self.dependencies.iter().chain(producers).collect()
-    }
+    pub fn needs(&self) -> BTreeSet<&Address> { self.dependencies.iter().chain(self.inputs.values().map(|input| &input.producer)).collect() }
 }
 
 // --- [GRAPHS]
@@ -194,10 +191,8 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
         });
         let edges = edges.collect::<Result<Vec<_>, _>>()?;
         graph.node_weights().try_for_each(|Change { address, inputs, .. }| {
-            let undeclared = inputs.iter().find(|(_, input)| match input {
-                Input::Output { producer, name, r#type } => nodes.get(producer).and_then(|&node| graph[node].outputs.get(name)).is_none_or(|output| output.r#type != *r#type),
-                Input::Known(_) => false,
-            });
+            let undeclared =
+                inputs.iter().find(|(_, Input { producer, name, r#type })| nodes.get(producer).and_then(|&node| graph[node].outputs.get(name)).is_none_or(|output| output.r#type != *r#type));
             undeclared.map_or(Ok(()), |(input, _)| Err(Invalid::Undeclared { change: address.clone(), input: input.clone() }))
         })?;
         edges.into_iter().for_each(|(node, needed)| _ = graph.add_edge(node, needed, ()));
@@ -207,9 +202,6 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
         cycles.is_empty().ok_or(Invalid::Cycles(cycles))?;
         Ok(Self(components.into_iter().flatten().filter_map(|node| graph.remove_node(node)).collect()))
     }
-
-    #[must_use]
-    pub fn carries(&self, address: &Address, record: &Record<Address>) -> bool { self.iter().filter(|change| change.address == *address).any(|change| record.answer(change, |_| true).is_ok()) }
 
     #[must_use]
     pub fn select(self, chosen: impl Fn(&Change<Address, Work>) -> bool) -> (Self, BTreeSet<Address>) {
@@ -224,6 +216,13 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
             affected
         });
         (Self(self.0.into_iter().filter(|change| included.contains(&change.address)).collect()), affected)
+    }
+}
+
+impl<Address: PartialEq, Work: Serialize> Graph<Address, Work> {
+    #[must_use]
+    pub fn carries(&self, address: &Address, record: &Record<Address>) -> bool {
+        self.iter().filter(|change| change.address == *address).any(|change| serde_json::to_value(&change.work).is_ok_and(|work| record.answer(change, &work, None).is_ok()))
     }
 }
 
@@ -252,25 +251,24 @@ impl Display for Charge {
     }
 }
 
-impl<Address: Display> Display for Input<Address> {
+impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Known(value) => write!(out, "{value}"),
-            Self::Output { producer, name, .. } => write!(out, "`{name}` of {producer}"),
-        }
-    }
-}
-
-impl<Address: Display, Work> Display for Change<Address, Work> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { address, action, reason, inputs, interruption, data, cost, .. } = self;
-        writeln!(out, "{action} {address}, as {reason}")?;
+        let Self { address, action, reason, work, inputs, scope, interruption, data, cost, .. } = self;
+        write!(out, "{action} {address}")?;
+        scope.iter().try_for_each(|scope| write!(out, " in {scope}"))?;
+        writeln!(out, ", as {reason}")?;
+        match serde_json::to_value(work) {
+            Ok(Value::Null) => Ok(()),
+            Ok(Value::Object(fields)) => fields.iter().try_for_each(|(name, value)| writeln!(out, "  {name}: {value}")),
+            Ok(value) => writeln!(out, "  {value}"),
+            Err(error) => writeln!(out, "  its work cannot be recorded: {error}"),
+        }?;
         inputs.iter().try_for_each(|(name, input)| writeln!(out, "  {name}: {input}"))?;
         writeln!(out, "  interruption: {interruption}, data: {data}, cost: {}", priced(cost.as_deref()))
     }
 }
 
-impl<Address: Display, Work> Display for Graph<Address, Work> {
+impl<Address: Display, Work: Serialize> Display for Graph<Address, Work> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.iter().try_for_each(|change| write!(out, "{change}"))?;
         writeln!(out, "total cost: {}", priced(self.cost().as_deref()))
