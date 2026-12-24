@@ -1,7 +1,10 @@
 use core::fmt;
+use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io;
+#[cfg(feature = "ssh")]
+use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
 
 use bollard::errors::Error;
@@ -11,7 +14,7 @@ use http::Uri;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 use tower_service::Service;
@@ -25,8 +28,31 @@ pub(super) trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<S: AsyncRead + AsyncWrite + Send + Unpin> Duplex for S {}
 
-impl Connection for Box<dyn Duplex> {
-    fn connected(&self) -> Connected { Connected::new() }
+pub(super) struct Stream {
+    io: Box<dyn Duplex>,
+    reusable: bool,
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(mut self: Pin<&mut Self>, task: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *self.io).poll_read(task, output) }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(mut self: Pin<&mut Self>, task: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> { Pin::new(&mut *self.io).poll_write(task, bytes) }
+
+    fn poll_flush(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *self.io).poll_flush(task) }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *self.io).poll_shutdown(task) }
+}
+
+impl Connection for Stream {
+    fn connected(&self) -> Connected {
+        let connected = Connected::new();
+        if !self.reusable {
+            connected.poison();
+        }
+        connected
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -37,20 +63,23 @@ pub(super) struct Dialer {
 }
 
 impl Dialer {
-    pub(super) async fn dial(&self) -> Result<Box<dyn Duplex>, DockerError> {
+    pub(super) async fn dial(&self) -> Result<Stream, DockerError> {
         match &self.host {
             Host::Socket(path) | Host::VirtualMachine(path) => {
                 let stream = UnixStream::connect(path).await.map_err(|source| DockerError::Unreachable { socket: path.to_path_buf(), source })?;
-                Ok(Box::new(stream))
+                Ok(Stream { io: Box::new(stream), reusable: true })
             }
             #[cfg(feature = "ssh")]
-            Host::Ssh(client) => Ok(Box::new(self.channels.dial(client).await?)),
+            Host::Ssh(client) => {
+                let stream = self.channels.dial(client).await?;
+                Ok(Stream { io: Box::new(stream), reusable: !self.channels.uses_command() })
+            }
         }
     }
 }
 
 impl Service<Uri> for Dialer {
-    type Response = TokioIo<Box<dyn Duplex>>;
+    type Response = TokioIo<Stream>;
     type Error = DialError;
     type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
@@ -82,10 +111,21 @@ impl core::error::Error for DialError {}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
-    let idle = if matches!(dialer.host, Host::Socket(_) | Host::VirtualMachine(_)) { usize::MAX } else { 0 };
-    let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(idle).build(dialer);
+pub(super) fn connect(dialer: &Dialer) -> Result<bollard::Docker, Error> {
+    let build = |idle| Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(idle).build(dialer.clone());
+    let client = build(usize::MAX);
+    #[cfg(feature = "ssh")]
+    let (client, fallback, channels) = (Arc::new(Mutex::new(Some(client))), build(0), dialer.channels.clone());
     let send = move |request: BollardRequest| {
+        #[cfg(feature = "ssh")]
+        let client = {
+            let mut slot = client.lock().unwrap_or_else(PoisonError::into_inner);
+            if channels.uses_command() {
+                slot.take();
+            }
+            slot.as_ref().unwrap_or(&fallback).clone()
+        };
+        #[cfg(not(feature = "ssh"))]
         let client = client.clone();
         async move {
             let uri = request.uri().clone();

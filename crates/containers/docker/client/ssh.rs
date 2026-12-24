@@ -21,16 +21,18 @@ use crate::errors::DockerError;
 pub(super) struct Channels(Arc<AtomicBool>);
 
 impl Channels {
+    pub(super) fn uses_command(&self) -> bool { self.0.load(Ordering::Acquire) }
+
     pub(super) async fn dial(&self, client: &Client) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> {
-        let Self(without_forwarding) = self;
-        let command = async || Ok(CommandStream(client.process(["docker", "system", "dial-stdio"]).await?.fail_on_exit_status()));
-        if without_forwarding.load(Ordering::Relaxed) {
-            return command().await.map(Either::Right);
+        if !self.uses_command() {
+            match client.direct(Target::Unix(PathBuf::from(SYSTEM_SOCKET))).await {
+                Err(source @ SshError::ChannelOpen { .. }) if !source.is_resource_shortage() => (),
+                opened => return Ok(Either::Left(opened?)),
+            }
         }
-        match client.direct(Target::Unix(PathBuf::from(SYSTEM_SOCKET))).await {
-            Err(source @ SshError::ChannelOpen { .. }) if !source.is_resource_shortage() => command().await.map(Either::Right).inspect(|_| without_forwarding.store(true, Ordering::Relaxed)),
-            opened => Ok(Either::Left(opened?)),
-        }
+        let process = client.process(["docker", "system", "dial-stdio"]).await?;
+        self.0.store(true, Ordering::Release);
+        Ok(Either::Right(CommandStream(process.fail_on_exit_status())))
     }
 }
 

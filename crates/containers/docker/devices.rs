@@ -50,17 +50,25 @@ impl Accelerators {
         workload: impl Fn(&ContainerInspectResponse) -> Option<&str>,
     ) -> Result<Self, DeviceError> {
         const SPECIFICATION: &str = "exec nvidia-ctk cdi generate --format=json --device-name-strategy=index --device-name-strategy=type-index --device-name-strategy=uuid";
-        const GROUPS: &str = "grep -Eos '[0-9a-f]{64}' /proc/[0-9]*/cgroup";
-        const PROCESSES: &str = "exec nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader";
+        const PROCESSES: &str = r#"output=$(nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader) || exit $?
+printf '%s' "$output" | while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    pid=${line##*, }
+    case $pid in
+        ''|*[!0-9]*) ids= ;;
+        *) ids=$(grep -Eo '[0-9a-f]{64}' "/proc/$pid/cgroup" 2>/dev/null | tr '\n' ' ') ;;
+    esac
+    printf '%s\t%s\n' "$line" "$ids"
+done"#;
         let host = machine.host();
         let malformed = |subject: &str, source: Option<Box<dyn core::error::Error + Send + Sync>>| MachineError::Malformed { host: host.clone().into_owned(), subject: subject.to_owned(), source };
         let offered = discovered.into_iter().flatten().filter_map(|device| device.id.as_deref()).filter(|name| name.starts_with("nvidia.com/gpu=")).collect::<BTreeSet<_>>();
         if offered.is_empty() {
             return Ok(Self::default());
         }
-        let probes = machine.batch([SPECIFICATION, GROUPS, PROCESSES], [""; 0]);
+        let probes = machine.batch([SPECIFICATION, PROCESSES], [""; 0]);
         let (containers, probes) = future::join(inspected(docker, bound), probes).await;
-        let (containers, [specification, groups, processes]) = (containers?, probes?);
+        let (containers, [specification, processes]) = (containers?, probes?);
         let gpus = specified(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?.stdout)?;
         let devices = distinct(&offered, &gpus);
         (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: host.clone().into_owned() })?;
@@ -76,21 +84,14 @@ impl Accelerators {
                 requested.chain(mapped).map(|nodes| Ok((owner(container), nodes?)))
             })
             .collect::<Result<Vec<_>, DeviceError>>()?;
-        let groups = String::from_utf8_lossy(&groups.stdout);
-        let members = groups
-            .lines()
-            .filter_map(|line| {
-                let (process, id) = line.strip_prefix("/proc/")?.split_once("/cgroup:")?;
-                Some((process, containers.get(id)?))
-            })
-            .collect::<BTreeMap<_, _>>();
         let field = "GPU compute processes";
-        let computing = str::from_utf8(&machine.require_success(processes, || PROCESSES.to_owned())?.stdout)
+        let computing = str::from_utf8(&machine.require_success(processes, || field.to_owned())?.stdout)
             .map_err(|source| malformed(field, Some(Box::new(source))))?
             .lines()
             .map(|line| {
-                let (uuid, process) = line.split_once(", ").ok_or_else(|| malformed(field, None))?;
-                let holder = match members.get(process) {
+                let (entry, ids) = line.rsplit_once('\t').ok_or_else(|| malformed(field, None))?;
+                let (uuid, process) = entry.split_once(", ").ok_or_else(|| malformed(field, None))?;
+                let holder = match ids.split_ascii_whitespace().find_map(|id| containers.get(id)) {
                     Some(container) => owner(container),
                     None => Holder::Process(process.parse().map_err(|source| malformed(field, Some(Box::new(source))))?),
                 };

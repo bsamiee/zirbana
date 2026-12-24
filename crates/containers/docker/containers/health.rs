@@ -252,7 +252,7 @@ impl Waiting<'_> {
 
     fn events(&self, id: &str, since: String) -> Option<impl stream::Stream<Item = Result<bollard::models::EventMessage, Error>> + use<>> {
         const CHANGES: [&str; 9] = ["die", "destroy", "start", "stop", "restart", "pause", "unpause", "oom", "health_status"];
-        matches!(self.docker.host(), Host::Socket(_) | Host::VirtualMachine(_)).then(|| {
+        self.docker.allows_idle().then(|| {
             let filters = HashMap::from([("container".to_owned(), vec![id.to_owned()]), ("event".to_owned(), CHANGES.map(str::to_owned).into())]);
             self.docker.api().events(Some(EventsOptions { since: Some(since), filters: Some(filters), ..EventsOptions::default() }))
         })

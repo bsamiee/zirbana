@@ -61,7 +61,7 @@ impl ContainerSpec {
         let matches_live = |field: &str, value: &Value| match field {
             "Image" | "Config.NetworkingConfig" | "Config.Env" | "HostConfig.PortBindings" => true,
             "Config.Cmd" | "Config.Entrypoint" | "Config.OnBuild" | "Config.Shell" => {
-                let name = field.trim_start_matches("Config.");
+                let name = field.strip_prefix("Config.").unwrap_or(field);
                 let live = config.get(name).filter(|live| !live.is_null());
                 match value.as_array().map(Vec::as_slice) {
                     Some([]) if name == "Cmd" && self.body.entrypoint.as_ref().is_none_or(Vec::is_empty) => true,

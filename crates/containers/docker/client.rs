@@ -50,7 +50,7 @@ impl Docker {
             #[cfg(feature = "ssh")]
             channels: ssh::Channels::default(),
         };
-        Ok(Self { api: transport::connect(dialer.clone())?, dialer })
+        Ok(Self { api: transport::connect(&dialer)?, dialer })
     }
 
     #[must_use]
@@ -58,6 +58,17 @@ impl Docker {
 
     #[must_use]
     pub const fn host(&self) -> &Host { &self.dialer.host }
+
+    #[cfg(feature = "ssh")]
+    pub(crate) fn allows_idle(&self) -> bool {
+        match self.host() {
+            Host::Socket(_) | Host::VirtualMachine(_) => true,
+            Host::Ssh(_) => !self.dialer.channels.uses_command(),
+        }
+    }
+
+    #[cfg(not(feature = "ssh"))]
+    pub(crate) const fn allows_idle(&self) -> bool { matches!(self.host(), Host::Socket(_) | Host::VirtualMachine(_)) }
 
     #[must_use]
     pub fn with_request_timeout(self, limit: Duration) -> Self {

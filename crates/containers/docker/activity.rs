@@ -1,3 +1,4 @@
+use core::net::IpAddr;
 use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
 
@@ -76,7 +77,12 @@ impl Docker {
 
 fn rules(container: &str, networks: &HashMap<String, EndpointSettings>) -> Result<String, DockerError> {
     fn stated(text: Option<&str>) -> Option<&str> { text.filter(|held| !held.is_empty()) }
-    let parsed = |address: &str, length: i64| format!("{address}/{length}").parse::<IpNet>().map_err(|_| DockerError::missing(format!("address of container {container}")));
+    let parsed = |address: &str, length: i64| {
+        let missing = || DockerError::missing(format!("address of container {container}"));
+        let ip = address.parse::<IpAddr>().map_err(|_| missing())?;
+        let prefix = u8::try_from(length).map_err(|_| missing())?;
+        IpNet::new(ip, prefix).map_err(|_| missing())
+    };
     let held = networks.values().flat_map(|endpoint| {
         [
             (stated(endpoint.ip_address.as_deref()), endpoint.ip_prefix_len, stated(endpoint.gateway.as_deref()), 32),
