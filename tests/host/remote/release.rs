@@ -580,7 +580,8 @@ async fn a_task_runs_once_for_its_release_and_a_seed_once_for_its_database() -> 
             "migrate": { "entry": ["sh", "-c", migration], "run": "release" },
             "fill": { "entry": ["sh", "-c", "exit 0"], "run": { "seed": "db" } }
         });
-        json!({ "id": "app:web", "source": web()["source"], "resources": web()["resources"], "processes": processes })
+        let declared = web();
+        json!({ "id": "app:web", "source": declared.get("source"), "resources": declared.get("resources"), "processes": processes })
     };
     let (slow, quick, failing) = ("sleep 6", "exit 0", "echo refused; exit 3");
     Box::pin(prepared("release-task", (json!([app(slow)]), json!([]), None), async |trial| {
@@ -598,10 +599,10 @@ async fn a_task_runs_once_for_its_release_and_a_seed_once_for_its_database() -> 
         .await??;
         controller.kill().await?;
 
-        let released = async |trial: &mut Trial| -> Result<(BTreeSet<String>, [usize; 2], String), Box<dyn Error>> {
-            let applied = timeout(WITHIN, trial.command(&trial.author, &["apply", "--json", &environment]).output()).await??;
+        let released = async |stage: &mut Trial| -> Result<(BTreeSet<String>, [usize; 2], String), Box<dyn Error>> {
+            let applied = timeout(WITHIN, stage.command(&stage.author, &["apply", "--json", &environment]).output()).await??;
             let report: Partial = read(&applied.stdout)?;
-            let writes = trial.machine.written();
+            let writes = stage.machine.written();
             let created = ["migrate", "fill"].map(|task| writes.iter().filter(|write| creates_application(write) && write.contains(&format!(".app.web.{task}"))).count());
             Ok((report.released, created, report.failures.join("\n")))
         };
@@ -616,8 +617,8 @@ async fn a_task_runs_once_for_its_release_and_a_seed_once_for_its_database() -> 
         stated(quick, failing)?;
         let (refused, created, reason) = released(trial).await?;
         assert_eq!((refused, created, reason.contains("refused")), (BTreeSet::new(), [1, 0], true), "{reason}");
-        let (repeated, created, reason) = released(trial).await?;
-        assert_eq!((repeated, created, reason.contains("refused")), (BTreeSet::new(), [0, 0], true), "a failed migration keeps its result: {reason}");
+        let (repeated, again, kept) = released(trial).await?;
+        assert_eq!((repeated, again, kept.contains("refused")), (BTreeSet::new(), [0, 0], true), "a failed migration keeps its result: {kept}");
         let serving = trial.workloads().await?;
         let replicas = [1, 2].map(|replica| serving.get(&trial.project.container_name(format_args!("app.web.serve.{replica}"))).map(|held| held.state));
         assert_eq!(replicas, [Some(RUNNING); 2], "the released version keeps serving");
