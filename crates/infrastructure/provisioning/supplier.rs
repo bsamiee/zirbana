@@ -201,8 +201,8 @@ impl<Address: Clone + Ord> Step<'_, Address> {
     }
 
     async fn reject(&mut self, reason: String, is_left: bool) -> Result<(), ChangeError<Address>> {
-        let is_open = self.calls.has_created || is_left && self.standing.is_some();
-        if is_open { Ok(()) } else { self.settle(Err(reason), is_left).await }
+        let stands = is_left || self.calls.has_created;
+        if stands && self.standing.is_some() { Ok(()) } else { self.settle(Err(reason), stands).await }
     }
 
     async fn record(&mut self, receipt: Receipt) -> Result<Receipt, ChangeError<Address>> {

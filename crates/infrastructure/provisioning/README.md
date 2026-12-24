@@ -126,7 +126,7 @@ Requests answer a change when their action, basis, scope, work and inputs are eq
 
 Feature `suppliers` adds `create`, `adopt`, `change` and `remove` to `Step`, for every `Supplier<T>` of [`zirbana-accounts`](../../cloud/accounts/README.md). Each records its request, submits it once, follows it until the resource is ready and recovers it in a later run. One step can make them in order, to stop, resize and start a machine. After an interruption it continues at the call it had reached. `change` takes a stronger change to send once half the time of the step has passed, such as cutting the power of a machine that does not stop.
 
-Creations are found again by their owner, which is the request ID. After a lost reply they are sent again only as `Supplier::replay` allows. Other calls compare the live resource first, so they can always be repeated. A creation that fails and leaves an object behind stands in the record as failed, so the next plan can replace or remove it.
+Creations are found again by their owner, which is the request ID. After a lost reply they are sent again only as `Supplier::replay` allows. Other calls compare the live resource first, so they can always be repeated. An object left by a failed creation, or made before a later call of its step was refused, stands in the record as failed. The next plan can change, replace or remove it.
 
 | [INDEX] | [FAULT]      | [MEANING]                                                      | [NEXT]                                         |
 | :-----: | :----------- | :------------------------------------------------------------- | :--------------------------------------------- |
