@@ -215,6 +215,7 @@ tar = { version = "0.4.47", default-features = false }
 
 # --- [HOST]
 
+nix = { version = "0.31.4", default-features = false }
 rlimit = { version = "0.12.0", default-features = false }
 rustix = { version = "1.1.7", default-features = false, features = ["fs", "process", "std"] }
 sysctl = { version = "0.7.1", default-features = false }
@@ -258,6 +259,7 @@ async-trait = { version = "0.1.92", default-features = false }
 backon = { version = "1.7.1", default-features = false, features = ["std", "tokio-sleep"] }
 futures = { version = "0.3.34", default-features = false }
 tokio = { version = "1.55.0", default-features = false }
+tokio-io-timeout = { version = "1.2.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }
 
 # --- [SESSION]

@@ -1,22 +1,24 @@
 use core::future::ready;
 use core::num::NonZero;
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::io::ErrorKind;
+use std::sync::nonpoison::Mutex;
 
-use futures::StreamExt;
-use futures::future::OptionFuture;
-use futures::stream::{self, FuturesUnordered};
+use futures::future::Either;
+use futures::{StreamExt, stream};
 use jsonrpsee_types::{ErrorCode, ErrorObjectOwned, Id};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, sleep_until};
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::{Cancel, Handle, Lease, LeaseRequest, Return};
-use crate::protocol::{self, Channel, Incoming, Method, Step};
+use super::connections::{Requests, disconnected, framed};
+use crate::client::{Handle, Lease, LeaseRequest, Return};
+use crate::protocol::{self, Method};
 use crate::{LeaseError, LeaseKey};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -45,134 +47,72 @@ impl Exclusive {
         release: impl AsyncFn(&mut L) -> Result<(), E>,
     ) -> ExclusiveOutcome<L, E>
     where
-        T: AsyncRead + AsyncWrite + Unpin,
+        T: AsyncRead + AsyncWrite,
         V: Serialize,
         E: core::error::Error,
     {
-        let mut channel = Channel::new(stream, self.frame_limit, 0);
-        let most = self.concurrency.saturating_add(self.max_pending.get()).get();
-        let (slots, cancelled) = (Semaphore::new(self.concurrency.get()), CancellationToken::new());
-        let (mut acquiring, mut releasing) = (FuturesUnordered::new(), FuturesUnordered::new());
-        let (mut leases, mut requests, mut next) = (BTreeMap::<_, Option<(L, Option<Instant>)>>::new(), BTreeMap::<_, Option<CancellationToken>>::new(), Handle(NonZero::<u64>::MIN));
-        let allocate = |id: Id<'static>, handle: Handle, request: LeaseRequest<R>, cancel: CancellationToken| {
-            let (acquire, slots) = (&acquire, &slots);
-            async move {
-                let ttl = request.ttl_ms;
-                let slot = cancel.run_until_cancelled(slots.acquire()).await;
-                let result = match slot {
-                    Some(_held) => Some(acquire(request, cancel).await),
-                    None => None,
-                };
-                (id, handle, ttl, result)
+        let Self { concurrency, frame_limit: limit, max_pending } = self;
+        let (slots, requests) = (Semaphore::new(concurrency.get()), Requests::default());
+        let leases = Mutex::new(BTreeMap::<Handle, Option<L>>::new());
+        let (ending, endings) = mpsc::unbounded_channel::<(Handle, Instant)>();
+        let mut next = NonZero::<u64>::MIN;
+        let give = async |id: Id<'static>, handle: Handle, request: LeaseRequest<R>, cancelled: CancellationToken| {
+            let _slot = cancelled.run_until_cancelled(slots.acquire()).await.ok_or_else(revocation)?;
+            let ttl = request.ttl_ms;
+            let acquired = acquire(request, cancelled.clone()).await;
+            let (resource, values) = acquired.map_err(|error| if cancelled.is_cancelled() { revocation() } else { failure(handle, &error) })?;
+            leases.lock().insert(handle, Some(resource));
+            let answer = if cancelled.is_cancelled() { Err(revocation()) } else { protocol::success(&id, &Lease { handle, values }, limit) };
+            let lifetime = if answer.is_ok() { ttl.map(|ttl| Duration::from_millis(ttl.get())) } else { Some(Duration::ZERO) };
+            lifetime.into_iter().for_each(|lifetime| ending.send((handle, Instant::now() + lifetime)).unwrap_or_default());
+            answer
+        };
+        let take = async |handle: Handle| {
+            let held = leases.lock().get_mut(&handle).ok_or_else(|| protocol::invalid("handle"))?.take();
+            let mut resource = held.ok_or(ErrorCode::ServerIsBusy)?;
+            let _slot = slots.acquire().await;
+            let released = release(&mut resource).await.map_err(|error| failure(handle, &error));
+            match released {
+                Ok(()) => leases.lock().remove(&handle),
+                Err(_) => leases.lock().insert(handle, Some(resource)),
+            };
+            released
+        };
+        let expiring = UnboundedReceiverStream::new(endings).take_until(requests.closed.cancelled()).for_each_concurrent(None, async |(handle, at)| {
+            if requests.closed.run_until_cancelled(sleep_until(at)).await.is_some() {
+                drop(take(handle).await);
             }
-        };
-        let free = |id: Option<Id<'static>>, handle: Handle, mut resource: L| {
-            let (release, slots) = (&release, &slots);
-            async move {
-                let _held = slots.acquire().await;
-                let result = release(&mut resource).await;
-                (id, handle, resource, result)
+        });
+        let (sink, lines) = framed(stream, limit, None).split();
+        let answers = requests.answers(lines, (limit, concurrency.saturating_add(max_pending.get()).get()), |method, params, id, cancelled| match method {
+            Method::Fixture => {
+                let (id, handle, request) = (id.clone(), Handle(next), protocol::params(params, &decode)?);
+                next = next.saturating_add(1);
+                Ok(Either::Left(give(id, handle, request, cancelled)))
             }
-        };
-        let conversation = async {
-            channel.reply(&Id::Number(0), key)?;
-            let mut open = true;
-            while open || channel.has_output() || !acquiring.is_empty() || !releasing.is_empty() {
-                let expiry = leases.values().flatten().filter_map(|(_, expires)| *expires).min().filter(|_| open);
-                tokio::select! {
-                    step = channel.step(open && !channel.is_congested()), if open || channel.has_output() => match step? {
-                        Step::Flushed => (),
-                        Step::Closed => open = false,
-                        Step::Received(frame) => match protocol::incoming(&frame) {
-                            Err((id, refused)) => channel.refuse(&id, &refused)?,
-                            Ok(Incoming { id: None, method, params, .. }) => {
-                                if method.parse() == Ok(Method::Cancel)
-                                    && let Ok(Cancel { id }) = protocol::fields(params)
-                                    && let Some(Some(token)) = requests.get(&id)
-                                {
-                                    token.cancel();
-                                }
-                            }
-                            Ok(Incoming { id: Some(id), .. }) if id == Id::Null || requests.contains_key(&id) => channel.refuse(&Id::Null, &ErrorCode::InvalidRequest.into())?,
-                            Ok(Incoming { id: Some(id), method, params, .. }) => {
-                                let id = id.into_owned();
-                                let admitted = match method.parse() {
-                                    Ok(Method::Fixture) if acquiring.len() < most => protocol::params(params, &decode).map(|request| {
-                                        let cancel = cancelled.child_token();
-                                        requests.insert(id.clone(), Some(cancel.clone()));
-                                        acquiring.push(allocate(id.clone(), next, request, cancel));
-                                        next = Handle(next.0.saturating_add(1));
-                                    }),
-                                    Ok(Method::Release) if releasing.len() < most => protocol::fields(params).and_then(|Return { handle }| {
-                                        let lease = leases.get_mut(&handle).ok_or_else(|| protocol::invalid("handle"))?;
-                                        let (resource, _) = Option::take(lease).ok_or(ErrorCode::ServerIsBusy)?;
-                                        requests.insert(id.clone(), None);
-                                        releasing.push(free(Some(id.clone()), handle, resource));
-                                        Ok(())
-                                    }),
-                                    Ok(Method::Fixture | Method::Release) => Err(ErrorCode::ServerIsBusy.into()),
-                                    _ => Err(ErrorCode::MethodNotFound.into()),
-                                };
-                                if let Err(refused) = admitted {
-                                    channel.refuse(&id, &refused)?;
-                                }
-                            }
-                        },
-                    },
-                    Some((id, handle, ttl, result)) = acquiring.next() => {
-                        let revoked = requests.remove(&id).flatten().is_some_and(|token| token.is_cancelled());
-                        match result {
-                            Some(Ok((resource, values))) => {
-                                leases.insert(handle, Some((resource, ttl.map(expires_after))));
-                                let accepted = if revoked { channel.refuse(&id, &revocation()).map(|()| false) } else { channel.reply(&id, &Lease { handle, values }) }?;
-                                if !accepted && let Some(Some((unwanted, _))) = leases.insert(handle, None) {
-                                    releasing.push(free(None, handle, unwanted));
-                                }
-                            }
-                            Some(Err(error)) if !revoked => channel.refuse(&id, &failure(handle, &error))?,
-                            Some(Err(_)) | None => channel.refuse(&id, &revocation())?,
-                        }
-                    }
-                    Some((id, handle, resource, result)) = releasing.next() => {
-                        let refused = result.map_err(|error| failure(handle, &error)).err();
-                        match refused {
-                            None => leases.remove(&handle),
-                            Some(_) => leases.insert(handle, Some((resource, None))),
-                        };
-                        if let Some(id) = id {
-                            requests.remove(&id);
-                            match refused {
-                                None => drop(channel.reply(&id, &())?),
-                                Some(refused) => channel.refuse(&id, &refused)?,
-                            }
-                        }
-                    }
-                    Some(()) = OptionFuture::from(expiry.map(sleep_until)) => {
-                        let now = Instant::now();
-                        releasing.extend(leases.iter_mut().filter_map(|(&handle, lease)| {
-                            let (resource, _) = lease.take_if(|(_, expires)| expires.is_some_and(|at| at <= now))?;
-                            Some(free(None, handle, resource))
-                        }));
-                    }
-                }
+            Method::Release => {
+                let (id, Return { handle }) = (id.clone(), protocol::fields(params)?);
+                let taken = take(handle);
+                Ok(Either::Right(async move { taken.await.and_then(|()| protocol::success(&id, &(), limit)) }))
             }
-            Ok(())
+            _ => Err(ErrorCode::MethodNotFound.into()),
+        });
+        let mut answers = pin!(stream::once(ready(protocol::response(&Id::Number(0), protocol::success(&Id::Number(0), key, limit), limit))).chain(answers));
+        let serving = async {
+            let result = tokio::select! {
+                biased;
+                served = answers.as_mut().forward(sink) => disconnected(served),
+                error = lost => Err(LeaseError::LeaseLost(Box::new(error))),
+            };
+            requests.closed.cancel();
+            answers.for_each(async |_| ()).await;
+            result
         };
-        let result = tokio::select! {
-            biased;
-            ended = conversation => match ended {
-                Err(LeaseError::Io(source)) if matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => Ok(()),
-                ended => ended,
-            },
-            error = lost => Err(LeaseError::LeaseLost(Box::new(error))),
-        };
-        cancelled.cancel();
-        let (acquired, released) = tokio::join!(acquiring.collect::<Vec<_>>(), releasing.collect::<Vec<_>>());
-        leases.extend(acquired.into_iter().filter_map(|(_, handle, _, acquired)| Some((handle, Some((acquired?.ok()?.0, None))))));
-        leases.extend(released.into_iter().filter_map(|(_, handle, resource, freed)| freed.err().map(|_| (handle, Some((resource, None))))));
-        let unreleased = stream::iter(leases.into_iter().filter_map(|(handle, lease)| Some((handle, lease?.0))))
+        let (result, ()) = tokio::join!(serving, expiring);
+        let remaining = core::mem::take(&mut *leases.lock());
+        let unreleased = stream::iter(remaining.into_iter().filter_map(|(handle, resource)| Some((handle, resource?))))
             .map(async |(handle, mut resource)| release(&mut resource).await.err().map(|error| (handle, resource, error)))
-            .buffered(self.concurrency.get())
+            .buffered(concurrency.get())
             .filter_map(ready)
             .collect()
             .await;
@@ -181,8 +121,6 @@ impl Exclusive {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn expires_after(ttl: NonZero<u64>) -> Instant { Instant::now() + Duration::from_millis(ttl.get()) }
 
 fn failure(handle: Handle, error: &impl core::error::Error) -> ErrorObjectOwned {
     let report = Report::new(error);

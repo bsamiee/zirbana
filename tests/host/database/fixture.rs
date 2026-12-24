@@ -172,7 +172,7 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
     assert_eq!(joined, label);
     let socket = EngineHome::User(home.path()).path(Location::Socket { version: &Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?.version });
     let mut holder = Client::new(UnixStream::connect(socket).await?);
-    timeout(DEADLINE, holder.hold(&label)).await??;
+    timeout(DEADLINE, holder.hold(&label, None)).await??;
     let (one, two) = tokio::join!(first.fixture(&request, "shared"), second.fixture(&request, "shared"));
     let (one, two) = (one?, two?);
     let (one_names, two_names) = (&one.values, &two.values);

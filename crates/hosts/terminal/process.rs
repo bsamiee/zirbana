@@ -7,10 +7,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use rustix::fs::{Mode, OFlags, open};
-use rustix::io::{Errno, retry_on_intr};
-use rustix::process::{Pid, Signal, getpgid, kill_process, setsid};
-use rustix::termios::tcgetpgrp;
+use rustix::process::setsid;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy};
 use tokio::process::Command;
 use tokio::signal::unix::{self, SignalKind};
@@ -189,8 +186,11 @@ impl<Error: core::error::Error + Send + Sync + 'static> AsyncRead for Process<Er
         drop(ready!(self.as_mut().poll_shutdown(cx)));
         ready!(ending);
         let failure = match self.ended.take() {
-            None | Some(Ok((ExitStatus::Exited(0), _))) => None,
-            Some(Ok((status, stderr))) => Some((self.refused)(CommandError { command: self.command.as_ref().to_owned(), status, stderr: String::from_utf8_lossy_owned(stderr.finish().into()) })),
+            None => None,
+            Some(Ok((status, stderr))) => {
+                let output = CommandOutput { status, stdout: Vec::new(), stderr: stderr.finish().into() };
+                output.success(|| self.command.as_ref().to_owned()).map_err(|failure| (self.refused)(failure)).err()
+            }
             Some(Err(failure)) => Some(failure),
         };
         Poll::Ready(failure.map_or(Ok(()), |failure| Err(io::Error::other(failure))))
@@ -225,15 +225,6 @@ pub fn wait_for_signal<const COUNT: usize>(kinds: [SignalKind; COUNT]) -> Result
 }
 
 pub(crate) fn listen(kind: SignalKind) -> Result<unix::Signal, TerminalError> { unix::signal(kind).map_err(|source| Operation::Control("listen for signals").failure(source)) }
-
-pub(crate) fn forward_signal(child: Option<Pid>, signal: Signal) -> Result<(), TerminalError> {
-    let foreground = || retry_on_intr(|| open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())).and_then(tcgetpgrp);
-    let typed = |pid| matches!(signal, Signal::INT | Signal::QUIT | Signal::TSTP) && getpgid(Some(pid)).is_ok_and(|group| foreground() == Ok(group));
-    child.filter(|&pid| !typed(pid)).map_or(Ok(()), |pid| match kill_process(pid, signal) {
-        Ok(()) | Err(Errno::SRCH) => Ok(()),
-        Err(source) => Err(Operation::Control("forward a signal to the command").failure(source)),
-    })
-}
 
 // --- [DAEMONS]
 

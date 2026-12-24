@@ -16,7 +16,7 @@ use zirbana::app::process::Ready;
 use zirbana::resource::Request;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_leases::endpoint::Endpoint;
-use zirbana_leases::server::{Exclusive, Policy, Readiness};
+use zirbana_leases::server::{Exclusive, Policy, report_ready};
 use zirbana_leases::{Client, LeaseKey, LeaseRequest, Process};
 
 use crate::development::fixtures::{Lease, source_root};
@@ -73,9 +73,8 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
     settled(result, outcome.unreleased.into_iter().map(|(_, _, failure)| failure))
 }
 
-pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), Failure> {
+pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), Failure> {
     let home = EngineHome::User(home);
-    let report = Readiness::new(report);
     let listening = async {
         let claim = endpoint(home, &engine.version).claim()?;
         let bound = processors()?;
@@ -87,11 +86,11 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let (listener, docker, identity, bound) = match listening.await {
         Ok(ready) => ready,
         Err(error) => {
-            report.failed(&error).unwrap_or_else(|source| tracing::warn!(error = %Report::new(source), "could not report the session startup failure"));
+            report_ready(&mut report, Err(&error)).unwrap_or_else(|source| tracing::warn!(error = %Report::new(source), "could not report the session startup failure"));
             return Err(error);
         }
     };
-    report.listening()?;
+    report_ready(report, Ok(()))?;
     let clean = async |key: &LeaseKey| {
         docker.remove_scope(removable(&identity, engine, Some(key.as_ref())), bound).await.map_err(DeploymentError::from).inspect(|()| tracing::info!(%key, "removed its objects"))
     };

@@ -1,4 +1,4 @@
-use core::mem::DropGuard;
+use core::future::ready;
 use core::pin::pin;
 use core::time::Duration;
 use std::io;
@@ -32,22 +32,22 @@ impl<I> Output<I> {
 
 #[derive(Debug)]
 pub struct Group {
-    cleanup: Option<DropGuard<Pid, fn(Pid)>>,
     child: Child,
+    running: Option<Pid>,
+}
+
+impl Drop for Group {
+    fn drop(&mut self) { drop(signal(self.running, Signal::KILL)); }
 }
 
 impl Group {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         let child = command.process_group(0).kill_on_drop(true).spawn()?;
-        let id = child.id().and_then(|pid| i32::try_from(pid).ok()).and_then(Pid::from_raw).ok_or_else(|| io::Error::other("the command has no process group"))?;
-        Ok(Self { cleanup: Some(DropGuard::new(id, kill)), child })
+        let running = child.id().and_then(|pid| Pid::from_raw(pid.cast_signed()));
+        Ok(Self { child, running })
     }
 
-    pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        let status = self.child.wait().await?;
-        let _dismissed = self.cleanup.take().map(DropGuard::dismiss);
-        Ok(status)
-    }
+    pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> { self.child.wait().await.inspect(|_| self.running = None) }
 
     pub async fn capture<I>(
         command: &mut Command,
@@ -57,68 +57,57 @@ impl Group {
         interrupted: impl Future<Output = I>,
     ) -> io::Result<Output<I>> {
         let mut interrupted = pin!(interrupted);
-        let mut group = tokio::select! {
+        tokio::select! {
             biased;
             reason = &mut interrupted => return Ok(Output::new(None, Some(reason))),
-            group = async {
-                Self::spawn(command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())).stdout(Stdio::piped()).stderr(Stdio::piped()))
-            } => group?,
-        };
-        let id = group.cleanup.as_deref().copied().ok_or(io::ErrorKind::NotConnected)?;
-        let stdout_pipe = group.child.stdout.take().ok_or(io::ErrorKind::NotConnected)?;
-        let stderr_pipe = group.child.stderr.take().ok_or(io::ErrorKind::NotConnected)?;
-        let stdin = group.child.stdin.take().zip(input);
-        let exited = CancellationToken::new();
-        let closed = CancellationToken::new();
-        let mut finished = pin!(async {
-            let mut completion = pin!(async {
-                tokio::join!(
-                    async {
-                        let _exited = exited.drop_guard_ref();
-                        group.wait().await
-                    },
-                    feed(stdin, &exited),
-                    drain(stdout_pipe, out, &closed),
-                    drain(stderr_pipe, err, &closed),
-                )
-            });
+            () = ready(()) => (),
+        }
+        let mut group = Self::spawn(command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+        let (running, stdin, stdout, stderr) = (group.running, group.child.stdin.take().zip(input), group.child.stdout.take(), group.child.stderr.take());
+        let (exited, closed) = (CancellationToken::new(), CancellationToken::new());
+        let mut captured = Output::new(None, None);
+        let mut work = pin!(async {
+            let waiting = async {
+                let _exited = exited.drop_guard_ref();
+                group.wait().await
+            };
+            tokio::join!(waiting, feed(stdin, &exited), drain(stdout, out, &closed), drain(stderr, err, &closed))
+        });
+        let ending = async {
             tokio::select! {
                 biased;
-                done = &mut completion => done,
-                () = async { exited.cancelled().await; sleep(grace).await } => {
-                    closed.cancel();
-                    completion.await
-                }
-            }
-        });
-        let ((status, fed, output, diagnostics), interruption, signal_error) = tokio::select! {
-            biased;
-            done = &mut finished => (done, None, None),
-            reason = &mut interrupted => {
-                let terminate = |signal| (!exited.is_cancelled()).then(|| stop(id, signal)).transpose();
-                let term = terminate(Signal::TERM);
-                match timeout(grace, &mut finished).await {
-                    Ok(done) => (done, Some(reason), term.err()),
-                    Err(_) => {
-                        let signal_error = terminate(Signal::KILL).and(term).err();
-                        closed.cancel();
-                        match timeout(grace, &mut finished).await {
-                            Ok(done) => (done, Some(reason), signal_error),
-                            Err(deadline) => {
-                                let mut capture = Output::new(None, Some(reason));
-                                capture.wait_error = signal_error.or_else(|| Some(io::Error::new(io::ErrorKind::TimedOut, deadline)));
-                                return Ok(capture);
-                            }
+                () = exited.cancelled() => (),
+                reason = interrupted => {
+                    captured.interruption = Some(reason);
+                    for sent in [Signal::TERM, Signal::KILL] {
+                        captured.wait_error = signal(running, sent).err().or(captured.wait_error.take());
+                        if timeout(grace, exited.cancelled()).await.is_ok() {
+                            break;
                         }
                     }
                 }
             }
+            if exited.is_cancelled() {
+                sleep(grace).await;
+            }
+            closed.cancel();
         };
-        let (status, wait_error) = match status {
-            Ok(status) => (Some(status.into()), signal_error),
-            Err(error) => (None, Some(error)),
+        let done = tokio::select! {
+            biased;
+            done = &mut work => Ok(done),
+            () = ending => timeout(grace, work).await,
         };
-        Ok(Output { status, input_error: fed.err(), stdout_error: output.err(), stderr_error: diagnostics.err(), wait_error, interruption })
+        match done {
+            Ok((status, fed, output, diagnostics)) => {
+                (captured.input_error, captured.stdout_error, captured.stderr_error) = (fed.err(), output.err(), diagnostics.err());
+                match status {
+                    Ok(status) => captured.status = Some(status.into()),
+                    Err(error) => captured.wait_error = Some(error),
+                }
+            }
+            Err(deadline) => captured.wait_error = captured.wait_error.or_else(|| Some(io::Error::new(io::ErrorKind::TimedOut, deadline))),
+        }
+        Ok(captured)
     }
 }
 
@@ -135,18 +124,14 @@ async fn feed(input: Option<(ChildStdin, &[u8])>, exited: &CancellationToken) ->
     }
 }
 
-async fn drain(mut reader: impl AsyncRead + Unpin, mut output: impl AsyncWrite + Unpin, closed: &CancellationToken) -> io::Result<()> {
-    tokio::select! {
-        biased;
-        () = closed.cancelled() => Err(io::Error::new(io::ErrorKind::TimedOut, "output stayed open after the command exited")),
-        result = copy(&mut reader, &mut output) => result.map(drop),
-    }
+async fn drain(reader: Option<impl AsyncRead + Unpin>, mut output: impl AsyncWrite + Unpin, closed: &CancellationToken) -> io::Result<()> {
+    let mut reader = reader.ok_or(io::ErrorKind::NotConnected)?;
+    let copied = closed.run_until_cancelled(copy(&mut reader, &mut output)).await;
+    copied.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "output stayed open after the command exited"))?.map(drop)
 }
 
-fn kill(group: Pid) { drop(stop(group, Signal::KILL)); }
-
-fn stop(group: Pid, signal: Signal) -> io::Result<()> {
-    match kill_process_group(group, signal) {
+fn signal(group: Option<Pid>, signal: Signal) -> io::Result<()> {
+    match group.map_or(Ok(()), |group| kill_process_group(group, signal)) {
         Ok(()) | Err(Errno::SRCH) => Ok(()),
         Err(error) => Err(error.into()),
     }
