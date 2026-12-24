@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use jiff::Timestamp;
 use rand::RngExt;
@@ -11,8 +12,12 @@ use uuid::{Builder, Version};
 use zirbana::environment::{BackupPolicy, Environment};
 use zirbana::names::Name;
 use zirbana::provider::ExistingBucket;
-use zirbana_docker::Project;
+use zirbana_docker::client::hosts::SYSTEM_SOCKET;
+use zirbana_docker::{DockerError, Host, Project};
 use zirbana_machine::Machine;
+use zirbana_placement::PlanError;
+use zirbana_placement::catalog::Generated;
+use zirbana_placement::postgres::PORT;
 use zirbana_placement::services::Instance;
 use zirbana_service_manager::{Schedule, ScheduledService, Scope, ServiceId};
 
@@ -20,7 +25,6 @@ use super::{Backups, Database, databases, postgres, repository, saved};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::credentials::Secret;
-use crate::development::guest;
 use crate::host::Run;
 use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::{destination, engine_path};
@@ -60,21 +64,36 @@ pub(crate) async fn schedule(
     record: &Record,
     held: &BTreeMap<String, SecretString>,
 ) -> Result<(), DeploymentError> {
-    let scheduled = wanted.map(|(bucket, policy, databases)| {
-        let secret = Secret::from(bucket);
-        let variables = secret.variables().chain(secret.ancillary_variables());
-        let instances = databases.iter().filter_map(|database| record.instances.get_key_value(&database.instance));
-        let stored = Record { instances: instances.map(|(name, stored)| (name.clone(), stored.clone())).collect() };
-        Scheduled {
-            backend: backend.clone(),
-            environment: environment.clone(),
-            bucket: bucket.clone(),
-            policy,
-            databases,
-            record: stored,
-            credentials: variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect(),
-        }
-    });
+    let scheduled = wanted
+        .map(|(bucket, policy, databases)| {
+            let secret = Secret::from(bucket);
+            let variables = secret.variables().chain(secret.ancillary_variables());
+            let names = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>();
+            let instances = names
+                .into_iter()
+                .map(|name| {
+                    let stored = record.stored(name)?;
+                    let system_identifier = stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(name))?;
+                    let source = crate::record::Instance {
+                        secrets: [(Generated::Password, stored.secret(Generated::Password)?.clone())].into(),
+                        ports: [(PORT, stored.port(PORT)?)].into(),
+                        system_identifier: Some(system_identifier),
+                        ..crate::record::Instance::default()
+                    };
+                    Ok::<_, DeploymentError>((name.clone(), source))
+                })
+                .collect::<Result<_, _>>()?;
+            Ok::<_, DeploymentError>(Scheduled {
+                backend: backend.clone(),
+                environment: environment.clone(),
+                bucket: bucket.clone(),
+                policy,
+                databases,
+                record: Record { instances },
+                credentials: variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect(),
+            })
+        })
+        .transpose()?;
     arrange(machine, &project(backend, environment), scheduled.as_ref()).await
 }
 
@@ -114,7 +133,8 @@ pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, Deploymen
     let expired = Builder::from_unix_timestamp_millis(cutoff, &[0; 10]).into_uuid();
     lifetime
         .bounded(async || {
-            let docker = guest::connect(EngineHome::System).await?.ok_or_else(|| guest::stopped(EngineHome::System))?;
+            let socket = Path::new(SYSTEM_SOCKET);
+            let docker = Host::socket(socket).answer().await?.ok_or_else(|| DockerError::Stopped { socket: socket.to_owned() })?;
             let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
             let storage = repository((&backend, &environment), &bucket, &accounts).await?;
             let project = project(&backend, &environment);

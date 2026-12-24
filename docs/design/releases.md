@@ -6,7 +6,9 @@ Available deployment operations and current request shapes are in the [CLI](../.
 
 ## [01]-[PLANS]
 
-Saved plans freeze source trees, supplier identities, inputs, artifact references, revisions and live evidence. Dependencies can supply unresolved outputs with known producers and types. Apply observes the plan's basis under its claims. Changed evidence for required work calls for a new plan. Apply records effects already observed and performs only listed effects.
+For [supported deployments](../../cli/README.md), a saved plan records the SSH host keys, Docker engine IDs, containers, service volumes and managed database evidence alongside the inputs. Application connections refer to service instances. The runner resolves credentials at execution. A saved deployment cannot bootstrap a replacement machine. The same release can resume against its own recorded effects. An unrelated state change requires a fresh plan.
+
+Extending saved deployments to the full operation graph adds source trees, individual revisions and the expected outputs of each operation. Dependencies can supply unresolved outputs with known producers and types. Apply observes the plan's basis under its claims. Changed evidence for required work calls for a new plan. Apply records effects already observed and performs only listed effects.
 
 Planning a selected change refreshes its targets, shared parents and any live dependency that could alter the action. Reports date the remaining observations and identify omissions. When a team declares a rule for cost, retention or residency, inventory evaluates the live objects and the plan evaluates the proposed result, including retained objects. A missing price leaves a budget comparison unknown. An unpriced resource never counts as free.
 

@@ -105,11 +105,26 @@ impl<Read, Reached, Send, Status> Steps<Read, Reached, Send, Status> {
 struct Evidence {
     intent: Value,
     owner: Option<Uuid>,
-    submission: Option<Submission>,
+    dispatch: Dispatch,
     observed: Option<(Identity, Value)>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Dispatch {
+    Prepared,
+    Sending,
+    Submitted(Submission),
+}
+
 impl Evidence {
+    const fn submission(&self) -> Option<&Submission> {
+        match &self.dispatch {
+            Dispatch::Submitted(answer) => Some(answer),
+            Dispatch::Prepared | Dispatch::Sending => None,
+        }
+    }
+
     fn of(operation: &journal::Operation) -> Result<Option<Self>, DeploymentError> {
         match operation.receipts().last() {
             Some(NativeReceipt::ProviderAllocation { receipt, .. }) => Ok(Some(serde_path_to_error::deserialize(receipt)?)),
@@ -133,7 +148,7 @@ impl Allocation {
         let Some(((_, first), changes)) = operations.split_first() else { return Ok(None) };
         let initial = Evidence::of(first)?;
         let owner = initial.as_ref().and_then(|receipt| receipt.owner).unwrap_or_else(|| first.request());
-        let submitted = initial.as_ref().and_then(|receipt| receipt.submission.as_ref()?.id.clone());
+        let submitted = initial.as_ref().and_then(|receipt| receipt.submission()?.id.clone());
         let latest = changes.iter().rev().find_map(|(_, entry)| Evidence::of(entry).map(|receipt| receipt?.observed).transpose()).transpose()?;
         let (identity, observed) = latest.or_else(|| initial?.observed).unzip();
         Ok(Some(Self { owner, submitted, identity, observed: observed.unwrap_or_default() }))
@@ -230,13 +245,34 @@ impl Provisioning<'_, '_> {
         if self.state().journal().current(target).is_none() {
             return Ok(());
         }
-        let id = self.operation(target, OperationAction::Retire);
+        let recorded = self.state().journal();
+        let children = recorded.iter().filter_map(|(id, _)| match (target, &id.target) {
+            (OperationTarget::VirtualNetwork(parent), OperationTarget::InternetAccess(network) | OperationTarget::Subnet { network, .. })
+                if parent == network && recorded.current(&id.target).is_some_and(|(latest, _)| latest == id) =>
+                Some(&id.target),
+            _ => None,
+        });
+        let removals = children.chain([target]).map(|held| self.operation(held, OperationAction::Retire)).collect::<Vec<_>>();
         self.claim
             .update(|state| {
                 let now = Timestamp::now();
                 let journal = state.journal_mut();
-                journal.intend(&id, now, None)?;
-                journal.complete(&id, NativeReceipt::Removed, now)?;
+                for id in &removals {
+                    if journal.get(id).is_none() {
+                        journal.intend(id, now, None)?;
+                    }
+                    journal.complete(id, NativeReceipt::Removed, now)?;
+                }
+                match target {
+                    OperationTarget::Machine(machine) => {
+                        state.contents.servers.remove(machine.name());
+                        state.contents.hosts.remove(machine.name());
+                    }
+                    OperationTarget::ManagedDatabase(name) if !state.contents.volumes.contains_key(name) => {
+                        state.contents.record.instances.remove(name);
+                    }
+                    _ => (),
+                }
                 Ok(())
             })
             .await
@@ -252,9 +288,23 @@ impl Provisioning<'_, '_> {
             impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
         >,
     ) -> Result<Poll<Option<T>>, DeploymentError> {
+        self.converge_checked(id, steps, None::<fn(Option<&T>) -> Result<(), DeploymentError>>).await
+    }
+
+    pub(crate) async fn converge_checked<T: Resource>(
+        &mut self,
+        id: &OperationId,
+        steps: Steps<
+            impl AsyncFn(Option<Lookup<'_>>) -> Result<Option<T>, DeploymentError>,
+            impl Fn(Option<&T>, Uuid) -> bool,
+            impl AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
+            impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
+        >,
+        precondition: Option<impl Fn(Option<&T>) -> Result<(), DeploymentError>>,
+    ) -> Result<Poll<Option<T>>, DeploymentError> {
         match self.deadline {
-            Some(deadline) => timeout_at(deadline, self.advance(id, steps)).await.map_err(|_| refused(&id.target, format!("did not finish its {} before the deadline", id.action)))?,
-            None => self.advance(id, steps).await,
+            Some(deadline) => timeout_at(deadline, self.advance(id, steps, precondition)).await.map_err(|_| refused(&id.target, format!("did not finish its {} before the deadline", id.action)))?,
+            None => self.advance(id, steps, precondition).await,
         }
     }
 
@@ -267,15 +317,16 @@ impl Provisioning<'_, '_> {
             impl AsyncFn(Option<&T>, Uuid) -> Result<Submission, DeploymentError>,
             impl AsyncFn(&Operation) -> Result<Progress, ProviderError>,
         >,
+        precondition: Option<impl Fn(Option<&T>) -> Result<(), DeploymentError>>,
     ) -> Result<Poll<Option<T>>, DeploymentError> {
         let existing = self.state().journal().get(id);
         let settled = existing.is_some_and(|entry| entry.outcome().is_some());
-        let resumed = existing.is_some();
         let (request, mut evidence) = self.begin(id, machine, intent).await?;
         let held = allocation(self.state(), &id.target)?.ok_or_else(|| refused(&id.target, "has no active operation"))?;
         let creates = matches!(id.action, OperationAction::Create | OperationAction::Capture);
-        let mut pending = evidence.submission.as_ref().and_then(|sent| sent.operation.as_ref());
-        let mut identified = Allocation { submitted: evidence.submission.as_ref().and_then(|sent| sent.id.clone()).or(held.submitted.clone()), ..held };
+        let once = !repeats && (creates || precondition.is_some());
+        let mut pending = evidence.submission().and_then(|sent| sent.operation.as_ref());
+        let mut identified = Allocation { submitted: evidence.submission().and_then(|sent| sent.id.clone()).or(held.submitted.clone()), ..held };
         let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
         loop {
             if let Some(operation) = pending
@@ -285,14 +336,25 @@ impl Provisioning<'_, '_> {
             }
             if pending.is_none() {
                 let found = read(Some(identified.lookup())).await?;
-                if id.action != OperationAction::Replace || evidence.submission.is_none() {
+                if id.action != OperationAction::Replace || evidence.submission().is_none() {
                     identified.check(&id.target, found.as_ref())?;
+                }
+                if !settled
+                    && matches!(evidence.dispatch, Dispatch::Prepared)
+                    && let Some(check) = &precondition
+                    && let Err(error) = check(found.as_ref())
+                {
+                    self.claim.finish(id, OperationOutcome::Rejected { reason: error.to_string() }, Timestamp::now()).await?;
+                    return Err(error);
                 }
                 if reached(found.as_ref(), request) {
                     if !settled {
-                        let observed = found.as_ref().map(observation).transpose()?;
-                        let receipt = if id.action == OperationAction::Retire { NativeReceipt::Removed } else { Evidence { observed, ..evidence }.receipt(request)? };
-                        self.claim.complete(id, receipt, Timestamp::now()).await?;
+                        if id.action == OperationAction::Retire {
+                            self.forget(&id.target).await?;
+                        } else {
+                            let observed = found.as_ref().map(observation).transpose()?;
+                            self.claim.complete(id, Evidence { observed, ..evidence }.receipt(request)?, Timestamp::now()).await?;
+                        }
                     }
                     return Ok(Poll::Ready(found));
                 }
@@ -303,19 +365,25 @@ impl Provisioning<'_, '_> {
                     return Ok(Poll::Pending);
                 }
                 let observed = found.as_ref().map(observation).transpose()?;
-                let due = match &evidence.submission {
-                    None if creates && resumed && found.is_none() =>
+                let due = match &evidence.dispatch {
+                    Dispatch::Sending if creates && once && precondition.is_none() && found.is_none() =>
                         return Err(refused(&id.target, "has an unresolved creation request with no visible resource. Recover the original request before ordering another")),
-                    None => !creates || repeats || found.is_none(),
-                    Some(_) => repeats && observed != evidence.observed,
+                    Dispatch::Sending if once => false,
+                    Dispatch::Prepared | Dispatch::Sending => !creates || repeats || found.is_none(),
+                    Dispatch::Submitted(_) => repeats && observed != evidence.observed,
                 };
                 if due {
-                    self.claim.require_current().await?;
+                    if once {
+                        evidence.dispatch = Dispatch::Sending;
+                        self.claim.receive(id, evidence.receipt(request)?).await?;
+                    } else {
+                        self.claim.require_current().await?;
+                    }
                     let submission = self.answered(id, send(found.as_ref(), request).await).await?;
                     identified.submitted = submission.id.clone().or(identified.submitted);
-                    evidence = Evidence { submission: Some(submission), observed, ..evidence };
+                    evidence = Evidence { dispatch: Dispatch::Submitted(submission), observed, ..evidence };
                     self.claim.receive(id, evidence.receipt(request)?).await?;
-                    pending = evidence.submission.as_ref().and_then(|sent| sent.operation.as_ref());
+                    pending = evidence.submission().and_then(|sent| sent.operation.as_ref());
                     continue;
                 }
             }
@@ -326,20 +394,22 @@ impl Provisioning<'_, '_> {
         }
     }
 
+    pub(crate) async fn prepare(&mut self, id: &OperationId, intent: Value) -> Result<Uuid, DeploymentError> { self.begin(id, None, intent).await.map(|(request, _)| request) }
+
     async fn begin(&mut self, id: &OperationId, machine: Option<Id<{ Kind::Machine }>>, intent: Value) -> Result<(Uuid, Evidence), DeploymentError> {
         let journal = self.state().journal();
         if let Some(entry) = journal.get(id) {
             if let Some(OperationOutcome::Rejected { reason }) = entry.outcome() {
                 return Err(refused(&id.target, reason));
             }
-            let recorded = Evidence::of(entry)?.unwrap_or_else(|| Evidence { intent: intent.clone(), owner: None, submission: None, observed: None });
+            let recorded = Evidence::of(entry)?.unwrap_or_else(|| Evidence { intent: intent.clone(), owner: None, dispatch: Dispatch::Prepared, observed: None });
             if recorded.intent != intent {
                 return Err(refused(&id.target, "was requested with settings that differ from the declared ones"));
             }
             return Ok((entry.request(), recorded));
         }
         let held = allocation(self.state(), &id.target)?;
-        let evidence = Evidence { intent, owner: held.as_ref().map(|held| held.owner), submission: None, observed: held.and_then(|held| Some((held.identity?, held.observed))) };
+        let evidence = Evidence { intent, owner: held.as_ref().map(|held| held.owner), dispatch: Dispatch::Prepared, observed: held.and_then(|held| Some((held.identity?, held.observed))) };
         self.claim
             .update(|state| {
                 let (draft, now) = (state.journal_mut(), Timestamp::now());
@@ -377,6 +447,8 @@ pub(crate) fn requested<T: DeserializeOwned>(operation: &journal::Operation) -> 
     let evidence = Evidence::of(operation)?;
     Ok(evidence.map(|evidence| serde_path_to_error::deserialize(&evidence.intent)).transpose()?)
 }
+
+pub(crate) fn dispatched(operation: &journal::Operation) -> Result<bool, DeploymentError> { Ok(Evidence::of(operation)?.is_some_and(|evidence| !matches!(evidence.dispatch, Dispatch::Prepared))) }
 
 pub(crate) fn submission(id: impl Into<Option<String>>, operation: Option<Operation>) -> Submission { Submission { id: id.into(), operation } }
 

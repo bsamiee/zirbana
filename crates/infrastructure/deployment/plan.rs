@@ -1,3 +1,5 @@
+mod saved;
+
 use core::iter;
 use core::net::IpAddr;
 use core::num::NonZero;
@@ -11,6 +13,7 @@ use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
+pub use saved::Executable;
 use schemars::JsonSchema;
 use secrecy::SecretString;
 use serde_with::DeserializeFromStr;
@@ -89,6 +92,12 @@ impl Target {
     }
 }
 
+enum Review<'plan> {
+    Direct,
+    Capture,
+    Execute(&'plan Executable),
+}
+
 pub struct Proposal<'project> {
     plan: Plan,
     deployment: Option<Deployment<'project>>,
@@ -104,7 +113,7 @@ impl<'project> Proposal<'project> {
         let named = environment(document, name)?;
         let bound = parallel.map_or_else(processors, Ok)?;
         let deadline = run.deadline();
-        run.bounded(async || Box::pin(observe(document, named, host, bound, deadline)).await).await
+        run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Direct)).await).await
     }
 
     #[must_use]
@@ -116,7 +125,7 @@ impl<'project> Proposal<'project> {
                 let promotion = crate::remote::admit_operators(run, &self.plan, &opening, promotion).await?;
                 let Opening { document, named, host, bound, .. } = opening;
                 let deadline = run.deadline();
-                (run.bounded(async || Box::pin(observe(document, named, host, bound, deadline)).await).await?, promotion)
+                (run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Direct)).await).await?, promotion)
             }
             None => (self, promotion),
         };
@@ -142,6 +151,7 @@ pub(crate) struct Deployment<'project> {
     pub named: &'project Environment,
     pub host: &'project Host,
     pub bound: NonZero<usize>,
+    pub execution: Option<oci_spec::image::Digest>,
     pub input: Option<BuildInput>,
     pub schemas: SchemaInputs,
     pub native: bool,
@@ -159,6 +169,13 @@ pub(crate) fn environment<'document>(document: &'document Document, name: &Name)
 }
 
 pub(crate) fn local_resources(document: &Document) -> Result<Resources, DeploymentError> { resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None }) }
+
+pub(crate) async fn local_workloads(document: &Document, host: &Host, bound: NonZero<usize>) -> Result<Resources, DeploymentError> {
+    let resources = local_resources(document)?;
+    let found = find_programs(&Machine::Local, &host.path, &resources.daemons, bound).await?;
+    let daemons = resolve_programs(resources.daemons, &found).map_err(|refusals| DeploymentError::Refused { refusals, environment: None })?;
+    Ok(Resources { daemons, ..resources })
+}
 
 pub(crate) async fn local(document: &Document, host: &Host, resources: &Resources, bound: NonZero<usize>, mode: Mode) -> Result<(Local, Option<(Docker, Daemon)>), DeploymentError> {
     let home = &host.home;
@@ -221,11 +238,9 @@ pub(crate) async fn local_daemons(
         services.recover(&prefix, bound).await?;
     }
     let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
-    let found = find_programs(&Machine::Local, &host.path, &resources.daemons, bound).await?;
-    let supervised = resolve_programs(resources.daemons.clone(), &found).map_err(refused)?;
     let scheduled = resources.containers.iter().any(|container| matches!(container.lifetime, Lifetime::Expiring { .. })).then_some(Scope::User);
-    let scopes = supervised.iter().map(|daemon| daemon.scope).chain(scheduled).collect::<BTreeSet<_>>();
-    let wanted = supervised.iter().map(|daemon| service(&prefix, daemon, &host.home)).collect::<Vec<_>>();
+    let scopes = resources.daemons.iter().map(|daemon| daemon.scope).chain(scheduled).collect::<BTreeSet<_>>();
+    let wanted = resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home)).collect::<Vec<_>>();
     let (installed, proposed) = tokio::join!(cleanup::installations(&host.home, &host.engine, scopes), async {
         let observation = services.observe(&prefix, &wanted, bound).await?;
         services.plan(&prefix, &wanted, &observation)
@@ -241,6 +256,7 @@ async fn observe<'project>(
     host: &'project Host,
     bound: NonZero<usize>,
     deadline: Option<std::time::Instant>,
+    review: Review<'_>,
 ) -> Result<Proposal<'project>, DeploymentError> {
     let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) };
     let mut placement = zirbana_placement::placement::placed(document, named).map_err(refused)?;
@@ -331,6 +347,24 @@ async fn observe<'project>(
         }
         if let Some(state) = &state {
             inventory.rollout(&project, accepted, &named.postgres, &machines, state, bound).await;
+            let managed = accepted.resources.instances.iter().filter_map(|instance| match &instance.placed.hosting {
+                Hosting::Provider(zirbana::hosting::HostedService::DigitaloceanPostgres(provider)) => Some((instance, provider)),
+                _ => None,
+            });
+            let observed = stream::iter(managed)
+                .map(async |(instance, provider)| {
+                    let change = crate::hosted::Change::observe(&document.backend, named.id.name(), instance, provider, &accounts, state).await;
+                    (instance.name(), change)
+                })
+                .buffered(bound.get())
+                .collect::<Vec<_>>()
+                .await;
+            for (name, change) in observed {
+                match change {
+                    Ok(change) => drop(inventory.managed.insert(name.clone(), change)),
+                    Err(error) => inventory.failures.push(std::error::Report::new(error).to_string()),
+                }
+            }
         }
     }
     if let Some(state) = &state {
@@ -361,9 +395,18 @@ async fn observe<'project>(
     };
     plan.record_inputs(basis, input.as_ref(), &schemas);
     let excluded = plan.inventory().is_some_and(crate::inventory::Inventory::excludes_operators);
-    let (deployment, opening) = match (assigned, basis) {
-        (Some(chosen), Some(basis)) if !plan.partial() => (Some(Deployment { document, named, host, bound, input, schemas, native, basis, images, placement: chosen, held, machines }), None),
-        (_, Some(basis)) if excluded => (None, Some(Opening { document, named, host, bound, held, native, basis })),
+    let (deployment, opening) = match (assigned, state.as_ref().zip(basis)) {
+        (Some(chosen), Some((state, basis))) if !plan.partial() => {
+            let mut deployment = Deployment { document, named, host, bound, execution: None, input, schemas, native, basis, images, placement: chosen, held, machines };
+            if !matches!(review, Review::Direct) {
+                plan.executable = Executable::capture(&deployment, &plan, state).await?.map(Box::new);
+                if let Review::Execute(saved) = review {
+                    deployment.execution = Some(saved.compare(&plan, state)?);
+                }
+            }
+            (Some(deployment), None)
+        }
+        (_, Some((_, basis))) if excluded => (None, Some(Opening { document, named, host, bound, held, native, basis })),
         _ => (None, None),
     };
     Ok(Proposal { plan, deployment, opening })
@@ -373,51 +416,55 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
     match environment {
         Target::Local => {
             let bound = processors()?;
-            let resources = local_resources(document)?;
-            let (effects, observed) = run
-                .bounded(async || {
-                    let (mut effects, reached) = Box::pin(local(document, host, &resources, bound, Mode::Plan)).await?;
-                    let project = checkout(&document.backend, &host.root);
-                    let services = Services::resolve(&host.root, &project, &resources.instances, &document.local.postgres, bound).await?;
-                    effects.services = services.names().cloned().collect();
-                    let observed = match reached {
-                        Some((docker, daemon)) => {
-                            let mut observed = docker.observe_project(&project, bound).await?;
-                            observed.home = Some(home_identity(EngineHome::User(&host.home))?);
-                            let record = if resources.instances.is_empty() {
-                                Record::default()
-                            } else {
-                                services.credentials(zirbana_state::file::read::<Record>(&host.records(&project), &document.backend).await?.place(&resources.instances)?, &observed)?
-                            };
-                            let missing = services.ports().any(|(name, port)| record.instances.get(name).is_none_or(|instance| !instance.ports.contains_key(&port)));
-                            let (images, plan) = if missing {
-                                effects.deferred_services = true;
-                                observed.retain_others = true;
-                                let (images, plan) = container_plan(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), ServiceLifetime::Durable, (None, bound)).await?;
-                                (plan.images(&images)?, plan)
-                            } else {
-                                let Operations { images, plan, .. } =
-                                    services.changes(&record, (host, &docker, &daemon), (&resources.containers, None, None), observed.clone(), ServiceLifetime::Durable, None).await?;
-                                (images, plan)
-                            };
-                            effects.acquisitions = images;
-                            effects.containers = Some(plan);
-                            Some(observed)
+            run.bounded(async || {
+                let resources = local_workloads(document, host, bound).await?;
+                let (mut effects, reached) = Box::pin(local(document, host, &resources, bound, Mode::Plan)).await?;
+                let project = checkout(&document.backend, &host.root);
+                let services = Services::resolve(&host.root, &project, &resources.instances, &document.local.postgres, bound).await?;
+                effects.services = services.names().cloned().collect();
+                let observed = match reached {
+                    Some((docker, daemon)) => {
+                        let mut observed = docker.observe_project(&project, bound).await?;
+                        observed.home = Some(home_identity(EngineHome::User(&host.home))?);
+                        let record = if resources.instances.is_empty() {
+                            Record::default()
+                        } else {
+                            let placed = resources.instances.iter().map(|instance| (instance, instance.placed));
+                            services.credentials(zirbana_state::file::read::<Record>(&host.records(&project), &document.backend).await?.place(placed)?, &observed)?
+                        };
+                        let missing = services.ports().any(|(name, port)| record.instances.get(name).is_none_or(|instance| !instance.ports.contains_key(&port)));
+                        let (images, plan) = if missing {
+                            effects.deferred_services = true;
+                            observed.retain_others = true;
+                            let (images, plan) = container_plan(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), ServiceLifetime::Durable, (None, bound)).await?;
+                            (plan.images(&images)?, plan)
+                        } else {
+                            let Operations { images, plan, .. } =
+                                services.changes(&record, (host, &docker, &daemon), (&resources.containers, None, None), observed.clone(), ServiceLifetime::Durable, None).await?;
+                            (images, plan)
+                        };
+                        effects.acquisitions = images;
+                        effects.containers = Some(plan);
+                        Some(observed)
+                    }
+                    None => {
+                        effects.deferred_services = !effects.services.is_empty();
+                        if resources.containers.is_empty() && resources.instances.is_empty() {
+                            effects.containers = Some(zirbana_docker::projects::plan::Plan::default());
                         }
-                        None => {
-                            effects.deferred_services = !effects.services.is_empty();
-                            if resources.containers.is_empty() && resources.instances.is_empty() {
-                                effects.containers = Some(zirbana_docker::projects::plan::Plan::default());
-                            }
-                            None
-                        }
-                    };
-                    Ok::<_, DeploymentError>((effects, observed))
-                })
-                .await?;
-            Ok(Plan::local(document, &resources, &effects, observed.as_ref()))
+                        None
+                    }
+                };
+                Ok(Plan::local(document, &resources, &effects, observed.as_ref()))
+            })
+            .await
         }
-        Target::Named(name) => Ok(Proposal::prepare(run, document, name, host, None).await?.plan),
+        Target::Named(name) => {
+            let named = self::environment(document, name)?;
+            let deadline = run.deadline();
+            let bound = processors()?;
+            Ok(run.bounded(async || Box::pin(observe(document, named, host, bound, deadline, Review::Capture)).await).await?.plan)
+        }
     }
 }
 

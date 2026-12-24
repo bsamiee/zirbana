@@ -22,7 +22,7 @@ use crate::accounts::{AccountError, Accounts};
 use crate::inventory::Provision;
 use crate::machines::connections::{Connections, address, enrolled, login_key};
 use crate::provisioning::{Provisioning, Steps};
-use crate::record::{Allocation, Deployed};
+use crate::record::{Allocation, Deployed, Dispatch};
 use crate::report::Plan;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -64,6 +64,9 @@ impl<'declaration> Request<'declaration> {
         verify_scope(&self.machine.capacity, Some(held))?;
         (held.request == self.fingerprint()?).ok_or_else(|| unsupported(self.machine, "the recorded server has different creation settings"))?;
         let operation = state.journal().require(creation(self.machine, held)?)?;
+        if held.dispatch == Some(Dispatch::Prepared) {
+            return Ok(None);
+        }
         let recovered = machines(accounts, self.machine).await?.recover(operation.request(), held.receipt.as_ref()).await?;
         let found = recovered.as_ref().and_then(|receipt| receipt.id.as_deref());
         (held.id.as_deref().zip(found).is_none_or(|(held, found)| held == found)).then_some(recovered).ok_or_else(|| unsupported(self.machine, "the provider returned a different allocation identity"))
@@ -80,7 +83,6 @@ impl<'declaration> Request<'declaration> {
             Creation::First(_) | Creation::Retry => machines.creation_account().await?,
         };
         let launch = hex::encode(Hash::hash(&serde_json::to_vec(&(&label, account, attachment, &public))?));
-        let first = matches!(creation, Creation::First(_));
         let (operation, attempt, expected) = match creation {
             Creation::First(revision) => {
                 let operation = OperationId { revision, target: OperationTarget::Machine(machine.id.clone()), action: OperationAction::Create };
@@ -94,6 +96,7 @@ impl<'declaration> Request<'declaration> {
                 let allocation = Allocation {
                     request: self.fingerprint()?,
                     launch: Some(launch),
+                    dispatch: Some(Dispatch::Prepared),
                     id: None,
                     immutable_id: None,
                     scope: provider_scope(&machine.capacity)?,
@@ -113,31 +116,47 @@ impl<'declaration> Request<'declaration> {
                 let operation = self::creation(machine, held)?.clone();
                 let attempt = claim.state().journal().require(&operation)?.request();
                 if matches!(creation, Creation::Retry) {
-                    machines
-                        .create_is_idempotent()
-                        .ok_or_else(|| unsupported(machine, format!("the provider has no confirmed machine for request {attempt}. Use `existing` to adopt the allocation if it appears")))?;
                     (held.launch.as_deref() == Some(launch.as_str()))
                         .ok_or_else(|| unsupported(machine, format!("request {attempt} needs its original account, network, and SSH public key to be sent again")))?;
                 }
                 (operation, attempt, record_identity(held).map(str::to_owned))
             }
         };
-        claim.require_current().await?;
         let request = CreateRequest { name: &label, owner: attempt, network: attachment, public_key: &public };
         let receipt = match creation {
-            Creation::Found(receipt) => machines.resume(&request, &receipt).await?,
-            Creation::First(_) | Creation::Retry => match machines.create(&request).await {
-                Ok(receipt) => receipt,
-                Err(error) if first && error.rejected() => {
-                    let settled = claim.update(|state| {
-                        state.contents.servers.remove(machine.id.name());
-                        state.journal_mut().finish(&operation, OperationOutcome::Rejected { reason: error.to_string() }, Timestamp::now())
-                    });
-                    settled.await?;
-                    return Err(error.into());
+            Creation::Found(receipt) => {
+                claim.require_current().await?;
+                machines.resume(&request, &receipt).await?
+            }
+            Creation::First(_) | Creation::Retry => {
+                let unsent = claim
+                    .update(|state| {
+                        let held = state
+                            .contents
+                            .servers
+                            .get_mut(name)
+                            .filter(|held| held.operation.as_ref() == Some(&operation))
+                            .ok_or_else(|| unsupported(machine, "the selected request has no recorded allocation"))?;
+                        let unsent = held.dispatch == Some(Dispatch::Prepared);
+                        (unsent || machines.create_is_idempotent())
+                            .ok_or_else(|| unsupported(machine, format!("the provider has no confirmed machine for request {attempt}. Use `existing` to adopt the allocation if it appears")))?;
+                        held.dispatch = Some(Dispatch::Sending);
+                        Ok::<_, DeploymentError>(unsent)
+                    })
+                    .await?;
+                match machines.create(&request).await {
+                    Ok(receipt) => receipt,
+                    Err(error) if unsent && error.rejected() => {
+                        let settled = claim.update(|state| {
+                            state.contents.servers.remove(machine.id.name());
+                            state.journal_mut().finish(&operation, OperationOutcome::Rejected { reason: error.to_string() }, Timestamp::now())
+                        });
+                        settled.await?;
+                        return Err(error.into());
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
-            },
+            }
         };
         remember(claim, machine, &receipt, None).await?;
         awaited(machine, &receipt)?;
@@ -236,7 +255,7 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
             let created = held.operation.as_ref().and_then(|id| state.journal().get(id)).and_then(Operation::outcome) == Some(&OperationOutcome::Applied);
             let (connection, provision) = match &instance {
                 Some(instance) if created => (connections.open_instance(machine, instance, state).await.map(Some), None),
-                _ => (Ok(None), Some(Provision::Initialize)),
+                _ => (Ok(None), Some(if held.dispatch == Some(Dispatch::Prepared) { Provision::Allocate } else { Provision::Initialize })),
             };
             Ok(Access { instance, connection, provision })
         }
@@ -315,6 +334,7 @@ async fn adopt_existing<'native>(
     let allocation = Allocation {
         request: held.map_or_else(|| reference.to_owned(), |entry| entry.request.clone()),
         launch: None,
+        dispatch: None,
         id: Some(reference.to_owned()),
         immutable_id: Some(immutable.to_owned()),
         scope: provider_scope(&machine.capacity)?,
@@ -408,10 +428,10 @@ async fn existing(
             let operation = held.and_then(|allocation| allocation.operation.clone());
             claim
                 .update(|state| {
-                    state
-                        .contents
-                        .servers
-                        .insert(name.clone(), Allocation { request, launch: None, id: Some(reference.to_owned()), immutable_id: Some(immutable.to_owned()), scope, operation, receipt: None });
+                    state.contents.servers.insert(
+                        name.clone(),
+                        Allocation { request, launch: None, dispatch: None, id: Some(reference.to_owned()), immutable_id: Some(immutable.to_owned()), scope, operation, receipt: None },
+                    );
                     Ok::<_, StateFailure>(())
                 })
                 .await?;

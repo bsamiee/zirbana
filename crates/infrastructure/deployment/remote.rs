@@ -14,6 +14,8 @@ use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana_docker::Docker;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::Resources;
 use zirbana_placement::services::Hosting;
 use zirbana_state::encryption::StateKey;
@@ -26,9 +28,9 @@ use crate::accounts::{Accounts, Secrets};
 use crate::application::{Runtime, seeds};
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run, store};
-use crate::machines::connections::Connections;
+use crate::machines::connections::{Connections, enrolled};
 use crate::network::Topology;
-use crate::plan::{Deployment, Opening};
+use crate::plan::{Deployment, Executable, Opening};
 use crate::provisioning::Provisioning;
 use crate::record::Deployed;
 use crate::release::{Release, app_failure};
@@ -101,14 +103,15 @@ pub(crate) async fn admit_operators(run: &mut Run, plan: &Plan, opening: &Openin
     Ok(promotion.map(|promotion| Promotion { expected: promotion.expected.map(|expected| if expected == *basis { current } else { expected }), ..promotion }))
 }
 
-pub(crate) async fn apply(run: &mut Run, plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
-    let Deployment { document, named, host, bound, basis, held, placement, native, machines, images, input, schemas } = deployment;
+pub(crate) async fn apply(run: &mut Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
+    let Deployment { document, named, host, bound, basis, held, placement, native, machines, images, input, schemas, execution } = deployment;
     let target = named.id.name();
     let holder = host.claimant(format_args!("apply {target}"))?;
     let storage = run.bounded(async || environment_store(document, host, &held).await).await?;
     let mut claim = storage.open(target, &holder).await?;
     let authenticated = Host { auth_config: held.docker_auth_config, ..host.clone() };
     let project = crate::ownership::project(&document.backend, target);
+    let approved = plan.executable.take();
     let mut rollout = machines::Rollout {
         project: &project,
         document,
@@ -127,8 +130,18 @@ pub(crate) async fn apply(run: &mut Run, plan: Plan, deployment: Deployment<'_>,
             for expected in promotion.and_then(|promotion| promotion.expected).into_iter().chain([basis]) {
                 claim.require_basis(expected).await?;
             }
+            if let Some(identity) = execution {
+                let state = claim.state();
+                if state.execution() == Some(&identity)
+                    && state.pending().is_none()
+                    && let Some(release) = state.applied()
+                {
+                    return Ok(Applied { plan, release: Some(release.clone()), machines: BTreeMap::new(), failures: Vec::new() });
+                }
+                claim.execute(identity);
+            }
             let source = promotion.map(|promotion| promotion.source);
-            let (release, machines, failures) = Box::pin(deploy(&mut rollout, &plan, &placement, machines, (input, schemas), source, &mut claim)).await?;
+            let (release, machines, failures) = Box::pin(deploy(&mut rollout, (&plan, approved.as_deref()), &placement, machines, (input, schemas), source, &mut claim)).await?;
             Ok(Applied { plan, release: Some(release), machines, failures })
         })
         .await;
@@ -138,7 +151,7 @@ pub(crate) async fn apply(run: &mut Run, plan: Plan, deployment: Deployment<'_>,
 
 async fn deploy(
     rollout: &mut machines::Rollout<'_>,
-    plan: &Plan,
+    (plan, approved): (&Plan, Option<&Executable>),
     placement: &zirbana_placement::placement::Placement,
     mut machines: BTreeMap<Name, zirbana_ssh::Client>,
     (input, captured): (Option<crate::application::image::BuildInput>, SchemaInputs),
@@ -147,6 +160,20 @@ async fn deploy(
 ) -> Result<(zirbana_state::environment::DeploymentIdentity, BTreeMap<Name, MachineApplied>, Vec<(Name, DeploymentError)>), DeploymentError> {
     let (document, named, bound) = (rollout.document, rollout.environment, rollout.bound);
     let target = named.id.name();
+    let (mut engines, mut hosts) = (BTreeMap::new(), BTreeMap::new());
+    if let Some(reviewed) = approved {
+        for machine in &named.machines {
+            let name = machine.id.name();
+            let connection = machines.remove(name).ok_or_else(|| server::unsupported(machine, "the reviewed SSH connection is unavailable"))?;
+            let host = enrolled(machine, claim.state(), &connection)?;
+            reviewed.require_ssh(name, &host)?;
+            let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
+            let daemon = docker.daemon().await?;
+            reviewed.require_machine(name, daemon.info.id.as_deref())?;
+            hosts.insert(name.clone(), host);
+            engines.insert(name.clone(), (connection, docker, daemon));
+        }
+    }
     let Resources { instances, containers, daemons } = &placement.resources;
     let applications = placement.applications(document);
     let mut targets = named.machines.iter().map(|machine| (machine.id.name(), machines::Target::default())).collect::<BTreeMap<_, _>>();
@@ -165,7 +192,7 @@ async fn deploy(
         assigned.containers.push(zirbana::container::Container { on: (), ..container.clone() });
     }
     let project = rollout.project;
-    let (mut reviewed, mut failures): (BTreeMap<_, _>, Vec<_>) = targets.iter().partition_map(|(&id, assigned)| {
+    let (mut assignments, mut failures): (BTreeMap<_, _>, Vec<_>) = targets.iter().partition_map(|(&id, assigned)| {
         let prepared = || Ok::<_, DeploymentError>((crate::worker::routes(&assigned.instances, id)?, Services::resolve_captured(project, &assigned.instances, &named.postgres, bound, &captured)?));
         match prepared() {
             Ok(services) => itertools::Either::Left((id, services)),
@@ -176,48 +203,87 @@ async fn deploy(
     let scheduled = rollout.runs.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
     let apps = document.apps.iter().filter(|app| scheduled.contains(&app.id)).collect::<Vec<_>>();
     let processes = rollout.runs.iter().map(|run| (&run.process, &run.on)).collect::<Vec<_>>();
-    let services = instances.iter().filter_map(|instance| if let Hosting::Machine { on, .. } = &instance.placed.hosting { Some((instance.name(), on)) } else { None }).collect::<Vec<_>>();
+    let inventory = plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
+    let services = instances
+        .iter()
+        .map(|instance| {
+            let name = instance.name();
+            let location = match &instance.placed.hosting {
+                Hosting::Machine { engine, on } => {
+                    let requested = instance.postgres_installation().map_err(crate::services::postgres::invalid(name))?;
+                    let image = inventory.machines.get(on.name()).and_then(|machine| machine.services.get(name)).map_or_else(
+                        || {
+                            let reference = requested.map_or_else(|| engine.image().clone(), |installation| installation.image());
+                            crate::containers::pinned(&reference).reference
+                        },
+                        |service| service.image.clone(),
+                    );
+                    Some((engine, on, image))
+                }
+                Hosting::Provider(_) => None,
+            };
+            Ok::<_, DeploymentError>((name, instance.placed.major, location, inventory.managed.get(name).map(crate::hosted::Change::configuration)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ownership = instances.iter().map(|instance| {
+        let engine = match instance.placed.hosting {
+            Hosting::Machine { engine, .. } => engine,
+            Hosting::Provider(_) => ServiceEngine::Postgres,
+        };
+        (instance, engine)
+    });
     let digests = rollout.images.iter().map(|(reference, image)| (reference.to_string(), image.digest.to_string())).collect::<BTreeMap<_, _>>();
     let declared = (&document.schema, &document.backend, &document.hosted, &document.network, &document.telemetry, apps, named);
     let intent = (declared, processes, &services, &placement.ingress, source, &schemas, digests);
     let (mut release, operation) = claim
         .update(|state| {
             state.contents.declared = Some(Box::new(state.contents.declaration(state.journal(), named)));
-            let release = Release::new((document, named), rollout.host, rollout.runs, &intent, rollout.secrets, state, (input, plan.inventory()))?;
-            state.contents.record = core::mem::take(&mut state.contents.record).place(targets.values().flat_map(|machine| &machine.instances))?;
-            let operation = release.begin(state, source, Timestamp::now())?;
+            let release = Release::new((document, named), rollout.host, rollout.runs, &intent, rollout.secrets, state, (input, inventory))?;
+            state.contents.hosts.extend(hosts);
+            state.contents.record = core::mem::take(&mut state.contents.record).place(ownership)?;
+            let now = Timestamp::now();
+            let operation = release.begin(state, source, now)?;
+            for machine in named.machines.iter().filter(|machine| engines.contains_key(machine.id.name())) {
+                let id = &machine.id;
+                state.journal_mut().intend(&release.operation(OperationTarget::Machine(id.clone()), OperationAction::Apply), now, Some(id.clone()))?;
+            }
             Ok::<_, DeploymentError>((release, operation))
         })
         .await?;
     let revision = release.identity.revision;
     let accounts = Accounts::new(rollout.secrets, rollout.native);
-    Box::pin(crate::storage::prepare(named, &accounts, plan.assets(), revision, claim, (bound, rollout.deadline))).await?;
-    let planned_networks = plan.inventory().map(|evidence| &evidence.connectivity).ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
-    let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
-    let (attachments, peerings) = topology.prepare(planned_networks, &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) }, bound).await?;
-    failures.extend(Box::pin(server::provision(rollout, plan, &attachments, &mut machines, claim)).await?);
-    let provisioning = &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) };
-    if let Err(error) = Box::pin(topology.reconcile_routes(planned_networks, &attachments, &machines, provisioning)).await {
-        failed(target, error, &mut failures)?;
-    }
-    let mut engines = BTreeMap::new();
-    for machine in &named.machines {
-        let id = &machine.id;
-        let Some(connection) = machines.remove(id.name()) else { continue };
-        let active = release.operation(OperationTarget::Machine(id.clone()), OperationAction::Apply);
-        claim.intend(&active, Timestamp::now(), Some(id.clone())).await?;
-        let reached = async {
-            let ready = server::initialized(machine, connection, claim, rollout.deadline).await?;
-            machines::engine(ready).await
-        }
-        .await;
-        match reached {
-            Ok(engine) => {
-                engines.insert(id.name().clone(), engine);
-            }
-            Err(error) => failed(id.name(), error, &mut failures)?,
-        }
-    }
+    let (attachments, peerings) = match approved {
+        Some(_) => Default::default(),
+        None =>
+            Box::pin(async {
+                Box::pin(crate::storage::prepare(named, &accounts, plan.assets(), revision, claim, (bound, rollout.deadline))).await?;
+                let networks = &inventory.connectivity;
+                let topology = Topology { backend: &document.backend, environment: named, accounts: &accounts };
+                let (attachments, peerings) = topology.prepare(networks, &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) }, bound).await?;
+                failures.extend(Box::pin(server::provision(rollout, plan, &attachments, &mut machines, claim)).await?);
+                let provisioning = &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) };
+                if let Err(error) = Box::pin(topology.reconcile_routes(networks, &attachments, &machines, provisioning)).await {
+                    failed(target, error, &mut failures)?;
+                }
+                for machine in &named.machines {
+                    let id = &machine.id;
+                    let Some(connection) = machines.remove(id.name()) else { continue };
+                    let active = release.operation(OperationTarget::Machine(id.clone()), OperationAction::Apply);
+                    claim.intend(&active, Timestamp::now(), Some(id.clone())).await?;
+                    let reached = async {
+                        let ready = server::initialized(machine, connection, claim, rollout.deadline).await?;
+                        machines::engine(ready).await
+                    }
+                    .await;
+                    match reached {
+                        Ok(engine) => drop(engines.insert(id.name().clone(), engine)),
+                        Err(error) => failed(id.name(), error, &mut failures)?,
+                    }
+                }
+                Ok::<_, DeploymentError>((attachments, peerings))
+            })
+            .await?,
+    };
     let machines::Admission { mut devices, interfaces, routes, failures: inadmissible } = rollout.admit(placement, &engines).await;
     for (id, error) in inadmissible {
         engines.remove(&id);
@@ -232,8 +298,14 @@ async fn deploy(
         }
     };
     let private = crate::network::connectivity::Connectivity::observe(document, &paths);
-    let (hosted, service_failures) = crate::hosted::reconcile(&document.backend, named, instances, &accounts, revision, claim, (bound, rollout.deadline)).await?;
-    failures.extend(service_failures);
+    if approved.is_some() && !failures.is_empty() {
+        return Ok((release.identity, BTreeMap::new(), failures));
+    }
+    let (hosted, service_failures) = crate::hosted::reconcile(&inventory.managed, instances, &accounts, revision, claim, (bound, rollout.deadline)).await?;
+    if !service_failures.is_empty() {
+        failures.extend(service_failures);
+        return Ok((release.identity, BTreeMap::new(), failures));
+    }
     let routed_containers = placement
         .routes
         .iter()
@@ -249,19 +321,22 @@ async fn deploy(
     let mut ready = BTreeMap::new();
     for machine in &named.machines {
         let id = &machine.id;
-        let (Some(engine), Some((mut workers, requirements)), Some(destination)) = (engines.get(id.name()), reviewed.remove(id.name()), targets.get(id.name())) else { continue };
+        let (Some(engine), Some((mut workers, requirements)), Some(destination)) = (engines.get(id.name()), assignments.remove(id.name()), targets.get(id.name())) else { continue };
         let result = async {
             let allocation = machines::Allocation {
                 ingress: container_scope(id.name()),
                 private: private.publications(id),
+                retain_others: approved.is_some(),
                 devices: devices.remove(id.name()).unwrap_or_default(),
                 revision,
                 hosted: placement.runs_on(id).map(|(run, _)| run.process.app.clone()).collect(),
             };
             let has_apps = !allocation.hosted.is_empty();
             let archived = crate::continuity::schedule::required(named, &destination.instances);
-            for scope in destination.engine_scopes(id, daemons, workers.needs_engine(&claim.state().contents.record) || archived.is_some()) {
-                machines::bootstrap::install_remote(&engine.0, id.name(), &rollout.host.engine, scope).await?;
+            if approved.is_none() {
+                for scope in destination.engine_scopes(id, daemons, workers.needs_engine(&claim.state().contents.record) || archived.is_some()) {
+                    machines::bootstrap::install_remote(&engine.0, id.name(), &rollout.host.engine, scope).await?;
+                }
             }
             let outcome = Box::pin(destination.prepare((id, engine.clone()), requirements, rollout, allocation, claim)).await?;
             if !outcome.failures.is_empty() {
@@ -272,12 +347,14 @@ async fn deploy(
             if has_apps {
                 crate::application::ready_bridge(&outcome.docker, project).await?;
             }
-            let record = &claim.state().contents.record;
-            workers.retain(&outcome.docker, record, bound).await?;
-            let mover = workers.daemon(id, record, &rollout.host.engine.version)?;
-            let desired = daemons.iter().cloned().chain(mover).collect::<Vec<_>>();
-            Box::pin(machines::daemons::reconcile(&outcome.connection, project, target, id, &desired, bound)).await?;
-            crate::continuity::schedule::schedule((&outcome.connection, id.name()), (&document.backend, target), archived, &claim.state().contents.record, rollout.secrets).await?;
+            if approved.is_none() {
+                let record = &claim.state().contents.record;
+                workers.retain(&outcome.docker, record, bound).await?;
+                let mover = workers.daemon(id, record, &rollout.host.engine.version)?;
+                let desired = daemons.iter().cloned().chain(mover).collect::<Vec<_>>();
+                Box::pin(machines::daemons::reconcile(&outcome.connection, project, target, id, &desired, bound)).await?;
+                crate::continuity::schedule::schedule((&outcome.connection, id.name()), (&document.backend, target), archived, record, rollout.secrets).await?;
+            }
             let published_services = destination
                 .instances
                 .iter()
@@ -329,6 +406,9 @@ async fn deploy(
         if let Some(refused) = NEVec::try_from_vec(refused) {
             failures.push((id.name().clone(), DeploymentError::Applications(refused)));
         }
+    }
+    if approved.is_some() && !failures.is_empty() {
+        return Ok((release.identity, ready, failures));
     }
     let container_images = containers.iter().filter_map(|container| rollout.images.get(&container.image).map(|image| (&container.id, &image.digest))).collect::<Vec<_>>();
     let place = named.place.iter().filter(|rule| !matches!(rule.workload, zirbana::hosting::WorkloadSelector::Process(_))).cloned().collect();
@@ -464,28 +544,37 @@ async fn deploy(
         }
     }
     if failures.is_empty() {
-        let backends = ready
-            .iter()
-            .map(|(name, outcome)| {
-                (
-                    name.clone(),
-                    outcome.processes.iter().filter_map(|process| Some(crate::ingress::Backend { process: process.reference.clone(), id: process.id.clone()?, port: process.port? })).collect(),
-                )
-            })
-            .collect();
-        let published = Box::pin(crate::ingress::reconcile((document, project), (&paths, &origins), &engines, &backends, (claim, revision), &accounts, bound)).await;
+        let published = if approved.is_some() {
+            Ok(())
+        } else {
+            let backends = ready
+                .iter()
+                .map(|(name, outcome)| {
+                    (
+                        name.clone(),
+                        outcome.processes.iter().filter_map(|process| Some(crate::ingress::Backend { process: process.reference.clone(), id: process.id.clone()?, port: process.port? })).collect(),
+                    )
+                })
+                .collect();
+            Box::pin(crate::ingress::reconcile((document, project), (&paths, &origins), &engines, &backends, (claim, revision), &accounts, bound)).await
+        };
         match published {
             Ok(()) =>
                 for machine in &named.machines {
                     let id = &machine.id;
                     let (Some(outcome), Some(report)) = (prepared.get(id.name()), ready.get(id.name())) else { continue };
                     let result = async {
-                        crate::application::promote(&outcome.docker, project, &report.processes, bound).await?;
-                        let kept = targets.get(id.name()).into_iter().flat_map(|resident| resident.containers.iter().map(|container| &container.id)).collect();
-                        container_scope(id.name()).completed(&outcome.docker, project, &kept).await?;
-                        let active = release.operation(OperationTarget::Machine(id.clone()), OperationAction::Apply);
                         let native =
                             outcome.docker.api().info().await.map_err(zirbana_docker::DockerError::from)?.id.ok_or_else(|| zirbana_docker::DockerError::Missing { subject: id.to_string() })?;
+                        if let Some(reviewed) = approved {
+                            reviewed.require_machine(id.name(), Some(&native))?;
+                        }
+                        crate::application::promote(&outcome.docker, project, &report.processes, bound).await?;
+                        if approved.is_none() {
+                            let kept = targets.get(id.name()).into_iter().flat_map(|resident| resident.containers.iter().map(|container| &container.id)).collect();
+                            container_scope(id.name()).completed(&outcome.docker, project, &kept).await?;
+                        }
+                        let active = release.operation(OperationTarget::Machine(id.clone()), OperationAction::Apply);
                         claim.complete(&active, NativeReceipt::Machine { identity: native }, Timestamp::now()).await?;
                         rollout.unsettled.remove(id.name());
                         Ok::<_, DeploymentError>(())
@@ -581,7 +670,7 @@ async fn tasks(
     Ok(blocked)
 }
 
-async fn recover_machine(project: &zirbana_docker::Project, machine: &Name, docker: zirbana_docker::Docker) -> bool {
+async fn recover_machine(project: &zirbana_docker::Project, machine: &Name, docker: Docker) -> bool {
     let docker = docker.with_request_timeout(core::time::Duration::from(zirbana::app::process::Ready::within()));
     let recovered = docker.recover_replacements(project, None).await;
     if let Err(errors) = &recovered {

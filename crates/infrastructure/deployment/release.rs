@@ -53,7 +53,7 @@ impl<'definition> Release<'definition> {
         declared: &impl serde::Serialize,
         names: &BTreeMap<String, SecretString>,
         state: &mut Snapshot<Deployed>,
-        (input, inventory): (Option<BuildInput>, Option<&Inventory>),
+        (input, inventory): (Option<BuildInput>, &Inventory),
     ) -> Result<Self, DeploymentError> {
         let secrets = assigned(document, runs)
             .flat_map(|app| {
@@ -79,7 +79,7 @@ impl<'definition> Release<'definition> {
         let reused = match held {
             Some((held, OperationAction::Apply)) => {
                 let project = crate::ownership::project(&document.backend, environment.id.name());
-                let changed = inventory.map(|inventory| recreated(state, inventory, &project, held.revision)).transpose()?.unwrap_or_default();
+                let changed = recreated(state, inventory, &project, held.revision)?;
                 let rejected = journal.for_revision(held.revision).any(|(_, entry)| matches!(entry.outcome(), Some(OperationOutcome::Rejected { .. })));
                 (!changed && !rejected).then_some(held.revision)
             }
@@ -321,6 +321,8 @@ fn recreated(state: &Snapshot<Deployed>, inventory: &Inventory, project: &zirban
             (OperationTarget::Machine(machine), OperationAction::Apply, Some(NativeReceipt::Machine { identity })) =>
                 host(machine.name()).is_some_and(|host| matches!(&host.docker, crate::inventory::ssh::Docker::Available { id: Some(native), .. } if native != identity)),
             (OperationTarget::Ingress(machine), OperationAction::Publish, _) => crate::ingress::recreated(entry, project, machine.name(), inventory)?,
+            (OperationTarget::ManagedDatabase(name), action, _) if entry.outcome() == Some(&OperationOutcome::Applied) =>
+                inventory.managed.get(name).is_some_and(|change| change.requires_revision(action)),
             _ => false,
         };
         if changed {

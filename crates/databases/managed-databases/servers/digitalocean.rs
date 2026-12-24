@@ -12,6 +12,10 @@ use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Connection, Endpoint, Engine, Role, Server, ServerProvider, ServerSpec, mismatch};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const TRANSACTION_MODE: &str = "transaction";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [SERVERS]
@@ -32,9 +36,17 @@ impl Servers {
         self.clusters().await?.into_iter().filter(|cluster| cluster.region == self.region && cluster.engine().is_some()).map(|cluster| self.server(cluster)).collect()
     }
 
-    pub async fn read_owned(&self, id: &str, request: Uuid) -> Result<Option<Server>, ProviderError> { self.owned(id, request).await?.map(|cluster| self.server(cluster)).transpose() }
+    pub async fn read_owned(&self, id: &str, request: Uuid, spec: &ServerSpec<'_>) -> Result<Option<Server>, ProviderError> {
+        self.owned(id, request)
+            .await?
+            .map(|cluster| {
+                self.fulfils(&cluster, spec).ok_or_else(|| refused(id, "the recorded cluster differs in name, network or engine version"))?;
+                self.server(cluster)
+            })
+            .transpose()
+    }
 
-    pub async fn find(&self, spec: &ServerSpec<'_>, request: Uuid) -> Result<Option<Server>, ProviderError> {
+    pub async fn find(&self, spec: &ServerSpec<'_>, owner: Option<Uuid>) -> Result<Option<Server>, ProviderError> {
         self.clusters()
             .await?
             .into_iter()
@@ -42,7 +54,8 @@ impl Servers {
             .at_most_one()
             .map_err(|_| ProviderError::Ambiguous { provider: Provider::Digitalocean, resource: spec.name.to_owned() })?
             .map(|cluster| {
-                (self.fulfils(&cluster, spec) && cluster.is_owned(request)).ok_or_else(|| refused(spec.name, "the cluster belongs to another request or network"))?;
+                (self.fulfils(&cluster, spec) && owner.is_none_or(|request| cluster.is_owned(request)))
+                    .ok_or_else(|| refused(spec.name, "the named cluster differs in identity, ownership or location"))?;
                 self.server(cluster)
             })
             .transpose()
@@ -50,22 +63,22 @@ impl Servers {
 
     pub async fn create(&self, spec: &ServerSpec<'_>, request: Uuid) -> Result<Server, ProviderError> {
         let resize = Resize::new(spec)?;
-        match self.find(spec, request).await? {
+        match self.find(spec, Some(request)).await? {
             Some(current) => Ok(current),
             None => {
                 let body = Create { resize, name: spec.name, region: &self.region, engine: slug(spec.engine), version: spec.version, private_network_uuid: spec.network, tags: [owner_tag(request)] };
                 let Answer { item: database } = self.client.write::<Answer<_>>(Method::POST, ["databases"], &body).await?;
-                self.fulfils(&database, spec).ok_or_else(|| refused(spec.name, "the create response identifies a different cluster").unconfirmed())?;
+                (self.fulfils(&database, spec) && database.is_owned(request)).ok_or_else(|| refused(spec.name, "the create response identifies a different cluster").unconfirmed())?;
                 self.server(database).map_err(ProviderError::unconfirmed)
             }
         }
     }
 
-    pub async fn update(&self, id: &str, spec: &ServerSpec<'_>, request: Uuid) -> Result<(), ProviderError> {
+    pub async fn update(&self, expected: &Server, spec: &ServerSpec<'_>, request: Uuid) -> Result<(), ProviderError> {
+        let id = expected.id.as_str();
         let resize = Resize::new(spec)?;
-        let cluster = self.owned(id, request).await?.ok_or_else(|| refused(spec.name, "the recorded cluster is absent"))?;
-        self.fulfils(&cluster, spec).ok_or_else(|| refused(spec.name, "the recorded cluster differs in name, network or engine"))?;
-        let current = self.server(cluster)?;
+        let current = self.read_owned(id, request, spec).await?.ok_or_else(|| refused(spec.name, "the recorded cluster is absent"))?;
+        (current.ready && matches_resize_source(expected, &current)).ok_or_else(|| refused(spec.name, "the cluster changed before the resize request"))?;
         if spec.matches_capacity(&current) {
             Ok(())
         } else {
@@ -109,7 +122,6 @@ impl Servers {
     async fn clusters(&self) -> Result<Vec<Cluster>, ProviderError> {
         #[derive(Deserialize)]
         struct Databases {
-            #[serde(default)]
             databases: Vec<Cluster>,
         }
 
@@ -261,8 +273,8 @@ impl Servers {
         let cluster = self.owned(server, request).await?.ok_or_else(|| refused(server, "the recorded cluster is absent"))?;
         cluster.has_pools().ok_or_else(|| refused(server, "connection pools require a PostgreSQL cluster"))?;
         let name = pool_name(request, spec.database, spec.user);
-        let settings = PoolSettings { name: None, mode: "transaction", db: spec.database, user: spec.user, size: spec.size };
-        let fulfils = |pool: &NativePool| pool.name == name && pool.mode == settings.mode && pool.db == spec.database && pool.user.as_deref() == Some(spec.user);
+        let settings = PoolSettings { name: None, mode: TRANSACTION_MODE, db: spec.database, user: spec.user, size: spec.size };
+        let fulfils = |pool: &NativePool| pool.matches(&name, spec.database, spec.user);
         let pool = match client.find::<Answer<NativePool>>(["databases", server, "pools", &name]).await? {
             Some(Answer { item: pool }) if fulfils(&pool) => {
                 if pool.size != spec.size {
@@ -285,9 +297,14 @@ impl Servers {
     }
 
     pub async fn remove_pool(&self, server: &str, request: Uuid, database: &str, user: &str) -> Result<(), ProviderError> {
-        match self.owned(server, request).await? {
+        let Some(cluster) = self.owned(server, request).await? else { return Ok(()) };
+        cluster.has_pools().ok_or_else(|| refused(server, "connection pools require a PostgreSQL cluster"))?;
+        let name = pool_name(request, database, user);
+        let path = ["databases", server, "pools", name.as_str()];
+        match self.client.find::<Answer<NativePool>>(path).await? {
             None => Ok(()),
-            Some(_) => self.client.delete(["databases", server, "pools", &pool_name(request, database, user)]).await,
+            Some(Answer { item }) if item.matches(&name, database, user) => self.client.delete(path).await,
+            Some(_) => Err(refused(server, "the pool points to another database, role, or mode")),
         }
     }
 }
@@ -303,6 +320,10 @@ struct NativePool {
     private_connection: Option<Access>,
 }
 
+impl NativePool {
+    fn matches(&self, name: &str, database: &str, user: &str) -> bool { self.name == name && self.mode == TRANSACTION_MODE && self.db == database && self.user.as_deref() == Some(user) }
+}
+
 #[derive(Clone, Copy, Serialize)]
 struct PoolSettings<'input> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -314,6 +335,23 @@ struct PoolSettings<'input> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn matches_resize_source(expected: &Server, current: &Server) -> bool {
+    expected.id == current.id
+        && expected.immutable_id == current.immutable_id
+        && expected.provider == current.provider
+        && expected.region == current.region
+        && expected.name == current.name
+        && expected.engine == current.engine
+        && expected.version.as_deref().map(major) == current.version.as_deref().map(major)
+        && expected.size == current.size
+        && expected.nodes == current.nodes
+        && expected.storage_bytes == current.storage_bytes
+        && expected.ready == current.ready
+}
+
+fn major(version: &str) -> &str { version.split_once('.').map_or(version, |(major, _)| major) }
 
 const fn slug(engine: Engine) -> &'static str {
     match engine {

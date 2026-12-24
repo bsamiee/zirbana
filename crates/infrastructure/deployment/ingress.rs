@@ -28,7 +28,7 @@ use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
 
 use self::gateway::{Entry, Gateway, RESOLVER, retained_proxy};
-use self::publication::{BackendLocation, Release, Stage, backend_locations};
+use self::publication::{BackendLocation, Release, backend_locations};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::network::connectivity::Paths;
@@ -185,17 +185,26 @@ pub(crate) async fn reconcile(
     let id = OperationId { revision, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
     gateway.resume_drain(claim, revision).await?;
     claim.intend(&id, Timestamp::now(), Some(owner.clone())).await?;
+    let deadline = observation_deadline(within)?;
+    let publish_direct = async |writer: &mut Claim<'_, Deployed>| {
+        for &(host, zone) in &direct {
+            let target = dns::Destination::Direct { origins: &public, ttl: environment.ingress.as_ref().and_then(|entry| entry.ttl) };
+            dns::published((project, &owner), (host, zone), target, writer, revision, accounts, deadline.saturating_duration_since(Instant::now())).await?;
+        }
+        Ok::<_, DeploymentError>(())
+    };
     let published = async {
+        if certificates.is_some() {
+            Box::pin(publish_direct(claim)).await?;
+        }
         let proxy = gateway.container(daemon, (&public, &private), certificates).await?;
-        let publish = async |writer: &mut Claim<'_, Deployed>, stage, deadline: Instant| {
-            let before = if certificates.is_some() { Stage::Unserved } else { Stage::Served };
-            for &(host, zone) in direct.iter().filter(|_| stage == before) {
-                let target = dns::Destination::Direct { origins: &public, ttl: environment.ingress.as_ref().and_then(|entry| entry.ttl) };
-                dns::published((project, &owner), (host, zone), target, writer, revision, accounts, deadline.saturating_duration_since(Instant::now())).await?;
+        let publish = async |writer: &mut Claim<'_, Deployed>, expires: Instant| {
+            if certificates.is_none() {
+                Box::pin(publish_direct(writer)).await?;
             }
-            if stage == Stage::Served { edge::published(gateway, daemon, &tunnels, (writer, revision), accounts, deadline).await } else { Ok(()) }
+            edge::published(gateway, daemon, &tunnels, (writer, revision), accounts, expires).await
         };
-        gateway.switch(proxy, release, None, (claim, id.clone()), (within, bound), publish).await
+        gateway.switch(proxy, release, None, (claim, id.clone()), (deadline, within, bound), publish).await
     }
     .await;
     match published {

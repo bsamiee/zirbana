@@ -2,11 +2,11 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::Metadata;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use futures::future;
@@ -124,13 +124,19 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
         unread.into_iter().map(BuildError::from).chain(readings.err()).map(DriverError::from).collect::<Vec<_>>()
     };
     let objects = async {
-        let docker = guest::connect(home).await.map_err(DriverError::from)?;
-        let collected = OptionFuture::from(docker.as_ref().map(|docker| collect_docker(docker, home, now, bound))).await;
+        let (docker, unreachable) = match guest::connect(home).await {
+            Ok(docker) => (docker, None),
+            Err(failure) => (None, Some(DriverError::from(failure))),
+        };
+        let collected = match &docker {
+            Some(docker) => collect_docker(docker, home, now, bound).await,
+            None => collect_sessions(None, home, bound).await,
+        };
         let abandoned = match home {
             EngineHome::User(folder) => collect_checkouts(docker.as_ref(), folder, bound).await,
             EngineHome::System => Ok(()),
         };
-        let failures = collected.into_iter().chain([abandoned]).filter_map(Result::err).flatten().collect();
+        let failures = unreachable.into_iter().chain([collected, abandoned].into_iter().filter_map(Result::err).flatten()).collect();
         NEVec::try_from_vec(failures).map_or(Ok(()), Err)
     };
     let (services, caches, docker) = tokio::join!(services, caches, Box::pin(objects));
@@ -140,9 +146,9 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
 
 async fn collect_checkouts(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let mut failures = Vec::new();
-    for (records, _) in entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await.map_err(DriverError::from)? {
-        let Some(name) = records.file_name().and_then(OsStr::to_str) else { continue };
-        failures.extend(collect_checkout(docker, folder, &Project::new(NAMESPACE, name), &records, bound).await.err().into_iter().flatten());
+    let recorded = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await.map_err(DriverError::from)?;
+    for (records, name) in recorded.iter().filter(|(_, metadata)| metadata.is_dir()).filter_map(|(path, _)| Some((path, path.file_name()?.to_str()?))) {
+        failures.extend(collect_checkout(docker, folder, &Project::new(NAMESPACE, name), records, bound).await.err().into_iter().flatten());
     }
     NEVec::try_from_vec(failures).map_or(Ok(()), Err)
 }
@@ -171,7 +177,7 @@ async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Proj
     let plan = zirbana_docker::projects::plan::Plan::new(project, &[], &[], &observed).map_err(DriverError::from)?;
     docker.apply_plan(project, plan, Vec::new(), &BTreeSet::new(), bound).await.map_err(drivers)?;
     match observed.volumes.as_slice() {
-        [] => fs_err::remove_dir_all(records).map_err(|failure| DriverError::from(failure).into()),
+        [] => fs_err::tokio::remove_dir_all(records).await.map_err(|failure| DriverError::from(failure).into()),
         volumes => {
             let volumes = volumes.iter().format_with(" ", |volume, write| write(&volume.name)).to_string();
             tracing::warn!(folder = %root.display(), volumes, "the checkout is gone and its volumes remain until `docker volume rm` removes them");
@@ -190,23 +196,29 @@ async fn collect_docker(docker: &Docker, home: EngineHome<'_>, now: Timestamp, b
     let deadlines = home.path(Location::Directory(Directory::Deadlines));
     let helpers_before = now - SignedDuration::from_mins(INTERVAL_MINUTES.into());
     let sweep = Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before, bound };
-    let (expired, sessions) = future::join(docker.remove_expired(sweep), collect_sessions(docker, home, &identity, bound)).await;
+    let (expired, sessions) = future::join(docker.remove_expired(sweep), collect_sessions(Some((docker, &identity)), home, bound)).await;
     let failures = expired.err().into_iter().flatten().map(DriverError::from).chain(sessions.err().into_iter().flatten()).collect();
     NEVec::try_from_vec(failures).map_or(Ok(()), Err)
 }
 
-async fn collect_sessions(docker: &Docker, home: EngineHome<'_>, identity: &str, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
-    let engines = docker.engines(&NAMESPACE, identity).await.map_err(drivers)?;
-    let sockets = entries(home.path(Location::Directory(Directory::Session))).await.map_err(DriverError::from)?;
-    let sockets = sockets.iter().filter_map(|(path, _)| path.file_name()?.to_str()?.strip_suffix(".sock")).map(str::to_owned);
-    let mut failures = Vec::new();
-    for engine in engines.into_iter().filter(|label| Version::parse(label).is_ok()).chain(sockets) {
-        match sessions::endpoint(home, &engine).try_reclaim() {
-            Ok(None) => (),
-            Ok(Some(_locks)) => {
-                let removed = docker.remove_scope(Scope { namespace: &NAMESPACE, home: identity, engine: &engine, session: None, project: None }, bound).await;
+async fn collect_sessions(docker: Option<(&Docker, &str)>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+    let labels = OptionFuture::from(docker.map(|(docker, identity)| docker.engines(const { &NAMESPACE }, identity)));
+    let (sockets, labels) = future::join(entries(home.path(Location::Directory(Directory::Session))), labels).await;
+    let sockets = sockets.map_err(DriverError::from)?;
+    let sockets = sockets.iter().filter(|(_, metadata)| metadata.file_type().is_socket()).filter_map(|(path, _)| path.file_name()?.to_str()?.strip_suffix(".sock"));
+    let (engines, mut failures) = match labels {
+        Some(Ok(engines)) => (engines, Vec::new()),
+        Some(Err(failures)) => (BTreeSet::new(), Vec::from(drivers(failures))),
+        None => (BTreeSet::new(), Vec::new()),
+    };
+    let abandoned = engines.iter().map(String::as_str).chain(sockets).filter(|version| Version::parse(version).is_ok()).collect::<BTreeSet<_>>();
+    for engine in abandoned {
+        match sessions::endpoint(home, engine).try_reclaim() {
+            Ok(Some(_locks)) if let Some((docker, identity)) = docker.filter(|_| engines.contains(engine)) => {
+                let removed = docker.remove_scope(Scope { namespace: &NAMESPACE, home: identity, engine, session: None, project: None }, bound).await;
                 failures.extend(removed.err().into_iter().flatten().map(DriverError::from));
             }
+            Ok(_) => (),
             Err(source) => failures.push(io::Error::other(source).into()),
         }
     }
@@ -282,9 +294,9 @@ async fn entries(folder: PathBuf) -> Result<Vec<(PathBuf, Metadata)>, ServiceErr
     let listed = task::spawn_blocking(move || match fs_err::read_dir(&folder) {
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         listing => listing?
-            .map(|read| {
-                let entry = read?;
-                Ok((entry.path(), entry.metadata()?))
+            .filter_map(|read| match read.and_then(|entry| entry.metadata().map(|metadata| (entry.path(), metadata))) {
+                Err(absent) if absent.kind() == io::ErrorKind::NotFound => None,
+                outcome => Some(outcome),
             })
             .collect::<io::Result<Vec<_>>>(),
     });
@@ -311,13 +323,9 @@ pub async fn observe(home: EngineHome<'_>) -> Result<EngineFiles, NEVec<ServiceE
         .map4(Validated::from(logged), installed, Validated::from(log_limits), |engines, logged, installed, log_limits| {
             let engines = engines.into_iter().filter(|(path, metadata)| metadata.is_dir() && path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")));
             let logged = logged.into_iter().filter(|(_, metadata)| metadata.is_file());
-            EngineFiles {
-                engines: engines.filter_map(|(path, _)| path.file_name()?.to_str().map(|version| (version.to_owned(), home.path(Location::Engine { version })))).collect(),
-                current: fs_err::read_link(current_engine(home)).ok().and_then(|version| Some(home.path(Location::Engine { version: version.to_str()? }))),
-                services: installed,
-                logs: logged.filter_map(|(path, metadata)| Some((path.file_name()?.to_str()?.to_owned(), metadata.len()))).collect(),
-                log_limits,
-            }
+            let engines = engines.filter_map(|(path, _)| path.file_name()?.to_str().map(|version| (version.to_owned(), home.path(Location::Engine { version })))).collect::<BTreeMap<_, _>>();
+            let current = fs_err::read_link(current_engine(home)).ok().and_then(|version| engines.get(version.to_str()?).cloned());
+            EngineFiles { engines, current, services: installed, logs: logged.filter_map(|(path, metadata)| Some((path.file_name()?.to_str()?.to_owned(), metadata.len()))).collect(), log_limits }
         })
         .ok()
 }
@@ -326,7 +334,9 @@ pub async fn observe(home: EngineHome<'_>) -> Result<EngineFiles, NEVec<ServiceE
 pub fn plan(home: EngineHome<'_>, EngineFiles { engines, current, services, logs, log_limits }: &EngineFiles) -> Prunable {
     let complete = services.iter().all(|service| service.command.is_some());
     let words = services.iter().filter_map(|service| service.command.as_ref()).flatten().map(Path::new).collect::<BTreeSet<_>>();
-    let selected = current.as_ref().filter(|_| words.contains(engine_path(home).as_path())).map(PathBuf::as_path);
+    let uses_current = words.contains(engine_path(home).as_path());
+    let selected = current.as_deref().filter(|_| uses_current);
+    let known_engines = complete && (!uses_current || selected.is_some());
     let limits =
         services.iter().map(|service| service.service.name.as_str()).map(|name| (name, log_limits.0.get(name).copied())).chain([(SESSION_NAME, Some(Logs::default()))]).collect::<BTreeMap<_, _>>();
     let generations = logs.iter().filter_map(|(file, &length)| {
@@ -348,7 +358,7 @@ pub fn plan(home: EngineHome<'_>, EngineFiles { engines, current, services, logs
         ((*name).to_owned(), next.collect())
     });
     Prunable {
-        engines: engines.iter().filter(|(_, engine)| complete && !words.contains(engine.as_path()) && selected != Some(engine.as_path())).map(|(version, _)| version.clone()).collect(),
+        engines: engines.iter().filter(|(_, engine)| known_engines && !words.contains(engine.as_path()) && selected != Some(engine.as_path())).map(|(version, _)| version.clone()).collect(),
         rotated: rotated.collect(),
         removed: managed.iter().flat_map(|(_, files, _, count)| files.range(count..).map(|(_, (file, _))| (*file).clone())).collect(),
     }

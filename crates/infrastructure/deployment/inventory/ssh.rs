@@ -51,6 +51,8 @@ pub struct Observation {
 #[derive(Debug)]
 pub(crate) struct Container {
     pub(crate) id: String,
+    pub(crate) application: bool,
+    pub(crate) release: Option<uuid::Uuid>,
     bridge: Option<IpAddr>,
     ports: Vec<(u16, SocketAddr)>,
 }
@@ -74,7 +76,9 @@ impl Container {
                 Some((port.private_port, SocketAddr::new(ip, outer.get())))
             })
             .collect();
-        Some(Self { id, bridge, ports })
+        let application = labelled(native.labels.as_ref(), WorkloadLabel::Application).is_some();
+        let release = labelled(native.labels.as_ref(), WorkloadLabel::Release).and_then(|release| release.parse().ok());
+        Some(Self { id, application, release, bridge, ports })
     }
 
     pub(crate) fn endpoint(&self, origin: Option<IpAddr>, port: u16) -> Option<SocketAddr> {

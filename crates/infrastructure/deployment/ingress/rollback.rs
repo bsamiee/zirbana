@@ -11,7 +11,7 @@ use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, Ope
 
 use super::gateway::{Gateway, retained_proxy};
 use super::publication::{Publication, Release, backend_locations};
-use super::refused;
+use super::{observation_deadline, refused};
 use crate::DeploymentError;
 use crate::record::Deployed;
 
@@ -94,5 +94,8 @@ pub(crate) async fn rollback(
     let routes = prior.release.routes()?.with_upstreams(&addresses)?;
     let release = Release { configuration: routes.render()?, backends, names: prior.release.names, domains: BTreeSet::new() };
     let id = OperationId { revision: transition, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
-    gateway.switch(proxy, release, Some(&current.release.routes()?), (claim, id), (within, bound), async |_, _, _| Ok(())).await
+    if !release.names.is_empty() && gateway.certificates(&proxy, release.names.iter()).await?.is_none() {
+        return Err(refused(owner.name(), "the retained routes have no current certificates"));
+    }
+    gateway.switch(proxy, release, Some(&current.release.routes()?), (claim, id), (observation_deadline(within)?, within, bound), async |_, _| Ok(())).await
 }

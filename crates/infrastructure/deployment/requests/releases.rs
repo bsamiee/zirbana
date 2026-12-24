@@ -1,6 +1,6 @@
 use core::fmt;
 use core::num::NonZero;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{ArgGroup, ValueHint};
 use schemars::JsonSchema;
@@ -14,7 +14,7 @@ use zirbana::reference::LOCAL;
 
 use super::{Reply, Request, defined};
 use crate::host::{Host, Run};
-use crate::plan::Target;
+use crate::plan::{Executable, Target};
 use crate::retirement::{Retirement, Selection};
 use crate::rollout::ApplyReport;
 use crate::{DeploymentError, delivery, rollback};
@@ -68,6 +68,9 @@ pub struct Plan {
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
     pub environment: Target,
+    #[arg(long, value_hint = ValueHint::FilePath, help = "Save an executable deployment plan")]
+    #[serde(skip)]
+    pub out: Option<PathBuf>,
 }
 
 impl Request for Plan {
@@ -78,7 +81,19 @@ impl Request for Plan {
         defined(lifetime, host, async |run, definition| {
             let plan = crate::plan::inspect(run, definition.document(), &self.environment, host).await?;
             let sent = reply.send(&plan).err();
-            DeploymentError::all(sent.into_iter().chain(plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan)))))
+            let result = match self.out {
+                _ if plan.partial() => Err(DeploymentError::PartialPlan(Box::new(plan))),
+                None => Ok(()),
+                Some(path) => match plan.executable {
+                    Some(executable) => save(host, &path, &executable),
+                    None => Err(DeploymentError::Unsupported {
+                        target: plan.environment,
+                        reason: "saving a deployment requires a named environment with existing SSH machines, digest-pinned apps and PostgreSQL, without builds, infrastructure or traffic changes"
+                            .into(),
+                    }),
+                },
+            };
+            DeploymentError::all(sent.into_iter().chain(result.err()))
         })
         .await
     }
@@ -86,10 +101,16 @@ impl Request for Plan {
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("not" = json!({ "required": ["environment", "plan"] })))]
 pub struct Apply {
-    #[arg(default_value = LOCAL, help = "The environment")]
-    #[serde(default)]
-    pub environment: Target,
+    #[arg(help = "The environment. Defaults to local")]
+    pub environment: Option<Target>,
+    #[arg(long = "plan", conflicts_with = "environment", value_hint = ValueHint::FilePath, value_name = "FILE", help = "Apply or resume a saved deployment")]
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
+    #[arg(skip)]
+    #[schemars(with = "Option<Map<String, Value>>", description = "The executable object from a named plan. Omit environment when supplying a plan.")]
+    pub plan: Option<Box<Executable>>,
     #[arg(long, help = "Maximum concurrent operations. Defaults to the controller's available processors")]
     #[schemars(description = "Maximum concurrent operations. Defaults to the controller's available processors")]
     pub parallel: Option<NonZero<usize>>,
@@ -100,8 +121,18 @@ impl Request for Apply {
     const ABOUT: &'static str = "Apply the definition locally or on the environment's machines";
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        let saved = match (self.file, self.plan) {
+            (None, plan) => plan,
+            (Some(path), None) => Some(load(lifetime, host, &path).await?),
+            (Some(_), Some(_)) => return Err(DeploymentError::Destination { name: "plan".into(), reason: "supply a single deployment plan".into() }),
+        };
         defined(lifetime, host, async |run, definition| {
-            let applied = ApplyReport::of(Box::pin(crate::rollout::apply(run, definition.document(), &self.environment, self.parallel, host)).await)?;
+            let document = definition.document();
+            let applied = ApplyReport::of(match (self.environment, saved) {
+                (None, Some(plan)) => Box::pin(plan.apply(run, document, host, self.parallel)).await,
+                (environment, None) => Box::pin(crate::rollout::apply(run, document, &environment.unwrap_or_default(), self.parallel, host)).await,
+                (Some(_), Some(_)) => Err(DeploymentError::Destination { name: "plan".into(), reason: "the saved plan already names its environment".into() }),
+            })?;
             let sent = reply.send(&applied).err();
             DeploymentError::all(sent.into_iter().chain(applied.into_failure()))
         })
@@ -194,6 +225,13 @@ proposals! {
     Destroy => "destroy", "Read which resources would be removed, without removing them";
 }
 
+fn save(host: &Host, path: &Path, plan: &impl Serialize) -> Result<(), DeploymentError> { Ok(zirbana_filesystem::replace(&host.root.join(path), 0o600, serde_json::to_vec_pretty(plan)?.as_slice())?) }
+
+async fn load<T: DeserializeOwned>(run: &mut Run, host: &Host, path: &Path) -> Result<T, DeploymentError> {
+    let bytes = run.bounded(async || fs_err::tokio::read(host.root.join(path)).await.map_err(DeploymentError::from)).await?;
+    Ok(zirbana::decoding::read(&bytes)?)
+}
+
 #[derive(Debug, clap::Args)]
 #[command(group(ArgGroup::new("reviewed").required(true).args(["environment", "plan"])))]
 pub struct Review<P: Proposal + clap::Args> {
@@ -214,10 +252,7 @@ impl<P: Proposal + clap::Args> Request for Review<P> {
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
         let Self { selection, apply, out, plan } = self;
         match (selection, plan) {
-            (None, Some(path)) => {
-                let bytes = lifetime.bounded(async || fs_err::tokio::read(host.root.join(path)).await.map_err(DeploymentError::from)).await?;
-                Box::pin(ApplyPlan::<P> { plan: zirbana::decoding::read(&bytes)? }.answer(lifetime, host, reply)).await
-            }
+            (None, Some(path)) => Box::pin(ApplyPlan::<P> { plan: load(lifetime, host, &path).await? }.answer(lifetime, host, reply)).await,
             (Some(selection), None) =>
                 defined(lifetime, host, async |run, definition| {
                     let document = definition.document();
@@ -225,8 +260,7 @@ impl<P: Proposal + clap::Args> Request for Review<P> {
                     if apply {
                         Box::pin(P::apply_plan(reviewed, run, document, host, reply)).await
                     } else {
-                        let save = |path| Ok::<_, DeploymentError>(zirbana_filesystem::replace(&host.root.join(path), 0o600, serde_json::to_vec_pretty(&reviewed)?.as_slice())?);
-                        let saved = out.map(save).transpose().err();
+                        let saved = out.map(|path| save(host, &path, &reviewed)).transpose().err();
                         reply.send_partial(&reviewed, saved.into_iter().chain(P::unresolved(&reviewed)))
                     }
                 })

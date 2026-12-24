@@ -55,10 +55,11 @@ pub(super) struct BackendLocation {
     pub origin: Option<IpAddr>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Stage {
-    Unserved,
-    Served,
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Drain {
+    Disconnected,
+    Deadline,
 }
 
 impl Release {
@@ -140,10 +141,9 @@ impl Gateway<'_> {
         release: Release,
         expected: Option<&Routes>,
         (claim, id): (&mut Claim<'_, Deployed>, OperationId),
-        (within, bound): (Duration, NonZero<usize>),
-        publish: impl AsyncFn(&mut Claim<'_, Deployed>, Stage, Instant) -> Result<(), DeploymentError>,
+        (deadline, within, bound): (Instant, Duration, NonZero<usize>),
+        publish: impl AsyncFn(&mut Claim<'_, Deployed>, Instant) -> Result<(), DeploymentError>,
     ) -> Result<(), DeploymentError> {
-        let deadline = observation_deadline(within)?;
         claim.intend(&id, Timestamp::now(), Some(self.owner.clone())).await?;
         let operation = claim.state().journal().require(&id)?;
         let settled = operation.outcome() == Some(&OperationOutcome::Applied);
@@ -171,13 +171,12 @@ impl Gateway<'_> {
             if !settled {
                 self.probe(&publication.proxy, &routes, deadline, bound).await?;
             }
-            Box::pin(publish(claim, Stage::Unserved, deadline)).await?;
             if installed != publication.release.configuration {
                 self.install(&publication.proxy, &publication.release.configuration).await?;
             }
             observe_until(deadline, async || Ok(routes.are_loaded(&observed(self.docker, &publication.proxy).await?).then_some(()))).await?;
             served = true;
-            Box::pin(publish(claim, Stage::Served, deadline)).await?;
+            Box::pin(publish(claim, deadline)).await?;
             observe_until(deadline, async || publication.active(self, &routes).await).await
         }
         .await;
@@ -211,19 +210,19 @@ impl Gateway<'_> {
         claim.intend(&id, Timestamp::now(), Some(self.owner.clone())).await?;
         let within = publication.drain_remaining(claim.state().journal().require(&id)?.at());
         let deadline = observation_deadline(within)?;
-        let connected = match observe_until(deadline, async || Ok(publication.connected(self.docker).await?.is_empty().then(BTreeSet::new))).await {
-            Ok(none) => none,
-            Err(_) if Instant::now() >= deadline => publication.connected(self.docker).await?,
+        let completion = match observe_until(deadline, async || Ok(publication.connected(self.docker).await?.is_empty().then_some(()))).await {
+            Ok(()) => Drain::Disconnected,
+            Err(_) if Instant::now() >= deadline => {
+                tracing::warn!(backends = ?publication.retired, "the drain deadline passed and retiring backends can close");
+                Drain::Deadline
+            }
             Err(error) => return Err(error),
         };
-        if !connected.is_empty() {
-            tracing::warn!(backends = ?connected, "connections still open at the drain deadline close with their backend");
-        }
-        finish(claim, &id, &connected).await
+        finish(claim, &id, completion).await
     }
 }
 
-pub(super) async fn finish(claim: &mut Claim<'_, Deployed>, id: &OperationId, evidence: impl Serialize) -> Result<(), DeploymentError> {
+pub(super) async fn finish(claim: &mut Claim<'_, Deployed>, id: &OperationId, evidence: Drain) -> Result<(), DeploymentError> {
     Ok(claim.complete(id, NativeReceipt::Route { state: serde_json::to_value(evidence)? }, Timestamp::now()).await?)
 }
 
@@ -233,7 +232,7 @@ pub(crate) async fn detach(project: &Project, docker: &Docker, owner: &Id<{ Kind
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(()) };
     let release = Release { configuration: Routes::new([])?.render()?, backends: BTreeMap::new(), names: BTreeSet::new(), domains: BTreeSet::new() };
     let id = OperationId { revision, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
-    gateway.switch(proxy, release, None, (claim, id), (within, crate::host::processors()?), async |_, _, _| Ok(())).await
+    gateway.switch(proxy, release, None, (claim, id), (observation_deadline(within)?, within, crate::host::processors()?), async |_, _| Ok(())).await
 }
 
 // --- [HISTORY]

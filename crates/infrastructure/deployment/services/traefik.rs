@@ -92,26 +92,48 @@ pub(super) fn listeners<'front>(fronts: impl IntoIterator<Item = (&'front Name, 
 // --- [BUCKETS]
 
 fn overwritable<'route>(buckets: impl IntoIterator<Item = (&'route Name, &'route str)>) -> Http {
-    let routers = buckets.into_iter().map(|(front, bucket)| {
-        let front = front.to_string();
-        let router = Router { entry_points: BTreeSet::from([front.clone()]), rule: segment_rule(&format!("/{bucket}")), priority: 3, service: front.clone(), ..Router::default() };
-        (format!("{front}{BUCKET}{bucket}"), router)
-    });
+    let routers = buckets.into_iter().map(|(front, bucket)| bucket_route(front, bucket));
     Http { routers: routers.collect(), ..Http::default() }
+}
+
+fn bucket_route(front: &Name, bucket: &str) -> (String, Router) {
+    let front = front.to_string();
+    let router = Router { entry_points: BTreeSet::from([front.clone()]), rule: segment_rule(&format!("/{bucket}")), priority: 3, service: front.clone(), ..Router::default() };
+    (format!("{front}{BUCKET}{bucket}"), router)
 }
 
 fn is_loaded(held: &LoadedConfiguration, wanted: &Http) -> bool { held.has_routers(&wanted.routers, |id| id.contains(BUCKET)) }
 
+pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DriverError> {
+    let proxy = target.container(None)?;
+    let previous = read_file(target.docker, &proxy, BUCKETS).await?;
+    let active = observed(target.docker, &proxy).await?;
+    let recorded = previous.as_deref().and_then(|file| Http::read(file).ok()).filter(|held| is_loaded(&active, held)).unwrap_or_default();
+    let retained = desired.iter().filter_map(|entry| {
+        let (name, route) = bucket_route(&entry.0, &entry.1);
+        (recorded.routers.get(&name) == Some(&route)).then_some((entry, (name, route)))
+    });
+    let (retained, routers) = retained.unzip();
+    update_buckets(target, &proxy, previous.as_deref(), &active, &Http { routers, ..Http::default() }).await?;
+    Ok(retained)
+}
+
 async fn load_buckets(target: ServiceTarget<'_>, wanted: Http) -> Result<(), DriverError> {
     let proxy = target.container(None)?;
-    let rendered = wanted.render()?;
     let written = read_file(target.docker, &proxy, BUCKETS).await?;
-    if written.as_ref() == Some(&rendered) && is_loaded(&observed(target.docker, &proxy).await?, &wanted) {
+    let active = observed(target.docker, &proxy).await?;
+    update_buckets(target, &proxy, written.as_deref(), &active, &wanted).await
+}
+
+async fn update_buckets(target: ServiceTarget<'_>, proxy: &str, written: Option<&[u8]>, active: &LoadedConfiguration, wanted: &Http) -> Result<(), DriverError> {
+    let rendered = wanted.render()?;
+    let same = written.map_or(wanted.routers.is_empty(), |file| file == rendered.as_slice());
+    if same && is_loaded(active, wanted) {
         return Ok(());
     }
-    write_file(target.docker, &proxy, BUCKETS, USER, &rendered).await?;
+    write_file(target.docker, proxy, BUCKETS, USER, &rendered).await?;
     let unloaded = || DriverError::from(io::Error::new(io::ErrorKind::TimedOut, format!("Traefik has yet to load the bucket routes on {proxy}")));
-    let loading = async || is_loaded(&observed(target.docker, &proxy).await?, &wanted).ok_or_else(unloaded);
+    let loading = async || is_loaded(&observed(target.docker, proxy).await?, wanted).ok_or_else(unloaded);
     let polling = loading.retry(ConstantBuilder::default().without_max_times());
     timeout(Duration::from(Ready::within()), polling).await.unwrap_or_else(|_| Err(unloaded()))
 }

@@ -193,12 +193,24 @@ pub(crate) async fn source_root(home: &Path) -> io::Result<PathBuf> {
     let home = home.to_owned();
     tokio::task::spawn_blocking(move || {
         let working = fs_err::canonicalize(".")?;
-        let checkouts = match fs_err::read_dir(EngineHome::User(&home).path(Location::Directory(Directory::Checkouts))) {
+        let layout = EngineHome::User(&home);
+        let checkouts = match fs_err::read_dir(layout.path(Location::Directory(Directory::Checkouts))) {
             Err(absent) if absent.kind() == io::ErrorKind::NotFound => Vec::new(),
-            listed => listed?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<_>>()?,
+            listed => listed?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?,
         };
-        let known = working.ancestors().find(|ancestor| checkouts.iter().any(|name| name.as_encoded_bytes().ends_with(path_digest(ancestor).as_bytes()))).map(Path::to_owned);
-        Ok(known.unwrap_or(working))
+        for ancestor in working.ancestors() {
+            let digest = path_digest(ancestor);
+            let projects = checkouts.iter().filter_map(|name| name.to_str()).filter(|name| name.ends_with(&digest));
+            for project in projects {
+                match fs_err::read(layout.path(Location::CheckoutFolder { project })) {
+                    Ok(bytes) if bytes == ancestor.as_os_str().as_encoded_bytes() => return Ok(ancestor.to_owned()),
+                    Ok(_) => (),
+                    Err(absent) if matches!(absent.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => (),
+                    Err(failure) => return Err(failure),
+                }
+            }
+        }
+        Ok(working)
     })
     .await
     .map_err(io::Error::from)?

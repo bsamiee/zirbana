@@ -78,10 +78,11 @@ impl Resources<'_> {
     const fn topology(&self) -> Topology<'_> { Topology { backend: self.backend, environment: self.recorded, accounts: self.accounts } }
 
     pub(super) async fn discover(&self, state: &Snapshot<Deployed>, hosted: &BTreeSet<Name>, data: &BTreeSet<String>) -> Result<(Vec<(OperationTarget, Effect)>, Vec<Outcome>), DeploymentError> {
-        let (mut effects, mut outcomes) = (Vec::new(), Vec::new());
+        let (mut effects, mut outcomes, mut defaults) = (Vec::new(), Vec::new(), Vec::new());
         for target in &undeclared(state, self.named, hosted, self.accounts, self.project).await? {
             let kept = |reason: String| Outcome::Kept { target: target.clone(), reason };
             if self.is_default_subnet(state, target) {
+                defaults.push(target.clone());
                 continue;
             }
             match self.effect(state, target, data).await {
@@ -99,6 +100,12 @@ impl Resources<'_> {
         let held = held.collect::<Vec<_>>();
         let (effects, blocked): (Vec<_>, Vec<_>) = effects.into_iter().partition(|(target, _)| !held.iter().any(|held| holding(held, target)));
         outcomes.extend(blocked.into_iter().map(|(target, _)| Outcome::Kept { target, reason: "one of its subnets stays".to_owned() }));
+        outcomes.extend(
+            defaults
+                .into_iter()
+                .filter(|subnet| !effects.iter().any(|(target, _)| holding(subnet, target)))
+                .map(|target| Outcome::Kept { target, reason: "the default subnet belongs to its network".to_owned() }),
+        );
         let unknown = data.iter().filter(|name| !effects.iter().any(|(target, _)| target.to_string() == **name)).join(", ");
         if !unknown.is_empty() {
             let reason = format!(

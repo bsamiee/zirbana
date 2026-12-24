@@ -31,7 +31,7 @@ use crate::host::{Host, Run, processors};
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::{WorkloadLabel, checkout, labelled, session};
-use crate::plan::{Mode, Target, local, local_resources};
+use crate::plan::{Mode, Target, local, local_workloads};
 use crate::record::{Record, Replaced, assign_ports};
 use crate::report::outcomes::ErrorReport;
 use crate::report::{Local, Plan};
@@ -150,7 +150,7 @@ pub(crate) async fn applied_services(
             [] => previous,
             _ => {
                 let (saved, moved) = update(&store, backend, |before: Record| -> Result<_, DeploymentError> {
-                    let drawn = services.credentials(before.place(instances)?, &observed)?;
+                    let drawn = services.credentials(before.place(instances.iter().map(|instance| (instance, instance.placed)))?, &observed)?;
                     Ok(assign_ports(drawn, services.ports(), &publishing, refused)?)
                 })
                 .await?;
@@ -197,9 +197,10 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
     }
     let bound = parallel.map_or_else(processors, Ok)?;
     run.bounded(async || {
-        let resources = local_resources(document)?;
+        let resources = local_workloads(document, host, bound).await?;
         let project = checkout(&document.backend, &host.root);
         let services = Services::resolve(&host.root, &project, &resources.instances, &document.local.postgres, bound).await?;
+        let holding = host.register(&project).await?;
         let (mut report, reached) = Box::pin(local(document, host, &resources, bound, Mode::Apply)).await?;
         report.services = services.names().cloned().collect();
         if reached.is_none() && !(resources.containers.is_empty() && resources.instances.is_empty()) {
@@ -207,7 +208,6 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
         }
         let mut plan = Plan::local(document, &resources, &report, None);
         let Local { install, daemons, .. } = report;
-        let holding = host.register(&project).await?;
         install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;
         let services = async {
             match reached {

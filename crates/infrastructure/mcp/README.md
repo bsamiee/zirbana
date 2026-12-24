@@ -15,6 +15,7 @@ async fn serve(host: Host) -> Result<(), TransportError> {
 Await `serve_stdio` from Tokio's main future or `Runtime::block_on`. `Server::serve` accepts an RMCP transport for other connections. `Host` sets the project directory, caller's home and engine binary.
 
 - Tool names replace spaces in command names with hyphens (`state-repair` for `state repair`)
+- Pass `plan`'s `executable` object to `apply` as `plan`. Omit `environment`. Supply the same object to resume
 - Pass the `plan` from `destroy` or `rollback` to `destroy-apply` or `rollback-apply`
 - Set `directory` to a project path relative to the server's project or an absolute path. Set `within` to bound an operation
 - Long operations with a time limit run as tasks for clients that support tasks

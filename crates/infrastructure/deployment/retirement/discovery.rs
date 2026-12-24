@@ -40,8 +40,9 @@ impl<'definition> Inputs<'definition> {
     pub(super) async fn read(document: &'definition Document, environment: &Name, host: &Host, selection: &Selection) -> Result<Self, DeploymentError> {
         let named = crate::plan::environment(document, environment)?;
         let desired = match (selection, named.machines.as_slice()) {
-            (Selection::Obsolete { .. }, []) if named.routes.is_empty() && named.daemons.is_empty() => Desired::default(),
-            (Selection::Obsolete { .. }, []) => return Err(RemovalError::refused("the environment still declares routes or supervisor jobs").into()),
+            (Selection::Obsolete { .. }, []) if !named.routes.is_empty() || !named.daemons.is_empty() =>
+                return Err(RemovalError::refused("the environment still declares routes or supervisor jobs").into()),
+            (Selection::Obsolete { .. }, []) if named.instances.is_empty() && named.place.is_empty() && named.hosted.is_empty() && document.hosted.is_empty() => Desired::default(),
             (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::refused("workload retirement cannot retire a provider machine").into()),
             (Selection::Obsolete { .. } | Selection::Workloads, _) => {
                 let placed = zirbana_placement::placement::placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) })?;

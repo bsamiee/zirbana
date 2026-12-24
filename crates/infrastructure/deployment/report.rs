@@ -41,6 +41,8 @@ use crate::services::readiness;
 #[derive(Debug, Serialize)]
 pub struct Plan {
     pub backend: Name,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<Box<crate::plan::Executable>>,
     pub environment: Name,
     pub applications: BTreeMap<Name, Application>,
     pub instances: Vec<Service>,
@@ -80,7 +82,8 @@ pub enum Scope {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Schema {
     pub instance: Name,
     pub owner: Owner,
@@ -366,7 +369,7 @@ impl Plan {
             .collect();
         let (containers, daemons) = units(resources, |()| None);
         let scope = Scope::Local { apply: effects(local), up, exec, observed: seen.map(observed) };
-        Self { backend: document.backend.clone(), environment: zirbana::literal!(Name, zirbana::reference::LOCAL), applications, instances, containers, daemons, scope }
+        Self { backend: document.backend.clone(), executable: None, environment: zirbana::literal!(Name, zirbana::reference::LOCAL), applications, instances, containers, daemons, scope }
     }
 
     #[must_use]
@@ -467,7 +470,7 @@ impl Plan {
             backup: environment.backup.clone().map(Box::new),
             backup_policy: environment.backup_policy,
         };
-        Self { backend: document.backend.clone(), environment: environment.id.name().clone(), applications, instances, containers, daemons, scope }
+        Self { backend: document.backend.clone(), executable: None, environment: environment.id.name().clone(), applications, instances, containers, daemons, scope }
     }
 }
 

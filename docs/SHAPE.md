@@ -45,7 +45,7 @@ import { resources } from './zirbana/resources.ts';
 const { db } = resources();
 ```
 
-Processes can also read `DB_URL`. A change to the provider or address does not rename the app key. Generated access covers TypeScript, Python, C# and Rust. [Definition](design/definition.md) describes file placement and variable names.
+Processes can also read `ZIRBANA_DB_URL` from their environment. The app key stays the same when the provider or address changes. Generated access covers TypeScript, Python, C# and Rust. [Definition](design/definition.md) describes file placement and variable names.
 
 `zirbana/testing` starts an isolated PostgreSQL database for a TypeScript test. A generated fixture includes the declared schema, settings and extensions.
 
@@ -72,7 +72,9 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 |  [08]   | `backup create`, `backup list`, `backup test`    | Capture, list and rehearse recovery of supported databases             |
 |  [09]   | `cost`, `metrics`, `telemetry`                   | Read provider charges and runtime observations                         |
 
-Only rollback and removal accept saved plans. For example, an operator can run `zirbana rollback production --out release.json`, review the file and run `zirbana rollback --apply --plan release.json`. An ordinary `plan` report cannot be replayed. A rollback restores a release. Data recovery is a separate operation.
+For an app built from a published image, use `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists the supported targets. The guestbook above builds from local source, so deploy it with `zirbana apply production`.
+
+Rollback and removal have separate plans. A rollback restores a release. Data recovery is a separate operation.
 
 ## [04]-[TARGET_CONTRACT]
 

@@ -117,16 +117,7 @@ async fn advance(request: &Retirement, machines: &Machines, owned: MachineIdenti
     );
     let intent = serde_json::to_value((owned.immutable, request.storage))?;
     let steps = Steps { machine: Some(request.machine.clone()), intent, repeats: id.action == OperationAction::Apply, ..steps };
-    let settled = run.converge(id, steps).await?.is_ready();
-    if settled && id.action == OperationAction::Retire {
-        let forgotten = run.claim.update(|state| {
-            state.contents.servers.remove(request.machine.name());
-            state.contents.hosts.remove(request.machine.name());
-            Ok::<_, DeploymentError>(())
-        });
-        forgotten.await?;
-    }
-    Ok(settled)
+    Ok(run.converge(id, steps).await?.is_ready())
 }
 
 pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {

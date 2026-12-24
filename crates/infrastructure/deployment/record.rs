@@ -76,12 +76,20 @@ impl Deployed {
 pub struct Allocation {
     pub request: String,
     pub launch: Option<String>,
+    pub dispatch: Option<Dispatch>,
     #[serialize_always]
     pub id: Option<String>,
     pub immutable_id: Option<String>,
     pub scope: Option<serde_json::Value>,
     pub operation: Option<OperationId>,
     pub receipt: Option<Receipt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Dispatch {
+    Prepared,
+    Sending,
 }
 
 #[serde_as]
@@ -97,13 +105,13 @@ impl Record {
         self.instances.get(name).map(|instance| InstanceRecord { name, instance }).ok_or_else(|| PlanError::unrecorded(name))
     }
 
-    pub(crate) fn place<'part>(mut self, placed: impl IntoIterator<Item = &'part zirbana_placement::services::Instance>) -> Result<Self, RecordError> {
+    pub(crate) fn place<'part, P: 'part>(mut self, placed: impl IntoIterator<Item = (&'part zirbana_placement::services::Instance<P>, ServiceEngine)>) -> Result<Self, RecordError> {
         let placed = placed.into_iter().collect::<Vec<_>>();
         let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref()?))).collect::<BTreeMap<_, _>>();
         let holders = stored.iter().flat_map(|(&name, held)| held.shares.values().map(move |owner| (owner, name))).collect::<BTreeMap<_, _>>();
-        RecordError::retained(placed.iter().flat_map(|instance| {
+        RecordError::retained(placed.iter().flat_map(|&(instance, requested)| {
             let (name, held) = (instance.name(), stored.get(instance.name()).copied());
-            let identity = (instance.category, instance.placed, instance.declared().is_some());
+            let identity = (instance.category, requested, instance.declared().is_some());
             let changed = held
                 .filter(|held| (held.category, held.engine, held.declared) != identity)
                 .map(|Ownership { category, engine, declared, .. }| format!("{name} already belongs to a {} {engine} instance of {category}", if *declared { "declared" } else { "derived" }));
@@ -115,13 +123,13 @@ impl Record {
             });
             changed.into_iter().chain(claimed).collect::<Vec<_>>()
         }))?;
-        placed.into_iter().filter(|instance| requirements(instance.category, instance.placed).is_some_and(|service| service.volume.is_some())).for_each(|instance| {
+        placed.into_iter().filter(|(instance, engine)| requirements(instance.category, *engine).is_some_and(|service| service.volume.is_some())).for_each(|(instance, engine)| {
             let ownership = self
                 .instances
                 .entry(instance.name().clone())
                 .or_default()
                 .ownership
-                .get_or_insert_with(|| Box::new(Ownership { category: instance.category, engine: instance.placed, declared: instance.declared().is_some(), shares: BTreeMap::new() }));
+                .get_or_insert_with(|| Box::new(Ownership { category: instance.category, engine, declared: instance.declared().is_some(), shares: BTreeMap::new() }));
             ownership.shares.extend(instance.shares.iter().map(|share| (share.native_name.clone(), share.owner.clone())));
         });
         Ok(self)

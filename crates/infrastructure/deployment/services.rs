@@ -309,19 +309,49 @@ impl<'definition> Services<'definition> {
         before: impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
     ) -> Result<(BTreeSet<(Name, String)>, Option<NEVec<DriverError>>), DeploymentError> {
         let before = &before;
-        let results = stream::iter(&self.entries)
+        let mut failures = Vec::new();
+        let mut proxies = Vec::new();
+        for plan in self.entries.iter().filter(|plan| matches!(plan.runtime.provider, Provider::Traefik(_))) {
+            let target = ServiceTarget { docker, project: self.project, stored: record.stored(plan.source.name())?, bound: self.bound };
+            match traefik::tighten_buckets(target, &self.overwritable).await {
+                Ok(retained) => proxies.push((plan, target, retained)),
+                Err(error) => failures.push(error),
+            }
+        }
+        let fenced = failures.is_empty();
+        let independent = self.entries.iter().filter(|plan| match plan.runtime.provider {
+            Provider::Traefik(_) => false,
+            Provider::Seaweedfs(_) => fenced,
+            Provider::Postgres(_) | Provider::Valkey(_) => true,
+        });
+        let results = stream::iter(independent)
             .map(async |plan| {
                 let name = plan.source.name();
                 let target = ServiceTarget { docker, project: self.project, stored: record.stored(name)?, bound: self.bound };
-                let shares = ServiceShares { requests: &plan.requests, overwritable: &self.overwritable };
-                let (created, failures) = plan.runtime.provider.reconcile(target, shares, async |created| before(name, created).await).await?;
-                Ok::<_, DeploymentError>((created.into_iter().map(|database| (name.clone(), database)).collect::<Vec<_>>(), failures))
+                let shares = ServiceShares { requests: &plan.requests, overwritable: &[] };
+                let (created, errors) = plan.runtime.provider.reconcile(target, shares, async |created| before(name, created).await).await?;
+                Ok::<_, DeploymentError>((name, created, errors))
             })
             .buffered(self.bound.get())
             .collect::<Vec<_>>()
             .await;
-        let (created, failures): (Vec<_>, Vec<_>) = results.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
-        Ok((created.into_iter().flatten().collect(), NEVec::try_from_vec(failures.into_iter().flatten().collect())))
+        let (mut ready, mut created) = (BTreeSet::new(), BTreeSet::new());
+        for result in results {
+            let (name, databases, errors) = result?;
+            ready.extend(errors.is_empty().then_some(name));
+            created.extend(databases.into_iter().map(|database| (name.clone(), database)));
+            failures.extend(errors);
+        }
+        for (plan, target, retained) in proxies {
+            let enabled = self.overwritable.iter().filter(|entry| ready.contains(&entry.0) || retained.contains(entry)).cloned().collect::<Vec<_>>();
+            if enabled.len() == retained.len() {
+                continue;
+            }
+            let shares = ServiceShares { requests: &plan.requests, overwritable: &enabled };
+            let (_, errors) = plan.runtime.provider.reconcile(target, shares, async |_| Ok(())).await?;
+            failures.extend(errors);
+        }
+        Ok((created, NEVec::try_from_vec(failures)))
     }
 }
 

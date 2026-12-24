@@ -33,7 +33,7 @@ pub struct InternetAccess {
 }
 
 impl InternetAccess {
-    pub(crate) fn admits_operators(&self) -> bool { self.desired.iter().filter(|rule| self.operators.contains(&rule.source)).all(|rule| self.admits(rule)) }
+    pub(crate) fn admits_operators(&self) -> bool { self.desired.iter().filter(|rule| self.operators.contains(&rule.source)).all(|rule| self.observed.ready && self.admits(rule)) }
 
     fn admits(&self, rule: &IngressRule) -> bool { self.observed.ingress.contains(rule) || self.observed.unmanaged.contains(rule) }
 }

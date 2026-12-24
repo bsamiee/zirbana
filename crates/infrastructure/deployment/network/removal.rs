@@ -132,9 +132,7 @@ impl Topology<'_> {
                     },
                     async |operation| vpc.status(operation).await,
                 );
-                let id = run.retire(target, Steps { repeats: true, ..steps }).await?;
-                run.forget(&OperationTarget::InternetAccess(network.clone())).await?;
-                Ok(id)
+                run.retire(target, Steps { repeats: true, ..steps }).await
             }
             _ => Err(refused(target, "is no part of a network")),
         }

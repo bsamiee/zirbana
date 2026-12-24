@@ -81,10 +81,10 @@ impl Rollout<'_> {
         let requested = placement.processes.iter().filter(|run| run.gpus.is_some()).flat_map(|run| run.on.iter().map(move |(machine, &copies)| (machine.name(), [(run, copies)])));
         let requested = grouped::<_, _, Vec<_>>(requested);
         let hosts = stream::iter(endpoints)
-            .map(async |(name, (connection, engine, _))| {
+            .map(async |(name, (connection, engine, daemon))| {
                 let workloads = ssh::GpuWorkloads::from_runs(self.project, requested.get(name).into_iter().flatten().copied());
                 let host = Box::pin(ssh::reached(connection, engine, self.project, &workloads, self.bound)).await;
-                (name, (workloads, host))
+                (name, (workloads, host, daemon.info.id.as_deref()))
             })
             .buffer_unordered(self.bound.get())
             .collect::<BTreeMap<_, _>>();
@@ -93,7 +93,7 @@ impl Rollout<'_> {
             Ok::<_, AccountError>(accounts.mesh_peers(network)?.list().await?)
         }));
         let (observed, peers) = tokio::join!(hosts, overlay);
-        let live = observed.iter().filter_map(|(&name, (_, result))| Some((name, result.as_ref().ok()?)));
+        let live = observed.iter().filter_map(|(&name, (_, result, _))| Some((name, result.as_ref().ok()?)));
         let duplicate = demand::overlaps(live.clone());
         let shared = duplicate.flat_map(|(names, reason)| names.into_iter().map(move |name| (name.clone(), [reason.clone()])));
         let mut diagnostics = grouped::<_, _, Vec<_>>(shared);
@@ -127,13 +127,13 @@ impl Rollout<'_> {
                 },
             Err(error) => endpoints.keys().for_each(|machine| diagnostics.entry(machine.clone()).or_default().push(error.to_string())),
         }
-        let (admitted, failures): (Vec<_>, Vec<_>) = observed.into_iter().partition_map(|(name, (workloads, reached))| {
+        let (admitted, failures): (Vec<_>, Vec<_>) = observed.into_iter().partition_map(|(name, (workloads, reached, daemon))| {
             reached
                 .and_then(|host| {
                     let mut faults = diagnostics.remove(name).unwrap_or_default();
                     faults.extend(match host.docker {
                         ssh::Docker::Unavailable { error } => Some(error),
-                        ssh::Docker::Available { .. } => None,
+                        ssh::Docker::Available { id, .. } => (id.as_deref() != daemon).then(|| "Docker engine changed during machine admission".to_owned()),
                     });
                     faults.extend(match &host.accelerators {
                         Some(ssh::Accelerators::Unavailable { error }) => Some(error.clone()),
@@ -174,6 +174,7 @@ pub(crate) struct Target {
 pub(crate) struct Allocation<'release> {
     pub ingress: crate::ingress::ContainerScope<'release>,
     pub private: Option<&'release crate::network::connectivity::Publications>,
+    pub retain_others: bool,
     pub devices: BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>,
     pub revision: Revision,
     pub hosted: BTreeSet<Id<{ Kind::App }>>,
@@ -196,7 +197,7 @@ impl Target {
         (id, (reached, docker, daemon)): (&Id<{ Kind::Machine }>, (zirbana_ssh::Client, Docker, Daemon)),
         services: Services<'_>,
         rollout: &mut Rollout<'_>,
-        Allocation { ingress, private, devices, revision, hosted }: Allocation<'_>,
+        Allocation { ingress, private, retain_others, devices, revision, hosted }: Allocation<'_>,
         claim: &mut Claim<'_, Deployed>,
     ) -> Result<Outcome, DeploymentError> {
         let containers = &self.containers;
@@ -208,7 +209,8 @@ impl Target {
         let drawing = async |engine: &Docker, machine: &Daemon, refused: &BTreeSet<NonZero<u16>>, previous: Record| {
             let mut reservations = Vec::new();
             let prepared = async {
-                let observed = engine.observe_project(project, bound).await?;
+                let mut observed = engine.observe_project(project, bound).await?;
+                observed.retain_others = retain_others;
                 let mut record = services.credentials(previous, &observed)?;
                 let mut unavailable = published(&observed.containers);
                 unavailable.extend(refused.iter().copied());

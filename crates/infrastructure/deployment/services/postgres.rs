@@ -120,7 +120,7 @@ pub(crate) fn requested_extensions(declared: &BTreeSet<Extension>) -> BTreeMap<S
     declared.iter().map(|extension| (extension.name().to_owned(), extension.version().map(str::to_owned))).collect()
 }
 
-pub(crate) fn written(settings: &BTreeMap<String, Setting>) -> BTreeMap<String, String> { settings.iter().map(|(name, value)| (name.clone(), value.to_string())).collect() }
+pub(crate) fn written(settings: &BTreeMap<String, Setting>) -> BTreeMap<String, String> { settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.to_string())).collect() }
 
 pub(crate) fn invalid(instance: &Name) -> impl Fn(InvalidSettings) -> DeploymentError { move |source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() } }
 

@@ -33,13 +33,15 @@ use crate::{DeploymentError, RecordError};
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Service {
-    image: String,
+    pub(crate) image: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pull: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     running_image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    volume: Option<String>,
+    pub(crate) volume: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) created: Option<jiff::Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parameters: Option<SettingChanges>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,6 +110,7 @@ impl Machine<'_> {
         {
             return Err(RecordError::Retained(NEVec::new(reason)).into());
         }
+        let created = volume.and_then(crate::record::created);
         let volume = volume.map(|held| held.name.clone());
         let running = self.running(&unit);
         let config = running.and_then(|container| container.config.as_ref());
@@ -156,7 +159,7 @@ impl Machine<'_> {
         let pull = answer(cached.map(|cached| Some(!cached)), &mut unavailable);
         let parameters = answer(parameters.transpose(), &mut unavailable);
         let extensions = answer(proposed.transpose(), &mut unavailable);
-        Ok(Service { image: image.reference, pull, running_image, volume, parameters, extensions, unavailable })
+        Ok(Service { image: image.reference, pull, running_image, volume, created, parameters, extensions, unavailable })
     }
 
     async fn extensions(&self, stored: InstanceRecord<'_>, databases: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {

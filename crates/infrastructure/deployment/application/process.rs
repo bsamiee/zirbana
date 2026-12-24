@@ -113,7 +113,7 @@ impl Launcher<'_> {
     }
 
     async fn place(&self, process: &ProcessContainer, activated: &mut Option<String>) -> Result<(String, bool), DeploymentError> {
-        let (docker, ProcessContainer { reference, volumes, spec, instrumented, .. }) = (self.docker, process);
+        let (docker, ProcessContainer { reference, volumes, spec, revision, instrumented, .. }) = (self.docker, process);
         let (project, name) = (&spec.project, spec.name.as_str());
         let mut preparing = Some(self.starting.acquire().await.map_err(std::io::Error::other)?);
         if spec.probe.runs_in_helper() {
@@ -164,7 +164,7 @@ impl Launcher<'_> {
             let failure = docker.wait_ready(member, candidate).await.err();
             available((docker, reference, name, candidate), failure).await.map(drop)
         };
-        let launch = instrumented.map_or(Cow::Borrowed(spec.as_ref()), |revision| Cow::Owned(attributed(spec, revision)));
+        let launch = revision.map_or(Cow::Borrowed(spec.as_ref()), |revision| Cow::Owned(attributed(spec, revision, *instrumented)));
         let replaced = Box::pin(docker.replace(project, name, nev![Member { spec: &launch, predecessor }], Retention::Keep, prepare, ready)).await;
         let containers = replaced.map_err(|Failure { cause, recovery }| unrecovered(reference, cause, recovery.map_err(DeploymentError::from)))?;
         let candidate = containers.into_iter().next().ok_or_else(|| missing(name))?;
@@ -240,9 +240,9 @@ fn launch(process: ProcessContainer, id: Option<String>, predecessor: Option<Str
 
 fn missing(name: &str) -> DockerError { DockerError::Missing { subject: name.to_owned() } }
 
-async fn reusable(docker: &Docker, ProcessContainer { spec, once, instrumented, .. }: &ProcessContainer, held: &ContainerInspectResponse) -> Result<Option<Change>, DockerError> {
-    let revision = instrumented.and_then(|_| labelled(labels(held), WorkloadLabel::Release)?.parse::<Uuid>().ok());
-    let comparable = revision.map_or(Cow::Borrowed(&**spec), |revision| Cow::Owned(attributed(spec, revision)));
+async fn reusable(docker: &Docker, ProcessContainer { spec, once, revision, instrumented, .. }: &ProcessContainer, held: &ContainerInspectResponse) -> Result<Option<Change>, DockerError> {
+    let revision = revision.and_then(|_| labelled(labels(held), WorkloadLabel::Release)?.parse::<Uuid>().ok());
+    let comparable = revision.map_or(Cow::Borrowed(&**spec), |revision| Cow::Owned(attributed(spec, revision, *instrumented)));
     if *once {
         let same = comparable.differences(held)?.is_empty() && (is_running(held) || is_completed(held));
         return Ok(same.then(|| Change::Unchanged { name: spec.name.clone() }));

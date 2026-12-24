@@ -96,7 +96,7 @@ impl Session {
             address if let Some((kind, selector)) = EnvironmentResource::of(address) => {
                 let environment = selector.parse::<Target>().map_err(invalid)?;
                 let text = match (kind, environment) {
-                    (EnvironmentResource::Plan, environment) => self.read(Plan { environment }, context.ct).await,
+                    (EnvironmentResource::Plan, environment) => self.read(Plan { environment, out: None }, context.ct).await,
                     (EnvironmentResource::Metrics, environment) => self.read(Metrics { environment, otlp: false, retain: false, history: History::default() }, context.ct).await,
                     (EnvironmentResource::State, Target::Named(environment)) => self.read(Inspect { environment }, context.ct).await,
                     (EnvironmentResource::Backups, Target::Named(environment)) => self.read(BackupList { environment, database: None }, context.ct).await,

@@ -42,6 +42,8 @@ pub struct Inventory {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<(zirbana::machine::AssetKey, Option<Observation<AssetDetails>>)>,
     pub databases: BTreeMap<Name, offers::Offer>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) managed: BTreeMap<Name, crate::hosted::Change>,
     pub buckets: Vec<BucketEvidence>,
     pub missing: Vec<String>,
     #[serde(rename = "declaredNetworks")]
@@ -117,6 +119,7 @@ pub struct Demand {
 
 impl fmt::Display for Inventory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.managed.iter().try_for_each(|(name, operation)| writeln!(f, "database {name} {operation}"))?;
         self.machines.iter().try_for_each(|(name, machine)| {
             write!(f, "machine {name}: {}", machine.capacity)?;
             if let Some(offering) = &machine.observed {

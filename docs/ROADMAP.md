@@ -1,18 +1,16 @@
 # [ROADMAP]
 
-Make a reviewed deployment portable between machines and recoverable after interruption. Today `plan` describes a deployment and `apply` recomputes it. Rollback and removal already accept saved plans. The [current architecture](ARCHITECTURE.md) explains which parts can be reused.
-
-Start with one PostgreSQL instance and one process that consumes its connection. Carry the same addresses through a new deployment, a resize, a release with no changes and removal of the app while retaining its data. This exercises shared ownership, native operations, data safety and traffic in one deployable example.
+Extend [saved deployments](design/releases.md) beyond existing machines, PostgreSQL and published app images. Keep a serving process and its data available as the definition, capacity and runner change.
 
 Paths start at `crates/` unless they name a repository root. `deployment/` means `crates/infrastructure/deployment/`. A future package starts with its first independently useful operation. The [contracts](design/) describe behavior in detail.
 
 ## [01]-[EXECUTABLE_CHANGES]
 
-In `deployment/plan`, capture a database operation with its account, region, selected version, observed native ID, expected owner and requested size. Bind the document, state basis, release artifacts and engine version. Expose it through `deployment/requests`, `cli/` and `infrastructure/mcp`. A plan with unresolved observations can explain the missing information. Only an executable plan can authorize a change.
+Carry a build between runners. In `deployment/application` and `containers/build`, capture the source tree, build context, target platforms and dependencies. Publish each result by digest. A second runner can deploy it without the original checkout or a second build.
 
-Apply and resume that operation in `deployment/hosted` and `deployment/provisioning`. Reopen the same account and compare the relevant live properties before mutation. Recover a lost reply by request ID or immutable resource identity. Preserve a pending outcome when the supplier cannot establish what happened. Stop a stale resize before dispatch and explain which observation changed.
+Extend `deployment/plan`, `deployment/machines` and `deployment/network` to describe provisioning and traffic changes. Give each new machine, address and route a producer. Resolve the native identity and host key from the recorded result. Resume after a lost supplier reply without ordering a second machine or switching traffic early.
 
-Connect the process in `deployment/application`. Consume the database output by reference, resolve credentials during execution and select the image by digest. A database failure leaves the old process reachable. A retry skips completed effects and starts the remaining work. An app selection includes its required dependencies and identifies other users of shared resources.
+Allow a team to select one app in `deployment/requests`, `cli/` and `infrastructure/mcp`. Include its dependencies and identify other consumers of a shared service. Resizing a database preserves those consumers. Removing one app leaves its peers and data available.
 
 Generalize from those operations. Move shared scheduling, typed outputs, event reporting and dependency selection to `infrastructure/provisioning`. Use it for local apply, deployment, promotion, previews, rollback, moves and removal. Preserve capability-specific observation and recovery. A provider SDK stays in its capability package. Each effect reports its reason, interruption, costs, data impact and result.
 
@@ -68,7 +66,7 @@ Scheduled and durable work. In `messaging/jobs` and `deployment/worker`, share o
 
 New suppliers need a selectable account, capabilities, observed native state and a recoverable change path. Record which guarantees differ before moving data. The [provider](design/providers.md) and [movement](design/backup-and-movement.md) contracts apply to each implementation.
 
-Compute. In `cloud/compute`, resolve regional billing meters for Google shared-core, C2, M1, M2 and custom N1, including memory and bundled disks. Keep unsupported shapes unpriced. Expose prepaid terms, renewal and cancellation. Add OVHcloud, Scaleway, Vultr and Linode with disks and networking.
+Compute. In `cloud/compute`, price bundled local disks where a supplier reports billable capacity and units. Keep unsupported shapes unpriced. Expose prepaid terms, renewal and cancellation. Add OVHcloud, Scaleway, Vultr and Linode with disks and networking.
 
 Native clients. In `cloud/accounts` and the owning capability, use maintained SDKs and generate missing clients from published specifications. Keep pagination, asynchronous operations and error classification with the provider. Route account selection independently for each service.
 

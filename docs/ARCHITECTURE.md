@@ -25,7 +25,7 @@ For a request such as `api.db`, the declaration identifies a database. An instan
 
 [deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns. [rollback](../crates/infrastructure/deployment/rollback.rs) restores a release. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
 
-Ordinary deployment plans again at apply time. Only rollback and removal support applying a saved plan. Local sessions, named deployment and retirement still have distinct execution paths.
+Direct `apply` plans from current inputs. A [saved deployment](../crates/infrastructure/deployment/plan/saved.rs) binds a named environment to the reviewed definition, engine, state, schema files, image digests, placement and live resource identities. The executor observes the targets again and claims the observed state before acting. The journal distinguishes an interrupted execution from an unrelated change. [Releases](design/releases.md) describes the current limits.
 
 ## [03]-[INTERRUPTION_AND_OWNERSHIP]
 
@@ -63,7 +63,7 @@ Application-facing libraries consume plain inputs. The packages that interpret t
 
 ## [05]-[PLANNED_EXECUTION]
 
-Saving a deployment operation will let another process apply a reviewed change. Its address, action, dependencies, typed inputs, live prerequisites, data effects, cost and artifact identities survive serialization. Inputs produced by earlier operations refer to the producer and its output. Values needed only during execution are resolved then. A stale prerequisite stops the affected work and its dependents.
+Extend the saved deployment format to describe each operation by address, action, dependencies, typed inputs, live prerequisites, data effects, cost and artifact identities. Inputs produced by earlier operations refer to the producer and its output. Values needed only during execution are resolved then. A stale prerequisite stops the affected work and its dependents.
 
 Keep scheduling and recovery in deployment until the common protocol works across a provider request and a host change. Extract the reusable operation model into `infrastructure/provisioning` when it can run with ordinary inputs. An address claim must cover every affected shared object, including a shared database server. Different apps can proceed independently only when their claims and dependencies permit it.
 

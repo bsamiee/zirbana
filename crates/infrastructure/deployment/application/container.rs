@@ -62,7 +62,8 @@ pub(super) struct ProcessContainer {
     pub(super) spec: Box<ContainerSpec>,
     pub(super) once: bool,
     pub(super) port: Option<NonZero<u16>>,
-    pub(super) instrumented: Option<Uuid>,
+    pub(super) revision: Option<Uuid>,
+    pub(super) instrumented: bool,
 }
 
 impl ProcessContainer {
@@ -124,7 +125,8 @@ impl ProcessContainer {
             instrumentation.variables(&app.source)
         });
         let telemetry = telemetry.into_iter().filter(|(variable, _)| !variables.iter().any(|pair| pair.split_once('=').is_some_and(|(key, _)| key == *variable)));
-        let instrumented = release.filter(|_| telemetry.clone().any(|(key, _)| key == RESOURCE_ATTRIBUTES)).map(|(runtime, ..)| runtime.release.id);
+        let revision = release.map(|(runtime, ..)| runtime.release.id);
+        let instrumented = telemetry.clone().any(|(key, _)| key == RESOURCE_ATTRIBUTES);
         let base = ContainerCreateBody {
             entrypoint: entry,
             labels: Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Application), address.clone()), (NAMESPACE.key(Label::Manager), "application".to_owned())])),
@@ -140,7 +142,7 @@ impl ProcessContainer {
         spec.body.networking_config.iter_mut().for_each(|config| config.endpoints_config = Some(HashMap::from([(bridge.clone(), endpoint.clone())])));
         let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), .. }).collect();
         let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, ..spec });
-        Ok(Self { reference, replica, volumes, spec, once, port, instrumented })
+        Ok(Self { reference, replica, volumes, spec, once, port, revision, instrumented })
     }
 }
 
@@ -164,13 +166,14 @@ fn storage(application: &str, container: &str, target: &str) -> Result<(VolumeCr
     Ok((VolumeCreateRequest { name: Some(name), labels: Some(labels), ..VolumeCreateRequest::default() }, mount))
 }
 
-pub(super) fn attributed(spec: &ContainerSpec, revision: Uuid) -> ContainerSpec {
+pub(super) fn attributed(spec: &ContainerSpec, revision: Uuid, instrumented: bool) -> ContainerSpec {
     let mut launch = spec.clone();
-    if let Some(attributes) = launch.body.env.iter_mut().flatten().find(|entry| entry.split_once('=').is_some_and(|(key, _)| key == RESOURCE_ATTRIBUTES))
+    launch.body.labels.get_or_insert_default().insert(NAMESPACE.key(WorkloadLabel::Release), revision.to_string());
+    if instrumented
+        && let Some(attributes) = launch.body.env.iter_mut().flatten().find(|entry| entry.split_once('=').is_some_and(|(key, _)| key == RESOURCE_ATTRIBUTES))
         && let Some((key, value)) = attributes.split_once('=')
     {
         *attributes = format!("{key}={}", release_attributes(value, revision));
-        launch.body.labels.get_or_insert_default().insert(NAMESPACE.key(WorkloadLabel::Release), revision.to_string());
     }
     launch
 }

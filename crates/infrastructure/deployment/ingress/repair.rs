@@ -5,7 +5,7 @@ use zirbana_state::environment::Claim;
 use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use super::gateway::{Gateway, observed, retained_proxy};
-use super::publication::{Publication, finish};
+use super::publication::{Drain, Publication, finish};
 use crate::DeploymentError;
 use crate::record::Deployed;
 
@@ -34,16 +34,17 @@ pub(crate) async fn repair(project: &Project, docker: &Docker, claim: &mut Claim
         if running && !held.release.routes()?.are_loaded(&observed(docker, &held.proxy).await?) {
             return Ok(false);
         }
-        let connected = held.connected(docker).await?;
         let expired = held.drain_remaining(claim.state().journal().require(operation)?.at()).is_zero();
-        if !connected.is_empty() && !expired {
-            return Ok(false);
-        }
+        let completion = match expired {
+            true => Drain::Deadline,
+            false if held.connected(docker).await?.is_empty() => Drain::Disconnected,
+            false => return Ok(false),
+        };
         if retained_proxy(docker, project).await?.as_deref() == Some(&held.proxy) {
             claim.require_current().await?;
             docker.complete_handover(project, &gateway.name).await?;
         }
-        finish(claim, operation, connected).await?;
+        finish(claim, operation, completion).await?;
         return Ok(true);
     }
     if operation.action != OperationAction::Publish {

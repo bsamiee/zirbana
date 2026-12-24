@@ -11,6 +11,7 @@ use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use semver::Version;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
+use serde_with::base64::Base64;
 use serde_with::{SerializeAs, serde_as};
 use uuid::Uuid;
 use zirbana::decoding::read;
@@ -48,10 +49,22 @@ pub struct Holder {
     pub started: Timestamp,
 }
 
+#[serde_as]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(transparent)]
 #[display("{}", hex::encode(_0))]
-pub struct StateBasis([u8; 32]);
+pub struct StateBasis(#[serde_as(as = "Base64")] [u8; 32]);
+
+fn canonical(value: &impl Serialize) -> Result<SecretSlice<u8>, StateFailure> {
+    let mut contents = serde_json::to_value(value).map_err(io::Error::from)?;
+    contents.sort_all_objects();
+    Ok(serde_json::to_vec(&contents).map_err(io::Error::from)?.into())
+}
+
+pub fn digest(value: &impl Serialize) -> Result<Digest, StateFailure> {
+    let bytes = Hash::hash(canonical(value)?.expose_secret());
+    Ok(hex::encode(bytes).parse::<Sha256Digest>().map_err(io::Error::other)?.into())
+}
 
 #[derive(Debug)]
 pub struct Exposed;
@@ -74,6 +87,8 @@ pub struct Snapshot<Contents> {
     journal: Journal,
     #[serde(skip_serializing_if = "Option::is_none")]
     generation: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution: Option<Digest>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     history: Vec<Revision>,
     #[serde_as(serialize_as = "Option<Exposed>")]
@@ -87,15 +102,12 @@ impl<Contents: Serialize> Snapshot<Contents> {
 
     pub const fn journal_mut(&mut self) -> &mut Journal { &mut self.journal }
 
-    pub fn basis(&self) -> Result<StateBasis, StateFailure> {
-        let mut contents = serde_json::to_value(self).map_err(io::Error::from)?;
-        contents.sort_all_objects();
-        Ok(StateBasis(Hash::hash(encode(&contents)?.expose_secret())))
-    }
+    pub fn basis(&self) -> Result<StateBasis, StateFailure> { Ok(StateBasis(Hash::hash(canonical(self)?.expose_secret()))) }
 
-    pub fn release_fingerprint(&mut self, public: &impl Serialize, secret_context: &impl Serialize) -> Result<String, StateFailure> {
-        self.signed(&serde_json::to_vec(&(public, secret_context)).map_err(io::Error::from)?.into())
-    }
+    #[must_use]
+    pub const fn execution(&self) -> Option<&Digest> { self.execution.as_ref() }
+
+    pub fn release_fingerprint(&mut self, public: &impl Serialize, secret_context: &impl Serialize) -> Result<String, StateFailure> { self.signed(&canonical(&(public, secret_context))?) }
 
     pub fn release_guard(&mut self, inputs: &SecretSlice<u8>) -> Result<Digest, StateFailure> { Ok(self.signed(inputs)?.parse::<Sha256Digest>().map_err(io::Error::other)?.into()) }
 
@@ -253,7 +265,7 @@ impl ClaimStore {
         }
         .await;
         match opened {
-            Ok(state) => Ok(Claim { held, state, writing: None }),
+            Ok(state) => Ok(Claim { held, state, writing: None, execution: None }),
             Err(source) => released(Err(source), held.release().await, StateFailure::beside),
         }
     }
@@ -267,6 +279,7 @@ pub struct Claim<'store, Contents> {
     held: Held<'store>,
     state: Snapshot<Contents>,
     writing: Option<StateBasis>,
+    execution: Option<Digest>,
 }
 
 #[derive(Debug)]
@@ -312,6 +325,8 @@ impl Held<'_> {
 impl<Contents: Clone + DeserializeOwned + Default + Serialize> Claim<'_, Contents> {
     #[must_use]
     pub const fn state(&self) -> &Snapshot<Contents> { &self.state }
+
+    pub fn execute(&mut self, plan: Digest) { self.execution = Some(plan); }
 
     pub async fn reconcile(&mut self) -> Result<StateBasis, StateFailure> {
         let expected = self.state.basis()?;
@@ -360,6 +375,7 @@ impl<Contents: Clone + DeserializeOwned + Default + Serialize> Claim<'_, Content
         };
         draft.history = self.state.history.iter().copied().chain(archives.into_iter().flatten()).collect();
         draft.generation = Some(Uuid::new_v4());
+        draft.execution.clone_from(&self.execution);
         let bytes = encode(&draft)?;
         let state: Snapshot<Contents> = read(bytes.expose_secret()).map_err(io::Error::other)?;
         self.writing = Some(state.basis()?);

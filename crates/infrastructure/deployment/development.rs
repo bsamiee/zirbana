@@ -16,6 +16,7 @@ use zirbana::project::Document;
 use zirbana_configuration::GeneratedFile;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
+use zirbana_placement::resources::Resources;
 use zirbana_placement::services::Instance;
 
 use crate::application::process::Launch;
@@ -26,7 +27,7 @@ use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::checkout;
-use crate::plan::{Mode, local_daemons, local_resources};
+use crate::plan::{Mode, local_daemons, local_workloads};
 use crate::record::Record;
 use crate::rollout::applied_services;
 use crate::services::Services;
@@ -65,14 +66,9 @@ impl fmt::Debug for Session {
 
 impl Session {
     pub async fn start(document: &Document, host: &Host, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
-        let resources = local_resources(document)?;
+        let resources = local_workloads(document, host, bound).await?;
         let located = locate(&document.apps, host).await?;
-        let files = place(&located, host).await?;
-        let project = checkout(&document.backend, &host.root);
-        let (install, daemons) = local_daemons(document, host, &resources, bound, Mode::Apply).await?;
-        install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;
-        let session = Box::pin(started(document, host, &resources.containers, &resources.instances, Some((&daemons, &located)), bound)).await?;
-        Ok(Self { files, ..session })
+        Box::pin(started(document, host, &resources.containers, &resources.instances, Some((&resources, &located)), bound)).await
     }
 
     pub async fn wait(&mut self) -> Result<(), DeploymentError> {
@@ -120,12 +116,22 @@ pub(crate) async fn started(
     host: &Host,
     containers: &[Container<Supervision<Start, Restart, NonZero<u16>>>],
     instances: &[Instance],
-    served: Option<(&zirbana_service_manager::plan::Plan, &[(&App, GeneratedFile)])>,
+    served: Option<(&Resources, &[(&App, GeneratedFile)])>,
     bound: NonZero<usize>,
 ) -> Result<Session, DeploymentError> {
     let project = checkout(&document.backend, &host.root);
     let mut work = routes(instances, &document.backend)?;
     let services = Services::resolve(&host.root, &project, instances, &document.local.postgres, bound).await?;
+    let _holding = host.register(&project).await?;
+    let (files, daemons) = match served {
+        Some((resources, located)) => {
+            let (install, daemons) = Box::pin(local_daemons(document, host, resources, bound, Mode::Apply)).await?;
+            let files = place(located, host).await?;
+            Box::pin(install_local(host, install, &resources.daemons, &service_prefix(&project))).await?;
+            (files, Some(daemons))
+        }
+        None => (Vec::new(), None),
+    };
     let applications = served.filter(|_| !document.apps.is_empty()).map(|(_, located)| (document, located));
     let needs = applications.is_some() || !containers.is_empty() || !instances.is_empty();
     let home = EngineHome::User(&host.home);
@@ -134,7 +140,6 @@ pub(crate) async fn started(
     drop(guarding);
     let supervisor = manager(Machine::Local, &host.home);
     supervisor.apply(&guest::agent(host, document.local.docker.start).await?, bound).await?;
-    let _holding = host.register(&project).await?;
     let runtime = OptionFuture::from(needs.then(async || {
         let (docker, daemon) = guest::docker(home).await?.ok_or_else(|| guest::stopped(home))?;
         #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
@@ -158,7 +163,7 @@ pub(crate) async fn started(
         })
         .filter_ok(|(_, ports)| !ports.is_empty())
         .collect::<Result<_, zirbana_placement::PlanError>>()?;
-    OptionFuture::from(served.map(|(daemons, _)| supervisor.apply(daemons, bound))).await.transpose()?;
+    OptionFuture::from(daemons.as_ref().map(|daemons| supervisor.apply(daemons, bound))).await.transpose()?;
     if let Some((docker, ..)) = &runtime {
         work.retain(docker, &record, bound).await?;
     }
@@ -173,5 +178,5 @@ pub(crate) async fn started(
         Err(error) => return work.finish(Err(error)).await,
     };
     drop(runtime);
-    Ok(Session { work, lease: session, files: Vec::new(), apps, ports, record })
+    Ok(Session { work, lease: session, files, apps, ports, record })
 }
