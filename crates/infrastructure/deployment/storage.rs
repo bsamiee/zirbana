@@ -20,15 +20,15 @@ use zirbana_compute::addresses::{self, Address};
 use zirbana_compute::disks::{self, Disk, Placement, Snapshot};
 use zirbana_compute::images::Image;
 use zirbana_compute::machines::{self, PowerState};
-use zirbana_state::environment::{self, Claim};
-use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use crate::DeploymentError;
 use crate::accounts::compute::{ComputeAccount, placement};
 use crate::accounts::{Accounts, AssetDetails};
+use crate::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::provisioning::{Provisioning, Steps, allocation, refused, submission};
-use crate::record::Deployed;
 use crate::remote::server::located;
+use crate::state::{self, Claim};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,7 +67,7 @@ struct AssetWork<'definition> {
 }
 
 impl<'definition> AssetWork<'definition> {
-    async fn open(asset: Asset<'definition>, environment: &'definition Environment, accounts: &Accounts, state: &environment::Snapshot<Deployed>) -> Result<Self, DeploymentError> {
+    async fn open(asset: Asset<'definition>, environment: &'definition Environment, accounts: &Accounts, state: &state::Snapshot) -> Result<Self, DeploymentError> {
         let refuse = |reason: &str| refused(&asset.into(), reason);
         let declared = |address: reference::Address| environment.assets().find(|held| held.address() == address).ok_or_else(|| refuse("its declared source asset is missing"));
         let host = |stated: Asset<'definition>| {
@@ -213,16 +213,16 @@ impl<'definition> AssetWork<'definition> {
 
     // --- [CHANGES]
 
-    async fn ensure(&self, run: &mut Provisioning<'_, '_>) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
+    async fn ensure(&self, run: &Provisioning<'_>) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
         let marks = self.marks()?;
         let ready = |found: Option<&Observation<AssetDetails>>, owner: Uuid| found.is_some_and(|found| found.ready && (found.is_owned_by(owner) || !marks && found.owner.is_none()));
         let steps = self.steps(self.acquisition(), ready, async |found: Option<&Observation<AssetDetails>>, owner: Uuid| self.create(found, owner).await)?;
         run.ensure((&self.target(), self.acquisition(), false), steps).await
     }
 
-    async fn grow(&self, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
+    async fn grow(&self, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
         let target = self.target();
-        let owner = allocation(run.state(), &target)?.map(|held| held.owner);
+        let owner = allocation(&run.state(), &target)?.map(|held| held.owner);
         let send = async |found: Option<&Observation<AssetDetails>>, request: Uuid| match (self.size(), found) {
             (Some(bytes), Some(found)) => Ok(self.provider.storage::<Disk>()?.change(&Recorded { identity: found.identity.clone(), owner }, &disks::Change::Grow(bytes), request).await?),
             _ => Err(self.refuse("the disk to grow was not found")),
@@ -238,13 +238,13 @@ impl<'definition> AssetWork<'definition> {
         found.ready && self.size().is_none_or(|size| held.is_some_and(|held| held >= size.get()))
     }
 
-    async fn attach(&self, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
+    async fn attach(&self, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
         let target = self.target();
         let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the attachment target has no verified provider allocation"))?;
-        let owner = allocation(run.state(), &target)?.map(|held| held.owner);
+        let owner = allocation(&run.state(), &target)?.map(|held| held.owner);
         let slot = interface(self.asset);
         let action = self.attaches()?;
-        let from = self.writer(run.state());
+        let from = self.writer(&run.state());
         let send = async |found: Option<&Observation<AssetDetails>>, request: Uuid| {
             let found = found.ok_or_else(|| self.refuse("the requested attachment has no observed asset"))?;
             let held = Recorded { identity: found.identity.clone(), owner };
@@ -279,9 +279,10 @@ impl<'definition> AssetWork<'definition> {
             }
     }
 
-    async fn move_from(&self, found: Observation<AssetDetails>, run: &mut Provisioning<'_, '_>) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
+    async fn move_from(&self, found: Observation<AssetDetails>, run: &Provisioning<'_>) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
         let target = self.target();
-        let journal = run.state().journal();
+        let state = run.state();
+        let journal = state.journal();
         let declared = self.asset.attachment().and_then(|_| self.target_machine().origin.id());
         let wanted = self.holder.as_ref().map(|holder| holder.identity.id.as_str()).or(declared);
         let writer = match found.observed.attachments() {
@@ -291,7 +292,7 @@ impl<'definition> AssetWork<'definition> {
             [writer] => writer.clone(),
             _ => return Err(self.refuse("the resource has multiple provider attachments")),
         };
-        let Some((location, holder)) = self.writer(run.state()) else {
+        let Some((location, holder)) = self.writer(&run.state()) else {
             let unowned = self.asset.attachment().is_some().then(|| self.refuse("the resource is attached to a different machine whose attachment was never recorded"));
             return unowned.map_or(Ok(Some(found)), Err);
         };
@@ -304,17 +305,17 @@ impl<'definition> AssetWork<'definition> {
         self.detach(run, Some((location, holder, writer.interface))).await
     }
 
-    fn writer(&self, state: &environment::Snapshot<Deployed>) -> Option<(&'definition Machine, Recorded)> {
+    fn writer(&self, state: &state::Snapshot) -> Option<(&'definition Machine, Recorded)> {
         let applied =
-            |id: &OperationId, entry: &zirbana_state::journal::Operation| matches!(id.action, OperationAction::Attach | OperationAction::Assign) && entry.outcome() == Some(&OperationOutcome::Applied);
+            |id: &OperationId, entry: &crate::journal::Operation| matches!(id.action, OperationAction::Attach | OperationAction::Assign) && entry.outcome() == Some(&OperationOutcome::Applied);
         let previous = state.journal().latest_where(&self.target(), applied)?.1.machine()?;
         let location = self.environment.machines.iter().find(|machine| machine.id == *previous).unwrap_or(self.scope);
         Some((location, recorded_machine(previous, state)?))
     }
 
-    async fn detach(&self, run: &mut Provisioning<'_, '_>, writer: Option<(&Machine, Recorded, Option<String>)>) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
+    async fn detach(&self, run: &Provisioning<'_>, writer: Option<(&Machine, Recorded, Option<String>)>) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
         let target = self.target();
-        let owner = allocation(run.state(), &target)?.map(|held| held.owner);
+        let owner = allocation(&run.state(), &target)?.map(|held| held.owner);
         let send = async |found: Option<&Observation<AssetDetails>>, request: Uuid| {
             let (found, (location, holder, interface)) = found.zip(writer.as_ref()).ok_or_else(|| self.refuse("its attachment changed during the request"))?;
             let held = Recorded { identity: found.identity.clone(), owner };
@@ -348,7 +349,7 @@ impl<'definition> AssetWork<'definition> {
         (observed.observed.power == PowerState::Stopped).then_some(observed).ok_or_else(|| self.refuse(reason))
     }
 
-    async fn look(&self, state: &environment::Snapshot<Deployed>) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
+    async fn look(&self, state: &state::Snapshot) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
         let held = allocation(state, &self.target())?;
         let found = self.read(held.as_ref().map(crate::provisioning::Allocation::lookup)).await?;
         held.map_or(Ok(()), |held| held.check(&self.target(), found.as_ref()))?;
@@ -358,7 +359,7 @@ impl<'definition> AssetWork<'definition> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn recorded_machine(machine: &Id<{ Kind::Machine }>, state: &environment::Snapshot<Deployed>) -> Option<Recorded> {
+fn recorded_machine(machine: &Id<{ Kind::Machine }>, state: &state::Snapshot) -> Option<Recorded> {
     let held = state.contents.servers.get(machine.name())?;
     let owner = match &held.operation {
         Some(id) => {
@@ -373,7 +374,7 @@ fn recorded_machine(machine: &Id<{ Kind::Machine }>, state: &environment::Snapsh
 pub(crate) async fn observe(
     environment: &Environment,
     accounts: &Accounts,
-    state: &environment::Snapshot<Deployed>,
+    state: &state::Snapshot,
     bound: NonZero<usize>,
 ) -> Vec<(reference::Address, Result<Option<Observation<AssetDetails>>, DeploymentError>)> {
     let assets = stream::iter(environment.assets());
@@ -385,12 +386,12 @@ pub(crate) async fn prepare(
     accounts: &Accounts,
     planned: &[(reference::Address, Option<Observation<AssetDetails>>)],
     revision: Revision,
-    claim: &mut Claim<'_, Deployed>,
+    claim: &Claim,
     (bound, deadline): (NonZero<usize>, Instant),
 ) -> Result<(), DeploymentError> {
-    let mut observed = observe(environment, accounts, claim.state(), bound).await.into_iter().collect::<BTreeMap<_, _>>();
+    let mut observed = observe(environment, accounts, &claim.state(), bound).await.into_iter().collect::<BTreeMap<_, _>>();
     let planned = planned.iter().map(|(key, observation)| (key, observation)).collect::<BTreeMap<_, _>>();
-    let mut run = Provisioning { claim, revision, deadline: Some(deadline) };
+    let run = Provisioning { claim, revision, deadline: Some(deadline) };
     let (mut prepared, mut failures) = (BTreeSet::new(), Vec::new());
     for asset in ordered(environment)? {
         let key = asset.address();
@@ -400,14 +401,14 @@ pub(crate) async fn prepare(
         let preparing = async {
             let seen = observed.remove(&key).transpose()?;
             (seen.as_ref() == planned.get(&key).copied()).ok_or_else(|| refused(&asset.into(), "changed after planning"))?;
-            let work = AssetWork::open(asset, environment, accounts, run.state()).await?;
-            let Some(ready) = work.ensure(&mut run).await? else { return Ok(()) };
-            let Some(found) = work.move_from(ready, &mut run).await? else { return Ok(()) };
+            let work = AssetWork::open(asset, environment, accounts, &run.state()).await?;
+            let Some(ready) = work.ensure(&run).await? else { return Ok(()) };
+            let Some(found) = work.move_from(ready, &run).await? else { return Ok(()) };
             if work.size().is_some() && matches!(found.observed, AssetDetails::Disk(Disk { bytes: None, .. })) {
                 return Err(work.refuse("the provider did not report the recorded disk's capacity"));
             }
             if !work.is_grown(&found) || run.state().journal().unsettled_for(&work.target(), OperationAction::Grow).is_some() {
-                work.grow(&mut run).await?;
+                work.grow(&run).await?;
             }
             Ok(())
         };
@@ -438,40 +439,36 @@ pub(crate) async fn reconcile_machine(
     machine: &Machine,
     instance: &Observation<machines::Machine>,
     accounts: &Accounts,
-    claim: &mut Claim<'_, Deployed>,
+    claim: &Claim,
     (revision, deadline): (Revision, Instant),
 ) -> Result<bool, DeploymentError> {
-    let mut run = Provisioning { claim, revision, deadline: Some(deadline) };
+    let run = Provisioning { claim, revision, deadline: Some(deadline) };
     let mut assigned = false;
     for asset in environment.assets().filter(|asset| asset.attachment() == Some(&machine.id)) {
-        let work = AssetWork::open(asset, environment, accounts, run.state()).await?;
+        let work = AssetWork::open(asset, environment, accounts, &run.state()).await?;
         accepts(work.location(), &machine.capacity, asset, None).ok_or_else(|| work.refuse("the asset and its attachment target have incompatible provider locations"))?;
-        let found = work.look(run.state()).await?.ok_or_else(|| work.refuse("the requested attachment has no observed asset"))?;
+        let found = work.look(&run.state()).await?.ok_or_else(|| work.refuse("the requested attachment has no observed asset"))?;
         let holder = work.holder.as_ref().filter(|holder| work.is_same(&holder.identity.immutable, &instance.identity.immutable));
         let holder = holder.ok_or_else(|| work.refuse("the attachment target has no verified provider allocation"))?;
         let (target, action, needed) = (work.target(), work.attaches()?, !work.is_attached(&found, &holder.identity.id));
-        let journal = run.state().journal();
+        let state = run.state();
+        let journal = state.journal();
         let attached = journal.latest_where(&target, |id, entry| id.action == action && entry.outcome() == Some(&OperationOutcome::Applied) && entry.machine() == Some(&machine.id)).is_some();
         if needed || !attached || journal.unsettled_for(&target, action).is_some() {
-            work.attach(&mut run).await?;
+            work.attach(&run).await?;
             assigned |= needed && action == OperationAction::Assign;
         }
     }
     Ok(assigned)
 }
 
-pub(crate) async fn find(
-    environment: &Environment,
-    accounts: &Accounts,
-    state: &environment::Snapshot<Deployed>,
-    target: &OperationTarget,
-) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
+pub(crate) async fn find(environment: &Environment, accounts: &Accounts, state: &state::Snapshot, target: &OperationTarget) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
     AssetWork::open(declared(environment, target)?, environment, accounts, state).await?.look(state).await
 }
 
-pub(crate) async fn remove(environment: &Environment, accounts: &Accounts, target: &OperationTarget, run: &mut Provisioning<'_, '_>) -> Result<OperationId, DeploymentError> {
-    let work = AssetWork::open(declared(environment, target)?, environment, accounts, run.state()).await?;
-    let owner = allocation(run.state(), target)?.map(|held| held.owner);
+pub(crate) async fn remove(environment: &Environment, accounts: &Accounts, target: &OperationTarget, run: &Provisioning<'_>) -> Result<OperationId, DeploymentError> {
+    let work = AssetWork::open(declared(environment, target)?, environment, accounts, &run.state()).await?;
+    let owner = allocation(&run.state(), target)?.map(|held| held.owner);
     let send = async |found: Option<&Observation<AssetDetails>>, request: Uuid| match found.zip(owner) {
         Some((found, owner)) => work.delete(found, owner, request).await,
         None => Ok(submission(None, None)),
@@ -480,15 +477,15 @@ pub(crate) async fn remove(environment: &Environment, accounts: &Accounts, targe
     run.retire(target, Steps { machine: None, ..steps }).await
 }
 
-pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &Claim, id: &OperationId) -> Result<bool, DeploymentError> {
     let Ok(asset) = declared(environment, &id.target) else { return Ok(false) };
-    let work = AssetWork::open(asset, environment, accounts, claim.state()).await?;
-    let mut run = Provisioning { claim, revision: id.revision, deadline: None };
+    let work = AssetWork::open(asset, environment, accounts, &claim.state()).await?;
+    let run = Provisioning { claim, revision: id.revision, deadline: None };
     match id.action {
-        OperationAction::Grow => work.grow(&mut run).await,
-        OperationAction::Attach | OperationAction::Assign => work.attach(&mut run).await,
-        OperationAction::Detach => Ok(work.detach(&mut run, None).await?.is_some()),
-        action if action == work.acquisition() => Ok(work.ensure(&mut run).await?.is_some()),
+        OperationAction::Grow => work.grow(&run).await,
+        OperationAction::Attach | OperationAction::Assign => work.attach(&run).await,
+        OperationAction::Detach => Ok(work.detach(&run, None).await?.is_some()),
+        action if action == work.acquisition() => Ok(work.ensure(&run).await?.is_some()),
         _ => Ok(false),
     }
 }

@@ -14,13 +14,13 @@ use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::postgres::PORT;
 use zirbana_postgres::tools::{ToolSession, Tools};
-use zirbana_state::journal::DatabaseIdentity;
 
 use super::configuration::{ARGUMENT, CONFIG, access};
 use super::definition::{DISPOSABLE_SETTINGS, INITDB_ARGS, PASSWORD, USER, VOLUME};
 use super::{SERVER_SETTINGS, upload};
 use crate::DriverError;
 use crate::containers::{read_file, write_file};
+use crate::journal::DatabaseIdentity;
 use crate::ownership::NAMESPACE;
 use crate::services::ServiceTarget;
 

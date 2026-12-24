@@ -1,103 +1,138 @@
+use core::fmt;
 use core::str::FromStr;
-use core::{fmt, slice};
-use std::io::{self, Read};
-use std::sync::Arc;
+use std::io::{Read, Write};
 
-use age::{DecryptError, Decryptor, pq, x25519};
-use nonempty_collections::NEVec;
+use age::{Decryptor, Encryptor, Identity, IdentityFile, Recipient, pq};
+use bytes::Bytes;
+use chacha20poly1305::aead::{Aead, Generate, Payload};
+use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
+use object_store::path::Path;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
+use serde::{Deserialize, Serialize};
+use serde_with::base64::Base64;
+use serde_with::{DeserializeFromStr, SerializeDisplay, serde_as};
 
 use crate::errors::StateFailure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-enum Identity {
-    Hybrid(Box<pq::Identity>),
-    Classic(x25519::Identity),
+#[derive(derive_more::Debug)]
+pub struct StateKey {
+    #[debug(skip)]
+    identities: Vec<Box<dyn Identity + Send + Sync>>,
+    readers: Readers,
 }
 
-#[derive(Clone)]
-pub struct StateKey(NEVec<Identity>);
+impl StateKey {
+    #[must_use]
+    pub fn generate() -> SecretString { pq::Identity::generate().to_string() }
 
-impl fmt::Debug for StateKey {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct(stringify!(StateKey)).finish_non_exhaustive() }
-}
+    #[must_use]
+    pub const fn readers(&self) -> &Readers { &self.readers }
 
-impl From<pq::Identity> for StateKey {
-    fn from(identity: pq::Identity) -> Self { Self(NEVec::new(Identity::Hybrid(Box::new(identity)))) }
-}
-
-impl From<x25519::Identity> for StateKey {
-    fn from(identity: x25519::Identity) -> Self { Self(NEVec::new(Identity::Classic(identity))) }
+    pub fn open(&self, sealed: &[u8]) -> Result<SecretSlice<u8>, StateFailure> {
+        let mut bytes = Vec::new();
+        let mut contents = Decryptor::new_buffered(sealed).and_then(|sealed| sealed.decrypt(self.identities.iter().map(|identity| identity.as_ref() as &dyn Identity))).map_err(StateFailure::key)?;
+        contents.read_to_end(&mut bytes).map_err(StateFailure::key)?;
+        Ok(bytes.into())
+    }
 }
 
 impl FromStr for StateKey {
     type Err = StateFailure;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let identities = (1..)
-            .zip(text.lines().map(str::trim))
-            .filter(|(_, key)| !key.is_empty() && !key.starts_with('#'))
-            .map(|(line, key)| {
-                key.parse()
-                    .map(Box::new)
-                    .map(Identity::Hybrid)
-                    .or_else(|_| key.parse().map(Identity::Classic))
-                    .map_err(|_| StateFailure::Key { reason: format!("contains an invalid age identity on line {line}") })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        NEVec::try_from_vec(identities).map(Self).ok_or_else(|| StateFailure::Key { reason: "contains no age identity".to_owned() })
+        let trimmed = text.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+        let file = IdentityFile::from_buffer(trimmed.as_bytes()).map_err(StateFailure::key)?;
+        let mut recipients = Vec::new();
+        file.write_recipients_file(&mut recipients).map_err(StateFailure::key)?;
+        let readers = str::from_utf8(&recipients).map_err(StateFailure::key)?.parse()?;
+        Ok(Self { identities: file.into_identities().map_err(StateFailure::key)?, readers })
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[derive(Debug, Clone, PartialEq, Eq, SerializeDisplay, DeserializeFromStr)]
+pub struct Readers(Vec<String>);
 
-impl StateKey {
-    #[must_use]
-    pub fn generate() -> Self { pq::Identity::generate().into() }
+impl fmt::Display for Readers {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|reader| writeln!(out, "{reader}")) }
+}
 
-    #[must_use]
-    pub fn export_primary(&self) -> SecretString {
-        match self.0.first() {
-            Identity::Hybrid(key) => key.to_string(),
-            Identity::Classic(key) => key.to_string(),
-        }
-    }
+impl FromStr for Readers {
+    type Err = StateFailure;
 
-    pub(crate) fn seal(&self, bytes: &[u8]) -> io::Result<Arc<[u8]>> {
-        match self.0.first() {
-            Identity::Hybrid(key) => age::encrypt(&key.to_public(), bytes),
-            Identity::Classic(key) => age::encrypt(&key.to_public(), bytes),
-        }
-        .map(Arc::from)
-        .map_err(io::Error::other)
-    }
-
-    pub(crate) fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, DecryptError> { read_all(self.0.as_ref(), sealed) }
-
-    pub(crate) fn reseal(&self, sealed: &[u8]) -> Result<Option<Arc<[u8]>>, DecryptError> {
-        let (primary, fallbacks) = self.0.split_first();
-        match opened(slice::from_ref(primary), sealed) {
-            Ok(mut stream) => Ok(io::copy(&mut stream, &mut io::sink()).map(|_| None)?),
-            Err(DecryptError::NoMatchingKeys) if !fallbacks.is_empty() => Ok(Some(self.seal(SecretSlice::from(read_all(fallbacks, sealed)?).expose_secret())?)),
-            Err(source) => Err(source),
-        }
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let named = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).map(str::to_owned);
+        let mut readers = Self(named.collect());
+        readers.0.sort_unstable();
+        readers.0.dedup();
+        readers.encryptor().map(|_| readers)
     }
 }
 
-fn read_all(identities: &[Identity], sealed: &[u8]) -> Result<Vec<u8>, DecryptError> {
-    let mut bytes = Vec::new();
-    opened(identities, sealed)?.read_to_end(&mut bytes)?;
-    Ok(bytes)
+impl Readers {
+    pub fn seal(&self, contents: &[u8]) -> Result<Vec<u8>, StateFailure> {
+        let written = self.encryptor()?.wrap_output(Vec::new()).and_then(|mut output| {
+            output.write_all(contents)?;
+            output.finish()
+        });
+        written.map_err(StateFailure::key)
+    }
+
+    fn encryptor(&self) -> Result<Encryptor, StateFailure> {
+        let parse = |(line, reader): (usize, &String)| reader.parse::<pq::Recipient>().map_err(|_| StateFailure::key(format_args!("names no post-quantum age recipient on line {line}")));
+        let readers = (1..).zip(&self.0).map(parse).collect::<Result<Vec<_>, _>>()?;
+        Encryptor::with_recipients(readers.iter().map(|reader| -> &dyn Recipient { reader })).map_err(StateFailure::key)
+    }
 }
 
-fn opened(identities: &[Identity], sealed: &[u8]) -> Result<impl Read, DecryptError> {
-    let keys = identities.iter().map(|identity| -> &dyn age::Identity {
-        match identity {
-            Identity::Hybrid(key) => key.as_ref(),
-            Identity::Classic(key) => key,
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Vault {
+    pub(crate) readers: Readers,
+    #[serde_as(as = "Base64")]
+    key: Vec<u8>,
+}
+
+#[derive(derive_more::Debug)]
+#[debug("Seal")]
+pub(crate) struct Seal(Option<XChaCha20Poly1305>);
+
+impl Vault {
+    pub(crate) fn create(readers: Option<Readers>) -> Result<(Option<Self>, Seal), StateFailure> {
+        let Some(readers) = readers else { return Ok((None, Seal(None))) };
+        let key = Key::generate();
+        let sealed = readers.seal(&key)?;
+        Ok((Some(Self { readers, key: sealed }), Seal(Some(XChaCha20Poly1305::new(&key)))))
+    }
+}
+
+impl Seal {
+    pub(crate) fn of(vault: Option<&Vault>, key: Option<&StateKey>) -> Result<Self, StateFailure> {
+        let open = |sealed: &Vault| {
+            let held = key.ok_or_else(|| StateFailure::key("is required to read this environment"))?.open(&sealed.key)?;
+            XChaCha20Poly1305::new_from_slice(held.expose_secret()).map_err(StateFailure::key)
+        };
+        vault.map(open).transpose().map(Self)
+    }
+
+    pub(crate) fn seal(&self, key: &Path, contents: Vec<u8>) -> Result<Bytes, StateFailure> {
+        match &self.0 {
+            None => Ok(contents.into()),
+            Some(cipher) => {
+                let nonce = XNonce::generate();
+                let sealed = cipher.encrypt(&nonce, Payload { msg: &contents, aad: key.as_ref().as_bytes() }).map_err(StateFailure::key)?;
+                Ok([nonce.as_slice(), &sealed].concat().into())
+            }
         }
-    });
-    Decryptor::new_buffered(sealed)?.decrypt(keys)
+    }
+
+    pub(crate) fn open(&self, key: &Path, sealed: &[u8]) -> Result<Vec<u8>, StateFailure> {
+        match (&self.0, sealed.split_first_chunk::<24>()) {
+            (None, _) => Ok(sealed.to_vec()),
+            (Some(cipher), Some((nonce, sealed))) => cipher.decrypt(nonce.into(), Payload { msg: sealed, aad: key.as_ref().as_bytes() }).map_err(StateFailure::key),
+            (Some(_), None) => Err(StateFailure::key("cannot open a truncated record")),
+        }
+    }
 }

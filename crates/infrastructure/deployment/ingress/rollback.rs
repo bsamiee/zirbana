@@ -6,18 +6,18 @@ use validated::Validated;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Docker, Project};
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use super::gateway::{Gateway, retained_proxy, serving};
 use super::publication::{Publication, Release, backend_locations};
 use super::{observation_deadline, refused};
 use crate::DeploymentError;
-use crate::record::Deployed;
+use crate::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
+use crate::state::{Claim, Snapshot};
 
 // --- [HISTORY] -------------------------------------------------------------------------
 
-fn release(state: &Snapshot<Deployed>, revision: Revision) -> Result<Option<(&Id<{ Kind::Machine }>, Publication)>, DeploymentError> {
+fn release(state: &Snapshot, revision: Revision) -> Result<Option<(&Id<{ Kind::Machine }>, Publication)>, DeploymentError> {
     state
         .journal()
         .for_revision(revision)
@@ -29,7 +29,7 @@ fn release(state: &Snapshot<Deployed>, revision: Revision) -> Result<Option<(&Id
         .transpose()
 }
 
-fn history(state: &Snapshot<Deployed>, current: Revision, prior: Revision) -> Result<Option<(&Id<{ Kind::Machine }>, Publication, Publication)>, DeploymentError> {
+fn history(state: &Snapshot, current: Revision, prior: Revision) -> Result<Option<(&Id<{ Kind::Machine }>, Publication, Publication)>, DeploymentError> {
     match (release(state, current)?, release(state, prior)?) {
         (Some((owner, current)), Some((previous, prior))) if owner == previous => Ok(Some((owner, current, prior))),
         (None, None) => Ok(None),
@@ -37,14 +37,14 @@ fn history(state: &Snapshot<Deployed>, current: Revision, prior: Revision) -> Re
     }
 }
 
-pub(crate) fn rollback_machines(state: &Snapshot<Deployed>, current: Revision, prior: Revision) -> Result<BTreeSet<Name>, DeploymentError> {
+pub(crate) fn rollback_machines(state: &Snapshot, current: Revision, prior: Revision) -> Result<BTreeSet<Name>, DeploymentError> {
     Ok(history(state, current, prior)?
         .into_iter()
         .flat_map(|(owner, _, prior)| core::iter::once(owner.name().clone()).chain(prior.release.backends.into_values().map(|backend| backend.machine)))
         .collect())
 }
 
-pub(crate) fn rollback_source(environment: &Name, state: &Snapshot<Deployed>, stable: Revision, active: Revision) -> Result<Revision, DeploymentError> {
+pub(crate) fn rollback_source(environment: &Name, state: &Snapshot, stable: Revision, active: Revision) -> Result<Revision, DeploymentError> {
     let pending = |revision| {
         state
             .journal()
@@ -68,10 +68,11 @@ pub(crate) async fn rollback(
     project: &Project,
     engines: &BTreeMap<Name, Docker>,
     (current, prior, transition): (Revision, Revision, Revision),
-    claim: &mut Claim<'_, Deployed>,
+    claim: &Claim,
     within: Duration,
 ) -> Result<(), DeploymentError> {
-    let Some((owner, current, prior)) = history(claim.state(), current, prior)? else { return Ok(()) };
+    let state = claim.state();
+    let Some((owner, current, prior)) = history(&state, current, prior)? else { return Ok(()) };
     let owner = owner.clone();
     let docker = |name: &Name| engines.get(name).ok_or_else(|| refused(name, "the retained release's ingress engine is unreachable"));
     let gateway = Gateway::new(docker(owner.name())?, project, &owner);

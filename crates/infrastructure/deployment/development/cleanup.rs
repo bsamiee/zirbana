@@ -29,6 +29,7 @@ use zirbana_docker::{Docker, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_machine::files::WriteOptions;
+use zirbana_registry::AuthConfig;
 use zirbana_service_manager::plan::Change;
 use zirbana_service_manager::{InstalledService, Manager, Schedule, ScheduledService, ServiceError, ServiceId, ServiceManager};
 
@@ -38,12 +39,14 @@ use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSI
 use crate::host::{Engine, processors};
 use crate::machines::bootstrap::{current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of, service_prefix};
-use crate::ownership::{CheckoutDocker, CheckoutError, NAMESPACE, home_identity};
+use crate::ownership::{CheckoutDocker, CheckoutError, NAMESPACE, WorkloadLabel, home_identity};
 use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const INTERVAL_MINUTES: u32 = 15;
+
+const RETENTION: SignedDuration = SignedDuration::from_hours(30 * 24);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -118,7 +121,7 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
     );
     let caches = async {
         let (snapshots, readings) =
-            tokio::join!(WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), oldest), async { evaluator(home).prune(now - SignedDuration::from_hours(30 * 24)).await });
+            tokio::join!(WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), oldest), async { evaluator(home, AuthConfig::default()).prune(now - RETENTION).await });
         let (snapshots, unread) = snapshots.unwrap_or_else(|failure| (0, vec![failure.into()]));
         tracing::info!(snapshots, readings = readings.as_ref().copied().unwrap_or_default(), "removed expired build inputs");
         unread.into_iter().map(BuildError::from).chain(readings.err()).map(DriverError::from).collect::<Vec<_>>()
@@ -227,7 +230,8 @@ async fn collect_docker(docker: &Docker, home: EngineHome<'_>, now: Timestamp, b
     let helpers_before = now - SignedDuration::from_mins(INTERVAL_MINUTES.into());
     let sweep = Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before, bound };
     let (expired, sessions) = future::join(docker.remove_expired(sweep), collect_sessions(Some((docker, &identity)), home, bound)).await;
-    let failures = expired.err().into_iter().flatten().map(DriverError::from).chain(sessions.err().into_iter().flatten()).collect();
+    let images = docker.prune_images(&NAMESPACE.key(WorkloadLabel::Build), &[], now - RETENTION, bound).await;
+    let failures = expired.err().into_iter().chain(images.err()).flatten().map(DriverError::from).chain(sessions.err().into_iter().flatten()).collect();
     NEVec::try_from_vec(failures).map_or(Ok(()), Err)
 }
 

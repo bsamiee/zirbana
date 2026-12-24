@@ -17,8 +17,6 @@ use zirbana::reference::{Id, Kind, Origin};
 use zirbana::route::Ingress;
 use zirbana_accounts::Identity;
 use zirbana_compute::machines::NetworkAttachment;
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_virtual_networks::Networks;
 use zirbana_virtual_networks::networks::Machine;
 use zirbana_virtual_networks::resources::IngressRule;
@@ -27,8 +25,9 @@ use zirbana_virtual_networks::topology::{self, Action, NatSpec, NetworkSpec, Obs
 use self::group::{Goal, Group};
 use self::internet_access::InternetAccess;
 use crate::accounts::Accounts;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::provisioning::{Provisioning, Steps, allocation, intent, intents, refused};
-use crate::record::Deployed;
+use crate::state::{Claim, Snapshot};
 use crate::{DeploymentError, ownership};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -73,12 +72,7 @@ impl<'deployment> Topology<'deployment> {
         join_all(clients).await.into_iter().flatten().collect()
     }
 
-    fn native(
-        &self,
-        clients: Vec<(&'deployment Vpc, Arc<dyn Networks>)>,
-        state: Option<&Snapshot<Deployed>>,
-        rules: impl Fn(&Vpc) -> BTreeSet<IngressRule>,
-    ) -> Result<topology::Topology, DeploymentError> {
+    fn native(&self, clients: Vec<(&'deployment Vpc, Arc<dyn Networks>)>, state: Option<&Snapshot>, rules: impl Fn(&Vpc) -> BTreeSet<IngressRule>) -> Result<topology::Topology, DeploymentError> {
         let ids = clients.iter().map(|(declared, _)| &declared.id).collect::<BTreeSet<_>>();
         let specs = clients.iter().map(|(declared, _)| {
             let subnets = declared.subnets.iter().map(|subnet| {
@@ -111,12 +105,12 @@ impl<'deployment> Topology<'deployment> {
         Ok(topology::Topology::new(networks, state.map_or_default(|state| self.machines(state)))?)
     }
 
-    async fn open(&self, state: &Snapshot<Deployed>, rules: impl Fn(&Vpc) -> BTreeSet<IngressRule>) -> Result<topology::Topology, DeploymentError> {
+    async fn open(&self, state: &Snapshot, rules: impl Fn(&Vpc) -> BTreeSet<IngressRule>) -> Result<topology::Topology, DeploymentError> {
         let clients = self.clients().await.into_iter().map(|(declared, networks)| Ok((declared, networks?))).collect::<Result<_, DeploymentError>>()?;
         self.native(clients, Some(state), rules)
     }
 
-    fn machines(&self, state: &Snapshot<Deployed>) -> BTreeMap<String, Machine> {
+    fn machines(&self, state: &Snapshot) -> BTreeMap<String, Machine> {
         let placed = self.environment.machines.iter().filter_map(|machine| {
             let held = state.contents.servers.get(machine.id.name())?;
             let id = held.id.clone()?;
@@ -129,12 +123,7 @@ impl<'deployment> Topology<'deployment> {
 
     // --- [OBSERVATION]
 
-    pub(crate) async fn observe(
-        &self,
-        state: Option<&Snapshot<Deployed>>,
-        ingress: Option<&Ingress>,
-        bound: NonZero<usize>,
-    ) -> Result<BTreeMap<Name, Result<Network, DeploymentError>>, DeploymentError> {
+    pub(crate) async fn observe(&self, state: Option<&Snapshot>, ingress: Option<&Ingress>, bound: NonZero<usize>) -> Result<BTreeMap<Name, Result<Network, DeploymentError>>, DeploymentError> {
         let (opened, unavailable): (Vec<_>, Vec<_>) = self.clients().await.into_iter().partition_map(|(declared, networks)| match networks {
             Ok(networks) => itertools::Either::Left((declared, networks)),
             Err(error) => itertools::Either::Right((declared.id.name().clone(), Err(error))),
@@ -160,12 +149,12 @@ impl<'deployment> Topology<'deployment> {
 
     // --- [RECONCILIATION]
 
-    pub(crate) async fn prepare(&self, ingress: Option<&Ingress>, run: &mut Provisioning<'_, '_>) -> Result<(BTreeMap<Name, NetworkAttachment>, BTreeSet<(Name, Name)>), DeploymentError> {
+    pub(crate) async fn prepare(&self, ingress: Option<&Ingress>, run: &Provisioning<'_>) -> Result<(BTreeMap<Name, NetworkAttachment>, BTreeSet<(Name, Name)>), DeploymentError> {
         let memberships = grouped::<_, _, Vec<_>>(self.provided().flat_map(|network| network.subnets.iter().flat_map(|subnet| &subnet.machines).map(|machine| (machine.name(), [network.id.name()]))));
         if let Some((machine, networks)) = memberships.into_iter().find(|(_, networks)| networks.len() > 1) {
             return Err(refuse(machine, format!("subnets of {} require multiple network interfaces", networks.into_iter().format(" and "))));
         }
-        let native = self.open(run.state(), |network| internet_access::rules(self.environment, network, ingress)).await?;
+        let native = self.open(&run.state(), |network| internet_access::rules(self.environment, network, ingress)).await?;
         let (mut attachments, mut failures) = (BTreeMap::new(), Vec::new());
         for declared in self.provided() {
             let created = Box::pin(self.create(&native, declared, run)).await;
@@ -185,7 +174,7 @@ impl<'deployment> Topology<'deployment> {
         settled(failures).map(|()| (attachments, peerings))
     }
 
-    async fn create(&self, native: &topology::Topology, declared: &Vpc, run: &mut Provisioning<'_, '_>) -> Result<Vec<(Name, NetworkAttachment)>, DeploymentError> {
+    async fn create(&self, native: &topology::Topology, declared: &Vpc, run: &Provisioning<'_>) -> Result<Vec<(Name, NetworkAttachment)>, DeploymentError> {
         let name = declared.id.name();
         if !self.ensure(native, &OperationTarget::VirtualNetwork(name.clone()), run).await? {
             return Ok(Vec::new());
@@ -215,7 +204,7 @@ impl<'deployment> Topology<'deployment> {
         Ok(attachments.into_iter().flatten().collect())
     }
 
-    async fn translate(&self, native: &topology::Topology, declared: &Vpc, subnet: &Subnet, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
+    async fn translate(&self, native: &topology::Topology, declared: &Vpc, subnet: &Subnet, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
         let (network, prefix) = (declared.id.name().clone(), subnet.cidr);
         if subnet.nat.is_some() {
             self.ensure(native, &OperationTarget::Nat { network: network.clone(), subnet: prefix }, run).await?;
@@ -228,19 +217,19 @@ impl<'deployment> Topology<'deployment> {
         Ok(())
     }
 
-    pub(crate) async fn admit_operators<'plan>(&self, planned: impl Iterator<Item = (&'plan Name, &'plan Network)>, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
+    pub(crate) async fn admit_operators<'plan>(&self, planned: impl Iterator<Item = (&'plan Name, &'plan Network)>, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
         let excluded = planned.filter_map(|(name, network)| Some((name, network.internet_access.as_ref().filter(|access| !access.admits_operators())?))).collect::<BTreeMap<_, _>>();
         if excluded.is_empty() {
             return Ok(());
         }
-        let native = self.open(run.state(), |network| excluded.get(network.id.name()).map_or_default(|access| access.desired.clone())).await?;
+        let native = self.open(&run.state(), |network| excluded.get(network.id.name()).map_or_default(|access| access.desired.clone())).await?;
         for name in excluded.into_keys() {
             self.admit(&native, name, run).await?;
         }
         Ok(())
     }
 
-    async fn admit(&self, native: &topology::Topology, network: &Name, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
+    async fn admit(&self, native: &topology::Topology, network: &Name, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
         let target = OperationTarget::InternetAccess(network.clone());
         let keys = self.keys(native, &target);
         let desired = keys.iter().filter_map(|key| if let Part::Ingress(rule) = key.part { Some(rule) } else { None }).collect::<BTreeSet<_>>();
@@ -253,8 +242,8 @@ impl<'deployment> Topology<'deployment> {
         Ok(run.converge(&run.operation(&target, OperationAction::Apply), steps).await?.is_ready())
     }
 
-    pub(crate) async fn close(&self, ingress: Option<&Ingress>, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
-        let native = self.open(run.state(), |network| internet_access::rules(self.environment, network, ingress)).await?;
+    pub(crate) async fn close(&self, ingress: Option<&Ingress>, run: &Provisioning<'_>) -> Result<(), DeploymentError> {
+        let native = self.open(&run.state(), |network| internet_access::rules(self.environment, network, ingress)).await?;
         for declared in self.provided().filter(|network| network.origin == Origin::Create) {
             let name = declared.id.name().to_string();
             let observed = native.observe([ResourceKey { part: Part::Firewall, network: name.clone() }]).await?;
@@ -273,10 +262,10 @@ impl<'deployment> Topology<'deployment> {
         &self,
         attachments: &BTreeMap<Name, NetworkAttachment>,
         connections: &BTreeMap<Name, zirbana_ssh::Client>,
-        run: &mut Provisioning<'_, '_>,
+        run: &Provisioning<'_>,
     ) -> Result<(), DeploymentError> {
         forwarding::reconcile_guests(self, connections, attachments, run).await?;
-        let native = self.open(run.state(), |_| BTreeSet::new()).await?;
+        let native = self.open(&run.state(), |_| BTreeSet::new()).await?;
         let gateways = self.gateways().collect::<BTreeSet<_>>();
         let mut failures = Vec::new();
         for (network, machine) in self.members().filter(|(_, machine)| gateways.contains(machine.name())) {
@@ -296,7 +285,8 @@ impl<'deployment> Topology<'deployment> {
         }
         settled(core::mem::take(&mut failures))?;
         let peerings = self.peerings();
-        let journal = run.state().journal();
+        let state = run.state();
+        let journal = state.journal();
         let obsolete = journal.iter().filter_map(|(id, _)| match &id.target {
             OperationTarget::Peering { network, peer } => {
                 let is_undeclared = self.declared(network).is_some() && self.declared(peer).is_some() && !peerings.contains(&(network.clone(), peer.clone()));
@@ -312,7 +302,7 @@ impl<'deployment> Topology<'deployment> {
         settled(failures)
     }
 
-    async fn ensure(&self, native: &topology::Topology, target: &OperationTarget, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
+    async fn ensure(&self, native: &topology::Topology, target: &OperationTarget, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
         let goal = if matches!(target, OperationTarget::Nat { .. }) { Goal::Usable } else { Goal::Stated };
         let group = Group { topology: native, keys: self.keys(native, target), identity: None, goal };
         let is_adopted = match target {
@@ -341,7 +331,7 @@ impl<'deployment> Topology<'deployment> {
 
     // --- [REMOVAL]
 
-    pub(crate) async fn find(&self, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<String>, DeploymentError> {
+    pub(crate) async fn find(&self, state: &Snapshot, target: &OperationTarget) -> Result<Option<String>, DeploymentError> {
         let native = self.open(state, |_| BTreeSet::new()).await?;
         let group = Group { topology: &native, keys: self.keys(&native, target), identity: None, goal: Goal::Absent };
         let found = group.read().await?;
@@ -349,42 +339,42 @@ impl<'deployment> Topology<'deployment> {
         Ok(found.map(|found| found.identity.id))
     }
 
-    pub(crate) async fn remove(&self, target: &OperationTarget, run: &mut Provisioning<'_, '_>) -> Result<OperationId, DeploymentError> {
-        let native = self.open(run.state(), |_| BTreeSet::new()).await?;
+    pub(crate) async fn remove(&self, target: &OperationTarget, run: &Provisioning<'_>) -> Result<OperationId, DeploymentError> {
+        let native = self.open(&run.state(), |_| BTreeSet::new()).await?;
         let keys = self.keys(&native, target);
         (!keys.is_empty()).ok_or_else(|| refused(target, "is no part of a declared provider network"))?;
-        let identity = allocation(run.state(), target)?.and_then(|held| held.identity);
+        let identity = allocation(&run.state(), target)?.and_then(|held| held.identity);
         let group = Group { topology: &native, keys, identity, goal: Goal::Absent };
         run.retire(target, Steps { repeats: true, ..group.steps() }).await
     }
 
     // --- [RECOVERY]
 
-    pub(crate) async fn repair(&self, claim: &mut Claim<'_, Deployed>, id: &OperationId, connection: Option<&zirbana_ssh::Client>) -> Result<bool, DeploymentError> {
-        let opened = intent::<BTreeSet<IngressRule>>(claim.state(), id);
-        let mut run = Provisioning { claim, revision: id.revision, deadline: None };
+    pub(crate) async fn repair(&self, claim: &Claim, id: &OperationId, connection: Option<&zirbana_ssh::Client>) -> Result<bool, DeploymentError> {
+        let opened = intent::<BTreeSet<IngressRule>>(&claim.state(), id);
+        let run = Provisioning { claim, revision: id.revision, deadline: None };
         match &id.target {
-            target if id.action == OperationAction::Retire => match self.remove(target, &mut run).await {
+            target if id.action == OperationAction::Retire => match self.remove(target, &run).await {
                 Ok(_) | Err(DeploymentError::Resource { .. }) => Ok(run.state().journal().get(id).is_some_and(|entry| entry.outcome().is_some())),
                 Err(error) => Err(error),
             },
             OperationTarget::GuestForwarding(machine) => {
                 let connection = connection.ok_or_else(|| refuse(machine.name(), "the recorded network gateway is unavailable"))?;
-                forwarding::repair_guest(self, connection, &mut run, machine).await
+                forwarding::repair_guest(self, connection, &run, machine).await
             }
             OperationTarget::InternetAccess(_) if id.action == OperationAction::Detach => Ok(false),
             OperationTarget::InternetAccess(network) => {
                 let desired = opened?.unwrap_or_default();
-                let native = self.open(run.state(), |_| desired.clone()).await?;
-                self.admit(&native, network, &mut run).await
+                let native = self.open(&run.state(), |_| desired.clone()).await?;
+                self.admit(&native, network, &run).await
             }
             OperationTarget::Gateway(machine) => {
-                let native = self.open(run.state(), |_| BTreeSet::new()).await?;
-                forwarding::reconcile_interface(self, &native, machine, id.action == OperationAction::Attach, &mut run).await
+                let native = self.open(&run.state(), |_| BTreeSet::new()).await?;
+                forwarding::reconcile_interface(self, &native, machine, id.action == OperationAction::Attach, &run).await
             }
             target => {
-                let native = self.open(run.state(), |_| BTreeSet::new()).await?;
-                self.ensure(&native, target, &mut run).await
+                let native = self.open(&run.state(), |_| BTreeSet::new()).await?;
+                self.ensure(&native, target, &run).await
             }
         }
     }

@@ -25,10 +25,10 @@ use zirbana_accounts::Submission;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, requirements};
 use zirbana_placement::postgres::Installation;
-use zirbana_state::environment::Exposed;
-use zirbana_state::journal::{Journal, OperationId, OperationTarget};
 
 use crate::RecordError;
+use crate::journal::{Journal, OperationId, OperationTarget};
+use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -37,20 +37,48 @@ use crate::RecordError;
 #[serde(default, deny_unknown_fields)]
 pub struct Deployed {
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub servers: BTreeMap<Name, Allocation>,
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hosts: BTreeMap<Name, String>,
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, DisplayFromStr>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub volumes: BTreeMap<Name, Name>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub service_containers: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Record::is_empty")]
     pub record: Record,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared: Option<Box<Environment>>,
 }
 
 impl Deployed {
+    pub(crate) fn split(self) -> BTreeMap<OperationTarget, Self> {
+        let Self { servers, hosts, volumes, service_containers, record, declared } = self;
+        let machine = |name: &Name| Id::try_from(name.clone()).map_or(OperationTarget::Release, OperationTarget::Machine);
+        let servers = servers.into_iter().map(|(name, held)| (machine(&name), Self { servers: BTreeMap::from([(name, held)]), ..Self::default() }));
+        let hosts = hosts.into_iter().map(|(name, held)| (machine(&name), Self { hosts: BTreeMap::from([(name, held)]), ..Self::default() }));
+        let volumes = volumes.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { volumes: BTreeMap::from([(name, held)]), ..Self::default() }));
+        let instances =
+            record.instances.into_iter().map(|(name, held)| (OperationTarget::Service(name.clone()), Self { record: Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
+        let environment = Self { service_containers, declared, ..Self::default() };
+        servers.chain(hosts).chain(volumes).chain(instances).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
+            parts.entry(target).or_insert_with(Self::default).join(part);
+            parts
+        })
+    }
+
+    pub(crate) fn join(&mut self, Self { servers, hosts, volumes, service_containers, record, declared }: Self) {
+        self.servers.extend(servers);
+        self.hosts.extend(hosts);
+        self.volumes.extend(volumes);
+        self.service_containers.extend(service_containers);
+        self.record.instances.extend(record.instances);
+        self.declared = declared.or_else(|| self.declared.take());
+    }
+
     pub(crate) fn declaration(&self, journal: &Journal, current: &Environment) -> Environment {
         let live = |target: OperationTarget| journal.current(&target).is_some();
         let prior = self.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(current.id.clone()));
@@ -109,6 +137,9 @@ pub struct Record {
 }
 
 impl Record {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool { self.instances.is_empty() }
+
     pub(crate) fn stored<'record>(&'record self, name: &'record Name) -> Result<InstanceRecord<'record>, PlanError> {
         self.instances.get(name).map(|instance| InstanceRecord { name, instance }).ok_or_else(|| PlanError::unrecorded(name))
     }

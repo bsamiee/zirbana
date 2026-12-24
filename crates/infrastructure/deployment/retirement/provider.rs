@@ -6,17 +6,16 @@ use zirbana::environment::Environment;
 use zirbana::machine::{Retirement, StorageDisposition};
 use zirbana_accounts::{Identity, Lookup, Observation, Recorded, Resource, Standing, Supplier};
 use zirbana_compute::machines::{Change, Machine, Power, PowerState};
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use super::RemovalError;
 use super::report::ProviderImpact;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::compute::{deletes_boot_disk, is_ordered, provider, retention};
+use crate::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::provisioning::{Provisioning, Steps};
-use crate::record::Deployed;
 use crate::remote::server::{power_off, provider_scope};
+use crate::state::{Claim, Snapshot};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -24,7 +23,7 @@ const UNMATCHED: &str = "the machine has no matching native allocation or adopti
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
-pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &Snapshot<Deployed>) -> Result<ProviderImpact, DeploymentError> {
+pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &Snapshot) -> Result<ProviderImpact, DeploymentError> {
     let (target, origin) = owned(request, state)?;
     let provider = provider(&request.capacity).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
     let storage = request.storage;
@@ -55,7 +54,7 @@ async fn standing(machines: &dyn Supplier<Machine>, target: &Recorded) -> Result
     Ok(is_same.then_some(found).ok_or_else(|| RemovalError::refused(UNMATCHED))?)
 }
 
-fn serving(request: &Retirement, state: &Snapshot<Deployed>, origin: Timestamp) -> bool {
+fn serving(request: &Retirement, state: &Snapshot, origin: Timestamp) -> bool {
     let mut active = BTreeSet::new();
     let mut removed = BTreeSet::new();
     for (id, operation) in state.journal().iter().filter(|(_, operation)| operation.at() >= origin) {
@@ -76,8 +75,8 @@ fn serving(request: &Retirement, state: &Snapshot<Deployed>, origin: Timestamp) 
 
 // --- [REMOVAL] -------------------------------------------------------------------------
 
-pub(super) async fn remove(request: &Retirement, accounts: &Accounts, planned: &ProviderImpact, run: &mut Provisioning<'_, '_>) -> Result<OperationId, DeploymentError> {
-    let (owned, _) = owned(request, run.state())?;
+pub(super) async fn remove(request: &Retirement, accounts: &Accounts, planned: &ProviderImpact, run: &Provisioning<'_>) -> Result<OperationId, DeploymentError> {
+    let (owned, _) = owned(request, &run.state())?;
     let same = (&owned.identity.id, &owned.identity.immutable) == (&planned.id, &planned.immutable_id) && request.storage == planned.storage;
     same.ok_or(RemovalError::Drift)?;
     let account = accounts.compute(&request.capacity, None).await?;
@@ -92,7 +91,7 @@ pub(super) async fn remove(request: &Retirement, accounts: &Accounts, planned: &
     Ok(id)
 }
 
-async fn advance(request: &Retirement, machines: &dyn Supplier<Machine>, owned: &Recorded, id: &OperationId, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
+async fn advance(request: &Retirement, machines: &dyn Supplier<Machine>, owned: &Recorded, id: &OperationId, run: &Provisioning<'_>) -> Result<bool, DeploymentError> {
     let kept = Change::Retain(retention(request.storage));
     let is_reached = |found: &Observation<Machine>, change| Machine::compare(found, change, machines.provider()) == Standing::Settled;
     let insists = run.halfway().filter(|_| id.action == OperationAction::PowerOff);
@@ -120,23 +119,23 @@ async fn advance(request: &Retirement, machines: &dyn Supplier<Machine>, owned: 
     Ok(run.converge(id, steps).await?.is_ready())
 }
 
-pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &Claim, id: &OperationId) -> Result<bool, DeploymentError> {
     let (OperationTarget::Machine(machine) | OperationTarget::Retirement(machine)) = &id.target else { return Ok(false) };
     let Some(request) = environment.retire_machines.iter().find(|request| &request.machine == machine) else { return Ok(false) };
-    let (target, _) = owned(request, claim.state())?;
+    let (target, _) = owned(request, &claim.state())?;
     let account = accounts.compute(&request.capacity, None).await?;
-    let run = &mut Provisioning { claim, revision: id.revision, deadline: None };
+    let run = &Provisioning { claim, revision: id.revision, deadline: None };
     advance(request, account.machines(), &target, id, run).await
 }
 
-pub(super) fn is_retired(request: &Retirement, state: &Snapshot<Deployed>) -> bool {
+pub(super) fn is_retired(request: &Retirement, state: &Snapshot) -> bool {
     let target = OperationTarget::Machine(request.machine.clone());
     let lifetime =
         |id: &OperationId, held: &Operation| matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Retire) && held.outcome() == Some(&OperationOutcome::Applied);
     state.journal().latest_where(&target, lifetime).is_some_and(|(id, _)| id.action == OperationAction::Retire) && !state.contents.servers.contains_key(request.machine.name())
 }
 
-fn owned(request: &Retirement, state: &Snapshot<Deployed>) -> Result<(Recorded, Timestamp), DeploymentError> {
+fn owned(request: &Retirement, state: &Snapshot) -> Result<(Recorded, Timestamp), DeploymentError> {
     let Retirement { machine, capacity, provider_id, .. } = request;
     let record = state.contents.servers.get(machine.name()).ok_or_else(|| RemovalError::refused(UNMATCHED))?;
     let (id, immutable_id) = record.id.as_deref().zip(record.immutable_id.as_deref()).ok_or_else(|| RemovalError::refused(UNMATCHED))?;

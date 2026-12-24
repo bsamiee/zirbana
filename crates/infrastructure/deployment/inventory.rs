@@ -25,13 +25,13 @@ use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::Bucket;
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, hosted_service};
-use zirbana_state::journal::OperationTarget;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, Secret};
 use crate::accounts::requirements::{Scope, input_variables, required, unheld};
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering, Secrets};
 use crate::host::Host;
+use crate::journal::OperationTarget;
 use crate::remote::server::Access;
 
 // --- [MODELS] --------------------------------------------------------------------------

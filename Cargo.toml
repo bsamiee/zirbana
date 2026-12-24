@@ -103,6 +103,7 @@ itertools = { version = "0.16.0", default-features = false }
 nonempty-collections = { version = "1.5.0", default-features = false }
 microlp = { version = "0.9.0", default-features = false }
 petgraph = { version = "0.8.3", default-features = false }
+rpds = { version = "1.2.1", default-features = false, features = ["std"] }
 validated = { version = "1.0.0", default-features = false }
 
 # --- [TIME_AND_SIZE]
@@ -124,7 +125,6 @@ walkdir = { version = "3.1.1", default-features = false }
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "status"] }
 gix-hash = { version = "0.29.0", default-features = false, features = ["sha1", "sha256"] }
 gix-validate = "0.13.2"
-glob = "0.3.4"
 
 # --- [BUILD]
 
@@ -135,6 +135,7 @@ cargo_metadata = { version = "0.23.1", default-features = false }
 bollard = { version = "=0.22.0", default-features = false }
 bollard-stubs = { version = "=1.57.0-rc.29.10.0", default-features = false }
 ipnet = { version = "2.12.3", default-features = false, features = ["std"] }
+docker_credential = { version = "1.4.0", default-features = false }
 oci-client = { version = "0.20.0", default-features = false, features = ["rustls-tls"] }
 oci-spec = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }
 regex-syntax = { version = "0.8.12", default-features = false }
@@ -145,6 +146,7 @@ bollard-buildkit-proto = { version = "0.10.0", default-features = false }
 procfs-core = { version = "0.18.0", default-features = false }
 prost = { version = "0.14.6", default-features = false }
 tonic = { version = "0.14.11", default-features = false }
+tonic-health = { version = "0.14.11", default-features = false }
 tonic-types = { version = "0.14.11", default-features = false }
 tower-http = { version = "0.6.11", default-features = false }
 tower-service = { version = "0.3.3", default-features = false }
@@ -216,6 +218,10 @@ aws-smithy-types = { version = "1.10.1", default-features = false }
 aws-smithy-types-convert = { version = "0.62.0", default-features = false, features = ["convert-streams"] }
 aws-types = { version = "1.8.0", default-features = false }
 
+# --- [OBJECT_STORES]
+
+object_store = { version = "0.14.3", default-features = false, features = ["cloud-base"] }
+
 # --- [ARCHIVES]
 
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
@@ -234,7 +240,8 @@ rand = { version = "0.10.5", default-features = false, features = ["alloc"] }
 
 # --- [ENCRYPTION]
 
-age = { version = "0.13.0", default-features = false, features = ["legacy"] }
+age = { version = "0.13.0", default-features = false }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
 
 # --- [MANIFESTS]
 

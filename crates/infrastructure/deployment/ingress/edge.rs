@@ -19,14 +19,14 @@ use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 use zirbana_edge::{Connector, Tunnel};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_state::environment::{Claim, Snapshot};
-use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
+use zirbana_state::records::Revision;
 
 use super::dns;
 use super::gateway::{Entry, Gateway};
 use crate::accounts::Accounts;
+use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::provisioning::{Provisioning, Steps, allocation, refused};
-use crate::record::Deployed;
+use crate::state::{Claim, Snapshot};
 use crate::{DeploymentError, ownership};
 
 // --- [CONNECTORS] ----------------------------------------------------------------------
@@ -51,17 +51,17 @@ pub(super) async fn published(
     gateway: &Gateway<'_>,
     daemon: &Daemon,
     routes: &[(&Domain, &DnsZone, &Edge)],
-    (claim, revision): (&mut Claim<'_, Deployed>, Revision),
+    (claim, revision): (&Claim, Revision),
     accounts: &Accounts,
     deadline: Instant,
 ) -> Result<(), DeploymentError> {
-    for connection in prepared(gateway, routes, &mut Provisioning { claim, revision, deadline: Some(deadline) }, accounts).await? {
+    for connection in prepared(gateway, routes, &Provisioning { claim, revision, deadline: Some(deadline) }, accounts).await? {
         serve(gateway, daemon, &connection, (claim, revision), accounts, deadline).await?;
     }
     Ok(())
 }
 
-async fn prepared(gateway: &Gateway<'_>, declared: &[(&Domain, &DnsZone, &Edge)], run: &mut Provisioning<'_, '_>, accounts: &Accounts) -> Result<Vec<Connection>, DeploymentError> {
+async fn prepared(gateway: &Gateway<'_>, declared: &[(&Domain, &DnsZone, &Edge)], run: &Provisioning<'_>, accounts: &Accounts) -> Result<Vec<Connection>, DeploymentError> {
     let project = gateway.project;
     let origin = Url::parse(&format!("http://{}:{}", gateway.name, Entry::Edge.port())).map_err(io::Error::other)?;
     let prepared = stream::iter(declared)
@@ -77,21 +77,14 @@ async fn prepared(gateway: &Gateway<'_>, declared: &[(&Domain, &DnsZone, &Edge)]
         let Some(Route { tunnels, .. }) = routes.first() else { continue };
         let target = OperationTarget::Tunnel { account, name: project.to_string() };
         let Some(tunnel) = allocate(tunnels, &target, run).await? else { continue };
-        let owner = allocation(run.state(), &target)?.map(|held| held.owner);
+        let owner = allocation(&run.state(), &target)?.map(|held| held.owner);
         let origins = routes.iter().map(|route| (route.host.to_string(), Some(origin.clone()))).collect();
         connections.push(Connection { tunnel: Recorded { identity: tunnel.identity, owner }, origins, routes });
     }
     Ok(connections)
 }
 
-async fn serve(
-    gateway: &Gateway<'_>,
-    daemon: &Daemon,
-    connection: &Connection,
-    (claim, revision): (&mut Claim<'_, Deployed>, Revision),
-    accounts: &Accounts,
-    deadline: Instant,
-) -> Result<(), DeploymentError> {
+async fn serve(gateway: &Gateway<'_>, daemon: &Daemon, connection: &Connection, (claim, revision): (&Claim, Revision), accounts: &Accounts, deadline: Instant) -> Result<(), DeploymentError> {
     let Some(Route { tunnels, .. }) = connection.routes.first() else { return Ok(()) };
     let run = async |connector: Connector| {
         let body = ContainerCreateBody {
@@ -116,7 +109,7 @@ async fn serve(
     Ok(())
 }
 
-async fn allocate(tunnels: &Tunnels, target: &OperationTarget, run: &mut Provisioning<'_, '_>) -> Result<Option<Observation<Tunnel>>, DeploymentError> {
+async fn allocate(tunnels: &Tunnels, target: &OperationTarget, run: &Provisioning<'_>) -> Result<Option<Observation<Tunnel>>, DeploymentError> {
     let steps = Steps::of(async |lookup| read(tunnels, lookup).await, |found, _| found.is_some(), async |_, request| Ok(tunnels.create((), request).await?), async |_| Ok(Progress::Finished));
     run.ensure((target, OperationAction::Create, false), steps).await
 }
@@ -128,7 +121,7 @@ async fn read(tunnels: &Tunnels, lookup: Option<Lookup<'_>>) -> Result<Option<Ob
     }
 }
 
-pub(crate) async fn find(named: &Environment, accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<(Tunnels, Observation<Tunnel>)>, DeploymentError> {
+pub(crate) async fn find(named: &Environment, accounts: &Accounts, state: &Snapshot, target: &OperationTarget) -> Result<Option<(Tunnels, Observation<Tunnel>)>, DeploymentError> {
     let (OperationTarget::Tunnel { account, .. }, Some(held)) = (target, allocation(state, target)?) else { return Ok(None) };
     let client = account_client(named, accounts, *account).await?.ok_or_else(|| refused(target, "has no recorded declaration"))?;
     Ok(read(&client, Some(held.lookup())).await?.map(|tunnel| (client, tunnel)))
@@ -139,9 +132,9 @@ pub(crate) async fn remove<'docker>(
     accounts: &Accounts,
     dockers: impl IntoIterator<Item = &'docker Docker>,
     target: &OperationTarget,
-    run: &mut Provisioning<'_, '_>,
+    run: &Provisioning<'_>,
 ) -> Result<OperationId, DeploymentError> {
-    let Some((tunnels, tunnel)) = find(named, accounts, run.state(), target).await? else {
+    let Some((tunnels, tunnel)) = find(named, accounts, &run.state(), target).await? else {
         let id = run.operation(target, OperationAction::Retire);
         return run.forget(target).await.map(|()| id);
     };
@@ -151,7 +144,7 @@ pub(crate) async fn remove<'docker>(
             docker.stop_and_remove(&connector).await?;
         }
     }
-    let held = Recorded { owner: allocation(run.state(), target)?.map(|held| held.owner), identity: tunnel.identity.clone() };
+    let held = Recorded { owner: allocation(&run.state(), target)?.map(|held| held.owner), identity: tunnel.identity.clone() };
     let steps = Steps::of(
         async |_| Ok(tunnels.read(Lookup::Id(&tunnel.identity.id)).await?),
         |found, _| found.is_none(),
@@ -161,7 +154,7 @@ pub(crate) async fn remove<'docker>(
     run.retire(target, steps).await
 }
 
-pub(super) async fn withdraw((named, project): (&Environment, &Project), accounts: &Accounts, state: &Snapshot<Deployed>, authority: &Observation<Zone>, host: &Domain) -> Result<(), DeploymentError> {
+pub(super) async fn withdraw((named, project): (&Environment, &Project), accounts: &Accounts, state: &Snapshot, authority: &Observation<Zone>, host: &Domain) -> Result<(), DeploymentError> {
     let Some(account) = authority.observed.account.as_deref().and_then(|account| account.parse().ok()) else { return Ok(()) };
     let Some(held) = allocation(state, &OperationTarget::Tunnel { account, name: project.to_string() })? else { return Ok(()) };
     let Some(tunnels) = account_client(named, accounts, account).await? else { return Ok(()) };
@@ -194,8 +187,8 @@ pub(crate) async fn account_client(named: &Environment, accounts: &Accounts, acc
     failure.map_or(Ok(None), Err)
 }
 
-pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
+pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &Claim, id: &OperationId) -> Result<bool, DeploymentError> {
     let (OperationAction::Create, OperationTarget::Tunnel { account, .. }) = (id.action, &id.target) else { return Ok(false) };
     let Some(client) = account_client(named, accounts, *account).await? else { return Ok(false) };
-    Ok(allocate(&client, &id.target, &mut Provisioning { claim, revision: id.revision, deadline: None }).await?.is_some())
+    Ok(allocate(&client, &id.target, &Provisioning { claim, revision: id.revision, deadline: None }).await?.is_some())
 }
