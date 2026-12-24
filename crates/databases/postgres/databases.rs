@@ -502,8 +502,8 @@ impl Server<'_> {
     async fn measured(&self) -> Result<LiveState, PostgresError> {
         #[cfg(feature = "docker")]
         if let Some(container) = self.endpoints.container {
-            let (open_files, free_bytes) = tokio::join!(container.open_files(), container.free_bytes());
-            return Ok(LiveState { open_files: Some(open_files?), free_bytes: free_bytes?, ..LiveState::default() });
+            let (open_files, free_bytes) = tokio::join!(OptionFuture::from(self.endpoints.pooler.map(|_| container.open_files())), container.free_bytes());
+            return Ok(LiveState { open_files: open_files.transpose()?, free_bytes: free_bytes?, ..LiveState::default() });
         }
         Ok(LiveState::default())
     }
