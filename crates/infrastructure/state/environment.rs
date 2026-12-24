@@ -1,5 +1,6 @@
 use core::any::Any;
 use core::fmt::{self, Display};
+use core::iter;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -106,19 +107,19 @@ impl Environment {
     }
 
     async fn load<A: Address, V: Value>(&self, included: impl Fn(&Claimed) -> bool) -> Result<Option<Loaded<A, V>>, StateFailure> {
-        let mut missed = None;
+        let (mut read, mut missed) = (BTreeMap::new(), None);
         while let Some((version, head)) = self.open().await? {
             self.active(&head)?;
             let seal = Seal::of(head.vault.as_ref(), self.key.as_deref())?;
-            let mut keys = vec![self.checkpoint(head.checkpoint)];
-            for held in head.claims.iter().filter(|held| included(held)) {
-                keys.extend((1..=self.entries(held.id).await?).map(|step| self.entry(held.id, step)));
-            }
-            let is_folded = keys.len() == 1;
-            let read = keys.into_iter().map(|key| self.changes(key, &seal));
-            let changes = stream::iter(read).buffered(READS).try_collect::<Vec<_>>().await?;
-            if let Some(changes) = changes.into_iter().collect::<Option<Vec<_>>>() {
-                return Ok(Some(Loaded { version, head, seal, state: Snapshot::replay(changes.into_iter().flatten()), is_folded }));
+            let logs = head.claims.iter().filter(|held| included(held)).map(async |held| Ok::<_, StateFailure>((1..=self.entries(held.id).await?).map(|step| self.entry(held.id, step))));
+            let logs = join_all(logs).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let entries = logs.into_iter().flatten().collect::<Vec<_>>();
+            let unread = entries.iter().filter(|key| !read.contains_key(*key)).cloned().collect::<Vec<_>>();
+            let found = stream::iter(unread).map(|key| self.changes(key, &seal)).buffer_unordered(READS).try_collect::<Vec<_>>().await?;
+            read.extend(found.into_iter().flatten());
+            let checkpoint = self.changes(self.checkpoint(head.checkpoint), &seal).await?.map(|(_, changes)| changes);
+            if let Some(changes) = iter::once(checkpoint).chain(entries.iter().map(|key| read.remove(key))).collect::<Option<Vec<_>>>() {
+                return Ok(Some(Loaded { version, head, seal, state: Snapshot::replay(changes.into_iter().flatten()), is_folded: entries.is_empty() }));
             }
             (missed.as_ref() != Some(&version)).ok_or_else(|| StateFailure::unread(&*self.store, &self.head(), "a record it names is missing"))?;
             missed = Some(version);
@@ -132,12 +133,10 @@ impl Environment {
         Ok(steps.into_iter().zip(1..).take_while(|(step, expected)| step == expected).map(|(step, _)| step).last().unwrap_or(0))
     }
 
-    async fn changes<A: Address, V: Value>(&self, key: Path, seal: &Seal) -> Result<Option<Vec<Change<A, V>>>, StateFailure> {
-        match self.store.read(&key).await? {
-            Some(found) if found.bytes == CLOSED => Ok(Some(Vec::new())),
-            Some(found) => decode(&*self.store, &key, &seal.open(&key, &found.bytes)?).map(Some),
-            None => Ok(None),
-        }
+    async fn changes<A: Address, V: Value>(&self, key: Path, seal: &Seal) -> Result<Option<(Path, Vec<Change<A, V>>)>, StateFailure> {
+        let Some(found) = self.store.read(&key).await? else { return Ok(None) };
+        let changes = if found.bytes == CLOSED { Vec::new() } else { decode(&*self.store, &key, &seal.open(&key, &found.bytes)?)? };
+        Ok(Some((key, changes)))
     }
 
     pub(crate) async fn open(&self) -> Result<Option<(UpdateVersion, Head)>, StateFailure> {
@@ -164,11 +163,11 @@ impl Environment {
         }
     }
 
-    pub async fn take_over(&self, addresses: impl IntoIterator<Item: Display>) -> Result<Vec<Holder>, StateFailure> {
-        let (scope, mut ended) = (Scope::write(addresses), BTreeMap::new());
+    pub async fn take_over(&self, scope: &Scope) -> Result<Vec<Holder>, StateFailure> {
+        let mut ended = BTreeMap::new();
         while let Some((version, mut head)) = self.open().await? {
-            let mut contested = head.claims.iter_mut().filter(|held| !held.ended && scope.contested(&held.scope).is_some()).peekable();
-            if contested.peek().is_none() {
+            let contested = head.claims.iter_mut().filter(|held| !held.ended && scope.contested(&held.scope).is_some()).collect::<Vec<_>>();
+            if contested.is_empty() {
                 break;
             }
             for held in contested {
