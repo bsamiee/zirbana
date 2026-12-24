@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use bollard::query_parameters::{ListContainersOptions, RemoveContainerOptions};
+use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -17,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
+use zirbana_configuration::Target;
 use zirbana_deployment::host::Engine;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled};
@@ -205,8 +207,8 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
     assert_eq!(sqlx::query_scalar::<_, String>("SELECT body FROM notes").fetch_one(&mut other).await?, "sibling");
     let mut reader = PgConnection::connect(&one_names.read_url).await?;
     assert_eq!(sqlx::query_scalar::<_, String>("SELECT body FROM notes").fetch_one(&mut reader).await?, "private");
-    let denied = sqlstate(sqlx::query("UPDATE notes SET body = 'rewritten'").execute(&mut reader).await)?;
-    assert_eq!(denied.as_deref(), Some("25006"));
+    let write = sqlstate(sqlx::query("UPDATE notes SET body = 'rewritten'").execute(&mut reader).await)?;
+    assert_eq!(write.as_deref(), Some("25006"));
     reader.close().await?;
     let templates =
         sqlx::query_as::<_, (bool, bool)>("SELECT datistemplate, datallowconn FROM pg_database WHERE datistemplate AND datname NOT IN ('template0', 'template1')").fetch_all(&mut other).await?;
@@ -249,9 +251,31 @@ struct Printed {
     tls: bool,
 }
 
+#[rstest]
+#[case::typescript(Target::TypeScript)]
+#[case::python(Target::Python)]
 #[tokio::test]
-async fn typescript_await_using_releases_its_database_while_a_sibling_stays_connected() -> Result<(), Box<dyn Error>> {
-    const SCRIPT: &str = "
+async fn leaving_scope_releases_its_database_while_a_sibling_stays_connected(#[case] target: Target) -> Result<(), Box<dyn Error>> {
+    const PYTHON: &str = r#"
+from dataclasses import asdict
+import json
+import sys
+from resources import fixtures
+from zirbana.engine import Engine
+from zirbana.testing import fixture
+
+engine = Engine(executable=sys.argv[1])
+with fixture(fixtures.db, engine=engine) as survivor:
+    try:
+        with fixture(fixtures.db, engine=engine) as scoped:
+            print(json.dumps([asdict(scoped), asdict(survivor)]), flush=True)
+            input()
+            raise ArithmeticError
+    except ArithmeticError:
+        print(json.dumps("released"), flush=True)
+        input()
+"#;
+    const TYPESCRIPT: &str = "
 import { postgres } from 'zirbana';
 import { fixture } from 'zirbana/testing';
 import { mkdirSync, symlinkSync } from 'node:fs';
@@ -276,13 +300,30 @@ await lines.next();
     let scope = home_identity(EngineHome::User(home.path()))?;
     let cleanup = Cleanup::labelled(&docker, Label::Home, scope.clone(), None);
     let project = tempfile::tempdir()?;
-    fs_err::tokio::create_dir(project.path().join("node_modules")).await?;
-    fs_err::tokio::symlink("../zirbana", project.path().join("node_modules/zirbana")).await?;
-    fs_err::tokio::write(project.path().join("fixture.mjs"), SCRIPT).await?;
-    Command::new("cp").arg("-R").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana")).arg(project.path()).status().await?.exit_ok()?;
+    let mut command = match target {
+        Target::Python => {
+            let app = json!({"id":"app:shop","source":{"python":{"folder":"./shop"}},"resources":{"db":{"postgres":{"extensions":["vector"]}}}});
+            let reader = target.render(&serde_path_to_error::deserialize(app)?);
+            fs_err::tokio::write(project.path().join("resources.py"), reader).await?;
+            fs_err::tokio::write(project.path().join("fixture.py"), PYTHON).await?;
+            let mut python = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.venv/bin/python"));
+            python.env("PYTHONPATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/python/zirbana/python")).arg("fixture.py");
+            python
+        }
+        Target::TypeScript => {
+            fs_err::tokio::create_dir(project.path().join("node_modules")).await?;
+            fs_err::tokio::symlink("../zirbana", project.path().join("node_modules/zirbana")).await?;
+            fs_err::tokio::write(project.path().join("fixture.mjs"), TYPESCRIPT).await?;
+            Command::new("cp").arg("-R").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana")).arg(project.path()).status().await?.exit_ok()?;
+            let mut node = Command::new("node");
+            node.arg("fixture.mjs");
+            node
+        }
+        _ => return Err("no fixture client for this language".into()),
+    };
     let mut session = session(home.path()).await?;
-    let mut test = Command::new("node")
-        .args(["fixture.mjs", ENGINE])
+    let mut test = command
+        .arg(ENGINE)
         .env("HOME", home.path())
         .env("DOCKER_HOST", docker_host()?)
         .current_dir(&project)
