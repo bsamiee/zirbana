@@ -1,11 +1,12 @@
 use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::collections::HashMap;
+use core::time::Duration;
+use std::collections::{BTreeMap, HashMap};
 
-use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, HostConfig, Mount, MountType, PortBinding, VolumeCreateRequest};
+use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, HostConfig, Mount, MountType, PortBinding};
 use nonempty_collections::nev;
-use uuid::Uuid;
+use url::Host;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Ready, Restart, Start, Supervision};
 use zirbana::container::{Container, Lifetime};
@@ -13,10 +14,13 @@ use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, ProcessReference};
+use zirbana_docker::containers::Provenance;
 use zirbana_docker::containers::files::Upload;
+use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Daemon, Label, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::resources::Run;
+use zirbana_registry::PinnedImage;
 
 use super::Runtime;
 use super::configuration::Configuration;
@@ -29,7 +33,7 @@ use crate::ownership::{NAMESPACE, WorkloadLabel};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(super) const SITE_FILE: &str = "/public/zirbana.json";
+const SITE_FILE: &str = "/public/zirbana.json";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,12 +62,9 @@ pub(super) enum Mode<'run> {
 pub(super) struct ProcessContainer {
     pub(super) reference: ProcessReference,
     pub(super) replica: Option<NonZero<usize>>,
-    pub(super) volumes: Vec<VolumeCreateRequest>,
     pub(super) spec: Box<ContainerSpec>,
     pub(super) once: bool,
     pub(super) port: Option<NonZero<u16>>,
-    pub(super) revision: Option<Uuid>,
-    pub(super) attributes: Option<usize>,
 }
 
 impl ProcessContainer {
@@ -71,7 +72,7 @@ impl ProcessContainer {
         (project, daemon): (&Project, &Daemon),
         app: &App,
         (process, stated, settings): (&Name, &Process, ProcessSettings),
-        (mode, replica): (Mode<'_>, Option<NonZero<usize>>),
+        (mode, replica, copies): (Mode<'_>, Option<NonZero<usize>>, usize),
         image: &Runnable,
         Configuration { variables, site }: &Configuration,
     ) -> Result<Self, DeploymentError> {
@@ -98,8 +99,7 @@ impl ProcessContainer {
             Mode::Release { runtime, document, environment } => Some((runtime, document, environment)),
             Mode::Session | Mode::Task(_) => None,
         };
-        let durable = image.volumes.iter().filter(|_| release.is_some()).map(|target| storage(&address, &name, target)).collect::<Result<Vec<_>, _>>()?;
-        let (volumes, mounts): (Vec<_>, Vec<_>) = durable.into_iter().unzip();
+        let mounts = image.volumes.iter().filter(|_| release.is_some()).map(|target| storage(&name, target)).collect::<Result<Vec<_>, _>>()?;
         let routed = release.is_some_and(|(runtime, ..)| runtime.routed.contains(&reference));
         let origin = release.and_then(|(runtime, ..)| runtime.origin.filter(|_| routed));
         let published = published.filter(|_| !routed && replica.is_none_or(|replica| replica == FIRST));
@@ -125,10 +125,12 @@ impl ProcessContainer {
             instrumentation.variables(&app.source)
         });
         telemetry.retain(|(variable, _)| !variables.contains_key(*variable));
-        let revision = release.map(|(runtime, ..)| runtime.release.id);
-        let mut env = variables.iter().map(|(key, value)| format!("{key}={value}")).chain(listening).chain(served).collect::<Vec<_>>();
-        let attributes = telemetry.iter().position(|(key, _)| *key == RESOURCE_ATTRIBUTES).map(|offset| env.len() + offset);
-        env.extend(telemetry.into_iter().map(|(key, value)| format!("{key}={value}")));
+        let provenance = release.map_or_default(|(runtime, ..)| {
+            let revision = runtime.release.id;
+            let attributes = telemetry.iter().filter(|(key, _)| *key == RESOURCE_ATTRIBUTES).map(|(key, value)| ((*key).to_owned(), release_attributes(value, revision)));
+            Provenance { labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Release), revision.to_string())]), variables: attributes.collect() }
+        });
+        let env = variables.iter().map(|(key, value)| format!("{key}={value}")).chain(listening).chain(served).chain(telemetry.into_iter().map(|(key, value)| format!("{key}={value}"))).collect();
         let base = ContainerCreateBody {
             entrypoint: entry,
             labels: Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Application), address.clone()), (NAMESPACE.key(Label::Manager), "application".to_owned())])),
@@ -139,12 +141,14 @@ impl ProcessContainer {
         };
         let keep = Supervision { start: Start::Manual, restart: if once { Restart::Never } else { Restart::Always }, ready, stop: stated.keep.stop, .. };
         let container = Container { id: Id::try_from(process.clone()).map_err(PlanError::from)?, image: (), lifetime: Lifetime::Stable, keep, port, on: (), .. };
-        let endpoint = EndpointSettings { aliases: (!once).then(|| vec![address]), ..EndpointSettings::default() };
-        let mut spec = spec(project, &container, base, daemon.gateway, &image.reference, &nev![bridge.clone()])?;
+        let endpoint = EndpointSettings { aliases: (!once && copies > 1).then(|| vec![address]), ..EndpointSettings::default() };
+        let pinned = PinnedImage { reference: image.reference.name.clone(), digest: image.reference.digest.clone(), credential: None };
+        let mut spec = spec(project, &container, base, daemon.gateway, &pinned, &nev![bridge.clone()])?;
         spec.body.networking_config.iter_mut().for_each(|config| config.endpoints_config = Some(HashMap::from([(bridge.clone(), endpoint.clone())])));
-        let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), .. }).collect();
-        let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, ..spec });
-        Ok(Self { reference, replica, volumes, spec, once, port, revision, attributes })
+        let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), exclusive: true, .. }).collect();
+        let (retention, drain) = release.map_or((Retention::Remove, Duration::ZERO), |_| (Retention::Keep, spec.drain));
+        let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, retention, drain, provenance, ..spec });
+        Ok(Self { reference, replica, spec, once, port })
     }
 }
 
@@ -161,18 +165,13 @@ pub(super) fn gpu_request(devices: NonZero<u16>) -> DeviceRequest {
     DeviceRequest { count: Some(NonZero::<i64>::from(devices).get()), capabilities: Some(vec![vec!["gpu".to_owned()]]), ..DeviceRequest::default() }
 }
 
-fn storage(application: &str, container: &str, target: &str) -> Result<(VolumeCreateRequest, Mount), DeploymentError> {
-    let name = format!("{RESOURCE_PREFIX}{}", super::fingerprint(&(container, target, Option::<&str>::None))?);
-    let labels = HashMap::from([(NAMESPACE.key(WorkloadLabel::Application), application.to_owned()), (NAMESPACE.key(Label::Name), container.to_owned())]);
-    let mount = Mount { typ: Some(MountType::VOLUME), source: Some(name.clone()), target: Some(target.to_owned()), ..Mount::default() };
-    Ok((VolumeCreateRequest { name: Some(name), labels: Some(labels), ..VolumeCreateRequest::default() }, mount))
+pub(crate) fn hostnames<'run>(project: &Project, runs: impl IntoIterator<Item = (&'run ProcessReference, Option<NonZero<usize>>)>) -> BTreeMap<ProcessReference, Host<String>> {
+    let network = project.network().name;
+    let hosts = runs.into_iter().map(|(run, replica)| (run.clone(), Host::Domain(format!("{}.{network}", process_name(project, run.app.name(), &run.process, replica)))));
+    hosts.collect()
 }
 
-pub(super) fn attributed(spec: &ContainerSpec, revision: Uuid, attributes: Option<usize>) -> ContainerSpec {
-    let mut launch = spec.clone();
-    launch.body.labels.get_or_insert_default().insert(NAMESPACE.key(WorkloadLabel::Release), revision.to_string());
-    if let Some(entry) = attributes.and_then(|index| launch.body.env.as_mut()?.get_mut(index)) {
-        *entry = release_attributes(entry, revision);
-    }
-    launch
+fn storage(container: &str, target: &str) -> Result<Mount, DeploymentError> {
+    let source = Some(format!("{RESOURCE_PREFIX}{}", super::fingerprint(&(container, target, Option::<&str>::None))?));
+    Ok(Mount { typ: Some(MountType::VOLUME), source, target: Some(target.to_owned()), ..Mount::default() })
 }

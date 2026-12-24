@@ -16,9 +16,10 @@ use zirbana::reference::{Id, Kind};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::ports::bindings;
 use zirbana_docker::projects::Owner;
-use zirbana_docker::{ContainerSpec, Daemon, ImageReference, Project};
+use zirbana_docker::{ContainerSpec, Daemon, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
+use zirbana_registry::PinnedImage;
 
 use super::traefik::listeners;
 use crate::containers::spec;
@@ -50,7 +51,7 @@ pub(crate) enum Definition {
 #[derive(Debug)]
 pub(crate) struct ServiceInstance<'record> {
     pub(crate) name: Name,
-    pub(crate) image: ImageReference,
+    pub(crate) image: PinnedImage,
     pub(crate) category: ServiceKind,
     pub(crate) engine: ServiceEngine,
     pub(crate) containers: Definition,
@@ -137,7 +138,7 @@ pub(crate) fn specs(
     let shared = project.network().name;
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|&(name, ..)| project.container_name(name)).unique().collect()));
     let published = fronts.into_iter().map(|(_, _, listen, _)| (listen, listen)).collect::<Vec<_>>();
-    let made = |(instance, engine, image): (&Name, ServiceEngine, &ImageReference), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
+    let made = |(instance, engine, image): (&Name, ServiceEngine, &PinnedImage), Unit { alias, exposure, container }: Unit| -> Result<ContainerSpec, DeploymentError> {
         let (lifetime, restart, owner) = lifetime.supervision(&project.container_name(instance));
         let label = || (NAMESPACE.key(WorkloadLabel::ServiceEngine), engine.to_string());
         let project = owner.map_or_else(|| project.clone(), |owner| project.clone().owned_by(owner.clone()));

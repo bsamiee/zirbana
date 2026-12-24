@@ -1,14 +1,16 @@
 use core::iter;
-use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use futures::future::{self, OptionFuture};
-use nonempty_collections::NEVec;
 use serde::Deserialize;
+use serde_json::{Map, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -26,20 +28,18 @@ pub enum Status {
     Uninitialized,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance {
     pub status: Status,
-    pub cpus: u16,
-    pub memory: u64,
-    #[serde(default)]
-    pub param: BTreeMap<String, String>,
+    pub errors: Vec<String>,
+    pub template: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Create,
     Start,
-    Edit { running: bool, settings: NEVec<String> },
+    Edit { running: bool, settings: Map<String, Value> },
     Unchanged,
 }
 
@@ -49,19 +49,6 @@ impl Change {
 
     #[must_use]
     pub const fn keeps_running(&self) -> bool { matches!(self, Self::Unchanged | Self::Edit { running: true, .. }) }
-
-    fn commands(&self, name: &str) -> Vec<Vec<String>> {
-        let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
-        match self {
-            Self::Create => vec![words(&["start", "--name", name, "--tty=false", "-"])],
-            Self::Start => vec![Lima::start_arguments(name).to_vec()],
-            Self::Edit { running, settings } => {
-                let edit = words(&["edit", "--tty=false"]).into_iter().chain(settings.iter().flat_map(|setting| ["--set".to_owned(), setting.clone()])).chain([name.to_owned()]).collect();
-                iter::chain(running.then(|| words(&["stop", name])), [edit, Lima::start_arguments(name).to_vec()]).collect()
-            }
-            Self::Unchanged => Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +67,7 @@ impl Lima {
     }
 
     #[must_use]
-    pub fn start_arguments(name: &str) -> [String; 3] { ["start", "--tty=false", name].map(str::to_owned) }
+    pub const fn start_arguments(name: &str) -> [&str; 3] { ["start", "--tty=false", name] }
 
     #[must_use]
     pub fn search_path(&self) -> &OsStr { &self.search }
@@ -92,39 +79,63 @@ impl Lima {
     }
 
     pub async fn instance(&self, name: &str) -> Result<Option<Instance>, LimaError> {
-        if !fs_err::tokio::try_exists(self.home.join(name).join("lima.yaml")).await? {
-            return Ok(None);
+        #[derive(Deserialize)]
+        struct Listed {
+            status: Status,
+            #[serde(default)]
+            errors: Vec<String>,
         }
+        let file = self.home.join(name).join("lima.yaml");
+        let written = match fs_err::tokio::read(&file).await {
+            Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(None),
+            read => read?,
+        };
         if !fs_err::tokio::try_exists(&self.program).await? {
             return Err(LimaError::NotInstalled { instance: name.to_owned(), program: self.program.clone() });
         }
-        let output = self.run(&["list", "--format", "json", name].map(str::to_owned), None).await?;
-        let listed = output.trim_ascii();
-        let decode = || serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(listed)).map_err(|source| LimaError::Decode { instance: name.to_owned(), source });
-        (!listed.is_empty()).then(decode).transpose()
+        let listed = self.run(&["list", "--format", "json", name], None).await?;
+        let Listed { status, errors } =
+            serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&listed)).map_err(|source| LimaError::Decode { instance: name.to_owned(), source })?;
+        let template = serde_saphyr::from_slice(&written).map_err(|source| LimaError::Template { file, source: Box::new(source) })?;
+        Ok(Some(Instance { status, errors, template }))
     }
 
     pub async fn apply(&self, name: &str, configuration: &Configuration, change: &Change) -> Result<(), LimaError> {
-        let configuration = matches!(change, Change::Create).then(|| serde_json::to_vec(configuration)).transpose()?;
-        for command in change.commands(name) {
-            match self.run(&command, configuration.as_deref()).await {
-                Err(failure) if change.restarts() && command.first().is_some_and(|word| word == "edit") => {
-                    return Err(match self.run(&Self::start_arguments(name), None).await {
-                        Ok(_) => failure,
-                        Err(restart) => LimaError::Restart { failure: Box::new(failure), restart: Box::new(restart) },
-                    });
+        match change {
+            Change::Create => self.run(&["start", "--name", name, "--tty=false", "-"], Some(&serde_json::to_vec(configuration)?)).await.map(drop),
+            Change::Start => self.start(name).await,
+            Change::Edit { running, settings } => {
+                let encoded = settings.iter().map(|(key, value)| format!(r#".{key} = ("{}" | @base64d | from_json)"#, STANDARD.encode(value.to_string())));
+                let arguments = ["edit".to_owned(), "--tty=false".to_owned()].into_iter().chain(encoded.flat_map(|setting| ["--set".to_owned(), setting])).chain([name.to_owned()]).collect::<Vec<_>>();
+                if *running {
+                    self.stop(name).await?;
                 }
-                outcome => drop(outcome?),
+                match self.run(&arguments, None).await {
+                    Err(failure) if *running => Err(match self.start(name).await {
+                        Ok(()) => failure,
+                        Err(restart) => LimaError::Restart { failure: Box::new(failure), restart: Box::new(restart) },
+                    }),
+                    Err(failure) => Err(failure),
+                    Ok(_) => self.start(name).await,
+                }
             }
+            Change::Unchanged => Ok(()),
         }
-        Ok(())
     }
 
-    async fn run(&self, arguments: &[String], input: Option<&[u8]>) -> Result<Vec<u8>, LimaError> {
+    pub async fn start(&self, name: &str) -> Result<(), LimaError> { self.run(&Self::start_arguments(name), None).await.map(drop) }
+
+    pub async fn stop(&self, name: &str) -> Result<(), LimaError> { self.run(&["stop", name], None).await.map(drop) }
+
+    pub async fn restart(&self, name: &str) -> Result<(), LimaError> { self.run(&["restart", name], None).await.map(drop) }
+
+    pub async fn remove(&self, name: &str) -> Result<(), LimaError> { self.run(&["delete", "--force", name], None).await.map(drop) }
+
+    async fn run(&self, arguments: &[impl AsRef<OsStr>], input: Option<&[u8]>) -> Result<Vec<u8>, LimaError> {
         let mut command = Command::new(&self.program);
         command.args(arguments).env("LIMA_HOME", &self.home).env("PATH", &self.search).kill_on_drop(true);
         command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let line = format!("{:?}", command.as_std());
+        let line = format!("{} {}", self.program.display(), arguments.first().map_or_default(|word| word.as_ref().display().to_string()));
         let mut child = command.spawn().map_err(|source| LimaError::Start { command: line.clone(), source })?;
         let feeding = OptionFuture::from(child.stdin.take().zip(input).map(async |(mut stdin, bytes)| stdin.write_all(bytes).await));
         let (output, fed) = future::join(child.wait_with_output(), feeding).await;

@@ -1,5 +1,5 @@
 use core::borrow::Borrow;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -220,7 +220,7 @@ impl<P: ServicePlacement> Bindings<'_, P> {
         app: &App,
         kept: &BTreeMap<Name, Serving<'_>>,
         access: Access<'_>,
-        processes: &BTreeMap<ProcessReference, SocketAddr>,
+        processes: &BTreeMap<ProcessReference, Host<String>>,
     ) -> Result<Vec<(VariableName, SecretString)>, NEVec<PlanError>> {
         let connections = app.connections().map(|(key, need)| {
             let variables = need.fields.into_iter().map(|field| (field.property, field.variable));
@@ -311,23 +311,17 @@ fn process_values(
     document: &Document,
     reference: &ProcessReference,
     access: Access<'_>,
-    processes: &BTreeMap<ProcessReference, SocketAddr>,
+    processes: &BTreeMap<ProcessReference, Host<String>>,
     variables: impl Iterator<Item = (Property, VariableName)>,
 ) -> Result<Vec<(VariableName, SecretString)>, PlanError> {
     let absent = |reason: &str| PlanError::unconnected(Subject::Process(reference.clone()), reason);
-    let (host, port) = match processes.get(reference) {
-        Some(address) => (ip_host(address.ip()), NonZero::new(address.port())),
-        None => {
-            let app = document.apps.iter().find(|declared| declared.id == reference.app);
-            let (app, process) = app.and_then(|app| Some((app, app.process(&reference.process)?))).ok_or_else(|| absent("has no reachable endpoint"))?;
-            let host = match access {
-                Access::Loopback => Host::Ipv4(Ipv4Addr::LOCALHOST),
-                Access::Bridge { .. } | Access::Private { .. } => Host::Domain(reference.hostname().to_string()),
-            };
-            (host, app.serving_port(process))
-        }
-    };
-    let port = port.ok_or_else(|| absent("has no serving port"))?;
+    let app = document.apps.iter().find(|declared| declared.id == reference.app);
+    let (app, process) = app.and_then(|app| Some((app, app.process(&reference.process)?))).ok_or_else(|| absent("has no reachable endpoint"))?;
+    let host = processes.get(reference).cloned().unwrap_or_else(|| match access {
+        Access::Loopback => Host::Ipv4(Ipv4Addr::LOCALHOST),
+        Access::Bridge { .. } | Access::Private { .. } => Host::Domain(reference.hostname().to_string()),
+    });
+    let port = app.serving_port(process).ok_or_else(|| absent("has no serving port"))?;
     let endpoint = Url::parse(&format!("http://{host}:{port}")).map_err(|source| absent(&source.to_string()))?;
     let values = variables.filter_map(|(property, variable)| {
         let value = match property {

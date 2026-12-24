@@ -147,7 +147,7 @@ impl Docker {
         if namespace.value(labels, Label::Time).is_none() {
             let ended = matches!(container.state, Some(ContainerSummaryStateEnum::CREATED | ContainerSummaryStateEnum::STOPPED | ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::DEAD));
             let stale = due(namespace, None, labels).is_some_and(|at| at < now) || ended && container.created.is_some_and(|created| created < helpers_before.as_second());
-            return if stale { Ok(self.remove_confirmed(id).await.map(|()| true)?) } else { Ok(false) };
+            return if stale { Ok(self.stop_and_remove(id).await.map(|()| true)?) } else { Ok(false) };
         }
         let held = match namespace.value(labels, Label::Renew) {
             Some(_) => {
@@ -160,7 +160,7 @@ impl Docker {
         if let Some(lifetime) = namespace.value(labels, Label::Expiry) {
             Deadline { at, accepted: 0 }.write(record(deadlines, lifetime)).await?;
         }
-        self.remove_confirmed(id).await.map(|()| true).map_err(NEVec::from)
+        self.stop_and_remove(id).await.map(|()| true).map_err(NEVec::from)
     }
 
     pub async fn renew(&self, namespace: &Namespace, deadlines: &Path, container: &ContainerSummary, now: Timestamp) -> Result<Option<Deadline>, NEVec<DockerError>> {

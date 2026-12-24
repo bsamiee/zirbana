@@ -204,7 +204,7 @@ fn docker(error: &DockerError) -> FailureClass {
         DockerError::Registry(source) => registry(source),
         DockerError::Ssh(source) => ssh(source),
         DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
-        DockerError::Conflict(_) | DockerError::DependencyCycle { .. } | DockerError::Exited { .. } | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
+        DockerError::Conflict(_) | DockerError::Occupied { .. } | DockerError::Exited { .. } | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
         DockerError::Encode(_) => FailureClass::Defect,
         _ => FailureClass::Unavailable,
     }

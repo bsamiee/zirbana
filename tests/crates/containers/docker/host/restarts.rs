@@ -5,9 +5,9 @@ use std::path::Path;
 
 use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
-use zirbana_docker::containers::health::probe_image;
+use zirbana_docker::containers::connections::probe_image;
 use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::{ContainerSpec, Docker, Host, ImageReference, Namespace, Project};
+use zirbana_docker::{ContainerSpec, Docker, Host, Namespace, Project};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -17,7 +17,6 @@ async fn a_project_is_planned_at_every_moment_of_its_container_restarting() -> R
     let docker = Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?;
     let project = Project::new(Namespace::new("zirbana-docker-restarts"), std::process::id().to_string());
     let image = probe_image()?;
-    docker.acquire(&image, None).await?;
     let network = docker.ensure_network(&project.namespace, project.network()).await?;
     let endpoints = HashMap::from([(project.network().name, EndpointSettings::default())]);
     let body = ContainerCreateBody {
@@ -26,7 +25,7 @@ async fn a_project_is_planned_at_every_moment_of_its_container_restarting() -> R
         networking_config: Some(NetworkingConfig { endpoints_config: Some(endpoints) }),
         ..ContainerCreateBody::default()
     };
-    let spec = ContainerSpec { project: project.clone(), name: project.container_name("loop"), identity: "loop".to_owned(), image: ImageReference::from(&image), body, .. };
+    let spec = ContainerSpec { project: project.clone(), name: project.container_name("loop"), identity: "loop".to_owned(), image, body, .. };
     let id = docker.create(&spec).await?;
     let planned = async {
         docker.api().start_container(&id, None).await?;

@@ -6,6 +6,7 @@ use itertools::Itertools;
 
 use crate::containers::{labels, name_of};
 use crate::errors::{Conflict, ConflictOwner, DockerError};
+use crate::projects::replacement::{Handover, Retention};
 use crate::projects::{Label, Observation, Project};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -70,7 +71,7 @@ impl<'held> Record<'held> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Settlement {
+pub(crate) enum Settlement {
     Kept,
     Commit,
     Finish,
@@ -78,13 +79,14 @@ pub(super) enum Settlement {
 }
 
 pub(crate) struct Transaction<'held> {
+    pub(super) key: &'held str,
     pub(super) token: &'held str,
-    pub(super) settlement: Settlement,
+    pub(crate) settlement: Settlement,
     pub(super) records: Vec<Record<'held>>,
 }
 
 impl<'held> Transaction<'held> {
-    fn new(records: Vec<(&'held str, Record<'held>)>) -> Option<Self> {
+    fn new(key: &'held str, records: Vec<(&'held str, Record<'held>)>) -> Option<Self> {
         let token = records.iter().filter(|(_, record)| record.phase != Phase::Active).map(|(token, _)| *token).all_equal_value().ok()?;
         let records = records.into_iter().filter(|(held, _)| *held == token).map(|(_, record)| record).sorted_by_key(|record| record.position).collect::<Vec<_>>();
         let [active, incoming, running, stopped, committed] =
@@ -101,20 +103,32 @@ impl<'held> Transaction<'held> {
             (0, ..) => Settlement::Restore,
             _ => return None,
         };
-        Some(Self { token, settlement, records })
+        Some(Self { key, token, settlement, records })
     }
 
     pub(super) fn predecessors(&self) -> impl DoubleEndedIterator<Item = &Record<'held>> { self.records.iter().filter(|record| !record.is_candidate()) }
 
-    pub(crate) fn holder(&self, name: &str) -> Option<(&'held str, bool)> {
-        let restores = self.settlement == Settlement::Restore;
-        let record = self.records.iter().find(|record| record.is_candidate() != restores && record.name == name)?;
-        Some((record.address, record.phase == Phase::Running))
+    fn survives(&self, record: &Record<'held>, handover: Handover) -> bool { record.is_candidate() != (handover == Handover::RollBack || self.settlement == Settlement::Restore) }
+
+    pub(crate) fn holder(&self, name: &str, handover: Handover) -> Option<(&'held str, bool)> {
+        self.records.iter().find(|record| record.name == name && self.survives(record, handover)).map(|record| (record.address, record.phase == Phase::Running))
     }
 
-    fn replaced(&self) -> impl Iterator<Item = &'held str> {
-        let restores = self.settlement == Settlement::Restore;
-        self.records.iter().filter(move |record| self.settlement != Settlement::Kept && (record.phase != Phase::Active || restores)).filter_map(|record| record.id)
+    pub(crate) fn released(&self, handover: Handover) -> impl Iterator<Item = &'held str> { self.records.iter().filter(move |record| !self.survives(record, handover)).filter_map(|record| record.id) }
+
+    pub(crate) fn addresses(&self) -> impl Iterator<Item = &'held str> { self.records.iter().map(|record| record.address) }
+
+    pub(crate) fn name(&self) -> Option<&'held str> { self.records.iter().min_by_key(|record| !record.is_candidate()).map(|record| record.name) }
+
+    pub(crate) fn superseded(&self, serving: &BTreeSet<String>, retention: Retention, serves: bool) -> Result<Handover, DockerError> {
+        let [current, previous] = [true, false].map(|candidate| self.records.iter().any(|record| record.is_candidate() == candidate && record.id.is_some_and(|id| serving.contains(id))));
+        match (current, previous, retention) {
+            (true, true, _) => Err(Conflict { name: self.name().unwrap_or_default().to_owned(), owner: ConflictOwner::Serving }.into()),
+            (true, false, Retention::Remove) => Ok(Handover::Complete),
+            (true, false, Retention::Keep | Retention::KeepRunning) => Ok(Handover::Archive),
+            (false, false, Retention::Remove) if serves => Ok(Handover::Complete),
+            (false, ..) => Ok(Handover::RollBack),
+        }
     }
 }
 
@@ -122,27 +136,22 @@ impl<'held> Transaction<'held> {
 pub(crate) struct Transactions<'held>(pub(super) BTreeMap<&'held str, Option<Transaction<'held>>>);
 
 impl<'held> Transactions<'held> {
-    pub(crate) fn read(project: &Project, containers: impl IntoIterator<Item = Named<'held>>) -> Self { Self(staged(project, containers).map(|(key, held)| (key, Transaction::new(held))).collect()) }
+    pub(crate) fn read(project: &Project, containers: impl IntoIterator<Item = Named<'held>>) -> Self {
+        Self(staged(project, containers).map(|(key, held)| (key, Transaction::new(key, held))).collect())
+    }
 
     pub(super) fn listed(project: &Project, containers: &'held [ContainerSummary]) -> Self {
         let named = containers.iter().flat_map(|held| held.names.iter().flatten().map(move |name| (name.trim_start_matches('/'), held.id.as_deref(), held.labels.as_ref())));
         Self::read(project, named)
     }
 
-    pub(super) fn get(&self, name: &str) -> Result<Option<&Transaction<'held>>, DockerError> {
+    pub(crate) fn of(&self, name: &str) -> Result<Option<&Transaction<'held>>, DockerError> {
         match self.0.get(key(name).as_str()) {
             Some(None) => Err(Conflict { name: name.to_owned(), owner: ConflictOwner::Replacement }.into()),
-            held => Ok(held.and_then(Option::as_ref)),
+            Some(held) => Ok(held.as_ref()),
+            None => Ok(self.0.values().flatten().find(|transaction| transaction.records.iter().any(|record| record.name == name))),
         }
     }
-
-    pub(crate) fn interrupted(&self, name: &str) -> Result<Option<&Transaction<'held>>, DockerError> { Ok(self.get(name)?.filter(|transaction| transaction.settlement != Settlement::Kept)) }
-
-    pub(crate) fn addresses(&self, name: &str) -> impl Iterator<Item = &'held str> {
-        self.0.get(key(name).as_str()).into_iter().flatten().flat_map(|transaction| transaction.records.iter()).filter(|record| record.phase != Phase::Active).map(|record| record.address)
-    }
-
-    pub(crate) fn replaced(&self, name: &str) -> impl Iterator<Item = &'held str> { self.0.get(key(name).as_str()).into_iter().flatten().flat_map(Transaction::replaced) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

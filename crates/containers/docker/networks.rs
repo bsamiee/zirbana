@@ -7,14 +7,12 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
-use tokio::sync::RwLock;
 use validated::Validated;
 
 use crate::client::Docker;
 use crate::containers::comparison::agrees;
 use crate::containers::{ContainerSpec, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found, unclaimed};
-use crate::projects::plan::{Inputs, Resource};
 use crate::projects::{Label, Namespace, Project, filters, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -76,16 +74,6 @@ pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectRespon
 impl Docker {
     pub async fn network(&self, name: &str) -> Result<Option<NetworkInspect>, DockerError> { found(self.api().inspect_network(name, None).await) }
 
-    pub(crate) async fn network_pin(&self, name: &str, stated: Option<&str>, inputs: &RwLock<Inputs>) -> Result<String, DockerError> {
-        let planned = inputs.read().await.network(name).map(str::to_owned);
-        match (planned, stated.filter(|id| !id.is_empty())) {
-            (Some(planned), Some(stated)) if planned != stated => Err(DockerError::InputChanged { resource: Resource::Network(name.to_owned()) }),
-            (Some(id), _) => Ok(id),
-            (None, Some(id)) => Ok(id.to_owned()),
-            (None, None) => self.network(name).await?.and_then(|network| network.id).filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(name)),
-        }
-    }
-
     pub async fn ensure_network(&self, namespace: &Namespace, request: NetworkCreateRequest) -> Result<String, DockerError> {
         let name = &request.name;
         let checked = |observed: NetworkInspect| {
@@ -114,10 +102,8 @@ impl Docker {
     pub async fn remove_owned_network(&self, project: &Project, id: &str) -> Result<(), DockerError> {
         match self.network(id).await? {
             None => Ok(()),
-            Some(held) if held.id.as_deref() == Some(id) && project.owns(held.labels.as_ref()) && project.label(held.labels.as_ref(), Label::Session).is_none() => {
-                self.remove_network(held.name.as_deref().unwrap_or(id), id).await?;
-                self.network(id).await?.is_none().ok_or_else(|| DockerError::NotRemoved { subject: id.to_owned() })
-            }
+            Some(held) if held.id.as_deref() == Some(id) && project.owns(held.labels.as_ref()) && project.label(held.labels.as_ref(), Label::Session).is_none() =>
+                self.remove_network(held.name.as_deref().unwrap_or(id), id).await,
             Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Network(held.id) }.into()),
         }
     }

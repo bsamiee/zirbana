@@ -32,6 +32,7 @@ pub enum ConflictOwner {
     ForeignNetwork { container: String },
     Volume,
     Replacement,
+    Serving,
 }
 
 impl fmt::Display for Conflict {
@@ -46,7 +47,8 @@ impl fmt::Display for Conflict {
             ConflictOwner::NetworkSettings(settings) => write!(out, "network `{name}` differs in {}", settings.iter().format(", ")),
             ConflictOwner::ForeignEndpoint(id) => write!(out, "network `{name}` has an endpoint of container `{id}` outside this change"),
             ConflictOwner::ForeignNetwork { container } => write!(out, "container `{container}` is attached to network `{name}`, which this project does not own"),
-            ConflictOwner::Replacement => write!(out, "an interrupted replacement of `{name}` holds containers no recovery explains"),
+            ConflictOwner::Replacement => write!(out, "an unfinished replacement of `{name}` holds containers this change cannot settle"),
+            ConflictOwner::Serving => write!(out, "clients still use both `{name}` and its predecessor"),
         }
     }
 }
@@ -79,12 +81,8 @@ pub enum DockerError {
     Encode(#[from] serde_json::Error),
     #[error("{}", _0.iter().format("\n"))]
     Conflict(NEVec<Conflict>),
-    #[error("Docker changes have a dependency cycle among {resources:?}")]
-    DependencyCycle { resources: Vec<Resource> },
-    #[error("Docker resource {resource:?} changed since it was observed")]
+    #[error("{resource} changed since it was observed")]
     InputChanged { resource: Resource },
-    #[error("Docker still reports `{subject}` after removal")]
-    NotRemoved { subject: String },
     #[error("Docker could not publish host port {port} because it is already allocated")]
     PortAllocated { port: NonZero<u16>, source: Error },
     #[error("container `{name}` is not ready: {reason}")]
@@ -103,6 +101,8 @@ pub enum DockerError {
     Unretainable { name: String },
     #[error("uploading `{path}` to the candidate for `{name}` would overwrite its predecessor's storage")]
     SharedUpload { name: String, path: String },
+    #[error("the image of container `{name}` already holds `{path}`")]
+    Occupied { name: String, path: String },
     #[error("network namespace of container `{container}` is shared, so its connections are not its own")]
     SharedNetwork { container: String },
     #[error("a deadline falls outside the range of a timestamp")]

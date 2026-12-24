@@ -7,7 +7,7 @@ use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
 use tokio::time::timeout;
 
 use crate::client::{Docker, joined};
-use crate::containers::exec::{Exit, Limits, Output, collect};
+use crate::containers::exec::{Exit, ExitCause, Limits, Output, collect};
 use crate::containers::health::unchecked;
 use crate::errors::DockerError;
 use crate::projects::warn;
@@ -50,7 +50,7 @@ impl Temporary {
                 captured = &mut reading => { let captured = captured?; start.await?; captured }
             };
             match self.docker.wait_exit(id, None).await? {
-                Exit { status, message: Some(error) } => Err(DockerError::operation("wait for container", id)(Error::DockerContainerWaitError { error, code: status })),
+                Exit { status, cause: Some(ExitCause::Engine(error)) } => Err(DockerError::operation("wait for container", id)(Error::DockerContainerWaitError { error, code: status })),
                 Exit { status, .. } => Ok(Output { status, ..captured }),
             }
         })

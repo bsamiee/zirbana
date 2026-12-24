@@ -18,7 +18,6 @@ use zirbana::container::Container;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::resource::postgres::Setting;
-use zirbana_docker::images::ImageReference;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_placement::catalog::{Generated, Requirements, Routing, ServiceEngine, interface, ports, requirements};
@@ -257,10 +256,9 @@ impl<'definition> Services<'definition> {
                 (None, None) => return Err(DeploymentError::UnsupportedEngine { category, engine }),
             };
             volumes.extend(plan.volume.as_ref().map(|unit| Volume { instance: name.clone(), unit: unit.clone(), postgres: installation }));
-            Ok::<_, DeploymentError>((ServiceInstance { name: name.clone(), image: ImageReference::from(&image), category, engine, containers, ports: &stored.instance.ports }, image))
+            Ok::<_, DeploymentError>(ServiceInstance { name: name.clone(), image, category, engine, containers, ports: &stored.instance.ports })
         });
-        let (instances, members): (Vec<_>, Vec<_>) = instances.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
-        let mut parts = specs(self.project, instances, declared, daemon, lifetime)?;
+        let mut parts = specs(self.project, instances.collect::<Result<_, _>>()?, declared, daemon, lifetime)?;
         private.inspect(|private| private.publish(&mut parts, self.entries.iter().map(|plan| (plan.source.name(), plan.source.category)), record, &observed));
         let live = &observed;
         let pending = stream::iter(parts.iter().filter_map(|group| Some((group.first(), postgres.get(&group.first().name)?))))
@@ -275,18 +273,9 @@ impl<'definition> Services<'definition> {
             Pending::Reload(reload) => Either::Right(reload),
         });
         observed.pending_restart.extend(restarts);
-        observed.retained_containers.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
-        let origin = ingress.and_then(|scope| Some((scope.origin?, scope.routed)));
-        let (pulled, plan) = container_plan(self.project, (declared, origin), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
-        let handovers = ingress
-            .into_iter()
-            .flat_map(|scope| {
-                let retained = observed.containers.iter().filter(move |container| scope.protects(container)).filter_map(|container| ContainerScope::declared(self.project, container));
-                scope.routed.iter().cloned().chain(retained)
-            })
-            .map(|id| self.project.container_name(id.name()))
-            .collect();
-        Ok(Operations { images: plan.images(iter::chain(&pulled, &members))?, plan, reloads, volumes, handovers })
+        observed.serving.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
+        let plan = container_plan(self.project, (declared, ingress), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
+        Ok(Operations { plan, reloads, volumes })
     }
 
     pub(crate) async fn reconcile(

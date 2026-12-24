@@ -10,8 +10,8 @@ use serde::de::IgnoredAny;
 use zirbana_registry::{PinnedImage, platforms};
 
 use crate::client::Docker;
+use crate::containers::connections::IMAGES;
 use crate::containers::exec::Limits;
-use crate::containers::health::IMAGES;
 use crate::containers::is_running;
 use crate::containers::temporary::Temporary;
 use crate::errors::{DockerError, decode};

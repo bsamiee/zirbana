@@ -15,9 +15,9 @@ use zirbana_deployment::containers::declared;
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::ownership::project;
 use zirbana_docker::projects::plan::{Change, Plan};
-use zirbana_docker::{Docker, DockerError, ImageReference, Label, Project};
+use zirbana_docker::{Docker, DockerError, Label, Project};
 use zirbana_placement::resources::resolved;
-use zirbana_registry::{PinnedImage, RegistryError};
+use zirbana_registry::PinnedImage;
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
@@ -60,22 +60,17 @@ impl Trial {
         let resources = resolved(&document, SYSTEM).map_err(|errors| format!("resolve local containers: {errors:?}"))?;
         let (seen, daemon) = tokio::join!(self.docker.observe_project(&self.project, BOUND), self.docker.daemon());
         let (seen, gateway) = (seen.map_err(|errors| format!("observe project: {errors:?}"))?, daemon?.gateway);
-        let (now, image, deadlines) = (Timestamp::now(), ImageReference::from(&PinnedImage::parse(BASE)?), BTreeMap::new());
+        let (now, image, deadlines) = (Timestamp::now(), PinnedImage::parse(BASE)?, BTreeMap::new());
         let desired = resources.containers.iter().map(|row| declared(&self.project, row, gateway, &image, now, (&seen.containers, &deadlines))).collect::<Result<Vec<_>, _>>()?;
         Ok(Plan::new(&self.project, &desired, &[], &seen)?)
     }
 
-    pub(super) async fn execute(&self, plan: Plan) -> Result<(), NEVec<DockerError>> {
-        let images = images(&plan).map_err(DockerError::from)?;
-        self.docker.apply_plan(&self.project, plan, images, &BTreeSet::new(), BOUND).await
-    }
+    pub(super) async fn execute(&self, plan: Plan) -> Result<(), NEVec<DockerError>> { self.docker.apply_plan(&self.project, plan, BOUND).await.map(drop) }
 
     pub(super) async fn apply(&self, rows: Value) -> Result<(), Box<dyn Error>> { self.execute(self.plan(rows).await?).await.map_err(|errors| format!("apply local containers: {errors:?}").into()) }
 }
 
-pub(super) fn images(plan: &Plan) -> Result<Vec<PinnedImage>, RegistryError> { plan.images([&PinnedImage::parse(BASE)?]) }
-
-pub(super) fn changes(plan: &Plan) -> Vec<&Change> { plan.create.iter().chain(plan.levels.iter().flatten()).chain(&plan.remove).collect() }
+pub(super) fn changes(plan: &Plan) -> Vec<&Change> { plan.changes().collect() }
 
 pub(super) async fn trial(purpose: &str, run: impl AsyncFnOnce(&Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let backend = unique(purpose);

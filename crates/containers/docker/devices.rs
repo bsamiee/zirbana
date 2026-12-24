@@ -115,7 +115,7 @@ fn gpu(name: &str) -> Option<String> {
 
 fn distinct<'gpu>(offered: &BTreeSet<&'gpu str>, gpus: &'gpu BTreeMap<String, BTreeSet<String>>) -> BTreeMap<&'gpu BTreeSet<String>, &'gpu str> {
     let mut names = offered.iter().copied().filter(|&name| name != "nvidia.com/gpu=all").collect::<Vec<_>>();
-    names.sort_by_key(|&name| (uuid(name), core::cmp::Reverse(name)));
+    names.sort_by_key(|&name| (identity(name).is_some(), core::cmp::Reverse(name)));
     names
         .into_iter()
         .filter_map(|name| {
@@ -125,8 +125,9 @@ fn distinct<'gpu>(offered: &BTreeSet<&'gpu str>, gpus: &'gpu BTreeMap<String, BT
         .collect()
 }
 
-fn uuid(name: &str) -> bool {
-    name.split_once('=').and_then(|(_, identity)| identity.split_once('-')).is_some_and(|(kind, identity)| matches!(kind, "GPU" | "MIG") && Uuid::try_parse(identity).is_ok())
+pub(crate) fn identity(name: &str) -> Option<(&str, Uuid)> {
+    let (kind, identity) = name.split_once('=').map_or(name, |(_, identity)| identity).split_once('-')?;
+    matches!(kind, "GPU" | "MIG").then_some((kind, Uuid::try_parse(identity).ok()?))
 }
 
 fn active(container: &ContainerInspectResponse) -> bool {

@@ -5,9 +5,9 @@ use std::path::Path;
 
 use bollard::models::{ContainerCreateBody, ExecConfig};
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
+use zirbana_docker::containers::connections::probe_image;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::File;
-use zirbana_docker::containers::health::probe_image;
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::{Docker, Host};
 use zirbana_registry::PinnedImage;
