@@ -23,9 +23,6 @@ use zirbana_object_storage::StorageError;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_postgres::PostgresError;
-use zirbana_provisioning::claim;
-use zirbana_provisioning::journal::Fault;
-use zirbana_provisioning::reconciler::Rejection;
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
@@ -223,8 +220,6 @@ pub enum DeploymentError {
     Unsupported { target: Name, reason: String },
     #[error("{target} {reason}")]
     Resource { target: Box<OperationTarget>, reason: String },
-    #[error(transparent)]
-    Request(Box<zirbana_provisioning::journal::Refusal<OperationTarget>>),
     #[error("{}", .0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Applications(NEVec<LaunchFailure>),
     #[error("{}", .0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
@@ -317,11 +312,6 @@ impl DeploymentError {
         }
         match self {
             Self::Store(error) => store(error),
-            Self::Request(refusal) => match refusal.fault {
-                Fault::Drifted { .. } | Fault::Superseded { .. } => Some(Recovery::Replan),
-                Fault::Open { .. } | Fault::Predecessor { .. } | Fault::Unfinished { .. } | Fault::Unresolved { .. } => Some(Recovery::RepairState),
-                _ => None,
-            },
             Self::Retirement(error) => match error.as_ref() {
                 retirement::RemovalError::ProviderPending => Some(Recovery::ResumeRetirement),
                 retirement::RemovalError::Drift | retirement::RemovalError::DifferentEngine { .. } => Some(Recovery::Replan),
@@ -430,25 +420,6 @@ impl From<DnsError> for DeploymentError {
     fn from(value: DnsError) -> Self { Self::Account(value.into()) }
 }
 
-impl Rejection for DeploymentError {
-    fn rejected(&self) -> bool {
-        match self {
-            Self::Account(source) => source.rejected(),
-            Self::Resource { .. } | Self::Retirement(_) | Self::Unsupported { .. } => true,
-            _ => false,
-        }
-    }
-}
-
-impl From<claim::Failure> for DeploymentError {
-    fn from(value: claim::Failure) -> Self {
-        match value {
-            claim::Failure::State(source) => Self::Store(source),
-            claim::Failure::Record(source) => Self::Decode(source),
-        }
-    }
-}
-
 impl From<ProviderError> for DeploymentError {
     fn from(value: ProviderError) -> Self { Self::Account(value.into()) }
 }
@@ -462,7 +433,6 @@ macro_rules! converted {
 }
 
 converted! {
-    zirbana_provisioning::journal::Refusal<OperationTarget> => |value| Self::Request(Box::new(value)),
     CollectionError => |value| Self::Metrics(Box::new(value)),
     crate::ownership::CheckoutError => |value| DriverError::from(value).into(),
     crate::requests::DaemonError => |value| Self::Daemon(Box::new(value)),
@@ -488,8 +458,6 @@ where DriverError: From<E>
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn refused(target: &OperationTarget, reason: impl Into<String>) -> DeploymentError { DeploymentError::Resource { target: Box::new(target.clone()), reason: reason.into() } }
 
 #[expect(clippy::ref_option, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
 fn stranger(app: &Name, held: &Option<NEVec<Name>>, out: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -21,6 +21,7 @@ pub mod network;
 pub mod observation;
 pub mod ownership;
 pub mod plan;
+mod provisioning;
 pub mod record;
 mod release;
 mod remote;

@@ -5,18 +5,12 @@ use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, stream};
 use hmac_sha256::Hash;
 use jiff::Timestamp;
-use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 use zirbana::machine::{Capacity, ExistingPolicy, Machine, Server};
 use zirbana::names::Name;
-use zirbana_accounts::Observation;
 use zirbana_compute::machines::{self, Change, CreateRequest, MachineIdentity, Machines, NetworkAttachment, Receipt};
 use zirbana_machine::cloud_init::{CloudInit, wait};
-use zirbana_provisioning::change::Key;
-use zirbana_provisioning::claim::Shared;
-use zirbana_provisioning::journal::Provisioning;
-use zirbana_provisioning::reconciler::{Attempt, Reconciler, Repetition};
 use zirbana_ssh::SshError;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::errors::StateFailure;
@@ -27,7 +21,8 @@ use crate::accounts::compute::is_ordered;
 use crate::accounts::{AccountError, Accounts};
 use crate::inventory::Provision;
 use crate::machines::connections::{Connections, address, enrolled, login_key};
-use crate::record::{Allocation, Deployed, Dispatch, provisioning};
+use crate::provisioning::{Provisioning, Steps};
+use crate::record::{Allocation, Deployed, Dispatch};
 use crate::report::Plan;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -284,7 +279,9 @@ fn identity(machine: &Machine, prior: Option<&str>, native: &str) -> Result<(), 
     prior.is_none_or(|prior| prior == native).then_some(()).ok_or_else(|| unsupported(machine, format!("the provider instance changed to {native}")))
 }
 
-pub(crate) fn provider_scope(capacity: &Capacity) -> Result<Option<Value>, DeploymentError> { capacity.provider_scope().map(serde_json::to_value).transpose().map_err(DeploymentError::from) }
+pub(crate) fn provider_scope(capacity: &Capacity) -> Result<Option<serde_json::Value>, DeploymentError> {
+    capacity.provider_scope().map(serde_json::to_value).transpose().map_err(DeploymentError::from)
+}
 
 fn verify_reference(machine: &Machine, held: Option<&Allocation>, reference: &str) -> Result<(), DeploymentError> {
     let allowed = held.is_none_or(|Allocation { request, id, immutable_id, .. }| {
@@ -312,7 +309,7 @@ pub(crate) async fn adopt(connections: &Connections<'_>, machine: &Machine, revi
     let current = located(accounts, &machine.capacity, id).await?;
     let connection = connections.open_instance(machine, &current, claim.state()).await?;
     let trusted = enrolled(machine, claim.state(), &connection)?;
-    adopt_existing(machine, accounts, (id, &current.id), &provisioning(claim, revision, Some(deadline))).await?;
+    adopt_existing(machine, accounts, (id, &current.id), &mut Provisioning { claim, revision, deadline: Some(deadline) }).await?;
     record_host(claim, machine.id.name(), trusted.clone()).await?;
     Ok(trusted)
 }
@@ -321,9 +318,9 @@ async fn adopt_existing<'native>(
     machine: &Machine,
     accounts: &Accounts,
     (reference, immutable): (&'native str, &'native str),
-    run: &Provisioning<Shared<'_, '_, Deployed>>,
+    run: &mut Provisioning<'_, '_>,
 ) -> Result<MachineIdentity<'native>, DeploymentError> {
-    let (name, state) = (machine.id.name(), run.journal.state());
+    let (name, state) = (machine.id.name(), run.state());
     let held = state.contents.servers.get(name);
     verify_scope(&machine.capacity, held)?;
     identity(machine, held.and_then(record_identity), immutable)?;
@@ -336,11 +333,8 @@ async fn adopt_existing<'native>(
         return Ok(MachineIdentity { id: reference, immutable, owner: Some(owner) });
     }
     let ordered = recorded.clone().filter(|id| id.action == OperationAction::Create && outcome(id).is_none() && state.journal().get(id).is_some());
-    let target = OperationTarget::Machine(machine.id.clone());
-    let adopted = recorded.filter(|id| id.action == OperationAction::Adopt && !matches!(outcome(id), Some(OperationOutcome::Rejected { .. })));
-    let open = || state.journal().unsettled_for(&target, OperationAction::Adopt).map(|(id, _)| id.clone());
-    let id = adopted.or_else(open).unwrap_or_else(|| OperationId { revision: Revision::new(Timestamp::now()), target: target.clone(), action: OperationAction::Adopt });
-    let settled = outcome(&id).is_some();
+    let adopted = recorded.filter(|id| id.action == OperationAction::Adopt && (id.revision == run.revision || !matches!(outcome(id), Some(OperationOutcome::Rejected { .. }))));
+    let id = adopted.unwrap_or_else(|| run.operation(&OperationTarget::Machine(machine.id.clone()), OperationAction::Adopt));
     let allocation = Allocation {
         request: held.map_or_else(|| reference.to_owned(), |entry| entry.request.clone()),
         launch: None,
@@ -352,7 +346,7 @@ async fn adopt_existing<'native>(
         receipt: None,
     };
     let owner = run
-        .journal
+        .claim
         .update(|draft| {
             draft.contents.servers.insert(name.clone(), allocation);
             let (journal, now) = (draft.journal_mut(), Timestamp::now());
@@ -361,35 +355,32 @@ async fn adopt_existing<'native>(
             journal.intend(&id, now, Some(machine.id.clone()))
         })
         .await?;
-    let native = MachineIdentity { id: reference, immutable, owner: Some(owner) };
-    if !(settled && machines(accounts, machine).await?.is_adopted(native).await?) {
-        change(accounts, machine, native, OperationAction::Adopt, run).await?;
-    }
-    Ok(native)
+    let target = MachineIdentity { id: reference, immutable, owner: Some(owner) };
+    change(accounts, machine, target, &id, run).await?;
+    Ok(target)
 }
 
-async fn change(accounts: &Accounts, machine: &Machine, target: MachineIdentity<'_>, action: OperationAction, run: &Provisioning<Shared<'_, '_, Deployed>>) -> Result<bool, DeploymentError> {
+async fn change(accounts: &Accounts, machine: &Machine, target: MachineIdentity<'_>, id: &OperationId, run: &mut Provisioning<'_, '_>) -> Result<bool, DeploymentError> {
     let machines = machines(accounts, machine).await?;
-    let server = Reconciler::new(
-        Repetition::Conditional,
+    let steps = Steps::of(
         async |_| {
-            if action == OperationAction::Adopt && !machines.is_adopted(target).await? {
+            if id.action == OperationAction::Adopt && !machines.is_adopted(target).await? {
                 return Ok(None);
             }
             let current = read_machine(&machines, &machine.capacity, target.id).await?;
             identity(machine, Some(target.immutable), &current.id)?;
-            Ok(Some(Observation::new(target.id, current.id.clone(), target.owner, current.is_running(), current)))
+            Ok(Some(current))
         },
         |found, _| {
-            found.is_some_and(|found| match action {
-                OperationAction::PowerOff => found.observed.is_stopped(),
-                OperationAction::PowerOn => found.observed.is_running(),
-                OperationAction::Resize => machines.matches_size(&found.observed),
+            found.is_some_and(|found| match id.action {
+                OperationAction::PowerOff => found.is_stopped(),
+                OperationAction::PowerOn => found.is_running(),
+                OperationAction::Resize => machines.matches_size(found),
                 _ => true,
             })
         },
-        async |_, Attempt { request, .. }| {
-            Ok::<_, DeploymentError>(match action {
+        async |_, request| {
+            Ok(match id.action {
                 OperationAction::PowerOff => machines.update(target, Change::Power(false), request).await,
                 OperationAction::PowerOn => machines.update(target, Change::Power(true), request).await,
                 OperationAction::Resize => machines.update(target, Change::Resize, request).await,
@@ -398,8 +389,7 @@ async fn change(accounts: &Accounts, machine: &Machine, target: MachineIdentity<
         },
         async |operation| machines.status(operation).await,
     );
-    let key = Key { address: OperationTarget::Machine(machine.id.clone()), action: action.into() };
-    Ok(server.converge(run, key, Value::Null.into()).await?.1.is_ready())
+    Ok(run.converge(id, Steps { machine: Some(machine.id.clone()), ..steps }).await?.is_ready())
 }
 
 async fn existing(
@@ -434,7 +424,8 @@ async fn existing(
     let may_resize = policy == ExistingPolicy::Resize && !machines.matches_size(&observed);
     (!may_resize || !is_ordered(&machine.capacity)).then_some(()).ok_or_else(|| unsupported(machine, "this provider needs a separate resize or billing request"))?;
     let owning = match policy {
-        ExistingPolicy::Adopt | ExistingPolicy::Resize => Some(adopt_existing(machine, accounts, (reference, immutable), &provisioning(claim, revision, Some(rollout.deadline))).await?),
+        ExistingPolicy::Adopt | ExistingPolicy::Resize =>
+            Some(adopt_existing(machine, accounts, (reference, immutable), &mut Provisioning { claim, revision, deadline: Some(rollout.deadline) }).await?),
         ExistingPolicy::Observe => {
             let scope = provider_scope(&machine.capacity)?;
             let request = held.map_or_else(|| reference.to_owned(), |entry| entry.request.clone());
@@ -453,10 +444,11 @@ async fn existing(
     };
     let current = match (policy, owning, may_resize, observed.is_running()) {
         (ExistingPolicy::Resize, Some(target), true, _) | (ExistingPolicy::Resize, Some(target), false, false) => {
-            let run = provisioning(claim, revision, Some(rollout.deadline));
+            let mut run = Provisioning { claim, revision, deadline: Some(rollout.deadline) };
             let resizing: &[_] = if may_resize { &[OperationAction::PowerOff, OperationAction::Resize] } else { &[] };
             for action in resizing.iter().copied().chain([OperationAction::PowerOn]) {
-                change(accounts, machine, target, action, &run).await?;
+                let id = run.operation(&OperationTarget::Machine(machine.id.clone()), action);
+                change(accounts, machine, target, &id, &mut run).await?;
             }
             Some(read(immutable).await?)
         }
@@ -616,8 +608,8 @@ pub(crate) async fn repair(connections: &Connections<'_>, machine: &Machine, cla
         let allocated = held.and_then(|held| claim.state().journal().get(held.operation.as_ref()?)).filter(|held| held.outcome() == Some(&OperationOutcome::Applied));
         let owner = if operation.action == OperationAction::Adopt { Some(entry.request()) } else { allocated.map(Operation::request) };
         if owner.is_some() {
-            let run = &provisioning(claim, operation.revision, None);
-            change(accounts, machine, MachineIdentity { id, immutable: &instance.id, owner }, operation.action, run).await?;
+            let run = &mut Provisioning { claim, revision: operation.revision, deadline: None };
+            change(accounts, machine, MachineIdentity { id, immutable: &instance.id, owner }, &operation, run).await?;
         }
     }
     if let Ok(Some(connected)) = &connection

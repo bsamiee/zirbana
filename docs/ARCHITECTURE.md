@@ -33,7 +33,7 @@ Direct `apply` plans from current inputs. A [saved deployment](../crates/infrast
 
 [State](../crates/infrastructure/state/) stores a snapshot, release history and ordered journal per environment. A local file lock or conditional write to a dedicated S3-compatible bucket grants one writer. A bucket claim can outlive its process. A saved plan compares its state basis to the complete snapshot it was prepared against. The basis cannot establish that a supplier's live resource is unchanged.
 
-[Provisioning](../crates/infrastructure/provisioning/) records a request before dispatch and addresses it by the resource it changes. The caller supplies the read, completion predicate, submission and status operations, and declares how a request can be repeated. A lost reply, an expired operation, a late failure, a live predecessor and an unowned object each have their own result.
+[Provisioning](../crates/infrastructure/deployment/provisioning.rs) records a request before dispatch. Its private `Resource` trait identifies an observed object. The caller supplies the read, completion predicate, submission and status operations. Each implementation determines which identifiers survive replacement, which requests can be retried and how a lost reply can be recovered.
 
 - Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
 - Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible
@@ -49,19 +49,18 @@ Paths below start at [crates](../crates/). Each category groups packages. The pu
 | :-----: | :--------------- | :----------------------------------------- | :------------------------------------- |
 |  [01]   | `definition`     | `project`, `bindings`                      | Model and builders                     |
 |  [02]   | `definition`     | `configuration`, `resources`               | App access and connection types        |
-|  [03]   | `infrastructure` | `deployment`, `placement`, `mcp`           | Resolution, operations and clients     |
-|  [04]   | `infrastructure` | `provisioning`, `state`                    | Change graphs, execution and records   |
-|  [05]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
-|  [06]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
-|  [07]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |
-|  [08]   | `storage`        | `object-storage`, `backup`                 | Buckets, archives and retention        |
-|  [09]   | `networking`     | `virtual-networks`, `mesh-networks`        | Cloud networks and peers               |
-|  [10]   | `networking`     | `dns`, `reverse-proxy`, `edge`             | Names, routes, tunnels and caching     |
-|  [11]   | `hosts`          | `terminal`, `ssh`, `machine`, `filesystem` | Processes, host operations and files   |
-|  [12]   | `hosts`          | `service-manager`, `leases`, `lima`        | Supervision, holders and local VMs     |
-|  [13]   | `messaging`      | `jobs`                                     | Queues, workflows and streams          |
-|  [14]   | `observability`  | `telemetry`, `monitoring`                  | Signals, probes, objectives and alerts |
-|  [15]   | `security`       | `secret-stores`                            | Doppler secret retrieval               |
+|  [03]   | `infrastructure` | `deployment`, `placement`, `state`, `mcp`  | Resolution, execution and records      |
+|  [04]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
+|  [05]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
+|  [06]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |
+|  [07]   | `storage`        | `object-storage`, `backup`                 | Buckets, archives and retention        |
+|  [08]   | `networking`     | `virtual-networks`, `mesh-networks`        | Cloud networks and peers               |
+|  [09]   | `networking`     | `dns`, `reverse-proxy`, `edge`             | Names, routes, tunnels and caching     |
+|  [10]   | `hosts`          | `terminal`, `ssh`, `machine`, `filesystem` | Processes, host operations and files   |
+|  [11]   | `hosts`          | `service-manager`, `leases`, `lima`        | Supervision, holders and local VMs     |
+|  [12]   | `messaging`      | `jobs`                                     | Queues, workflows and streams          |
+|  [13]   | `observability`  | `telemetry`, `monitoring`                  | Signals, probes, objectives and alerts |
+|  [14]   | `security`       | `secret-stores`                            | Doppler secret retrieval               |
 
 Application-facing libraries consume plain inputs. The packages that interpret the project model are bindings, configuration, placement, state, deployment and MCP. Shared provider clients belong in accounts. Each capability owns its provider-specific protocol, native IDs and supported operations. The definition can expose provider choices explicitly without selecting an unrelated service.
 
@@ -69,6 +68,6 @@ Application-facing libraries consume plain inputs. The packages that interpret t
 
 Extend the saved deployment format to describe each operation by address, action, dependencies, typed inputs, live prerequisites, data effects, cost and artifact identities. Inputs produced by earlier operations refer to the producer and its output. Values needed only during execution are resolved then. A stale prerequisite stops the affected work and its dependents.
 
-[Provisioning](../crates/infrastructure/provisioning/README.md) holds that model: a graph of changes, its execution and the recovery of each recorded request. Deployment uses its request recovery today and still orders a named apply by hand in [remote](../crates/infrastructure/deployment/remote.rs). Describe each step there as a change. An address claim must cover every affected shared object, including a shared database server. Different apps can proceed independently only when their claims and dependencies permit it.
+Keep scheduling and recovery in deployment until the common protocol works across a provider request and a host change. Extract the reusable operation model into `infrastructure/provisioning` when it can run with ordinary inputs. An address claim must cover every affected shared object, including a shared database server. Different apps can proceed independently only when their claims and dependencies permit it.
 
 Controller responsibilities include schedules, drift, renewal and event delivery. A machine agent observes local workloads and applies host operations. A client can drive a one-off change without either role. A plan that requires continuing work must identify where the work runs after the client exits. [Roadmap](ROADMAP.md) specifies the remaining implementation and [releases](design/releases.md) defines the recovery contract.

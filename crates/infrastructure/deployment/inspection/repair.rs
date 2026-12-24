@@ -12,8 +12,6 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Docker, Project};
-use zirbana_provisioning::claim::request;
-use zirbana_provisioning::reconciler::Receipt;
 use zirbana_state::environment::{Claim, DeploymentIdentity, Holder};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
@@ -26,7 +24,7 @@ use crate::machines::connections::{Connections, enrolled};
 use crate::ownership::project;
 use crate::record::Deployed;
 use crate::remote::{environment_store, server};
-use crate::{DeploymentError, application, ingress, network, retirement, storage};
+use crate::{DeploymentError, application, ingress, network, provisioning, retirement, storage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -266,16 +264,11 @@ impl Recovery<'_> {
                 let latest = claim.state().journal().get(id).unwrap_or(entry);
                 match id.action {
                     OperationAction::Retire => "removal is unconfirmed. Run `destroy` again to review what remains".to_owned(),
-                    _ => pending(id, latest),
+                    _ => provisioning::pending(latest),
                 }
             })
         }))
     }
-}
-
-fn pending(id: &OperationId, operation: &Operation) -> String {
-    let receipt = request(id, operation).and_then(|request| Receipt::of(&request));
-    receipt.map_or_else(|error| error.to_string(), |receipt| receipt.map_or_else(|| "the operation has no confirmed outcome".to_owned(), |receipt| receipt.dispatch.to_string()))
 }
 
 fn isolated<T>(result: Result<T, DeploymentError>) -> Result<Result<T, String>, DeploymentError> {

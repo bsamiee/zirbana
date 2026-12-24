@@ -23,7 +23,8 @@ use crate::DeploymentError;
 use crate::accounts::AccountError;
 use crate::host::{Host, Run, processors};
 use crate::ownership::project;
-use crate::record::{Deployed, provisioning};
+use crate::provisioning::Provisioning;
+use crate::record::Deployed;
 use crate::remote::environment_store;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,9 +165,7 @@ impl Retirement {
                         let blocked = clients || outcomes.iter().any(|outcome| outcome.blocks_provider(&excluded));
                         (!blocked || current.power.is_none()).then_some(()).ok_or_else(|| RemovalError::refused("cannot retire a service while another workload could still be using it"))?;
                         let request = inputs.named.retire_machines.iter().find(|request| &request.machine == machine).ok_or(RemovalError::Drift)?;
-                        let run = provisioning(claim, self.revision, Some(deadline));
-                        let removed = provider::remove(request, accounts, current, &run).await?;
-                        Ok(Outcome::Removed(run.journal.operation(removed).ok_or(RemovalError::Drift)?))
+                        Ok(Outcome::Removed(provider::remove(request, accounts, current, &mut Provisioning { claim, revision: self.revision, deadline: Some(deadline) }).await?))
                     }
                     (OperationTarget::Container { machine, engine, identity } | OperationTarget::Network { machine, engine, identity }, effect) => {
                         let view = machines.get(machine).ok_or(RemovalError::Drift)?;
@@ -207,15 +206,15 @@ impl Retirement {
                     (_, Effect::Resource { resource }) => {
                         let same = matches!(current, Some(Effect::Resource { resource: found }) if found == resource || found.is_none());
                         same.ok_or(RemovalError::Drift)?;
-                        let run = &provisioning(claim, self.revision, Some(deadline));
+                        let run = &mut Provisioning { claim, revision: self.revision, deadline: Some(deadline) };
                         if matches!(current, Some(Effect::Resource { resource: None }))
                             && matches!(target, OperationTarget::Disk(_) | OperationTarget::Snapshot(_) | OperationTarget::Image(_) | OperationTarget::ManagedDatabase(_) | OperationTarget::Address(_))
                         {
-                            let forgotten = run.forget::<_, DeploymentError>(target).await?;
-                            return Ok(Outcome::Recovered(forgotten.and_then(|request| run.journal.operation(request)).ok_or(RemovalError::Drift)?));
+                            let id = run.operation(target, OperationAction::Retire);
+                            run.forget(target).await?;
+                            return Ok(Outcome::Recovered(id));
                         }
-                        let removed = removal.remove(target, machines.values().map(|runtime| &runtime.docker), run).await?;
-                        Ok(Outcome::Removed(run.journal.operation(removed).ok_or(RemovalError::Drift)?))
+                        Ok(Outcome::Removed(removal.remove(target, machines.values().map(|runtime| &runtime.docker), run).await?))
                     }
                     _ => Err(RemovalError::Drift.into()),
                 }
