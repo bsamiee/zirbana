@@ -741,9 +741,9 @@ async fn a_route_moves_with_each_release_and_survives_an_interrupted_and_a_faile
     Box::pin(prepared("release-route", (json!([app(answering("first"))]), json!([]), None), async |trial| {
         let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
         let stated = |from: &str, to: &str| -> io::Result<()> { fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(from, to)) };
-        let zone = json!({ "cloudflare.zone": { "id": "zone:example.org" } });
+        let zone = r#""zone":{"cloudflare.zone":{"id":"zone:example.org"}},"#;
         let routes = r#","routes":[{"target":"app:web/process:serve","visibility":"private"}]"#;
-        stated(r#""id":"environment:production""#, &format!(r#""id":"environment:production","zone":{zone},"ingress":{{"machine":"machine:web"}}{routes}"#))?;
+        stated(r#""id":"environment:production""#, &format!(r#""id":"environment:production",{zone}"ingress":{{"machine":"machine:web"}}{routes}"#))?;
         let proxy = format!("zirbana.{}.ingress.proxy", trial.project);
         let served = async |held: &Trial| -> Option<String> {
             let command = ["wget", "-qO-", "--header", "Host: example.org", "http://127.0.0.1:8081/"].map(str::to_owned);
@@ -776,7 +776,7 @@ async fn a_route_moves_with_each_release_and_survives_an_interrupted_and_a_faile
         assert_eq!((failed.released, served(trial).await.as_deref()), (BTreeSet::new(), Some("third")), "a failed release leaves the routes where they were");
 
         stated(&failing, &third)?;
-        [(routes, ""), (r#""port":8080,"#, ""), (r#","port":8080"#, "")].into_iter().try_for_each(|(from, to)| stated(from, to))?;
+        [(zone, ""), (routes, ""), (r#""port":8080,"#, ""), (r#","port":8080"#, "")].into_iter().try_for_each(|(from, to)| stated(from, to))?;
         let withdrawn = applied(trial).await?;
         assert_eq!((withdrawn.failures, served(trial).await), (Vec::new(), None), "an app without routes leaves the proxy");
         Ok(())

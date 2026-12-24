@@ -181,8 +181,6 @@ impl Environment {
     #[must_use]
     pub fn route_zone<'zone>(&'zone self, route: &'zone Route) -> Option<&'zone DnsZone> { route.zone.as_ref().or(self.zone.as_ref()) }
 
-    pub fn public_zones(&self) -> impl Iterator<Item = &DnsZone> { self.routes.iter().filter(|route| route.visibility == Visibility::Public).filter_map(|route| self.route_zone(route)) }
-
     pub fn route_address(&self, route: &Route) -> Result<Option<Hostname>, InvalidValue> {
         self.route_zone(route)
             .map(|zone| {
@@ -222,6 +220,16 @@ impl Environment {
         let derived = derived.into_iter().flatten().filter(|(_, route)| !hosts.contains(&route.address.fqdn)).collect_vec();
         let same = repeated(derived.iter().map(|(at, route)| (&route.address.fqdn, at.clone())), |host| format!("`{host}` is the derived address of more than one app. State a route for each"));
         (iter::chain(stated, derived).collect(), iter::chain(unnamed, unaddressed).chain(same).collect())
+    }
+
+    #[must_use]
+    pub fn served_zones(&self, apps: &[App]) -> BTreeSet<&DnsZone> {
+        let (routes, _) = self.addressed_routes(apps);
+        let is_private = |zone: &DnsZone| {
+            let mut uses = routes.iter().filter(|(_, route)| route.address.zone == *zone.id()).map(|(_, route)| route.route.visibility).peekable();
+            uses.peek().is_some() && uses.all(|visibility| visibility == Visibility::Private)
+        };
+        self.zone.iter().chain(self.routes.iter().filter_map(|route| route.zone.as_ref())).filter(|zone| !is_private(zone)).collect()
     }
 
     pub fn public_ingress<'route>(&self, routes: impl IntoIterator<Item = &'route AddressedRoute>) -> Option<&Ingress> {

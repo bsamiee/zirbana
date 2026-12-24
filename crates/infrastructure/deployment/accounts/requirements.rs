@@ -60,7 +60,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
         Some((Secret::of_capacity(machines_by_id.get(located.machine()?)?, located.credential_scope())?, Subject::Declared(address.clone())))
     });
     let state = document.state.iter().flat_map(|store| [(Secret::Named(literal!(VariableName, ROOT_KEY)), Subject::Backend), (Secret::from(store), Subject::Backend)]);
-    let zones = environment.public_zones().filter_map(|zone| Some((Secret::of_zone(zone)?, Subject::from(zone.id()))));
+    let zones = environment.served_zones(&document.apps).into_iter().filter_map(|zone| Some((Secret::of_zone(zone)?, Subject::from(zone.id()))));
     let edges = environment.routes.iter().filter_map(|route| match (route.visibility, route.edge.as_ref(), route.zone.as_ref().or(environment.zone.as_ref())) {
         (Visibility::Public, Some(Edge::Tunnel(tunnel)), Some(DnsZone::Cloudflare(zone))) => Some((Secret::credential(tunnel.credential.as_ref(), CLOUDFLARE), Subject::from(&zone.id))),
         _ => None,
