@@ -25,7 +25,7 @@ use zirbana_docker::images::ImageReference;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::projects::{self, removal};
 use zirbana_docker::{Docker, DockerError, Project};
-use zirbana_filesystem::locks::Access;
+use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_leases::{Isolation, LeaseRequest};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, instance, ports};
@@ -36,7 +36,6 @@ use zirbana_postgres::schema::definition::read;
 use zirbana_postgres::template_databases::{CloneSpec, TemplateState, template_name};
 
 use crate::containers::pinned;
-use crate::host::lock;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::record::{self, CredentialKind, InstanceRecord, Record, assign_ports, draw, draw_credentials};
 use crate::services::containers::{ServiceInstance, ServiceLifetime, specs};
@@ -94,7 +93,8 @@ impl Lease {
             false => None,
         };
         let project = ownership::fixture(owner.clone(), scope.as_deref());
-        let guarding = OptionFuture::from((!dedicated).then(|| lock(home.path(Location::FixtureLock { instance: &project.container_name(&instance) }), Access::Exclusive))).await.transpose()?;
+        let guarding =
+            OptionFuture::from((!dedicated).then(|| Lock::acquire_async(home.path(Location::FixtureLock { instance: &project.container_name(&instance) }), Access::Exclusive))).await.transpose()?;
         let reader = engine_role(&database, EngineRole::Reader);
         let provisioned = async |server| {
             let backend = Owner::Backend { name: literal!(Name, "fixture") };

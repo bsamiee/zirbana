@@ -56,7 +56,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "rt", "time"] }
 tokio-util = { workspace = true, features = ["io"] }
 uuid = { workspace = true, features = ["serde"] }
-zirbana-filesystem = { workspace = true, features = ["downloads"] }
+zirbana-filesystem = { workspace = true, features = ["async-locks", "downloads"] }
 zirbana-ssh = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
 

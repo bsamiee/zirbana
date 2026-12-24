@@ -9971,6 +9971,7 @@ name = "zirbana-filesystem"
 version = "0.0.0"
 dependencies = [
  "atomic-write-file",
+ "backon",
  "flate2",
  "fs-err",
  "hex",

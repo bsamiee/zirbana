@@ -3,7 +3,6 @@ use std::io;
 use std::path::Path;
 use std::process::Stdio;
 
-use backon::{BackoffBuilder, ExponentialBuilder};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use zirbana_filesystem::locks::{Access, Lock};
 
@@ -31,13 +30,7 @@ impl Machine {
             };
             let (outcome, release) = match self {
                 Self::Local if privilege == Privilege::User || rustix::process::geteuid().is_root() => {
-                    let mut backoff = ExponentialBuilder::default().without_max_times().build();
-                    let _guard = loop {
-                        match Lock::try_acquire(path, Access::Exclusive).map_err(failure)? {
-                            Some(guard) => break guard,
-                            None => tokio::time::sleep(backoff.next().unwrap_or_default()).await,
-                        }
-                    };
+                    let _guard = Lock::acquire_async(path, Access::Exclusive).await.map_err(failure)?;
                     return work.await;
                 }
                 Self::Local => {

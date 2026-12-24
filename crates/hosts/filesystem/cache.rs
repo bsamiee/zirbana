@@ -33,7 +33,7 @@ impl Cache {
             read => return Ok(read?),
         }
         let lock = self.folder.with_added_extension("locks").join(key);
-        let writing = task::spawn_blocking(move || Lock::acquire(&lock, Access::Exclusive)).await.map_err(io::Error::from)??;
+        let writing = Lock::acquire_async(lock, Access::Exclusive).await?;
         match fs_err::tokio::read(&stored).await {
             Err(absent) if absent.kind() == ErrorKind::NotFound => {
                 let produced = produce().await?;

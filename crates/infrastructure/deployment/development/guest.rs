@@ -171,7 +171,7 @@ pub(crate) async fn prepare_guest(document: &Document, client: &crate::host::Hos
     collect_if_due(&client.home, bound).await;
     let home = EngineHome::User(&client.home);
     let managed = SYSTEM == Os::Macos && endpoint(home)?.is_none();
-    let lock = OptionFuture::from(managed.then(|| crate::host::lock(home.path(Location::GuestLock), Access::Exclusive))).await.transpose()?;
+    let lock = OptionFuture::from(managed.then(|| Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive))).await.transpose()?;
     if managed {
         manager(Machine::Local, &client.home).recover(&service_name("lima"), bound).await?;
     }

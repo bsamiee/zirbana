@@ -5,7 +5,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::{io, thread};
 
-use backon::{BackoffBuilder, ExponentialBuilder};
 use futures::future::OptionFuture;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
@@ -89,7 +88,7 @@ pub struct Host {
 impl Host {
     pub(crate) async fn register(&self, project: &Project) -> Result<Lock, DeploymentError> {
         let home = EngineHome::User(&self.home);
-        let guard = lock(home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await?;
+        let guard = Lock::acquire_async(home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await?;
         let folder = home.path(Location::CheckoutFolder { project: &project.name });
         let root = self.root.clone();
         Ok(task::spawn_blocking(move || {
@@ -259,17 +258,6 @@ pub(crate) async fn store(backend: &Name, bucket: &ExistingBucket, held: &std::c
 }
 
 pub fn processors() -> Result<NonZero<usize>, DeploymentError> { thread::available_parallelism().map_err(|source| DeploymentError::Io { operation: Operation::Count, source }) }
-
-pub(crate) async fn lock(path: PathBuf, access: Access) -> Result<Lock, DeploymentError> {
-    let mut delays = ExponentialBuilder::default().without_max_times().build();
-    loop {
-        let target = path.clone();
-        match task::spawn_blocking(move || Lock::try_acquire(&target, access)).await.map_err(io::Error::from)?? {
-            Some(held) => return Ok(held),
-            None => tokio::time::sleep(delays.next().unwrap_or_default()).await,
-        }
-    }
-}
 
 pub(crate) async fn released<T>(claim: zirbana_state::environment::Claim<'_, Deployed>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     claim.release_after(result, DeploymentError::cleanup).await

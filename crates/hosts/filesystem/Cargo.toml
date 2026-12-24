@@ -20,11 +20,13 @@ path = "../../../tests/crates/hosts/filesystem/main.rs"
 required-features = ["cache", "downloads"]
 
 [features]
-cache = ["dep:itertools", "dep:jiff", "dep:tokio", "fs-err/tokio"]
+async-locks = ["dep:backon", "dep:tokio", "tokio/time"]
+cache = ["async-locks", "dep:itertools", "dep:jiff", "fs-err/tokio"]
 downloads = ["dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:rustix", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:tokio"]
 
 [dependencies]
 atomic-write-file.workspace = true
+backon = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err.workspace = true
 hex = { workspace = true, optional = true }
