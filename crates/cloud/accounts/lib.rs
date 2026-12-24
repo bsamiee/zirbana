@@ -1,4 +1,5 @@
-#![feature(iter_next_chunk, once_cell_try)]
+#![feature(once_cell_try)]
+#![cfg_attr(feature = "azure", feature(iter_next_chunk))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
