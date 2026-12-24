@@ -1,5 +1,5 @@
-use core::assert_matches;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::{assert_matches, slice};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -50,7 +50,7 @@ enum Failure {
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct Authority(RecordSet);
+struct Authority(Vec<RecordSet>);
 
 const READ_ONLY: Refusal = Refusal::Unsupported("read-only zone");
 
@@ -76,8 +76,8 @@ impl ZoneProvider for Authority {
     }
 
     async fn records(&self, _: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
-        let held = keys.map_or_else(|| Some(self.0.key()), |keys| keys.get(self.0.key()));
-        Ok(held.into_iter().map(|key| Record::observe(key.clone(), None, Some(Ok(self.0.clone())), Value::Null)).collect())
+        let held = self.0.iter().filter(|set| keys.is_none_or(|keys| keys.contains(set.key())));
+        Ok(held.map(|set| Record::observe(set.key().clone(), None, Some(Ok(set.clone())), Value::Null)).collect())
     }
 
     async fn change(&self, zone: &Observation<Zone>, _: &[RecordChange], _: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
@@ -209,10 +209,29 @@ async fn a_saved_challenge_adds_its_proof_beside_existing_txt_chunks_at_the_held
     let name = "_acme-challenge.store_eu.xn--bcher-kva.example.";
     let previous = RecordSet::parse(name, "TXT", Ttl::Seconds(91), [r#""a" "bc""#])?;
     let proof = RecordSet::parse(name, "TXT", TTL, ["abc"])?;
-    let zone = ZoneClient::open(Arc::new(Authority(previous.clone())), "xn--bcher-kva.example", None).await?;
+    let zone = ZoneClient::open(Arc::new(Authority(vec![previous.clone()])), "xn--bcher-kva.example", None).await?;
     let saved = reload(&zone.present_challenge(SHOP, &proof, false).await?)?;
     let desired = RecordSet::parse(name, "TXT", Ttl::Seconds(91), [r#""a" "bc""#, "abc"])?;
     assert_eq!(saved.changes(), [RecordChange::Update { previous, desired }], "{name}");
+    Ok(())
+}
+
+#[rstest]
+#[case::resumed(true, "192.0.2.1", true)]
+#[case::first_attempt(false, "192.0.2.1", false)]
+#[case::beside_an_unknown_address(true, "203.0.113.9", false)]
+#[tokio::test]
+async fn a_change_interrupted_between_two_ttls_goes_on_over_its_own_addresses(#[case] resumed: bool, #[case] moved: &str, #[case] goes_on: bool) -> Result<(), Failure> {
+    let addresses = |ttl, values: &[&str]| RecordSet::parse(OWNER, "A", Ttl::Seconds(ttl), values.iter().copied());
+    let (previous, desired) = (addresses(300, &["192.0.2.1", "198.51.100.7"])?, addresses(600, &["192.0.2.1", "198.51.100.7"])?);
+    let held = Authority(vec![addresses(600, &[moved])?, addresses(300, &["198.51.100.7"])?]);
+    let zone = ZoneClient::open(Arc::new(held), "example.com", None).await?;
+    let planned = zone.plan(SHOP, &[previous], slice::from_ref(&desired), resumed).await;
+    let remaining = planned.map(|plan| plan.changes().iter().map(|change| change.desired().cloned()).collect::<Vec<_>>());
+    match goes_on {
+        true => assert_eq!(remaining?, [Some(desired)], "{moved}"),
+        false => assert_matches!(remaining, Err(DnsError::Refused { .. }), "{moved}"),
+    }
     Ok(())
 }
 
