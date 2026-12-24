@@ -1,23 +1,22 @@
 # [ZIRBANA]
 
-Operate a backend from .NET 11 or later. The package holds the engine for macOS and Linux. Write the definition in `backend.ts` or `backend.py` and use `zirbana generate` to write the C# app's typed connections and settings.
+Typed connections and settings for a .NET 8 or later app that runs in a Zirbana backend. Install [Zirbana.Engine](https://www.nuget.org/packages/Zirbana.Engine) to operate the backend from .NET.
 
 ```sh
 dotnet add package Zirbana
 ```
 
-## [01]-[OPERATE]
+`zirbana generate` writes `Resources` into the app from its declaration in `backend.ts` or `backend.py`.
 
 ```csharp
-using System.Text.Json;
-using Zirbana;
+using Npgsql;
 
-Engine engine = new() { Directory = "/srv/studio" };
-var plan = await engine.RunAsync(["plan", "production", "--json"]);
-if (plan.ExitStatus.ExitCode != 0) throw new InvalidOperationException(plan.StandardError);
-using JsonDocument document = JsonDocument.Parse(plan.StandardOutput);
+await using var source = NpgsqlDataSource.Create(Resources.Db.Read().PoolConnectionString);
 ```
 
-- `RunAsync` returns a `ProcessTextOutput` with both output streams and the exit status, and takes a cancellation token
-- `Start` returns a `Process` on the console's own streams, for logs and interactive commands
-- `Environment` adds variables to this process's own, and `Executable` selects another engine
+- `Resources.Load()` reads everything the app declares. `ResourceException` lists one `Fault` per variable missing or malformed
+- `Resources.Db.Read(name => configuration[name])` reads from ASP.NET Core configuration
+- `ConnectionString` is direct, `PoolConnectionString` goes through the transaction pool and `ReadConnectionString` uses the read-only role
+- `Secret` converts to `string` for a driver and prints as `<hidden>`
+
+Generated files work without this package. Add it when a library of yours accepts a connection such as `RelationalDatabaseConnection`.

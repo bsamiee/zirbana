@@ -35,6 +35,9 @@ pub struct Machine {
 
 impl Machine {
     #[must_use]
+    pub const fn new(id: Id<{ Kind::Machine }>, capacity: Capacity) -> Self { Self { id, capacity, .. } }
+
+    #[must_use]
     pub const fn uses_ssh(&self) -> bool { matches!(self.capacity, Capacity::Ssh(_)) || self.server.is_some() }
 
     #[must_use]

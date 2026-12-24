@@ -187,9 +187,12 @@ jobs:
                   pnpm --filter zirbana exec tsc --noEmit false --outDir "$launcher/dist"
                   chmod +x "$launcher/dist/launcher.js"
                   npm pack "$launcher" --pack-destination npm-tarballs/main
-            - name: Pack NuGet package
+            - name: Pack NuGet packages
               background: true
-              run: dotnet pack sdks/dotnet/Zirbana --configuration Release "-p:Version=$VERSION" "-p:EngineRuntimes=$RUNNER_TEMP/runtimes" --output nuget-packages
+              run: |-
+                  for project in Zirbana Zirbana.Engine; do
+                    dotnet pack "sdks/dotnet/$project" --configuration Release "-p:Version=$VERSION" "-p:EngineRuntimes=$RUNNER_TEMP/runtimes" --output nuget-packages
+                  done
             - wait-all: true
             - name: Upload engine release assets
               uses: actions/upload-artifact@v7.0.2

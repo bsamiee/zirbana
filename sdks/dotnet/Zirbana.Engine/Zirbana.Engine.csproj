@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>Zirbana</RootNamespace>
+    <Description>Operate a Zirbana backend from .NET</Description>
+    <Authors>Bardia Samiee</Authors>
+    <PackageTags>infrastructure;deployment;postgresql;containers</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/bsamiee/zirbana</PackageProjectUrl>
+    <RepositoryUrl>$(PackageProjectUrl)</RepositoryUrl>
+    <DeterministicTimestamp>$(SOURCE_DATE_EPOCH)</DeterministicTimestamp>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Update="$(PackageReadmeFile)" Pack="true" PackagePath="" />
+    <None Include="$(EngineRuntimes)/**/zirbana" Condition="'$(EngineRuntimes)' != ''" Pack="true" PackagePath="runtimes" />
+  </ItemGroup>
+</Project>

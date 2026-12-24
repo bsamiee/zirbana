@@ -1,0 +1,18 @@
+[package]
+name = "zirbana-resources"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Typed connections an app reads from its environment"
+keywords = ["configuration", "connection", "environment"]
+categories = ["config"]
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[lints]
+workspace = true

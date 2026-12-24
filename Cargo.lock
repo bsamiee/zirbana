@@ -10353,6 +10353,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-resources"
+version = "0.0.0"
+
+[[package]]
 name = "zirbana-reverse-proxy"
 version = "0.0.0"
 dependencies = [

@@ -45,19 +45,20 @@ Paths below start at [crates](../crates/). Each category groups packages. The pu
 
 | [INDEX] | [CATEGORY]       | [PACKAGES]                                 | [RESPONSIBILITY]                       |
 | :-----: | :--------------- | :----------------------------------------- | :------------------------------------- |
-|  [01]   | `definition`     | `project`, `bindings`, `configuration`     | Model, builders and app access         |
-|  [02]   | `infrastructure` | `deployment`, `placement`, `state`, `mcp`  | Resolution, execution and records      |
-|  [03]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
-|  [04]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
-|  [05]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |
-|  [06]   | `storage`        | `object-storage`, `backup`                 | Buckets, archives and retention        |
-|  [07]   | `networking`     | `virtual-networks`, `mesh-networks`        | Cloud networks and peers               |
-|  [08]   | `networking`     | `dns`, `reverse-proxy`, `edge`             | Names, routes, tunnels and caching     |
-|  [09]   | `hosts`          | `terminal`, `ssh`, `machine`, `filesystem` | Processes, host operations and files   |
-|  [10]   | `hosts`          | `service-manager`, `leases`, `lima`        | Supervision, holders and local VMs     |
-|  [11]   | `messaging`      | `jobs`                                     | Queues, workflows and streams          |
-|  [12]   | `observability`  | `telemetry`, `monitoring`                  | Signals, probes, objectives and alerts |
-|  [13]   | `security`       | `secret-stores`                            | Doppler secret retrieval               |
+|  [01]   | `definition`     | `project`, `bindings`                      | Model and builders                     |
+|  [02]   | `definition`     | `configuration`, `resources`               | App access and connection types        |
+|  [03]   | `infrastructure` | `deployment`, `placement`, `state`, `mcp`  | Resolution, execution and records      |
+|  [04]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
+|  [05]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
+|  [06]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |
+|  [07]   | `storage`        | `object-storage`, `backup`                 | Buckets, archives and retention        |
+|  [08]   | `networking`     | `virtual-networks`, `mesh-networks`        | Cloud networks and peers               |
+|  [09]   | `networking`     | `dns`, `reverse-proxy`, `edge`             | Names, routes, tunnels and caching     |
+|  [10]   | `hosts`          | `terminal`, `ssh`, `machine`, `filesystem` | Processes, host operations and files   |
+|  [11]   | `hosts`          | `service-manager`, `leases`, `lima`        | Supervision, holders and local VMs     |
+|  [12]   | `messaging`      | `jobs`                                     | Queues, workflows and streams          |
+|  [13]   | `observability`  | `telemetry`, `monitoring`                  | Signals, probes, objectives and alerts |
+|  [14]   | `security`       | `secret-stores`                            | Doppler secret retrieval               |
 
 Application-facing libraries consume plain inputs. The packages that interpret the project model are bindings, configuration, placement, state, deployment and MCP. Shared provider clients belong in accounts. Each capability owns its provider-specific protocol, native IDs and supported operations. The definition can expose provider choices explicitly without selecting an unrelated service.
 
