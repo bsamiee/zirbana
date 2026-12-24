@@ -85,7 +85,7 @@ pub(crate) async fn launched(
             Source::Image(_) => None,
             Source::Base(_) | Source::Files(_) => input,
         };
-        Box::pin(image::image((docker, daemon), host, (&document.backend, project), app, source, (None, bound))).await
+        Box::pin(image::image((docker, daemon), host, (&document.backend, project), app, source, bound)).await
     };
     let (mut started, mut rejected) = (Vec::new(), Vec::new());
     for mut wave in dependencies.waves() {
