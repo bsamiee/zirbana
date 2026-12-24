@@ -16,7 +16,7 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana::app::App;
 use zirbana::errors::{InvalidValue, Refusal};
-use zirbana::hosting::{HostedService, Move, ServiceKind};
+use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::project::Document;
 use zirbana::provider::aws;
 use zirbana::reference::ProcessReference;
@@ -60,10 +60,10 @@ enum Failure {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn document(apps: &[String], fields: &str) -> String {
-    format!(r#"{{"schema":"<version>","backend":"studio","hosted":["cloudflare.r2"],"apps":[{}],"environments":[{{"id":"environment:production"{fields}}}]}}"#, apps.join(","))
+    format!(r#"{{"schema":"<version>","backend":"studio","hosted":[{{"cloudflare.objectStorage":{{}}}}],"apps":[{}],"environments":[{{"id":"environment:production"{fields}}}]}}"#, apps.join(","))
 }
 
-fn app(name: &str, fields: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}}{fields}}}"#) }
+fn app(name: &str, fields: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"path":"./apps/{name}"}}}}{fields}}}"#) }
 
 fn process(app: &str, name: &str) -> Result<ProcessReference, InvalidValue> { Ok(ProcessReference { app: format!("app:{app}").parse()?, process: name.parse()? }) }
 
@@ -84,16 +84,16 @@ fn realized(text: &str) -> Result<Placement, Failure> {
 }
 
 #[rstest]
-#[case::derived_where_none_is_stated("", &[(None, &["portfolio.db"][..]), (None, &["resize.db"][..])])]
-#[case::stated_with_no_serves_in_place_of_the_derived(r#","instances":[{"service":"postgres","id":"instance:main"}]"#, &[(Some("main"), &["portfolio.db", "resize.db"][..])])]
-#[case::second_beside_the_derived(r#","instances":[{"service":"postgres","id":"instance:own","serves":["app:resize"]}]"#, &[(None, &["portfolio.db"][..]), (Some("own"), &["resize.db"][..])])]
+#[case::derived_where_none_is_stated("", &[(None, &["app:portfolio/database:db"][..]), (None, &["app:resize/database:db"][..])])]
+#[case::stated_with_no_serves_in_place_of_the_derived(r#","instances":[{"service":"postgres","id":"instance:main"}]"#, &[(Some("main"), &["app:portfolio/database:db", "app:resize/database:db"][..])])]
+#[case::second_beside_the_derived(r#","instances":[{"service":"postgres","id":"instance:own","serves":["app:resize"]}]"#, &[(None, &["app:portfolio/database:db"][..]), (Some("own"), &["app:resize/database:db"][..])])]
 #[case::second_beside_a_stated_first(
     r#","instances":[{"service":"postgres","id":"instance:own","serves":["app:resize"]},{"service":"postgres","id":"instance:main"}]"#,
-    &[(Some("main"), &["portfolio.db"][..]), (Some("own"), &["resize.db"][..])]
+    &[(Some("main"), &["app:portfolio/database:db"][..]), (Some("own"), &["app:resize/database:db"][..])]
 )]
 #[case::serving_an_app_of_another_members_share(
     r#","instances":[{"service":"cache","id":"instance:sessions","serves":["app:portfolio"]}]"#,
-    &[(None, &["portfolio.db"][..]), (None, &["resize.db"][..]), (Some("sessions"), &[][..])]
+    &[(None, &["app:portfolio/database:db"][..]), (None, &["app:resize/database:db"][..]), (Some("sessions"), &[][..])]
 )]
 fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated: &str, #[case] want: &[(Option<&str>, &[&str])]) -> Result<(), Failure> {
     let resources = r#","resources":{"db":{"postgres":{}}}"#;
@@ -120,7 +120,7 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
         .flat_map(|app| {
             bindings.resolve(app).map(move |(key, _, binding)| {
                 binding.map(|target| {
-                    let owner = format!("{}.{key}", app.id.name());
+                    let owner = app.address(key).map_or_default(|address| address.to_string());
                     match target {
                         Binding::Service(service) => Ok((owner, service.share.owner.to_string(), service.instance.declared().map(|id| id.name().as_ref()))),
                         Binding::Process(target_process) => Err((owner, target_process)),
@@ -140,15 +140,15 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
     &["`environment:production` instances[1].serves"]
 )]
 #[case::serving_a_named_queue(
-    r#"{"service":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"uploads"}}]}"#,
+    r#"{"service":"postgres","id":"instance:jobs","serves":["queue:uploads"]}"#,
     &["`environment:production` instances[0].serves"]
 )]
 #[case::two_serving_one_app(
     r#"{"service":"postgres","id":"instance:one","serves":["app:portfolio"]},{"service":"postgres","id":"instance:two","serves":["app:portfolio"]}"#,
-    &["`portfolio.db` <- `environment:production` instances[0].serves <- `environment:production` instances[1].serves"]
+    &["`app:portfolio/database:db` <- `environment:production` instances[0].serves <- `environment:production` instances[1].serves"]
 )]
 fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    let resources = r#","resources":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#;
+    let resources = r#","resources":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"name":"uploads"}}}}"#;
     assert_refused(planned(&document(&[app("portfolio", resources)], &format!(r#"{ONE},"instances":[{stated}]"#)))?, want, stated);
     Ok(())
 }
@@ -157,24 +157,19 @@ fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, 
 #[case::held_at_the_catalogs_on_a_machine(19, "", || Ok(Hosting::Machine { engine: ServiceEngine::Postgres, on: "machine:web".parse()? }))]
 #[case::hosted_version_and_location_of_a_database(
     16,
-    r#","place":[{"workload":"instance:ledger","on":{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}}]"#,
+    r#","hosted":{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}"#,
     || Ok(Hosting::Provider(HostedService::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None })))
 )]
-fn instance_major_and_move_reach_the_form_that_serves_it(#[case] major: u16, #[case] place: &str, #[case] want: fn() -> Result<Hosting, InvalidValue>) -> Result<(), Failure> {
-    let text = document(
-        &[app("portfolio", r#","resources":{"db":{"postgres":{}}}"#)],
-        &format!(r#"{ONE},"instances":[{{"service":"postgres","id":"instance:ledger","major":{major},"move":"logical"}}]{place}"#),
-    );
+fn instance_major_reaches_the_form_that_serves_it(#[case] major: u16, #[case] hosted: &str, #[case] want: fn() -> Result<Hosting, InvalidValue>) -> Result<(), Failure> {
+    let text = document(&[app("portfolio", r#","resources":{"db":{"postgres":{}}}"#)], &format!(r#"{ONE},"instances":[{{"service":"postgres","id":"instance:ledger","major":{major}{hosted}}}]"#));
     let placement = realized(&text)?;
     let actual = placement
         .resources
         .instances
         .iter()
-        .map(|ledger| {
-            (ledger.name().as_ref(), ledger.category, &ledger.placed.hosting, ledger.placed.major, ledger.placed.r#move, ledger.shares.iter().map(|share| share.owner.to_string()).collect::<Vec<_>>())
-        })
+        .map(|ledger| (ledger.name().as_ref(), ledger.category, &ledger.placed.hosting, ledger.placed.major, ledger.shares.iter().map(|share| share.owner.to_string()).collect::<Vec<_>>()))
         .collect::<Vec<_>>();
-    assert_eq!(actual, [("ledger", ServiceKind::RelationalDatabase, &want()?, NonZero::new(major), Some(Move::Logical), vec!["portfolio.db".to_owned()])]);
+    assert_eq!(actual, [("ledger", ServiceKind::RelationalDatabase, &want()?, NonZero::new(major), vec!["app:portfolio/database:db".to_owned()])]);
     Ok(())
 }
 
@@ -191,7 +186,7 @@ fn instance_major_the_catalog_lacks_for_its_member_is_refused(#[case] part: &str
 #[rstest]
 #[case::its_category_requested(r#","resources":{"files":{"bucket":{}}}"#, "", &["`environment:production` selfHosted[0]"])]
 #[case::its_category_unrequested("", "", &["`environment:production` selfHosted[0]"])]
-#[case::a_place_row_holding_its_instance_on_a_machine_of_no_form(r#","resources":{"files":{"bucket":{}}}"#, r#","place":[{"workload":"bucket","on":"machine:web"}]"#, &["`portfolio.files`"])]
+#[case::a_place_row_holding_its_instance_on_a_machine_of_no_form(r#","resources":{"files":{"bucket":{}}}"#, r#","place":[{"workload":"bucket","on":"machine:web"}]"#, &["`app:portfolio/bucket:files`"])]
 fn member_a_provider_form_serves_in_place_of_is_refused_by_its_environment(#[case] resources: &str, #[case] place: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     let text = document(&[app("portfolio", resources)], &format!(r#"{ONE},"selfHosted":["rustfs"]{place}"#));
     assert_refused(planned(&text)?, want, &format!("{resources}{place}"));

@@ -16,7 +16,7 @@ Generalize from those operations. Move shared scheduling, typed outputs, event r
 
 State and concurrency. In `infrastructure/state`, replace the environment-wide writer with claims for affected addresses, ordered journal entries and checkpoints. Include shared parents, readers and dependencies. A takeover fences later writes from the previous holder and reconciles in-flight effects. Unrelated apps can deploy concurrently. Add store transfer, reader changes, encryption for saved artifacts and native stores for Google Cloud Storage, Azure Blob and PostgreSQL. A transfer leaves one writer.
 
-Ownership. Extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, and add `aliases` and `protect` in `definition/project`, `infrastructure/placement` and `deployment/retirement`. Discover objects in bulk and show managed fields and conflicts before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
+Ownership. The definition accepts `existing`, `adopt`, `aliases` and `protect` on every declaration that owns a native object. Honor `aliases` and `protect`, and extend `existing` and `adopt` beyond machines, disks, snapshots, addresses and networks, in `infrastructure/placement` and `deployment/retirement`. Discover objects in bulk and show managed fields and conflicts before adoption. Renaming a database updates its address, preserving the native ID. Removing its last consumer retains data and protection until the owner explicitly selects disposal.
 
 ## [02]-[OPERABLE_RELEASES]
 

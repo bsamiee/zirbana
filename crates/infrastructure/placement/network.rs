@@ -113,7 +113,7 @@ impl Routes {
     }
 
     pub(super) fn new(document: &Document, environment: &Environment, evidence: &Evidence) -> Self {
-        let networks = environment.networks.iter().map(|network| (&network.name, network)).collect::<BTreeMap<_, _>>();
+        let networks = environment.networks.iter().map(|network| (&network.id, network)).collect::<BTreeMap<_, _>>();
         let overlays =
             document.network.iter().flat_map(|_| {
                 let peers = environment
@@ -131,8 +131,8 @@ impl Routes {
                 attached(left).cartesian_product(attached(right)).filter_map(move |((source, origin), (target, subnet))| {
                     let observed = evidence.addresses.get(target.name()).and_then(|addresses| addresses.iter().copied().filter(|&ip| PrivatePath::accepts(subnet.cidr, ip)).exactly_one().ok());
                     let destination = observed.map_or(subnet.cidr, IpNet::from);
-                    let kind = match (left.name == right.name, origin.cidr.contains(&destination)) {
-                        (false, _) => Some(PathKind::Peering { destination_network: right.name.clone() }),
+                    let kind = match (left.id == right.id, origin.cidr.contains(&destination)) {
+                        (false, _) => Some(PathKind::Peering { destination_network: right.id.name().clone() }),
                         (true, true) => None,
                         (true, false) => origin
                             .routes
@@ -141,7 +141,7 @@ impl Routes {
                             .max_by_key(|route| route.to.prefix_len())
                             .map(|route| PathKind::Gateway { machine: route.via.clone() }),
                     };
-                    let path = PrivatePath { network: Some(left.name.clone()), source: origin.cidr, destination: subnet.cidr, kind, observed };
+                    let path = PrivatePath { network: Some(left.id.name().clone()), source: origin.cidr, destination: subnet.cidr, kind, observed };
                     (source != target && origin.cidr.addr().is_ipv4() == subnet.cidr.addr().is_ipv4()).then_some((source, target, path))
                 })
             })

@@ -10,9 +10,9 @@ use zirbana::machine::Capacity;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
+use zirbana::reference::{Address, Kind};
 use zirbana_compute::offers::{Availability, Storage};
 use zirbana_mesh_networks::peers::Peer;
-use zirbana_placement::address::Address;
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::scheduling::{Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::{Change, Role};
@@ -95,7 +95,7 @@ impl Machine {
                 let needs_offering = matches!(self.provision, Some(Provision::Allocate | Provision::Resize)) || (self.provision.is_none() && actual.is_none());
                 Limits {
                     available: !matches!(declaration.capacity, Capacity::Ssh(_))
-                        && (self.provision.is_some() || actual.is_some() || (declaration.server.is_none() && catalog.is_some()))
+                        && (self.provision.is_some() || actual.is_some() || (!declaration.uses_ssh() && catalog.is_some()))
                         && (!needs_offering || catalog.is_none_or(|offering| !offering.is_unavailable())),
                     cpus: hardware.and_then(|bits| bits.vcpus).or_else(|| catalog?.hardware.vcpus),
                     memory_bytes: hardware.and_then(|bits| bits.memory_bytes).or_else(|| catalog?.hardware.memory_bytes),
@@ -238,10 +238,10 @@ pub(crate) fn demands(placement: &Placement) -> BTreeMap<&Name, Demand> {
         .filter(|allocation| placement.selection.role(allocation.workload) == Some(Role::Included))
         .map(|allocation| {
             let mut demand = Demand::requested(allocation.copies, allocation.compute);
-            match allocation.workload {
-                Address::Process(_) => demand.replicas = allocation.copies as u128,
-                Address::Container(_) => demand.containers = 1,
-                Address::Daemon(_) => demand.daemons = 1,
+            match allocation.workload.kind() {
+                Kind::Process => demand.replicas = allocation.copies as u128,
+                Kind::Container => demand.containers = 1,
+                Kind::Daemon => demand.daemons = 1,
                 _ => demand.services = 1,
             }
             (allocation.machine.name(), demand)

@@ -1,17 +1,17 @@
 use core::fmt;
 use core::num::NonZero;
-use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::environment::Environment;
-use crate::errors::{Refusal, Site, listed};
-use crate::names::{Host, Name, UserName, VariableName};
-use crate::project::{cycles, index};
+use crate::errors::{Refusal, Site};
+use crate::names::{Host, UserName, VariableName};
+use crate::project::cycles;
 use crate::provider::{aws, azure, digitalocean, google, hostinger, incus};
 use crate::quantities::{Duration, Size};
-use crate::reference::{Id, Kind};
+use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
 use crate::schema::{Annotation, builder};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -24,13 +24,15 @@ pub struct Machine {
     #[schemars(description = "Unique machine name within the backend. The serialized ID starts with `machine:`.")]
     #[schemars(transform = Annotation::Identity)]
     pub id: Id<{ Kind::Machine }>,
-    #[schemars(description = "Provider offering or existing machine reached over SSH.")]
+    #[schemars(description = "Server at a provider, or an existing machine reached over SSH.")]
     pub capacity: Capacity,
-    #[schemars(description = "Provider server to create or use. Without this field, provider capacity describes an offering for planning only.")]
-    pub server: Option<Server> = None,
-    #[schemars(description = "SSH authentication, host verification, routing, and connection settings.")]
+    #[schemars(description = "SSH login, authentication, host verification, routing, and connection settings.")]
     #[serde(default)]
     pub connection: Connection = Connection { .. },
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 impl Machine {
@@ -38,45 +40,44 @@ impl Machine {
     pub const fn new(id: Id<{ Kind::Machine }>, capacity: Capacity) -> Self { Self { id, capacity, .. } }
 
     #[must_use]
-    pub const fn uses_ssh(&self) -> bool { matches!(self.capacity, Capacity::Ssh(_)) || self.server.is_some() }
+    pub const fn uses_ssh(&self) -> bool { matches!(self.capacity, Capacity::Ssh(_)) || self.origin.id().is_some() || self.capacity.launches() }
 
     #[must_use]
-    pub fn server_connection(&self) -> Option<ServerConnection<'_>> {
-        let standard = Ssh::default_port();
-        let (user, port, private) = match self.server.as_ref()? {
-            Server::Existing { user, port, private, .. } => (Cow::Borrowed(user), *port, *private),
-            Server::Droplet { .. } => (Cow::Owned(UserName::default()), standard, false),
-            Server::Ec2(aws::Launch { user, private, public_ip, .. }) => (Cow::Borrowed(user), standard, *private || *public_ip == Some(false)),
-            Server::Compute(google::Launch { user, private, external_ip, .. }) => (Cow::Borrowed(user), standard, *private || !*external_ip),
-            Server::VirtualMachine(azure::Launch { user, private, .. }) => (Cow::Borrowed(user), standard, *private),
-            Server::Vps(hostinger::Launch { user, .. }) => (Cow::Borrowed(user), standard, false),
-            Server::Incus(incus::Launch { user, private, .. }) => (Cow::Borrowed(user), standard, private.unwrap_or(true)),
+    pub fn server_connection(&self) -> Option<ServerConnection> {
+        let Connection { user, port, private, .. } = &self.connection;
+        let unpublished = match &self.capacity {
+            Capacity::Aws(spec) => spec.public_ip == Some(false),
+            Capacity::Google(spec) => !spec.external_ip,
+            Capacity::Incus(_) => true,
+            Capacity::Ssh(_) | Capacity::Digitalocean(_) | Capacity::Azure(_) | Capacity::Hostinger(_) => false,
         };
-        Some(ServerConnection { user, port, private })
+        let server = !matches!(self.capacity, Capacity::Ssh(_)) && self.uses_ssh();
+        server.then(|| ServerConnection { user: user.clone().unwrap_or_default(), port: port.unwrap_or(Ssh::default_port()), private: private.unwrap_or(unpublished && self.origin == Origin::Create) })
     }
 
-    #[must_use]
-    pub fn provisioning(&self) -> Option<&Server> { self.server.as_ref().filter(|server| !matches!(server, Server::Existing { .. })) }
-
     pub(crate) fn check(&self, at: &Site, environment: &Environment) -> impl Iterator<Item = Refusal> + use<> {
+        let connection = Site::from(&self.id).key("connection");
+        let Connection { user, port, private, .. } = &self.connection;
+        let refuse = |field: &str, reason: &str| Some(at.key(field).refuse(reason));
+        let creates = self.origin == Origin::Create && self.capacity.launches();
         let attached = || environment.subnets_for(&self.id).any(|(network, _)| network.provider.as_ref().is_some_and(|provider| provider.hosts(&self.capacity)));
-        let present = |value: &Option<String>| value.as_deref().is_some_and(|text| !text.is_empty());
-        let server = at.key("server");
-        let refuse = |reason| server.clone().refuse(reason);
-        let binding = |native| (!native && !attached()).then(|| refuse("needs a native subnet or a network this environment attaches it to"));
-        let login = |provider, user: &UserName| (*user == UserName::default()).then(|| server.keys(&[provider, "user"]).refuse("needs a login other than `root`"));
-        let faults = match (&self.capacity, &self.server) {
-            (Capacity::Ssh(_), Some(_)) => [Some(refuse("is reached over SSH, where no provider supplies a server")), None],
-            (Capacity::Digitalocean(spec), Some(Server::Droplet { .. })) => [(!present(&spec.region)).then(|| refuse("needs a DigitalOcean region")), None],
-            (Capacity::Hostinger(spec), Some(Server::Vps(_))) => [spec.data_center.is_none().then(|| refuse("needs a Hostinger data center")), None],
-            (Capacity::Aws(_), Some(Server::Ec2(spec))) => [binding(present(&spec.subnet)), None],
-            (Capacity::Google(_), Some(Server::Compute(spec))) => [login("google.instance", &spec.user), binding(present(&spec.network) || present(&spec.subnetwork))],
-            (Capacity::Azure(_), Some(Server::VirtualMachine(spec))) => [login("azure.vm", &spec.user), None],
-            (Capacity::Incus(_), Some(Server::Incus(_))) | (_, Some(Server::Existing { .. }) | None) => [None, None],
-            (_, Some(Server::Droplet { .. } | Server::Ec2(_) | Server::Compute(_) | Server::VirtualMachine(_) | Server::Vps(_) | Server::Incus(_))) =>
-                [Some(refuse("names another provider than its capacity")), None],
+        let unbound = |native: bool| (creates && !native && !attached()).then(|| at.key("capacity").refuse("needs a native subnet or a network this environment attaches it to"));
+        let login = |allowed: fn(&UserName) -> bool| (creates && !user.as_ref().is_some_and(allowed)).then(|| connection.key("user").refuse("needs the login its image or launch supplies"));
+        let named = |given: &UserName| *given != UserName::default();
+        let faults = match &self.capacity {
+            Capacity::Ssh(_) => [
+                (self.origin != Origin::Create).then(|| at.key("capacity").refuse("is reached over SSH, where no provider issues a native ID")),
+                (user.is_some() || port.is_some() || private.is_some()).then(|| connection.clone().refuse("`ssh` states the login and port of a machine no provider supplies")),
+            ],
+            Capacity::Digitalocean(spec) if creates && spec.region.is_none() => [refuse("capacity", "needs a DigitalOcean region"), None],
+            Capacity::Hostinger(spec) if creates && spec.data_center.is_none() => [refuse("capacity", "needs a Hostinger data center"), None],
+            Capacity::Aws(spec) => [login(|_| true), unbound(spec.subnet.is_some())],
+            Capacity::Google(spec) => [login(named), unbound(spec.network.is_some() || spec.subnetwork.is_some())],
+            Capacity::Azure(spec) => [login(named), if creates && spec.resource_group.is_none() { refuse("capacity", "needs an Azure resource group") } else { None }],
+            Capacity::Digitalocean(_) | Capacity::Hostinger(_) | Capacity::Incus(_) => [None, None],
         };
-        faults.into_iter().flatten()
+        let unlocated = (self.origin.id().is_some() && self.capacity.launches()).then(|| at.key("capacity").refuse("states launch options for a server that already exists"));
+        faults.into_iter().flatten().chain(unlocated)
     }
 }
 
@@ -100,8 +101,8 @@ impl Ssh {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct ServerConnection<'server> {
-    pub user: Cow<'server, UserName>,
+pub struct ServerConnection {
+    pub user: UserName,
     pub port: NonZero<u16>,
     pub private: bool,
 }
@@ -112,6 +113,12 @@ pub struct ServerConnection<'server> {
 #[schemars(rename = "MachineConnection", description = "SSH authentication, host verification, and connection settings.")]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Connection {
+    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies.")]
+    pub user: Option<UserName> = None,
+    #[schemars(description = "SSH port on a provider's server. Defaults to 22.")]
+    pub port: Option<NonZero<u16>> = None,
+    #[schemars(description = "Use a private address reachable from the engine. Defaults to the kind of address the server has.")]
+    pub private: Option<bool> = None,
     #[schemars(description = "SSH login identity. Defaults to the private key stored under the machine name.")]
     pub identity: Option<Identity> = None,
     #[schemars(description = "Expected SSH host key or certificate authority. Omit to record the host key on the first apply and require it on later connections.")]
@@ -178,16 +185,15 @@ pub struct Algorithms {
 // --- [CAPACITY]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "Provider offering or existing machine reached over SSH.")]
+#[schemars(description = "Server at a provider, or an existing machine reached over SSH.")]
 pub enum Capacity {
     #[serde(rename = "ssh")]
     #[schemars(description = "Existing machine reached over SSH.")]
     #[schemars(transform = builder(&[]))]
     Ssh(Ssh),
-    #[serde(rename = "digitalocean.server")]
-    #[schemars(description = "DigitalOcean Droplet size and optional region.")]
+    #[serde(rename = "digitalocean.droplet")]
     #[schemars(transform = builder(&[]))]
-    Digitalocean(digitalocean::Server),
+    Digitalocean(digitalocean::Droplet),
     #[serde(rename = "aws.ec2")]
     #[schemars(transform = builder(&[]))]
     Aws(aws::Ec2),
@@ -206,6 +212,19 @@ pub enum Capacity {
 }
 
 impl Capacity {
+    #[must_use]
+    pub const fn launches(&self) -> bool {
+        match self {
+            Self::Ssh(_) => false,
+            Self::Digitalocean(spec) => spec.image.is_some(),
+            Self::Aws(spec) => spec.ami.is_some(),
+            Self::Azure(spec) => spec.image.is_some(),
+            Self::Google(spec) => spec.image.is_some(),
+            Self::Hostinger(spec) => spec.order.is_some(),
+            Self::Incus(spec) => spec.image.is_some(),
+        }
+    }
+
     #[must_use]
     pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope()?.credential }
 
@@ -275,68 +294,7 @@ impl<'machine> ProviderLocation<'machine> {
     }
 }
 
-// --- [SERVERS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(description = "Provider server to create or use for a machine.")]
-pub enum Server {
-    #[serde(rename = "existing")]
-    #[schemars(transform = builder(&["id"]))]
-    Existing {
-        #[schemars(description = "Provider-assigned server ID, name, or resource path in the selected account.")]
-        id: String,
-        #[serde(default)]
-        user: UserName,
-        #[serde(default = "Ssh::default_port")]
-        port: NonZero<u16>,
-        #[serde(default)]
-        #[schemars(description = "Use a private address reachable from the engine.")]
-        private: bool,
-        #[serde(default)]
-        policy: ExistingPolicy,
-    },
-    #[serde(rename = "digitalocean.droplet")]
-    #[schemars(transform = builder(&["image"]))]
-    Droplet {
-        #[schemars(description = "An image slug or numeric ID in the declared region.")]
-        image: String,
-        #[schemars(description = "VPC UUID. Omit to use the regional default VPC.")]
-        vpc: Option<String>,
-        #[schemars(description = "An existing subnet UUID. Omit when a declared subnet assigns this machine.")]
-        #[serde(skip_serializing_if = "Option::is_none")]
-        subnet: Option<String>,
-        #[serde(default)]
-        ipv6: bool,
-    },
-    #[serde(rename = "aws.instance")]
-    #[schemars(transform = builder(&["ami", "user"]))]
-    Ec2(aws::Launch),
-    #[serde(rename = "google.instance")]
-    #[schemars(transform = builder(&["image", "user"]))]
-    Compute(google::Launch),
-    #[serde(rename = "azure.vm")]
-    #[schemars(transform = builder(&["resourceGroup", "image", "user"]))]
-    VirtualMachine(azure::Launch),
-    #[serde(rename = "hostinger.order")]
-    #[schemars(transform = builder(&["price", "template"]))]
-    Vps(hostinger::Launch),
-    #[serde(rename = "incus.instance")]
-    #[schemars(transform = builder(&["image"]))]
-    Incus(incus::Launch),
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum ExistingPolicy {
-    #[default]
-    #[schemars(description = "Use the machine without acquiring provider ownership.")]
-    Observe,
-    #[schemars(description = "Adopt the existing server into the environment's managed state.")]
-    Adopt,
-    #[schemars(description = "Adopt the existing server and resize it to the declared provider capacity.")]
-    Resize,
-}
+// --- [RETIREMENT]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -383,83 +341,18 @@ pub enum DockerStart {
 
 // --- [ASSETS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(transparent)]
-#[schemars(rename = "MachineAssets")]
-pub struct Assets(pub Vec<Asset>);
-
-impl Assets {
-    pub(crate) fn check(&self, root: &Site, environment: &Environment) -> Vec<Refusal> {
-        let list = root.key("machineAssets");
-        let machines = index(environment.machines.iter().map(|machine| (&machine.id, machine)));
-        let keys = self.0.iter().map(Asset::key).collect::<Vec<_>>();
-        let assets = &index(keys.iter().zip(&self.0));
-        let machine = |id: &Id<{ Kind::Machine }>| machines.get(id).copied().flatten();
-        let missing = |id: &Id<{ Kind::Machine }>| (!machines.contains_key(id)).then(|| format!("`{}` holds no `{id}`", environment.id));
-        let origin = |declared: &Asset| {
-            let machine = machine(declared.scope()?).filter(|machine| declared.supported_by(&machine.capacity))?;
-            let ProviderScope { credential, location } = machine.capacity.provider_scope()?;
-            Some((&machine.capacity, declared.credential_scope().or(credential).cloned(), location))
-        };
-        let looped = &cycles(self.0.iter().zip(&keys).filter_map(|(asset, key)| assets.get_key_value(&asset.dependency()?).filter(|(_, found)| found.is_some()).map(|(&target, _)| (key, target))));
-        let refused = self.0.iter().zip(&keys).enumerate().flat_map(|(position, (asset, key))| {
-            let (tag, holder) = match asset {
-                Asset::Disk(_) => ("disk", "scope"),
-                Asset::Snapshot(_) => ("diskSnapshot", "source"),
-                Asset::Address(_) => ("reservedAddress", "scope"),
-                Asset::Image(_) => ("machineImage", "machine"),
-            };
-            let at = list.index(position).key(tag);
-            let owner = asset.scope().and_then(|scope| {
-                let unsupported = || machine(scope).filter(|machine| !asset.supported_by(&machine.capacity)).map(|machine| format!("{} has no {key}", machine.capacity));
-                missing(scope).or_else(unsupported)
-            });
-            let located = origin(asset);
-            let attachment = asset.attachment().and_then(|id| {
-                let apart = || {
-                    let (_, credential, location) = located.as_ref()?;
-                    let near = machine(id)?.capacity.provider_scope().is_some_and(|target| credential.as_ref() == target.credential && asset.compatible_with(*location, target.location));
-                    (!near).then(|| format!("`{id}` is at another provider, account or location than {key}"))
-                };
-                missing(id).or_else(apart)
-            });
-            let dependency = asset.dependency();
-            let absent = dependency.as_ref().filter(|dependency| !assets.contains_key(dependency)).map(|dependency| format!("`{}` holds no {dependency}", environment.id));
-            let source = dependency.as_ref().and_then(|dependency| assets.get(dependency).copied().flatten()).filter(|source| matches!(source, Asset::Snapshot(_))).and_then(|source| {
-                let (_, credential, location) = located.as_ref()?;
-                let scope = source.dependency().map_or(Some(source), |target| assets.get(&target).copied().flatten())?;
-                let (_, previous, from) = origin(scope)?;
-                (credential != &previous || !source.compatible_with(from, *location)).then(|| format!("{} is at another provider, account or location than {key}", source.key()))
-            });
-            let cyclic = looped.contains(key).then(|| format!("{key} is made from itself"));
-            let refusals = [(holder, owner), ("attachment", attachment), ("source", absent), ("source", source), ("source", cyclic)];
-            let options = located.iter().flat_map(|(capacity, ..)| asset.unsupported(capacity)).map(|field| at.key(field).refuse(format!("{key} takes no such option at its provider")));
-            refusals.into_iter().filter_map(|(field, reason)| reason.map(|reason| at.key(field).refuse(reason))).chain(options).collect::<Vec<_>>()
-        });
-        listed(&list, &keys).into_iter().chain(refused).collect()
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asset<'environment> {
+    Disk(&'environment Disk),
+    Snapshot(&'environment DiskSnapshot),
+    Address(&'environment ReservedAddress),
+    Image(&'environment Image),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub enum Asset {
-    #[schemars(transform = builder(&["name", "scope", "source"]))]
-    Disk(Disk),
-    #[serde(rename = "diskSnapshot")]
-    #[schemars(transform = builder(&["name", "source"]))]
-    Snapshot(DiskSnapshot),
-    #[serde(rename = "reservedAddress")]
-    #[schemars(transform = builder(&["name", "scope", "source"]))]
-    Address(ReservedAddress),
-    #[serde(rename = "machineImage")]
-    #[schemars(transform = builder(&["name", "machine"]))]
-    Image(Image),
-}
+impl<'environment> Asset<'environment> {
+    const fn supported_by(self, capacity: &Capacity) -> bool { !matches!(capacity, Capacity::Ssh(_) | Capacity::Hostinger(_)) && !matches!((self, capacity), (Self::Address(_), Capacity::Incus(_))) }
 
-impl Asset {
-    const fn supported_by(&self, capacity: &Capacity) -> bool { !matches!(capacity, Capacity::Ssh(_) | Capacity::Hostinger(_)) && !matches!((self, capacity), (Self::Address(_), Capacity::Incus(_))) }
-
-    fn unsupported(&self, capacity: &Capacity) -> impl Iterator<Item = &'static str> {
+    fn unsupported(self, capacity: &Capacity) -> impl Iterator<Item = &'static str> {
         let placement = match (self, capacity) {
             (Self::Disk(Disk { placement: Some(DiskPlacement::ResourceGroup(_)), .. }) | Self::Address(ReservedAddress { resource_group: Some(_), .. }), Capacity::Azure(_))
             | (Self::Disk(Disk { placement: Some(DiskPlacement::StoragePool(_)), .. }), Capacity::Incus(_)) => None,
@@ -468,23 +361,26 @@ impl Asset {
             _ => None,
         };
         let attachment = match (self, capacity) {
-            (
-                Self::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(DiskSlot::Lun(_)), .. }), .. }),
-                Capacity::Aws(_) | Capacity::Google(_) | Capacity::Incus(_) | Capacity::Digitalocean(_),
-            )
-            | (Self::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(DiskSlot::Device(_)), .. }), .. }), Capacity::Azure(_) | Capacity::Digitalocean(_))
-            | (Self::Address(ReservedAddress { attachment: Some(AddressAttachment { interface: Some(_), .. }), .. }), Capacity::Digitalocean(_)) => Some("attachment"),
+            (Self::Disk(Disk { slot: Some(DiskSlot::Lun(_)), .. }), Capacity::Aws(_) | Capacity::Google(_) | Capacity::Incus(_) | Capacity::Digitalocean(_))
+            | (Self::Disk(Disk { slot: Some(DiskSlot::Device(_)), .. }), Capacity::Azure(_) | Capacity::Digitalocean(_)) => Some("slot"),
+            (Self::Address(ReservedAddress { interface: Some(_), .. }), Capacity::Digitalocean(_)) => Some("interface"),
             _ => None,
         };
-        let family = match (self, capacity) {
-            (Self::Address(ReservedAddress { source: AddressSource::Allocate { family: AddressFamily::Ipv6 }, .. }), Capacity::Aws(_) | Capacity::Google(_)) => Some("source"),
+        let family = matches!((self, capacity), (Self::Address(ReservedAddress { family: AddressFamily::Ipv6, origin: Origin::Create, .. }), Capacity::Aws(_) | Capacity::Google(_)));
+        [placement, attachment, family.then_some("family")].into_iter().flatten()
+    }
+
+    const fn unstated(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Disk(Disk { size: None, origin: Origin::Create, .. }) => Some(("size", "a new disk needs a size")),
+            Self::Disk(Disk { snapshot: Some(_), origin: Origin::Existing(_) | Origin::Adopt(_), .. }) => Some(("snapshot", "a disk that already exists holds its own data")),
+            Self::Snapshot(DiskSnapshot { source: SnapshotSource::Machine(_), origin: Origin::Create, .. }) => Some(("source", "a new snapshot captures a disk")),
             _ => None,
-        };
-        [placement, attachment, family].into_iter().flatten()
+        }
     }
 
     #[must_use]
-    pub fn compatible_with(&self, source: ProviderLocation<'_>, target: ProviderLocation<'_>) -> bool {
+    pub fn compatible_with(self, source: ProviderLocation<'_>, target: ProviderLocation<'_>) -> bool {
         match (source, target) {
             (ProviderLocation::Aws { region, zone }, ProviderLocation::Aws { region: owner, zone: other }) =>
                 region == owner && (!matches!(self, Self::Disk(_)) || zone.zip(other).is_none_or(|(left, right)| left == right || left.starts_with(region) != right.starts_with(region))),
@@ -499,117 +395,99 @@ impl Asset {
     }
 
     #[must_use]
-    pub const fn credential_scope(&self) -> Option<&VariableName> {
+    pub const fn credential_scope(self) -> Option<&'environment VariableName> {
         match self {
             Self::Disk(spec) => spec.credential.as_ref(),
-            Self::Snapshot(DiskSnapshot { source: SnapshotSource::AdoptSnapshot { credential, .. }, .. }) => credential.as_ref(),
+            Self::Snapshot(spec) => spec.credential.as_ref(),
             Self::Address(spec) => spec.credential.as_ref(),
-            Self::Snapshot(_) | Self::Image(_) => None,
+            Self::Image(_) => None,
         }
     }
 
     #[must_use]
-    pub fn key(&self) -> AssetKey {
+    pub fn address(self) -> Address {
         match self {
-            Self::Disk(spec) => AssetKey::Disk(spec.name.clone()),
-            Self::Snapshot(spec) => AssetKey::Snapshot(spec.name.clone()),
-            Self::Address(spec) => AssetKey::Address(spec.name.clone()),
-            Self::Image(spec) => AssetKey::Image(spec.name.clone()),
+            Self::Disk(spec) => Address::from(&spec.id),
+            Self::Snapshot(spec) => Address::from(&spec.id),
+            Self::Address(spec) => Address::from(&spec.id),
+            Self::Image(spec) => Address::from(&spec.id),
         }
     }
 
     #[must_use]
-    pub fn dependency(&self) -> Option<AssetKey> {
+    pub const fn origin(self) -> &'environment Origin {
         match self {
-            Self::Disk(Disk { source: DiskSource::Restore { snapshot, .. }, .. }) => Some(AssetKey::Snapshot(snapshot.clone())),
-            Self::Snapshot(DiskSnapshot { source: SnapshotSource::CopyDisk { disk }, .. }) => Some(AssetKey::Disk(disk.clone())),
+            Self::Disk(Disk { origin, .. }) | Self::Snapshot(DiskSnapshot { origin, .. }) | Self::Address(ReservedAddress { origin, .. }) | Self::Image(Image { origin, .. }) => origin,
+        }
+    }
+
+    #[must_use]
+    pub fn dependency(self) -> Option<Address> {
+        match self {
+            Self::Disk(Disk { snapshot: Some(snapshot), .. }) => Some(Address::from(snapshot)),
+            Self::Snapshot(DiskSnapshot { source: SnapshotSource::Disk(disk), .. }) => Some(Address::from(disk)),
             Self::Disk(_) | Self::Snapshot(_) | Self::Address(_) | Self::Image(_) => None,
         }
     }
 
     #[must_use]
-    pub const fn scope(&self) -> Option<&Id<{ Kind::Machine }>> {
+    pub const fn machine(self) -> Option<&'environment Id<{ Kind::Machine }>> {
         match self {
-            Self::Disk(Disk { scope, .. })
-            | Self::Snapshot(DiskSnapshot { source: SnapshotSource::AdoptSnapshot { scope, .. }, .. })
-            | Self::Address(ReservedAddress { scope, .. })
-            | Self::Image(Image { machine: scope, .. }) => Some(scope),
-            Self::Snapshot(DiskSnapshot { source: SnapshotSource::CopyDisk { .. }, .. }) => None,
+            Self::Disk(Disk { on, .. })
+            | Self::Address(ReservedAddress { on, .. })
+            | Self::Snapshot(DiskSnapshot { source: SnapshotSource::Machine(on), .. })
+            | Self::Image(Image { machine: on, .. }) => Some(on),
+            Self::Snapshot(DiskSnapshot { source: SnapshotSource::Disk(_), .. }) => None,
         }
     }
 
     #[must_use]
-    pub fn attachment(&self) -> Option<&Id<{ Kind::Machine }>> {
+    pub const fn attachment(self) -> Option<&'environment Id<{ Kind::Machine }>> {
         match self {
-            Self::Disk(disk) => disk.attachment.as_ref().map(|attachment| &attachment.machine),
-            Self::Address(address) => address.attachment.as_ref().map(|attachment| &attachment.machine),
-            Self::Snapshot(_) | Self::Image(_) => None,
+            Self::Disk(Disk { on, detached: false, .. }) | Self::Address(ReservedAddress { on, detached: false, .. }) => Some(on),
+            Self::Disk(_) | Self::Address(_) | Self::Snapshot(_) | Self::Image(_) => None,
         }
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
-pub enum AssetKey {
-    #[display("disk {_0}")]
-    Disk(Name),
-    #[display("snapshot {_0}")]
-    Snapshot(Name),
-    #[display("reserved address {_0}")]
-    Address(Name),
-    #[display("machine image {_0}")]
-    Image(Name),
+    const fn holder(self) -> &'static str {
+        match self {
+            Self::Disk(_) | Self::Address(_) => "on",
+            Self::Snapshot(_) => "source",
+            Self::Image(_) => "machine",
+        }
+    }
 }
 
 // --- [DISKS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(description = "Block storage that outlives its machine.", transform = Annotation::Builder { name: "disk", module: "zirbana", positional: vec!["id"] })]
 pub struct Disk {
-    pub name: Name,
-    #[schemars(description = "Machine declaration identifying the disk's provider and location. Disk lifetime is independent of the machine.")]
-    pub scope: Id<{ Kind::Machine }>,
-    pub source: DiskSource,
-    #[schemars(description = "Machine attachment for the disk. The machine and disk must have compatible provider accounts and locations.")]
-    pub attachment: Option<DiskAttachment>,
-    pub placement: Option<DiskPlacement>,
-    #[schemars(description = "Credential variable prefix for the disk. Omit to use the account selected by `scope`.")]
-    pub credential: Option<VariableName>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub enum DiskSource {
-    #[schemars(transform = builder(&["size"]))]
-    #[serde(rename = "newDisk")]
-    New { size: Size },
-    #[schemars(transform = builder(&["id"]))]
-    #[serde(rename = "adoptDisk")]
-    Adopt { id: String, size: Option<Size> },
-    #[schemars(transform = builder(&["snapshot", "size"]))]
-    #[serde(rename = "restoreDisk")]
-    Restore { snapshot: Name, size: Size },
-}
-
-impl DiskSource {
-    #[must_use]
-    pub const fn size(&self) -> Option<Size> {
-        match self {
-            Self::New { size } | Self::Restore { size, .. } => Some(*size),
-            Self::Adopt { size, .. } => *size,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DiskAttachment {
-    pub machine: Id<{ Kind::Machine }>,
-    pub slot: Option<DiskSlot>,
+    #[schemars(description = "Unique disk name within its environment. The serialized ID starts with `disk:`.", transform = Annotation::Identity)]
+    pub id: Id<{ Kind::Disk }>,
+    #[schemars(description = "Machine to attach the disk to. It also selects the provider account and location.")]
+    pub on: Id<{ Kind::Machine }>,
+    #[schemars(description = "Capacity. Required for a new disk. A larger size grows the disk.")]
+    pub size: Option<Size> = None,
+    #[schemars(description = "Snapshot whose contents a new disk starts with.")]
+    pub snapshot: Option<Id<{ Kind::Snapshot }>> = None,
+    #[schemars(description = "Keep the disk in the machine's location without attaching it.")]
+    #[serde(default)]
+    pub detached: bool = false,
+    pub slot: Option<DiskSlot> = None,
+    pub placement: Option<DiskPlacement> = None,
+    #[schemars(description = "Credential variable prefix for the disk. Omit to use the account selected by `on`.")]
+    pub credential: Option<VariableName> = None,
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(description = "Position at which the provider attaches the disk.")]
 pub enum DiskSlot {
     Device(String),
     Lun(u32),
@@ -617,6 +495,7 @@ pub enum DiskSlot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(description = "Azure resource group or Incus storage pool that holds the disk.")]
 pub enum DiskPlacement {
     ResourceGroup(String),
     StoragePool(String),
@@ -624,85 +503,125 @@ pub enum DiskPlacement {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(description = "Point-in-time copy of a disk.", transform = Annotation::Builder { name: "diskSnapshot", module: "zirbana", positional: vec!["id", "source"] })]
 pub struct DiskSnapshot {
-    pub name: Name,
+    #[schemars(description = "Unique snapshot name within its environment. The serialized ID starts with `snapshot:`.", transform = Annotation::Identity)]
+    pub id: Id<{ Kind::Snapshot }>,
     pub source: SnapshotSource,
+    #[schemars(description = "Credential variable prefix for the snapshot. Omit to use the account selected by `source`.")]
+    pub credential: Option<VariableName> = None,
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(untagged, expecting = "expected a declared disk to capture, or the machine in whose account and location an existing snapshot is")]
+#[schemars(description = "Disk to capture. For a snapshot that already exists, a machine in its account and location also locates it.")]
 pub enum SnapshotSource {
-    #[schemars(transform = builder(&["disk"]))]
-    CopyDisk { disk: Name },
-    #[schemars(transform = builder(&["scope", "id"]))]
-    AdoptSnapshot { scope: Id<{ Kind::Machine }>, id: String, credential: Option<VariableName> },
+    Disk(Id<{ Kind::Disk }>),
+    Machine(Id<{ Kind::Machine }>),
 }
 
 // --- [ADDRESSES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(description = "Public address that outlives its machine.", transform = Annotation::Builder { name: "reservedAddress", module: "zirbana", positional: vec!["id"] })]
 pub struct ReservedAddress {
-    pub name: Name,
-    #[schemars(description = "Machine declaration identifying the reserved address's provider and location.")]
-    pub scope: Id<{ Kind::Machine }>,
-    pub source: AddressSource,
-    pub attachment: Option<AddressAttachment>,
+    #[schemars(description = "Unique address name within its environment. The serialized ID starts with `address:`.", transform = Annotation::Identity)]
+    pub id: Id<{ Kind::Address }>,
+    #[schemars(description = "Machine to assign the address to. It also selects the provider account and location.")]
+    pub on: Id<{ Kind::Machine }>,
+    #[schemars(description = "Address family of a new address. Defaults to IPv4.")]
+    #[serde(default)]
+    pub family: AddressFamily = AddressFamily::Ipv4,
+    #[schemars(description = "Reserve the address in the machine's location without assigning it.")]
+    #[serde(default)]
+    pub detached: bool = false,
+    #[schemars(description = "Provider network interface ID. Specify it when the machine has no unique primary interface.")]
+    pub interface: Option<String> = None,
     #[schemars(description = "Azure resource group for the public address. Omit elsewhere.")]
     #[serde(rename = "resourceGroup")]
-    pub resource_group: Option<String>,
-    pub credential: Option<VariableName>,
+    pub resource_group: Option<String> = None,
+    #[schemars(description = "Credential variable prefix for the address. Omit to use the account selected by `on`.")]
+    pub credential: Option<VariableName> = None,
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub enum AddressSource {
-    #[schemars(transform = builder(&["family"]))]
-    #[serde(rename = "allocateAddress")]
-    Allocate { family: AddressFamily },
-    #[schemars(transform = builder(&["id"]))]
-    #[serde(rename = "adoptAddress")]
-    Adopt { id: String },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AddressFamily {
+    #[default]
     Ipv4,
     Ipv6,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AddressAttachment {
-    pub machine: Id<{ Kind::Machine }>,
-    #[schemars(description = "Provider network interface ID. Specify it when the machine has no unique primary interface.")]
-    pub interface: Option<String>,
 }
 
 // --- [IMAGES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "MachineImage")]
+#[schemars(rename = "MachineImage", description = "Machine image captured from a boot disk.")]
+#[schemars(transform = Annotation::Builder { name: "machineImage", module: "zirbana", positional: vec!["id", "machine"] })]
 pub struct Image {
-    pub name: Name,
-    #[schemars(description = "Stopped machine whose boot disk becomes the image.")]
+    #[schemars(description = "Unique image name within its environment. The serialized ID starts with `image:`.", transform = Annotation::Identity)]
+    pub id: Id<{ Kind::Image }>,
+    #[schemars(description = "Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location.")]
     pub machine: Id<{ Kind::Machine }>,
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check_jumps(machines: &Site, environment: &Environment) -> Vec<Refusal> {
-    let jumps = || environment.machines.iter().enumerate().filter_map(|(index, machine)| Some((index, &machine.id, machine.connection.jump.as_ref()?)));
-    let looped = cycles(jumps().map(|(_, id, jump)| (id.name(), jump.name())));
-    let refused = jumps().filter_map(|(index, id, jump)| {
-        let reason = match environment.machines.iter().any(|machine| machine.id == *jump) {
-            false => format!("`{}` holds no `{jump}`", environment.id),
-            true if looped.contains(id.name()) => "its jump machines lead back to itself".to_owned(),
-            true => return None,
-        };
-        Some(machines.index(index).declaration(id).keys(&["connection", "jump"]).refuse(reason))
+pub(crate) fn check_assets(environment: &Environment) -> Vec<Refusal> {
+    let machines = environment.machines.iter().map(|machine| (&machine.id, machine)).collect::<BTreeMap<_, _>>();
+    let assets = &environment.assets().map(|asset| (asset.address(), asset)).collect::<BTreeMap<_, _>>();
+    let origin = |asset: Asset<'_>| {
+        let machine = machines.get(asset.machine()?).filter(|machine| asset.supported_by(&machine.capacity))?;
+        let ProviderScope { credential, location } = machine.capacity.provider_scope()?;
+        Some((&machine.capacity, asset.credential_scope().or(credential).cloned(), location))
+    };
+    let looped = &cycles(assets.iter().filter_map(|(address, asset)| assets.get_key_value(&asset.dependency()?).map(|(target, _)| (address, target))));
+    let refused = environment.asset_sites().flat_map(|(at, asset)| {
+        let address = asset.address();
+        let located = origin(asset);
+        let unheld = asset.machine().and_then(|id| match machines.get(id) {
+            None => Some(format!("`{}` holds no `{id}`", environment.id)),
+            Some(machine) if !asset.supported_by(&machine.capacity) => Some(format!("{} has no `{address}`", machine.capacity)),
+            Some(_) => None,
+        });
+        let source = asset.dependency().and_then(|dependency| {
+            let Some(&source) = assets.get(&dependency) else { return Some(format!("`{}` holds no `{dependency}`", environment.id)) };
+            let place = source.dependency().map_or(Some(source), |target| assets.get(&target).copied());
+            let apart = located.as_ref().zip(place.and_then(origin)).is_some_and(|((_, credential, location), (_, held, from))| *credential != held || !source.compatible_with(from, *location));
+            let circular = looped.contains(&address).then(|| format!("`{address}` is made from itself"));
+            circular.or_else(|| apart.then(|| format!("`{dependency}` is at another provider, account or location than `{address}`")))
+        });
+        let field = if matches!(asset, Asset::Disk(_)) { "snapshot" } else { "source" };
+        let options = located.iter().flat_map(|(capacity, ..)| asset.unsupported(capacity)).map(|option| (option, format!("`{address}` takes no such option at its provider")));
+        let unstated = asset.unstated().map(|(option, reason)| (option, reason.to_owned()));
+        let faults = [unheld.map(|reason| (asset.holder(), reason)), source.map(|reason| (field, reason)), unstated].into_iter().flatten().chain(options);
+        faults.map(|(option, reason)| at.key(option).refuse(reason)).collect::<Vec<_>>()
     });
     refused.collect()
+}
+
+pub(crate) fn check_jumps(environment: &Environment) -> impl Iterator<Item = Refusal> {
+    let jumps = || environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?)));
+    let looped = cycles(jumps());
+    jumps().filter_map(move |(id, jump)| {
+        let reason = match environment.machines.iter().any(|machine| machine.id == *jump) {
+            false => format!("`{}` holds no `{jump}`", environment.id),
+            true if looped.contains(&id) => "its jump machines lead back to itself".to_owned(),
+            true => return None,
+        };
+        Some(Site::from(id).keys(&["connection", "jump"]).refuse(reason))
+    })
 }

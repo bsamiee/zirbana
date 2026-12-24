@@ -14,9 +14,9 @@ use super::{DEADLINE, Group, Process, Project};
 const DEFINITION: &str = r#"export default {
     schema: "<version>", backend: "tools",
     apps: [
-        { id: "app:web", source: { node: { folder: "./web" } },
+        { id: "app:web", source: { node: { path: "./web" } },
           settings: { logLevel: "info", stripeKey: {"secret":{}} } },
-        { id: "app:worker", source: { node: { folder: "./worker" } } }
+        { id: "app:worker", source: { node: { path: "./worker" } } }
     ]
 };"#;
 

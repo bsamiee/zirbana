@@ -4,24 +4,24 @@
     "apps": [
         {
             "id": "app:photo-desk",
-            "source": { "node": { "folder": "./apps/photo-desk" } },
+            "source": { "node": { "path": "./apps/photo-desk" } },
             "resources": {
                 "mainDb": { "postgres": { "extensions": ["vector", "pg_textsearch", "uuid-ossp"], "structure": { "folder": "./sql", "allow": ["drop-column"] } } },
                 "Files": { "bucket": {} },
-                "sessionCache": "cache",
-                "loginState": "kv",
+                "sessionCache": { "cache": {} },
+                "loginState": { "kv": {} },
                 "orderEvents": { "stream": {} },
-                "uploadQueue": "queue",
+                "uploadQueue": { "queue": {} },
                 "inbox": { "queue": { "name": "uploads-in" } }
             }
         },
         {
             "id": "app:ingest2",
-            "source": { "node": { "folder": "./apps/ingest2" } },
+            "source": { "node": { "path": "./apps/ingest2" } },
             "resources": {
                 "db": { "postgres": { "extensions": ["postgis"] } },
                 "THUMBS": { "bucket": {} },
-                "uploads": { "receive": { "queue": { "queue": { "name": "uploads-in" } } } }
+                "uploads": { "receive": { "queue": { "name": "uploads-in" } } }
             }
         }
     ]

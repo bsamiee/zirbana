@@ -9,13 +9,12 @@ use zirbana::daemon::Scope;
 pub use zirbana::environment::AddressedRoute;
 use zirbana::environment::{Environment, Scheduling};
 use zirbana::errors::{Refusal, Site, Subject, grouped, repeated};
-use zirbana::hosting::{Place, PlacementTarget, WorkloadSelector};
+use zirbana::hosting::{Place, Replicas, Workload};
 use zirbana::network::check_operators;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Target;
 
-use crate::address::Address;
 use crate::dependencies::{Dependencies, Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::{PrivatePath, Routes};
@@ -56,17 +55,11 @@ pub struct Candidates {
     pub replicas: Replicas,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Replicas {
-    Every,
-    Count(NonZero<u16>),
-}
-
 impl Candidates {
     #[must_use]
     pub fn count(&self) -> usize {
         match self.replicas {
-            Replicas::Every => self.machines.len().get(),
+            Replicas::Each => self.machines.len().get(),
             Replicas::Count(count) => NonZero::<usize>::from(count).get(),
         }
     }
@@ -78,7 +71,7 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     let (root, within) = (Site::from(&environment.id), Subject::from(&environment.id));
     let here = document.apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).collect_vec();
     let (processes, running) = processes(environment, &here);
-    let copies = grouped::<_, _, Vec<_>>(processes.iter().map(|run| (&run.process.app, [(&run.once, run.on.count())])));
+    let copies = grouped::<_, _, Vec<_>>(processes.iter().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
     let (containers, daemons, held) = supervised(&environment.containers, &environment.daemons, Os::Linux, Scope::System, |workload| candidates_for(environment, &workload, 1));
     let (instances, placing) = instances(document, environment, here.iter().copied(), |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
     let (routes, clashes) = routes(document, environment);
@@ -93,8 +86,8 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     let ingress = environment.ingress.as_ref().map(|edge| edge.machine.clone());
     let resources = Resources { containers, daemons, instances };
     let mut dependencies = Dependencies::new(here, &resources);
-    let answered = routes.iter().filter_map(|routed| Some(Link::new(target(routed)?, Relation::Configures, &routed.address.fqdn)));
-    let entered = routes.iter().filter_map(|routed| Some(Link::new(&routed.address.fqdn, Relation::RunsOn, ingress.as_ref()?)));
+    let answered = routes.iter().filter_map(|routed| Some(Link::new(target(routed)?, Relation::Configures, Segment::Route(routed.address.fqdn.clone()))));
+    let entered = routes.iter().filter_map(|routed| Some(Link::new(Segment::Route(routed.address.fqdn.clone()), Relation::RunsOn, ingress.as_ref()?)));
     dependencies.links.extend(answered.chain(entered));
     let (selection, refused, paths, workloads) = (Selection::default(), BTreeMap::new(), Routes::default(), Workloads::default());
     Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused, paths, termination: None, workloads })
@@ -117,26 +110,24 @@ fn routes(document: &Document, environment: &Environment) -> (Vec<AddressedRoute
 
 pub(crate) fn target(AddressedRoute { route, .. }: &AddressedRoute) -> Option<Address> {
     match &route.target {
-        Target::Process(process) => Some(process.into()),
-        Target::Container(container) => Some(container.into()),
+        Target::Declared(address) => Some(address.clone()),
         Target::Identity => None,
     }
 }
 
-pub(crate) fn candidates_for(environment: &Environment, workload: &WorkloadSelector, most: usize) -> Result<Candidates, Refusal> {
+pub(crate) fn candidates_for(environment: &Environment, workload: &Workload, most: usize) -> Result<Candidates, Refusal> {
     let list = Site::from(&environment.id).key("place");
     let row = environment.place.iter().enumerate().find(|(_, row)| row.workload == *workload).map(|(index, row)| (list.index(index), row));
     candidates(environment, workload, row.as_ref().map(|(at, row)| (at, *row)), most)
 }
 
 pub(crate) fn candidates(environment: &Environment, workload: &impl core::fmt::Display, row: Option<(&Site, &Place)>, most: usize) -> Result<Candidates, Refusal> {
-    let machines = match row.map(|(at, row)| (at, &row.on)) {
-        Some((_, Some(PlacementTarget::Machines(on)))) => on.clone().into_nonempty_iter().collect(),
-        Some((at, Some(PlacementTarget::Hosted(offering)))) => return Err(at.key("on").refuse(format!("{offering} does not run {workload}"))),
-        Some((_, None)) | None => NEBTreeSet::try_from_set(environment.machines.iter().map(|machine| machine.id.clone()).collect())
+    let machines = match row.and_then(|(_, row)| row.on.as_ref()) {
+        Some(on) => on.clone().into_nonempty_iter().collect(),
+        None => NEBTreeSet::try_from_set(environment.machines.iter().map(|machine| machine.id.clone()).collect())
             .ok_or_else(|| Site::from(&environment.id).key("machines").refuse(format!("no machine runs {workload}")))?,
     };
-    let replicas = row.map_or(Replicas::Count(NonZero::<u16>::MIN), |(_, row)| row.replicas.map_or(Replicas::Every, Replicas::Count));
+    let replicas = row.map_or_else(Replicas::default, |(_, row)| row.replicas);
     let candidates = Candidates { machines, replicas };
     let copies = candidates.count();
     match row {

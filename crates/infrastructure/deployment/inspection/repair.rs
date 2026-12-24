@@ -7,10 +7,10 @@ use jiff::Timestamp;
 use serde::Serialize;
 use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
-use zirbana::machine::{Machine, Server};
+use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Id, Kind, Origin};
 use zirbana_docker::{Docker, Project};
 use zirbana_state::environment::{Claim, DeploymentIdentity, Holder};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
@@ -308,16 +308,16 @@ pub async fn adopt(run: &mut Run, document: &Document, host: &Host, environment:
     let deadline = run.readiness_deadline(document.timeout);
     locked(run, (document, named, host), owner, Scope::Access, async |claim, connections| {
         let name = machine.id.name();
-        let (ssh_host_key, changed) = match machine.server {
-            None => adopt_ssh(connections, machine, claim).await?,
-            Some(Server::Existing { .. }) => {
+        let (ssh_host_key, changed) = match (&machine.origin, &machine.capacity) {
+            (_, Capacity::Ssh(_)) => adopt_ssh(connections, machine, claim).await?,
+            (Origin::Existing(_) | Origin::Adopt(_), _) => {
                 let recorded = claim.state().contents.hosts.contains_key(name)
                     && claim.state().contents.servers.get(name).and_then(|server| server.operation.as_ref()).and_then(|id| claim.state().journal().get(id)).and_then(Operation::outcome)
                         == Some(&OperationOutcome::Applied);
                 let host_key = server::adopt(connections, machine, Revision::new(Timestamp::now()), claim, deadline).await?;
                 (host_key, !recorded)
             }
-            Some(_) => return Err(DeploymentError::Unsupported { target: machine.id.name().clone(), reason: "adoption requires a declared existing machine".to_owned() }),
+            (Origin::Create, _) => return Err(DeploymentError::Unsupported { target: machine.id.name().clone(), reason: "adoption requires a machine declared with `adopt`".to_owned() }),
         };
         let allocation = claim.state().contents.servers.get(name).and_then(|server| server.id.clone());
         Ok(Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed })
