@@ -106,6 +106,4 @@ pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: 
     Ok(retained)
 }
 
-async fn load_buckets(target: ServiceTarget<'_>, wanted: Routes) -> Result<(), DeploymentError> {
-    serving(target).install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await
-}
+async fn load_buckets(target: ServiceTarget<'_>, wanted: Routes) -> Result<(), DeploymentError> { serving(target).install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await }
