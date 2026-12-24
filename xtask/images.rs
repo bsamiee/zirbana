@@ -1,9 +1,11 @@
 use core::error::Error;
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::{env, thread};
 
 use cargo_metadata::Metadata;
 use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use oci_spec::distribution::Reference;
 use toml_edit::DocumentMut;
 use zirbana_registry::{AuthConfig, Client};
@@ -13,7 +15,7 @@ use crate::files;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn pin(workspace: &Metadata, keys: &[String]) -> Result<(), Box<dyn Error>> {
-    let catalogs = workspace
+    let mut catalogs = workspace
         .workspace_packages()
         .into_iter()
         .map(|package| package.manifest_path.with_file_name("images.toml").into_std_path_buf())
@@ -21,44 +23,45 @@ pub(crate) async fn pin(workspace: &Metadata, keys: &[String]) -> Result<(), Box
             Err(absent) if absent.kind() == ErrorKind::NotFound => None,
             read => Some(read.map_err(Box::<dyn Error>::from).and_then(|source| {
                 let document = source.parse::<DocumentMut>().map_err(|error| format!("{}: {error}", path.display()))?;
-                Ok((path, source, document))
+                Ok((path, document))
             })),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    keys.iter().find(|key| !catalogs.iter().any(|(_, _, catalog)| catalog.contains_key(key))).map_or(Ok(()), |unknown| Err(format!("no images.toml names `{unknown}`")))?;
-    let client = Client::new(env::var(AuthConfig::VARIABLE).ok().as_deref())?;
-    let limit = thread::available_parallelism()?.get();
-    stream::iter(catalogs)
-        .map(Ok)
-        .try_for_each(async |(path, before, mut catalog)| {
-            let selected = catalog
-                .iter_mut()
-                .filter(|(key, _)| keys.is_empty() || keys.iter().any(|wanted| wanted.as_str() == key.get()))
-                .map(|(key, row)| {
-                    let missing = || format!("{}: image `{key}` needs an OCI reference", path.display());
-                    let setting = row.as_value_mut().ok_or_else(missing)?;
-                    let source = setting.as_str().ok_or_else(missing)?;
-                    let parse = |text: &str| text.parse::<Reference>().map_err(|error| format!("{}: image `{key}`: {error}", path.display()));
-                    let parsed = parse(source)?;
-                    let (tagged, reference) = match source.split_once('@') {
-                        Some((tagged, _)) => (tagged.to_owned(), parse(tagged)?),
-                        None => (source.to_owned(), parsed),
-                    };
-                    Ok::<_, Box<dyn Error>>((setting, tagged, reference))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            stream::iter(selected)
-                .map(async |(setting, tagged, reference)| {
-                    let digest = client.digest(&reference).await?;
-                    files::substitute(setting, &format!("{tagged}@{digest}"));
-                    Ok::<(), Box<dyn Error>>(())
-                })
-                .buffer_unordered(limit)
-                .try_collect::<()>()
-                .await?;
-            let pinned = catalog.to_string();
-            (pinned != before).then(|| files::write(&path, &pinned)).transpose()?;
-            Ok(())
+    let selected = keys.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    selected.iter().find(|key| !catalogs.iter().any(|(_, catalog)| catalog.contains_key(key))).map_or(Ok(()), |unknown| Err(format!("no images.toml names `{unknown}`")))?;
+    let references = catalogs
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(index, (path, catalog))| {
+            let file = path.as_path();
+            catalog.iter_mut().map(move |(key, row)| (index, file, key, row))
         })
-        .await
+        .filter(|(_, _, key, _)| selected.is_empty() || selected.contains(key.get()))
+        .map(|(index, path, key, row)| {
+            let file = path.display();
+            let missing = || format!("{file}: image `{key}` needs an OCI reference");
+            let setting = row.as_value_mut().ok_or_else(missing)?;
+            let source = setting.as_str().ok_or_else(missing)?;
+            let parsed = source.parse::<Reference>().map_err(|error| format!("{file}: image `{key}`: {error}"))?;
+            let tagged = source.split_once('@').map_or(source, |(head, _)| head);
+            let tag = parsed.tag().filter(|tag| tagged.strip_suffix(tag).is_some_and(|prefix| prefix.ends_with(':'))).ok_or_else(|| format!("{file}: image `{key}` needs a tag"))?;
+            let reference = Reference::with_tag(parsed.registry().to_owned(), parsed.repository().to_owned(), tag.to_owned());
+            Ok::<_, String>((reference, (index, tagged.to_owned(), setting)))
+        })
+        .process_results(|rows| rows.into_group_map())?;
+    if references.is_empty() {
+        return Ok(());
+    }
+    let client = Client::new(env::var(AuthConfig::VARIABLE).ok().as_deref())?;
+    let changed = stream::iter(references)
+        .map(async |(reference, rows)| {
+            let digest = client.digest(&reference).await?;
+            Ok::<_, Box<dyn Error>>(rows.into_iter().filter_map(|(index, tagged, setting)| files::substitute(setting, &format!("{tagged}@{digest}")).then_some(index)).collect_vec())
+        })
+        .buffer_unordered(thread::available_parallelism()?.get())
+        .try_concat()
+        .await?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    catalogs.into_iter().enumerate().filter(|(index, _)| changed.contains(index)).try_for_each(|(_, (path, catalog))| Ok(files::write(&path, &catalog.to_string())?))
 }

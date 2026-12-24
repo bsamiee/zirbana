@@ -14,10 +14,12 @@ pub(crate) fn write(path: &Path, source: &str) -> io::Result<()> {
     staged.commit().map_err(context)
 }
 
-pub(crate) fn substitute(setting: &mut Value, text: &str) {
-    if setting.as_str() != Some(text) {
-        let mut next = Value::from(text);
-        next.decor_mut().clone_from(setting.decor());
-        *setting = next;
-    }
+pub(crate) fn substitute(setting: &mut Value, text: &str) -> bool {
+    (setting.as_str() != Some(text))
+        .then(|| {
+            let mut next = Value::from(text);
+            next.decor_mut().clone_from(setting.decor());
+            *setting = next;
+        })
+        .is_some()
 }
