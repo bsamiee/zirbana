@@ -2,7 +2,7 @@
 
 BuildKit turns application source into OCI images. File bundles and prebuilt images follow the same release contract. Definitions supply build and packaging choices.
 
-[Build package](../../crates/containers/build/README.md) operations capture working trees, select ecosystem inputs and build through Docker Engine's BuildKit frontend. Public operation `solve` accepts a native BuildKit request on an existing stream. App LLB generation, hosted builders and portable caches belong to the target contract below.
+[Build package](../../crates/containers/build/README.md) operations capture working trees, select ecosystem inputs and build through Docker Engine's BuildKit frontend. Public operation `solve` accepts a native BuildKit request on an existing stream. Node builds need a pnpm lockfile and Python builds need a uv lockfile. Other package managers, app LLB generation, hosted builders and portable caches belong to the target contract below.
 
 ## [01]-[SOURCES]
 

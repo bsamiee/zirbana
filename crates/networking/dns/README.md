@@ -1,4 +1,4 @@
-# DNS zones and records
+# [DNS]
 
 `zirbana-dns` compares the records a zone should hold with the records it holds, applies the difference with the provider's strongest precondition and proves the result on every authoritative name server. A plan refuses records another owner created or changed.
 
@@ -42,6 +42,9 @@ pub async fn point(token: &str) -> Result<bool, DnsError> {
 - Pass `resumed` when an earlier apply may have reached the provider
 - `RecordSet::parse` reads values as a zone file writes them, and `new` takes the record data of `hickory-resolver`
 - `RecordSet::addresses` splits IP addresses by family
+- Each set needs values of one type. Duplicate values count once. A CNAME has one target
+- `proxied` selects automatic TTL for A, AAAA and CNAME records. `with_ttl` refuses explicit seconds on a proxied set
+- JSON stores owner and target names in ASCII. Existing Unicode names that Hickory can parse remain readable
 - `RecordPlan::is_conditional` states whether the provider applies the plan under a condition or after a read
 - `ZoneClient::apply` returns the operations `status` follows, where the provider finishes a change later
 - `DnsError::Partial` counts the requests made before a failure, `Stale` asks for a new plan and `Refused` names a record another owner holds

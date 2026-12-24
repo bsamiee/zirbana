@@ -24,7 +24,7 @@ async fn deploy(manager: &ServiceManager, services: &[Service]) -> Result<(), NE
 
 `Service` states its program, arguments, variables, limits, order, restart rule, readiness and stop. Its `ServiceId` holds the native name and whose manager runs it. `Folders` are the caller's places for state, uploaded programs and logs, and nothing is written elsewhere beside the manager's own unit folder.
 
-Prefixes name the set of services one caller owns. `plan` compares that set with the units found, starts dependencies first, removes what is no longer wanted, and leaves a unit alone that another file overrides. It refuses each setting the manager has no form for: launchd limits no memory and no CPU, counts no attempts, orders no services and stops with `SIGTERM` alone.
+Prefixes name the set of services one caller owns: each name that follows the prefix with a lowercase letter, then lowercase letters, digits or hyphens. `plan` refuses any other name, since no later plan would remove it. It compares that set with the units found, starts dependencies first, removes what is no longer wanted, and leaves a unit alone that another file overrides. It refuses each setting the manager has no form for: launchd limits no memory and no CPU, counts no attempts, orders no services and stops with `SIGTERM` alone.
 
 User services run while their user has a session. The package never turns lingering on, which would start every service of that user at boot. A unit written while its user manager is stopped starts at the next login.
 

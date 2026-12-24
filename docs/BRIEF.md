@@ -4,7 +4,7 @@ Zirbana (زیربنا, infrastructure) lets a team describe a company's backend 
 
 ## [01]-[PRODUCT]
 
-Developers request a database by app key. The engine creates it with an application role and a typed connection. A production operator chooses where to run it, who can connect, when to back it up and how much data a recovery can lose. Moving to a hosted service changes placement. The engine plans the copy, catch-up and switch, or names the guarantee the destination cannot meet.
+Developers request a database by app key. The engine creates it with an application role and a typed connection. Operators choose placement and backups. The [recovery design](design/backup-and-movement.md) adds limits on data loss and a plan to copy, catch up and switch writers when changing suppliers.
 
 [Consumer contract](SHAPE.md) separates working interfaces from planned ones. [Roadmap](ROADMAP.md) names the work to reach the full product.
 
@@ -34,7 +34,7 @@ Judge a replacement by the work a team can stop doing by hand. Native engines, l
 |  [06]   | Background work  | Durable execution systems                    | Commit work with app data and resume after interruption          |
 |  [07]   | Operations       | Provider consoles, collectors and dashboards | Observe, diagnose and act through the same addresses             |
 
-Teams keep the definition in version control. Zirbana derives provider calls, runtime configuration and release actions. A consumer can use a native resource outside the service catalog when the provider exposes enough information to manage its lifecycle.
+Teams keep the definition in version control. Zirbana derives provider calls, runtime configuration and release actions. Planned native resource support extends beyond the service catalog where providers expose lifecycle operations.
 
 ## [03]-[COMPANIES]
 

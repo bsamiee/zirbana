@@ -1,4 +1,4 @@
-# Secret stores
+# [SECRET_STORES]
 
 `zirbana-secret-stores` reads the secrets of an environment from a hosted secret store. Values are `SecretString`, and the response body is erased after decoding.
 

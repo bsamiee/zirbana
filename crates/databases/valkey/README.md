@@ -1,4 +1,4 @@
-# Valkey administration
+# [VALKEY]
 
 `zirbana-valkey` reconciles the users of a Valkey or Redis server and samples its statistics. Each user reaches keys and channels under its own name and a colon, with no server-wide command.
 

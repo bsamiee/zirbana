@@ -6,7 +6,9 @@ Current [DNS](../../crates/networking/dns/README.md), [Traefik](../../crates/net
 
 ## [01]-[ADDRESSES]
 
-One app with one listening process can use the environment domain. With more than one app, implied routes use distinct app subdomains. Explicit routes can replace implied routes for their target. Apps with more than one listening process name the processes that receive routes. Match by hostname, port, protocol, path and applicable headers. Conflicts name both owners.
+With a default zone, each single-process app inherits the same hostname, including any environment label. An explicit route for that hostname replaces all inferred routes there. For single-process apps `web` and `api`, declare `route(web)` and `route(api, { subdomain: 'api' })` because leaving both implicit causes a conflict. Apps with more than one listening process select each routed process explicitly.
+
+Planned routing matches hostname, port, protocol, path and headers. Conflicts name both owners.
 
 | [INDEX] | [PROTOCOL] | [ROUTING_INPUT]                    |
 | :-----: | :--------- | :--------------------------------- |

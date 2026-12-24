@@ -6,7 +6,7 @@ PostgreSQL deployments can install text and vector extensions when available on 
 
 ## [01]-[ANALYTICS]
 
-`clickhouse({ schema, from })` gives an app a ClickHouse database. The owner applies the named schema. Runtime access supplies the endpoint, database and credentials as separate values. Each stream in `from` has a named destination table and an independent ingestion position. BigQuery, Redshift and Snowflake remain native provider resources with their own query interfaces.
+Apps get their own ClickHouse database. The owner applies the named schema. Runtime access supplies the endpoint, database and credentials as separate values. Each source stream has a named destination table and an independent ingestion position. BigQuery, Redshift and Snowflake remain native provider resources with their own query interfaces.
 
 | [INDEX] | [SUPPLIER]       | [DATA_AND_METADATA]                                        |
 | :-----: | :--------------- | :--------------------------------------------------------- |
@@ -20,7 +20,7 @@ Replication keeps copies of one shard. Sharding divides data and makes a query o
 
 Compare the declared schema with native tables, columns, projections, indexes and views. Apply compatible changes in place where the engine supports them. A partition or sorting key change may require a staged copy. Record mutation progress and the object identity of each completed change. A materialized view query change affects later inserts. Historical results need a separate backfill. The plan lists affected rows, required space, incompatible consumers and any explicit retirement of data.
 
-Time-series definitions specify event time, series identity, retention and rollup windows. Use ClickHouse ordering and partitioning suited to queries, or PostgreSQL range partitions for data kept with the app. TimescaleDB can supply PostgreSQL-compatible time-series operations where the extension and required features are available, including Tiger Cloud. Apply late events to their event-time window. A late event outside retention is counted and follows the declared discard or archive policy. Rollups and raw rows have independent retention. A retried input must leave the same visible measurement and rollup contribution for its declared identity.
+Time-series definitions specify event time, series identity, retention and rollup windows. Use ClickHouse ordering and partitioning suited to queries, or PostgreSQL range partitions for data kept with the app. TimescaleDB can supply PostgreSQL-compatible time-series operations where the extension and required features are available, including Tiger Cloud. Bundled PostgreSQL images omit its library. Apply late events to their event-time window. A late event outside retention is counted and follows the declared discard or archive policy. Rollups and raw rows have independent retention. A retried input must leave the same visible measurement and rollup contribution for its declared identity.
 
 ## [03]-[INGESTION_AND_EXPORT]
 
@@ -36,7 +36,7 @@ ClickHouse insert tokens deduplicate a batch within the native retention window.
 
 ## [04]-[SEARCH]
 
-`search({ indexes })` declares source tables, text columns and language, vector dimensions and distance, and filter fields. Runtime access identifies the selected query interface. Moves within an interface preserve app calls. A change of query language or unsupported filtering, ranking or dimensions is reported before a move.
+Search indexes declare source tables, text columns and language, vector dimensions and distance, and filter fields. Runtime access identifies the selected query interface. Moves within an interface preserve app calls. A change of query language or unsupported filtering, ranking or dimensions is reported before a move.
 
 | [INDEX] | [INTERFACE] | [SELF_HOSTED] | [HOSTED]                                       |
 | :-----: | :---------- | :------------ | :--------------------------------------------- |

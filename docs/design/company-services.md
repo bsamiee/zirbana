@@ -6,12 +6,12 @@ Company integrations follow the target contract below. Current deployments offer
 
 ## [01]-[EVENTS_AND_WEBHOOKS]
 
-`events(stripe.webhook([...]))` names events for one account and app subscription. The receiving gateway owns the route, subscription position and signing configuration. It verifies original request bytes under the supplier's signature and replay rules for that account and mode. Before acknowledgement, it records the scoped event identity and subscriber deliveries durably. A repeated ID with equivalent content returns the recorded acceptance. Conflicting content requires reconciliation. Apps use a business operation identity when distinct supplier events represent the same action.
+Event subscriptions name events for one account and app. The receiving gateway owns the route, subscription position and signing configuration. It verifies original request bytes under the supplier's signature and replay rules for that account and mode. Before acknowledgement, it records the scoped event identity and subscriber deliveries durably. A repeated ID with equivalent content returns the recorded acceptance. Conflicting content requires reconciliation. Apps use a business operation identity when distinct supplier events represent the same action.
 
 - Deliver from the gateway's outbox to each subscribed app with independent backlog, retry and terminal states
 - Backfill available event history under the original scoped identity and report any interval beyond supplier retention
 - Self-host the gateway or use a selected hosted receiver, such as Hookdeck or EventBridge, when its native acceptance and replay semantics fit
-- Give customers independent endpoints, filters, signing identities and retry policy through `webhooks()`
+- Give customers independent endpoints, filters, signing identities and retry policy
 - Keep one event ID across delivery attempts and sign each attempt with its own timestamp
 - Deliver over HTTPS under gateway egress policy, endpoint rate limits and eligible retry advice
 - Retain delivery history and replay options for suspended or expired endpoints
@@ -40,13 +40,13 @@ Companies retain authoritative usage rows by customer, meter, time window and ev
 
 ## [04]-[MODELS]
 
-`models({ allow, budget })` gives an app a gateway endpoint and its own access identity. A company-operated gateway can use vLLM or hosted models. OpenRouter, Cloudflare AI Gateway and Portkey are hosted alternatives. The selected supplier states its API compatibility, modality, context, tool, streaming and residency capabilities.
+Apps reach models through a gateway endpoint with their own access identity. A company-operated gateway can use vLLM or hosted models. OpenRouter, Cloudflare AI Gateway and Portkey are hosted alternatives. The selected supplier states its API compatibility, modality, context, tool, streaming and residency capabilities.
 
 Choose among compatible models within the declared budget and limits. Charge or reserve capacity using the model's input, output and tool pricing, then reconcile provider usage. A hard spend ceiling requires a bounded charge per request, atomic reservations and retention of ambiguous charges until resolved. Model fallback ends once a response or external tool effect becomes visible. Cancellation records any usage the supplier still bills. Self-hosted placement accounts for model weights, context cache, device memory and declared concurrency.
 
 ## [05]-[DEVICES_AND_MEDIA]
 
-`devices({ group })` gives the enrolling app its device group, certificate authority or supplier registry and an update policy. Each device uses its own credential and topic rights under the [broker contract](jobs-and-streams.md). Support company-operated authorities such as step-ca and OpenBao, or hosted services such as AWS IoT Core and Smallstep. Revocation reports both new connections and existing sessions according to broker capabilities.
+Enrolling apps receive their device group, certificate authority or supplier registry and an update policy. Each device uses its own credential and topic rights under the [broker contract](jobs-and-streams.md). Support company-operated authorities such as step-ca and OpenBao, or hosted services such as AWS IoT Core and Smallstep. Revocation reports both new connections and existing sessions according to broker capabilities.
 
 Company-operated Mender or hawkBit and hosted Mender or AWS IoT Jobs supply update operations under their own device protocols. Stage signed artifacts by device group, track installed, failed and unknown versions and stop progression at the declared failure threshold. A return to the previous artifact requires a supported device and boot layout. Retain group and artifact identity through provider changes. [Mender device and deployment concepts](https://docs.mender.io/overview/introduction)
 
@@ -54,4 +54,4 @@ Media pipelines keep upload identity through jobs, GPU placement, stored renditi
 
 ## [06]-[FLAGS]
 
-`featureFlags` declares typed defaults and environment values. Apps evaluate through OpenFeature. Self-hosted flagd or Unleash and hosted LaunchDarkly or ConfigCat provide the selected evaluation backend. Apply changed values without a release. An unavailable provider yields the declared fallback under the client's evaluation policy and records the reason. A move transfers supported flag types and targeting rules, then switches consumers with a recorded effective revision. Removing a flag retires it after dependent releases stop reading it. [OpenFeature evaluation](https://openfeature.dev/specification/sections/flag-evaluation/)
+Flags declare typed defaults and environment values. Apps evaluate through OpenFeature. Self-hosted flagd or Unleash and hosted LaunchDarkly or ConfigCat provide the selected evaluation backend. Apply changed values without a release. An unavailable provider yields the declared fallback under the client's evaluation policy and records the reason. A move transfers supported flag types and targeting rules, then switches consumers with a recorded effective revision. Removing a flag retires it after dependent releases stop reading it. [OpenFeature evaluation](https://openfeature.dev/specification/sections/flag-evaluation/)

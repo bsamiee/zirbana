@@ -2,13 +2,13 @@
 
 PostgreSQL requests provide an isolated database and roles, with selectable server, publication, pooling and recovery policies. Archive, restore and transfer operations follow [backup and movement](backup-and-movement.md).
 
-[Definition model](../../crates/definition/project/resource/postgres.rs) accepts `structure` as a folder or an object with `folder`, `allow` and `lockTimeout`. The lock timeout defaults to 3 seconds. Reconciliation uses pgschema. Managed database offer, observation and lifecycle operations have separate contracts. Schema and replication below specify the target. [PostgreSQL package](../../crates/databases/postgres/README.md) · [Managed database package](../../crates/databases/managed-databases/README.md)
+[Definition model](../../crates/definition/project/resource/postgres.rs) accepts `structure` as a folder or an object with `folder`, `allow` and `lockTimeout`. The lock timeout defaults to 3 seconds. On machine-hosted servers, reconciliation applies the folder with pgschema. DigitalOcean deployments exclude `structure`, queues, streams and moves. Only existing clusters can supply evidence of available extensions. Explicit renames, backfills, hosted schema changes, replication and failover below specify the target. [PostgreSQL package](../../crates/databases/postgres/README.md) · [Managed database package](../../crates/databases/managed-databases/README.md)
 
 ## [01]-[SERVER_AND_CONNECTIONS]
 
-Bare requests get their own pinned server. Named services can serve databases with separate roles, settings and resource accounting. Self-hosted instances own storage and PgBouncer. Managed candidates include RDS, Cloud SQL, Azure Flexible Server, DigitalOcean Managed Databases, Neon and Supabase. Select version and settings from the installed catalog and observed support. Resolve required extensions and workload compatibility independently.
+Unassigned requests get their own pinned server. Named services can serve databases with separate roles, settings and resource accounting. Self-hosted instances own storage and PgBouncer. The [deployment engine](../../crates/infrastructure/deployment/hosted.rs) manages DigitalOcean PostgreSQL within those deployment limits. The managed database library reads offers and servers on RDS, Cloud SQL and Azure Flexible Server. Neon and Supabase remain planned. Select version and settings from the installed catalog and observed support. Resolve required extensions and workload compatibility independently.
 
-Use `settings.idle_in_transaction_session_timeout` to change the one-minute idle transaction limit. [PostgreSQL](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT) accepts a duration such as `5min` or `0` to disable it. `limits.reservedConnections` defaults to one extra direct connection per database. `limits.tempFilePercent` assigns that database a percentage of free disk for temporary files. By default the databases share half the free space.
+Set `idle_in_transaction_session_timeout` in database `settings` (or in server `postgres` settings on self-hosted instances) to change the one-minute idle transaction limit. [PostgreSQL](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT) accepts a duration such as `5min` or `0` to disable it. `limits.reservedConnections` defaults to one extra direct connection per database. `limits.tempFilePercent` assigns that database a percentage of free disk for temporary files. By default the databases share half the free space.
 
 | [INDEX] | [CONNECTION]          | [USE]                                                     |
 | :-----: | :-------------------- | :-------------------------------------------------------- |
@@ -27,11 +27,13 @@ Observe cluster identity alongside volume identity and server configuration befo
 - Resolve extensions from the server's availability, dependency and upgrade catalogs. Preloads and native libraries belong to the server
 - Extensions needing a designated database (`pg_cron`, `pg_net`) report conflicting requests on a shared server
 - Preserve extension-owned objects during schema comparison. Removing a declaration leaves installed extensions and retained data
+- Retain a volume's native library requirements, including spatial extensions, through image changes and restores
 
-Declare `pg_trgm` on the app's database and call `similarity` in parameterized SQL through the [generated connection](../SHAPE.md#02-app_access). The [guestbook](../../examples/guestbook/api/server.ts) uses the result to rank messages. A native driver handles execution and result conversion. An extension can add indexes, operators, types and background work without exposing a function that a language package can import.
+Set `queries` relative to the app folder. Zirbana accepts this field only for Node and Python apps. Put one statement per `<name>.sql` file using `$1`, `$2` for parameters. Under `db`, `recordSale.sql` gives Node `queries.db.recordSale` and Python `queries.db.record_sale`, and Python names must remain distinct after conversion. During [generation](../SHAPE.md#02-app_access), PostgreSQL parses and describes each statement as the app role in an isolated database. A parse error identifies the query and, when PostgreSQL supplies a position, the line and column. A successful description leaves execution privileges, runtime values and result conversion to the real connection.
 
-New DigitalOcean orders with extension requests stop before purchase because the offer supplies no matching extension catalog. Existing clusters expose their own catalog. Dispatched orders still follow their recorded requests through recovery. The [roadmap](../ROADMAP.md) covers supplier evidence and generating imports for SQL queries the app actually uses.
-- Spatial or other native libraries remain associated with a volume's requirements through image changes and restores
+Pass a Postgres.js client or transaction to the generated Node operation. It disables transforms and preserves SQL column labels. Give each result column a distinct alias. TypeScript allows null columns and uses `unknown` for unsupported types or clients with custom codecs. Psycopg's `RawCursor` and `AsyncRawCursor` accept the statement and arguments without rewriting placeholders. Python uses the cursor's row factory.
+
+New DigitalOcean orders with extension requests stop before purchase because the offer supplies no matching extension catalog. Existing clusters expose their own catalog. Dispatched orders still follow their recorded requests through recovery. The [roadmap](../ROADMAP.md) covers supplier evidence and additional query targets.
 
 ## [03]-[DECLARATIVE_SCHEMA]
 
@@ -61,7 +63,7 @@ Physical standbys preserve a base backup and stream WAL with named slot and time
 - Bound WAL retained by a failed slot and report when restoring continuity will require reseeding or resnapshotting
 - Hosted failover uses the provider's own mechanism and records observed endpoint, lag, durability and required client reconnect behavior
 
-`changes(db)` reads the declared tables by a consistent snapshot followed by committed changes. Use `pgoutput` and a logical slot with source identity, replica identity, offsets and known schema. Acknowledge a commit only after its durable consumer receipt. Slot loss requires a resumable resnapshot or a new stream generation. A failover slot is useful only once the eligible standby has synchronized it.
+Planned change streams read declared tables from a consistent snapshot followed by committed changes. Use `pgoutput` and a logical slot with source identity, replica identity, offsets and known schema. Acknowledge a commit only after its durable consumer receipt. Slot loss requires a resumable resnapshot or a new stream generation. A failover slot is useful only once the eligible standby has synchronized it.
 
 Use [standby servers](https://www.postgresql.org/docs/19/warm-standby.html) and [logical replication failover](https://www.postgresql.org/docs/19/logical-replication-failover.html) for native acknowledgement and slot rules.
 

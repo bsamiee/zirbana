@@ -32,7 +32,8 @@ async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsErr
 - `NewJob` holds the payload with an optional deduplication key, delay and headers. Keys are free again once their job ends
 - `NewJob::new` adds the current OpenTelemetry context as `traceparent`, and the handler's span continues that trace
 - `WorkerConfig` sets lease, poll interval, handler timeout, retry policy, version and schedule
-- `Worker::run` renews leases, retries with backoff and releases jobs interrupted by shutdown with their attempts intact
+- `Worker::run` renews leases, retries with backoff and releases interrupted jobs during shutdown
+- `IncompleteShutdown` reports settlements the engine could not confirm before the deadline
 - `Worker::poll` and `Worker::complete` give a caller the slots directly, one poll at a time
 - Failed jobs are kept as dead letters with their cause. `replay` keeps the job's identity and recorded steps
 - `Cron` takes a time zone and a daylight saving rule. Replicas with the same schedule name in a queue enqueue each due time once
@@ -56,7 +57,7 @@ Pass `schedule: Some(cron.into())` for an unnamed `Cron`. Existing unnamed sched
 
 ### [01.1]-[DECLARED_QUEUES]
 
-Enable `resources` to use the queues and streams an app declares. The generated `resources` module supplies the connection, and its type decides what the app can do with it.
+Add `zirbana-resources` to the app and enable `resources` in `zirbana-jobs`. Generated readers then return the shared connection types that implement `Sender`, `Receiver` or `Subscriber`.
 
 ```rust
 use sqlx::PgPool;
@@ -115,7 +116,9 @@ async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
 }
 ```
 
-- `Schema` defaults to `jobs`. Use `Schema::new` to select another name and the schema owner's connection to install it
+- `Schema` defaults to `jobs`. Use `Schema::new` for another name and the owner's connection to install it
+- `install` creates an absent schema, accepts a matching installation and reports drift without applying repairs
+- `reconcile` updates owned objects and reports `Created`, `Unchanged` or `Repaired`. A matching name alone cannot establish ownership
 - `Schema::retire` stops new sends at that database. The relay can still deliver a send already committed at its source. `define` reopens the name
 - Retire and drain before changing a queue's purpose. Reopening for the same purpose preserves cursors. Changing it resets them
 - `StreamStorage` sets entries per partition, 200,000 unless stated, and a byte limit that removes full partitions
@@ -139,6 +142,8 @@ async fn place_order(pool: &PgPool) -> Result<String, JobsError> {
 |  [04]   | `JB004`    | `NonDeterministic` | Run differs from its recorded steps                  |
 |  [05]   | `JB005`    | `WrongQueueKind`   | Queue kind or location conflicts                     |
 |  [06]   | `JB006`    | `QueueRetired`     | Queue or stream stopped accepting jobs or records    |
+
+Older installations record a signature alone. Run `reconcile` with the exact declaration that created it to record the installed functions before upgrading. Missing evidence or an unknown function stops the upgrade.
 
 ## [05]-[FEATURES]
 

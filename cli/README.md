@@ -7,22 +7,26 @@ zirbana up
 zirbana plan production
 zirbana apply production
 zirbana logs api.web production --tail 20
+zirbana daemon status sync
+zirbana daemon restart sync production --machine worker-1
 zirbana rollback production --out rollback.json
 zirbana rollback --apply --plan rollback.json
 zirbana backup list production --instance postgres --database app
 zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01
 ```
 
-To deploy a reviewed release from a second checkout, use the same engine, definition, schema files and state store. Supply credentials on the machine that runs each command.
+Use `daemon status` to read process state and `daemon restart` to request a restart from the supervisor. Local requests address the current checkout. Named requests inspect declared machines and machines retained in deployment state. Use `--machine` to select a host. Restart requires one installed unit across user and system scopes.
+
+To deploy a reviewed release from a second checkout, use the same engine release, evaluated definition, schema files and state store. Development builds (`0.0.0`) require identical engine bytes. Share state across machines through a dedicated S3-compatible bucket. Supply credentials on each runner.
 
 ```sh
 zirbana plan production --out release.json
 zirbana apply --plan release.json
 ```
 
-Saving supports published app images and PostgreSQL on existing SSH hosts with Docker or a supported managed database. The plan records image digests. Builds, infrastructure changes, traffic, backup schedules, moves, queues, standalone containers and daemons require ordinary `apply`. A partial report cannot be saved.
+Save a complete plan for named environments with published app images (`image(...)`), existing SSH hosts with Docker and PostgreSQL on Docker or [DigitalOcean within its deployment limits](../docs/design/postgresql.md#01-server_and_connections). The plan records image digests. Source builds, non-PostgreSQL services, queues, streams, routes, ingress, any `backup` bucket, networks, machine assets, retirements, moves, standalone containers and daemons require ordinary `apply`. A partial report cannot be saved.
 
-Run the same `apply --plan` command to resume. If an input or a required live resource changed independently, review a new plan. A completed plan returns its release on replay.
+Run the same `apply --plan` command to resume. If an input or a required live resource changed independently, review a new plan. On existing SSH hosts, replaying a completed plan verifies that recorded database, PgBouncer and application containers keep their IDs and remain running, then returns its release.
 
 - Reports print as text, or as JSON with `--json`
 - `-C <folder>` selects another project and `--timeout <duration>` bounds a project operation

@@ -1,4 +1,4 @@
-# PostgreSQL administration
+# [POSTGRESQL]
 
 `zirbana-postgres` compares PostgreSQL servers with a declaration and applies the difference. It covers roles, databases, extensions, settings, schemas, PgBouncer limits, logical backup and statistics. Everything it owns is marked in PostgreSQL with the owner you pass, and unmarked roles and databases are never taken over.
 
@@ -38,10 +38,31 @@ async fn declare_orders(password: &SecretString, logins: &BTreeMap<String, &Secr
 - `tools::Tools` says where `psql` and `pgschema` run
 - `schema` compares a folder of SQL with a live database through `psql` and `pgschema`
 - Schema plans order changes across schemas and refuse each data loss that is not allowed
-- Statements wait for a lock up to `DeclaredSchema::lock_timeout`, 3 seconds unless set, and retry
-- Concurrent index builds run without a limit
+- `DeclaredSchema::lock_timeout` bounds each lock wait, including during concurrent index builds. It defaults to 3 seconds
+- Command deadlines bound total index build time
+- After an interrupted concurrent build, the next plan reads the catalog and includes any required index repair
 - `schema::comparison` reconciles a schema given as statements, with no other program
 - `roles::privileges::SchemaGrant` grants, revokes and reads the privileges a role holds in one schema
 - `configuration` renders the server's file, names which changes need a reload, reconnect or restart, and confirms what PostgreSQL loaded
 - `backup` dumps at a snapshot held open, and restores with a comparison of every relation, extension and locale
 - `statistics` samples the server and `pgbouncer::PoolerSample` its pools. The `opentelemetry` feature maps both to metrics
+
+## [01]-[STATEMENT_DESCRIPTION]
+
+`statements::describe` reads parameter and result types for one statement using PostgreSQL Parse and Describe. Use an application session with its database, role, and search path. For generation, use a dedicated direct connection with `statement_cache_capacity(0)` and set `statement_timeout` and `lock_timeout`. Parsing can acquire locks and invoke type input functions for literals. PostgreSQL can refuse execution based on privileges, parameter values or database state.
+
+```rust
+use sqlx::PgConnection;
+use zirbana_postgres::statements::{describe, DescribeError, Description};
+
+async fn describe_search(connection: &mut PgConnection) -> Result<Description, DescribeError> {
+    describe(
+        connection,
+        "search_messages",
+        "SELECT similarity(message, $1) AS score FROM messages",
+    )
+    .await
+}
+```
+
+With `pg_trgm` and a `text` message column, PostgreSQL reports `pg_catalog.text` for `$1` and `pg_catalog.float4` for `score`. Parameters and columns retain their positions, including duplicate column labels. Types give catalog schema and name, resolving domains to their base types. PostgreSQL omits column nullability from its description, so `Column` carries `name` and `data_type` alone.

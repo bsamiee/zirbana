@@ -1,6 +1,8 @@
 # [BACKUP_AND_MOVEMENT]
 
-Retained copies and transfers preserve data, service identity and access. The [archive](../../crates/storage/backup/README.md) and [deployment](../../crates/infrastructure/deployment/README.md) packages describe current archive and restore operations. All-store recovery and cutover follow the target contract below.
+Retained copies and transfers preserve data, service identity and access. Today `backup` names the archive bucket for logical copies of machine-hosted PostgreSQL databases, including the queues and streams stored in them. `backupPolicy` sets the interval and retained archive count per database. The plan and apply report list the covered databases and identify excluded hosted PostgreSQL, durable key-value stores and application buckets. Schedules require at least one eligible database. A bucket alone lets operators list and test earlier archives after a database leaves the definition.
+
+`backup test` restores a retained archive or a live machine-hosted PostgreSQL database into an isolated PostgreSQL instance. It compares database settings, extension versions and relation and large-object counts, then runs PostgreSQL consistency checks. Retained archive trials report the archive UUID used. See the [archive](../../crates/storage/backup/README.md) and [deployment](../../crates/infrastructure/deployment/README.md) packages for current operations. The remaining sections describe the target for cross-store recovery and cutover.
 
 ## [01]-[BACKUP_POLICY]
 

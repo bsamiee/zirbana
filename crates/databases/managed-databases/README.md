@@ -1,4 +1,4 @@
-# Managed databases
+# [MANAGED_DATABASES]
 
 `zirbana-managed-databases` works with database servers a cloud runs: which sizes and versions it offers, how a server is doing, and on DigitalOcean its creation, resize, connection pools and deletion. PostgreSQL and Valkey share one server model.
 

@@ -1,4 +1,4 @@
-# Terminal input and output
+# [TERMINAL]
 
 `zirbana-terminal` gives interactive command line tools cancellable standard streams, raw mode, pseudoterminals and process groups on Linux and macOS. It needs a nightly Rust toolchain and a Tokio runtime with I/O enabled.
 

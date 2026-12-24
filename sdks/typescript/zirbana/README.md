@@ -2,8 +2,10 @@
 
 Declare a backend in TypeScript, run it on a laptop, deploy it to Linux machines and test against its real services. The engine for your platform installs with the package.
 
+To work from a checkout, follow the [guestbook setup](../../../README.md#02-run). The workspace links `zirbana` to the TypeScript sources. For a separate project, link the package from its directory and put the built `zirbana` on `PATH`.
+
 ```sh
-npm install zirbana
+pnpm add 'zirbana@link:/path/to/zirbana/sdks/typescript/zirbana'
 ```
 
 Node 26 or later runs the definition. Services run in Docker containers, on macOS or Linux.
@@ -17,18 +19,32 @@ Write `backend.ts` in your project directory. Its default export is the backend.
 ```ts
 import { app, backend, node, postgres } from 'zirbana';
 
-const site = app('portfolio', node('./apps/portfolio'), { resources: { db: postgres() } });
-
-export default backend('studio', site);
+export default backend(
+    'studio',
+    app('portfolio', node('./apps/portfolio'), {
+        resources: { db: postgres() },
+    }),
+);
 ```
 
 ```sh
-npm exec -- zirbana up
+zirbana up
 ```
 
 Providers have a module each, such as `import { aws } from 'zirbana/aws'`.
 
-## [02]-[TEST]
+Use strings for plain settings and `secret()` for runtime secrets. A build variable refers to a plain setting by its key.
+
+## [02]-[APP_ACCESS]
+
+`zirbana generate` writes the app's resource readers. Import `getDb` to read one connection. Install `postgres` (`^4.3.0`) for `send` and generated PostgreSQL queries. With `postgres({ queries: './queries' })`, generation needs Docker. Import `queries` from the same module, give duplicate result columns distinct aliases, and call `await queries.db.search(sql, term)` on a Postgres.js client or transaction for `search.sql`.
+
+Import `send` and `work` from `zirbana/jobs`. Call `await send(transaction, getReceipts(), payload)` inside the transaction that records the change. Use `bigint` for integers outside the safe `number` range. On the receiving side, `await work(getReceipts(), handler, { signal })` drains when the caller aborts. Use the handler's own signal to stop work when a delivery expires.
+
+- `send` takes a `key` that suppresses duplicates of an unfinished job, `headers` and a `delay` in PostgreSQL interval text (`'1 hour'`)
+- `work` takes a handler `timeout` (`'2m'`), `retry` limits and a worker `version`
+
+## [03]-[TEST]
 
 `fixture` starts a real PostgreSQL database for one scope and releases it at the scope's end. No test runner plug-in is needed.
 
@@ -37,10 +53,10 @@ import { postgres } from 'zirbana';
 import { fixture } from 'zirbana/testing';
 
 await using db = await fixture(postgres({ extensions: ['pg_trgm'] }));
-console.log(db.url);
+console.log(db.database);
 ```
 
-`zirbana generate` writes a typed file into each app. Its fixtures hold the extensions, settings and tables the app declares:
+`zirbana generate` writes a typed file into each app. Its fixtures hold the extensions, settings and tables the app declares.
 
 ```ts
 import { fixture } from 'zirbana/testing';
@@ -51,9 +67,10 @@ await using db = await fixture(fixtures.db);
 
 - Fixtures share one server, each with a database of its own. `{ instance: 'own' }` starts a server for one fixture
 - `FixtureError` holds the engine's refusal, with its `code` and `data`. A refused release can be repeated
+- With a source checkout, pass `new Engine({ executable: 'zirbana' })` as the `engine` option to `fixture` or `work` to use the engine on `PATH`
 - Tests starting outside the project pass `{ engine: new Engine({ directory: '/srv/studio' }) }`
 
-## [03]-[OPERATE]
+## [04]-[OPERATE]
 
 ```ts
 import { Engine } from 'zirbana/engine';

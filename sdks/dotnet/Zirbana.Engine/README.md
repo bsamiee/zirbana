@@ -1,10 +1,8 @@
 # [ZIRBANA_ENGINE]
 
-Operate a backend from .NET 11 or later. The package holds the engine for macOS and Linux. Write the definition in `backend.ts` or `backend.py`. Apps read their connections through [Zirbana](https://www.nuget.org/packages/Zirbana).
+Operate a backend from .NET 11 or later. The package holds the engine for macOS and Linux. Write the definition in `backend.ts` or `backend.py`. Apps read their connections through [Zirbana](../Zirbana/).
 
-```sh
-dotnet add package Zirbana.Engine
-```
+To use a checkout, add a `ProjectReference` to `sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj`. Build `zirbana` from the [repository root](../../../README.md#02-run) and set `Executable` to the absolute path of `target/debug/zirbana`.
 
 ## [01]-[OPERATE]
 

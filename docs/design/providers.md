@@ -24,8 +24,8 @@ Resolve credentials to the selected account before observing or changing resourc
 - Read native identity, effective fields, revision, owner and readiness. Distinguish missing, inaccessible and unsupported results
 - Compare declared fields and required invariants. Preserve foreign fields and leave native defaults unclaimed
 - Ownership joins the recorded immutable ID with a provider mark where supported. A name alone cannot establish ownership
-- Use `existing(id)` to read outputs without claiming ownership
-- Use `adopt(id)` to claim an observed resource and plan configuration changes separately
+- Read outputs of an existing resource without claiming ownership
+- Adopt an observed resource and plan configuration changes separately
 - Apply native revisions or comparable preconditions to mutations. Report unresolved concurrency limits when unavailable
 
 ## [03]-[REQUEST_RECOVERY]
@@ -45,7 +45,7 @@ Use [Cloud Control API](https://docs.aws.amazon.com/cloudcontrolapi/latest/APIRe
 
 ## [04]-[RAW_RESOURCES]
 
-Supplier `properties` merge native fields into the provider request under its schema and ownership rules. Refuse conflicts with required identity, account, locality or data guarantees. `<provider>.resource` exposes the same lifecycle for supported native types.
+Native properties merge into the provider request under its schema and ownership rules. Refuse conflicts with required identity, account, locality or data guarantees. Raw resources expose the same lifecycle for supported native types.
 
 | [INDEX] | [SUPPLIER]   | [TYPE_EXAMPLE]                    | [SCHEMA_AND_OPERATIONS]                   |
 | :-----: | :----------- | :-------------------------------- | :---------------------------------------- |

@@ -2,13 +2,15 @@
 
 Local development uses deployment's app graph and native service interfaces. Durable local apply, development sessions, fixtures and timed sandboxes have distinct lifetimes.
 
-See [CLI usage](../../cli/README.md) and the [TypeScript fixture API](../../sdks/typescript/zirbana/README.md) for currently exposed operations. Source synchronization, checkout cloning and fixtures across all resource kinds follow the contract below.
+[CLI usage](../../cli/README.md), the [TypeScript fixture API](../../sdks/typescript/zirbana/README.md) and the [Python fixture API](../../sdks/python/zirbana/README.md) cover available operations. Selecting apps for a session, source synchronization, checkout cloning, timed sandboxes and fixtures for other services are [planned](../ROADMAP.md).
 
 ## [01]-[LOCAL_ENVIRONMENT]
 
-`zirbana up [app]` starts a session for the selected apps and their dependencies. The backend's `local` option supplies instances, containers, daemons, Docker settings and PostgreSQL defaults. The engine reserves the name `local`. Omit this option to use the pinned local services.
+`zirbana up` starts all apps and their dependencies. Pass `local(...)` to `backend(...)` for local instances, containers, daemons, Docker settings and PostgreSQL defaults. The engine reserves the name `local`. Omit `local(...)` to use pinned local services.
 
-Future [local development work](../ROADMAP.md) adds hosted services and captures for mail, SMS, push and payment effects. Captures let developers inspect receipts and redeliver events without contacting customers.
+Local deployments reuse a digest-pinned image when the selected Docker daemon holds it for its platform. References with only a tag and digests missing on that platform resolve at the registry.
+
+Future [local development work](../ROADMAP.md) adds selecting individual apps (`zirbana up [app]`), hosted services and captures for mail, SMS, push and payment effects. Captures let developers inspect receipts and redeliver events without contacting customers.
 
 | [INDEX] | [OPERATION] | [LIFETIME]                                          |
 | :-----: | :---------- | :-------------------------------------------------- |
@@ -16,20 +18,20 @@ Future [local development work](../ROADMAP.md) adds hosted services and captures
 |  [02]   | `up`        | Processes and transient services follow the session |
 |  [03]   | `exec`      | One command with the app's environment              |
 |  [04]   | Fixture     | Allocation follows a disposable handle              |
-|  [05]   | Sandbox     | Expiring resource available without a project       |
+|  [05]   | Sandbox     | Planned allocation with an expiry and no project    |
 
 Sessions can reuse compatible durable resources while holding their dependencies. Ending a session leaves durable services available. Durable apply can replace conflicting allocations only after their session releases them. Port reservations use the checkout or lease identity and actual listener address family and can recover after restart.
 
 - Host programs receive a forwarded loopback endpoint. Containers receive a reachable name and internal port
 - Managed Mac guests forward endpoints to laptop loopback. The guest's Docker address is distinct
 - Routes use checkout-specific local names and include the allocated listener port in their output
-- Each app receives local connection values and telemetry endpoints. The dashboard identifies checkout, session, app, process and release
+- Each app receives local connection values and telemetry endpoints. The planned dashboard identifies checkout, session, app, process and release
 
 ## [02]-[EDITING_AND_COMMANDS]
 
-Build a development image with the app's dependencies and synchronize its source. A source edit reloads or restarts the processes that read it. A dependency or build input change produces a new image. A failed rebuild preserves the prior runnable process where possible and prints the build result. Changes to the definition use the same resolution and dependency relationships as apply.
+Planned source synchronization starts with a development image containing the app's dependencies. A source edit reloads or restarts the processes that read it. A dependency or build input change produces a new image. A failed rebuild preserves the prior runnable process where possible and prints the build result. Changes to the definition use the same resolution and dependency relationships as apply.
 
-`zirbana exec <app> -- <command>` runs on the laptop with the app's connection values and holds missing dependencies for the command's lifetime. An ambiguous app or process address lists the matching choices. Stdout and stderr retain their separate streams. The exit status comes from the command, and completion closes its session even when descendants keep a descriptor open.
+`zirbana exec <app> -- <command>` runs on the laptop with the app's connection values and holds missing dependencies for the command's lifetime. Stdout and stderr retain their separate streams. The exit status comes from the command, and completion closes its session even when descendants keep a descriptor open.
 
 ## [03]-[CHECKOUTS]
 
@@ -37,7 +39,9 @@ Each checkout has independent ports, containers, service names, volumes and cred
 
 - Ending a session releases transient workloads. Explicitly durable services and volumes remain available
 - Use the service move contract for local supplier changes or explicitly request a separate empty service
-- Retire checkout workloads and list retained volumes on removal
+- Use the checkout's recorded Docker daemon for apply, development sessions and removal. Set `DOCKER_HOST` if its socket changes
+- Retire checkout workloads and list retained volumes on removal. Prune keeps records when volume listings are incomplete
+- Resume a legacy checkout with its original Docker daemon. Use a separate checkout to start with fresh state
 - Recover a moved checkout's local ownership by moving its recorded identity
 
 ## [04]-[FIXTURES]

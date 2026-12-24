@@ -17,6 +17,8 @@ For a request such as `api.db`, the declaration identifies a database. An instan
 
 [deployment/definition](../crates/infrastructure/deployment/definition.rs) evaluates the language entry point. [definition/project](../crates/definition/project/) decodes the versioned document and relates errors to the declaration.
 
+[deployment/configuration](../crates/infrastructure/deployment/configuration.rs) locates each generated app file and prepares declared queries in a disposable database. [postgres/statements](../crates/databases/postgres/statements.rs) describes SQL through the database protocol. [definition/configuration](../crates/definition/configuration/) renders the same interface for a checkout and a captured build.
+
 [placement/resources](../crates/infrastructure/placement/resources.rs) resolves local services. [placement/placement](../crates/infrastructure/placement/placement.rs) resolves a named environment. [services](../crates/infrastructure/placement/services.rs) assigns requests to instances. [scheduling](../crates/infrastructure/placement/scheduling.rs) accounts for capacity, constraints, quotas and price evidence.
 
 [deployment/plan](../crates/infrastructure/deployment/plan.rs) combines placement with native observations and stored ownership. The report distinguishes proposed effects from missing evidence. An offer can exist without an implementation that can provision it.

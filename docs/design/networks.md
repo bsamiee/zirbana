@@ -38,6 +38,8 @@ Generated paths include cross-host forwarding, IPv4 and IPv6 support, search dom
 
 ## [04]-[FIREWALL_AND_EGRESS]
 
+When an environment creates a provider network, list the source ranges for public SSH in `operators`. The grant applies to every public SSH port on that network. A direct public route opens HTTP to IPv4 and IPv6 clients, and certificates also open HTTPS. Those rules reach every subnet, so the engine refuses an SSH port that would admit clients outside the declared ranges. Choose another SSH port or place the gateway on a separate network. Private routes and tunnels need no public listener.
+
 Rules derive from declared public listeners, private service dependencies, operators, probes and explicit allowances. Compare provider and host policy, including existing foreign grants. A declared private service exposed by an independent rule is reported as exposed. Rules remain scoped to source, destination, protocol and family. Published Docker ports need equivalent host filtering using Docker's supported firewall integration.
 
 Preserve operator reachability through changes to SSH, addresses and routing. Recover network changes through the machine access path. Shared provider rules and policies remain under their current owners unless adopted. [Machine preparation](machines.md)

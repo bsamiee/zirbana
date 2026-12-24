@@ -1,4 +1,4 @@
-# zirbana-bindings
+# [ZIRBANA_BINDINGS]
 
 Typed builder functions in TypeScript and Python from a JSON Schema. Schemas carry one extra keyword, `x-builder`, naming the function that makes a shape, its module and the fields it takes by position.
 

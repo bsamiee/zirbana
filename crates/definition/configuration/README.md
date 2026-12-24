@@ -13,11 +13,13 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 }
 ```
 
-- `SourceTree::locate` asks the app's compiler where the file belongs: TypeScript 7, a Python build backend, MSBuild's compile items or a Cargo target
+- `SourceTree::locate` finds the file through TypeScript 7, a Python build backend, MSBuild compile items or a Cargo target
 - `SourceTree::locate_all` reads a Cargo workspace or a TypeScript project for all apps sharing it together, and reports every fault
-- `SourceTree::write` places the files `locate_all` found beside a `.gitignore`, and leaves a file whose bytes are current untouched
+- `SourceTree::write` writes the located files and `.gitignore`, skipping files that already match. `write_rendered` accepts rendered text
 - `Toolchain` states the command search path and where to find a TypeScript compiler
-- `ProjectError` tells a project to change from a tool to install, a name to free and a file that cannot be read, and keeps the tool's own diagnostic
+- `ProjectError` distinguishes a project change from a missing tool, a name collision and an unreadable file. It keeps the tool's own diagnostic
+
+With the `postgres` feature, pass each SQL statement, resource key and [PostgreSQL description](../../databases/postgres/README.md) to `Target::render_with_queries` as a `queries::Query`, then pass the rendered text to `SourceTree::write_rendered`. Node apps get Postgres.js operations. Python apps get statements and positional arguments for Psycopg raw cursors.
 
 ## [01]-[RUST_AND_CSHARP]
 

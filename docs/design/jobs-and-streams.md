@@ -4,18 +4,18 @@ Queues lease jobs to workers. Streams retain records for independent consumer gr
 
 [Jobs](../../crates/messaging/jobs/README.md) owns leasing, retries, schedules, streams and the outbox relay. A deployed relay reaches databases on one machine. The [roadmap](../ROADMAP.md) covers cross-machine delivery, additional brokers and workflow clients.
 
-Declare a named queue once. The publisher stores messages alongside orders. The receiving app can run a worker independently.
+Declare a named queue once. Define `orders` with a text `id` in `shop/sql`. The shop publishes from its only database. The mail app receives jobs in a separate database.
 
 ```ts
 import { app, backend, node, postgres, queue, receive } from 'zirbana';
 
 const receipts = queue('receipts');
-const shop = app('shop', node('./shop'), { resources: { db: postgres(), receipts } });
+const shop = app('shop', node('./shop'), { resources: { db: postgres({ structure: './sql' }), receipts } });
 const mail = app('mail', node('./mail'), { resources: { receipts: receive(receipts) } });
 export default backend('orders', shop, mail);
 ```
 
-In the shop, pass the open PostgreSQL transaction to `send`. The insert and the message commit together. The returned ID identifies acceptance in the sending database. A receiver can have a different job ID.
+Install `zirbana` in both Node apps and `postgres` in the shop. Pass the shop transaction to `send`. It writes to that connection by queue name. The order and outbox entry commit together. The returned ID identifies acceptance in the shop. Delivery can assign another ID.
 
 ```ts
 import postgres from 'postgres';
@@ -43,41 +43,44 @@ await work(getReceipts(), async (job, signal) => {
 
 Here `deliverReceipt` is the app's delivery function. Use a business identifier such as the order ID to make an external effect safe to repeat after a lost reply. An exception requests a retry. If the engine cancels an attempt, stop the effect and release its resources before returning.
 
-In Python, install `zirbana[postgres]` to send through an async Psycopg connection. This example uses a package named `shop`. Raise an exception in the transaction to roll back both writes.
+For a Python shop, install the [Python SDK with the `postgres` extra](../../sdks/python/zirbana/README.md) and use Psycopg's default async cursor for `send`. For [named queries](postgresql.md) in that transaction, open `AsyncRawCursor(db)` on the same connection. An exception rolls back both writes.
 
 ```python
 from psycopg import AsyncConnection
 from shop.app_resources import get_db, get_receipts
 from zirbana.jobs import send
 
-async def submit(order_id: int):
+async def submit(order_id: str):
     async with await AsyncConnection.connect(get_db().pool_url) as db:
         await db.execute("INSERT INTO orders (id) VALUES (%s)", (order_id,))
         return await send(db, get_receipts(), {"order": order_id})
 ```
 
-In Python, import `work` from `zirbana.jobs` and pass an async handler to `await work(get_receipts(), handler)`. Use `timedelta` for timeouts and delays. Cancellation reaches the handler through its task. Each Python or TypeScript worker runs one delivery at a time. The packaged Rust engine leases through the pooled URL and listens through the direct URL. Ask it to drain with an `asyncio.Event` in Python or an `AbortSignal` in TypeScript. A drain stops new leases. Losing the parent in the middle of a delivery counts as a failed attempt.
+In Python, import `work` from `zirbana.jobs` and pass an async handler to `await work(get_receipts(), handler)`. Set `handler_timeout` and delays with `timedelta`. The engine cancels the handler task on timeout or lease loss. In TypeScript the handler receives an `AbortSignal`. Send large integers as `bigint`. The sender rejects unsafe integral `number` values to prevent precision loss.
 
-Local `up` runs the relay for the session. Local `apply` alone leaves cross-database work in its outbox. A named deployment installs the relay on the machine that can reach both databases.
+Each Python or TypeScript worker runs one delivery at a time. The packaged Rust engine leases through the pooled URL and listens through the direct URL. Request a drain with an `asyncio.Event` in Python or an `AbortSignal` in TypeScript. A drain stops new leases. Loss of the parent during delivery counts as a failed attempt. If the engine exits before confirming settlement, consult the queue before repeating external work.
+
+Local `up` runs the relay for the session. Local `apply` alone leaves cross-database work in its outbox. Place both databases on one machine for a named deployment. The engine installs the relay there.
 
 ## [01]-[OWNERSHIP]
 
-Unnamed queues belong to one app. Named queues have one receiving app declaring `receive(queue)` and any number of senders. Apps with more than one database select their own. Set `database` on `receive` and `from` on the sending queue (`from_` in Python). The receiver inherits the queue name and retention. The sender's choice of database stays with the sender. A receiver without a database gets dedicated storage. A stream owns its history and can specify a publishing database.
+Unnamed queues belong to one app. Named queues have one receiver and any number of senders. The receiver inherits the name and retention. With a choice of databases, pass a resource key or declaration to `database` on `receive` or `from` on the sending queue (`from_` in Python). A receiver without a database gets dedicated storage. A stream owns its history and can specify a publishing database.
 
-Send in the same transaction as the app writes. If the destination has another store, the same transaction records an outbox entry and a relay delivers it later. A send without an app transaction uses the selected store's own acceptance semantics. Native brokers cannot participate in the app database commit. The relay records a scope-qualified source and delivery identity that remains stable across retries. The receiving side keeps the receipt until a source restore can no longer replay it. The same identity with different content requires reconciliation.
+For a queue in the same database, PostgreSQL reuses the waiting job's ID for the same key. Across databases, the relay retries with the same source and delivery identity. The receiver retains receipts through the source's recovery window. A retry with different content requires reconciliation.
 
 ## [02]-[DELIVERY]
 
 Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. Retry, failure and dead lettering retain the cause and identity for inspection or replay.
 
+[Rust apps](../../crates/messaging/jobs/README.md#011-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL.
+
 Future [delivery work](../ROADMAP.md) extends the PostgreSQL worker.
 
 - Apply job priority and per-group concurrency and rate limits while keeping unrelated groups eligible
-- Define when deduplication stops suppressing a pending job's duplicates
-- Commit effects with completion when the handler and job share one transactional store
+- Define each broker's acceptance and deduplication rules outside the app transaction
 - Give external calls stable per-step idempotency keys and keep native receipts. Lost replies without a repeat guarantee remain unresolved
-- Stop leasing on shutdown, renew held work within the grace period and cancel or release unfinished attempts for redelivery
-- Wake PostgreSQL workers and relays through direct notifications. Pooled workers poll at the declared interval and report next due time and lag
+- Report outstanding leases, remaining grace time and unsettled deliveries to operators during shutdown
+- Expose the next due time, missed notifications and polling lag for each PostgreSQL worker and relay
 
 | [INDEX] | [QUEUE_SUPPLIER]  | [NATIVE_BOUNDARY]                                              |
 | :-----: | :---------------- | :------------------------------------------------------------- |
@@ -92,9 +95,9 @@ Drivers report effective payload, delay, retention, visibility, ordering and con
 
 ## [03]-[WORKFLOWS_AND_SCHEDULES]
 
-Workflows store steps, results and signals durably even when a broker delivers their messages. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Sleep or signal waits record when and how to resume and release the worker slot. Child workflows take stable identities from the parent call. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
+Rust workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
 
-Scheduled tasks start app workloads. Queue schedules enqueue jobs. Both use schedule and due time to identify an occurrence across schedulers. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
+Rust queue workers enqueue jobs by schedule and due time. Replicas share a cursor by queue and schedule name. Scheduled app tasks remain planned. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
 
 ## [04]-[STREAMS]
 
@@ -110,4 +113,6 @@ Device subscriptions need topic patterns, permissions and durable delivery to th
 
 ## [06]-[MOVEMENT_AND_RETIREMENT]
 
-Creating a queue supplies sender and receiver access and the selected store policy. Limit changes affect subsequent leases. Operators can pause, inspect, cancel, replay dead letters or seek eligible stream groups. A move pauses leasing, settles or records held attempts, fences writers and carries outbox entries, receipts, delays, workflow steps, dead letters and stream positions to the target. Resume after the target can account for the final position. Keep source generations through their recovery windows. A restored sender or receiver can replay committed work, so reconcile both sides' receipts before dispatch. Removal stops new sends and drains or retains work according to its policy.
+Retiring a PostgreSQL queue stops new sends. Workers can drain committed jobs, including those still in the sender's outbox. Retained jobs, receipts or active schedule cursors can prevent a change of destination. The Rust library can pause leasing, inspect or cancel jobs, replay dead letters and seek eligible stream groups.
+
+Planned transfers pause leasing, settle or record held attempts, fence writers and carry outbox entries, receipts, delays, workflow steps, dead letters and stream positions to the target. Resume when the target accounts for the final position. Keep source generations through their recovery windows. Reconcile both sides' receipts before dispatch after a restore.

@@ -28,11 +28,13 @@ Self-hosted caches default to `allkeys-lru` without persistence. Durable servers
 
 ## [03]-[DURABILITY]
 
-| [INDEX] | [POLICY]       | [MEANING]                                                                    |
-| :-----: | :------------- | :--------------------------------------------------------------------------- |
-|  [01]   | `'second'`     | Default local AOF flush interval. Recent writes can be lost in a crash       |
-|  [02]   | `'always'`     | Local flush per write. Recovery still depends on the survival of the storage |
-|  [03]   | `'replicated'` | Replicas in specified failure domains and an explicit acknowledgement policy |
+Self-hosted `kv()` flushes its append-only file every second. Other durability policies belong to the target contract.
+
+| [INDEX] | [POLICY]     | [MEANING]                                                                    |
+| :-----: | :----------- | :--------------------------------------------------------------------------- |
+|  [01]   | Every second | Local AOF flush on an interval. Recent writes can be lost in a crash         |
+|  [02]   | Every write  | Local flush per write. Recovery still depends on the survival of the storage |
+|  [03]   | Replicated   | Replicas in specified failure domains and an explicit acknowledgement policy |
 
 Admission based on the presence of replicas does not establish that they hold a particular write. Read and record replication generation, positions and actual persistence before a controlled failover. Fence the old writer before a successor accepts writes, and promote only a candidate eligible under the declared policy. An unreachable primary or missing acknowledgement evidence can require waiting or a recovery with a stated possible loss. A replica shortage leaves the selected durability requirement in force. [Valkey replication](https://valkey.io/topics/replication/)
 

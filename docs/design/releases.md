@@ -2,17 +2,17 @@
 
 Changes become operations with a target, cause, dependencies, data effect, interruption and cost. One graph describes local apply, named releases, rollback, promotion, previews and removal.
 
-Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. The operation graph and per-address claims below define the target.
+Available deployment operations and current request shapes are in the [CLI](../../cli/README.md), [deployment](../../crates/infrastructure/deployment/README.md) and [state](../../crates/infrastructure/state/README.md) packages. Delivery supports GitHub, and state uses local files or an S3-compatible bucket. The operation graph, app selection, per-address claims, weighted and blue-green rollout, artifact promotion, other code hosts and other state stores define the target.
 
 ## [01]-[PLANS]
 
-For [supported deployments](../../cli/README.md), a saved plan records the SSH host keys, Docker engine IDs, containers, service volumes and managed database evidence alongside the inputs. Application connections refer to service instances. The runner resolves credentials at execution. A saved deployment cannot bootstrap a replacement machine. The same release can resume against its own recorded effects. An unrelated state change requires a fresh plan.
+For [supported deployments](../../cli/README.md), a saved plan records SSH host keys, Docker engine IDs, database, PgBouncer and application containers, service volumes and managed database evidence alongside inputs. Application connections refer to service instances. The runner resolves credentials at execution. A saved deployment cannot bootstrap a replacement machine. The same release can resume against its own recorded effects. Replaying a completed SSH deployment verifies that recorded database, PgBouncer and application container IDs still match and remain running. An unrelated state change requires a fresh plan.
 
 Extending saved deployments to the full operation graph adds source trees, individual revisions and the expected outputs of each operation. Dependencies can supply unresolved outputs with known producers and types. Apply observes the plan's basis under its claims. Changed evidence for required work calls for a new plan. Apply records effects already observed and performs only listed effects.
 
 Planning a selected change refreshes its targets, shared parents and any live dependency that could alter the action. Reports date the remaining observations and identify omissions. When a team declares a rule for cost, retention or residency, inventory evaluates the live objects and the plan evaluates the proposed result, including retained objects. A missing price leaves a budget comparison unknown. An unpriced resource never counts as free.
 
-- `--only` selects a dependency closure. The planner lists all included changes and refuses a removal that would strand a retained consumer
+- Planned target selection includes dependencies, lists all included changes and refuses a removal stranding a retained consumer
 - Report unreadable suppliers or hosts as unknown. Dependent work waits and independent results remain available
 - Record completed effects before releasing dependents. Failures report both completed and unresolved work
 - Report costs remaining after removal, including retained data, outstanding orders and reserved capacity

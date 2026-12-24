@@ -25,8 +25,8 @@ fn main() -> Result<(), Unset> {
 
 ## [01]-[POSTGRESQL_URLS]
 
-| [INDEX] | [FIELD]    | [USE]                                                                       |
-| :-----: | :--------- | :-------------------------------------------------------------------------- |
-|  [01]   | `url`      | Direct connection for session state, `LISTEN` and advisory locks            |
-|  [02]   | `pool_url` | Transaction pool for request handlers and workers                           |
-|  [03]   | `read_url` | Read-only role, on a replica when the server has one and the primary if not |
+| [INDEX] | [FIELD]    | [USE]                                                            |
+| :-----: | :--------- | :--------------------------------------------------------------- |
+|  [01]   | `url`      | Direct connection for session state, `LISTEN` and advisory locks |
+|  [02]   | `pool_url` | Transaction pool for request handlers and workers                |
+|  [03]   | `read_url` | Read-only role on configured reader endpoint or primary          |

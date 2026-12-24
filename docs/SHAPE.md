@@ -9,17 +9,16 @@ Export `project` from `backend.py` or a default value from `backend.ts`. Pass ap
 ```python
 from zirbana import app, backend, node, postgres
 
-site = app("portfolio", node("./web"), resources={"db": postgres()})
-project = backend("studio", site)
+project = backend("studio", app("portfolio", node("./web"), resources={"db": postgres()}))
 ```
 
-Add a machine to deploy the [guestbook](../examples/guestbook/backend.ts). Pass options last in TypeScript and by keyword in Python.
+Deploy the [guestbook](../examples/guestbook/backend.ts) to an SSH host. Pass options last in TypeScript and by keyword in Python.
 
 ```ts
 import { app, backend, environment, machine, node, postgres, ssh } from 'zirbana';
 
 const api = app('api', node('./api'), {
-    resources: { db: postgres({ structure: './sql', extensions: ['pg_trgm'] }) },
+    resources: { db: postgres({ structure: './sql', queries: './queries', extensions: ['pg_trgm'] }) },
     processes: {
         web: { entry: ['node', 'server.ts'], port: 8080, keep: { ready: { http: '/' } } },
     },
@@ -31,37 +30,55 @@ const production = environment('production', host);
 export default backend('guestbook', api, production);
 ```
 
-Put the Node project in `api` and its desired schema in `api/sql`. Removing the production environment leaves local development available. Declaring processes replaces the implicit web process.
+Put the Node project in `api`, its desired schema in `api/sql` and its queries in `api/queries`. Bind `api` to a variable when another declaration needs to refer to it. Removing the production environment leaves local development available. Declaring processes replaces the implicit web process.
 
-Pass machines, instances, containers and daemons to a named environment. Its `apps` option selects existing apps. Omit it to deploy all apps. Use `instance(postgres, 'primary', { serves: [api] })` to assign databases to a server. Sharing a server keeps databases distinct. Sharing a named resource gives consumers access to the same data.
+Pass machines, instances, containers and daemons to a named environment. It runs all apps unless `apps` selects a subset. To group databases on one server, import `instance` from `zirbana` and pass `instance(postgres, 'primary', { serves: [api] })` to the environment. Each database keeps its own roles and data.
 
-Use one `local` declaration for instances, standalone containers and daemons on the development computer. Pass it alongside named environments. The deployment machine stays in `production`.
+Local development uses app requests by default. To group local databases, import `local` and `instance` from `zirbana`, then pass `local(instance(postgres, 'development', { serves: [api] }))` to `backend` alongside `production`. Include local containers and daemons in the same `local` call.
 
-```ts
-const development = local(instance(postgres, 'development', { serves: [api] }));
-export default backend('guestbook', api, development, production);
-```
-
-- Sources include Node, Python, .NET, Rust, files and existing images. A .NET source names its project file
-- Use `place(api, { on: host })` and `route(api)` with a single process. Evaluation lists the choices when an app has more
+- Sources include Node projects locked by pnpm, Python projects locked by uv, .NET project files, Rust crates, files and existing images
+- Pass a single-process app to `place(api, { on: host })` or `route(api)`. Evaluation lists the choices when an app has more
+- Give another app `resources: { catalog: api }` to call `api` through `getCatalog().url` on the same host
 - Select one process by name with `route(api.processes.web)` in TypeScript or `route(api["processes"]["web"])` in Python
 - Use `hosted` to select a supplier and `selfHosted` or Python's `self_hosted` to select a service implementation on a machine
 - Standalone containers and daemons can run without an app. A daemon remains installed when a development session ends
+- Pass strings for plain settings and `secret()` for runtime secrets. Build variables refer to plain settings by key
 - Build a [document](../crates/definition/project/project.rs) in Rust. Use [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/) from .NET
+
+Builder descriptions mark choices whose provisioning is unavailable. `zirbana plan` names them, and `apply` changes nothing while one remains.
+
+| [INDEX] | [CHOICE]                             | [DEPLOYMENT]                                                                   |
+| :-----: | :----------------------------------- | :----------------------------------------------------------------------------- |
+|  [01]   | `digitalocean.postgres` as `hosted`  | No `structure`, queues, streams or moves. New clusters also exclude extensions |
+|  [02]   | `doppler.project` as `hosted`        | Runtime secrets                                                                |
+|  [03]   | Other `hosted` databases and buckets | Unavailable                                                                    |
+|  [04]   | `identity()`                         | Unavailable                                                                    |
+|  [05]   | `rustfs()`                           | Unavailable, machines use SeaweedFS                                            |
+|  [06]   | `scheduling` set to `cluster`        | Unavailable                                                                    |
 
 ## [02]-[APP_ACCESS]
 
-`zirbana generate` writes typed access without starting services. Read one connection inside a handler or when opening a pool. Imports acquire no connections and require no environment values.
+`zirbana generate` writes the app interface. Connection readers need no running services. Importing the file opens no connections and reads no environment values. With `queries`, generation uses Docker to prepare each statement against a temporary database with the app's schema, extensions and privileges. It never runs the statements against deployed data.
 
 ```ts
 import postgres from 'postgres';
-import { getDb } from './zirbana/resources.ts';
+import { getDb, queries } from './zirbana/resources.ts';
 
 const sql = postgres(getDb().poolUrl);
-const search = (query: string) => sql`SELECT message FROM entries ORDER BY similarity(message, ${query}) DESC LIMIT 50`;
+const messages = await queries.db.search(sql, 'hello');
 ```
 
-PostgreSQL executes [`similarity`](https://www.postgresql.org/docs/current/pgtrgm.html) from `pg_trgm`. Declare an extension by catalog name or by name and version. The selected server must supply it and the app role must be able to use it. Drivers own SQL, native types and pooling.
+In PostgreSQL, the [guestbook query](../examples/guestbook/api/queries/search.sql) calls [`similarity`](https://www.postgresql.org/docs/current/pgtrgm.html) from `pg_trgm`. One SQL file names one operation. Write `$1`, `$2` and so on for parameters. Zirbana accepts `queries` for Node and Python apps. It reports other sources when reading the definition. In Node, give duplicate result columns distinct aliases and pass a Postgres.js client or transaction. In Python, pass the generated statement and parameters to a Psycopg raw cursor.
+
+```python
+import psycopg
+from shop.app_resources import get_db, queries
+
+with psycopg.connect(get_db().pool_url) as db, psycopg.RawCursor(db) as cursor:
+    messages = cursor.execute(*queries.db.search("hello")).fetchall()
+```
+
+Each driver owns result conversion. Declare an extension by catalog name or by name and version. A server must supply it and the app role must be able to use it. Apps can also issue SQL directly through the same connection.
 
 Read just the database with `get_db()` in Python, `resources::DB.read()?` in Rust or `Resources.Db.Read()` in C#. Rust and .NET libraries can accept shared connection types from [zirbana-resources](../crates/definition/resources/) and [Zirbana](../sdks/dotnet/Zirbana/). PostgreSQL supplies a direct URL for session state, a pooled URL for transactions and a read-role URL that can reach the primary. [App access](design/definition.md) covers generated paths and reading all values together.
 
@@ -69,11 +86,10 @@ Work with each resource through its own interface.
 
 - Open a Redis client with the generated URL and apply its prefix to keys and channels
 - Pass the bucket endpoint, credentials, region, addressing and checksum options to an S3 client
-- Call a referenced HTTP process through its private URL. Both processes need the same host for direct access
 - Publish inside an app transaction with [`send`](design/jobs-and-streams.md). Run `work` in a process with receiver access
 - Manage installed daemons through [host services](../crates/hosts/service-manager/README.md). Apps use the protocol their daemon serves
 
-`zirbana/testing` starts an isolated PostgreSQL database for a TypeScript test. A generated fixture includes the declared schema, settings and extensions.
+`zirbana/testing` in TypeScript and `zirbana.testing` in Python start an isolated PostgreSQL database for one scope. A generated fixture includes the declared schema, settings and extensions.
 
 ```ts
 import { fixture } from 'zirbana/testing';
@@ -82,29 +98,41 @@ import { fixtures } from './zirbana/resources.ts';
 await using db = await fixture(fixtures.db);
 ```
 
+In Python, import `fixtures` from the generated app package and run from the project root. Set `engine=Engine(directory=project_root)` to run from elsewhere. Pass `instance="own"` for a dedicated server. Raw `postgres()` requests are unsupported in Python.
+
+```python
+import psycopg
+from shop.app_resources import fixtures, queries
+from zirbana.testing import fixture
+
+with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as conn, psycopg.RawCursor(conn) as cursor:
+    messages = cursor.execute(*queries.db.search("hello")).fetchall()
+```
+
 ## [03]-[OPERATIONS]
 
 Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/) use the engine's request types. Reports preserve partial observations and the failures that prevented a complete answer.
 
-| [INDEX] | [OPERATION]                                      | [RESULT]                                                               |
-| :-----: | :----------------------------------------------- | :--------------------------------------------------------------------- |
-|  [01]   | `up`                                             | Start a local session and release its transient resources when it ends |
-|  [02]   | `apply`                                          | Reconcile persistent local services and daemons                        |
-|  [03]   | `plan production`                                | Observe resources and describe placement, changes and unresolved work  |
-|  [04]   | `apply production`                               | Plan from current inputs and deploy the definition                     |
-|  [05]   | `connect`, `exec`, `logs`                        | Reach a resource or run a command with app settings                    |
-|  [06]   | `state inspect`, `state history`, `state repair` | Inspect recorded ownership, releases and unfinished requests           |
-|  [07]   | `rollback`, `destroy`                            | Review a change, save it with `--out` or execute it with `--apply`     |
-|  [08]   | `backup create`, `backup list`, `backup test`    | Capture, list and rehearse recovery of supported databases             |
-|  [09]   | `cost`, `metrics`, `telemetry`                   | Read provider charges and runtime observations                         |
+| [INDEX] | [OPERATION]                                             | [RESULT]                                                               |
+| :-----: | :------------------------------------------------------ | :--------------------------------------------------------------------- |
+|  [01]   | `up`                                                    | Start a local session and release its transient resources when it ends |
+|  [02]   | `apply`                                                 | Reconcile persistent local services and daemons                        |
+|  [03]   | `plan production`                                       | Observe resources and describe placement, changes and unresolved work  |
+|  [04]   | `apply production`                                      | Plan from current inputs and deploy the definition                     |
+|  [05]   | `connect`, `exec`, `logs`                               | Reach a resource or run a command with app settings                    |
+|  [06]   | `state inspect`, `history`, `repair`, `adopt`, `unlock` | Inspect ownership and releases, adopt machines, repair or unlock state |
+|  [07]   | `rollback`, `destroy`                                   | Review a change, save it with `--out` or execute it with `--apply`     |
+|  [08]   | `backup create`, `backup list`, `backup test`           | Capture, list and rehearse recovery of supported databases             |
+|  [09]   | `cost`, `metrics`, `telemetry`                          | Read provider charges and runtime observations                         |
+|  [10]   | `daemon status`, `daemon restart`                       | Inspect a supervised process or restart one installed unit             |
 
-For an app built from a published image, use `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists the supported targets. The guestbook above builds from local source, so deploy it with `zirbana apply production`.
+For a named environment with published app images (`image(...)`), existing SSH hosts and PostgreSQL on Docker or DigitalOcean, save the plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. The [CLI](../cli/README.md) lists what saved plans exclude. The guestbook above builds from local source, so deploy it with `zirbana apply production`.
 
 Rollback and removal have separate plans. A rollback restores a release. Data recovery is a separate operation.
 
 ## [04]-[TARGET_CONTRACT]
 
-This interface describes the [remaining work](ROADMAP.md). Change the builders, examples and readers together, keeping one spelling per language.
+See the [roadmap](ROADMAP.md) for work needed to reach these targets.
 
 | [INDEX] | [OWNER]     | [TARGET]                                                                          |
 | :-----: | :---------- | :-------------------------------------------------------------------------------- |
@@ -128,4 +156,4 @@ Named requests identify shared data. Repeating an unnamed request under another 
 - Fixtures, workers and generated access share the production resource contracts in all four languages
 - Local mail, SMS and payment requests use captures or test accounts. An environment sending real events names the supplier
 
-[Service designs](design/) cover data, jobs, networking, delivery, identity and communication. Each design states which effects a consumer can rely on and which conditions prevent them.
+[Service designs](design/) include planned operations. Consult the [CLI](../cli/README.md) for commands and [libraries](ARCHITECTURE.md#04-libraries) for direct calls.

@@ -9,21 +9,23 @@ In `backend.ts`, the [guestbook](examples/guestbook/backend.ts) requests Postgre
 ```ts
 import { app, backend, node, postgres } from 'zirbana';
 
-const api = app('api', node('./api'), {
-    resources: { db: postgres({ structure: './sql', extensions: ['pg_trgm'] }) },
-    processes: { web: { entry: ['node', 'server.ts'], port: 8080 } },
-});
-
-export default backend('guestbook', api);
+export default backend(
+    'guestbook',
+    app('api', node('./api'), {
+        resources: { db: postgres({ structure: './sql', queries: './queries', extensions: ['pg_trgm'] }) },
+        processes: { web: { entry: ['node', 'server.ts'], port: 8080 } },
+    }),
+);
 ```
 
-`./api` is an ordinary Node project with no Dockerfile. Its database gets its own roles, the tables in `api/sql`, and direct and pooled URLs. The app imports its typed connections from a generated file.
+Declare tables in `api/sql` and keep each query in its own file under `api/queries`. The engine prepares [search.sql](examples/guestbook/api/queries/search.sql) against the declared database. Import `getDb` and `queries`, then pass a Postgres.js client or transaction to `queries.db.search`.
 
 ```ts
 import postgres from 'postgres';
-import { getDb } from './zirbana/resources.ts';
+import { getDb, queries } from './zirbana/resources.ts';
 
-const sql = postgres(getDb().poolUrl);
+await using sql = postgres(getDb().poolUrl);
+const entries = await queries.db.search(sql, 'guestbook');
 ```
 
 ## [02]-[RUN]
@@ -48,10 +50,11 @@ curl 'http://127.0.0.1:8080/?q=guestbook'
 
 `zirbana up` serves until interrupted, then deletes its containers and keeps its database for the next run.
 
-`zirbana generate` writes the typed file and starts nothing. From the repository root, install the API dependencies and compile the definition with the app.
+To work on the app without running it, generate the same file separately. Queries need Docker for a temporary PostgreSQL database. Ordinary connection readers need no running services. Run these commands from the repository root.
 
 ```sh
 pnpm --dir examples/guestbook/api install --frozen-lockfile --ignore-workspace
+zirbana -C examples/guestbook generate
 pnpm exec tsc --project examples/guestbook
 ```
 
@@ -66,7 +69,7 @@ await using db = await fixture(fixtures.db);
 
 ## [03]-[DEPLOY]
 
-`environment('production', { machines: [web] })` in the example names one Linux machine reached over SSH. Supply the login for that machine. Review the proposed changes before deploying.
+`environment('production', web)` in the example names one Linux machine reached over SSH. Supply the login for that machine. Review the proposed changes before deploying.
 
 ```sh
 export GUESTBOOK_HOST=203.0.113.7 GUESTBOOK_USER=root

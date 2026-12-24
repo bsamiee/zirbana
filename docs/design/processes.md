@@ -2,7 +2,7 @@
 
 Processes run continuously, tasks end with a result and daemons run under a host supervisor. Docker, Kubernetes and hosted compute supply the workload operations they can honor.
 
-Use the [definition model](../../crates/definition/project/README.md), [Docker package](../../crates/containers/docker/README.md) and [supervisor package](../../crates/hosts/service-manager/README.md) for current fields and operations. The [current stop policy](../../crates/definition/project/app/process.rs) takes `signal` and `within`. A separate drain budget, scheduling and sandbox behavior follow the target contract below.
+Use the [definition model](../../crates/definition/project/README.md), [Docker package](../../crates/containers/docker/README.md) and [supervisor package](../../crates/hosts/service-manager/README.md) for current fields and operations. The [current stop policy](../../crates/definition/project/app/process.rs) takes `signal` and `within`. Deployments run workloads on Docker Engine. Kubernetes, hosted compute, scheduled tasks, a separate drain budget and sandboxes follow the target contract below.
 
 ## [01]-[DECLARATIONS]
 
@@ -18,7 +18,9 @@ Use the [definition model](../../crates/definition/project/README.md), [Docker p
 
 Run a queue handler as an app process. Give it an entry and receiver access. A worker that serves no HTTP traffic needs no route. A daemon's `command` runs under the host supervisor with its own start and restart policies. Named environments reserve `outbox-relay` for PostgreSQL delivery. App code talks to the service a daemon exposes through its native protocol.
 
-Remaining work covers replica counts, scheduled app tasks, process volume mounts and separate traffic drain budgets. Record output and exit status with the workload identity.
+Set the copies of a continuous process with `place(process, { replicas: 2 })` in TypeScript or `place(process, replicas=2)` in Python. A rule without `replicas` runs one copy on each eligible machine, and without a rule one copy runs.
+
+Remaining work covers scheduled app tasks, process volume mounts and separate traffic drain budgets. Record output and exit status with the workload identity.
 
 ## [02]-[COMPUTE]
 
@@ -40,8 +42,8 @@ Observe the new replica's readiness at the address intended for its callers. A p
 - New replicas start before old ones stop when port, device and volume ownership allows concurrent service
 - Apply supported in-place updates to a running replica. A change of image, command, mounts or effective startup environment prepares a replacement
 - With an exclusive attachment, the plan names the required stop and interruption before start
-- Proxies stop sending new requests to a leaving replica and allow existing requests to finish during `stop.drain`
-- Send the configured or image-defined stop signal, wait up to `stop.timeout` and terminate any process left running
+- Planned traffic draining stops new requests to a leaving replica and allows existing requests to finish within the drain budget
+- Send the configured or image-defined stop signal, wait up to `keep.stop.within` and terminate any process left running
 - Recover candidate, predecessor and live route identities after an interrupted switch before removing either workload
 - Count consumers still receiving traffic until the dataplane or endpoint applies the route change
 
@@ -64,6 +66,8 @@ Tasks with uncertain exit can repeat only under a defined repeat guarantee. A lo
 |  [05]   | Observation | Journal and service properties   | Job status and output files        |
 
 Supervisors own installed definitions, start policies and process state independently. Report which changed and name the native limits and scheduling rules. Resolve commands using the target supervisor's program search path. User scope follows the target session model. Inventory programs installed by the engine for update or removal.
+
+Daemon status reports installed units in user and system scopes on reachable machines. Named requests include machines that remain in deployment state. Restart requires one matching unit and returns the supervisor's acknowledgement. Select a machine to restrict either operation. Use status after restart to observe the new process.
 
 ## [06]-[SANDBOXES]
 
