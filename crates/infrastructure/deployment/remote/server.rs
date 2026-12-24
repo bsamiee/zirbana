@@ -196,11 +196,7 @@ impl Boot<'_> {
                 None => Err(BootError::Pending { after: None }),
                 Some(found) => {
                     identity(machine, self.expected.as_deref(), &found.identity.immutable)?;
-                    match &found.failure {
-                        Some(reason) => Err(unsupported(machine, reason.clone()).into()),
-                        None if found.observed.power == PowerState::Running => Ok(found),
-                        None => Err(BootError::Pending { after: None }),
-                    }
+                    (found.failure.is_some() || is_running(&found)).then_some(found).ok_or(BootError::Pending { after: None })
                 }
             }
         })
@@ -208,8 +204,25 @@ impl Boot<'_> {
     }
 
     async fn settled(&self, claim: &mut Claim<'_, Deployed>, booted: Result<Observation<machines::Machine>, DeploymentError>) -> Result<Observation<machines::Machine>, DeploymentError> {
-        let saved = remember(claim, self.machine, &self.submission, booted.as_ref().ok()).await;
-        DeploymentError::cleaned(booted, saved)
+        match booted {
+            Ok(Observation { failure: Some(reason), observed, .. }) if observed.power == PowerState::Deleted => {
+                let rejected = |state: &mut Snapshot<Deployed>| {
+                    let held = state.contents.servers.remove(self.machine.id.name()).ok_or_else(|| unsupported(self.machine, "the failed launch has no recorded allocation"))?;
+                    state.journal_mut().finish(creation(self.machine, &held)?, OperationOutcome::Rejected { reason: reason.clone() }, Timestamp::now())?;
+                    Ok::<_, DeploymentError>(())
+                };
+                claim.update(rejected).await?;
+                Err(unsupported(self.machine, reason))
+            }
+            booted => {
+                let saved = remember(claim, self.machine, &self.submission, booted.as_ref().ok()).await;
+                let booted = booted.and_then(|found| match found.failure {
+                    Some(reason) => Err(unsupported(self.machine, reason)),
+                    None => Ok(found),
+                });
+                DeploymentError::cleaned(booted, saved)
+            }
+        }
     }
 }
 

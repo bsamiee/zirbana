@@ -32,6 +32,29 @@ use crate::remote::server::located;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+macro_rules! supplied {
+    ($work:expr, $supplier:ident => $use:expr) => {
+        match $work.asset {
+            Asset::Disk(_) => {
+                let $supplier = $work.provider.storage::<Disk>()?;
+                $use
+            }
+            Asset::Snapshot(_) => {
+                let $supplier = $work.provider.storage::<Snapshot>()?;
+                $use
+            }
+            Asset::Address(_) => {
+                let $supplier = $work.provider.addresses()?;
+                $use
+            }
+            Asset::Image(_) => {
+                let $supplier = $work.provider.storage::<Image>()?;
+                $use
+            }
+        }
+    };
+}
+
 struct AssetWork<'definition> {
     asset: &'definition Asset,
     scope: &'definition Machine,
@@ -162,12 +185,7 @@ impl<'definition> AssetWork<'definition> {
             Asset::Disk(_) | Asset::Snapshot(_) | Asset::Address(_) => {
                 let found = found.ok_or_else(|| self.refuse("the declared resource was not found"))?;
                 let held = Recorded { identity: found.identity.clone(), owner: Some(owner) };
-                match self.asset {
-                    Asset::Disk(_) => self.provider.storage::<Disk>()?.adopt(&held).await,
-                    Asset::Snapshot(_) => self.provider.storage::<Snapshot>()?.adopt(&held).await,
-                    Asset::Image(_) => self.provider.storage::<Image>()?.adopt(&held).await,
-                    Asset::Address(_) => self.provider.addresses()?.adopt(&held).await,
-                }
+                supplied!(self, supplier => supplier.adopt(&held).await)
             }
         };
         Ok(created?)
@@ -176,22 +194,10 @@ impl<'definition> AssetWork<'definition> {
     async fn delete(&self, found: &Observation<AssetDetails>, owner: Uuid, request: Uuid) -> Result<Submission, DeploymentError> {
         (self.acquisition() != OperationAction::Adopt || self.marks()?).ok_or_else(|| self.refuse("the provider records no owner on it, so it stays with the account it was borrowed from"))?;
         let held = Recorded { identity: found.identity.clone(), owner: Some(owner) };
-        Ok(match self.asset {
-            Asset::Disk(_) => self.provider.storage::<Disk>()?.remove(&held, request).await,
-            Asset::Snapshot(_) => self.provider.storage::<Snapshot>()?.remove(&held, request).await,
-            Asset::Address(_) => self.provider.addresses()?.remove(&held, request).await,
-            Asset::Image(_) => self.provider.storage::<Image>()?.remove(&held, request).await,
-        }?)
+        Ok(supplied!(self, supplier => supplier.remove(&held, request).await)?)
     }
 
-    fn marks(&self) -> Result<bool, DeploymentError> {
-        Ok(match self.asset {
-            Asset::Disk(_) => self.provider.storage::<Disk>()?.marks(),
-            Asset::Snapshot(_) => self.provider.storage::<Snapshot>()?.marks(),
-            Asset::Address(_) => self.provider.addresses()?.marks(),
-            Asset::Image(_) => self.provider.storage::<Image>()?.marks(),
-        })
-    }
+    fn marks(&self) -> Result<bool, DeploymentError> { Ok(supplied!(self, supplier => supplier.marks())) }
 
     fn steps<Reached, Send>(
         &self,
