@@ -43,7 +43,7 @@ export default backend("{backend}", app("portfolio", node("./portfolio"), {{
     settings: {{ logLevel: "notice" }},
     processes: {{
         web: {{ entry: ["node", "server.js"], port: {port}, memory: "64MiB", cpus: 1, keep: {{ ready: {{ http: "/ready" }} }} }},
-        work: {{ entry: ["node", "--input-type=module", "-e", "import {{ resources }} from './zirbana/resources.ts'; process.exitCode = resources().logLevel === 'notice' ? 0 : 23"], once: true }}
+        work: {{ entry: ["node", "--input-type=module", "-e", "import {{ resources }} from './zirbana/resources.ts'; process.exitCode = resources().logLevel === 'notice' ? 0 : 23"], run: "release" }}
     }}
 }}));
 "#
@@ -119,8 +119,8 @@ createServer(async ({ url }, response) => {
     let mut up = run(&["up"]).stdout(Stdio::piped()).stderr(fs_err::File::create(&diagnostics)?.into_parts().0).spawn()?;
     let outcome = async {
         let mut lines = BufReader::new(up.stdout.take().ok_or("up has no stdout")?).lines();
-        let ready = format!("process `web` of `app:portfolio` ready at 127.0.0.1:{port} (");
-        let completed = "process `work` of `app:portfolio` completed (";
+        let ready = format!("app:portfolio/process:web ready at 127.0.0.1:{port} (");
+        let completed = "app:portfolio/process:work completed (";
         let mut reports = BTreeMap::new();
         timeout(Duration::from_mins(10), async {
             while reports.len() < 2 {
@@ -163,7 +163,7 @@ createServer(async ({ url }, response) => {
             Duration::from_mins(1),
             run(&[
                 "exec",
-                "portfolio",
+                "app:portfolio",
                 "--",
                 "node",
                 "--input-type=module",

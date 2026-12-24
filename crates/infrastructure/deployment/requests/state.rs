@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use zirbana::names::Name;
+use zirbana::reference::{Id, Kind};
 
 use super::{Effect, Reply, Request, defined};
 use crate::host::{Host, Run};
@@ -54,8 +55,8 @@ impl Request for Revisions {
 pub struct Repair {
     #[arg(help = "The named environment")]
     pub environment: Name,
-    #[arg(long, help = "Limit recovery to this machine and its assigned operations")]
-    pub machine: Option<Name>,
+    #[arg(long, help = "Limit recovery to this machine, such as machine:web-1, and its assigned operations")]
+    pub machine: Option<Id<{ Kind::Machine }>>,
 }
 
 #[async_trait(?Send)]
@@ -66,7 +67,7 @@ impl Request for Repair {
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let repaired = Box::pin(inspection::repair(run, definition.document(), host, &self.environment, self.machine.as_ref())).await?;
+            let repaired = Box::pin(inspection::repair(run, definition.document(), host, &self.environment, self.machine.as_ref().map(Id::name))).await?;
             reply.send_partial(repaired, |repaired| repaired.partial().then_some(DeploymentError::Unresolved("state recovery operations")))
         })
         .await
@@ -78,8 +79,8 @@ impl Request for Repair {
 pub struct Adopt {
     #[arg(help = "The named environment")]
     pub environment: Name,
-    #[arg(help = "The declared machine to adopt")]
-    pub machine: Name,
+    #[arg(help = "The declared machine to adopt, such as machine:web-1")]
+    pub machine: Id<{ Kind::Machine }>,
 }
 
 #[async_trait(?Send)]
@@ -89,7 +90,7 @@ impl Request for Adopt {
     const EFFECT: Effect = Effect::Change;
 
     async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        defined(lifetime, host, async |run, definition| reply.send(&Box::pin(inspection::adopt(run, definition.document(), host, &self.environment, &self.machine)).await?)).await
+        defined(lifetime, host, async |run, definition| reply.send(&Box::pin(inspection::adopt(run, definition.document(), host, &self.environment, self.machine.name())).await?)).await
     }
 }
 

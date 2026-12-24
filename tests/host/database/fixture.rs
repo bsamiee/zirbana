@@ -302,7 +302,7 @@ await lines.next();
     let project = tempfile::tempdir()?;
     let mut command = match target {
         Target::Python => {
-            let app = json!({"id":"app:shop","source":{"python":{"folder":"./shop"}},"resources":{"db":{"postgres":{"extensions":["vector"]}}}});
+            let app = json!({"id":"app:shop","source":{"python":{"path":"./shop"}},"resources":{"db":{"postgres":{"extensions":["vector"]}}}});
             let reader = target.render(&serde_path_to_error::deserialize(app)?);
             fs_err::tokio::write(project.path().join("resources.py"), reader).await?;
             fs_err::tokio::write(project.path().join("fixture.py"), PYTHON).await?;

@@ -13,7 +13,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
 use tokio::time::timeout;
 use zirbana::hosting::ServiceKind;
-use zirbana::names::Name;
+use zirbana::reference::Kind;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::{Connect, Exec, defined};
@@ -83,7 +83,7 @@ impl Backend {
         let postgres = instance(ServiceKind::RelationalDatabase);
         let source = format!(
             "import {{ app, backend, instance, local, node, postgres, queue, receive }} from 'zirbana';
-export default backend('{backend}', {apps}, local(instance(postgres, '{postgres}')));"
+export default backend('{backend}', {apps}, local(instance('postgres', '{postgres}')));"
         );
         let host = self.host();
         fs_err::write(host.root.join("backend.ts"), source)?;
@@ -109,7 +109,7 @@ const entries = Object.entries(resources()).map(([key, {{ url, poolUrl, name, st
     ['{app}.' + key, {{ url, pool_url: poolUrl, queue: role && {{ store, name, role }} }}]);
 process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         );
-        let exec = Exec { app: Name::try_new(app)?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
+        let exec = Exec { app: format!("app:{app}").parse()?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
         let ended = Box::pin(exec.capture(&mut Run::new(Exec::NAME, host.started), &host, (&mut stdout, &mut stderr))).await?;
         match ended.status {
@@ -147,8 +147,10 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
 
     async fn connect<const N: usize>(&self, request: &str, statements: [String; N]) -> Result<[Result<String, String>; N], Box<dyn Error>> {
         let input = statements.iter().format_with("", |statement, out| out(&format_args!("{statement};\n\\echo = :SQLSTATE\n")));
+        let (app, key) = request.split_once('.').ok_or("a request names its app and key")?;
+        let kind = if self.resources.get(request).is_some_and(|resource| resource.queue.is_some()) { Kind::Queue } else { Kind::Database };
         let connect = Connect {
-            name: format!("request:{request}").parse()?,
+            name: format!("app:{app}/{kind}:{key}").parse()?,
             environment: Target::Local,
             command: Vec::new(),
             stdin: Some(format!("\\set QUIET on\n\\pset format unaligned\n\\pset tuples_only on\n{input}")),

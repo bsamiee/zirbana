@@ -45,6 +45,9 @@ public sealed class Variables(Func<string, string?> source)
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out port)
         && port is > 0 and <= ushort.MaxValue && port.ToString(CultureInfo.InvariantCulture) == text);
 
+    public long Integer(string name) => Parsed(name, "a whole number", static (string text, out long integer) =>
+        long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out integer));
+
     public bool Flag(string name) => Parsed(name, "true or false", static (string text, out bool flag) => (flag = text is "true") || text is "false");
 
     private T Parsed<T>(string name, string expected, Parser<T> parse)
@@ -71,7 +74,7 @@ public sealed record Fault(string Variable, string? Value, string? Expected)
 }
 
 public sealed class ResourceException(string app, IReadOnlyList<Fault> faults)
-    : InvalidOperationException($"app {app} cannot read its resources: {string.Join(", ", faults)}: start it with `zirbana exec {app} -- <command>`")
+    : InvalidOperationException($"app {app} cannot read its resources: {string.Join(", ", faults)}: start it with `zirbana exec app:{app} -- <command>`")
 {
     public string App { get; } = app;
 

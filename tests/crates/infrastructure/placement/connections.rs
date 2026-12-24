@@ -20,10 +20,10 @@ use crate::Failure;
 fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
     decode(&format!(
         r#"{{"schema":"<version>","backend":"tools","apps":[
-        {{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"resources":{{"db":{{"postgres":{{}}}},"cache":"cache"}},
+        {{"id":"app:portfolio","source":{{"node":{{"path":"./apps/portfolio"}}}},"resources":{{"db":{{"postgres":{{}}}},"cache":{{"cache":{{}}}}}},
             "processes":{{"web":{{"port":3000}},"work":{{}}{more}}}}},
-        {{"id":"app:api","source":{{"node":{{"folder":"./apps/api"}}}},"resources":{{"cache":"cache"}},"processes":{{"web":{{"port":{api}}}}}}},
-        {{"id":"app:docs","source":{{"node":{{"folder":"./apps/docs"}}}}}}]}}"#
+        {{"id":"app:api","source":{{"node":{{"path":"./apps/api"}}}},"resources":{{"cache":{{"cache":{{}}}}}},"processes":{{"web":{{"port":{api}}}}}}},
+        {{"id":"app:docs","source":{{"node":{{"path":"./apps/docs"}}}}}}]}}"#
     ))
 }
 
@@ -94,7 +94,7 @@ fn systemd_keeps_the_declared_limits_readiness_and_stop_behavior() -> Result<(),
 #[case::default(Vec::new(), ServiceEngine::Valkey)]
 #[case::redis(vec![SelfHostedService::Redis], ServiceEngine::Redis)]
 fn local_service_budgets_follow_their_owning_processes(#[values(Os::Macos, Os::Linux)] system: Os, #[case] members: Vec<SelfHostedService>, #[case] cache: ServiceEngine) -> Result<(), Failure> {
-    let mut document = ported(3001, r#","prepare":{"once":true},"publish":{"once":true}"#)?;
+    let mut document = ported(3001, r#","prepare":{"run": "release"},"publish":{"run": "release"}"#)?;
     document.local.self_hosted = members;
     let resources = resolved(&document, system).map_err(PlanError::Refused)?;
     let got = resources
@@ -104,17 +104,17 @@ fn local_service_budgets_follow_their_owning_processes(#[values(Os::Macos, Os::L
         .sorted_unstable()
         .collect::<Vec<_>>();
     let want = [
-        ("cache-app-api-cache", ServiceKind::Cache, cache, vec![("api.cache".to_owned(), 1)]),
-        ("cache-app-portfolio-cache", ServiceKind::Cache, cache, vec![("portfolio.cache".to_owned(), 3)]),
-        ("main-app-portfolio-db", ServiceKind::RelationalDatabase, ServiceEngine::Postgres, vec![("portfolio.db".to_owned(), 3)]),
+        ("cache-app-api-cache", ServiceKind::Cache, cache, vec![("app:api/cache:cache".to_owned(), 1)]),
+        ("cache-app-portfolio-cache", ServiceKind::Cache, cache, vec![("app:portfolio/cache:cache".to_owned(), 3)]),
+        ("main-app-portfolio-db", ServiceKind::RelationalDatabase, ServiceEngine::Postgres, vec![("app:portfolio/database:db".to_owned(), 3)]),
     ];
     assert_eq!(got, want, "{system:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::across_apps(3000, "", "process `web` of `app:api` port <- process `web` of `app:portfolio` port")]
-#[case::within_an_app(3001, r#","admin":{"port":3000}"#, "process `web` of `app:portfolio` port <- process `admin` of `app:portfolio` port")]
+#[case::across_apps(3000, "", "`app:api/process:web` port <- `app:portfolio/process:web` port")]
+#[case::within_an_app(3001, r#","admin":{"port":3000}"#, "`app:portfolio/process:web` port <- `app:portfolio/process:admin` port")]
 fn local_port_conflicts_identify_both_processes(#[case] api: u16, #[case] more: &str, #[case] want: &str) -> Result<(), Failure> {
     assert_refused(resolved(&ported(api, more)?, Os::Linux), &[want], more);
     Ok(())

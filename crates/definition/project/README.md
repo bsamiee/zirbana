@@ -25,4 +25,6 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 - `diagnostics::SourceMap` turns each refusal into the file and line that wrote it
 - `Document::schema` describes the document with the annotations [`zirbana-bindings`](../bindings) builds other languages from
 
-`local.instances` groups resource requests on the development computer. Both local and named environments use `serves` to assign requests to instances. Set `move` on instances in named environments to choose how their data moves.
+`local.instances` groups resource requests on the development computer. Both local and named environments use `serves` to assign requests to instances.
+
+Each declaration has a `reference::Address`, such as `app:shop/database:db`. `Document::declarations` lists them with their source position, aliases, protection and native ID, and `Project::renames` maps a recorded address to its current one.

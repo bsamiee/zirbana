@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use zirbana::names::Name;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{Address, Id, Kind, LOCAL};
 
 use super::{ArchiveId, Effect, Reply, Request, defined};
 use crate::DeploymentError;
@@ -68,10 +68,10 @@ pub struct BackupTest {
     pub database: Option<String>,
     #[arg(help = "Archive UUID. Use latest or omit it for the newest retained archive")]
     pub archive: Option<ArchiveId>,
-    #[arg(long, value_name = "APP.REQUEST", help = "Capture this live database request instead of reading an archive")]
-    pub live: Option<String>,
-    #[arg(long, help = "Use a named machine's Docker engine instead of the local engine")]
-    pub machine: Option<Name>,
+    #[arg(long, value_name = "ADDRESS", help = "Capture this live database, such as app:shop/database:db, instead of reading an archive")]
+    pub live: Option<Address>,
+    #[arg(long, help = "Use the Docker engine of this machine, such as machine:web-1, instead of the local engine")]
+    pub machine: Option<Id<{ Kind::Machine }>>,
 }
 
 #[async_trait(?Send)]
@@ -86,7 +86,8 @@ impl Request for BackupTest {
                 defined(lifetime, host, async |run, definition| reply.send(&continuity::recover(run, definition.document(), &environment, host, &request).await?)).await,
             Self { environment: Target::Named(environment), live: None, instance: Some(instance), database: Some(name), archive, machine } =>
                 defined(lifetime, host, async |run, definition| {
-                    let recovered = continuity::verify(run, definition.document(), &environment, host, &Database { instance, name }, archive.unwrap_or_default(), machine.as_ref()).await?;
+                    let recovered =
+                        continuity::verify(run, definition.document(), &environment, host, &Database { instance, name }, archive.unwrap_or_default(), machine.as_ref().map(Id::name)).await?;
                     reply.send(&recovered)
                 })
                 .await,

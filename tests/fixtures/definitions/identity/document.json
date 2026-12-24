@@ -4,10 +4,10 @@
     "apps": [
         {
             "id": "app:web",
-            "source": { "node": { "folder": "./apps/web" } },
+            "source": { "node": { "path": "./apps/web" } },
             "resources": { "auth": { "identity": { "callback": "/auth/callback", "native": ["com.example.tally:/callback"] } } }
         },
-        { "id": "app:api", "source": { "python": { "folder": "./apps/api" } }, "resources": { "auth": { "identity": {} } } },
+        { "id": "app:api", "source": { "python": { "path": "./apps/api" } }, "resources": { "auth": { "identity": {} } } },
         { "id": "app:docs", "source": { "files": { "folder": "./apps/docs/public" } }, "resources": { "auth": { "identity": { "callback": "/callback" } } } }
     ]
 }

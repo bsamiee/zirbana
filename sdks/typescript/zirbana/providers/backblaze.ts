@@ -10,7 +10,7 @@ import {written} from "#/values";
 function b2(bucket: string, options: Omit<import("#/definition").AccountBucket, "bucket"> = {}): {
     readonly "backblaze.b2": import("#/definition").AccountBucket;
 } {
-    return written({ "backblaze.b2": { ...options, bucket: bucket } });
+    return written("Store", { "backblaze.b2": { ...options, bucket } });
 }
 
 export const backblaze: { readonly b2: typeof b2 } = { b2 };

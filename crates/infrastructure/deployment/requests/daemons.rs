@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{Id, Kind, LOCAL};
 use zirbana_machine::Machine;
 use zirbana_service_manager::{Control, Manager, ProcessState, Scope, ServiceId, ServiceManager, ServiceStatus, Start};
 use zirbana_state::environment::Snapshot;
@@ -33,13 +33,13 @@ use crate::{DeploymentError, inventory, remote};
 pub struct Daemon {
     #[arg(value_enum, help = "Read process state or restart an installed daemon")]
     pub action: DaemonAction,
-    #[arg(help = "The daemon's name in the project")]
-    pub name: Name,
+    #[arg(help = "The daemon's address, such as daemon:sync")]
+    pub name: Id<{ Kind::Daemon }>,
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
     pub environment: Target,
-    #[arg(long, help = "Limit the operation to this machine in a named environment")]
-    pub machine: Option<Name>,
+    #[arg(long, help = "Limit the operation to this machine in a named environment, such as machine:worker-1")]
+    pub machine: Option<Id<{ Kind::Machine }>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, clap::ValueEnum)]
@@ -79,12 +79,12 @@ struct Installation {
 pub enum DaemonError {
     #[error("select a named environment to use --machine")]
     LocalMachine,
-    #[error("environment `{environment}` has no SSH machine{}", .machine.as_ref().map_or_else(String::new, |name| format!(" named `{name}`")))]
-    Machine { environment: Name, machine: Option<Name> },
-    #[error("daemon `{name}` has no installed unit in `{environment}`{}", .machine.as_ref().map_or_else(String::new, |target| format!(" on `{target}`")))]
-    Missing { name: Name, environment: String, machine: Option<Name> },
-    #[error("daemon `{name}` has installations in {}. Select one machine with --machine when they are on separate hosts", .locations.iter().format(", "))]
-    Ambiguous { name: Name, locations: Vec<String> },
+    #[error("environment `{environment}` has no SSH machine{}", .machine.as_ref().map_or_else(String::new, |machine| format!(" `{machine}`")))]
+    Machine { environment: Name, machine: Option<Id<{ Kind::Machine }>> },
+    #[error("`{name}` has no installed unit in `{environment}`{}", .machine.as_ref().map_or_else(String::new, |target| format!(" on `{target}`")))]
+    Missing { name: Id<{ Kind::Daemon }>, environment: String, machine: Option<Id<{ Kind::Machine }>> },
+    #[error("`{name}` has installations in {}. Select one machine with --machine when they are on separate hosts", .locations.iter().format(", "))]
+    Ambiguous { name: Id<{ Kind::Daemon }>, locations: Vec<String> },
     #[error("found multiple files for {id} at {}", .units.iter().map(|unit| unit.display()).format(", "))]
     MultipleUnits { id: ServiceId, units: Vec<PathBuf> },
     #[error("{id} loads `{}`. The project installed `{}`", .loaded.display(), .installed.display())]
@@ -104,7 +104,7 @@ impl Request for Daemon {
             let document = definition.document();
             let named = self.environment.environment(document)?;
             let environment = named.map_or(LOCAL, |named| named.id.name().as_ref());
-            let mut report = DaemonReport { action: self.action, name: &self.name, environment, machine: self.machine.as_ref(), instances: Vec::new() };
+            let mut report = DaemonReport { action: self.action, name: self.name.name(), environment, machine: self.machine.as_ref().map(Id::name), instances: Vec::new() };
             let failures = match named {
                 Some(named) => self.named(run, (document, named, host), &mut report).await?,
                 None => self.local(run, document, host, &mut report).await?,
@@ -123,7 +123,7 @@ impl Daemon {
             DaemonAction::Status => None,
             DaemonAction::Restart => Some(run.bounded(async || host.register(&ownership).await).await?),
         };
-        let name = format!("{}{}", service_prefix(&ownership), self.name);
+        let name = format!("{}{}", service_prefix(&ownership), self.name.name());
         run.bounded(async || self.complete(report, installed(None, &manager(Machine::Local, &host.home), &name).await).await).await
     }
 
@@ -154,7 +154,7 @@ impl Daemon {
         report: &mut DaemonReport<'_>,
     ) -> Result<Option<DeploymentError>, DeploymentError> {
         let deployment = Environment { machines: machines(named, state), ..named.clone() };
-        let eligible = deployment.machines.iter().filter(|machine| machine.uses_ssh() && self.machine.as_ref().is_none_or(|name| machine.id.name() == name));
+        let eligible = deployment.machines.iter().filter(|machine| machine.uses_ssh() && self.machine.as_ref().is_none_or(|selected| machine.id == *selected));
         let Some(targets) = NEVec::try_from_vec(eligible.collect()) else {
             return Err(DaemonError::Machine { environment: named.id.name().clone(), machine: self.machine.clone() }.into());
         };
@@ -162,7 +162,7 @@ impl Daemon {
         let accounts = Accounts::new(&held.names, native);
         let ownership = project(&document.backend, named.id.name());
         let connections = Connections::new(&ownership, &deployment, &accounts, &held.names);
-        let name = format!("{}{}", service_prefix(&ownership), self.name);
+        let name = format!("{}{}", service_prefix(&ownership), self.name.name());
         let reached = stream::iter(targets.iter().copied())
             .map(async |machine| {
                 let target = machine.id.name();

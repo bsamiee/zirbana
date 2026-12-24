@@ -3,11 +3,9 @@ use std::ffi::OsString;
 use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
-use zirbana::names::Name;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{Address, Id, Kind, LOCAL};
 
 use super::Moment;
-use crate::access::Address;
 use crate::plan::Target;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -15,7 +13,7 @@ use crate::plan::Target;
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Connect {
-    #[arg(help = "Machine, app.process, app.request, or container name. Prefix a replica with machine/ to select its host")]
+    #[arg(help = "Address of a machine, process, resource or container, such as app:shop/database:db. Prefix it with machine:<name>/ to select a host")]
     pub name: Address,
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
@@ -37,8 +35,8 @@ impl Connect {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Exec {
-    #[arg(help = "The app whose values the command receives")]
-    pub app: Name,
+    #[arg(help = "The app whose values the command receives, such as app:shop")]
+    pub app: Id<{ Kind::App }>,
     #[arg(last = true, required = true, help = "The command and its arguments, after `--`")]
     #[schemars(with = "Vec<String>", length(min = 1), description = "The command and its arguments")]
     #[serde(deserialize_with = "command")]
@@ -56,7 +54,7 @@ impl Exec {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Logs {
-    #[arg(help = "App.process, app.request, or container name, optionally prefixed with machine/")]
+    #[arg(help = "Address of an app, process, resource or container, such as app:shop/process:web. Prefix it with machine:<name>/ to select a host")]
     pub name: Address,
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]

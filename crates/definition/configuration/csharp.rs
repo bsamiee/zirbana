@@ -25,13 +25,18 @@ pub(crate) fn namespace(root: &str) -> String {
     segments.format(".").to_string()
 }
 
+const fn reader(encoding: Encoding) -> (&'static str, &'static str) {
+    match encoding {
+        Encoding::Text | Encoding::Store => ("string", "Text"),
+        Encoding::Port => ("int", "Port"),
+        Encoding::Flag => ("bool", "Flag"),
+        Encoding::Integer => ("long", "Integer"),
+    }
+}
+
 fn public(name: &str, need: &Connection<'_>) -> csharp::Tokens {
     let fields = need.fields.iter().map(|field| {
-        let (typed, reader) = match field.encoding {
-            Encoding::Text | Encoding::Store => ("string", "Text"),
-            Encoding::Port => ("int", "Port"),
-            Encoding::Flag => ("bool", "Flag"),
-        };
+        let (typed, reader) = reader(field.encoding);
         (format!("{typed} {}", AsUpperCamelCase(field.property.to_string())), format!(r#"variables.{reader}($"{{name}}_{}")"#, field.property))
     });
     let (parameters, reads): (Vec<_>, Vec<_>) = fields.unzip();
@@ -46,7 +51,10 @@ fn public(name: &str, need: &Connection<'_>) -> csharp::Tokens {
 pub(crate) fn render(app: &App, variables: &Variables<'_>, root: &str, library: Library) -> String {
     let name = app.id.name().as_ref();
     let bound = |entry: &Entry<'_>| match &entry.typed {
-        Typed::Text => ("string".to_owned(), "static (variables, name) => variables.Text(name)".to_owned()),
+        Typed::Plain(encoding) => {
+            let (typed, reader) = reader(*encoding);
+            (typed.to_owned(), format!("static (variables, name) => variables.{reader}(name)"))
+        }
         Typed::Secret => ("Secret".to_owned(), "static (variables, name) => variables.Secret(name)".to_owned()),
         Typed::Connection(record) => (format!("{record}Connection"), format!("{record}Connection.Read")),
         Typed::Public(record) => (format!("Public{record}Connection"), format!("Public{record}Connection.Read")),

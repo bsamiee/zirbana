@@ -129,9 +129,9 @@ fn hosts_preserve_explicit_nested_null_and_omit_unsupplied_builder_fields(#[case
     4,
     "backend.ts",
     r#"
-import { app, backend, node } from "zirbana";
-const shop = app("shop", node("./shop", { env: { MODE: "missingShop" } }));
-const worker = app("worker", node("./worker", { env: { INBOX: "missingWorker" } }));
+import { app, backend, node, queue } from "zirbana";
+const shop = app("shop", node("./shop"), { resources: { jobs: queue({ database: "missingShop" }) } });
+const worker = app("worker", node("./worker"), { resources: { inbox: queue({ database: "missingWorker" }) } });
 export default backend("studio", shop, worker);
 "#
 )]
@@ -140,14 +140,14 @@ export default backend("studio", shop, worker);
     5,
     "backend.py",
     r#"
-from zirbana import app, backend, node
+from zirbana import app, backend, node, queue
 
-shop = app("shop", node("./shop", env={"MODE": "missingShop"}))
-worker = app("worker", node("./worker", env={"INBOX": "missingWorker"}))
+shop = app("shop", node("./shop"), resources={"jobs": queue(database="missingShop")})
+worker = app("worker", node("./worker"), resources={"inbox": queue(database="missingWorker")})
 project = backend("studio", shop, worker)
 "#
 )]
-fn hosts_report_both_independently_unresolved_build_settings(#[case] shop: u32, #[case] worker: u32, #[case] file: &str, #[case] source: &str) -> io::Result<()> {
+fn hosts_report_both_independently_unresolved_databases(#[case] shop: u32, #[case] worker: u32, #[case] file: &str, #[case] source: &str) -> io::Result<()> {
     let root = folder(&[(file, source)])?;
     let output = engine(root.path(), &["config"]).output()?;
     assert_failed(&output, ExitCode::DataErr, &[]);
@@ -155,11 +155,11 @@ fn hosts_report_both_independently_unresolved_build_settings(#[case] shop: u32, 
     let mut reports = stderr.lines().filter_map(|line| line.split_once("written at ").map(|(_, diagnostic)| diagnostic)).collect::<Vec<_>>();
     reports.sort_unstable();
     let mut wanted = [
-        format!("{file}:{shop}: `app:shop` source.node.env.MODE: `app:shop` has no setting `missingShop`"),
-        format!("{file}:{worker}: `app:worker` source.node.env.INBOX: `app:worker` has no setting `missingWorker`"),
+        format!("{file}:{shop}: `app:shop` resources.jobs.queue.database: `app:shop` has no PostgreSQL request `missingShop`"),
+        format!("{file}:{worker}: `app:worker` resources.inbox.queue.database: `app:worker` has no PostgreSQL request `missingWorker`"),
     ];
     wanted.sort_unstable();
-    assert_eq!(reports, wanted.each_ref().map(String::as_str), "each missing setting is reported at its app's writer: {stderr}");
+    assert_eq!(reports, wanted.each_ref().map(String::as_str), "each missing database is reported where its app requests it: {stderr}");
     Ok(())
 }
 
@@ -265,6 +265,14 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
     &[("backend.ts", r#"export default { schema: "<version>", backend: "tools", local: { docker: { cpus: NaN } } };"#)],
     ExitCode::DataErr,
     &[r#"`backend.ts` declares a backend JSON cannot hold: the value at `["local"]["docker"]["cpus"]` holds NaN"#, FAILED],
+)]
+#[case::builder_left_uncalled_and_variable_left_unset(
+    &[("backend.ts", concat!(
+        "import { app, backend, node, postgres } from 'zirbana';\n",
+        "export default backend('tools', app('api', node('./api'), { resources: { db: postgres }, settings: { url: process.env.UNSET_API_URL, region: 'eu' } }));\n",
+    ))],
+    ExitCode::DataErr,
+    &[r#"`["apps"][0]["resources"]["db"]` holds the uncalled `postgres`"#, r#"`["apps"][0]["settings"]["url"]` holds undefined"#, FAILED],
 )]
 #[case::python_backend_json_cannot_hold(
     &[("backend.py", concat!(
