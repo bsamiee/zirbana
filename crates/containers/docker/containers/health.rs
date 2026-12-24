@@ -16,10 +16,11 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 use validated::Validated;
 
-use crate::client::{Docker, Host, pauses};
+use crate::client::{Docker, Host, joined, pauses};
 use crate::containers::connections::{dial, probe_image, seconds};
 use crate::containers::exec::{Limits, Output};
 use crate::containers::ports::bindings;
@@ -107,7 +108,7 @@ impl Docker {
 
     async fn wait_probe(&self, project: &Project, name: &str, container: &str, probe: &Probe) -> Result<(), NEVec<DockerError>> {
         self.acquire_probe(probe).await?;
-        let mut waiting = Waiting { docker: self, project, name, probe, ends: Instant::now() + probe.within, run: None, helper: None, last: NotReady::Unprobed, stale: None };
+        let mut waiting = Waiting { docker: self, project, name, probe, ends: Instant::now() + probe.within, run: None, creating: None, helper: None, last: NotReady::Unprobed, stale: None };
         let outcome = Box::pin(waiting.run(container)).await;
         Validated::from(outcome).map2(Validated::from(waiting.close_helper().await), |(), ()| ()).ok()
     }
@@ -125,6 +126,7 @@ struct Waiting<'spec> {
     probe: &'spec Probe,
     ends: Instant,
     run: Option<String>,
+    creating: Option<JoinHandle<Result<Temporary, DockerError>>>,
     helper: Option<Temporary>,
     last: NotReady,
     stale: Option<String>,
@@ -251,12 +253,22 @@ impl Waiting<'_> {
     async fn helper(&mut self, target: &str, left: Duration) -> Result<&str, DockerError> {
         let helper = match self.helper.take() {
             Some(helper) => helper,
-            None => self.docker.network_helper(&self.project.namespace, format!("container:{target}"), left).await?,
+            None => {
+                let (docker, namespace, network) = (self.docker.clone(), self.project.namespace.clone(), format!("container:{target}"));
+                let created = self.creating.get_or_insert_with(|| tokio::spawn(async move { docker.network_helper(&namespace, network, left).await })).await;
+                self.creating = None;
+                joined(created)??
+            }
         };
         Ok(self.helper.insert(helper).id())
     }
 
-    async fn close_helper(&mut self) -> Result<(), DockerError> { OptionFuture::from(self.helper.take().map(Temporary::close)).await.unwrap_or(Ok(())) }
+    async fn close_helper(&mut self) -> Result<(), DockerError> {
+        let late = OptionFuture::from(self.creating.take()).await.map(|created| joined(created).flatten());
+        let created = late.and_then(|created| created.inspect_err(|error| tracing::debug!(%error, "could not create a probe helper")).ok());
+        let helper = self.helper.take().or(created);
+        OptionFuture::from(helper.map(Temporary::close)).await.unwrap_or(Ok(()))
+    }
 }
 
 fn last_check(held: &ContainerInspectResponse) -> Option<&HealthcheckResult> { held.state.as_ref()?.health.as_ref()?.log.as_ref()?.last() }
