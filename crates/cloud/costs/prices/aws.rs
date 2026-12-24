@@ -3,18 +3,11 @@ use std::collections::BTreeMap;
 use aws_types::SdkConfig;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use zirbana_accounts::ProviderError;
 use zirbana_accounts::aws::products;
 
-use super::{Charge, Measure, Period, Price};
+use super::{Listing, Measure, Period, Price, Product};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct Product {
-    pub attributes: BTreeMap<String, String>,
-    pub prices: Vec<Price>,
-}
 
 #[derive(Deserialize)]
 struct Listed {
@@ -51,31 +44,27 @@ struct Rate {
     price_per_unit: BTreeMap<String, Decimal>,
 }
 
-impl Rate {
-    fn prices(self, code: &str) -> impl Iterator<Item = Price> + use<> {
-        let billed = match self.unit.as_str() {
-            "Hrs" => Some((Measure::Item, Period::Hour)),
-            "GB-Mo" => Some((Measure::Gibibyte, Period::Month)),
-            _ => None,
-        };
-        let product = format!("{} ({code})", self.description);
-        let is_flat = self.begin_range == "0" && self.end_range == "Inf";
-        billed.filter(|_| is_flat).into_iter().flat_map(move |(measure, period)| {
-            let product = product.clone();
-            self.price_per_unit.clone().into_iter().map(move |(currency, amount)| Price { measure, ..Price::public(product.clone(), currency, amount, Charge::Usage, period) })
-        })
+impl From<Listed> for Product {
+    fn from(listed: Listed) -> Self {
+        let rates = listed.terms.on_demand.into_values().flat_map(|term| term.dimensions);
+        let flat = rates.filter(|(_, rate)| rate.begin_range == "0" && rate.end_range == "Inf").filter_map(|(code, rate)| {
+            let (measure, period) = match rate.unit.as_str() {
+                "Hrs" => (Measure::Item, Period::Hour),
+                "GB-Mo" => (Measure::Gibibyte, Period::Month),
+                _ => return None,
+            };
+            let product = format!("{} ({code})", rate.description);
+            Some(rate.price_per_unit.into_iter().map(move |(currency, amount)| Price { product: product.clone(), currency, amount, measure, period, .. }))
+        });
+        Self { attributes: listed.product.attributes, prices: flat.flatten().collect() }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn on_demand<'filter>(config: &SdkConfig, service_code: &str, terms: impl IntoIterator<Item = (&'filter str, &'filter str)>) -> Result<Vec<Product>, ProviderError> {
-    let listed = products::<Listed>(config, service_code, terms).await?;
-    Ok(listed
-        .into_iter()
-        .map(|Listed { product, terms: offered }| {
-            let rates = offered.on_demand.into_values().flat_map(|term| term.dimensions);
-            Product { attributes: product.attributes, prices: rates.flat_map(|(code, rate)| rate.prices(&code)).collect() }
-        })
-        .collect())
+pub async fn on_demand<'filter>(config: &SdkConfig, service_code: &str, terms: impl IntoIterator<Item = (&'filter str, &'filter str)>) -> Listing {
+    match products::<Listed>(config, service_code, terms).await {
+        Ok(listed) => Listing { products: listed.into_iter().map(Product::from).collect(), failure: None },
+        Err(error) => error.into(),
+    }
 }

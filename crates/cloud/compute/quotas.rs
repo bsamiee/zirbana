@@ -1,6 +1,8 @@
 use core::fmt;
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use zirbana_accounts::{Provider, ProviderError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -18,20 +20,44 @@ pub(crate) mod incus;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Quota {
+pub struct Quota<Count = u64> {
     pub scope: QuotaScope,
     pub name: String,
-    pub used: u64,
-    pub limit: u64,
-    pub required: u64,
+    pub used: Count,
+    pub limit: Count,
+    pub required: Count,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observed: Option<jiff::Timestamp>,
+    pub observed: Option<Timestamp>,
+}
+
+impl Quota<Option<u64>> {
+    pub(crate) fn complete(self, provider: Provider) -> Result<Quota, ProviderError> {
+        let Self { scope, name, used, limit, required, observed } = self;
+        match (used, limit, required) {
+            (Some(used), Some(limit), Some(required)) => Ok(Quota { scope, name, used, limit, required, observed }),
+            _ => {
+                let count = |held: Option<u64>| held.map_or_else(|| "unreported".to_owned(), |count| count.to_string());
+                let evidence = format!("{name} ({scope}) has usage {}, limit {} and demand {}", count(used), count(limit), count(required));
+                Err(ProviderError::sdk(provider, "read a quota")(evidence))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct QuotaScope {
     pub account: String,
     pub region: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[display("reservation {id} ({account}) has {available} available in {zone} at {observed}")]
+pub struct Reservation {
+    pub id: String,
+    pub account: String,
+    pub zone: String,
+    pub available: u32,
+    pub observed: Timestamp,
 }
 
 impl fmt::Display for Quota {

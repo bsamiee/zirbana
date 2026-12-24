@@ -1,9 +1,11 @@
 use futures::future;
 use serde::Deserialize;
 use serde_with::{DisplayFromStr, PickFirst, serde_as};
-use zirbana_accounts::digitalocean::Client;
+use zirbana_accounts::digitalocean::Team;
+use zirbana_accounts::{ProviderError, Scope};
 
 use super::{Quota, QuotaScope};
+use crate::machines::digitalocean::PROVIDER;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -28,26 +30,11 @@ struct Total {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn read(client: &Client, team: Option<&str>, kind: &str, resource: &str) -> (Option<Quota>, Vec<String>) {
-    let limits = client.list::<Limit>(["account", "resource_limits"], [("resources", resource)]);
+pub(crate) async fn read(team: &Team, kind: &str, resource: &str) -> Result<Quota, ProviderError> {
+    let limits = team.client.list::<Limit>(["account", "resource_limits"], [("resources", resource)]);
     let query = [("type", kind), ("per_page", "1")];
-    let (limits, droplets) = future::join(limits, client.get::<Count>(["droplets"], &query)).await;
-    let limit = limits.as_ref().ok().into_iter().flatten().find(|row| row.resource == resource).map(|row| row.maximum);
-    let used = droplets.as_ref().ok().map(|count| count.meta.total);
-    let partial = match (limit, used) {
-        (Some(limit), None) => Some(format!("The {resource} limit is {limit}, usage unreported")),
-        (None, Some(used)) => Some(format!("The {resource} usage is {used}, limit unreported")),
-        (None, None) => Some(format!("Neither limit nor usage was reported for {resource}")),
-        (Some(_), Some(_)) => None,
-    };
-    let unknown = team.is_none().then(|| format!("DigitalOcean did not identify the account that owns {resource}"));
-    let quota = team.zip(limit).zip(used).map(|((team, limit), used)| Quota {
-        scope: QuotaScope { account: team.to_owned(), region: None },
-        name: resource.to_owned(),
-        used,
-        limit,
-        required: 1,
-        observed: None,
-    });
-    (quota, [limits.err(), droplets.err()].into_iter().flatten().map(|error| error.to_string()).chain(partial).chain(unknown).collect())
+    let (account, limits, droplets) = future::join3(team.account(), limits, team.client.get::<Count>(["droplets"], &query)).await;
+    let scope = QuotaScope { account: account?.ok_or_else(|| ProviderError::incomplete(PROVIDER, resource))?, region: None };
+    let limit = limits?.into_iter().find(|row| row.resource == resource).map(|row| row.maximum);
+    Quota { scope, name: resource.to_owned(), used: Some(droplets?.meta.total), limit, required: Some(1), observed: None }.complete(PROVIDER)
 }

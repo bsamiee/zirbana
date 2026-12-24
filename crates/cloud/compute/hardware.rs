@@ -1,6 +1,6 @@
 use core::fmt;
 
-use bytesize::ByteSize;
+use bytesize::{ByteSize, MIB};
 use itertools::Itertools;
 use oci_spec::image::Arch;
 use serde::Serialize;
@@ -22,8 +22,15 @@ pub struct Hardware {
     pub warning: Option<String>,
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 impl Hardware {
+    #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "hostinger"))]
+    pub(crate) fn sized(vcpus: Option<impl TryInto<u32>>, mebibytes: Option<impl TryInto<u64>>) -> Self {
+        let vcpus = vcpus.and_then(|count| count.try_into().ok()).filter(|&count| count > 0);
+        let memory_bytes = mebibytes.and_then(|size| size.try_into().ok()?.checked_mul(MIB)).filter(|&bytes| bytes > 0);
+        Self { vcpus, memory_bytes, ..Self::default() }
+    }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
     pub(crate) fn unknown(error: &zirbana_accounts::ProviderError) -> Self { Self { warning: Some(error.to_string()), ..Self::default() } }
 }
 

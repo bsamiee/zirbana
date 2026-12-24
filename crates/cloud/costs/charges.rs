@@ -2,10 +2,11 @@ use core::fmt::Debug;
 use core::ops::Range;
 
 use async_trait::async_trait;
+use itertools::Itertools;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "hostinger")]
 use zirbana_accounts::hostinger::Subscription;
 use zirbana_accounts::{Owner, Provider, ProviderError};
@@ -38,86 +39,52 @@ pub struct Statement {
     pub billing_period: Range<Date>,
     pub charges: Vec<Charge>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub balances: Vec<Balance>,
+    pub balances: Vec<Balance> = Vec::new(),
     #[cfg(feature = "hostinger")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub subscriptions: Vec<Subscription>,
+    pub subscriptions: Vec<Subscription> = Vec::new(),
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_billing: Option<ProjectBilling>,
+    pub project_billing: Option<ProjectBilling> = None,
     pub warnings: Vec<String>,
 }
 
 impl Statement {
-    #[must_use]
-    pub fn new(provider: Provider, billing_account_id: Option<String>, billing_period: Range<Date>, charges: impl IntoIterator<Item = Result<Charge, String>>) -> Self {
-        let (charges, warnings): (Vec<Charge>, Vec<String>) = itertools::Itertools::partition_result(charges.into_iter());
-        let charges = charges.into_iter().filter(|charge| billing_period.contains(&charge.period_start)).collect();
-        Self {
-            provider,
-            billing_account_id,
-            billing_period,
-            charges,
-            balances: Vec::new(),
-            #[cfg(feature = "hostinger")]
-            subscriptions: Vec::new(),
-            project_billing: None,
-            warnings,
-        }
+    pub fn new(provider: Provider, billing_account_id: Option<String>, billing_period: Range<Date>, charges: impl IntoIterator<Item = Result<Charge, ProviderError>>) -> Self {
+        let (charges, failures): (Vec<_>, Vec<_>) = charges.into_iter().filter_ok(|charge| billing_period.contains(&charge.period_start)).partition_result();
+        Self { provider, billing_account_id, billing_period, charges, warnings: failures.iter().map(ToString::to_string).collect(), .. }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Charge {
     #[serde(rename = "chargePeriodStart")]
     pub period_start: Date,
     #[serde(rename = "chargeCategory")]
-    pub category: ChargeCategory,
+    pub category: ChargeCategory = ChargeCategory::Usage,
     pub billed_cost: Decimal,
     pub billing_currency: String,
     #[serde(rename = "consumedQuantity")]
-    pub quantity: Option<Decimal>,
+    pub quantity: Option<Decimal> = None,
     #[serde(rename = "consumedUnit")]
-    pub unit: Option<String>,
-    pub service_name: Option<String>,
-    pub region_id: Option<String>,
-    pub sku_id: Option<String>,
-    pub resource_id: Option<String>,
+    pub unit: Option<String> = None,
+    pub service_name: Option<String> = None,
+    pub region_id: Option<String> = None,
+    pub sku_id: Option<String> = None,
+    pub resource_id: Option<String> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<Owner>,
+    pub owner: Option<Owner> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub resource_group: Option<String>,
+    pub resource_group: Option<String> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sub_account_id: Option<String>,
+    pub sub_account_id: Option<String> = None,
     #[serde(rename = "chargeDescription")]
-    pub description: Option<String>,
-    pub estimated: bool,
+    pub description: Option<String> = None,
+    #[serde(default)]
+    pub estimated: bool = false,
 }
 
-impl Charge {
-    #[must_use]
-    pub const fn new(period_start: Date, billed_cost: Decimal, billing_currency: String) -> Self {
-        Self {
-            period_start,
-            category: ChargeCategory::Usage,
-            billed_cost,
-            billing_currency,
-            quantity: None,
-            unit: None,
-            service_name: None,
-            region_id: None,
-            sku_id: None,
-            resource_id: None,
-            owner: None,
-            resource_group: None,
-            sub_account_id: None,
-            description: None,
-            estimated: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChargeCategory {
     Usage,
     Purchase,

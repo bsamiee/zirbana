@@ -15,9 +15,9 @@ doctest = false
 bench = false
 
 [features]
-aws = ["dep:aws-sdk-costexplorer", "zirbana-accounts/aws"]
+aws = ["dep:aws-sdk-costexplorer", "dep:futures", "zirbana-accounts/aws"]
 aws-prices = ["dep:aws-types", "zirbana-accounts/aws-pricing"]
-azure = ["dep:azure_core", "dep:backon", "dep:futures", "dep:reqwest", "dep:serde_json", "zirbana-accounts/azure"]
+azure = ["dep:azure_core", "dep:backon", "dep:futures", "dep:reqwest", "dep:serde_json", "dep:serde_path_to_error", "zirbana-accounts/azure"]
 digitalocean = ["dep:futures", "dep:serde_json", "zirbana-accounts/digitalocean"]
 google = ["dep:futures", "dep:google-cloud-bigquery-v2", "dep:google-cloud-billing-v1", "dep:google-cloud-wkt", "zirbana-accounts/google"]
 hostinger = ["zirbana-accounts/hostinger"]
@@ -39,6 +39,7 @@ reqwest = { workspace = true, optional = true }
 rust_decimal = { workspace = true, features = ["std"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision", "raw_value"], optional = true }
+serde_path_to_error = { workspace = true, optional = true }
 zirbana-accounts.workspace = true
 
 [lints]
