@@ -11,6 +11,7 @@ use zirbana_deployment::machines::daemons::{manager, resolve_programs, service};
 use zirbana_machine::Machine;
 use zirbana_machine::files::Entry;
 use zirbana_placement::resources::{Os, resolved};
+use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::decode;
 use zirbana_service_manager::{Manager, ServiceManager};
 
@@ -20,7 +21,7 @@ type Resolved = Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>;
 
 fn daemons(rows: &str) -> Result<Vec<Resolved>, Box<dyn Error>> {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{rows}]}}}}"#))?;
-    Ok(resolved(&document, Os::Linux).map_err(|refusals| refused(&refusals))?.daemons)
+    Ok(resolved(&document, Os::Linux, &NativeNames::default()).map_err(|refusals| refused(&refusals))?.daemons)
 }
 
 fn refused(refusals: &NEVec<Refusal>) -> String { refusals.first().to_string() }

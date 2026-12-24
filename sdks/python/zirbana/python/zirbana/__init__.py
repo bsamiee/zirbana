@@ -738,7 +738,7 @@ class Override(TypedDict):
     app: App
     """App receiving the overrides."""
     resources: NotRequired[Mapping[str, Origin]]
-    """Existing databases and buckets by the app's resource key. Using them is unavailable."""
+    """Databases and buckets made elsewhere on the server that serves the app, by the app's resource key. `existing` gives the app a login and changes nothing else. `adopt` takes over the object and the login with its name."""
     settings: NotRequired[Mapping[str, SettingValue]]
     """Replacement values keyed by the app's plain setting names."""
 
@@ -1544,7 +1544,7 @@ def override(app: App, /, *, resources: Mapping[str, Origin] | None = None, sett
 
     Args:
         app: App receiving the overrides.
-        resources: Existing databases and buckets by the app's resource key. Using them is unavailable.
+        resources: Databases and buckets made elsewhere on the server that serves the app, by the app's resource key. `existing` gives the app a login and changes nothing else. `adopt` takes over the object and the login with its name.
         settings: Replacement values keyed by the app's plain setting names.
     """
     return cast(Override, zirbana._values.build({"builder":"override","kind":"override","arguments":["app"]}, {"app": app, "resources": resources, "settings": settings}))

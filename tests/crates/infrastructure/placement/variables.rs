@@ -9,12 +9,13 @@ use secrecy::{ExposeSecret, SecretString};
 use zirbana::errors::{InvalidValue, Subject};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::Segment;
 use zirbana::resource::connection::Property;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Access, Bindings, Connection, Credential, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls, outputs};
 use zirbana_placement::resources::{Os, resolved};
+use zirbana_placement::services::NativeNames;
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::decode;
 
@@ -26,9 +27,9 @@ struct Held {
     password: SecretString,
     secret: SecretString,
     app: Name,
-    queue: Address,
-    sender: Address,
-    home: Address,
+    queue: String,
+    sender: String,
+    home: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -109,9 +110,9 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
         password: SecretString::from("q8Lr2VxT"),
         secret: SecretString::from("e5Tg1NkV"),
         app: Name::try_new("shop")?,
-        queue: "queue:mail".parse()?,
-        sender: "app:shop/queue:mailer".parse()?,
-        home: "app:billing/database:db".parse()?,
+        queue: "mail".to_owned(),
+        sender: "shop_mailer".to_owned(),
+        home: "billing_db".to_owned(),
     };
     let values = outputs(connection(&held), category, &Name::try_new("main")?, engine, &loopback(ports))?;
     let given = values.iter().map(|(property, value)| (*property, value.expose_secret())).sorted_unstable().collect::<Vec<_>>();
@@ -244,7 +245,7 @@ fn a_process_connection_takes_the_host_it_is_given_and_the_declared_port() -> Re
     )?;
     let app = document.apps.first().ok_or(Failure::App)?;
     let target = process("catalog", "api")?;
-    let resources = resolved(&document, Os::Linux).map_err(PlanError::Refused)?;
+    let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
     let bindings = Bindings::new(&resources.instances);
     let access = Access::Bridge { proxy: None };
     let observed_host = Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 7);
@@ -277,7 +278,7 @@ fn only_an_app_that_reaches_the_bucket_needs_its_proxy() -> Result<(), Failure> 
         {"id":"app:blog","source":{"node":{"path":"./blog"}},"resources":{"cache": { "cache": {} }}}
     ]}"#,
     )?;
-    let resources = resolved(&document, Os::Linux).map_err(PlanError::Refused)?;
+    let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
     let scopes =
         document.apps.iter().map(|app| (app.id.name().as_ref(), needed(&document, &resources, app).into_iter().map(|instance| instance.category).collect::<Vec<_>>())).collect::<BTreeMap<_, _>>();
     assert_eq!(scopes, BTreeMap::from([("blog", vec![ServiceKind::Cache]), ("shop", vec![ServiceKind::ObjectStorage, ServiceKind::ReverseProxy]),]));

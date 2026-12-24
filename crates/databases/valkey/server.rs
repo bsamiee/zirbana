@@ -5,11 +5,13 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
+use futures::TryStreamExt;
+use futures::stream::TryChunksError;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use redis::acl::Rule;
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncConnectionConfig, Client, Cmd, ErrorKind, IntoConnectionInfo, RedisConnectionInfo, RedisError, RedisResult, ToRedisArgs, Value, cmd};
+use redis::{AsyncCommands, AsyncConnectionConfig, Client, Cmd, ErrorKind, IntoConnectionInfo, RedisConnectionInfo, RedisError, RedisResult, ScanOptions, ToRedisArgs, Value, cmd};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::statistics::ServerSample;
@@ -72,6 +74,15 @@ impl Server {
         let info = cmd("INFO").arg("ALL").query_async::<String>(&mut self.0.clone()).await.map_err(ValkeyError::command(ADMINISTRATOR, "INFO"))?;
         Ok(ServerSample::from_info(&info, Timestamp::now()))
     }
+
+    pub async fn clear(&self, user: &str) -> Result<(), ValkeyError> {
+        const BATCH: usize = 1_000;
+        let mut scanning = self.0.clone();
+        let matching = ScanOptions::default().with_pattern(key_pattern(user)).with_count(BATCH);
+        let keys = scanning.scan_options::<Vec<u8>>(matching).await.map_err(ValkeyError::command(user, "SCAN"))?;
+        let batches = keys.try_chunks(BATCH).map_err(|TryChunksError(_, source)| ValkeyError::command(user, "SCAN")(source));
+        batches.try_for_each(async |held| Cmd::unlink(held).query_async::<()>(&mut self.0.clone()).await.map_err(ValkeyError::command(user, "UNLINK"))).await
+    }
 }
 
 fn unscoped(commands: Vec<(String, i64, Vec<String>, i64, i64, i64, Vec<String>, Value, Vec<Value>, Value)>) -> BTreeSet<String> {
@@ -100,9 +111,13 @@ fn changes(user: &str, passwords: &[&SecretString], held: Option<&[u8]>, unscope
     }
 }
 
-fn scoped(user: &str, unscoped: &BTreeSet<String>) -> Vec<Rule> {
+fn key_pattern(user: &str) -> String {
     let escaped = user.chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter]));
-    let pattern = escaped.chain([':', '*']).collect::<String>();
+    escaped.chain([':', '*']).collect()
+}
+
+fn scoped(user: &str, unscoped: &BTreeSet<String>) -> Vec<Rule> {
+    let pattern = key_pattern(user);
     let scope = [Rule::Pattern(pattern.clone()), Rule::ResetChannels, Rule::Channel(pattern), Rule::RemoveCategory("all".to_owned())];
     let granted = ["read", "write", "hash", "connection", "transaction", "scripting", "pubsub"].map(|category| Rule::AddCategory(category.to_owned()));
     let global =

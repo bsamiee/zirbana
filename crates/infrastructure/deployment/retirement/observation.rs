@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bollard::models::{ContainerInspectResponse, MountType};
 use itertools::Itertools;
 use zirbana::names::{Domain, Name};
-use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
+use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Label, Project};
 use zirbana_placement::postgres::POOLER;
@@ -22,7 +22,7 @@ pub(super) struct Desired {
     pub(super) applications: BTreeSet<ProcessReference>,
     pub(super) containers: BTreeSet<Id<{ Kind::Container }>>,
     pub(super) instances: BTreeSet<Name>,
-    pub(super) hosted: BTreeSet<Name>,
+    pub(super) declared: BTreeSet<Address>,
     pub(super) public_domains: BTreeSet<Domain>,
 }
 
@@ -82,23 +82,24 @@ pub(super) fn observed(
                                 .any(|(key, address, published)| key.ends_with("/tcp") && address.zip(published).is_some_and(|(ip, port)| upstreams.contains(&SocketAddr::new(ip, port.get()))))
                     })
             };
-            let classify = |held, replacement, stage| match (held, replacement) {
+            let classify = |held, replacement, owner: Option<Address>, stage| match (held, replacement) {
                 (true, false) => Err(Reason::Declared),
+                _ if owner.as_ref().is_some_and(|owner| snapshot.protection(owner).is_some()) => Err(Reason::Protected),
                 _ if obsolete && protected.contains(asset.id.as_str()) => Err(Reason::Recovery),
                 _ if routed() => Err(Reason::Ingress),
                 _ if activity.is_none() || replacement || obsolete && replacing.contains(asset.name.as_str()) => Err(Reason::Transition),
                 _ if container.host_config.as_ref().is_none_or(|configuration| configuration.auto_remove == Some(true)) => Err(Reason::AutoRemove),
-                _ => Ok(stage),
+                _ => Ok((stage, owner)),
             };
             let outcome = match (process, original) {
                 _ if labelled(labels, Label::Session).is_some() => Err(Reason::Session),
                 _ if labelled(labels, WorkloadLabel::Ingress).is_some() => match selection {
                     Selection::Obsolete { .. } => Err(Reason::IngressOwner),
-                    Selection::Workloads => classify(false, false, Stage::Workload).map(|stage| (stage, None, None)),
+                    Selection::Workloads => classify(false, false, None, Stage::Workload).map(|(stage, owner)| (stage, None, owner)),
                 },
                 (Some(process), Some(original)) => match ProcessReference::from_hostname(process) {
-                    Ok(process) => classify(obsolete && desired.applications.contains(&process), obsolete && original != asset.name, Stage::Workload)
-                        .map(|stage| (stage, None, Some(Address::from(&process.app)))),
+                    Ok(process) => classify(obsolete && desired.applications.contains(&process), obsolete && original != asset.name, Some(Address::from(&process)), Stage::Workload)
+                        .map(|(stage, owner)| (stage, None, owner.and_then(|owner| owner.parent()))),
                     Err(_) => Err(Reason::Transition),
                 },
                 (None, Some(original)) => match original.parse::<Id<{ Kind::Container }>>() {
@@ -110,8 +111,8 @@ pub(super) fn observed(
                             _ if labelled(labels, WorkloadLabel::ServiceEngine).is_some() => (false, Stage::Service, None),
                             _ => (obsolete && desired.containers.contains(&slot), Stage::Workload, None),
                         };
-                        let owner = instance.map_or_else(|| Address::from(&slot), |name| Segment::Instance(name.clone()).into());
-                        classify(held, obsolete && canonical != asset.name, stage).map(|stage| (stage, instance, Some(owner)))
+                        let owner = instance.map_or_else(|| Address::from(&slot), |name| snapshot.contents.record.address(name));
+                        classify(held, obsolete && canonical != asset.name, Some(owner), stage).map(|(stage, owner)| (stage, instance, owner))
                     }
                     Err(_) => Err(Reason::Transition),
                 },
@@ -135,6 +136,7 @@ pub(super) fn observed(
             step
         })
         .collect::<Vec<_>>();
+    let protected_ids = kept.iter().filter(|held| matches!(held.reason, Reason::Protected)).map(|held| held.asset.id.clone()).collect::<BTreeSet<_>>();
     let departing = remove.iter().map(|step| &step.asset.id).collect::<BTreeSet<_>>();
     let networks = view.networks.iter().filter(|network| project.owns(network.labels.as_ref())).filter_map(|network| {
         let id = network.id.clone()?;
@@ -144,6 +146,7 @@ pub(super) fn observed(
             (Some(_), _, _) => Some(Reason::Session),
             (_, Selection::Obsolete { .. }, _) if protections.contains(&asset.name) => Some(Reason::Declared),
             (_, _, Some(members)) if members.iter().all(|member| departing.contains(member)) => None,
+            (_, _, Some(members)) if members.iter().any(|member| protected_ids.contains(member)) => Some(Reason::Protected),
             (_, _, Some(_)) => Some(Reason::Attached),
             (_, _, None) => Some(Reason::Transition),
         };

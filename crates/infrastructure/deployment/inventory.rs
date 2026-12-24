@@ -56,6 +56,8 @@ pub struct Inventory {
     pub connectivity: BTreeMap<Name, crate::network::Network>,
     pub platforms: BTreeMap<String, Vec<Arch>>,
     pub zones: Vec<Observation<zirbana_dns::zones::Zone>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub holdings: Vec<holdings::Holdings>,
     pub overlay: Option<String>,
     pub peers: Vec<Observation<Peer>>,
     #[serde_as(as = "Option<ErrorReport>")]
@@ -65,12 +67,31 @@ pub struct Inventory {
     quota_diagnostics: Vec<String>,
     #[serde_as(as = "Vec<ErrorReport>")]
     pub failures: Vec<DeploymentError>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub undeclared: Vec<Address>,
+    #[serde_as(as = "BTreeMap<DisplayFromStr, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub renamed: BTreeMap<Address, Address>,
+    #[serde_as(as = "BTreeMap<DisplayFromStr, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub undeclared: BTreeMap<Address, Stays>,
+    #[serde(skip)]
+    instances: BTreeMap<Name, Address>,
     #[serde(skip)]
     pub(crate) standing: BTreeSet<Address>,
     #[serde(skip)]
     outside: BTreeSet<Name>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+pub enum Stays {
+    #[display(" until `destroy` removes it")]
+    Undeclared,
+    #[display(" with its data until `destroy --delete` names it")]
+    Data,
+    #[display(", as {_0} is protected")]
+    Protected(Address),
+    #[display(" at its provider, and the next complete `apply` forgets it")]
+    Read,
 }
 
 #[derive(Debug, Serialize)]
@@ -183,12 +204,14 @@ impl fmt::Display for Inventory {
             observed.and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.id.name()))
         })?;
         self.zones.iter().try_for_each(|zone| writeln!(f, "zone {}", zone.observed))?;
+        self.holdings.iter().try_for_each(|held| write!(f, "{held}"))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
         self.peers.iter().try_for_each(|peer| {
             let connected = peer.observed.connected.map_or("unknown", |value| if value { "connected" } else { "disconnected" });
             writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name.as_deref().unwrap_or_default(), peer.identity.id, peer.observed.addresses.iter().format(", "))
         })?;
-        self.undeclared.iter().try_for_each(|target| writeln!(f, "undeclared: {target} left the definition and stays"))?;
+        self.renamed.iter().try_for_each(|(former, current)| writeln!(f, "rename {former} to {current}, with everything recorded below it"))?;
+        self.undeclared.iter().try_for_each(|(target, stays)| writeln!(f, "undeclared: {target} stays{stays}"))?;
         self.quota_diagnostics.iter().try_for_each(|error| writeln!(f, "quota: {error}"))?;
         self.unscheduled.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
         self.failures.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
@@ -274,7 +297,14 @@ pub(crate) async fn inventory<Machines, Processes>(
         let capacity = machine.capacity.to_string();
         (machine.id.name().clone(), Machine { capacity, requested: Demand::default(), observed, catalog_error, server: None, provision: None, host: None, services: BTreeMap::new() })
     });
-    let mut inventory = Inventory { machines: machines.collect(), missing, networks: named.networks.clone(), overlay: overlay.map(ToString::to_string), ..Inventory::default() };
+    let mut inventory = Inventory {
+        machines: machines.collect(),
+        missing,
+        networks: named.networks.clone(),
+        overlay: overlay.map(ToString::to_string),
+        instances: placement.resources.instances.iter().map(|instance| (instance.name().clone(), instance.address())).collect(),
+        ..Inventory::default()
+    };
     inventory.zones = dns.into_iter().filter_map(|(zone, answer)| inventory.settle(zone, credentialed(answer))?).collect();
     let offers = catalogs.into_iter().filter_map(|(instance, offer)| Some((instance.name().clone(), inventory.settle(instance.address(), credentialed(offer))???)));
     inventory.databases = offers.collect();
@@ -323,7 +353,7 @@ impl Inventory {
     }
 
     pub(crate) fn narrow(&mut self, concerns: impl Fn(&Subject) -> bool) {
-        let instance = |name: &Name| Subject::from(Segment::Instance(name.clone()));
+        let instance = |name: &Name| self.instances.get(name).cloned().unwrap_or_else(|| Segment::Instance(name.clone()).into()).into();
         self.failures.retain(|failure| if let DeploymentError::At { subject, .. } = failure { concerns(subject) } else { true });
         self.missing.retain(|refusal| concerns(&refusal.at.subject));
         self.databases.retain(|name, _| concerns(&instance(name)));
@@ -405,7 +435,7 @@ impl Inventory {
         let missing = self.missing.iter().map(move |refusal| (scoped(&refusal.at.subject), refusal.reason.to_string()));
         let ordered = |name: &Name| self.managed.get(name).is_none_or(|change| change.action != Action::Keep);
         let databases = self.databases.iter().filter(move |(name, offer)| !offer.warnings.is_empty() && ordered(name));
-        let databases = databases.map(|(name, offer)| (Some(Segment::Instance(name.clone()).into()), format!("its offer is uncertain: {}", offer.warnings.iter().format(", "))));
+        let databases = databases.map(|(name, offer)| (self.instances.get(name).cloned(), format!("its offer is uncertain: {}", offer.warnings.iter().format(", "))));
         let buckets = self.buckets.iter().filter(|evidence| !evidence.notes.is_empty() || evidence.bucket.unread().next().is_some() || !evidence.bucket.expiration_days().1.is_empty());
         let buckets = buckets.map(|evidence| (Some(evidence.owner.clone()), "the settings of its bucket are unresolved".to_owned()));
         let machines =
@@ -423,5 +453,6 @@ impl Inventory {
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 pub(crate) mod demand;
+pub mod holdings;
 pub mod rollout;
 pub mod ssh;

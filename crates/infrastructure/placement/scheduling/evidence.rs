@@ -18,7 +18,7 @@ pub struct Evidence {
     pub machines: BTreeMap<Name, Limits>,
     pub running: BTreeMap<Address, BTreeMap<Name, usize>>,
     pub present: BTreeSet<Address>,
-    pub retained: BTreeMap<Name, Name>,
+    pub retained: BTreeMap<Address, Name>,
     pub installed: BTreeMap<Name, Installation>,
     pub compute: BTreeMap<Address, Compute>,
     pub pending_disk: BTreeSet<Name>,
@@ -38,8 +38,8 @@ impl Evidence {
     }
 
     pub(super) fn hosts(&self) -> BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>> {
-        let stored = self.retained.iter().map(|(instance, machine)| (Address::from(Segment::Instance(instance.clone())), (machine, 1)));
-        let running = self.running.iter().filter(|(workload, _)| !matches!(workload.segments(), [Segment::Instance(name)] if self.retained.contains_key(name)));
+        let stored = self.retained.iter().map(|(instance, machine)| (instance.clone(), (machine, 1)));
+        let running = self.running.iter().filter(|(workload, _)| !self.retained.contains_key(*workload));
         let running = running.flat_map(|(workload, hosts)| hosts.iter().map(move |(machine, &copies)| (workload.clone(), (machine, copies))));
         grouped(stored.chain(running).filter(|(_, (_, copies))| *copies > 0).filter_map(|(workload, (machine, copies))| Some((workload, [(Id::try_from(machine.clone()).ok()?, copies)]))))
     }

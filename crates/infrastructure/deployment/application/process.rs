@@ -18,10 +18,11 @@ use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Project};
 
 use super::configuration::Configuration;
+use super::application;
 use super::container::{Mode, ProcessContainer, ProcessSettings};
 use super::image::Runnable;
 use crate::DeploymentError;
-use crate::ownership::{WorkloadLabel, has_same_owner, labelled};
+use crate::ownership::has_same_owner;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -94,13 +95,13 @@ impl Launcher<'_> {
             ProcessContainer::new(target, app, (name, row, settings), (mode, replica, replicas.len()), image, configuration)
         });
         let containers = containers.collect::<Result<Vec<_>, _>>()?;
-        Ok(join_all(containers.into_iter().map(|process| Box::pin(self.launch(process)))).await.into_iter().partition_result())
+        Ok(join_all(containers.into_iter().map(|process| Box::pin(self.launch(app, process)))).await.into_iter().partition_result())
     }
 
-    async fn launch(&self, mut process: ProcessContainer) -> Result<Launch, DeploymentError> {
+    async fn launch(&self, app: &App, mut process: ProcessContainer) -> Result<Launch, DeploymentError> {
         const BOUND: NonZero<usize> = NonZero::new(4).unwrap();
         let docker = self.docker;
-        process.spec.replaces = self.port_holder(&process.spec, process.reference.app.name());
+        process.spec.replaces = self.port_holder(&process.spec, app);
         let (project, name) = (&process.spec.project, process.spec.name.as_str());
         let plan = Plan::new(project, slice::from_ref(&*process.spec), &[], self.observed)?;
         let installs = plan.steps.iter().any(|step| matches!(step.change, Change::Install(_)));
@@ -139,12 +140,12 @@ impl Launcher<'_> {
         Ok(Outcome::Ready { endpoint: endpoint.transpose()? })
     }
 
-    fn port_holder(&self, spec: &ContainerSpec, application: &Name) -> Option<String> {
+    fn port_holder(&self, spec: &ContainerSpec, app: &App) -> Option<String> {
         let fixed = bindings(spec.body.host_config.as_ref().and_then(|host| host.port_bindings.as_ref())).filter_map(|(_, _, port)| port).collect::<BTreeSet<_>>();
         let owner = spec.project.labels();
         self.observed.listed.iter().find_map(|held| {
             let labels = held.labels.as_ref();
-            let same = labelled(labels, WorkloadLabel::Application).and_then(|address| address.split_once('.')).is_some_and(|(app, _)| app == application.as_ref());
+            let same = application(held).is_some_and(|running| app.names().any(|name| *name == running));
             let publishes = held.ports.iter().flatten().filter_map(|port| NonZero::new(port.public_port?)).any(|port| fixed.contains(&port));
             let desired = held.names.iter().flatten().any(|name| self.desired.contains(name.trim_start_matches('/')));
             (same && publishes && !desired && spec.project.runs_currently(held) && has_same_owner(labels, Some(&owner))).then(|| held.id.clone()).flatten()

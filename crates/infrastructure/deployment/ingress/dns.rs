@@ -7,11 +7,12 @@ use std::collections::BTreeSet;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use zirbana::environment::Environment;
 use zirbana::names::Domain;
 use zirbana::provider::DnsZone;
-use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana_accounts::{Observation, Progress};
+use zirbana::reference::{Address, Id, Kind, Origin, Segment};
+use zirbana_accounts::{Observation, Progress, Recorded};
 use zirbana_dns::changes::RecordChange;
 use zirbana_dns::publications::Publication;
 use zirbana_dns::records::{RecordSet, Ttl};
@@ -21,8 +22,9 @@ use zirbana_provisioning::execution::{Outputs, Step};
 
 use crate::accounts::Accounts;
 use crate::release::evidence;
-use crate::state::Snapshot;
+use crate::state::{Snapshot, object};
 use crate::storage::refused;
+use crate::suppliers::obtain;
 use crate::{DeploymentError, ownership};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -180,6 +182,41 @@ fn host_of(address: &Address) -> Result<Domain, DeploymentError> {
 }
 
 // --- [ZONES]
+
+pub(crate) fn adopted(environment: &Environment) -> impl Iterator<Item = (Address, &DnsZone, &Origin)> {
+    let zones = environment.zone.iter().chain(environment.routes.iter().filter_map(|route| route.zone.as_ref()));
+    zones.filter_map(|zone| Some((zone.id().into(), zone, zone.managed()?.0))).filter(|(_, _, origin)| matches!(origin, Origin::Adopt(_)))
+}
+
+pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
+    let address = &step.change.address.clone();
+    let (bound, origin) = recorded(accounts, address, &step.request.work).await?;
+    let created = async |_: &mut Step<'_, Address, DeploymentError>| Err(refused(address, "is found by its domain, and nothing adopts it"));
+    let held = obtain::<Zone>(bound.managed()?, (address, &origin, state.acquired(address, &origin)?), step, created).await?;
+    Ok(object(&held, &origin)?)
+}
+
+pub(crate) async fn release(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
+    let address = &step.change.address.clone();
+    if let Some((bound, held)) = held(accounts, state, address).await? {
+        step.remove::<Zone>(bound.managed()?, &held).await?;
+    }
+    Ok(Outputs::default())
+}
+
+pub(crate) async fn held(accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<Option<(ZoneClient, Recorded)>, DeploymentError> {
+    let work = state.record(address).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
+    let Some((work, held)) = work.zip(state.held(address)?) else { return Ok(None) };
+    let (bound, _) = recorded(accounts, address, work).await?;
+    let is_same = bound.zone().is(bound.managed()?.provider(), &held.identity);
+    is_same.then_some(Some((bound, held))).ok_or_else(|| refused(address, "has a different native identity from the recorded one"))
+}
+
+async fn recorded(accounts: &Accounts, address: &Address, work: &Value) -> Result<(ZoneClient, Origin), DeploymentError> {
+    let zone = serde_path_to_error::deserialize::<_, DnsZone>(work)?;
+    let (origin, _) = zone.managed().ok_or_else(|| refused(address, "is served outside the selected providers"))?;
+    Ok((accounts.zone_client(&zone).await?, origin.clone()))
+}
 
 async fn serving<'environment>(
     address: &Address,

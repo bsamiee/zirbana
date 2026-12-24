@@ -670,7 +670,7 @@ export type OtlpProtocol = "grpc" | "http/protobuf" | "http/json";
 export type Override = {
     /** App receiving the overrides. */
     readonly app: App;
-    /** Existing databases and buckets by the app's resource key. Using them is unavailable. */
+    /** Databases and buckets made elsewhere on the server that serves the app, by the app's resource key. `existing` gives the app a login and changes nothing else. `adopt` takes over the object and the login with its name. */
     readonly resources?: { readonly [key: string]: Origin };
     /** Replacement values keyed by the app's plain setting names. */
     readonly settings?: { readonly [key: string]: SettingValue };

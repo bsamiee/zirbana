@@ -9,7 +9,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
 use zirbana::route::Visibility;
-use zirbana_placement::services::Hosting;
+use zirbana_placement::services::{Hosting, NativeNames};
 use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Record;
@@ -157,7 +157,7 @@ pub(crate) async fn retire_preview(
 
 fn scope(document: &mut Document, production: &Name, template: &Name, preview: Preview) -> Result<Name, DeploymentError> {
     let original = crate::plan::environment(document, template)?;
-    let placement = crate::plan::placement(document, original)?;
+    let placement = crate::plan::placement(document, original, &NativeNames::default())?;
     let feasible = original.scheduling == Scheduling::Machine
         && original.machines.iter().all(|machine| machine.uses_ssh() && !machine.capacity.launches())
         && original.assets().next().is_none()

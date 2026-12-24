@@ -25,6 +25,7 @@ opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:zirbana-te
 [dependencies]
 bollard = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["from"] }
+futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
@@ -41,7 +42,6 @@ zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
-futures = { workspace = true, features = ["alloc"] }
 rstest.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }

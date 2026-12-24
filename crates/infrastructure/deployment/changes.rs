@@ -9,8 +9,10 @@ use zirbana::app::App;
 use zirbana::app::process::{Restart, Start, Supervision, Trigger};
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
+use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
+use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_costs::prices::{Measure, Period, Price};
 use zirbana_placement::catalog::{Routing, interface};
@@ -21,9 +23,14 @@ use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Int
 use zirbana_provisioning::record::Record;
 
 use crate::DeploymentError;
+use crate::ingress::edge::tunnels;
 use crate::state::Snapshot;
 use crate::suppliers::change;
 use crate::worker::exchanges;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const PROTECT: &str = "protect";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,6 +40,7 @@ pub(crate) struct Changes<'run> {
     pub state: &'run Snapshot,
     pub works: &'run BTreeMap<Address, Value>,
     pub refusals: BTreeMap<Address, String>,
+    pub protected: &'run BTreeSet<Address>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -66,19 +74,26 @@ impl Changes<'_> {
     pub(crate) fn part(&mut self, address: Address, whole: &Address, stated: Value) { self.workload(address, [], stated).part_of = Some(whole.clone()); }
 
     fn converge(&mut self, address: Address, (acquisition, settled): (Action, Action), needs: impl IntoIterator<Item = Address>, work: Value) -> &mut Change<Address, Value> {
-        let standing = self.state.record(&address).and_then(|record| record.standing.as_ref()).map(|request| fields(&request.work, &work));
+        let protected = self.is_protected(&address);
+        let revision = if acquisition == Action::Read { Action::Read } else { Action::Update };
+        let standing = self.state.record(&address).and_then(|record| record.standing.as_ref()).map(|request| {
+            let changed = (request.protected != protected).then(|| PROTECT.to_owned());
+            fields(&request.work, &work).into_iter().chain(changed).collect::<BTreeSet<_>>()
+        });
         let (action, reason) = match standing {
-            None => (acquisition, Reason::Missing),
-            Some(changed) if !changed.is_empty() => (Action::Update, Reason::Declared(changed)),
+            None => (acquisition, if matches!(acquisition, Action::Read | Action::Adopt) { Reason::Unrecorded } else { Reason::Missing }),
+            Some(changed) if !changed.is_empty() => (revision, Reason::Declared(changed)),
             Some(_) if self.standing.contains(&address) => (settled, Reason::Standing),
-            Some(_) => (Action::Update, Reason::Drifted(BTreeSet::from([address.to_string()]))),
+            Some(_) => (revision, Reason::Drifted(BTreeSet::from([address.to_string()]))),
         };
         let planned = change(self.state, address.clone(), action, work);
         let reason = if planned.reason == Reason::Unfinished { planned.reason } else { reason };
         let is_recorded = planned.action != Action::Check;
-        let change = Change { dependencies: needs.into_iter().collect(), recorded: is_recorded, basis: planned.basis.filter(|_| is_recorded), reason, ..planned };
+        let change = Change { dependencies: needs.into_iter().collect(), recorded: is_recorded, basis: planned.basis.filter(|_| is_recorded), reason, protected, ..planned };
         self.ordered.entry(address).insert_entry(change).into_mut()
     }
+
+    pub(crate) fn is_protected(&self, address: &Address) -> bool { self.protected.iter().any(|held| held.contains(address)) }
 
     pub(crate) fn withdraw(&mut self, address: Address, needs: impl IntoIterator<Item = Address>) {
         let removal = change(self.state, address.clone(), Action::Remove, Value::Null);
@@ -160,7 +175,7 @@ impl Changes<'_> {
         for container in containers {
             let address = Address::from(&container.id);
             if includes(&address) {
-                self.part(address, &services, stated(container, &["id", "env"])?);
+                self.part(address, &services, stated(container, &["id", "env", "aliases", "protect"])?);
             }
         }
         Ok(())
@@ -175,14 +190,14 @@ impl Changes<'_> {
         for share in instance.shares.iter().filter(|share| includes(&share.owner)) {
             let work = match &share.kind {
                 ShareKind::Database { structure, extensions, settings, limits, queues, streams } => json!({
-                    "name": share.native_name, "extensions": extensions, "settings": settings, "limits": limits, "structure": structure, "replicas": share.replicas,
+                    "name": share.native_name, "origin": share.origin, "extensions": extensions, "settings": settings, "limits": limits, "structure": structure, "replicas": share.replicas,
                     "queues": queues, "streams": streams,
                 }),
-                kind => json!({ "name": share.native_name, "settings": kind }),
+                kind => json!({ "name": share.native_name, "origin": share.origin, "settings": kind }),
             };
             self.part(share.owner.clone(), &address, work);
             for message in share.kind.messages().filter(|message| message.name != share.owner) {
-                self.workload(message.name.clone(), [share.owner.clone()], json!({ "in": share.owner, "delivery": message.delivery }));
+                self.workload(message.name.clone(), [share.owner.clone()], json!({ "name": message.native_name, "in": share.owner, "delivery": message.delivery }));
             }
         }
     }
@@ -196,7 +211,7 @@ impl Changes<'_> {
         let whole = machine(on, Some(Segment::Daemons));
         self.add(whole.clone(), Action::Check, needs);
         daemons.into_iter().try_for_each(|daemon| {
-            self.part((&daemon.id).into(), &whole, stated(daemon, &["id", "env"])?);
+            self.part((&daemon.id).into(), &whole, stated(daemon, &["id", "env", "aliases", "protect"])?);
             Ok(())
         })
     }
@@ -244,6 +259,12 @@ impl Changes<'_> {
 
 // --- [ADDRESSES]
 
+pub(crate) fn protected(document: &Document, environment: Option<&Environment>) -> BTreeSet<Address> {
+    let declared = document.declarations(environment).into_iter().filter(Declaration::is_protected).map(|declaration| declaration.address);
+    let tunnels = environment.map(tunnels).into_iter().flatten().filter(|(_, (_, tunnel))| tunnel.options.protect).map(|(address, _)| address);
+    declared.chain(tunnels).collect()
+}
+
 pub(crate) fn machine(name: &Name, part: Option<Segment>) -> Address { part.into_iter().fold(Segment::Machine(name.clone()).into(), |address: Address, part| address.child(part)) }
 
 pub(crate) fn app(app: &App, part: Segment) -> Address { Address::from(&app.id).child(part) }
@@ -260,7 +281,7 @@ fn joined(parts: impl IntoIterator<Item = Option<Value>>) -> Value {
     if fields.is_empty() { Value::Null } else { Value::Object(fields) }
 }
 
-fn stated(declared: &impl Serialize, omitted: &[&str]) -> Result<Value, serde_json::Error> {
+pub(crate) fn stated(declared: &impl Serialize, omitted: &[&str]) -> Result<Value, serde_json::Error> {
     let mut stated = serde_json::to_value(declared)?;
     if let Value::Object(fields) = &mut stated {
         fields.retain(|name, value| !(omitted.contains(&name.as_str()) || value.is_null()));
@@ -273,7 +294,8 @@ fn stated(declared: &impl Serialize, omitted: &[&str]) -> Result<Value, serde_js
 fn effects(change: &Change<Address, Value>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
     let free = Some(Vec::new());
     match (change.address.segments(), change.action, prices) {
-        (_, Action::Keep | Action::Check, _) => (Interruption::None, DataEffect::None, free),
+        (_, Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, free),
+        _ if matches!(&change.reason, Reason::Declared(fields) if fields.iter().eq([PROTECT])) => (Interruption::None, DataEffect::None, free),
         (_, Action::Create | Action::Adopt, Some(prices)) => (Interruption::None, DataEffect::None, charges(prices)),
         ([Segment::Machine(_)], _, Some(prices)) => (Interruption::Service, DataEffect::Retained, charges(prices)),
         (_, _, Some(prices)) => (Interruption::Connections, DataEffect::Retained, charges(prices)),

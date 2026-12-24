@@ -33,6 +33,7 @@ use zirbana_docker::projects::replacement::Member;
 use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, DockerError, Gateway, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::resources::{Os, resolved};
+use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::decode;
 use zirbana_registry::{PinnedImage, RegistryError};
 
@@ -98,7 +99,7 @@ pub(crate) fn labels<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String
 
 pub(crate) fn row(name: &str, fields: &str, system: Os) -> Result<Container<Supervision<Start, Restart, NonZero<u16>>>, Failure> {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:{name}","image":"busybox:1.37.0"{fields}}}]}}}}"#))?;
-    let resources = resolved(&document, system).map_err(Failure::Resolved)?;
+    let resources = resolved(&document, system, &NativeNames::default()).map_err(Failure::Resolved)?;
     let [container] = <[Container<Supervision<Start, Restart, NonZero<u16>>>; 1]>::try_from(resources.containers).map_err(|containers| Failure::Containers(containers.len()))?;
     Ok(container)
 }

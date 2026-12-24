@@ -110,7 +110,7 @@ fn requests(document: &Document) -> impl Iterator<Item = (&App, Name, &Key)> {
 
 fn binding<'instance>(app: &'instance App, bindings: &Bindings<'instance, ServiceEngine>, database: &Key) -> Result<Option<(&'instance Name, &'instance str)>, DeploymentError> {
     match bindings.get(app, database) {
-        Ok(Some(Binding::Service(bound))) => Ok(Some((bound.instance.name(), &bound.share.native_name))),
+        Ok(Some(Binding::Service(bound))) => Ok(Some((bound.instance.name(), bound.share.object()))),
         Err(PlanError::Unbound { .. }) | Ok(Some(Binding::Process(_)) | None) => Ok(None),
         Err(error) => Err(error.into()),
     }

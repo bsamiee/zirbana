@@ -20,6 +20,14 @@ pub struct SchemaGrant<'schema> {
     pub routines: Option<&'schema [&'schema str]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach<'previous> {
+    Managed,
+    Transferred(&'previous [&'previous str]),
+    Adopted,
+    Access,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn grant_schema(connection: &mut PgConnection, schema: &str, owner: &str, (granted, kept): (&BTreeMap<&str, SchemaGrant<'_>>, &[&str])) -> Result<(), sqlx::Error> {
@@ -28,23 +36,28 @@ pub async fn grant_schema(connection: &mut PgConnection, schema: &str, owner: &s
 }
 
 impl Server<'_> {
-    pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, transferred_from: &[&str]) -> Result<Vec<String>, sqlx::Error> {
+    pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, reach: Reach<'_>) -> Result<Vec<String>, sqlx::Error> {
         let managed = core::iter::once(&roles.owner).chain(&roles.additional).collect::<Vec<_>>();
         sqlx::query_scalar(include_str!("privileges.sql"))
             .bind(&roles.writer)
             .bind(&roles.reader)
             .bind(managed)
             .bind(role_mark(self.owner))
-            .bind(transferred_from)
+            .bind(match reach {
+                Reach::Managed | Reach::Access => Some(&[][..]),
+                Reach::Transferred(previous) => Some(previous),
+                Reach::Adopted => None,
+            })
             .bind(self.reserved_schemas)
+            .bind(reach == Reach::Access)
             .fetch_all(connection)
             .await
     }
 
-    pub(crate) async fn reconcile_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, transferred_from: &[&str]) -> Result<(), sqlx::Error> {
+    pub(crate) async fn reconcile_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, reach: Reach<'_>) -> Result<(), sqlx::Error> {
         let mut applied = Vec::new();
         loop {
-            let pending = self.pending_privileges(connection, roles, transferred_from).await?;
+            let pending = self.pending_privileges(connection, roles, reach).await?;
             if pending.is_empty() {
                 break Ok(());
             }
@@ -54,10 +67,10 @@ impl Server<'_> {
         }
     }
 
-    pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, declared_schema: bool) -> Result<(), sqlx::Error> {
+    pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, (declared_schema, adopts): (bool, bool)) -> Result<(), sqlx::Error> {
         let mut transaction = connection.begin().await?;
         super::assume(&mut transaction, &roles.iter().collect::<Vec<_>>()).await?;
-        self.reconcile_privileges(&mut transaction, roles, &[]).await?;
+        self.reconcile_privileges(&mut transaction, roles, if adopts { Reach::Adopted } else { Reach::Managed }).await?;
         let mark = Mark::read(&mut transaction, database, self.owner).await?;
         let schema = mark.as_ref().and_then(|held| held.schema.clone()).or_else(|| declared_schema.then_some(SchemaState::Pending));
         let updated = Mark { schema, ..mark.clone().unwrap_or_else(|| Mark::new(self.owner)) };
@@ -71,7 +84,7 @@ impl Server<'_> {
         self.endpoints
             .with_session(database, async |connection| {
                 let mut transaction = connection.begin().await?;
-                self.reconcile_privileges(&mut transaction, roles, &[]).await?;
+                self.reconcile_privileges(&mut transaction, roles, Reach::Managed).await?;
                 let mark = Mark::read(&mut transaction, database, self.owner).await?.unwrap_or_else(|| Mark::new(self.owner));
                 Mark { schema: Some(SchemaState::Applied(digest.to_owned())), ..mark }.write(&mut transaction, database).await?;
                 Ok(transaction.commit().await?)

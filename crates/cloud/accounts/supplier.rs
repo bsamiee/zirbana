@@ -100,9 +100,9 @@ impl<T: Resource> dyn Supplier<T> + '_ {
     #[must_use]
     pub fn owns(&self, found: &Observation<T>, owner: Option<Uuid>) -> bool {
         match (&found.owner, owner) {
+            (_, None) => true,
             (Some(mark), Some(owner)) => *mark == Owner::Request(owner),
-            (None, owner) => owner.is_none() || !self.marks(),
-            (Some(_), None) => false,
+            (None, Some(_)) => !self.marks(),
         }
     }
 

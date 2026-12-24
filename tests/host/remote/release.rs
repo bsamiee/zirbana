@@ -23,7 +23,7 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqlx::{ConnectOptions, PgConnection};
+use sqlx::{ConnectOptions, Connection, PgConnection};
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, copy_bidirectional};
@@ -38,6 +38,7 @@ use zirbana::names::Name;
 use zirbana_build::{Artifact, Capture};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel, labelled, project, unit};
+use zirbana_deployment::record::Instance;
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
@@ -47,9 +48,10 @@ use zirbana_registry::{AuthConfig, Client};
 use zirbana_state::Files;
 use zirbana_state::records::Fingerprint;
 
+use crate::database::server::{login, sqlstate};
 use crate::support::endpoint::{docker_host, local_docker};
 use crate::support::registry::started;
-use crate::support::services::{recorded_port, secret};
+use crate::support::services::{credential, recorded_port, secret};
 use crate::support::{home, own, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -216,7 +218,7 @@ impl Trial {
             .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
             .env("HOME", self.path("home"))
             .env("DOCKER_HOST", format!("unix://{}", self.path("absent.sock").display()))
-            .env("ZIRBANA_MACHINE_WEB_KEY", &self.key)
+            .envs(["ZIRBANA_MACHINE_WEB_KEY", "ZIRBANA_MACHINE_EDGE_KEY"].map(|variable| (variable, &self.key)))
             .current_dir(checkout)
             .args(arguments)
             .stdin(Stdio::null())
@@ -269,6 +271,21 @@ impl Trial {
         let instance = record.instances.into_values().exactly_one().map_err(|held| format!("{} services recorded for one database", held.len()))?;
         let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(recorded_port(&instance, port)?.get()).username("postgres");
         Ok(options.password(secret(&instance, Generated::Password)?.expose_secret()).database("web_db").ssl_mode(PgSslMode::Disable).connect().await?)
+    }
+
+    async fn shared(&self) -> Result<Instance, Box<dyn Error>> {
+        let record = self.state().await?.contents.record;
+        Ok(record.instances.into_iter().find(|(name, _)| name.as_ref() == "rows").map(|(_, held)| held).ok_or("no shared server is recorded")?)
+    }
+
+    async fn administered(&self, database: &str) -> Result<PgConnection, Box<dyn Error>> {
+        let server = self.shared().await?;
+        Ok(login(recorded_port(&server, PORT)?, "postgres", secret(&server, Generated::Password)?, database).await?)
+    }
+
+    async fn shared_databases(&self) -> Result<Vec<String>, Box<dyn Error>> {
+        let mut server = self.administered("postgres").await?;
+        Ok(sqlx::query_scalar("SELECT datname::text FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'").fetch_all(&mut server).await?)
     }
 
     async fn insert(&self) -> Result<i64, Box<dyn Error>> {
@@ -744,6 +761,216 @@ async fn a_rollback_returns_the_changed_app_alone_and_another_returns_it_forward
             (Vec::new(), words(&first)),
             "one app returns by its own release"
         );
+        Ok(())
+    }))
+    .await
+}
+
+// --- [RENAMES]
+
+#[rstest]
+#[case::with_its_request("rename-request", json!([]), "main")]
+#[case::with_its_server("rename-server", json!([{ "service": "postgres", "id": "instance:shared", "serves": ["app:web"] }]), "db")]
+#[tokio::test]
+async fn a_rename_keeps_the_database_the_routes_and_the_releases_of_an_app(#[case] case: &str, #[case] instances: Value, #[case] key: &str) -> Result<(), Box<dyn Error>> {
+    let answering = |word: &str| format!("while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n{word}' | nc -l -p 8080; done", word.len());
+    let app = json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ["sh", "-c", answering("first")], "port": 8080 } } });
+    Box::pin(prepared(case, (json!([app]), instances, None), async |trial| {
+        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
+        let stated = |changes: &[(&str, &str)]| -> io::Result<()> {
+            let text = fs_err::read_to_string(&definition)?;
+            fs_err::write(&definition, changes.iter().fold(text, |text, (from, to)| text.replace(from, to)))
+        };
+        let routes = r#""zone":{"cloudflare.zone":{"id":"zone:example.org"}},"ingress":{"machine":"machine:web"},"routes":[{"target":"app:web/process:serve","visibility":"private"}]"#;
+        stated(&[(r#""id":"environment:production""#, &format!(r#""id":"environment:production",{routes}"#))])?;
+        let proxy = format!("zirbana.{}.ingress.proxy", trial.project);
+        let served = async || -> Option<String> {
+            let command = ["wget", "-qO-", "--header", "Host: example.org", "http://127.0.0.1:8081/"].map(str::to_owned);
+            let answer = trial.docker.output(&proxy, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await;
+            answer.ok().map(|body| String::from_utf8_lossy(&body).into_owned())
+        };
+        let run = async |arguments: &[&str]| -> Result<Vec<u8>, Box<dyn Error>> { succeeded(timeout(WITHIN, trial.command(&trial.author, arguments).output()).await??) };
+        let apply = ["apply", "--json", &environment];
+        let running = async || -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+            Ok(trial.workloads().await?.into_iter().filter(|(_, held)| held.state == RUNNING).map(|(unit, held)| (unit, held.id)).collect())
+        };
+        let services = |held: &BTreeMap<String, String>| held.iter().filter(|(unit, _)| !unit.contains(".app.")).map(|(_, id)| id.clone()).collect::<BTreeSet<_>>();
+
+        assert_eq!(read::<Partial>(&run(&apply).await?)?.failures, Vec::<String>::new());
+        let (cluster, first) = (trial.insert().await?, running().await?);
+        let request = if key == "db" { "" } else { r#""aliases":["app:web/database:db"]"# };
+        stated(&[
+            (r#""id":"app:web""#, r#""id":"app:shop","aliases":["app:web"]"#),
+            (r#""db":{"postgres":{}}"#, &format!(r#""{key}":{{"postgres":{{{request}}}}}"#)),
+            (r#""id":"machine:web""#, r#""id":"machine:edge","aliases":["machine:web"]"#),
+            (r#""id":"instance:shared""#, r#""id":"instance:main","aliases":["instance:shared"]"#),
+            (r#""serves":["app:web"]"#, r#""serves":["app:shop"]"#),
+            (r#""target":"app:web"#, r#""target":"app:shop"#),
+            (r#""workload":"app:web"#, r#""workload":"app:shop"#),
+            (r#""on":"machine:web""#, r#""on":"machine:edge""#),
+            (r#""machine":"machine:web""#, r#""machine":"machine:edge""#),
+            ("first", "other"),
+        ])?;
+        let plan = String::from_utf8(run(&["plan", &environment]).await?)?;
+        assert!(["rename app:web to app:shop", "rename machine:web to machine:edge"].into_iter().all(|line| plan.contains(line)), "{plan}");
+        assert_eq!(read::<Partial>(&run(&apply).await?)?.failures, Vec::<String>::new());
+        let (second, state) = (running().await?, trial.state().await?);
+        assert_eq!((services(&second), served().await.as_deref()), (services(&first), Some("other")), "the server and the proxy run on, and the route leads to the renamed app");
+        assert_eq!(trial.pooled_rows().await?, [(cluster, trial.project.name.clone())]);
+        assert!(second.keys().all(|unit| !unit.contains(".app.web.")), "{second:?}");
+        let left = state.records.keys().filter(|address| ["app:web", "machine:web", "instance:shared"].iter().any(|former| address.to_string().starts_with(former)));
+        assert_eq!(left.collect::<Vec<_>>(), Vec::<&zirbana::reference::Address>::new());
+
+        let again = String::from_utf8(run(&["plan", &environment]).await?)?;
+        assert!(again.contains("nothing to change") && !again.contains("rename "), "{again}");
+        assert_eq!((read::<Partial>(&run(&apply).await?)?.failures, running().await?), (Vec::new(), second.clone()), "a second apply changes nothing");
+        let aliases = [r#","aliases":["app:web"]"#, r#","aliases":["machine:web"]"#, r#","aliases":["instance:shared"]"#, r#""aliases":["app:web/database:db"]"#];
+        stated(&aliases.map(|text| (text, "")))?;
+        assert_eq!((read::<Partial>(&run(&apply).await?)?.failures, running().await?), (Vec::new(), second), "nothing changes once the aliases are gone");
+
+        let returned = run(&["rollback", "--apply", "--json", &environment]).await;
+        let word = match returned {
+            Ok(report) => {
+                assert_eq!(read::<Partial>(&report)?.failures, Vec::<String>::new(), "a rollback finishes or is refused");
+                "first"
+            }
+            Err(refused) if refused.to_string().contains("app:shop/database:db was renamed or removed after that release") => "other",
+            Err(refused) => return Err(refused),
+        };
+        let expected = if key == "db" { "first" } else { "other" };
+        assert_eq!(
+            (word, served().await.as_deref(), services(&running().await?)),
+            (expected, Some(expected), services(&first)),
+            "a release from before the rename returns with its database, or not at all"
+        );
+        Ok(())
+    }))
+    .await
+}
+
+// --- [DISPOSAL]
+
+#[rstest]
+#[case::on_servers_of_its_own("dispose-alone", json!([]), false)]
+#[case::on_shared_servers(
+    "dispose-shared",
+    json!([
+        { "service": "postgres", "id": "instance:rows", "serves": ["app:web", "app:blog"] },
+        { "service": "bucket", "id": "instance:files", "serves": ["app:web", "app:blog"] },
+        { "service": "kv", "id": "instance:keys", "serves": ["app:web", "app:blog"] }
+    ]),
+    true
+)]
+#[tokio::test]
+async fn data_outlasts_its_app_until_a_removal_names_it_and_protection_is_gone(#[case] case: &str, #[case] instances: Value, #[case] is_shared: bool) -> Result<(), Box<dyn Error>> {
+    let resources = json!({ "db": { "postgres": { "protect": true } }, "files": { "bucket": {} }, "keys": { "kv": {} } });
+    let app = |name: &str, held: Value| json!({ "id": format!("app:{name}"), "source": source(), "resources": held, "processes": { "serve": { "entry": ENTRY } } });
+    let blog = app("blog", if is_shared { json!({ "db": { "postgres": {} }, "files": { "bucket": {} }, "keys": { "kv": {} } }) } else { json!({}) });
+    let web = app("web", resources);
+    Box::pin(prepared(case, (json!([web.clone(), blog]), instances, None), async |trial| {
+        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
+        let declared = fs_err::read_to_string(&definition)?;
+        let (stated, placed) = (format!("{web},"), r#""place":[{"on":"machine:web","replicas":2,"workload":"app:web/process:serve"}]"#);
+        let gone = declared.replace(&stated, "").replace(r#""app:web","#, "").replace(placed, r#""place":[]"#);
+        assert!(!gone.contains("app:web"), "{gone}");
+        let run = async |arguments: &[&str]| -> Result<String, Box<dyn Error>> { Ok(String::from_utf8(succeeded(timeout(WITHIN, trial.command(&trial.author, arguments).output()).await??)?)?) };
+        let apply = async |text: &str| -> Result<(), Box<dyn Error>> {
+            fs_err::write(&definition, text)?;
+            assert_eq!(read::<Partial>(run(&["apply", "--json", &environment]).await?.as_bytes())?.failures, Vec::<String>::new());
+            Ok(())
+        };
+        let servers = async || -> Result<BTreeSet<String>, Box<dyn Error>> {
+            Ok(trial.workloads().await?.into_iter().filter(|(name, held)| held.state == RUNNING && !name.contains(".app.")).map(|(name, _)| name).collect())
+        };
+        let volumes = async || -> Result<BTreeSet<String>, Box<dyn Error>> {
+            Ok(trial.docker.observe_project(&trial.project, NonZero::<usize>::MIN).await.map_err(|failed| format!("{failed:?}"))?.volumes.into_iter().map(|volume| volume.name).collect())
+        };
+        let requests = ["app:web/bucket:files", "app:web/database:db", "app:web/kv:keys"];
+        let recorded = async || -> Result<BTreeSet<String>, Box<dyn Error>> {
+            Ok(trial.state().await?.records.iter().filter(|(_, record)| !record.is_vacant()).map(|(address, _)| address.to_string()).filter(|address| address.starts_with("app:web/")).collect())
+        };
+        let destroy = async |data: &[&str]| run(&[&["destroy", &environment, "--apply"][..], &data.iter().flat_map(|name| ["--delete", *name]).collect::<Vec<_>>()].concat()).await;
+
+        apply(&declared).await?;
+        let (first, held) = (servers().await?, volumes().await?);
+        apply(&gone).await?;
+        let plan = run(&["plan", &environment]).await?;
+        assert!(plan.contains("app:web/database:db stays, as app:web/database:db is protected"), "{plan}");
+        assert!(plan.contains("app:web/bucket:files stays with its data until `destroy --delete` names it"), "{plan}");
+        let kept = servers().await?;
+        assert!(kept.iter().any(|name| name.ends_with(if is_shared { ".rows" } else { "-app-web-db" })), "the server of the protected database runs on: {kept:?}");
+        assert_eq!((volumes().await?, recorded().await?), (held.clone(), requests.map(str::to_owned).into()));
+        let refused = destroy(&["app:web/database:db"]).await.err().map_or_default(|error| error.to_string());
+        assert!(refused.contains("only retained data can be selected"), "{refused}");
+        assert!(destroy(&[]).await?.contains("app:web/database:db is protected"), "a removal names what protection keeps");
+
+        apply(&declared.replace(r#""protect":true"#, r#""protect":false"#)).await?;
+        assert_eq!(servers().await?, first, "the app finds its servers and their data again");
+        apply(&gone).await?;
+        assert_eq!(volumes().await?, held);
+        let removed = destroy(&requests).await?;
+        assert!(requests.iter().all(|address| removed.contains(&format!("removed {address}"))), "{removed}");
+        assert_eq!((recorded().await?, volumes().await?.len()), (BTreeSet::new(), if is_shared { held.len() } else { 0 }));
+        if is_shared {
+            let mut rows = trial.shared_databases().await?;
+            rows.sort_unstable();
+            assert_eq!(rows, ["blog_db"], "the neighbor keeps its database");
+        }
+        apply(&gone).await
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn an_app_reads_then_adopts_a_database_made_elsewhere() -> Result<(), Box<dyn Error>> {
+    let app = |name: &str| json!({ "id": format!("app:{name}"), "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } });
+    let instances = json!([{ "service": "postgres", "id": "instance:rows", "serves": ["app:web", "app:blog"] }]);
+    Box::pin(prepared("adopt-database", (json!([app("web"), app("blog")]), instances, None), async |trial| {
+        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
+        let declared = fs_err::read_to_string(&definition)?;
+        let overridden = |origin: &str| declared.replace(r#""place":["#, &format!(r#""overrides":[{{"app":"app:web","resources":{{"db":{{"{origin}":"ledger"}}}}}}],"place":["#));
+        let apply = async |text: &str, apps: &[&str]| -> Result<(), Box<dyn Error>> {
+            fs_err::write(&definition, text)?;
+            succeeded(timeout(WITHIN, trial.command(&trial.author, &[&["apply", "--json", &environment][..], apps].concat()).output()).await??).map(drop)
+        };
+        let owners = async || -> Result<(String, bool, Vec<String>), Box<dyn Error>> {
+            let mut ledger = trial.administered("ledger").await?;
+            let database = "SELECT pg_get_userbyid(datdba)::text, shobj_description(oid, 'pg_database') IS NOT NULL FROM pg_database WHERE datname = 'ledger'";
+            let (owner, is_marked) = sqlx::query_as(database).fetch_one(&mut ledger).await?;
+            Ok((owner, is_marked, sqlx::query_scalar("SELECT tableowner::text FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename").fetch_all(&mut ledger).await?))
+        };
+        let reached = async |role: &str| -> Result<PgConnection, Box<dyn Error>> {
+            let server = trial.shared().await?;
+            Ok(login(recorded_port(&server, PORT)?, role, credential(&server, role, Generated::Password)?, "ledger").await?)
+        };
+
+        apply(&declared, &["app:blog"]).await?;
+        sqlx::raw_sql("CREATE ROLE ledger LOGIN PASSWORD 'before'").execute(&mut trial.administered("postgres").await?).await?;
+        sqlx::raw_sql("CREATE DATABASE ledger OWNER ledger").execute(&mut trial.administered("postgres").await?).await?;
+        let made = "CREATE TABLE entry (n int); INSERT INTO entry VALUES (1); CREATE TYPE unit AS ENUM ('one'); CREATE TABLE kept (n int); ALTER TABLE kept OWNER TO ledger";
+        sqlx::raw_sql(made).execute(&mut trial.administered("ledger").await?).await?;
+
+        apply(&overridden("existing"), &[]).await?;
+        let mut reader = reached("web_db").await?;
+        sqlx::query("INSERT INTO entry VALUES (2)").execute(&mut reader).await?;
+        assert_eq!(sqlstate(sqlx::query("CREATE TABLE mine (n int)").execute(&mut reader).await)?.as_deref(), Some("42501"), "`existing` gives the app the rows and nothing to define");
+        reader.close().await?;
+        assert_eq!(owners().await?, ("ledger".to_owned(), false, vec!["postgres".to_owned(), "ledger".to_owned()]), "`existing` leaves the database to its owner");
+
+        apply(&overridden("adopt"), &[]).await?;
+        let mut writer = reached("ledger").await?;
+        let rows = sqlx::query_scalar::<_, i32>("SELECT n FROM entry ORDER BY n").fetch_all(&mut writer).await?;
+        sqlx::query("ALTER TABLE entry ADD COLUMN at timestamptz").execute(&mut writer).await?;
+        writer.close().await?;
+        assert_eq!((rows, owners().await?), (vec![1, 2], ("ledger".to_owned(), true, vec!["ledger".to_owned(); 2])), "`adopt` takes over the database with its rows");
+        assert!(login(recorded_port(&trial.shared().await?, PORT)?, "ledger", &"before".to_owned().into(), "ledger").await.is_err(), "the login has the password the environment records");
+        let logins = "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'web_db'";
+        assert_eq!(sqlx::query_scalar::<_, bool>(logins).fetch_optional(&mut trial.administered("postgres").await?).await?, Some(false), "the earlier login of the app is closed");
+
+        apply(&declared, &[]).await?;
+        let mut databases = trial.shared_databases().await?;
+        databases.sort_unstable();
+        assert_eq!(databases, ["blog_db", "ledger"], "the app keeps the adopted database once `adopt` is gone");
         Ok(())
     }))
     .await

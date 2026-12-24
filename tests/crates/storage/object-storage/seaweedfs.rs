@@ -37,7 +37,7 @@ use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_object_storage::AccessKey;
 use zirbana_object_storage::buckets::access::Access;
 use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec};
-use zirbana_object_storage::seaweedfs::{Identity, Server, Tenant, TenantChange, TenantOutcome};
+use zirbana_object_storage::seaweedfs::{Grant, Identity, Server, Tenant, TenantChange, TenantOutcome};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -256,8 +256,8 @@ impl Peer {
     async fn plan(&self, days: u32) -> Result<Vec<TenantChange>, Box<dyn Error>> {
         let spec = BucketSpec { append_only: true, expiration_days: NonZero::new(days), ..BucketSpec::default() };
         let user = Some(keys([(CURRENT, StatusType::Active)], Some(access_policy(BUCKET, true))));
-        let observed = self.server.observe([BUCKET], NonZero::<usize>::MIN).await.remove(BUCKET).ok_or("the bucket was not observed")?;
-        observed.and_then(|tenant| Tenant { user, ..tenant }.plan(BUCKET, Some((CURRENT, spec)))).map_err(|errors| format!("{errors:?}").into())
+        let observed = self.server.observe([BUCKET.into()], NonZero::<usize>::MIN).await.remove(&BUCKET.into()).ok_or("the bucket was not observed")?;
+        observed.and_then(|tenant| Tenant { user, ..tenant }.plan(BUCKET.into(), Some(Grant { key: CURRENT, spec, .. }))).map_err(|errors| format!("{errors:?}").into())
     }
 
     async fn apply<'change>(&self, changes: &'change [TenantChange]) -> Result<TenantOutcome<'change>, Box<dyn Error>> {
@@ -351,13 +351,13 @@ impl Peer {
         change(BucketChange::PutObjectLock { retention_days: Some(36_500) }),
         change(BucketChange::RetainVersions { days: 36_500 }),
         key_status(CURRENT, StatusType::Active),
-        TenantChange::ConfirmAccess { user: BUCKET.to_owned() },
+        TenantChange::ConfirmAccess { user: BUCKET.to_owned(), bucket: BUCKET.to_owned() },
         key_status(OLD, StatusType::Inactive)
     ]
 )]
 #[case::already_active_replacement(
     Some(keys([(CURRENT, StatusType::Active), (OLD, StatusType::Active)], Some(access_policy(BUCKET, false)))),
-    true, false, vec![TenantChange::ConfirmAccess { user: BUCKET.to_owned() }, key_status(OLD, StatusType::Inactive)]
+    true, false, vec![TenantChange::ConfirmAccess { user: BUCKET.to_owned(), bucket: BUCKET.to_owned() }, key_status(OLD, StatusType::Inactive)]
 )]
 fn replacement_access_is_established_before_old_keys_are_retired(
     #[case] user: Option<Identity>,
@@ -366,7 +366,7 @@ fn replacement_access_is_established_before_old_keys_are_retired(
     #[case] expected: Vec<TenantChange>,
 ) -> Result<(), NEVec<ProviderError>> {
     let observed = Tenant { bucket: bucket.then(|| Bucket { .. }), user };
-    assert_eq!(observed.plan(BUCKET, Some((CURRENT, BucketSpec { append_only: lock, ..BucketSpec::default() })))?, expected, "{observed:?}");
+    assert_eq!(observed.plan(BUCKET.into(), Some(Grant { key: CURRENT, spec: BucketSpec { append_only: lock, ..BucketSpec::default() }, .. }))?, expected, "{observed:?}");
     Ok(())
 }
 
@@ -390,7 +390,7 @@ fn locked_buckets_keep_every_version_while_their_objects_live(
     let user = keys([(CURRENT, StatusType::Active)], Some(access_policy(BUCKET, append_only)));
     let observed = Tenant { bucket: Some(Bucket { object_lock: Ok(object_lock), .. }), user: Some(user) };
     let spec = BucketSpec { append_only, expiration_days: days.and_then(NonZero::new), ..BucketSpec::default() };
-    let changes = observed.plan(BUCKET, Some((CURRENT, spec)))?;
+    let changes = observed.plan(BUCKET.into(), Some(Grant { key: CURRENT, spec, .. }))?;
     let expected = versioned
         .then_some(BucketChange::PutVersioning(BucketVersioningStatus::Enabled))
         .into_iter()
@@ -447,7 +447,7 @@ async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt()
     let secret = SecretString::from("sample+/=&");
     let steps = [
         TenantChange::CreateAccessKey { user: BUCKET.to_owned() },
-        TenantChange::ConfirmAccess { user: BUCKET.to_owned() },
+        TenantChange::ConfirmAccess { user: BUCKET.to_owned(), bucket: BUCKET.to_owned() },
         key_status(OLD, StatusType::Inactive),
         TenantChange::CreateBucket { bucket: "shop-files".to_owned() },
     ];
@@ -502,7 +502,7 @@ fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configurati
         change(BucketChange::PutLifecycle(Some(GetBucketLifecycleConfigurationOutput::builder().rules(native_rule.clone()).transition_default_minimum_object_size(minimum.clone()).build()))),
     ];
     let observed = Tenant { bucket: Some(bucket), user: Some(user) };
-    assert_matches!(observed.plan(BUCKET, None), Ok(got) if got == expected, "{expected:?}");
+    assert_matches!(observed.plan(BUCKET.into(), None), Ok(got) if got == expected, "{expected:?}");
     let retired = Tenant {
         user: Some(keys([(CURRENT, StatusType::Inactive), (OLD, StatusType::Inactive), (INACTIVE, StatusType::Inactive)], None)),
         bucket: Some(Bucket {
@@ -511,7 +511,7 @@ fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configurati
             ..
         }),
     };
-    assert_matches!(retired.plan(BUCKET, None), Ok(steps) if steps.is_empty());
+    assert_matches!(retired.plan(BUCKET.into(), None), Ok(steps) if steps.is_empty());
     Ok(())
 }
 
@@ -528,12 +528,12 @@ fn unowned_anonymous_access_and_unrepresentable_expiry_are_reported_together() {
     let observed = Tenant { bucket: Some(Bucket { access: Ok(Access::Policy(Some(policy))), .. }), user: None };
     let request = BucketSpec { expiration_days: Some(days), ..BucketSpec::default() };
     assert_matches!(
-        observed.plan(BUCKET, Some((CURRENT, request))),
+        observed.plan(BUCKET.into(), Some(Grant { key: CURRENT, spec: request, .. })),
         Err(errors) if matches!(errors.split_first(), (ProviderError::Refused { resource, refusal: Refusal::State(_), .. }, [ProviderError::Sdk { .. }]) if resource == BUCKET)
     );
     let malformed = Tenant { bucket: Some(Bucket { access: Ok(Access::Policy(Some(json!({ "Version": "2012-10-17" })))), .. }), user: None };
     assert_matches!(
-        malformed.plan(BUCKET, Some((CURRENT, BucketSpec::default()))),
+        malformed.plan(BUCKET.into(), Some(Grant { key: CURRENT, spec: BucketSpec::default(), .. })),
         Err(errors) if matches!(errors.split_first(), (ProviderError::Refused { resource, refusal: Refusal::State(_), .. }, []) if resource == BUCKET)
     );
 }

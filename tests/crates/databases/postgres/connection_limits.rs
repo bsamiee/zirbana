@@ -5,7 +5,7 @@ use std::io;
 
 use proptest::prelude::{prop_assert_eq, proptest};
 use rstest::rstest;
-use zirbana_postgres::databases::{Database, DatabaseRefusal, SchemaState};
+use zirbana_postgres::databases::{Claim, Database, DatabaseRefusal, SchemaState};
 use zirbana_postgres::pgbouncer::{PoolerLimits, UserLimits};
 use zirbana_postgres::roles::{LoginSpec, Role, RoleState};
 use zirbana_postgres::schema::Declaration;
@@ -65,7 +65,7 @@ fn temporary_disk_limits_follow_the_connection_budget(
         let held = Database {
             owner: database.name.to_owned(),
             schema: SchemaState::Unmanaged,
-            is_marked: true,
+            claim: Claim::Own,
             privileges_current: true,
             temp_file_limits: vec![previous.map(|(_, limit)| limit)],
             ..Database::default()

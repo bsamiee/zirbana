@@ -34,6 +34,7 @@ use zirbana_placement::PlanError;
 use zirbana_placement::placement::placed;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::scheduling::{Evidence, Limits};
+use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::decode;
 use zirbana_provisioning::graph::{Graph, Reason};
 use zirbana_registry::credentials::HostCredential;
@@ -162,7 +163,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         {"id":"daemon:exporter","command":["/bin/true"],"after":["daemon:relay"]}
     ]}}"#,
     )?;
-    let resources = resolved(&document, Os::Linux).map_err(Failure::Refused)?;
+    let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(Failure::Refused)?;
     let change = |name: &str, scope, action| {
         zirbana_service_manager::plan::Plan::from(zirbana_service_manager::plan::Change { service: ServiceId::new(name.to_owned(), scope), action, upload: None, readiness: None })
     };
@@ -299,7 +300,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
         {"id":"app:jobs","source":{"python":{"path":"./jobs"}},"resources":{"db":{"postgres":{}},"messages":{"receive":{"queue":{"name":"inbox"}}}}}
     ]}"#,
     )?;
-    let resources = resolved(&document, SYSTEM).map_err(Failure::Refused)?;
+    let resources = resolved(&document, SYSTEM, &NativeNames::default()).map_err(Failure::Refused)?;
     let nothing = || Graph::new([], []).map_err(|_| Failure::Missing("an empty graph"));
     let plan = Plan::local(&document, &resources, nothing()?, None)?;
     let rows = serde_json::to_value(&plan)?;
@@ -321,11 +322,11 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     let forwarding = rows.pointer("/instances/main-app-web-db").ok_or(Failure::Missing("the sender's database"))?;
     assert_fields(
         home,
-        &[("/shares/0/owner", json!("app:jobs/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","stored":{"retention":"168h","partition":null,"size":null,"senders":{}}}]))],
+        &[("/shares/0/owner", json!("app:jobs/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","native":"inbox","stored":{"retention":"168h","partition":null,"size":null,"senders":{}}}]))],
     );
     assert_fields(
         forwarding,
-        &[("/shares/0/owner", json!("app:web/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","forwarded":"app:jobs"}])), ("/roles/web_db/mover", json!(["web_db_mover"]))],
+        &[("/shares/0/owner", json!("app:web/database:db")), ("/shares/0/queues", json!([{"name":"queue:inbox","native":"inbox","forwarded":"app:jobs"}])), ("/roles/web_db/mover", json!(["web_db_mover"]))],
     );
     let text = plan.to_string();
     assert!(text.contains("Up selects [jobs, web]") && text.contains("are planned once it does") && text.contains("main-app-web-db:5432"));
@@ -394,7 +395,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         "8".repeat(64),
     ))?;
     let environment = document.environment(&literal!(Name, "production")).ok_or(Failure::Missing("production"))?;
-    let candidates = placed(&document, environment).map_err(Failure::Refused)?;
+    let candidates = placed(&document, environment, &NativeNames::default()).map_err(Failure::Refused)?;
     let (web, box_host) = (literal!(Name, "web"), literal!(Name, "box"));
     let available = Limits { available: true, disk_bytes: Some(128 << 30), ..Limits::default() };
     let evidence = Evidence {

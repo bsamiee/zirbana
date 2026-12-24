@@ -16,7 +16,7 @@ use zirbana::route::{Hostname, Route, Target};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::{AddressedRoute, placed};
 use zirbana_placement::resources::Run;
-use zirbana_placement::services::Hosting;
+use zirbana_placement::services::{Hosting, NativeNames};
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
 
@@ -128,7 +128,7 @@ fn route_conflicts_follow_the_hostname_and_path_in_each_environment(
     let environments = iter::chain([environment("production", &format!("{ZONE}{}{SEARCH}{production}", machines(&["web"])))], stage).collect::<Vec<_>>();
     let definition = backend(&apps, &environments)?;
     match by {
-        [_, ..] => definition.environments.iter().for_each(|environment| assert_refused(placed(&definition, environment), by, &environment.id.to_string())),
+        [_, ..] => definition.environments.iter().for_each(|environment| assert_refused(placed(&definition, environment, &NativeNames::default()), by, &environment.id.to_string())),
         [] => {
             let placements = definition.environments.iter().map(|environment| solved(&definition, environment, observed(environment))).collect::<Result<Vec<_>, _>>()?;
             let mut routed = definition

@@ -73,6 +73,8 @@ pub enum Reason {
     AutoRemove,
     #[display("an endpoint still uses it")]
     Attached,
+    #[display("protected until an apply sets `protect` to `false`")]
+    Protected,
 }
 
 impl Kept {

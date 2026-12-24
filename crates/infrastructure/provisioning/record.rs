@@ -67,6 +67,8 @@ impl<Address> Record<Address> {
         self.standing = latest.map(|request| Request { outcome: Some(Ok(outputs)), ended: Some(Timestamp::now()), ..request }).or_else(|| self.standing.take());
     }
 
+    pub fn protect(&mut self, protected: bool) { self.standing.iter_mut().chain(&mut self.latest).for_each(|request| request.protected = protected); }
+
     pub fn reject(&mut self, reason: String) {
         if let Some(open) = self.latest.as_mut().filter(|request| request.outcome.is_none()) {
             (open.outcome, open.ended) = (Some(Err(reason)), Some(Timestamp::now()));

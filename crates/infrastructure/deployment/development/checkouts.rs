@@ -75,9 +75,9 @@ impl Checkout {
     }
 }
 
-pub(crate) async fn claimed(host: &Host, project: &Project) -> Result<(Lock, Claim), DeploymentError> {
+pub(crate) async fn claimed(host: &Host, project: &Project, store: ClaimStore) -> Result<(Lock, Claim), DeploymentError> {
     let holding = host.lock(project).await?;
-    let claim = ClaimStore::checkout(&host.home, &project.name).open(&literal!(Name, LOCAL), Scope::everything(), &host.claimant("run the local environment")).await?;
+    let claim = store.open(&literal!(Name, LOCAL), Scope::everything(), &host.claimant("run the local environment")).await?;
     if claim.state().contents.checkout.is_none() {
         let checkout = Checkout { folder: host.root.clone().into_os_string(), docker: None };
         let registering = claim.update(|state| {
@@ -90,7 +90,7 @@ pub(crate) async fn claimed(host: &Host, project: &Project) -> Result<(Lock, Cla
 }
 
 pub(crate) async fn register(host: &Host, project: &Project) -> Result<(), DeploymentError> {
-    let (_holding, claim) = claimed(host, project).await?;
+    let (_holding, claim) = claimed(host, project, ClaimStore::checkout(&host.home, &project.name)).await?;
     released(claim, Ok(())).await
 }
 

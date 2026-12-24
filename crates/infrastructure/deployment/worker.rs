@@ -12,7 +12,6 @@ use sqlx::postgres::PgConnectOptions;
 use zirbana::app::process::{Attempts, Restart, Start, Supervision};
 use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY, Scope};
 use zirbana::errors::grouped;
-use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Docker, Project};
@@ -22,7 +21,7 @@ use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{EngineRole, PORT, engine_role};
-use zirbana_placement::services::{DeliveryMode, Instance, Share, ShareKind, resource_name};
+use zirbana_placement::services::{DeliveryMode, Instance, Share, ShareKind};
 use zirbana_postgres::Endpoints;
 
 use crate::DeploymentError;
@@ -86,13 +85,7 @@ fn expose<S: Serializer>(value: &SecretString, serializer: S) -> Result<S::Ok, S
 
 // --- [OBSERVATION]
 
-fn messages(kind: &ShareKind) -> impl Iterator<Item = (String, &DeliveryMode)> {
-    let sets = match kind {
-        ShareKind::Database { queues, streams, .. } => Some([(ServiceKind::Queue, queues), (ServiceKind::Stream, streams)]),
-        ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_) => None,
-    };
-    sets.into_iter().flatten().flat_map(|(service, items)| items.iter().map(move |item| (resource_name(&item.name, service), &item.delivery)))
-}
+fn messages(kind: &ShareKind) -> impl Iterator<Item = (String, &DeliveryMode)> { kind.messages().map(|message| (message.native_name.clone(), &message.delivery)) }
 
 fn databases<'definition>(instances: impl IntoIterator<Item = &'definition Instance>) -> impl Iterator<Item = (Database, &'definition Share)> {
     instances.into_iter().flat_map(|instance| {

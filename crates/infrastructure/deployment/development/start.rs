@@ -21,7 +21,7 @@ use zirbana_jobs::postgres::RelayGroup;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::dependencies::Relation;
-use zirbana_placement::services::{Share, ShareKind};
+use zirbana_placement::services::{Instance, Share, ShareKind};
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
 use zirbana_state::records::Fingerprint;
 
@@ -117,7 +117,7 @@ impl<'run> Starting<'run> {
             [Segment::Machine(_), Segment::Daemons] => step.bounded(self.supervise()).await?,
             [Segment::Machine(_), Segment::Release] => step.bounded(Box::pin(self.clean())).await?,
             [Segment::Machine(_), Segment::Daemon(_)] => step.bounded(self.relay()).await?,
-            [Segment::Instance(name)] => step.bounded(Box::pin(self.contents(name, step))).await?,
+            [Segment::Instance(_)] => step.bounded(Box::pin(self.contents(address, step))).await?,
             [Segment::App(name), Segment::Artifacts] => step.bounded(Box::pin(self.acquire(name))).await?,
             [Segment::App(app), Segment::Process(name)] => {
                 let state = self.app(app)?;
@@ -136,7 +136,7 @@ impl<'run> Starting<'run> {
     pub(super) fn ended(self, Execution { completed, failed, withheld }: Execution<Address, DeploymentError>, ended: Option<DeploymentError>) -> Session {
         let Self { environment, claim, project, lease, apps, files, moved, relays, .. } = self;
         let record = claim.state().contents.record.clone();
-        let is_running = |name: &Name| completed.contains_key(&Address::from(Segment::Instance(name.clone())).child(Segment::Runtime));
+        let is_running = |name: &Name| completed.contains_key(&record.address(name).child(Segment::Runtime));
         let ports = record.instances.iter().filter(|(name, _)| is_running(name)).map(|(name, held)| (name.clone(), held.ports.clone())).collect();
         let released = completed.keys().filter_map(|address| ProcessReference::try_from(address).ok()).filter_map(|reference| {
             let AppState { app, image, .. } = apps.get(reference.app.name())?;
@@ -198,7 +198,7 @@ impl<'run> Starting<'run> {
 
     async fn supervise(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { host, resources, project, bound, .. } = self.environment;
-        supervise((Machine::Local, &host.home), &host.root, (project, None), (&resources.daemons, &|_| true), *bound).await
+        supervise((Machine::Local, &host.home), &host.root, (project, None), (&resources.daemons, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into())), *bound).await
     }
 
     // --- [SERVICES]
@@ -214,8 +214,9 @@ impl<'run> Starting<'run> {
                 None => observed.clone(),
                 Some(_) => docker.observe_project(project, *bound).await?,
             };
-            let (record, replaced, operations) = self.environment.operations(&services, (docker, daemon), observed, self.claim.state().contents.record.clone(), taken).await?;
-            let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&Segment::Instance((*name).clone()).into())));
+            let (record, replaced, operations) =
+                self.environment.operations(&services, (docker, daemon), self.environment.disposable(observed, &self.claim.state()), self.claim.state().contents.record.clone(), taken).await?;
+            let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&services.address(name))));
             let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
             let drawing = |state: &mut crate::state::Snapshot| {
                 state.contents.record.instances.extend(drawn);
@@ -229,8 +230,9 @@ impl<'run> Starting<'run> {
         start((docker, project), *bound, services.reserved_ports(), prepare, self.claim, step).await
     }
 
-    async fn contents(&self, instance: &Name, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
+    async fn contents(&self, address: &Address, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
         let LocalEnvironment { document, resources, .. } = self.environment;
+        let instance = resources.instances.iter().find(|held| held.address() == *address).map(Instance::name).ok_or_else(|| missing(address))?;
         let services = self.environment.resolved(&self.inputs).0.contents(instance, |_| true);
         let _writing = OptionFuture::from(services.shares_a_proxy().then(|| self.proxies.lock())).await;
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
@@ -244,7 +246,7 @@ impl<'run> Starting<'run> {
         let state = self.claim.state();
         let stored = state.contents.record.stored(instance)?.instance;
         let database = match share.kind {
-            ShareKind::Database { .. } => Some(seeds::database_identity(&self.engine()?.docker, &self.environment.project, instance, &share.native_name).await?),
+            ShareKind::Database { .. } => Some(seeds::database_identity(&self.engine()?.docker, &self.environment.project, instance, share.object()).await?),
             _ => None,
         };
         Ok(serde_json::to_value((stored.shares.get(&share.native_name), stored.volume_created_at, database))?)
@@ -332,7 +334,8 @@ impl<'run> Starting<'run> {
         let state = self.app(app)?;
         let launched = core::mem::take(&mut *state.launched.lock().unwrap_or_else(PoisonError::into_inner));
         let kept = launched.iter().collect::<Vec<_>>();
-        let retired = retire(docker, &self.project, &kept, listed.iter().filter(|held| application(held) == Some(app.as_ref())), false, self.environment.bound).await;
+        let retired =
+            retire(docker, &self.project, &kept, listed.iter().filter(|held| application(held).is_some_and(|held| state.app.names().any(|name| *name == held))), false, self.environment.bound).await;
         *state.launched.lock().unwrap_or_else(PoisonError::into_inner) = launched;
         retired
     }
@@ -345,7 +348,7 @@ impl<'run> Starting<'run> {
         }
         let docker = &self.engine()?.docker;
         let listed = docker.project_containers(&self.project).await?;
-        let is_undeclared = |app: &str| self.apps.keys().all(|name| name.as_ref() != app);
+        let is_undeclared = |app: Name| !self.apps.contains_key(&app);
         retire(docker, &self.project, &[], listed.iter().filter(|held| application(held).is_some_and(is_undeclared)), false, *bound).await
     }
 }

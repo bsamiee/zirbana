@@ -129,7 +129,7 @@ impl Schedule {
     fn faults(&self, instance: &Instance<InstancePlacement<Candidates>>) -> Vec<PlacementConflict> {
         let installation = instance.postgres_installation().and_then(|installation| installation.map(|installation| parameters(&installation, &self.settings)).transpose());
         let invalid = installation.err().into_iter().flat_map(|invalid| invalid.0).map(|invalid| PlacementConflict::Invalid(instance.site(&self.within).refuse(invalid.to_string())));
-        let stored = instance.placed.provider().zip(self.evidence.retained.get(instance.name())).map(|(offering, machine)| PlacementConflict::Unsuitable {
+        let stored = instance.placed.provider().zip(self.evidence.retained.get(&instance.address())).map(|(offering, machine)| PlacementConflict::Unsuitable {
             workload: instance.address(),
             machine: machine.clone(),
             reason: format!("its retained data cannot move to {offering} without a supported transfer"),

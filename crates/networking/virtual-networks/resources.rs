@@ -71,6 +71,10 @@ impl zirbana_accounts::Resource for Network {
     }
 }
 
+impl From<&NetworkSpec> for &'static str {
+    fn from(_: &NetworkSpec) -> Self { "prefixes" }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subnet {
     pub network: String,
@@ -84,6 +88,10 @@ pub struct Segment<'input> {
     pub network: &'input str,
     pub prefix: IpNet,
     pub location: Option<&'input str>,
+}
+
+impl From<Segment<'_>> for &'static str {
+    fn from(_: Segment<'_>) -> Self { "prefixes" }
 }
 
 impl zirbana_accounts::Resource for Subnet {

@@ -60,6 +60,8 @@ Services, databases, queues, containers, daemons and processes have a record too
 
 Runs for chosen apps change what [placement](../placement/README.md#02-selections) includes. What those apps need and already have stays as it is. Undeclared apps, containers and open ports are left to a run for the whole environment. Runs for different apps claim different addresses and proceed at the same time, unless both change something they share.
 
+`existing` records an object without an owner, and no change or removal reaches it. `adopt` records the request that marked it. `Plan` lists the holdings of an account before the first of either. An override names a database or bucket on the server of the app.
+
 Rollback is an apply of the apps it moves. Removing what a definition no longer names claims those objects and the owners of their containers. `state settle` and `state adopt` claim their object, and `state repair` with a machine claims what runs there. Removing every workload or an app that an earlier release did not have needs the whole environment.
 
 Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.

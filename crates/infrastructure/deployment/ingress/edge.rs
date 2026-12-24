@@ -24,6 +24,7 @@ use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::state::{Snapshot, object};
 use crate::storage::refused;
+use crate::suppliers::obtain;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,11 +58,9 @@ pub(crate) fn tunnels(named: &Environment) -> BTreeMap<Address, (&DnsZone, &clou
 pub(crate) async fn create(named: &Environment, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address.clone();
     let tunnels = client(named, accounts, address).await?;
-    let held = match state.held(address)? {
-        Some(held) => Recorded { identity: tunnels.require(&held).await?.identity, ..held },
-        None => Recorded { identity: step.create(&*tunnels, ()).await?.identity, owner: Some(step.request.id) },
-    };
-    Ok(object(&held)?)
+    let origin = &declared(named, address)?.1.origin;
+    let held = obtain(&*tunnels, (address, origin, state.acquired(address, origin)?), step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
+    Ok(object(&held, origin)?)
 }
 
 pub(super) async fn connected(
@@ -122,9 +121,13 @@ pub(super) async fn withdraw(named: &Environment, accounts: &Accounts, state: &S
     Ok(())
 }
 
+fn declared<'named>(named: &'named Environment, address: &Address) -> Result<(&'named DnsZone, &'named cloudflare::Tunnel), DeploymentError> {
+    tunnels(named).remove(address).ok_or_else(|| refused(address, "has no recorded declaration"))
+}
+
 fn connector_name(gateway: &str, tunnel: &str) -> String { format!("{gateway}-{tunnel}") }
 
 async fn client(named: &Environment, accounts: &Accounts, address: &Address) -> Result<Tunnels, DeploymentError> {
-    let (zone, tunnel) = tunnels(named).remove(address).ok_or_else(|| refused(address, "has no recorded declaration"))?;
+    let (zone, tunnel) = declared(named, address)?;
     accounts.edge(zone, tunnel).await.map(|(tunnels, _)| tunnels)
 }

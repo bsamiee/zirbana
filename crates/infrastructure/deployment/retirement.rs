@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::fmt;
+use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
@@ -17,9 +18,10 @@ use zirbana_docker::DockerError;
 use zirbana_docker::containers::{is_running, labels};
 use zirbana_provisioning::execution::{Execution, Failure, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Change, Graph};
-use zirbana_state::{Scope, StateFailure};
 use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_state::{Scope, StateFailure};
 
+use self::data::Stored;
 use self::discovery::{Discovery, Inputs, Runtime};
 use self::observation::present;
 use self::report::{Effect, Location, Outcome, ProviderImpact, Removal, Stage, Target};
@@ -100,10 +102,12 @@ impl Retirement {
 
     pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::blocks_retirement) }
 
-    fn scope(selection: &Selection, actions: &[(Target, Effect)]) -> Scope {
-        let touched = actions.iter().map(|(target, effect)| match effect {
-            Effect::Docker(Removal { owner: Some(owner), .. }) => owner.clone(),
-            _ => claimed(&part_of(target, effect)),
+    fn scope(selection: &Selection, actions: &[(Target, Effect)], state: &Snapshot) -> Scope {
+        let record = &state.contents.record;
+        let touched = actions.iter().flat_map(|(target, effect)| match (target, effect) {
+            (_, Effect::Docker(Removal { owner: Some(owner), .. })) => vec![owner.clone()],
+            (Target::Resource(address), _) => record.home(address).map(|(instance, _)| record.address(instance)).into_iter().chain([claimed(address)]).collect(),
+            _ => vec![claimed(&part_of(target, effect))],
         });
         if matches!(selection, Selection::Workloads) { Scope::everything() } else { Scope::write(touched).reading([environment()]) }
     }
@@ -113,7 +117,7 @@ impl Retirement {
             .then_some(())
             .ok_or_else(|| RemovalError::refused(format!("this retirement plan belongs to backend {}, current backend is {}", self.backend, document.backend)))?;
         let inputs = Inputs::read(run, document, &self.environment, host, &self.selection).await?;
-        let scope = Self::scope(&self.selection, &self.actions);
+        let scope = Self::scope(&self.selection, &self.actions, &inputs.operator.state().await?);
         inputs
             .operator
             .claimed(run, (scope.clone(), format_args!("destroy {}", self.environment)), async |claim| {
@@ -137,12 +141,19 @@ impl Retirement {
         let dockers = machines.iter().map(|(machine, runtime)| (machine.clone(), runtime.docker.clone())).collect();
         let suppliers = Suppliers { topology: removal.topology(), connections: &connections, project, ingress: None, claim, dockers: &dockers };
         let is_blocked = outcomes.iter().any(|outcome| outcome.blocks_provider(&excluded));
-        let removing = Removing { plan: self, inputs, suppliers, machines: &machines, found: &found, is_blocked, settled: Mutex::default() };
+        let removing = Removing { plan: self, inputs, suppliers, machines: &machines, found: &found, is_blocked, bound: run.parallel, settled: Mutex::default() };
         let executing = Execute { limit: run.parallel, stop: CancellationToken::new(), records: claim.into(), events: Some(&|address, event| crate::apply::reported(address, &event)), .. };
         let Execution { completed, mut failed, withheld } = Box::pin(self.graph(inputs, &state, &machines)?.execute(&executing, async |step, _| Box::pin(removing.perform(step)).await)).await;
         claim.require_current().await?;
         for address in completed.keys().filter(|address| self.actions().any(|(target, _)| *target == Target::Resource((*address).clone()))) {
             suppliers.forget(address).await?;
+            if let Some(stored) = self.stored(&state, address, inputs) {
+                let forgetting = claim.update(|next| {
+                    stored.forget(next);
+                    Ok::<_, StateFailure>(())
+                });
+                forgetting.await?;
+            }
         }
         outcomes.extend(removing.settled.into_inner().unwrap_or_else(PoisonError::into_inner));
         for (target, effect) in self.actions() {
@@ -175,12 +186,19 @@ impl Retirement {
         if is_whole && !applied.partial() {
             let ending = claim.update(|draft| {
                 draft.abandon_release();
-                draft.records.retain(|address, _| !matches!(address.segments(), [Segment::App(_), Segment::Release] | [Segment::Container(_), Segment::Ingress]));
+                draft.records.retain(|address, record| {
+                    !matches!(address.segments(), [Segment::App(_), Segment::Release] | [Segment::Container(_), Segment::Ingress]) || record.standing.as_ref().is_some_and(|request| request.protected)
+                });
                 Ok::<_, StateFailure>(())
             });
             ending.await?;
         }
         Ok(applied)
+    }
+
+    fn stored<'state>(&self, state: &'state Snapshot, owner: &Address, inputs: &Inputs<'_>) -> Option<Stored<'state>> {
+        let Selection::Obsolete { data } = &self.selection else { return None };
+        Stored::find(state, owner, &inputs.desired.declared, data)
     }
 
     fn graph(&self, inputs: &Inputs<'_>, state: &Snapshot, machines: &BTreeMap<Id<{ Kind::Machine }>, Runtime>) -> Result<Graph<Address, Value>, DeploymentError> {
@@ -209,6 +227,7 @@ impl Retirement {
                 [Segment::Machine(_)] | [Segment::Instance(_), ..] => (users.clone(), BTreeSet::new()),
                 [Segment::Machine(_), ..] | [Segment::Route(_)] => Default::default(),
                 [Segment::Zone(_), ..] => (hosts.clone(), BTreeSet::new()),
+                _ if state.contents.record.home(&address).is_some() => (users.clone(), BTreeSet::new()),
                 _ => (retiring.clone(), BTreeSet::new()),
             };
             let removal = change(state, address, Action::Remove, work);
@@ -240,6 +259,7 @@ struct Removing<'run> {
     machines: &'run BTreeMap<Id<{ Kind::Machine }>, Runtime>,
     found: &'run BTreeMap<&'run Target, &'run Effect>,
     is_blocked: bool,
+    bound: NonZero<usize>,
     settled: Mutex<Vec<Outcome>>,
 }
 
@@ -254,7 +274,7 @@ impl Removing<'_> {
             [Segment::Machine(name), Segment::Daemons] => {
                 let (machine, runtime) = self.machine(name)?;
                 self.require(&Target::Daemons(machine.clone()), &Effect::Supervisor)?;
-                Box::pin(supervisor::retire(&runtime.docker, name, self.suppliers.project)).await?;
+                Box::pin(supervisor::retire(&runtime.docker, name, self.suppliers.project, &self.suppliers.claim.state())).await?;
             }
             [Segment::Machine(name), _] => self.discard(name, address).await?,
             _ => {
@@ -267,6 +287,11 @@ impl Removing<'_> {
                     let (owned, _) = provider::owned(request, &self.suppliers.claim.state())?;
                     let is_same = (&owned.identity.id, &owned.identity.immutable, request.storage) == (&reviewed.id, &reviewed.immutable_id, reviewed.storage);
                     is_same.ok_or(RemovalError::Drift)?;
+                }
+                let state = self.suppliers.claim.state();
+                if let Some(stored) = self.plan.stored(&state, address, self.inputs) {
+                    let (project, accounts) = (self.suppliers.project, self.suppliers.topology.accounts);
+                    return Box::pin(stored.dispose(&state, (project, accounts), self.machines, self.bound)).await.map(|()| Outputs::default());
                 }
                 return Box::pin(self.suppliers.perform(step, None)).await;
             }
@@ -349,14 +374,17 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let accounts = resources::accounts(document, inputs.named, &recorded, &state, host).await?;
     let removal = Resources { project: &inputs.operator.project, backend: &document.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
     let Discovery { machines, actions, outcomes } = inputs.discover(&removal, &state, &selection, run.parallel).await?;
-    let scope = Retirement::scope(&selection, &actions);
+    let scope = Retirement::scope(&selection, &actions, &state);
     selection.require_settled(&state, &scope)?;
     let engines = machines.into_iter().map(|(machine, runtime)| (machine, runtime.engine)).collect();
     Ok(Retirement { backend: document.backend.clone(), environment: environment.clone(), selection, basis: state.parts(&scope)?, engines, actions, outcomes })
 }
 
+fn protected(held: &Address) -> String { format!("{held} is protected. Declare it with `protect` set to `false` and apply that before it can go") }
+
 fn unavailable(location: Location, error: impl Error) -> Outcome { Outcome::Unavailable { location, error: Report::new(error).to_string() } }
 
+mod data;
 mod discovery;
 mod observation;
 pub(crate) mod provider;

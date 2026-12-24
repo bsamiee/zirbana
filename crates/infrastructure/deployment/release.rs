@@ -11,13 +11,14 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_with::serde_as;
 use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::hosting::Workload;
 use zirbana::names::Name;
-use zirbana::reference::{Address, ProcessReference, Segment};
-use zirbana::route::Target;
+use zirbana::reference::{Address, Kind, ProcessReference, ResourceOptions, Segment};
+use zirbana::route::{Route, Target};
 use zirbana_docker::DockerError;
 use zirbana_placement::placement::Placement;
 use zirbana_provisioning::execution::Outputs;
@@ -30,6 +31,7 @@ use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::application::image::{Builds, Engine, Runnable};
 use crate::host::Host;
+use crate::record::Identified;
 use crate::ingress::Publication;
 use crate::report::Schema;
 use crate::state::{DeploymentIdentity, ReleaseSource, Snapshot, environment};
@@ -62,7 +64,7 @@ impl Contents {
             return Ok(contents.clone());
         }
         let id = Address::from(&app.id);
-        let rules = rules(named, &id)?;
+        let (app, rules) = (&app.stated(), rules(named, &id)?);
         let schemas = schemas.iter().filter(|schema| id.contains(&schema.owner)).cloned().collect::<Vec<_>>();
         let secrets = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {})).map(|(key, _)| {
             let key = app_variable(&app.id, key);
@@ -83,18 +85,22 @@ impl Contents {
     pub(crate) fn read(request: &Request<Address>) -> Option<Self> { Self::deserialize(&request.work).ok() }
 }
 
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Replica {
+    #[serde_as(as = "Identified<{ Kind::Machine }>")]
     pub machine: Name,
     pub process: ProcessReference,
     pub number: Option<NonZero<usize>>,
     pub id: String,
 }
 
+#[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Running {
+    #[serde_as(as = "BTreeMap<Identified<{ Kind::Machine }>, _>")]
     pub images: BTreeMap<Name, Digest>,
     pub containers: BTreeMap<String, Replica>,
     pub routes: Option<Publication>,
@@ -178,7 +184,7 @@ pub(crate) fn without_apps(named: &Environment) -> Environment {
 fn rules(named: &Environment, app: &Address) -> Result<BTreeMap<String, Vec<Value>>, DeploymentError> {
     let place = named.place.iter().filter(|rule| matches!(&rule.workload, Workload::Declared(address) if app.contains(address))).map(serde_json::to_value);
     let overrides = named.overrides.iter().filter(|stated| Address::from(&stated.app) == *app).map(serde_json::to_value);
-    let routes = named.routes.iter().filter(|route| matches!(&route.target, Target::Declared(address) if app.contains(address))).map(serde_json::to_value);
+    let routes = named.routes.iter().filter(|route| matches!(&route.target, Target::Declared(address) if app.contains(address))).map(|route| serde_json::to_value(Route { options: ResourceOptions::default(), ..route.clone() }));
     Ok(BTreeMap::from([
         ("place".to_owned(), place.collect::<Result<_, _>>()?),
         ("overrides".to_owned(), overrides.collect::<Result<_, _>>()?),
