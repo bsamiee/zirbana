@@ -1,4 +1,4 @@
-#![cfg_attr(feature = "manager", feature(iter_next_chunk))]
+#![cfg_attr(feature = "manager", feature(default_field_values, iter_next_chunk))]
 
 pub mod supervision;
 
@@ -18,7 +18,7 @@ cfg_select! {
 
         pub use errors::{Field, ServiceError};
         pub use manager::{Control, Folders, InstalledService, Manager, ServiceManager};
-        pub use schedule::{Schedule, ScheduledService};
+        pub use schedule::Schedule;
         pub use service::{FileKind, Readiness, Service, ServiceId};
         pub use status::{ActiveState, Observation, ProcessState, ServiceStatus};
     }

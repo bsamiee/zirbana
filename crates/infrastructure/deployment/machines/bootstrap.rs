@@ -46,7 +46,7 @@ pub(crate) async fn install_local(host: &Host, installations: Vec<Installation>)
     }
     let services = manager(Machine::Local, &host.home);
     for planned in installations {
-        let scope = match planned.timer.service.scope {
+        let scope = match planned.scope {
             supervision::Scope::User => Scope::User,
             supervision::Scope::System => Scope::System,
         };
@@ -57,13 +57,13 @@ pub(crate) async fn install_local(host: &Host, installations: Vec<Installation>)
                 scope_of(scope).into(),
                 async {
                     services.recover(&cleanup::service_name(home), NonZero::<usize>::MIN).await?;
-                    for Installation { version, differs, timer } in cleanup::installations(&host.home, &host.engine, [scope]).await? {
+                    for Installation { version, differs, timer, .. } in cleanup::installations(&host.home, &host.engine, [scope]).await? {
                         if differs {
-                            let privilege = timer.service.scope.into();
+                            let privilege = scope_of(scope).into();
                             Machine::Local.upload(&host.engine.path, &home.path(Location::Engine { version: &version }), 0o755, privilege).await?;
                             Machine::Local.link(version.as_ref(), &current_engine(home), privilege).await?;
                         }
-                        services.apply_change(&timer).await?;
+                        services.apply(&timer, NonZero::<usize>::MIN).await?;
                     }
                     Ok(())
                 },
@@ -140,9 +140,7 @@ pub(crate) async fn install_remote(
                     }
                     machine.link(installed.as_ref(), &current_engine(home), privilege).await?;
                     let services = manager(machine.clone(), &destination.home);
-                    services.recover(&cleanup::service_name(home), NonZero::<usize>::MIN).await?;
-                    let timer = services.plan_schedule(&cleanup::timer(&services, home)?).await?;
-                    Ok(services.apply_change(&timer).await?)
+                    Ok(services.reconcile(&cleanup::service_name(home), &[cleanup::timer(&services, home)?], NonZero::<usize>::MIN).await?)
                 },
                 DeploymentError::from,
             )

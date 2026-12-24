@@ -10,7 +10,7 @@ use rstest::rstest;
 use zirbana_machine::files::Entry;
 use zirbana_service_manager::plan::{Action, Change, Plan};
 use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Start, Stop};
-use zirbana_service_manager::{ActiveState, Field, Manager, Observation, ProcessState, Readiness, Schedule, ScheduledService, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_service_manager::{ActiveState, Field, Manager, Observation, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus};
 use zirbana_terminal::process::ExitStatus;
 
 use super::fixtures::{PREFIX, SYNC, home, service, services, sync};
@@ -188,26 +188,34 @@ fn retirement_ignores_other_owners_and_foreign_files(#[case] manager: Manager, #
 }
 
 #[rstest]
-#[case::launchd(Manager::Launchd, "/Users/dev/Library/LaunchAgents/example.export.plist")]
-#[case::systemd(Manager::Systemd, "/home/dev/.config/systemd/user/example.export.timer")]
-fn a_timer_reserves_its_name_only_in_its_own_scope(#[case] manager: Manager, #[case] timer: PathBuf) -> Result<(), NEVec<ServiceError>> {
-    let scheduled = ScheduledService {
-        id: id("export", Scope::User),
-        schedule: Schedule::Interval(Duration::from_hours(1)),
-        program: "/opt/export".to_owned(),
-        arguments: Vec::new(),
-        environment: BTreeMap::from([("REGION".to_owned(), "west".to_owned())]),
-        working_directory: None,
-        background: true,
-    };
+#[case::launchd(Manager::Launchd, shown(ProcessState::Ended(ExitStatus::Exited(0))), &[])]
+#[case::systemd(Manager::Systemd, active(ProcessState::Ended(ExitStatus::Exited(0)), ActiveState::Active, true), &["/home/dev/.config/systemd/user/example.export.timer"])]
+fn a_timer_changes_in_its_own_scope_and_leaves_before_a_service_takes_its_name(#[case] manager: Manager, #[case] status: ServiceStatus, #[case] stray: &[&str]) -> Result<(), NEVec<ServiceError>> {
     let native = supervisor(manager);
-    let files = native.schedule_files(&scheduled)?;
-    let observed = Observation { files, services: BTreeMap::from([(scheduled.id.clone(), shown(ProcessState::Ended(ExitStatus::Exited(0))))]), ..Observation::default() };
-    let job = |scope| service("export", scope, &["/opt/daemon"]);
-    let system = job(Scope::System);
-    assert_eq!(changes(manager, &[job(Scope::User)], &observed)?, [change(scheduled.id, Action::Overridden(nev![timer]))]);
-    assert_eq!(changes(manager, slice::from_ref(&system), &observed)?, [change(system.id.clone(), Action::Start(native.files(&system)?))]);
-    assert_eq!(changes(manager, &[], &observed)?, []);
+    let environment = BTreeMap::from([("REGION".to_owned(), "west".to_owned())]);
+    let timer = Service { schedule: Some(Schedule::Interval(Duration::from_hours(1))), environment, background: true, ..service("export", Scope::User, &["/opt/export"]) };
+    let files = native.files(&timer)?;
+    let retired = change(timer.id.clone(), Action::Remove(files.keys().cloned().collect()));
+    let observed = Observation { files, services: BTreeMap::from([(timer.id.clone(), status)]), ..Observation::default() };
+    let [user, system] = [Scope::User, Scope::System].map(|scope| service("export", scope, &["/opt/daemon"]));
+    assert_eq!(changes(manager, slice::from_ref(&timer), &observed)?, [change(timer.id.clone(), Action::Unchanged)]);
+    assert_eq!(changes(manager, &[], &observed)?, slice::from_ref(&retired));
+    assert_eq!(changes(manager, slice::from_ref(&system), &observed)?, [retired, change(system.id.clone(), Action::Start(native.files(&system)?))]);
+    let replaced = native.files(&user)?;
+    let want = if stray.is_empty() { vec![change(user.id.clone(), Action::Restart(replaced))] } else { vec![removal("export", Scope::User, stray), change(user.id.clone(), Action::Start(replaced))] };
+    assert_eq!(changes(manager, &[user], &observed)?, want);
+    Ok(())
+}
+
+#[test]
+fn a_whole_name_claims_itself_and_no_longer_one() -> Result<(), NEVec<ServiceError>> {
+    let (own, longer) = (service("export", Scope::User, &["/opt/export"]), service("exporter", Scope::User, &["/opt/export"]));
+    let native = supervisor(Manager::Systemd);
+    let observed = installed(Manager::Systemd, &[&own, &longer])?;
+    let planned = |wanted: &[Service]| Ok::<_, NEVec<ServiceError>>(native.plan(&own.id.name, wanted, &observed)?.stages().flatten().cloned().collect_vec());
+    assert_eq!(planned(slice::from_ref(&own))?, [change(own.id.clone(), Action::Unchanged)]);
+    assert_eq!(planned(&[])?, [change(own.id.clone(), Action::Remove(native.files(&own)?.into_keys().collect()))]);
+    assert!(matches!(planned(slice::from_ref(&longer)).map_err(|refused| refused.first().to_string()), Err(message) if message.contains("example.exporter")));
     Ok(())
 }
 

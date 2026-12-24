@@ -29,7 +29,7 @@ pub(crate) trait Supervisor: Send + Sync {
 
     async fn reload(&self) -> Result<(), ServiceError> { Ok(()) }
 
-    async fn start(&self, name: &str, timer: bool, restart: bool) -> Result<(), ServiceError>;
+    async fn start(&self, name: &str, restart: bool) -> Result<(), ServiceError>;
 
     async fn stop(&self, name: &str, retired: bool) -> Result<(), ServiceError>;
 
@@ -197,10 +197,11 @@ impl ServiceManager {
 
     pub(crate) fn upload(&self, service: &Service) -> Option<(PathBuf, PathBuf)> { service.upload.as_ref().map(|source| (self.uploads(&service.id).join(&service.program), source.clone())) }
 
-    pub(crate) fn execution(&self, service: &Service) -> Result<(String, String), ServiceError> {
-        let ServiceId { name, scope } = &service.id;
-        let program = self.upload(service).map_or_else(|| Ok(service.program.clone()), |(copy, _)| self.text(name, &copy))?;
-        Ok((program, self.text(name, service.working_directory.as_ref().unwrap_or(&self.folders(*scope).working))?))
+    pub(crate) fn execution(&self, service: &Service) -> Result<(String, Option<String>), ServiceError> {
+        let Service { id, program, working_directory, schedule, .. } = service;
+        let program = self.upload(service).map_or_else(|| Ok(program.clone()), |(copy, _)| self.text(&id.name, &copy))?;
+        let folder = working_directory.as_ref().or_else(|| schedule.is_none().then(|| &self.folders(id.scope).working));
+        Ok((program, folder.map(|folder| self.text(&id.name, folder)).transpose()?))
     }
 
     pub(crate) async fn read_units(&self, scope: Scope, prefix: &str) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
@@ -209,8 +210,9 @@ impl ServiceManager {
         Ok(self.machine.read_folders(folders, prefix, scope.into()).await?)
     }
 
-    pub(crate) fn variables<'service>(&self, environment: &'service BTreeMap<String, String>) -> BTreeMap<&'service str, &'service str> {
-        core::iter::chain([("PATH", self.manager.default_path())], environment.iter().map(|(key, value)| (key.as_str(), value.as_str()))).collect()
+    pub(crate) fn variables<'service>(&self, Service { environment, schedule, .. }: &'service Service) -> Option<BTreeMap<&'service str, &'service str>> {
+        let stated = environment.iter().map(|(key, value)| (key.as_str(), value.as_str()));
+        (schedule.is_none() || !environment.is_empty()).then(|| core::iter::chain([("PATH", self.manager.default_path())], stated).collect())
     }
 
     pub(crate) fn text(&self, name: &str, path: &Path) -> Result<String, ServiceError> {

@@ -113,7 +113,8 @@ fn timer_effect_depends_on_native_state_and_both_unit_files(
 ) -> Result<(), Box<dyn Error>> {
     let home = EngineHome::User(Path::new("/home/dev"));
     let services = ServiceManager { manager: Manager::Systemd, ..manager(Machine::Local, Path::new("/home/dev")) };
-    let desired = services.schedule_files(&timer(&services, home)?)?;
+    let timer = timer(&services, home)?;
+    let desired = services.files(&timer)?;
     let held = desired.iter().filter_map(|(path, entry)| {
         let entry = match edited {
             Some((kind, replacement)) if FileKind::of(path) == Some(kind) => Entry::File(replacement?.into()),
@@ -122,15 +123,22 @@ fn timer_effect_depends_on_native_state_and_both_unit_files(
         Some((path.clone(), entry))
     });
     let status = active.map(|active| ServiceStatus { active: Some(if active { ActiveState::Active } else { ActiveState::Inactive }), enabled: Some(active), ..ServiceStatus::default() });
-    let change = services.schedule_change(&timer(&services, home)?, &held.collect(), status.as_ref())?;
-    let install = Installation { version: env!("CARGO_PKG_VERSION").to_owned(), differs: engine == Action::Write, timer: change };
+    let observed = zirbana_service_manager::Observation {
+        files: held.collect(),
+        services: status.map(|status| (timer.id.clone(), status)).into_iter().collect(),
+        offline: active.is_none().then_some(timer.id.scope).into_iter().collect(),
+        ..zirbana_service_manager::Observation::default()
+    };
+    let planned = services.plan(&timer.id.name, core::slice::from_ref(&timer), &observed).map_err(Failure::Daemons)?;
+    let action = planned.stages().flatten().map(|change| change.action.clone()).collect::<Vec<_>>();
+    let install = Installation { version: env!("CARGO_PKG_VERSION").to_owned(), scope: timer.id.scope, differs: engine == Action::Write, timer: planned };
     let wanted = match expected {
         Action::Load => zirbana_service_manager::plan::Action::Start(desired),
         Action::Reload => zirbana_service_manager::plan::Action::Restart(desired),
         Action::Write => zirbana_service_manager::plan::Action::Install(desired),
         _ => zirbana_service_manager::plan::Action::Unchanged,
     };
-    assert_eq!(install.timer.action, wanted, "active {active:?} with unit edits {edited:?}");
+    assert_eq!(action, [wanted], "active {active:?} with unit edits {edited:?}");
 
     let document = decode(r#"{"schema":"<version>","backend":"tools"}"#)?;
     let resources = resolved(&document, Os::Linux).map_err(Failure::Refused)?;
@@ -160,7 +168,9 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     ]}}"#,
     )?;
     let resources = resolved(&document, Os::Linux).map_err(Failure::Refused)?;
-    let change = |name: &str, scope, action| zirbana_service_manager::plan::Change { service: ServiceId::new(name.to_owned(), scope), action, upload: None, readiness: None };
+    let change = |name: &str, scope, action| {
+        zirbana_service_manager::plan::Plan::from(zirbana_service_manager::plan::Change { service: ServiceId::new(name.to_owned(), scope), action, upload: None, readiness: None })
+    };
     let member = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
     let member_ref = format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}");
     let member_image = PinnedImage::parse(&member_ref)?;
@@ -212,8 +222,8 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     let requested = resources.daemons.iter().map(|daemon| service(prefix, daemon, home, home)).collect::<Vec<_>>();
     let daemons = services.plan(prefix, &requested, &observed).map_err(Failure::Daemons)?;
     let install = vec![
-        Installation { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())) },
-        Installation { version: "2.1.0".to_owned(), differs: false, timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())) },
+        Installation { version: "1.4.2".to_owned(), scope: user, differs: true, timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())) },
+        Installation { version: "2.1.0".to_owned(), scope: system, differs: false, timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())) },
     ];
     let guest = zirbana_lima::Change::Edit { running: true, settings: nev![".param.release = \"29.10.1\"".to_owned()] };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];

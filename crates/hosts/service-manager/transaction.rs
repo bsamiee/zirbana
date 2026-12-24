@@ -15,9 +15,9 @@ use zirbana_terminal::process::ExitStatus;
 
 use crate::errors::{Field, ServiceError};
 use crate::manager::{ServiceManager, Supervisor};
-use crate::plan::{Action, Change, Plan};
+use crate::plan::{Action, Change, Plan, interruption};
 use crate::readiness::wait;
-use crate::service::{FileKind, ServiceId, grouped};
+use crate::service::{FileKind, Service, ServiceId, grouped};
 use crate::supervision::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -26,7 +26,6 @@ use crate::supervision::Scope;
 struct Unit<'plan> {
     id: ServiceId,
     active: bool,
-    timer: bool,
     paths: Vec<PathBuf>,
     #[serde(skip)]
     changes: Vec<&'plan Change>,
@@ -96,15 +95,14 @@ impl<'manager, 'plan> Transaction<'manager, 'plan> {
         })
         .await;
         self.step(name, async |scope, supervisor, units| {
-            for Unit { id, active, timer, changes, .. } in units {
-                OptionFuture::from(supervisor.filter(|_| *active && changes.is_empty()).map(|supervisor| supervisor.start(&id.name, *timer, false))).await.transpose()?;
+            for Unit { id, active, changes, .. } in units {
+                OptionFuture::from(supervisor.filter(|_| *active && changes.is_empty()).map(|supervisor| supervisor.start(&id.name, false))).await.transpose()?;
                 for Change { action, upload, readiness, .. } in changes {
                     if let Some((copy, source)) = upload {
                         manager.machine.upload(source, copy, 0o755, scope.into()).await?;
                     }
                     let restart = matches!(action, Action::Restart(_));
-                    let starts = restart || matches!(action, Action::Start(_)) || (*timer && matches!(action, Action::Install(_)));
-                    OptionFuture::from(supervisor.filter(|_| starts).map(|supervisor| supervisor.start(&id.name, *timer, restart))).await.transpose()?;
+                    OptionFuture::from(supervisor.filter(|_| restart || matches!(action, Action::Start(_))).map(|supervisor| supervisor.start(&id.name, restart))).await.transpose()?;
                     OptionFuture::from(readiness.as_ref().map(|readiness| wait(&manager.machine, scope, &id.name, readiness))).await.transpose()?;
                 }
             }
@@ -116,10 +114,10 @@ impl<'manager, 'plan> Transaction<'manager, 'plan> {
 
 fn placements(Unit { paths, changes, .. }: &Unit<'_>) -> Vec<Placement> {
     let kept = changes.iter().filter_map(|change| change.upload.as_ref()).map(|(copy, _)| copy).collect::<Vec<_>>();
-    let removed = paths.iter().chain(changes.iter().flat_map(|change| change.action.paths())).map(|path| (path, None));
+    let removed = paths.iter().chain(changes.iter().flat_map(|change| change.action.removed())).map(|path| (path, None));
     let written = changes.iter().filter_map(|change| change.action.files()).flatten().map(|(path, entry)| (path, Some(entry.clone())));
     let placed = removed.chain(written).filter(|(path, _)| !kept.iter().any(|copy| copy.starts_with(path))).collect::<BTreeMap<_, _>>();
-    placed.into_iter().map(|(path, entry)| Placement { path: path.clone(), entry, mode: FileKind::of(path).map_or(0o644, FileKind::mode) }).collect()
+    placed.into_iter().map(|(path, entry)| Placement { path: path.clone(), entry, mode: if matches!(FileKind::of(path), Some(FileKind::Plist | FileKind::Env)) { 0o600 } else { 0o644 } }).collect()
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -140,7 +138,6 @@ impl ServiceManager {
                 let units = grouped::<_, _, Vec<_>>(changed.map(|change| (&change.service, [change]))).into_iter().map(|(id, changes)| Unit {
                     id: id.clone(),
                     active: false,
-                    timer: changes.iter().flat_map(|change| change.action.paths()).any(|path| FileKind::of(path) == Some(FileKind::Timer)),
                     paths: self.owned_paths(id).into_iter().chain([self.uploads(id)]).collect(),
                     changes,
                 });
@@ -154,7 +151,11 @@ impl ServiceManager {
         self.exclusive(&plan.owners, &scopes, work.boxed_local()).await
     }
 
-    pub async fn apply_change(&self, change: &Change) -> Result<(), NEVec<ServiceError>> { self.apply(&Plan::from(change), NonZero::<usize>::MIN).await }
+    pub async fn reconcile(&self, prefix: &str, services: &[Service], bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
+        self.recover(prefix, bound).await?;
+        let observation = self.observe(prefix, services).await?;
+        self.apply(&self.plan(prefix, services, &observation)?, bound).await
+    }
 
     fn refusal(&self, plan: &Plan, Change { service, action, .. }: &Change, failed: &BTreeSet<String>) -> Option<ServiceError> {
         let name = &service.name;
@@ -187,7 +188,7 @@ impl ServiceManager {
         let mut interrupted = BTreeSet::new();
         for scope in Scope::ALL {
             let held = self.read_units(scope, prefix).await?;
-            interrupted.extend(held.keys().filter(|path| FileKind::of(path) == Some(FileKind::Journal)).filter_map(|path| Some((scope, path.file_stem()?.to_str()?.to_owned()))));
+            interrupted.extend(held.keys().filter_map(|path| interruption(prefix, path)).map(|name| (scope, name.to_owned())));
         }
         let (scopes, names): (BTreeSet<_>, BTreeSet<_>) = interrupted.into_iter().unzip();
         if scopes.is_empty() {

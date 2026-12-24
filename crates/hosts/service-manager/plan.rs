@@ -9,7 +9,6 @@ use zirbana_machine::files::Entry;
 use zirbana_terminal::process::ExitStatus;
 
 use crate::errors::{Field, ServiceError};
-use crate::launchd;
 use crate::manager::{Manager, ServiceManager, is_mask};
 use crate::service::{FileKind, Readiness, Service, ServiceId, grouped};
 use crate::status::{ActiveState, Observation, ProcessState, ServiceStatus};
@@ -44,10 +43,7 @@ impl Action {
         }
     }
 
-    pub(crate) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
-        let removed = if let Self::Remove(paths) = self { Some(paths) } else { None };
-        self.files().into_iter().flat_map(BTreeMap::keys).chain(removed.into_iter().flatten())
-    }
+    pub(crate) fn removed(&self) -> impl Iterator<Item = &PathBuf> { if let Self::Remove(paths) = self { Some(paths) } else { None }.into_iter().flatten() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +60,7 @@ impl Change {
     pub(crate) const fn is_effective(&self) -> bool { !matches!(self.action, Action::Unchanged | Action::Overridden(_)) }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub(crate) owners: BTreeSet<String>,
     pub(crate) after: BTreeMap<String, BTreeSet<String>>,
@@ -72,8 +68,8 @@ pub struct Plan {
     pub(crate) interrupted: BTreeSet<PathBuf>,
 }
 
-impl From<&Change> for Plan {
-    fn from(change: &Change) -> Self { Self { owners: BTreeSet::from([change.service.name.clone()]), stages: vec![vec![change.clone()]], ..Self::default() } }
+impl From<Change> for Plan {
+    fn from(change: Change) -> Self { Self { owners: BTreeSet::from([change.service.name.clone()]), stages: vec![vec![change]], ..Self::default() } }
 }
 
 impl Plan {
@@ -104,21 +100,17 @@ impl ServiceManager {
         let wanted = written.into_iter().collect::<BTreeMap<_, _>>();
         let ranks = ranks(services)?;
 
-        let owned = held.iter().filter_map(|(path, entry)| Some((self.owner(prefix, path)?, (path, entry)))).collect::<Vec<_>>();
-        let timers = owned.iter().filter(|(_, (path, entry))| is_schedule(path, entry)).map(|(id, (path, _))| (id, *path)).collect::<BTreeMap<_, _>>();
+        let overridden = |id: &ServiceId| NEVec::try_from_vec(self.overrides(id, observation).unique().collect());
         let listed = loaded.keys().filter(|id| is_owned(prefix, &id.name)).map(|id| (id.clone(), None));
-        let present = grouped::<_, _, BTreeSet<_>>(owned.iter().map(|(id, (path, _))| (id.clone(), Some((*path).clone()))).chain(listed));
-        let overridden = |id: &ServiceId| NEVec::try_from_vec(self.overrides(id, observation).chain(timers.get(id).map(|&timer| timer.clone())).unique().collect());
-
+        let present = grouped::<_, _, BTreeSet<_>>(held.keys().filter_map(|path| Some((self.owner(prefix, path)?, Some(path.clone())))).chain(listed));
         let mut stages = BTreeMap::<Option<usize>, Vec<Change>>::new();
         for (id, paths) in present {
             let named = wanted.get(id.name.as_str());
             let own = named.filter(|(service, _)| service.id == id);
-            if (own.is_none() && timers.contains_key(&id)) || named.is_some_and(|(service, _)| overridden(&service.id).is_some()) {
-                continue;
-            }
-            let stray = paths.into_iter().filter(|path| own.is_none_or(|(_, files)| self.is_setting(&id, path) && !files.contains_key(path))).collect::<BTreeSet<_>>();
-            if own.is_none() || !stray.is_empty() {
+            let timer = self.unit_path(&id, Start::Login).with_extension("timer");
+            let scheduled = own.is_some_and(|(_, files)| files.contains_key(&timer)) && !paths.contains(&timer);
+            let stray = paths.into_iter().filter(|path| own.is_none_or(|(_, files)| self.is_setting(&id, path) && (scheduled || !files.contains_key(path)))).collect::<BTreeSet<_>>();
+            if (own.is_none() || !stray.is_empty()) && named.is_none_or(|(service, _)| overridden(&service.id).is_none()) {
                 let action = overridden(&id).map_or(Action::Remove(stray), Action::Overridden);
                 stages.entry(named.map(|_| ranks.get(id.name.as_str()).copied().unwrap_or_default())).or_default().push(Change::new(id, action));
             }
@@ -145,12 +137,12 @@ impl ServiceManager {
             owners: BTreeSet::from([prefix.to_owned()]),
             after: services.iter().map(|service| (service.id.name.clone(), service.after.clone())).collect(),
             stages: stages.into_values().collect(),
-            interrupted: held.keys().filter(|path| FileKind::of(path) == Some(FileKind::Journal)).cloned().collect(),
+            interrupted: held.keys().filter(|path| interruption(prefix, path).is_some()).cloned().collect(),
         })
     }
 
     fn refused(&self, service: &Service, observation: &Observation) -> Vec<(Field, String)> {
-        let Service { id, working_directory, limits: Limits { memory, cpus, files }, logs, after, attempts, readiness, stop: Stop { signal, .. }, .. } = service;
+        let Service { id, working_directory, limits: Limits { memory, cpus, files }, logs, after, schedule, attempts, readiness, stop: Stop { signal, .. }, .. } = service;
         let stated = match self.manager {
             Manager::Systemd => {
                 let limit = observation.open_file_limit.filter(|_| id.scope == Scope::User);
@@ -172,11 +164,13 @@ impl ServiceManager {
                 ]
             }
         };
-        stated.into_iter().flatten().collect()
+        let unawaited = (schedule.is_some() && readiness.is_some()).then(|| (Field::Readiness, "a schedule".to_owned()));
+        stated.into_iter().flatten().chain(unawaited).collect()
     }
 
     fn is_setting(&self, id: &ServiceId, path: &Path) -> bool {
-        [self.unit_path(id, Start::Login), self.unit_path(id, Start::Manual), self.state_path(id, "env")].iter().any(|setting| setting == path)
+        let unit = self.unit_path(id, Start::Login);
+        [unit.with_extension("timer"), unit, self.unit_path(id, Start::Manual), self.state_path(id, "env")].iter().any(|setting| setting == path)
     }
 
     fn owner(&self, prefix: &str, path: &Path) -> Option<ServiceId> {
@@ -206,23 +200,23 @@ fn ranks(services: &[Service]) -> Result<BTreeMap<&str, usize>, ServiceError> {
     }))
 }
 
-fn is_schedule(path: &Path, entry: &Entry) -> bool {
-    match (FileKind::of(path), entry) {
-        (Some(FileKind::Timer), Entry::File(_)) => true,
-        (Some(FileKind::Timer), Entry::Link(target)) => is_mask(target),
-        (Some(FileKind::Plist), Entry::File(bytes)) => launchd::is_scheduled(bytes),
-        _ => false,
-    }
-}
-
 fn is_loaded(service: &Service, status: &ServiceStatus) -> bool {
     match (service.start, service.restart, status.active, status.process) {
+        _ if service.schedule.is_some() => status.is_active(),
         (Start::Boot | Start::Login, Restart::Never, Some(ActiveState::Inactive), ProcessState::Ended(ExitStatus::Exited(_))) => true,
         (Start::Boot | Start::Login, _, Some(ActiveState::Inactive | ActiveState::Failed | ActiveState::Deactivating), _) => false,
         (_, _, _, process) => status.is_active() || process != ProcessState::NotLoaded,
     }
 }
 
+pub(crate) fn interruption<'path>(prefix: &str, path: &'path Path) -> Option<&'path str> {
+    path.file_stem()?.to_str().filter(|name| FileKind::of(path) == Some(FileKind::Journal) && is_owned(prefix, name))
+}
+
 fn is_owned(prefix: &str, name: &str) -> bool {
-    matches!(name.strip_prefix(prefix).map(str::as_bytes), Some([b'a'..=b'z', rest @ ..]) if rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')))
+    match (prefix.ends_with('.'), name.strip_prefix(prefix).map(str::as_bytes)) {
+        (false, Some([])) => true,
+        (true, Some([b'a'..=b'z', rest @ ..])) => rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')),
+        _ => false,
+    }
 }

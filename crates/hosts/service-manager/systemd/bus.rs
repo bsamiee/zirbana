@@ -201,17 +201,13 @@ impl Bus {
         read.await.map_err(failed(format!("read {unit}")))
     }
 
-    async fn job(&self, operation: Operation, unit: &str) -> Result<(), ServiceError> {
+    async fn job(&self, operation: &str, unit: &str, queueing: impl Future<Output = zbus::Result<OwnedObjectPath>> + Send) -> Result<(), ServiceError> {
         const PENDING: NonZero<usize> = NonZero::new(256).unwrap();
         let run = async {
-            let (manager, name, mode) = (self.manager.inner(), unit.to_owned(), "replace".to_owned());
+            let manager = self.manager.inner();
             let rule = MatchRule::builder().msg_type(message::Type::Signal).interface(manager.interface()).member("JobRemoved").arg(2, unit).build()?;
             let mut ended = MessageStream::for_match_rule(rule, manager.connection(), Some(PENDING)).await?;
-            let queued = match operation {
-                Operation::Start => self.manager.start_unit(name, mode).await,
-                Operation::Restart => self.manager.restart_unit(name, mode).await,
-                Operation::Stop => self.manager.stop_unit(name, mode).await,
-            }?;
+            let queued = queueing.await?;
             while let Some(signal) = ended.next().await {
                 let (_, job, _, result) = signal?.body().deserialize::<(u32, OwnedObjectPath, String, String)>()?;
                 if job == queued {
@@ -228,6 +224,12 @@ impl Bus {
         Err(ServiceError::Job { operation: format!("{operation} {unit}"), result, process: status.process(), cause: status.result.unwrap_or_default() })
     }
 
+    async fn activate(&self, unit: String, restart: bool) -> Result<(), ServiceError> {
+        self.reset(&unit, restart).await?;
+        let (queued, mode) = (unit.clone(), "replace".to_owned());
+        if restart { self.job("restart", &unit, self.manager.restart_unit(queued, mode)).await } else { self.job("start", &unit, self.manager.start_unit(queued, mode)).await }
+    }
+
     async fn reset(&self, unit: &str, always: bool) -> Result<(), ServiceError> {
         if always || self.unit(unit).await?.active() == ActiveState::Failed {
             match self.manager.reset_failed_unit(unit.to_owned()).await {
@@ -237,14 +239,6 @@ impl Bus {
         }
         Ok(())
     }
-}
-
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-enum Operation {
-    Start,
-    Restart,
-    Stop,
 }
 
 #[async_trait]
@@ -271,16 +265,16 @@ impl Supervisor for Bus {
 
     async fn reload(&self) -> Result<(), ServiceError> { self.manager.reload().await.map_err(failed("reload its units")) }
 
-    async fn start(&self, name: &str, timer: bool, restart: bool) -> Result<(), ServiceError> {
-        let unit = format!("{name}.{}", if timer { "timer" } else { "service" });
-        self.reset(&unit, restart).await?;
-        self.job(if restart { Operation::Restart } else { Operation::Start }, &unit).await
+    async fn start(&self, name: &str, restart: bool) -> Result<(), ServiceError> {
+        let timer = format!("{name}.timer");
+        let activated = if self.unit(&timer).await?.load_state == "not-found" { format!("{name}.service") } else { timer };
+        self.activate(activated, restart).await
     }
 
     async fn stop(&self, name: &str, retired: bool) -> Result<(), ServiceError> {
         let (timer, service) = (format!("{name}.timer"), format!("{name}.service"));
         for unit in [&timer, &service] {
-            match self.job(Operation::Stop, unit).await {
+            match self.job("stop", unit, self.manager.stop_unit(unit.clone(), "replace".to_owned())).await {
                 Err(ServiceError::Bus { source, .. }) if is_unloaded(&source) => (),
                 stopped => stopped?,
             }
@@ -298,8 +292,8 @@ impl Supervisor for Bus {
         let unit = format!("{name}.service");
         let enrolled = failed(format!("change the enrollment of {unit} in {} scope", self.scope));
         match action {
-            Control::Start | Control::Restart => return self.start(name, false, action == Control::Restart).await,
-            Control::Stop => return self.job(Operation::Stop, &unit).await,
+            Control::Start | Control::Restart => return self.activate(unit, action == Control::Restart).await,
+            Control::Stop => return self.job("stop", &unit, self.manager.stop_unit(unit.clone(), "replace".to_owned())).await,
             Control::Signal(signal) => return self.manager.kill_unit(unit.clone(), "main".to_owned(), signal as i32).await.map_err(failed(format!("signal {unit}"))),
             Control::Enable => self.manager.enable_unit_files(vec![unit], false, true).await.map(drop).map_err(enrolled)?,
             Control::Disable => self.manager.disable_unit_files(vec![unit], false).await.map(drop).map_err(enrolled)?,

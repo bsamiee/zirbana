@@ -194,7 +194,7 @@ async fn engine_the_timer_runs_stays_and_every_other_goes(#[case] native: Manage
     let engines = [older.as_str(), selected, "1.4.2"].map(|version| (version.to_owned(), home.join(format!(".zirbana/engine/{version}/zirbana"))));
     let services = services(native, &home);
     services
-        .schedule_files(&timer(&services, EngineHome::User(&home))?)?
+        .files(&timer(&services, EngineHome::User(&home))?)?
         .into_iter()
         .filter_map(|(path, entry)| if let Entry::File(bytes) = entry { Some((path, bytes)) } else { None })
         .try_for_each(|(path, bytes)| fs_err::create_dir_all(path.with_file_name("")).and_then(|()| fs_err::write(path, bytes)))?;

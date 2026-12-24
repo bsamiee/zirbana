@@ -8,8 +8,8 @@ use zirbana_machine::files::Entry;
 
 use crate::errors::{Field, ServiceError};
 use crate::manager::ServiceManager;
-use crate::schedule::{Recurrence, Schedule, ScheduledService};
-use crate::service::{Readiness, Service, ServiceId};
+use crate::schedule::{Recurrence, Schedule};
+use crate::service::{FileKind, Readiness, Service, ServiceId};
 use crate::supervision::{Attempts, Limits, Restart, Scope, Start, Stop};
 
 pub(crate) mod bus;
@@ -19,10 +19,14 @@ pub(crate) mod bus;
 // --- [WRITING]
 
 pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
-    let Service { id, arguments, environment, user, limits: Limits { memory, cpus, files }, after, start, restart, attempts, readiness, stop: Stop { signal, within }, .. } = service;
+    let Service { id, arguments, user, limits: Limits { memory, cpus, files }, after, start, schedule, background, restart, attempts, readiness, stop, .. } = service;
+    let Stop { signal, within } = stop;
     let (program, folder) = manager.execution(service)?;
-    let held = manager.state_path(id, "env");
+    let stated = |key: &str, value: &str| directive(manager, id, value).map(|value| format!("{key}={value}"));
+    let held = manager.variables(service).map(|variables| (manager.state_path(id, "env"), quoted(variables)));
+    let activation = schedule.as_ref().map(|schedule| timer(manager, id, schedule)).transpose()?;
     let gate = match readiness {
+        _ if schedule.is_some() => "Type=oneshot".to_owned(),
         Some(Readiness::Notify { within: ready }) => format!("Type=notify\nTimeoutStartSec={}", seconds(*ready)),
         Some(Readiness::Check { within: ready, runner, .. }) if let [checker, options @ ..] = runner.as_slice() =>
             format!("Type=exec\nExecStartPost=:{}\nTimeoutStartSec={}us", line(manager, id, checker, options)?, microseconds(ready.saturating_add(*within))),
@@ -36,12 +40,13 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     let settings = [
         Some(gate),
         Some(format!("ExecStart=:{}", line(manager, id, &program, arguments)?)),
-        Some(format!("EnvironmentFile={}", directive(manager, id, &manager.text(&id.name, &held)?)?)),
-        Some(format!("WorkingDirectory={}", directive(manager, id, &folder)?)),
-        user.as_ref().map(|user| directive(manager, id, user).map(|user| format!("User={user}"))).transpose()?,
+        held.as_ref().map(|(path, _)| stated("EnvironmentFile", &manager.text(&id.name, path)?)).transpose()?,
+        folder.map(|folder| stated("WorkingDirectory", &folder)).transpose()?,
+        user.as_ref().map(|user| stated("User", user)).transpose()?,
         memory.map(|bytes| format!("MemoryMax={bytes}")),
         cpus.map(|cpus| format!("CPUQuota={}%", u32::from(cpus.get()) * 100)),
         files.map(|files| format!("LimitNOFILE={files}")),
+        background.then(|| "Nice=1\nIOSchedulingClass=idle".to_owned()),
         Some("StandardOutput=journal\nStandardError=journal".to_owned()),
         Some(match restart {
             Restart::Never => "Restart=no".to_owned(),
@@ -50,47 +55,38 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
         signal.map(|signal| format!("KillSignal=SIG{signal}")),
         Some(format!("TimeoutStopSec={}", seconds(*within))),
     ];
-    let enabled = *start != Start::Manual;
-    let install = enabled.then(|| format!("\n[Install]\nWantedBy={}\n", target("service", id.scope)));
-    let text = format!("[Unit]\n{}\n\n[Service]\n{}\n{}", ordered.chain([attempted]).format("\n"), settings.into_iter().flatten().format("\n"), install.unwrap_or_default());
     let unit = manager.unit_path(id, *start);
-    let link = enabled.then(|| (link(&unit, id.scope), Entry::Link(unit.clone())));
-    Ok([(unit, Entry::File(text.into_bytes())), (held, variables(manager, environment))].into_iter().chain(link).collect())
+    let activated = if schedule.is_some() { unit.with_extension("timer") } else { unit.clone() };
+    let enabled = (*start != Start::Manual).then(|| link(&activated, id.scope));
+    let install = if enabled.is_some() { format!("\n[Install]\nWantedBy={}\n", target(&activated, id.scope)) } else { String::new() };
+    let run = format!("[Unit]\n{}\n\n[Service]\n{}\n", ordered.chain([attempted]).format("\n"), settings.into_iter().flatten().format("\n"));
+    let units = match activation {
+        Some(timing) => vec![(unit, run), (activated.clone(), format!("[Timer]\n{timing}{install}"))],
+        None => vec![(unit, format!("{run}{install}"))],
+    };
+    let written = units.into_iter().map(|(path, text)| (path, Entry::File(text.into_bytes())));
+    Ok(written.chain(held).chain(enabled.map(|link| (link, Entry::Link(activated)))).collect())
 }
 
-pub(crate) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
-    let ScheduledService { id, schedule, program, arguments, environment, working_directory, background } = scheduled;
+fn timer(manager: &ServiceManager, id: &ServiceId, schedule: &Schedule) -> Result<String, ServiceError> {
     let zone = match schedule {
         Schedule::Calendar { zone, .. } => zone.as_ref().map(|zone| zone.iana_name().ok_or_else(|| manager.unsupported(&id.name, Field::TimeZone, format!("{zone:?}")))).transpose()?,
         Schedule::Interval(_) => Some("UTC"),
     };
-    let timing = match scheduled.timing(manager, |recurrence| Some([recurrence]))? {
+    Ok(match schedule.timing(manager, &id.name, |recurrence| Some([recurrence]))? {
         Either::Left(recurrences) => {
             let accuracy = if recurrences.iter().all(|recurrence| recurrence.seconds == [0]) { "" } else { "AccuracySec=1us\n" };
             format!("{}{accuracy}Persistent=true\n", recurrences.iter().format_with("", |recurrence, write| write(&format_args!("OnCalendar={}\n", event(recurrence, zone)))))
         }
         Either::Right(every) => format!("OnActiveSec={0}us\nOnUnitActiveSec={0}us\nAccuracySec=1us\n", microseconds(every)),
-    };
-    let held = (!environment.is_empty()).then(|| (manager.state_path(id, "env"), variables(manager, environment)));
-    let stated = [("EnvironmentFile", held.as_ref().map(|(path, _)| path)), ("WorkingDirectory", working_directory.as_ref())].into_iter().filter_map(|(key, path)| Some((key, path?)));
-    let options = stated.map(|(key, path)| Ok(format!("{key}={}\n", directive(manager, id, &manager.text(&id.name, path)?)?))).collect::<Result<String, ServiceError>>()?;
-    let nice = if *background { "Nice=1\nIOSchedulingClass=idle\n" } else { "" };
-    let run = format!("[Service]\nType=oneshot\nExecStart=:{}\n{options}{nice}", line(manager, id, program, arguments)?);
-    let service = manager.unit_path(id, Start::Login);
-    let timer = service.with_extension("timer");
-    let activation = format!("[Timer]\n{timing}\n[Install]\nWantedBy={}\n", target("timer", id.scope));
-    let units = [(link(&timer, id.scope), Entry::Link(timer.clone())), (timer, Entry::File(activation.into_bytes())), (service, Entry::File(run.into_bytes()))];
-    Ok(units.into_iter().chain(held).collect())
+    })
 }
 
-pub(crate) fn link(unit: &Path, scope: Scope) -> PathBuf {
-    let kind = unit.extension().and_then(|kind| kind.to_str()).unwrap_or_default();
-    unit.with_file_name(format!("{}.wants", target(kind, scope))).join(unit.file_name().unwrap_or_default())
-}
+pub(crate) fn link(unit: &Path, scope: Scope) -> PathBuf { unit.with_file_name(format!("{}.wants", target(unit, scope))).join(unit.file_name().unwrap_or_default()) }
 
-fn target(kind: &str, scope: Scope) -> &'static str {
-    match (kind, scope) {
-        ("timer", _) => "timers.target",
+fn target(unit: &Path, scope: Scope) -> &'static str {
+    match (FileKind::of(unit), scope) {
+        (Some(FileKind::Timer), _) => "timers.target",
         (_, Scope::User) => "default.target",
         (_, Scope::System) => "multi-user.target",
     }
@@ -116,10 +112,10 @@ const fn microseconds(within: Duration) -> u128 { within.as_nanos().div_ceil(Dur
 
 // --- [QUOTING]
 
-fn variables(manager: &ServiceManager, environment: &BTreeMap<String, String>) -> Entry {
-    let lines = manager.variables(environment).into_iter().map(|(key, value)| match value {
+fn quoted(variables: BTreeMap<&str, &str>) -> Entry {
+    let lines = variables.into_iter().map(|(key, value)| match value {
         plain if plain.chars().all(is_plain) => format!("{key}={plain}\n"),
-        quoted => format!("{key}=\"{}\"\n", quoted.replace('\\', r"\\").replace('"', r#"\""#)),
+        spaced => format!("{key}=\"{}\"\n", spaced.replace('\\', r"\\").replace('"', r#"\""#)),
     });
     Entry::File(lines.collect::<String>().into_bytes())
 }

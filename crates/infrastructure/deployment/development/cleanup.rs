@@ -22,9 +22,9 @@ use zirbana_docker::projects::removal::Scope;
 use zirbana_docker::{Docker, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
-use zirbana_service_manager::plan::Change;
+use zirbana_service_manager::plan::Plan;
 use zirbana_service_manager::supervision::{Logs, Start};
-use zirbana_service_manager::{InstalledService, Manager, Schedule, ScheduledService, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::{InstalledService, Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager};
 
 use crate::application::image::evaluator;
 use crate::development::{guest, sessions};
@@ -44,8 +44,9 @@ const INTERVAL_MINUTES: u32 = 15;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Installation {
     pub version: String,
+    pub scope: zirbana_service_manager::supervision::Scope,
     pub differs: bool,
-    pub timer: Change,
+    pub timer: Plan,
 }
 
 #[derive(Debug, Default)]
@@ -67,7 +68,7 @@ pub(crate) async fn collect_if_due(folder: &Path, bound: NonZero<usize>) {
         tracing::warn!(error = %Report::new(failure), "could not observe the cleanup timer");
         None
     });
-    OptionFuture::from((!timer.is_some_and(|timer| timer.is_armed())).then(async || {
+    OptionFuture::from((!timer.is_some_and(|timer| timer.is_active() && timer.enabled != Some(false))).then(async || {
         collect_garbage(home, bound).await.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "cleanup could not finish"));
     }))
     .await;
@@ -148,13 +149,7 @@ async fn collect_checkout(docker: Option<&Docker>, folder: &Path, project: &Proj
     if fs_err::tokio::try_exists(&root).await.map_err(DriverError::from)? {
         return Ok(());
     }
-    let services = manager(Machine::Local, folder);
-    let prefix = service_prefix(project);
-    let removed = async {
-        services.recover(&prefix, bound).await?;
-        services.apply(&services.plan(&prefix, &[], &services.observe(&prefix, &[]).await?)?, bound).await
-    };
-    removed.await.map_err(drivers)?;
+    manager(Machine::Local, folder).reconcile(&service_prefix(project), &[], bound).await.map_err(drivers)?;
     let owner = CheckoutDocker::read(records).await.map_err(DriverError::from)?;
     if matches!(owner, CheckoutDocker::Empty) {
         return forget_checkout(records, holding).await;
@@ -243,7 +238,7 @@ async fn collect_sessions(docker: Option<(&Docker, &str)>, home: EngineHome<'_>,
 #[must_use]
 pub fn service_name(home: EngineHome<'_>) -> String { crate::machines::daemons::service_name(&format!("prune.{}", path_digest(&home.path(Location::Data)))) }
 
-pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<ScheduledService, ServiceError> {
+pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<Service, ServiceError> {
     let id = ServiceId::new(service_name(home), scope_of(home.scope()));
     let text = |path: &Path| path.to_str().map(str::to_owned).ok_or_else(|| ServiceError::from(io::Error::new(io::ErrorKind::InvalidFilename, path.display().to_string())));
     let unit = services.unit_path(&id, Start::Login);
@@ -264,7 +259,7 @@ pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<Schedule
     let paths = owned.iter().map(PathBuf::as_path).chain([engine_path(home).as_path()]).map(text).collect::<Result<Vec<_>, _>>()?;
     let arguments = ["-c".to_owned(), script.to_owned(), id.name.clone()].into_iter().chain(paths).chain(["prune".to_owned()]).chain(selection).collect();
     let every = core::time::Duration::from_mins(INTERVAL_MINUTES.into());
-    Ok(ScheduledService { id, schedule: Schedule::Interval(every), program: "/bin/sh".to_owned(), arguments, environment: BTreeMap::new(), working_directory: None, background: true })
+    Ok(Service { id, program: "/bin/sh".to_owned(), arguments, schedule: Some(Schedule::Interval(every)), background: true, .. })
 }
 
 pub async fn installations(home: &Path, engine: &Engine, scopes: impl IntoIterator<Item = zirbana::daemon::Scope>) -> Result<Vec<Installation>, NEVec<ServiceError>> {
@@ -288,11 +283,13 @@ pub async fn installations(home: &Path, engine: &Engine, scopes: impl IntoIterat
         let folder = EngineHome::new(scope, home);
         let installed = folder.path(Location::Engine { version: &version });
         let selected = fs_err::read_link(current_engine(folder)).is_ok_and(|current| current.as_os_str() == version.as_str());
-        let matches = selected && Machine::Local.digests([installed.as_path()], true, scope_of(scope).into()).await?.get(&installed) == Some(digest);
-        let timer = services.plan_schedule(&timer(&services, folder)?).await?;
-        Ok::<_, ServiceError>(Installation { version: version.clone(), differs: !matches, timer })
+        let matches = selected && Machine::Local.digests([installed.as_path()], true, scope_of(scope).into()).await.map_err(ServiceError::from)?.get(&installed) == Some(digest);
+        let (name, timer) = (service_name(folder), [timer(&services, folder)?]);
+        let timer = services.plan(&name, &timer, &services.observe(&name, &timer).await?)?;
+        Ok::<_, NEVec<ServiceError>>(Installation { version: version.clone(), scope: scope_of(scope), differs: !matches, timer })
     });
-    future::join_all(planned).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()
+    let (planned, failed): (Vec<_>, Vec<_>) = future::join_all(planned).await.into_iter().partition_result();
+    NEVec::try_from_vec(failed.into_iter().flatten().collect()).map_or(Ok(planned), Err)
 }
 
 // --- [ENGINE_FILES]

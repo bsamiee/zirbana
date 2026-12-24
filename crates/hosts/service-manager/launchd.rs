@@ -13,9 +13,9 @@ use zirbana_machine::files::Entry;
 
 use crate::errors::{Field, ServiceError, duration};
 use crate::manager::ServiceManager;
-use crate::schedule::{Recurrence, Schedule, ScheduledService};
-use crate::service::{Service, ServiceId};
-use crate::supervision::{Restart, Scope, Start};
+use crate::schedule::{Recurrence, Schedule};
+use crate::service::Service;
+use crate::supervision::{Restart, Scope};
 
 pub(crate) mod launchctl;
 
@@ -46,30 +46,6 @@ struct PropertyList {
     working_directory: Option<String>,
 }
 
-impl PropertyList {
-    fn new(manager: &ServiceManager, id: &ServiceId, program: &str, arguments: &[String]) -> Result<Self, ServiceError> {
-        let sessions = match id.scope {
-            Scope::User => ["Aqua", "Background"].as_slice(),
-            Scope::System => &["System"],
-        };
-        let log = manager.text(&id.name, &manager.log_path(id))?;
-        Ok(Self {
-            label: id.name.clone(),
-            limit_load_to_session_type: sessions.iter().map(|&session| session.to_owned()).collect(),
-            program_arguments: iter::once(program).chain(arguments.iter().map(String::as_str)).map(str::to_owned).collect(),
-            standard_error_path: log.clone(),
-            standard_out_path: log,
-            ..Self::default()
-        })
-    }
-
-    fn file(&self) -> Result<Entry, ServiceError> {
-        let mut bytes = Vec::new();
-        plist::to_writer_xml(&mut bytes, self).map_err(io::Error::other)?;
-        Ok(Entry::File(bytes))
-    }
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(untagged, rename_all_fields = "PascalCase")]
 enum KeepAlive {
@@ -93,11 +69,25 @@ struct Calendar {
 // --- [WRITING]
 
 pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
-    let Service { id, arguments, environment, user, limits, logs, start, restart, stop, .. } = service;
-    let (program, folder) = manager.execution(service)?;
+    let Service { id, arguments, user, limits, logs, start, schedule, background, restart, stop, .. } = service;
+    let (program, working_directory) = manager.execution(service)?;
+    let (start_calendar_interval, start_interval) = match schedule {
+        None => (None, None),
+        Some(Schedule::Calendar { zone: Some(zone), .. }) => return Err(manager.unsupported(&id.name, Field::TimeZone, format!("{zone:?}"))),
+        Some(schedule) => match schedule.timing(manager, &id.name, rows)? {
+            Either::Left(rows) => (Some(rows), None),
+            Either::Right(every) if every.subsec_nanos() == 0 => (None, Some(every.as_secs())),
+            Either::Right(every) => return Err(manager.unsupported(&id.name, Field::Schedule, duration(every).to_string())),
+        },
+    };
+    let sessions = match id.scope {
+        Scope::User => ["Aqua", "Background"].as_slice(),
+        Scope::System => &["System"],
+    };
     let files = limits.files.map(|files| BTreeMap::from([("NumberOfFiles".to_owned(), NonZero::get(files))]));
+    let log = manager.text(&id.name, &manager.log_path(id))?;
     let list = PropertyList {
-        environment_variables: Some(variables(manager, environment)),
+        environment_variables: manager.variables(service).map(|variables| variables.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect()),
         exit_time_out: Some(stop.within.as_secs() + u64::from(stop.within.subsec_nanos() > 0)),
         hard_resource_limits: files.clone(),
         keep_alive: match restart {
@@ -105,41 +95,25 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
             Restart::OnFailure => Some(KeepAlive::Exited { successful_exit: false }),
             Restart::Always => Some(KeepAlive::Always(true)),
         },
-        run_at_load: true,
-        soft_resource_limits: files,
-        user_name: user.clone(),
-        working_directory: Some(folder),
-        ..PropertyList::new(manager, id, &program, arguments)?
-    };
-    let bounded = logs.as_ref().map(serde_json::to_vec).transpose().map_err(io::Error::from)?;
-    Ok(iter::once((manager.unit_path(id, *start), list.file()?)).chain(bounded.map(|bytes| (manager.state_path(id, "logs"), Entry::File(bytes)))).collect())
-}
-
-pub(crate) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
-    let ScheduledService { id, schedule, program, arguments, environment, working_directory, background } = scheduled;
-    if let Schedule::Calendar { zone: Some(zone), .. } = schedule {
-        return Err(manager.unsupported(&id.name, Field::TimeZone, format!("{zone:?}")));
-    }
-    let (start_calendar_interval, start_interval) = match scheduled.timing(manager, rows)? {
-        Either::Left(rows) => (Some(rows), None),
-        Either::Right(every) if every.subsec_nanos() == 0 => (None, Some(every.as_secs())),
-        Either::Right(every) => return Err(manager.unsupported(&id.name, Field::Schedule, duration(every).to_string())),
-    };
-    let list = PropertyList {
-        environment_variables: (!environment.is_empty()).then(|| variables(manager, environment)),
+        label: id.name.clone(),
+        limit_load_to_session_type: sessions.iter().map(|&session| session.to_owned()).collect(),
         low_priority_io: background.then_some(true),
         nice: background.then_some(1),
-        run_at_load: *background,
+        program: None,
+        program_arguments: iter::once(&program).chain(arguments).cloned().collect(),
+        run_at_load: schedule.is_none() || *background,
+        soft_resource_limits: files,
+        standard_error_path: log.clone(),
+        standard_out_path: log,
         start_calendar_interval,
         start_interval,
-        working_directory: working_directory.as_deref().map(|path| manager.text(&id.name, path)).transpose()?,
-        ..PropertyList::new(manager, id, program, arguments)?
+        user_name: user.clone(),
+        working_directory,
     };
-    Ok(BTreeMap::from([(manager.unit_path(id, Start::Login), list.file()?)]))
-}
-
-fn variables(manager: &ServiceManager, environment: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    manager.variables(environment).into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect()
+    let mut written = Vec::new();
+    plist::to_writer_xml(&mut written, &list).map_err(io::Error::other)?;
+    let bounded = logs.as_ref().map(serde_json::to_vec).transpose().map_err(io::Error::from)?;
+    Ok(iter::once((manager.unit_path(id, *start), Entry::File(written))).chain(bounded.map(|bytes| (manager.state_path(id, "logs"), Entry::File(bytes)))).collect())
 }
 
 fn rows(Recurrence { years, months, days, from_end, weekdays, hours, minutes, seconds }: Recurrence) -> Option<Vec<Calendar>> {
@@ -168,7 +142,5 @@ pub(crate) fn command(bytes: &[u8]) -> Option<BTreeSet<String>> {
     let PropertyList { program, program_arguments, .. } = plist::from_bytes(bytes).ok()?;
     Some(program.into_iter().chain(program_arguments).collect())
 }
-
-pub(crate) fn is_scheduled(bytes: &[u8]) -> bool { plist::from_bytes::<PropertyList>(bytes).is_ok_and(|list| list.start_calendar_interval.is_some() || list.start_interval.is_some()) }
 
 fn exit_timeout(bytes: &[u8]) -> Option<Duration> { plist::from_bytes::<PropertyList>(bytes).ok()?.exit_time_out.map(Duration::from_secs) }

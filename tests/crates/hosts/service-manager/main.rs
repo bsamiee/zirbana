@@ -1,4 +1,4 @@
-#![feature(deref_patterns)]
+#![feature(default_field_values, deref_patterns)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

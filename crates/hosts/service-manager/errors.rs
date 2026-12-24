@@ -46,7 +46,7 @@ pub enum ServiceError {
     Bus { operation: String, source: Box<zbus::Error> },
     #[error("systemd could not {operation}: {result}, {cause}{}", if let ProcessState::Ended(status) = process { format!(" ({status})") } else { String::new() })]
     Job { operation: String, result: String, cause: String, process: ProcessState },
-    #[error("`{service}` is not a name `{prefix}` owns. Follow the prefix with a lowercase letter, then lowercase letters, digits or hyphens")]
+    #[error("`{service}` is not a name `{prefix}` owns. Follow a prefix ending in `.` with a lowercase letter, then lowercase letters, digits or hyphens")]
     Unowned { service: String, prefix: String },
     #[error("other files override {service}: {}", .paths.iter().map(|path| path.display()).format(", "))]
     Overridden { service: ServiceId, paths: NEVec<PathBuf> },

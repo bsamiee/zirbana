@@ -1,3 +1,4 @@
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +10,7 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 use tokio::time;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::{Machine, MachineError};
-use zirbana_terminal::process::{CommandOutput, ExitStatus};
+use zirbana_terminal::process::ExitStatus;
 
 use super::exit_timeout;
 use crate::errors::ServiceError;
@@ -38,14 +39,17 @@ impl<'manager> Domain<'manager> {
 
     fn target(&self, service: &str) -> String { format!("{}/{service}", self.name) }
 
-    async fn run(&self, arguments: &[&str]) -> Result<CommandOutput, ServiceError> { Ok(self.manager.machine.run(core::iter::once(&"launchctl").chain(arguments), &[], self.scope.into()).await?) }
-
-    async fn require(&self, arguments: &[&str]) -> Result<Vec<u8>, ServiceError> { self.success(arguments, self.run(arguments).await?) }
-
-    fn success(&self, arguments: &[&str], output: CommandOutput) -> Result<Vec<u8>, ServiceError> { Ok(self.manager.machine.require_success(output, || format!("launchctl {}", arguments.join(" ")))?) }
+    async fn run(&self, arguments: &[&str], tolerated: &[u32]) -> Result<(ExitStatus, Vec<u8>), ServiceError> {
+        let output = self.manager.machine.run(iter::once(&"launchctl").chain(arguments), &[], self.scope.into()).await?;
+        let status = output.status;
+        match status {
+            ExitStatus::Exited(code) if tolerated.contains(&code) => Ok((status, output.stdout)),
+            _ => Ok((status, self.manager.machine.require_success(output, || format!("launchctl {}", arguments.join(" ")))?)),
+        }
+    }
 
     async fn jobs(&self) -> Result<BTreeMap<String, ProcessState>, ServiceError> {
-        let printed = self.require(&["list"]).await?;
+        let (_, printed) = self.run(&["list"], &[]).await?;
         let listed = String::from_utf8_lossy(&printed);
         let job = |line: &str| {
             let [pid, status, label] = line.split('\t').next_chunk().ok()?;
@@ -67,16 +71,11 @@ impl<'manager> Domain<'manager> {
 
     async fn unload(&self, service: &str) -> Result<(), ServiceError> {
         const GRACE: Duration = Duration::from_secs(10);
-        const ABSENT: [ExitStatus; 3] = [ExitStatus::Exited(3), ExitStatus::Exited(112), ExitStatus::Exited(113)];
-        const IN_PROGRESS: ExitStatus = ExitStatus::Exited(36);
+        const ABSENT_OR_LEAVING: [u32; 4] = [3, 36, 112, 113];
         let within = self.lists(service).await?.values().filter_map(|list| exit_timeout(list)).max().unwrap_or(GRACE).saturating_add(GRACE);
         let arguments = ["bootout", &self.target(service)];
         let leaving = async {
-            match self.run(&arguments).await? {
-                output if ABSENT.contains(&output.status) => return Ok(()),
-                output if output.status == IN_PROGRESS => (),
-                output => drop(self.success(&arguments, output)?),
-            }
+            self.run(&arguments, &ABSENT_OR_LEAVING).await?;
             for delay in ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(within / 20).without_max_times().build() {
                 if !self.jobs().await?.contains_key(service) {
                     break;
@@ -111,11 +110,11 @@ impl Supervisor for Domain<'_> {
 
     async fn status(&self, name: &str) -> Result<ServiceStatus, ServiceError> { Ok(ServiceStatus { process: self.jobs().await?.remove(name).unwrap_or_default(), ..ServiceStatus::default() }) }
 
-    async fn start(&self, name: &str, _: bool, restart: bool) -> Result<(), ServiceError> {
+    async fn start(&self, name: &str, restart: bool) -> Result<(), ServiceError> {
         let machine = &self.manager.machine;
         machine.exec(["mkdir", "-p", "--"].map(OsStr::new).into_iter().chain([self.manager.folders(self.scope).logs.as_os_str()]), &[], self.scope.into()).await?;
         if self.disabled().await?.contains(name) {
-            self.require(&["enable", &self.target(name)]).await?;
+            self.run(&["enable", &self.target(name)], &[]).await?;
         }
         match self.status(name).await?.process {
             ProcessState::Running { .. } if !restart => return Ok(()),
@@ -131,20 +130,20 @@ impl Supervisor for Domain<'_> {
     async fn stop(&self, name: &str, _: bool) -> Result<(), ServiceError> { self.unload(name).await }
 
     async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError> {
-        const UNLOADED: ExitStatus = ExitStatus::Exited(113);
-        let target = self.target(name);
-        match action {
-            Control::Start | Control::Restart => {
-                let arguments = core::iter::once("kickstart").chain((action == Control::Restart).then_some("-k")).chain([target.as_str()]).collect::<Vec<_>>();
-                match self.run(&arguments).await? {
-                    output if output.status == UNLOADED => self.start(name, false, false).await,
-                    output => self.success(&arguments, output).map(drop),
-                }
-            }
-            Control::Stop => self.unload(name).await,
-            Control::Enable => self.require(&["enable", &target]).await.map(drop),
-            Control::Disable => self.require(&["disable", &target]).await.map(drop),
-            Control::Signal(signal) => self.require(&["kill", &format!("SIG{signal}"), &target]).await.map(drop),
+        const UNLOADED: u32 = 113;
+        let (target, signal) = (self.target(name), if let Control::Signal(signal) = action { format!("SIG{signal}") } else { String::new() });
+        let arguments = match action {
+            Control::Stop => return self.unload(name).await,
+            Control::Start => vec!["kickstart", &target],
+            Control::Restart => vec!["kickstart", "-k", &target],
+            Control::Enable => vec!["enable", &target],
+            Control::Disable => vec!["disable", &target],
+            Control::Signal(_) => vec!["kill", &signal, &target],
+        };
+        let kicked = matches!(action, Control::Start | Control::Restart);
+        match self.run(&arguments, if kicked { &[UNLOADED] } else { &[] }).await? {
+            (ExitStatus::Exited(UNLOADED), _) => self.start(name, false).await,
+            _ => Ok(()),
         }
     }
 }

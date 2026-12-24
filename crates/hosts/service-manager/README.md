@@ -20,11 +20,13 @@ async fn deploy(manager: &ServiceManager, services: &[Service]) -> Result<(), NE
 }
 ```
 
+`ServiceManager::reconcile` runs the four steps in one call when nobody reviews the plan.
+
 ## [01]-[SERVICES]
 
 `Service` states its program, arguments, variables, limits, logs, order, restart rule, readiness and stop. Module `supervision` holds the vocabulary of those statements: `Scope`, `Start`, `Restart`, `Attempts`, `Signal`, `Stop`, `Limits`, `Logs` and `Check`. It builds without a machine or a service manager, and feature `schema` describes it as JSON Schema. The default feature `manager` adds everything else in this document. Its `ServiceId` holds the native name and whose manager runs it. `Folders` are the caller's places for state, uploaded programs and logs, and nothing is written elsewhere beside the manager's own unit folder.
 
-Prefixes name the set of services one caller owns: each name that follows the prefix with a lowercase letter, then lowercase letters, digits or hyphens. `plan` refuses any other name, since no later plan would remove it. It compares that set with the units found, starts dependencies first, removes what is no longer wanted, and leaves a unit alone that another file overrides. It refuses each setting the manager has no form for: launchd limits no memory and no CPU, counts no attempts, orders no services and stops with `SIGTERM` alone, and systemd keeps output in its journal, which takes no limit per service.
+Prefixes name the set of services one caller owns. One ending in `.` owns each name that follows it with a lowercase letter, then lowercase letters, digits or hyphens. Any other owns the service of exactly that name. `plan` refuses any other name, since no later plan would remove it. It compares that set with the units found, starts dependencies first, removes what is no longer wanted, and leaves a unit alone that another file overrides. It refuses each setting the manager has no form for: launchd limits no memory and no CPU, counts no attempts, orders no services and stops with `SIGTERM` alone, and systemd keeps output in its journal, which takes no limit per service.
 
 User services run while their user has a session. The package never turns lingering on, which would start every service of that user at boot. A unit written while its user manager is stopped starts at the next login.
 
@@ -46,7 +48,7 @@ Units are started, stopped and observed through systemd's D-Bus interface, and a
 
 ## [05]-[TIMERS]
 
-`ScheduledService` runs a command on calendar patterns or an interval. Linux takes a time zone. launchd follows its host's clock and whole minutes. `status` returns its next and last times and the outcome of the last run, and `ServiceStatus::is_armed` tells whether it will run again.
+`Service::schedule` runs the program on calendar patterns or an interval in place of keeping it running. Such a service takes no readiness, and gets no variables or working folder it does not state. Linux takes a time zone. launchd follows its host's clock and whole minutes. `status` returns whether the timer is active and enabled, its next and last times and the outcome of the last run.
 
 ## [06]-[LOGS]
 

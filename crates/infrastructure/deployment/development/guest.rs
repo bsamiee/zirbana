@@ -19,7 +19,7 @@ use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
 use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::supervision::{Attempts, Limits, Restart, Scope, Start, Stop};
+use zirbana_service_manager::supervision::{Restart, Scope, Stop};
 use zirbana_service_manager::{Manager, Service, ServiceId};
 
 use crate::development::cleanup::collect_if_due;
@@ -211,9 +211,9 @@ pub(crate) async fn agent(client: &crate::host::Host, start: Option<DockerStart>
             let services = manager(Machine::Local, &client.home);
             let canonical = fs_err::tokio::canonicalize(&client.home).await?;
             let agent = login_service(EngineHome::User(&canonical))?;
-            let observed = services.observe(&agent.id.name, &[]).await?;
+            let (name, observed) = (agent.id.name.clone(), services.observe(&agent.id.name, &[]).await?);
             let wanted = matches!(start, Some(DockerStart::Login)).then_some(agent);
-            Ok(services.plan(&service_name(""), wanted.as_slice(), &observed)?)
+            Ok(services.plan(&name, wanted.as_slice(), &observed)?)
         }
         Os::Linux | Os::Macos => Ok(Plan::default()),
     }
@@ -228,17 +228,9 @@ pub fn login_service(home: EngineHome<'_>) -> Result<Service, DeploymentError> {
         id: ServiceId::new(service_name("lima"), Scope::User),
         program: "/usr/bin/lockf".to_owned(),
         arguments: iter::chain(arguments, Lima::start_arguments(LIMA_INSTANCE)).collect(),
-        upload: None,
         environment: BTreeMap::from([("LIMA_HOME".to_owned(), text(folders.as_os_str())?), ("PATH".to_owned(), text(lima.search_path())?)]),
-        working_directory: None,
-        user: None,
-        limits: Limits::default(),
-        logs: None,
-        after: iter::empty().collect(),
-        start: Start::Login,
         restart: Restart::Always,
-        attempts: Attempts::Unlimited,
-        readiness: None,
         stop: Stop { signal: None, within: zirbana::app::process::Stop::within().into() },
+        ..
     })
 }

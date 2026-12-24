@@ -2,7 +2,7 @@ use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use futures::StreamExt;
@@ -11,8 +11,8 @@ use rstest::rstest;
 use tokio::time::timeout;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Action;
-use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Start, Stop};
-use zirbana_service_manager::{Control, Folders, ProcessState, Readiness, Schedule, ScheduledService, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::supervision::{Check, Restart, Scope, Signal, Stop};
+use zirbana_service_manager::{Control, Folders, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager};
 use zirbana_ssh_tests::Container;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -33,21 +33,10 @@ fn sleeper(scope: Scope, seconds: &str) -> Service {
         id: ServiceId::new(format!("{PREFIX}web"), scope),
         program: "/usr/bin/sleep".to_owned(),
         arguments: vec![seconds.to_owned()],
-        upload: None,
-        environment: BTreeMap::new(),
         working_directory: Some(PathBuf::from("/tmp")),
-        user: None,
-        limits: Limits::default(),
-        logs: None,
-        after: BTreeSet::new(),
-        start: match scope {
-            Scope::User => Start::Login,
-            Scope::System => Start::Boot,
-        },
         restart: Restart::Always,
-        attempts: Attempts::Unlimited,
-        readiness: None,
         stop: Stop { signal: None, within: Duration::from_secs(5) },
+        ..
     }
 }
 
@@ -155,23 +144,29 @@ async fn a_timer_is_armed_once_and_removed_with_its_units() -> Result<(), Box<dy
     let (_container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
     let id = ServiceId::new(format!("{PREFIX}export"), Scope::System);
-    let scheduled = ScheduledService {
+    let timer = Service {
         id: id.clone(),
-        schedule: Schedule::Interval(Duration::from_hours(1)),
         program: "/usr/bin/true".to_owned(),
-        arguments: Vec::new(),
         environment: BTreeMap::from([("REGION".to_owned(), "west".to_owned())]),
-        working_directory: None,
+        schedule: Some(Schedule::Interval(Duration::from_hours(1))),
         background: true,
+        ..
     };
-    let change = services.plan_schedule(&scheduled).await?;
-    assert_matches!(change.action, Action::Start(_));
-    services.apply_change(&change).await.map_err(first)?;
+    let reconcile = async |wanted: &[Service]| {
+        services.reconcile(&id.name, wanted, ONE).await.map_err(first)?;
+        let settled = services.plan(&id.name, wanted, &services.observe(&id.name, wanted).await.map_err(first)?).map_err(first)?;
+        Ok::<_, ServiceError>(settled.stages().flatten().map(|change| change.action.clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(reconcile(core::slice::from_ref(&timer)).await?, [Action::Unchanged]);
     let armed = services.status(Scope::System, &id.name).await?.ok_or("systemd runs in the container")?;
-    assert!(armed.is_armed() && armed.next.is_some(), "{armed:?}");
-    assert_eq!(services.plan_schedule(&scheduled).await?.action, Action::Unchanged);
-    let removal = services.plan_schedule_removal(id.clone()).await?;
-    services.apply_change(&removal).await.map_err(first)?;
-    assert_eq!(services.plan_schedule_removal(id).await?.action, Action::Unchanged);
+    assert!(armed.is_active() && armed.enabled == Some(true) && armed.next.is_some(), "{armed:?}");
+    let daemon = Service { schedule: None, background: false, program: "/usr/bin/sleep".to_owned(), arguments: vec!["600".to_owned()], ..timer.clone() };
+    assert_eq!(reconcile(core::slice::from_ref(&daemon)).await?, [Action::Unchanged]);
+    assert_matches!(services.status(Scope::System, &id.name).await?.unwrap_or_default().process, ProcessState::Running { .. }, "a service took over the timer's name");
+    assert_eq!(reconcile(core::slice::from_ref(&timer)).await?, [Action::Unchanged]);
+    let armed = services.status(Scope::System, &id.name).await?.unwrap_or_default();
+    assert!(armed.is_active() && armed.next.is_some() && !matches!(armed.process, ProcessState::Running { .. }), "{armed:?}");
+    assert_eq!(reconcile(&[]).await?, []);
+    assert!(!services.status(Scope::System, &id.name).await?.unwrap_or_default().is_active(), "no timer stays behind");
     Ok(())
 }

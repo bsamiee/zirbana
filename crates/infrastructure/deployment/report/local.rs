@@ -1,5 +1,5 @@
-use core::fmt;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, HealthStatusEnum};
@@ -139,11 +139,9 @@ where for<'any> &'any C: Into<Option<&'any Plan>> {
     };
     let engine = install
         .iter()
-        .flat_map(|Installation { version, differs, timer }| {
-            [
-                row(Resource::Engine, format!("{version} {}", timer.service.scope), if *differs { Action::Write } else { Action::Unchanged }),
-                row(Resource::Timer, timer.service.name.clone(), action(&timer.action)),
-            ]
+        .flat_map(|Installation { version, scope, differs, timer }| {
+            let copy = row(Resource::Engine, format!("{version} {scope}"), if *differs { Action::Write } else { Action::Unchanged });
+            iter::chain([copy], timer.stages().flatten().map(|change| row(Resource::Timer, change.service.name.clone(), action(&change.action))))
         })
         .collect();
     let guest = guest.as_ref().map(|change| match change {

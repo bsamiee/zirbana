@@ -91,6 +91,7 @@ pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero
         },
         readiness,
         stop: supervision::Stop { signal: stop.signal.map(signal_of), within: stop.within.into() },
+        ..
     }
 }
 
@@ -190,9 +191,5 @@ pub(crate) async fn reconcile(
     let found = find_programs(&host, Manager::Systemd.default_path().as_ref(), &wanted, bound).await?;
     let wanted = resolve_programs(wanted, &found).map_err(refused)?;
     let services = wanted.iter().map(|daemon| service(&prefix, daemon, home, root)).collect::<Vec<_>>();
-    let manager = manager(host, home);
-    manager.recover(&prefix, bound).await?;
-    let observation = manager.observe(&prefix, &services).await?;
-    let plan = manager.plan(&prefix, &services, &observation).map_err(|failures| refusals(failures, &prefix).map_or_else(DeploymentError::from, refused))?;
-    Ok(manager.apply(&plan, bound).await?)
+    manager(host, home).reconcile(&prefix, &services, bound).await.map_err(|failures| refusals(failures, &prefix).map_or_else(DeploymentError::from, refused))
 }

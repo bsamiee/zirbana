@@ -5,17 +5,13 @@ use std::path::{Path, PathBuf};
 
 use zirbana_machine::commands::Privilege;
 
+use crate::schedule::Schedule;
 use crate::supervision::{Attempts, Check, Limits, Logs, Restart, Scope, Start, Stop};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 impl From<Scope> for Privilege {
-    fn from(scope: Scope) -> Self {
-        match scope {
-            Scope::User => Self::User,
-            Scope::System => Self::Root,
-        }
-    }
+    fn from(scope: Scope) -> Self { if scope == Scope::System { Self::Root } else { Self::User } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize, derive_more::Display)]
@@ -36,19 +32,21 @@ impl ServiceId {
 pub struct Service {
     pub id: ServiceId,
     pub program: String,
-    pub arguments: Vec<String>,
-    pub upload: Option<PathBuf>,
-    pub environment: BTreeMap<String, String>,
-    pub working_directory: Option<PathBuf>,
-    pub user: Option<String>,
-    pub limits: Limits,
-    pub logs: Option<Logs>,
-    pub after: BTreeSet<String>,
-    pub start: Start,
-    pub restart: Restart,
-    pub attempts: Attempts,
-    pub readiness: Option<Readiness>,
-    pub stop: Stop,
+    pub arguments: Vec<String> = Vec::new(),
+    pub upload: Option<PathBuf> = None,
+    pub environment: BTreeMap<String, String> = BTreeMap::new(),
+    pub working_directory: Option<PathBuf> = None,
+    pub user: Option<String> = None,
+    pub limits: Limits = Limits { memory: None, cpus: None, files: None },
+    pub logs: Option<Logs> = None,
+    pub after: BTreeSet<String> = BTreeSet::new(),
+    pub start: Start = Start::Login,
+    pub schedule: Option<Schedule> = None,
+    pub background: bool = false,
+    pub restart: Restart = Restart::Never,
+    pub attempts: Attempts = Attempts::Unlimited,
+    pub readiness: Option<Readiness> = None,
+    pub stop: Stop = Stop { signal: None, within: Duration::from_secs(10) },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,13 +69,6 @@ pub enum FileKind {
 impl FileKind {
     #[must_use]
     pub fn of(path: &Path) -> Option<Self> { path.extension().and_then(OsStr::to_str).and_then(|extension| extension.parse().ok()) }
-
-    pub(crate) const fn mode(self) -> u32 {
-        match self {
-            Self::Service | Self::Timer | Self::Logs => 0o644,
-            Self::Plist | Self::Env | Self::Journal => 0o600,
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

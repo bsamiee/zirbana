@@ -94,7 +94,7 @@ done"#;
                     None => Holder::Process(process.parse::<u32>().map_err(|source| machine.malformed(field, Some(source.into())))?),
                 };
                 let nodes = gpu(uuid).and_then(|name| gpus.get(&name));
-                Ok((holder, nodes.ok_or_else(|| machine.malformed(&format!("CDI device for process {process} on `{uuid}`"), None))?))
+                Ok((holder, nodes.ok_or_else(|| machine.malformed(format!("CDI device for process {process} on `{uuid}`"), None))?))
             })
             .collect::<Result<Vec<_>, DeviceError>>()?;
         let holders = |nodes: &BTreeSet<String>| declared.iter().chain(&computing).filter(|(_, held)| nodes.is_subset(held)).map(|(holder, _)| holder.clone()).collect();

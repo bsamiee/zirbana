@@ -66,9 +66,6 @@ pub struct ServiceStatus {
 impl ServiceStatus {
     #[must_use]
     pub fn is_active(&self) -> bool { self.active.map_or(self.process != ProcessState::NotLoaded, |state| matches!(state, ActiveState::Active | ActiveState::Activating | ActiveState::Reloading)) }
-
-    #[must_use]
-    pub fn is_armed(&self) -> bool { self.is_active() && self.enabled != Some(false) }
 }
 
 #[derive(Debug, Default)]
@@ -102,8 +99,7 @@ impl ServiceManager {
             let Some(supervisor) = supervisor else { return Ok(Observation { files, offline: BTreeSet::from([scope]), ..observed }) };
             let units = files.keys().filter(|path| matches!(FileKind::of(path), Some(FileKind::Service | FileKind::Plist)));
             let installed = units.filter_map(|path| path.file_stem()?.to_str().map(str::to_owned)).collect();
-            let limited = scope == Scope::User && wanted().any(|service| service.limits.files.is_some());
-            let limit = OptionFuture::from(limited.then(|| supervisor.open_file_limit()));
+            let limit = OptionFuture::from((scope == Scope::User).then(|| supervisor.open_file_limit()));
             let (loaded, limit) = tokio::join!(supervisor.services(prefix, installed), limit);
             let loaded = loaded?.into_iter().map(|(name, status)| (ServiceId::new(name, scope), status)).collect();
             Ok::<_, ServiceError>(Observation { files, services: loaded, open_file_limit: limit.transpose()?.flatten(), ..observed })

@@ -9,7 +9,7 @@ use nonempty_collections::nev;
 use serde_json::{Value, json};
 use zirbana_machine::files::Entry;
 use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Field, Manager, Schedule, ScheduledService, ServiceError, ServiceId};
+use zirbana_service_manager::{Field, Manager, Schedule, Service, ServiceError, ServiceId};
 
 use super::fixtures::{home, property_list, sections, services, unit};
 
@@ -17,21 +17,13 @@ use super::fixtures::{home, property_list, sections, services, unit};
 
 const EXPORT: &str = "example.export";
 
-fn export(scope: Scope, schedule: Schedule) -> ScheduledService {
-    ScheduledService {
-        id: ServiceId::new(EXPORT.to_owned(), scope),
-        schedule,
-        program: "/opt/bin/export".to_owned(),
-        arguments: ["--region", "west %2"].map(str::to_owned).into(),
-        environment: BTreeMap::new(),
-        working_directory: None,
-        background: false,
-    }
+fn export(scope: Scope, schedule: Schedule) -> Service {
+    Service { id: ServiceId::new(EXPORT.to_owned(), scope), program: "/opt/bin/export".to_owned(), arguments: ["--region", "west %2"].map(str::to_owned).into(), schedule: Some(schedule), .. }
 }
 
-fn files(manager: Manager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> { services(manager, Path::new(home(manager))).schedule_files(scheduled) }
+fn files(manager: Manager, scheduled: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> { services(manager, Path::new(home(manager))).files(scheduled) }
 
-fn units(scheduled: &ScheduledService, folder: &str) -> Result<[String; 2], Box<dyn Error>> {
+fn units(scheduled: &Service, folder: &str) -> Result<[String; 2], Box<dyn Error>> {
     let files = files(Manager::Systemd, scheduled)?;
     let timer = Path::new(folder).join("example.export.timer");
     let link = Path::new(folder).join("timers.target.wants/example.export.timer");
@@ -44,7 +36,7 @@ fn units(scheduled: &ScheduledService, folder: &str) -> Result<[String; 2], Box<
 #[test]
 fn daily_schedules_take_each_distinct_time_and_the_precision_their_manager_has() -> Result<(), Box<dyn Error>> {
     let patterns = nev!["49 22 * * *".parse()?, "13 7 * * *".parse()?, "49 22 * * *".parse()?];
-    let job = ScheduledService { working_directory: Some(PathBuf::from("/srv/export")), ..export(Scope::System, Schedule::Calendar { patterns, zone: None }) };
+    let job = Service { working_directory: Some(PathBuf::from("/srv/export")), ..export(Scope::System, Schedule::Calendar { patterns, zone: None }) };
     let list = property_list(&files(Manager::Launchd, &job)?, "/Library/LaunchDaemons/example.export.plist")?;
     assert_eq!(
         ["Label", "LimitLoadToSessionType", "RunAtLoad", "KeepAlive", "StartCalendarInterval", "StartInterval", "ProgramArguments", "WorkingDirectory"]
@@ -62,9 +54,11 @@ fn daily_schedules_take_each_distinct_time_and_the_precision_their_manager_has()
     );
     let [timer, service] = units(&job, "/etc/systemd/system")?;
     assert_eq!(sections(&timer)?, BTreeMap::from([("Timer", vec!["OnCalendar=*-*-* 07:13:00", "OnCalendar=*-*-* 22:49:00", "Persistent=true"]), ("Install", vec!["WantedBy=timers.target"])]));
-    assert_eq!(sections(&service)?, BTreeMap::from([("Service", vec![r#"ExecStart=:/opt/bin/export --region "west %%2""#, "Type=oneshot", "WorkingDirectory=/srv/export"])]));
+    let run =
+        vec![r#"ExecStart=:/opt/bin/export --region "west %%2""#, "Restart=no", "StandardError=journal", "StandardOutput=journal", "TimeoutStopSec=10", "Type=oneshot", "WorkingDirectory=/srv/export"];
+    assert_eq!(sections(&service)?, BTreeMap::from([("Unit", vec!["StartLimitIntervalSec=0"]), ("Service", run)]));
     let precise = nev!["13 7 * * *".parse()?, "2 13 7 * * *".parse()?];
-    let job = ScheduledService { schedule: Schedule::Calendar { patterns: precise.clone(), zone: None }, ..job };
+    let job = Service { schedule: Some(Schedule::Calendar { patterns: precise.clone(), zone: None }), ..job };
     assert_matches!(files(Manager::Launchd, &job), Err(ServiceError::Unsupported { field: Field::Schedule, found, .. }) if found == precise.last().to_string());
     let [seconds, _] = units(&job, "/etc/systemd/system")?;
     assert_eq!(sections(&seconds)?.get("Timer").map(Vec::as_slice), Some(["AccuracySec=1us", "OnCalendar=*-*-* 07:13:00", "OnCalendar=*-*-* 07:13:02", "Persistent=true"].as_slice()));
@@ -79,7 +73,7 @@ fn an_interval_keeps_the_precision_of_its_manager() -> Result<(), Box<dyn Error>
         ["LimitLoadToSessionType", "StartInterval", "StartCalendarInterval", "RunAtLoad", "WorkingDirectory"].map(|key| list.get(key).unwrap_or(&Value::Null)),
         [&json!(["Aqua", "Background"]), &json!(23), &Value::Null, &json!(false), &Value::Null],
     );
-    let job = ScheduledService { schedule: Schedule::Interval(Duration::new(23, 1_000)), ..job };
+    let job = Service { schedule: Some(Schedule::Interval(Duration::new(23, 1_000))), ..job };
     assert_matches!(files(Manager::Launchd, &job), Err(ServiceError::Unsupported { field: Field::Schedule, found, .. }) if found == "23s 1µs");
     let [timer, _] = units(&job, "/home/dev/.config/systemd/user")?;
     assert_eq!(sections(&timer)?, BTreeMap::from([("Timer", vec!["AccuracySec=1us", "OnActiveSec=23000001us", "OnUnitActiveSec=23000001us"]), ("Install", vec!["WantedBy=timers.target"])]));
@@ -94,7 +88,7 @@ fn weekdays_stay_distinct_and_a_zone_applies_where_the_manager_has_one() -> Resu
     let mut calendar = list.get("StartCalendarInterval").and_then(Value::as_array).ok_or("weekday calendar is missing")?.clone();
     calendar.sort_by_key(|entry| entry.get("Weekday").and_then(Value::as_i64));
     assert_eq!(calendar, [json!({"Hour":18,"Minute":24}), json!({"Weekday":0,"Hour":9,"Minute":35}), json!({"Weekday":3,"Hour":9,"Minute":35})], "{list}");
-    let job = ScheduledService { schedule: Schedule::Calendar { patterns, zone: Some(TimeZone::UTC) }, ..job };
+    let job = Service { schedule: Some(Schedule::Calendar { patterns, zone: Some(TimeZone::UTC) }), ..job };
     let [timer, _] = units(&job, "/etc/systemd/system")?;
     assert_eq!(
         sections(&timer)?.get("Timer").map(Vec::as_slice),

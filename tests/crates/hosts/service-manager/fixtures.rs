@@ -1,13 +1,12 @@
 use core::error::Error;
-use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
 use serde_json::Value;
 use zirbana_machine::Machine;
 use zirbana_machine::files::Entry;
-use zirbana_service_manager::supervision::{Attempts, Limits, Restart, Scope, Start, Stop};
+use zirbana_service_manager::supervision::{Restart, Scope, Start};
 use zirbana_service_manager::{Folders, Manager, Service, ServiceId, ServiceManager};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -32,26 +31,11 @@ pub(super) fn services(manager: Manager, home: &Path) -> ServiceManager {
 
 pub(super) fn service(name: &str, scope: Scope, command: &[&str]) -> Service {
     let (program, arguments) = command.split_first().map_or((String::new(), Vec::new()), |(program, arguments)| ((*program).to_owned(), arguments.iter().map(|word| (*word).to_owned()).collect()));
-    Service {
-        id: ServiceId::new(format!("{PREFIX}{name}"), scope),
-        program,
-        arguments,
-        upload: None,
-        environment: BTreeMap::new(),
-        working_directory: None,
-        user: None,
-        limits: Limits::default(),
-        logs: None,
-        after: BTreeSet::new(),
-        start: match scope {
-            Scope::User => Start::Login,
-            Scope::System => Start::Boot,
-        },
-        restart: Restart::OnFailure,
-        attempts: Attempts::Unlimited,
-        readiness: None,
-        stop: Stop { signal: None, within: Duration::from_secs(10) },
-    }
+    let start = match scope {
+        Scope::User => Start::Login,
+        Scope::System => Start::Boot,
+    };
+    Service { id: ServiceId::new(format!("{PREFIX}{name}"), scope), program, arguments, start, restart: Restart::OnFailure, .. }
 }
 
 pub(super) fn sync() -> Service { service("sync", Scope::User, &["/opt/sync/sync", "--watch"]) }
