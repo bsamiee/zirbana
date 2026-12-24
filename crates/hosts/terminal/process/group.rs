@@ -87,7 +87,9 @@ impl Group {
                     }
                 }
             }
-            sleep(grace).await;
+            if exited.is_cancelled() {
+                sleep(grace).await;
+            }
             closed.cancel();
         };
         let done = tokio::select! {

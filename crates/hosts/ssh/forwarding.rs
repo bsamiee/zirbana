@@ -97,7 +97,7 @@ struct Route {
 impl Routes {
     pub(crate) async fn incoming(self, host: String, port: u32, channel: Channel<Msg>, reply: ChannelOpenHandle) {
         let Some(Route { target: Some(target), ended, relays }) = self.find(&host, port).await else { return };
-        relays.clone().spawn(async move {
+        relays.spawn(async move {
             let relaying = async {
                 match TcpStream::connect(target).await {
                     Ok(socket) => {
