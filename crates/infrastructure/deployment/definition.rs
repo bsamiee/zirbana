@@ -14,7 +14,7 @@ use tokio_util::io::InspectWriter;
 use zirbana::diagnostics::{Diagnostic, SourceMap, SourcePosition};
 use zirbana::project::{Document, DocumentError, Project};
 use zirbana_terminal::capture::Capture;
-use zirbana_terminal::process::{ExitStatus, Group, Output};
+use zirbana_terminal::process::{ExitStatus, Group};
 
 use crate::errors::both;
 use crate::host::{Host, Run};
@@ -149,9 +149,9 @@ async fn evaluate(folder: &Path, path: &OsStr) -> Result<Definition, DeploymentE
     });
     let mut faults = Capture::default();
     let shown = (stderr(), InspectWriter::new(stderr(), |bytes| faults.push(bytes)));
-    let ended = Group::capture(&mut command, None, shown, Duration::from_secs(1), pending::<!>()).await;
-    let ended = ended.and_then(|Output { status, wait_error, .. }| status.ok_or_else(|| wait_error.unwrap_or_else(|| ErrorKind::TimedOut.into())));
-    match ended.map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source).during("evaluate the definition"))? {
+    let running = Group::capture(&mut command, None, shown, Duration::ZERO, pending::<!>()).await;
+    let Ok(ended) = running.map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source).during("evaluate the definition"))?;
+    match ended {
         ExitStatus::Exited(0) => (),
         status => return Err(DefinitionError::Failed { language, status, stderr: String::from_utf8_lossy(&Vec::<u8>::from(faults.finish())).into_owned() }.into()),
     }
