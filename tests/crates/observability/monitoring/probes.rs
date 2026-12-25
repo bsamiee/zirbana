@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Redirect;
 use axum::routing::get;
 use futures::{StreamExt, stream};
@@ -38,6 +38,8 @@ async fn served() -> io::Result<(String, JoinSet<io::Result<()>>)> {
         .route("/ready", get(async || "ready"))
         .route("/missing", get(async || StatusCode::NOT_FOUND))
         .route("/moved", get(async || Redirect::temporary("/ready")))
+        .route("/named", get(async |headers: HeaderMap| if headers.contains_key("user-agent") { StatusCode::OK } else { StatusCode::FORBIDDEN }))
+        .route("/endless", get(async || Body::from_stream(stream::repeat_with(|| Ok::<_, io::Error>(Bytes::from_static(&[0; 8_192]))))))
         .route("/stalled", get(async move || stalled()));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?.to_string();
@@ -60,8 +62,11 @@ fn certificate(expires: i32) -> Result<(CertificateDer<'static>, ServerConfig), 
 #[case::missing("http", "/missing", Some(404), Some("404"))]
 #[case::moved("http", "/moved", Some(307), Some("307"))]
 #[case::stalled("http", "/stalled", Some(200), Some("timeout"))]
+#[case::named("http", "/named", Some(200), None)]
+#[case::endless("http", "/endless", Some(200), None)]
 #[case::connected("tcp", "", None, None)]
 #[case::plain_where_tls_is_due("tls", "", None, Some("tls"))]
+#[case::plain_where_https_is_due("https", "/ready", None, Some("tls"))]
 #[tokio::test]
 async fn a_check_reports_the_answer_or_the_step_that_failed(#[case] scheme: &str, #[case] path: &str, #[case] status: Option<u16>, #[case] failure: Option<&str>) -> Result<(), Failure> {
     let (address, _serving) = served().await?;
@@ -79,6 +84,17 @@ async fn a_check_accepts_the_stated_statuses_and_shows_no_credentials() -> Resul
     let request = HttpRequest { expected: StatusCode::NOT_FOUND..=StatusCode::NOT_FOUND, ..endpoint.into() };
     let check = Probe::new(PROBE, Target::Http(request), &[], PATIENCE)?.check().await;
     assert_eq!((check.answer.failure, check.endpoint), (None, format!("http://{address}/missing")));
+    Ok(())
+}
+
+#[rstest]
+#[case::tcp("tcp://[::1]:1")]
+#[case::tls("tls://[::1]:1")]
+#[case::http("http://[::1]:1/")]
+#[tokio::test]
+async fn a_check_of_an_ipv6_address_names_its_endpoint_as_a_url(#[case] endpoint: &str) -> Result<(), Failure> {
+    let check = Probe::new(PROBE, Target::try_from(endpoint.parse::<Url>()?)?, &[], PATIENCE)?.check().await;
+    assert_eq!((check.endpoint.as_str(), check.answer.failure.map(|failure| failure.kind)), (endpoint, Some("connect".to_owned())));
     Ok(())
 }
 

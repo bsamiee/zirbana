@@ -38,6 +38,7 @@ opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 reqwest = { workspace = true, features = ["gzip", "rustls"] }
+rust_decimal = { workspace = true, features = ["serde-with-float", "std"] }
 rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
@@ -58,6 +59,7 @@ rstest.workspace = true
 sqlx-sqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
+zirbana-faults.workspace = true
 
 # --- [LINTS] ----------------------------------------------------------------------------
 

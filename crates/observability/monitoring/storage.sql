@@ -1,3 +1,5 @@
+INSERT OR IGNORE INTO retention VALUES ('checks', 90 * 24 * 3600 * 1000000000);
+
 CREATE TABLE IF NOT EXISTS monitoring_probe (
     id INTEGER PRIMARY KEY,
     subject TEXT NOT NULL UNIQUE

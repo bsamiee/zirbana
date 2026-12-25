@@ -5,6 +5,7 @@ use jiff::{SignedDuration, Timestamp};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::property_test;
+use rust_decimal::Decimal;
 use zirbana_monitoring::ServiceLevelObjective;
 use zirbana_monitoring::objectives::{Availability, Outage};
 use zirbana_monitoring::probes::{CheckResult, ProbeIdentity};
@@ -26,7 +27,7 @@ fn an_objective_is_decided_once_no_missing_check_can_change_it(
 ) {
     let origin = Timestamp::from_second(600_000).expect("a time");
     let at = |slot: i64, second: i64| origin + SignedDuration::from_secs(60 * slot + second);
-    let objective = ServiceLevelObjective::new(f64::from(target) / 1_000.0, MINUTE * window, MINUTE, []).map_err(|refused| TestCaseError::fail(refused.to_string()))?;
+    let objective = ServiceLevelObjective::new(Decimal::new(target.into(), 3), MINUTE * window, MINUTE, []).map_err(|refused| TestCaseError::fail(refused.to_string()))?;
     let report = objective.evaluate(PROBE, checks.iter().map(|&(slot, second, failure)| checked(at(slot, second), failure)), at(window.into(), 30));
 
     let mut slots = BTreeMap::<i64, (Vec<(Timestamp, &str)>, Vec<Timestamp>)>::new();

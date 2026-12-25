@@ -9934,6 +9934,7 @@ dependencies = [
  "reqwest",
  "rstest",
  "russh",
+ "rust_decimal",
  "rustix",
  "schemars 1.2.3",
  "secrecy",
@@ -10361,6 +10362,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rstest",
+ "rust_decimal",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -10372,6 +10374,7 @@ dependencies = [
  "tokio-rustls",
  "url",
  "x509-cert",
+ "zirbana-faults",
  "zirbana-telemetry",
 ]
 
@@ -10797,6 +10800,7 @@ dependencies = [
  "nonempty-collections",
  "opentelemetry",
  "opentelemetry-proto",
+ "opentelemetry-semantic-conventions",
  "redis",
  "rstest",
  "secrecy",
