@@ -1,4 +1,5 @@
 use core::iter;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
@@ -8,8 +9,8 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
-use zirbana::machine::{Capacity, Machine, Reach, Retirement, Ssh};
-use zirbana::names::Name;
+use zirbana::machine::{Capacity, Connection, Machine, Reach, Retirement, Ssh};
+use zirbana::names::{Name, UserName};
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::{Lookup, Observation, Recorded, Refusal, Supplier};
 use zirbana_compute::machines::{self, BootDisk, Change, NetworkAttachment, Power, PowerState};
@@ -130,7 +131,7 @@ pub(crate) fn provider_scope(capacity: &Capacity) -> Result<Value, serde_json::E
 // --- [LIFECYCLE]
 
 pub(crate) fn work(machine: &Machine) -> Result<Value, serde_json::Error> {
-    let login = login(machine).ok().map(|login| (login.user, login.private));
+    let login = login(machine).ok().map(|login| (login.user, login.port, login.private));
     Ok(json!({ "capacity": serde_json::to_value(&machine.capacity)?, "origin": serde_json::to_value(&machine.origin)?, "login": serde_json::to_value(login)? }))
 }
 
@@ -142,7 +143,9 @@ pub(crate) async fn converge(
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
     let ordered = step.request.work.get("capacity").map(serde_path_to_error::deserialize).transpose()?;
-    let machine = &Machine { capacity: ordered.unwrap_or_else(|| machine.capacity.clone()), ..machine.clone() };
+    let entered = step.request.work.get("login").map(serde_path_to_error::deserialize::<_, Option<(UserName, NonZero<u16>, Option<bool>)>>).transpose()?.flatten();
+    let connection = entered.map_or_else(|| machine.connection.clone(), |(user, port, private)| Connection { user: Some(user), port: Some(port), private, ..machine.connection.clone() });
+    let machine = &Machine { capacity: ordered.unwrap_or_else(|| machine.capacity.clone()), connection, ..machine.clone() };
     let (held, address) = (allocated(machine, state)?, step.change.address.clone());
     let account = connections.accounts.compute(&machine.capacity, machine.origin.id()).await?;
     let (machines, size) = (account.machines(), size(&machine.capacity).ok_or_else(|| unsupported(machine, "no provider supplies it"))?);

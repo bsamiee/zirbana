@@ -422,3 +422,16 @@ async fn one_change_at_a_time_acts_on_a_machine(#[case] disks: &[(&str, Option<&
     assert_eq!(waits, want, "each change and what it waits for");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_disk_stated_as_detached_leaves_its_machine_before_that_machine_starts() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    studio.attached("disk:data", "machine:web").await?;
+    let plan = Box::pin(inspect(&Run::new("plan", Timestamp::now()), studio.project.document(), &Target::Named(studio.environment.clone()), &BTreeSet::new(), &studio.host, false)).await?;
+    let changes = plan.changes.ok_or("the plan names no changes")?;
+    let attachment = "disk:data/attachment".parse::<Address>()?;
+    let left = changes.iter().filter(|change| change.address == attachment).map(|change| change.action).collect::<Vec<_>>();
+    assert_eq!(left, [Action::Remove]);
+    assert!(changes.iter().any(|change| change.address.kind() == Kind::Machine && change.after.contains(&attachment)));
+    Ok(())
+}

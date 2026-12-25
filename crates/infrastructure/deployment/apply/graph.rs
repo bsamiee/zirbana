@@ -303,10 +303,11 @@ impl<'plan> Planning<'plan> {
         });
         let assets = self.named.assets().flat_map(|asset| {
             let held = storage::work(asset, self.named).map(|work| Wanted::new(asset.address(), Goal::Supplied(acquisition(asset.origin())), work).needing(asset.dependency()));
-            let attached = asset.attachment().map(|target| {
-                let work = serde_json::to_value(target)?;
-                Ok(Wanted::new(asset.address().child(Segment::Attachment), Goal::Supplied(Action::Update), work).needing([asset.address(), target.into()]))
-            });
+            let attachment = asset.address().child(Segment::Attachment);
+            let attached = match asset.attachment() {
+                Some(target) => Some(serde_json::to_value(target).map(|work| Wanted::new(attachment, Goal::Supplied(Action::Update), work).needing([asset.address(), target.into()]))),
+                None => self.state.record(&attachment).filter(|record| !record.is_vacant()).map(|_| Ok(Wanted::new(attachment, Goal::Withdrawn, Value::Null).needing([asset.address()]))),
+            };
             iter::once(held).chain(attached)
         });
         let left = self.topology.obsolete(self.state).into_iter().map(|address| Ok(Wanted::new(address, Goal::Withdrawn, Value::Null)));
