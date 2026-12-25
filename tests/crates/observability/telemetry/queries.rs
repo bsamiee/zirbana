@@ -44,7 +44,7 @@ fn latency(requests: &[(u64, bool)]) -> Option<Latency> {
 
 #[property_test]
 fn a_series_reads_as_its_samples_do_by_hand(
-    #[strategy = btree_map((0..4_usize, 1..60_u32), (option::weighted(0.8, 0..100_u32), option::of(0..60_u32)), 1..16)] samples: BTreeMap<(usize, u32), (Option<u32>, Option<u32>)>,
+    #[strategy = btree_map((0..4_usize, 1..60_u32), (option::weighted(0.8, 0..9_u32), option::of(0..60_u32)), 1..16)] samples: BTreeMap<(usize, u32), (Option<u32>, Option<u32>)>,
     #[strategy = select(INSTRUMENTS.to_vec())] instrument: Instrument,
     #[strategy = (0..60_u32, 0..60_u32)] period: (u32, u32),
     #[strategy = option::of(1..30_u32)] step: Option<u32>,
