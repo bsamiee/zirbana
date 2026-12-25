@@ -157,6 +157,7 @@ impl Scope for Team {
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
         let Some(found) = self.client.find::<Answer<Action>>(["actions", &id.to_string()]).await? else { return Ok(Progress::Expired) };
+        (found.item.id == id).ok_or_else(|| ProviderError::sdk(PROVIDER, "read the action")(format!("requested action {id}, received {}", found.item.id)))?;
         match found.item.status.as_deref() {
             Some("in-progress") => Ok(Progress::Pending { after: None }),
             Some("completed") => Ok(Progress::Finished),
