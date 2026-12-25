@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
+use futures::future::OptionFuture;
 use itertools::Either;
+use tokio::sync::Mutex;
 use zirbana::app::App;
 use zirbana::app::process::Trigger;
 use zirbana::names::{Key, Name};
@@ -17,53 +19,55 @@ use zirbana_provisioning::graph::Action;
 
 use super::task::{Attempt, DatabaseIdentity, Purpose, Task};
 use crate::DeploymentError;
-use crate::record::Record;
 use crate::services::Services;
 use crate::state::Claim;
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) async fn reconcile(
-    services: &Services<'_>,
-    (docker, record): (&Docker, &Record),
-    definition: (&Document, &[Instance]),
-    assigned: Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>,
-    retires: bool,
-    claim: &Claim,
-    settled: impl Fn(&Address, Result<(), DeploymentError>),
-) -> Result<Vec<(Address, DeploymentError)>, DeploymentError> {
-    let intended = async |instance: &Name, created: &BTreeSet<String>| intend(definition, (instance, created), assigned, claim).await;
-    services.reconcile(docker, record, retires, intended, settled).await
+pub(crate) struct Contents<'run> {
+    pub docker: &'run Docker,
+    pub document: &'run Document,
+    pub instances: &'run [Instance],
+    pub assigned: Option<(BTreeSet<Id<{ Kind::App }>>, &'run Id<{ Kind::Machine }>)>,
+    pub proxies: &'run Mutex<()>,
+    pub claim: &'run Claim,
 }
 
-async fn intend(
-    (document, instances): (&Document, &[Instance]),
-    (instance, created): (&Name, &BTreeSet<String>),
-    assigned: Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>,
-    claim: &Claim,
-) -> Result<(), DeploymentError> {
-    let bindings = Bindings::new(instances);
-    let requested = requests(document).filter(|(app, ..)| assigned.is_none_or(|(apps, _)| apps.contains(&app.id))).filter_map(|(app, process, key)| {
-        let task = |(owner, database): (&Name, &str)| {
-            let purpose = Purpose::Database { instance: owner.clone(), name: database.to_owned(), identity: None };
-            (owner == instance && created.contains(database))
-                .then(|| (Address::from(&ProcessReference { app: app.id.clone(), process }), Attempt::new(purpose, assigned.map(|(_, machine)| machine.clone()))))
-        };
-        binding(app, &bindings, key).map(|bound| bound.and_then(task)).transpose()
-    });
-    let requested = requested.collect::<Result<Vec<_>, _>>()?;
-    if requested.is_empty() {
-        return Ok(());
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Contents<'_> {
+    pub(crate) async fn reconcile(&self, services: &Services<'_>, retires: bool, settled: impl Fn(&Address, Result<(), DeploymentError>)) -> Result<(), DeploymentError> {
+        let _writing = OptionFuture::from(services.shares_a_proxy().then(|| self.proxies.lock())).await;
+        let record = self.claim.state().contents.record.clone();
+        let failures = services.reconcile(self.docker, &record, retires, async |instance, created| self.intend(instance, created).await, settled).await?;
+        DeploymentError::all(failures.into_iter().map(|(_, error)| error))
     }
-    claim
-        .update(|state| {
-            requested.into_iter().try_for_each(|(address, attempt)| {
-                let attempt = serde_json::to_value(attempt)?;
-                state.records.entry(address).or_default().intend(Action::Run, serde_json::Value::Null, attempt);
+
+    async fn intend(&self, instance: &Name, created: &BTreeSet<String>) -> Result<(), DeploymentError> {
+        let bindings = Bindings::new(self.instances);
+        let seeded = self
+            .document
+            .apps
+            .iter()
+            .filter(|app| self.assigned.as_ref().is_none_or(|(apps, _)| apps.contains(&app.id)))
+            .flat_map(|app| app.processes().filter_map(move |(name, process)| if let Trigger::Seed(key) = &process.run { Some((app, name, key)) } else { None }));
+        let requested = seeded.filter_map(|(app, process, key)| {
+            let attempt = |(owner, database): (&Name, &str)| {
+                let purpose = Purpose::Database { instance: owner.clone(), name: database.to_owned(), identity: None };
+                let task = Address::from(&ProcessReference { app: app.id.clone(), process: process.clone() });
+                (owner == instance && created.contains(database)).then(|| (task, Attempt::new(purpose, self.assigned.as_ref().map(|(_, machine)| (*machine).clone()))))
+            };
+            binding(app, &bindings, key).map(|bound| bound.and_then(attempt)).transpose()
+        });
+        let requested = requested.map(|attempt| attempt.and_then(|(address, attempt)| Ok((address, serde_json::to_value(attempt)?)))).collect::<Result<Vec<_>, DeploymentError>>()?;
+        let intending = (!requested.is_empty()).then(|| {
+            self.claim.update(|state| {
+                requested.into_iter().for_each(|(address, attempt)| _ = state.records.entry(address).or_default().intend(Action::Run, serde_json::Value::Null, attempt));
                 Ok(())
             })
-        })
-        .await
+        });
+        OptionFuture::from(intending).await.unwrap_or(Ok(()))
+    }
 }
 
 pub(super) async fn attempt(task: &Task<'_>, key: &Key, step: &Step<'_, Address, DeploymentError>) -> Result<Either<Outputs, Attempt>, DeploymentError> {
@@ -85,15 +89,6 @@ pub(crate) async fn database_identity(docker: &Docker, project: &Project, instan
     let unit = crate::ownership::unit(project, instance, None)?;
     let Identity { system: cluster, oid } = identity(docker, &unit, database).await?;
     Ok(DatabaseIdentity { cluster, oid })
-}
-
-fn requests(document: &Document) -> impl Iterator<Item = (&App, Name, &Key)> {
-    document.apps.iter().flat_map(|app| {
-        app.processes().filter_map(move |(name, process)| match &process.run {
-            Trigger::Seed(database) => Some((app, name.clone(), database)),
-            Trigger::Continuous | Trigger::Release => None,
-        })
-    })
 }
 
 fn binding<'instance>(app: &'instance App, bindings: &Bindings<'instance, ServiceEngine>, database: &Key) -> Result<Option<(&'instance Name, &'instance str)>, DeploymentError> {

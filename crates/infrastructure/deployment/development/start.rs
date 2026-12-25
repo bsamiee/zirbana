@@ -27,8 +27,9 @@ use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
 use crate::application::image::{Runnable, Sources, image};
 use crate::application::process::Launch;
+use crate::application::seeds::{Contents, database_identity};
 use crate::application::task::{Task, settle_interrupted};
-use crate::application::{AppHost, application, launching, seeds};
+use crate::application::{AppHost, application, launching};
 use crate::errors::both;
 use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::install_local;
@@ -217,12 +218,10 @@ impl<'run> Starting<'run> {
         let LocalEnvironment { document, resources, .. } = self.environment;
         let instance = resources.instances.iter().find(|held| held.address() == *address).map(Instance::name).ok_or_else(|| missing(address))?;
         let services = self.environment.resolved(&self.inputs).0.contents(instance, |_| true);
-        let _writing = OptionFuture::from(services.shares_a_proxy().then(|| self.proxies.lock())).await;
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
         let is_whole = resources.instances.iter().filter(|held| held.name() == instance).flat_map(|held| &held.shares).all(|share| !self.refused.contains(&share.owner));
-        let record = self.claim.state().contents.record.clone();
-        let failures = seeds::reconcile(&services, (&self.engine()?.docker, &record), (document, &resources.instances), None, is_whole, self.claim, settled).await?;
-        DeploymentError::all(failures.into_iter().map(|(_, error)| error))
+        let contents = Contents { docker: &self.engine()?.docker, document, instances: &resources.instances, assigned: None, proxies: &self.proxies, claim: self.claim };
+        contents.reconcile(&services, is_whole, settled).await
     }
 
     async fn relay(&self) -> Result<(), DeploymentError> {
@@ -301,7 +300,7 @@ impl<'run> Starting<'run> {
         let state = self.claim.state();
         let stored = state.contents.record.stored(instance)?.instance;
         let database = match share.kind {
-            ShareKind::Database { .. } => Some(seeds::database_identity(&self.engine()?.docker, &self.environment.project, instance, share.object()).await?),
+            ShareKind::Database { .. } => Some(database_identity(&self.engine()?.docker, &self.environment.project, instance, share.object()).await?),
             _ => None,
         };
         Ok(serde_json::to_value((stored.shares.get(&share.native_name), stored.volume_created_at, database))?)

@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io::{self, ErrorKind};
@@ -77,7 +78,7 @@ impl Sources {
             }
         };
         let located = located.into_iter().map(|(app, file)| (app.id.name().clone(), (file, OnceCell::new()))).collect();
-        let failed = failed.into_iter().map(|(name, error)| (name, rewrite_error(error, view_root, canonical_root))).collect();
+        let failed = failed.into_iter().map(|(name, error)| (name, located_at(error, view_root, canonical_root))).collect();
         Ok(Self {
             host: host.clone(),
             working,
@@ -168,22 +169,21 @@ impl Builds<'_> {
             Some(found) => Either::Left((app.id.name().clone(), found.map(Some))),
             None => Either::Right((app, engines)),
         });
-        let (mut settled, unread): (Vec<_>, Vec<_>) = recalled.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_map(core::convert::identity);
+        let (recalled, unread): (Vec<_>, Vec<_>) = recalled.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_map(core::convert::identity);
         let built = unread.iter().map(|(app, _)| *app).collect::<Vec<_>>();
-        let read = OptionFuture::from((!built.is_empty()).then(|| Sources::open(host, &built, bound))).await.transpose();
-        match read {
-            Err(error) => {
-                let reason = Report::new(error).to_string();
-                settled.extend(unread.into_iter().map(|(app, _)| (app.id.name().clone(), Err(DeploymentError::Reported(reason.clone())))));
-            }
-            Ok(sources) => {
-                self.sources = sources;
-                let builds = &*self;
-                let captured = stream::iter(unread).map(async |(app, engines)| (app.id.name().clone(), builds.captured(app, engines, saves).await));
-                settled.extend(captured.buffered(bound.get()).collect::<Vec<_>>().await);
-            }
-        }
-        let (planned, failed) = settled.into_iter().partition_map(|(app, outcome)| match outcome {
+        let opened = OptionFuture::from((!built.is_empty()).then(|| Sources::open(host, &built, bound))).await.transpose();
+        let unopened = opened.as_ref().err().map(|error| Report::new(error).to_string());
+        self.sources = opened.ok().flatten();
+        let builds = &*self;
+        let capturing = stream::iter(unread).map(async |(app, engines)| {
+            let captured = match &unopened {
+                Some(reason) => Err(DeploymentError::Reported(reason.clone())),
+                None => builds.captured(app, engines, saves).await,
+            };
+            (app.id.name().clone(), captured)
+        });
+        let captured = capturing.buffered(bound.get()).collect::<Vec<_>>().await;
+        let (planned, failed) = recalled.into_iter().chain(captured).partition_map(|(app, outcome)| match outcome {
             Ok(planned) => Either::Left((app, planned)),
             Err(error) => Either::Right((app, error)),
         });
@@ -237,10 +237,10 @@ impl Builds<'_> {
             let digest = images.get(machine).or_else(|| images.values().next()).ok_or_else(|| missing(app))?;
             let held = PinnedImage { reference: digest.to_string(), digest: digest.clone(), credential: None };
             let places = [Some(held), Some(named(&local(self.backend, app), digest)), self.repository.map(|repository| named(repository, digest))];
-            let mut found = None;
-            for (place, (docker, platform)) in places.iter().flatten().filter_map(|place| Some((place, engine?))) {
-                found = found.or(docker.image(&place.reference, Some(platform)).await?.filter(|image| image.has_digest(digest)).map(|_| place.clone()));
-            }
+            let searching = stream::iter(places.into_iter().flatten().filter_map(|place| Some((place, engine?)))).map(Ok::<_, DeploymentError>);
+            let searching =
+                searching.try_filter_map(async |(place, (docker, platform))| Ok(docker.image(&place.reference, Some(platform)).await?.filter(|image| image.has_digest(digest)).map(|_| place)));
+            let found = pin!(searching).try_next().await?;
             let image = match (found, self.repository) {
                 (Some(image), _) => image,
                 (None, Some(repository)) => self.registry.resolve(&repository.clone_with_digest(digest.to_string())).await.map_err(|error| unkept(app, machine, digest, &Report::new(error)))?.0,
@@ -286,26 +286,14 @@ impl From<Image> for Runnable {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn rewrite_path(path: PathBuf, from: &Path, to: &Path) -> PathBuf {
-    match path.strip_prefix(from) {
-        Ok(rest) => to.join(rest),
-        Err(_) => path,
-    }
-}
-
-fn rewrite_text(text: String, from: &Path, to: &Path) -> String {
-    match (from.to_str(), to.to_str()) {
-        (Some(from), Some(to)) => text.replace(from, to),
-        _ => text,
-    }
-}
-
-fn rewrite_error(error: ProjectError, from: &Path, to: &Path) -> ProjectError {
+fn located_at(error: ProjectError, from: &Path, to: &Path) -> ProjectError {
+    let path = |path: PathBuf| path.strip_prefix(from).map(|rest| to.join(rest)).unwrap_or(path);
+    let text = |text: String| from.to_str().zip(to.to_str()).map_or_else(|| text.clone(), |(from, to)| text.replace(from, to));
     match error {
-        ProjectError::Refused { project, reason } => ProjectError::Refused { project: rewrite_path(project, from, to), reason: rewrite_text(reason, from, to) },
-        ProjectError::Unavailable { tool, project, reason } => ProjectError::Unavailable { tool, project: rewrite_path(project, from, to), reason: rewrite_text(reason, from, to) },
-        ProjectError::Taken { target, holder } => ProjectError::Taken { target: rewrite_path(target, from, to), holder: rewrite_text(holder, from, to) },
-        ProjectError::Unread { project, source } => ProjectError::Unread { project: rewrite_path(project, from, to), source },
+        ProjectError::Refused { project, reason } => ProjectError::Refused { project: path(project), reason: text(reason) },
+        ProjectError::Unavailable { tool, project, reason } => ProjectError::Unavailable { tool, project: path(project), reason: text(reason) },
+        ProjectError::Taken { target, holder } => ProjectError::Taken { target: path(target), holder: text(holder) },
+        ProjectError::Unread { project, source } => ProjectError::Unread { project: path(project), source },
     }
 }
 

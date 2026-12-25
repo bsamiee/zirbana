@@ -25,8 +25,9 @@ use zirbana_ssh::forwarding::Forward;
 
 use super::Deploying;
 use crate::application::image::is_built_for;
+use crate::application::seeds::Contents;
+use crate::application::{application, launching};
 use crate::containers::ContainerHost;
-use crate::application::{application, launching, seeds};
 use crate::ingress::{ContainerScope, Gateway};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Inventory, Provision, Reached, demand, ssh};
@@ -265,11 +266,8 @@ impl<'run> Deploying<'run> {
                 .await?;
             let declared = host.target.containers.as_slice();
             let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(scope), private: connectivity.publications(id), lifetime: ServiceLifetime::Durable };
-            let operations = services
-                .changes(&machine, &record, refused, observed, |image| {
-                    self.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into())
-                })
-                .await?;
+            let operations =
+                services.changes(&machine, &record, refused, observed, |image| self.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into())).await?;
             Ok((record, operations))
         }
         .await;
@@ -283,13 +281,9 @@ impl<'run> Deploying<'run> {
         let (services, refused) = self.resolved(host);
         refused.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
         let apps = self.placement.runs_on(&host.machine.id).map(|(placed, _)| placed.process.app.clone()).collect::<BTreeSet<_>>();
-        let scope = Some((&apps, &host.machine.id));
         let services = services.contents(instance, |owner| self.planning.includes(owner));
-        let _writing = OptionFuture::from(services.shares_a_proxy().then(|| host.proxies.lock())).await;
-        let record = self.claim.state().contents.record.clone();
-        let target = (&host.ready()?.docker, &record);
-        let failures = seeds::reconcile(&services, target, (self.operator.document, &host.target.instances), scope, retires, self.claim, settled).await?;
-        DeploymentError::all(failures.into_iter().map(|(_, error)| error))
+        let (docker, instances, assigned) = (&host.ready()?.docker, host.target.instances.as_slice(), Some((apps, &host.machine.id)));
+        Contents { docker, document: self.operator.document, instances, assigned, proxies: &host.proxies, claim: self.claim }.reconcile(&services, retires, settled).await
     }
 
     // --- [SUPERVISION]
