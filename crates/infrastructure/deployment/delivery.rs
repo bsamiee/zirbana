@@ -297,7 +297,7 @@ impl Delivery<'_> {
         (self.head(&prepared.run).await? == source).ok_or(ReconcileError::RevisionAdvanced)?;
         let applied = async {
             let proposal = Proposal::prepare(&prepared.run, prepared.definition.document(), &self.environment, &Apps::new(), &prepared.host).await?;
-            deployed(Box::pin(proposal.apply(&prepared.run, Some(Promotion { source: Some(source), expected: Some(state.basis) }))).await, reply)
+            deployed(Box::pin(proposal.apply(&prepared.run, Some(Promotion { source: Some(source), restores: None, expected: Some(state.basis) }))).await, reply)
         };
         Box::pin(applied).await.map_err(|error| prepared.definition.with_source(error).within(Some(self.environment.clone())))
     }

@@ -364,6 +364,6 @@ impl fmt::Display for Applied {
 
 fn in_use() -> RemovalError { RemovalError::refused("cannot retire a service while another workload could still be using it") }
 
-fn protected(held: &Address) -> String { format!("{held} is protected. Declare it with `protect` set to `false` and apply that before it can go") }
+pub(crate) fn protected(held: &Address) -> String { format!("{held} is protected. Declare it with `protect` set to `false` and apply that before it can go") }
 
 fn unavailable(target: Target, error: impl Error) -> Outcome { Outcome { target, settlement: Settlement::Unavailable(Report::new(error).to_string()) } }

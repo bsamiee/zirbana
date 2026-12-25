@@ -118,7 +118,7 @@ async fn installed(home: EngineHome<'_>) -> Result<Docker, DeploymentError> {
         let installation = installation.ok_or(refused)?;
         let (release, changes) = steps(&installation);
         prepare(&mut Machine::Local, &changes, &release, GROUP, Duration::from_mins(2)).await?;
-        reached(home).await?.map_err(|(failure, _)| failure.into())
+        reached(home).await?.map_err(|(unreached, _)| unreached.into())
     };
     match reached(home).await? {
         Ok(docker) => Ok(docker),

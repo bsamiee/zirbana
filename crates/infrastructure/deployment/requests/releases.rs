@@ -17,6 +17,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, LOCAL};
 
 use super::{Answer, Reply, declared};
+use crate::continuity::removal;
 use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::plan::{Executable, Target};
@@ -54,7 +55,7 @@ pub struct Apply {
     #[command(flatten)]
     #[serde(flatten)]
     pub selected: Selected,
-    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Apply the plan that `plan`, `rollback` or `destroy` saved to this file. A stopped deployment or removal continues")]
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Apply the plan that `plan`, `rollback`, `destroy` or `backup remove` saved to this file. A stopped deployment or removal continues")]
     pub plan: Option<PathBuf>,
     #[arg(long, help = "Maximum concurrent operations of a deployment. Defaults to the controller's available processors")]
     pub parallel: Option<NonZero<usize>>,
@@ -111,10 +112,11 @@ pub struct Delivery {
 #[derive(Serialize, Deserialize, derive_more::From, strum::EnumDiscriminants)]
 #[serde(rename_all = "lowercase")]
 #[strum_discriminants(name(SavedKind), derive(PartialOrd, Ord, Deserialize), serde(rename_all = "lowercase"))]
-enum Saved {
+pub(super) enum Saved {
     Deployment(Box<Executable>),
     Rollback(rollback::Rollback),
     Removal(Retirement),
+    Archive(removal::Removal),
     #[from(skip)]
     Sealed {
         environment: Name,
@@ -123,7 +125,7 @@ enum Saved {
     },
 }
 
-struct SavedFile(PathBuf);
+pub(super) struct SavedFile(PathBuf);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -201,7 +203,7 @@ pub(super) async fn deliver(Delivery { action, settings }: Delivery, run: &Run, 
     delivery::deliver(run, host, settings, action, reply).await
 }
 
-async fn reviewed<Reviewed: Answer + Into<Saved>>(
+pub(super) async fn reviewed<Reviewed: Answer + Into<Saved>>(
     (apply, out): (bool, Option<SavedFile>),
     plan: Reviewed,
     unresolved: Option<DeploymentError>,
@@ -219,7 +221,7 @@ async fn reviewed<Reviewed: Answer + Into<Saved>>(
 }
 
 impl SavedFile {
-    async fn vacant(host: &Host, path: Option<PathBuf>) -> Result<Option<Self>, DeploymentError> {
+    pub(super) async fn vacant(host: &Host, path: Option<PathBuf>) -> Result<Option<Self>, DeploymentError> {
         let Some(path) = path else { return Ok(None) };
         let file = host.root.join(&path);
         let held = zirbana_filesystem::existing(fs_err::tokio::read(&file).await)?.unwrap_or_default();
@@ -245,8 +247,10 @@ impl Saved {
                 let plain = inspection::unsealed(run, document, host, &environment, &contents).await?;
                 Box::pin(zirbana::decoding::read::<Self>(plain.expose_secret())?.apply(run, document, host, parallel, reply)).await
             }
-            Self::Removal(_) if parallel.is_some() => Err(DeploymentError::Destination { name: "parallel".to_owned(), reason: "a removal takes no limit of concurrent operations".to_owned() }),
+            Self::Removal(_) | Self::Archive(_) if parallel.is_some() =>
+                Err(DeploymentError::Destination { name: "parallel".to_owned(), reason: "a removal takes no limit of concurrent operations".to_owned() }),
             Self::Removal(plan) => reply.send_partial(plan.apply(run, document, host).await?, crate::retirement::Applied::unresolved),
+            Self::Archive(plan) => reply.send(&plan.apply(run, document, host).await?),
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Rollback(plan) => deployed(Box::pin(plan.restore(&run.with_parallel(parallel), document, host)).await, reply),
         }
@@ -257,6 +261,7 @@ impl Saved {
             Self::Deployment(plan) => &plan.environment,
             Self::Rollback(plan) => &plan.environment,
             Self::Removal(plan) => &plan.environment,
+            Self::Archive(plan) => &plan.environment,
             Self::Sealed { environment, .. } => environment,
         }
     }

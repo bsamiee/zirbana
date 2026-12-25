@@ -9,7 +9,7 @@ use oci_spec::image::Digest;
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 use zirbana::container::Container;
 use zirbana::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
-use zirbana::machine::{Capacity, Machine};
+use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
@@ -58,8 +58,7 @@ pub(super) struct Host<'run> {
     pub machine: &'run Machine,
     pub target: Target,
     pub runtime: OnceCell<Runtime>,
-    planned: Option<&'run Reached>,
-    provision: Option<Provision>,
+    pub standing: Option<&'run Reached>,
     facts: Option<&'run ssh::Observation>,
     login: OnceCell<zirbana_ssh::Client>,
     proxies: Mutex<()>,
@@ -87,12 +86,11 @@ impl<'run> Host<'run> {
         let is_accepted = |id: Address| !refusals.contains_key(&id) && planning.includes(&id);
         let containers = resources.containers.iter().filter(|container| container.on == machine.id && is_accepted((&container.id).into()));
         let target = Target { instances: instances.collect(), containers: containers.map(|container| Container { on: (), ..container.clone() }).collect() };
-        let (name, known) = (machine.id.name(), planning.inventory.machines.get(machine.id.name()));
+        let (name, observed) = (machine.id.name(), &planning.inventory.machines);
+        let is_reconnecting = planning.way(name).filter_map(|step| observed.get(step)?.provision).any(Provision::is_reconnecting);
         let (runtime, login, proxies) = Default::default();
-        Self { machine, target, runtime, planned: assignment.machines.get(name), provision: known.and_then(|held| held.provision), facts: known.and_then(|held| held.host.as_ref()), login, proxies }
+        Self { machine, target, runtime, standing: assignment.machines.get(name).filter(|_| !is_reconnecting), facts: observed.get(name).and_then(|held| held.host.as_ref()), login, proxies }
     }
-
-    pub(super) fn standing(&self) -> Option<&'run Reached> { self.planned.filter(|_| !self.provision.is_some_and(Provision::is_reconnecting)) }
 
     fn facts(&self) -> Option<&ssh::Observation> { self.runtime.get().and_then(|runtime| runtime.facts.as_ref()).or(self.facts) }
 
@@ -120,10 +118,9 @@ impl<'run> Deploying<'run> {
     // --- [CONNECTIONS]
 
     pub(super) async fn login(&self, host: &'run Host<'run>, step: &Step<'_, Address, DeploymentError>) -> Result<&'run zirbana_ssh::Client, DeploymentError> {
-        let opened = host.login.get_or_try_init(async || match (host.standing(), &host.machine.capacity) {
-            (Some(planned), _) => Ok(planned.connection.clone()),
-            (None, Capacity::Ssh(_)) => Err(servers::unsupported(host.machine, "the SSH connection was not resolved")),
-            (None, _) => Box::pin(servers::first_login(&self.connections, host.machine, Identities::of(self.state, step))).await,
+        let opened = host.login.get_or_try_init(async || match host.standing {
+            Some(planned) => Ok(planned.connection.clone()),
+            None => Box::pin(servers::first_login(&self.connections, host.machine, Identities::of(self.state, step))).await,
         });
         opened.await
     }
@@ -150,7 +147,7 @@ impl<'run> Deploying<'run> {
             servers::record_host(self.claim, name, trusted).await?;
         }
         let workloads = GpuWorkloads::from_runs(project, self.placement.runs_on(id).filter(|(placed, _)| placed.gpus.is_some()));
-        let standing = host.standing().filter(|planned| !planned.connection.is_closed()).and_then(|planned| planned.engine.as_ref());
+        let standing = host.standing.filter(|planned| !planned.connection.is_closed()).and_then(|planned| planned.engine.as_ref());
         let (connection, (docker, daemon, observed), facts) = match standing {
             Some(engine) => (connection, engine.clone(), None),
             None => {
@@ -192,7 +189,9 @@ impl<'run> Deploying<'run> {
         let (joined, placed) = tokio::join!(Box::pin(settling), Box::pin(installing));
         let (current, installed) = both(joined, placed.transpose().map(Option::flatten))?;
         let ready = kept(&state)?.iter().flat_map(|running| running.on(name)).map(str::to_owned).collect();
-        let settled = Observation { ready, ..launching(current.clone(), retained_backends(&state)?.remove(name).unwrap_or_default()) };
+        let released = state.releasing().filter(|request| request.outcome.is_some()).filter_map(|request| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
+        let serving = released.iter().flat_map(|running| running.on(name)).map(str::to_owned).chain(retained_backends(&state)?.remove(name).unwrap_or_default()).collect();
+        let settled = Observation { ready, ..launching(current.clone(), serving) };
         let builds = Semaphore::new(daemon.info.ncpu.and_then(|count| usize::try_from(count).ok()).unwrap_or(1).max(1));
         drop(host.runtime.set(Runtime { connection, docker, daemon, devices, builds, settled, facts, installed, observed: current }));
         Ok(())
@@ -294,7 +293,7 @@ impl<'run> Deploying<'run> {
             return Box::pin(self.contents(on.name(), name, false, settled)).await.map(left);
         }
         let change = self.inventory.managed.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
-        let taken = Identities::of(self.state, step).taken(&address.child(Segment::Runtime))?;
+        let taken = Identities::of(self.state, step).held(&address.child(Segment::Runtime))?;
         let Shared { endpoint, databases, reconciled: Reconciled { leaves_databases, failures } } = Box::pin(share((change, taken), instance, &self.operator, self.claim, &|owner| self.includes(owner), false, self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         databases.into_iter().for_each(|(owner, result)| settled(&owner, result));

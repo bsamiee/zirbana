@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::{Either, Itertools};
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
+use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::Address;
@@ -74,6 +75,7 @@ pub struct PublishedService {
 #[derive(Debug, Clone, Copy)]
 pub struct Promotion {
     pub source: Option<Commit>,
+    pub restores: Option<Uuid>,
     pub expected: Option<Fingerprint>,
 }
 

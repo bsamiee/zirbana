@@ -19,7 +19,7 @@ use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts::ProviderError;
-use zirbana_backup::RepositoryError;
+use zirbana_backup::{RepositoryError, Unread};
 use zirbana_build::{BuildError, EcosystemError, SourceError};
 use zirbana_code_hosts::GitHubError;
 use zirbana_configuration::ProjectError;
@@ -181,8 +181,10 @@ pub enum DeploymentError {
     Ssh(#[from] SshError),
     #[error(transparent)]
     Account(#[from] AccountError),
+    #[error("{_0}. `backup remove` plans its removal")]
+    Unread(Box<Unread>),
     #[error(transparent)]
-    Repository(#[from] RepositoryError),
+    Repository(RepositoryError),
     #[error(transparent)]
     Retirement(Box<RemovalError>),
     #[error(transparent)]
@@ -221,7 +223,10 @@ impl DeploymentError {
             Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(Advice::of::<Repair>),
             Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(Advice::of::<Inspect>),
             Self::Retirement(RemovalError::Drift | RemovalError::Changed(_) | RemovalError::DifferentEngine { .. }) => advised(Advice::of::<Destroy>),
-            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Unread(_)) | Self::NoArchive(_) | Self::IncompleteBackup =>
+            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })
+            | Self::Unread(_)
+            | Self::NoArchive(_)
+            | Self::IncompleteBackup =>
                 advised(Advice::of::<BackupList>),
             _ => None,
         }
@@ -261,7 +266,7 @@ impl DeploymentError {
             Self::Ended { .. } => FailureClass::Retry,
             Self::Regroup => FailureClass::Forbidden,
             Self::Unplanned { .. } => FailureClass::Defect,
-            Self::IncompleteBackup | Self::PartialPlan(_) | Self::Reported(_) | Self::Unreleased { .. } | Self::Unresolved(_) => FailureClass::Unavailable,
+            Self::IncompleteBackup | Self::PartialPlan(_) | Self::Reported(_) | Self::Unread(_) | Self::Unreleased { .. } | Self::Unresolved(_) => FailureClass::Unavailable,
             Self::Definition(_)
             | Self::Destination { .. }
             | Self::NoArchive(_)
@@ -387,6 +392,10 @@ converted! {
     Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
     (Name, ProjectError) => |value| Self::from(value.1).at(Segment::App(value.0)),
     ProviderError => |value| AccountError::from(value).into(),
+    RepositoryError => |value| match value {
+        RepositoryError::Unread(unread) => Self::Unread(unread),
+        value => Self::Repository(value),
+    },
     SourceError => |value| BuildError::from(value).into(),
 }
 

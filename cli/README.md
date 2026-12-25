@@ -53,7 +53,7 @@ zirbana apply --plan release.json
 - Plans of chosen apps stay valid when other apps are released
 - After an interruption, the same file continues
 - `--out` replaces a plan saved before, and refuses to write over any other file
-- `rollback --out` and `destroy --out` save such a file too. After an interruption, plan the rollback again
+- `rollback --out`, `destroy --out` and `backup remove --out` save such a file too. After an interruption, plan the rollback again
 
 ### [01.3]-[RUNNING_SYSTEM]
 
@@ -79,7 +79,7 @@ State records what the engine made, which releases an environment had and who ch
 
 ### [01.5]-[OTHER_COMMANDS]
 
-- `backup` archives the PostgreSQL databases on your machines and tests that an archive loads. [Backups](../docs/design/backup-and-movement.md)
+- `backup` archives the PostgreSQL databases on your machines, tests that an archive loads and removes one by its ID. [Backups](../docs/design/backup-and-movement.md)
 - `cost`, `metrics` and `telemetry` read prices and bills, sample an environment and check endpoints. [Observability](../docs/design/observability.md)
 - `mcp` serves these commands to an [agent](../crates/infrastructure/mcp/README.md)
 ## [02]-[OPTIONS]
@@ -144,7 +144,7 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 zirbana apply production
 ```
 
-For a failed `seed` task, the same command releases the app without its rows. [Tasks](../docs/design/processes.md#04-tasks) explains both.
+To run a failed `seed` task again, use the same command. [Tasks](../docs/design/processes.md#04-tasks) explains both.
 
 ### [04.2]-[ANOTHER_RUN_HOLDS_AN_ADDRESS]
 
@@ -190,7 +190,7 @@ Without `--apply`, the command shows which app returns to which release. Then re
 
 - Another `rollback` goes forward to the release you left
 - `--to <id>` takes a release from `state history production`. IDs under `apps` in its `--json` report return one app alone
-- Interrupted rollback -> repeat it with `--to` and the same release. Without `--to` it returns to the bad one
+- Interrupted rollback -> repeat it. It returns to the same release, also without `--to`
 
 If the rollback is refused, [Rollback](../docs/design/releases.md#05-rollback) says why and what to do.
 

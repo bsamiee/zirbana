@@ -8,11 +8,13 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use zirbana::app::process::Cpus;
 use zirbana::errors::grouped;
+use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_postgres::installation::Installation;
 
+use crate::catalog::ServiceEngine;
 use crate::errors::PlacementConflict;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -23,6 +25,8 @@ pub struct Evidence {
     pub running: BTreeMap<Address, BTreeMap<Name, usize>>,
     pub present: BTreeSet<Address>,
     pub retained: BTreeMap<Address, Name>,
+    pub servers: BTreeMap<Address, (ServiceKind, ServiceEngine)>,
+    pub messages: BTreeMap<Address, BTreeSet<String>>,
     pub installed: BTreeMap<Name, Installation>,
     pub compute: BTreeMap<Address, Compute>,
     pub addresses: BTreeMap<Name, BTreeSet<IpAddr>>,
