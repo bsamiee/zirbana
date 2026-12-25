@@ -67,7 +67,7 @@ impl<'run> Attachments<'run> {
     fn new(document: &Document, environment: &'run Environment, evidence: &'run Evidence, provisional: bool) -> Self {
         let ends = environment.machines.iter().map(|Machine { id: machine, .. }| {
             let listed = evidence.addresses.get(machine.name());
-            let pending = provisional && listed.is_none() && evidence.pending_network.contains(machine.name());
+            let pending = provisional && listed.is_none() && evidence.allocating.contains(machine.name());
             let subnets = environment.subnets_for(machine).flat_map(|(network, subnet)| {
                 let held = listed.into_iter().flatten().copied().filter(move |&address| accepts(subnet.cidr, address)).map(Some);
                 held.chain(pending.then_some(None)).map(move |address| End { machine, subnet: Some((network, subnet)), range: subnet.cidr, address })

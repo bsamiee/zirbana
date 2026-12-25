@@ -17,8 +17,8 @@ use zirbana_docker::{Docker, projects};
 use zirbana_filesystem::Cache;
 use zirbana_leases::{Isolation, LeaseKey, LeaseRequest, ReleaseMode};
 use zirbana_placement::catalog::{ServiceEngine, instance};
-use zirbana_placement::connection::{Connection, outputs};
-use zirbana_placement::postgres::installation;
+use zirbana_placement::connection::{Credential, outputs};
+use zirbana_placement::postgres::{EngineRole, engine_role, installation};
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::schema::read;
@@ -80,8 +80,9 @@ async fn database(docker: &Docker, home: EngineHome<'_>, owner: &projects::Owner
 pub(crate) fn connection(fixture: &Fixture) -> Result<Vec<(Property, SecretString)>, DeploymentError> {
     let category = ServiceKind::Resource(ResourceKind::Postgres);
     let ports = [(PORT, fixture.ports.server), (pgbouncer::PORT, fixture.ports.pooler)].into();
-    let connection = Connection::Database { native_name: &fixture.database, login: &fixture.database, password: &fixture.password, reader: &fixture.reader_password };
-    Ok(outputs(connection, category, &instance(category), ServiceEngine::Postgres, &ports)?)
+    let (login, reader) = (fixture.database.as_str(), engine_role(&fixture.database, EngineRole::Reader));
+    let credentials = [(login, Credential::Password(&fixture.password)), (reader.as_str(), Credential::Password(&fixture.reader_password))].into();
+    Ok(outputs(category, &instance(category), ServiceEngine::Postgres, &ports, (login, login), &credentials)?)
 }
 
 pub(crate) async fn source_root(home: &Path) -> Result<PathBuf, DeploymentError> {

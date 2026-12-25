@@ -14,7 +14,7 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Visibility;
 use zirbana_accounts::{Recorded, Refusal};
 use zirbana_docker::Docker;
-use zirbana_placement::placement::{Candidates, Placement};
+use zirbana_placement::placement::Intent;
 
 use super::observation::{InUse, Observing, Runtime};
 use super::report::{Effect, Outcome, Reason, Settlement, Target};
@@ -38,7 +38,7 @@ pub(super) struct Inputs<'definition> {
     pub(super) operator: Operator<'definition>,
     pub(super) recorded: Environment,
     pub(super) accounts: Accounts,
-    pub(super) placed: Option<Placement<Candidates, Candidates>>,
+    pub(super) placed: Option<Intent>,
     pub(super) state: Snapshot,
     protected: BTreeSet<Address>,
 }

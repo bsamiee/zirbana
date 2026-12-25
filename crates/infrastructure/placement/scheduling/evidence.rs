@@ -26,7 +26,6 @@ pub struct Evidence {
     pub installed: BTreeMap<Name, Installation>,
     pub compute: BTreeMap<Address, Compute>,
     pub addresses: BTreeMap<Name, BTreeSet<IpAddr>>,
-    pub pending_network: BTreeSet<Name>,
     pub overlay_addresses: BTreeMap<Name, BTreeSet<IpAddr>>,
     pub allocating: BTreeSet<Name>,
     pub quotas: Vec<Quota>,

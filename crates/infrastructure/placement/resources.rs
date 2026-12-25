@@ -99,9 +99,8 @@ pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result
     let ports = repeated(ports, |port| format!("port {port} is stated more than once on this computer"));
     let (mut instances, unavailable) = local_instances(document, native);
     let fronted = instances.iter().any(|instance| interface(instance.category).routing == Routing::Proxied);
-    let front = fronted.then(|| reverse_proxy(None, |engine| engine)).transpose();
-    instances.extend(front.iter().flatten().cloned());
-    let refused = unavailable.into_iter().chain(ports).chain(front.err()).chain(collisions(&instances, &Subject::Local));
+    instances.extend(fronted.then(|| reverse_proxy(None, |engine| engine)));
+    let refused = unavailable.into_iter().chain(ports).chain(collisions(&instances, &Subject::Local));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
     refused.map2(supervised.collect(), |(), daemons| Resources { containers: local.containers.iter().map(container).collect(), daemons, instances }).ok()
 }
