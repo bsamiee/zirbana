@@ -1,0 +1,59 @@
+use core::future::ready;
+use core::num::NonZero;
+use std::sync::Arc;
+
+use futures::TryStreamExt;
+use rstest::rstest;
+use uuid::Uuid;
+use zirbana_accounts::{Location, Lookup, Owner, Recorded, Refusal, Supplier};
+use zirbana_docker_tests::cloud;
+use zirbana_faults::{Fault, Line, sweep};
+use zirbana_object_storage::ObjectStorage;
+use zirbana_object_storage::buckets::{Bucket, BucketSpec};
+
+use crate::{Failure, REGION, config, intact};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn account(endpoint: &str, line: &Arc<Line>) -> ObjectStorage { ObjectStorage::aws(&config(endpoint, "testing", "testing", line).build(), Location { region: Some(REGION.to_owned()), zone: None }) }
+
+async fn kept(buckets: &dyn Supplier<Bucket>, name: &str, spec: BucketSpec, owner: Uuid) -> Result<Recorded, Failure> {
+    buckets.create((name, spec), owner).await?;
+    let found = buckets.made(&(name, spec), owner).await?.ok_or("the bucket was not made")?;
+    let held = Recorded { identity: found.identity, owner: Some(owner) };
+    buckets.change(&held, &spec, Uuid::new_v4()).await?;
+    Ok(held)
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[tokio::test]
+async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once(#[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault) -> Result<(), Failure> {
+    let endpoint = cloud()?;
+    let whole = account(&endpoint, &intact());
+    let spec = BucketSpec { public: true, append_only: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
+    let making = sweep(fault, 4, async |line| {
+        let (name, owner, other) = (Uuid::new_v4().to_string(), Uuid::new_v4(), Uuid::new_v4());
+        let ended = line.until_killed(kept(&account(&endpoint, line), &name, spec, owner)).await;
+        let held = kept(&whole, &name, spec, owner).await.map_err(|failure| format!("{failure:?} after {ended:?}"))?;
+
+        let again = intact();
+        kept(&account(&endpoint, &again), &name, spec, owner).await?;
+        assert_eq!(again.met(), 0, "a further run writes nothing");
+        let buckets: &dyn Supplier<Bucket> = &whole;
+        let stranger = buckets.create((&name, spec), other).await;
+        assert!(stranger.is_err_and(|error| error.rejected()), "the bucket of another request is not made again");
+        let foreign = Recorded { owner: Some(other), ..held.clone() };
+        assert!(matches!(buckets.remove(&foreign, other).await.map_err(|error| error.refusal()), Err(Some(Refusal::Foreign))));
+        let mine = buckets.discover().try_filter(|found| ready(found.owner == Some(Owner::Request(owner)))).try_collect::<Vec<_>>().await?;
+        assert_eq!(mine.len(), 1, "one bucket holds the mark");
+        buckets.remove(&held, owner).await?;
+        buckets.remove(&held, owner).await?;
+        assert!(buckets.read(Lookup::Id(&name)).await?.is_none());
+        Ok::<_, Failure>(())
+    });
+    let met = making.await.map_err(|broken| format!("{}: {:?}", broken.line, broken.source))?;
+    assert!(met > 5, "{met} requests were cut");
+    Ok(())
+}

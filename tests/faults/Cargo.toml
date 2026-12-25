@@ -12,6 +12,7 @@ doctest = false
 bench   = false
 
 [dependencies]
+aws-smithy-runtime-api = { workspace = true, features = ["client"] }
 derive_more = { workspace = true, features = ["display", "error"] }
 futures = { workspace = true, features = ["std"] }
 hyper = { workspace = true, features = ["client", "http1", "server"] }

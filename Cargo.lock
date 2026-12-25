@@ -10030,6 +10030,7 @@ dependencies = [
 name = "zirbana-faults"
 version = "0.0.0"
 dependencies = [
+ "aws-smithy-runtime-api",
  "derive_more",
  "futures",
  "hyper",
@@ -10314,18 +10315,20 @@ dependencies = [
  "itertools 0.16.0",
  "nonempty-collections",
  "percent-encoding",
+ "proptest",
  "reqwest",
  "rstest",
  "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
- "tiny_http",
  "tokio",
  "url",
  "uuid",
  "validated",
  "zirbana-accounts",
+ "zirbana-docker-tests",
+ "zirbana-faults",
 ]
 
 [[package]]

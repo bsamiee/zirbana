@@ -15,6 +15,12 @@ doctest = false
 bench = false
 
 [[test]]
+name = "host"
+path = "../../../tests/crates/storage/object-storage/host/main.rs"
+test = false
+required-features = ["seaweedfs"]
+
+[[test]]
 name = "object_storage"
 path = "../../../tests/crates/storage/object-storage/main.rs"
 required-features = ["seaweedfs"]
@@ -48,9 +54,12 @@ validated.workspace = true
 zirbana-accounts = { workspace = true, features = ["aws-sdk", "cloudflare"] }
 
 [dev-dependencies]
+proptest.workspace = true
 rstest.workspace = true
-tiny_http.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+uuid = { workspace = true, features = ["v4"] }
+zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true

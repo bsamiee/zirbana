@@ -98,8 +98,8 @@ impl Bucket {
             Some(Access::Switch(is_public)) => Ok((*is_public != stated.public).then_some(BucketChange::SetPublic(stated.public)).into_iter().collect()),
             Some(Access::Policy(policy)) => {
                 let policy = public_read_change(policy.as_ref(), name, spec.map(|wanted| wanted.public), provider)?;
-                let block = self.public_access_block.as_ref().ok().and_then(Option::as_ref).filter(|_| stated.public);
-                Ok(opened(block).map(BucketChange::PutPublicAccessBlock).into_iter().chain(policy).collect())
+                let block = stated.public.then(|| known(&self.public_access_block, false).map_err(refused)).transpose()?.flatten();
+                Ok(opened(block.and_then(Option::as_ref)).map(BucketChange::PutPublicAccessBlock).into_iter().chain(policy).collect())
             }
         };
         let settings = || {
@@ -109,6 +109,7 @@ impl Bucket {
             let (is_locked, retention) = (is_enabled(lock), stated.retention_days());
             let versioning = match (if stated.append_only { Some(true) } else { stated.versioned }, status) {
                 (Some(true), Some(held)) if !is_locked && held != Some(&BucketVersioningStatus::Enabled) => Some(BucketVersioningStatus::Enabled),
+                (Some(false), _) if is_locked => return Err(refused(Refusal::State("its object lock keeps every version"))),
                 (Some(false), Some(Some(BucketVersioningStatus::Enabled))) => Some(BucketVersioningStatus::Suspended),
                 _ => None,
             };
@@ -118,7 +119,7 @@ impl Bucket {
                 None => None,
                 Some(_) if stated.append_only => stated.expiration_days,
                 Some(_) if is_locked && spec.is_some() => Some(NonZero::<u32>::MIN),
-                Some(held) => stated.expiration_days.filter(|_| held == Some(&BucketVersioningStatus::Enabled)),
+                Some(held) => stated.expiration_days.filter(|_| versioning.is_some() || held.is_some()),
             };
             let held = known(&self.lifecycle, stated.expiration_days.is_some()).map_err(refused)?;
             let expiry = held.map(|held| expiration_change(held.as_ref(), stated.expiration_days, noncurrent_days, provider)).transpose()?.flatten();
