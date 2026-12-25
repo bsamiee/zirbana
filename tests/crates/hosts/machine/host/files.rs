@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use core::{assert_matches, iter};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use proptest::sample::select;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
 use tempfile::{NamedTempFile, TempDir};
+use tokio::time::sleep;
 use zirbana_faults::abandoned;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::files::{Content, Placement};
@@ -47,7 +49,9 @@ async fn plant(machine: &Machine, roots: &[PathBuf], privilege: Privilege) -> Re
 async fn listed(machine: &Machine, roots: &[PathBuf], privilege: Privilege) -> Result<Vec<String>, MachineError> {
     const LISTED: &str = r#"PATH=${PATH#*/usr/local/bin:}
         for root do
-            cd "$root" && find . -mindepth 1 | sort | while IFS= read -r path; do
+            cd "$root" || exit
+            for turn in 1 2 3 4 5 6 7 8 9; do test -n "$(find . -name '.?*')" || break; sleep 0.3; done
+            find . -mindepth 1 | sort | while IFS= read -r path; do
                 if test -L "$path"; then echo "$path is $(readlink "$path")"; elif test -d "$path"; then echo "$path"
                 else echo "$path $(ls -ld "$path" | cut -c1-10) $(cksum <"$path")"; fi
             done
@@ -128,6 +132,8 @@ async fn a_batch_cut_at_any_step_leaves_its_first_paths_whole_and_the_others_as_
 async fn a_write_whose_caller_or_connection_goes_leaves_the_file_whole() -> Result<(), Box<dyn Error>> {
     const STAGED: &str = r#"cd "$1"; until find . -path './.*/unit' -size +0 | grep -q .; do sleep 0.01; done; echo staged
         while find . -mindepth 1 -name '.*' | grep -q .; do sleep 0.01; done"#;
+    const SLOW: &str = r#"printf '%s\n' '#!/bin/sh' 'sleep 1' 'exec /usr/bin/rm "$@"' >/usr/local/bin/rm; chmod 755 /usr/local/bin/rm
+        until test "$(stat -c %s "$1/unit")" = 200000; do sleep 0.01; done; echo placed"#;
     let (container, connected) = Container::start().await?;
     let (observer, home, endless) = (Machine::from(connected), TempDir::new_in("/tmp")?, NamedTempFile::new()?);
     let (here, bytes) = (Machine::Local, vec![b'n'; 200_000]);
@@ -148,6 +154,14 @@ async fn a_write_whose_caller_or_connection_goes_leaves_the_file_whole() -> Resu
                 break;
             }
         }
+        writer.write(&path, b"earlier", 0o604, privilege).await?;
+        let mut cleaning = observer.lines(shell(SLOW, &roots), Privilege::Root).await?;
+        tokio::select! {
+            ended = async { sleep(Duration::from_millis(300)).await; writer.write(&path, &bytes, 0o604, privilege).await } => return Err(format!("the write ended before its caller left: {ended:?}").into()),
+            placed = cleaning.next() => assert_eq!(placed.transpose()?.as_deref(), Some(b"placed".as_slice())),
+        }
+        assert_eq!(listed(&writer, &roots, privilege).await?, later, "{privilege:?} left what it staged");
+        observer.exec(["/usr/bin/rm", "/usr/local/bin/rm"], &[], Privilege::Root).await?;
         let mut staged = observer.lines(shell(STAGED, &roots), Privilege::Root).await?;
         let leaving = async {
             let seen = staged.next().await.transpose();
