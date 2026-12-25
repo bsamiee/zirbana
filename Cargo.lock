@@ -649,29 +649,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aws-sdk-secretsmanager"
-version = "1.134.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36373256a8f25d0494416b770710231d40c4d28f9920d2b2b85311382f13aa34"
-dependencies = [
- "arc-swap",
- "aws-credential-types",
- "aws-runtime",
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-json",
- "aws-smithy-observability",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "aws-types",
- "fastrand",
- "regex-lite",
- "tracing",
-]
-
-[[package]]
 name = "aws-sdk-servicequotas"
 version = "1.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9591,6 +9568,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "aws-sdk-s3",
+ "aws-smithy-types-convert",
  "fs-err",
  "futures",
  "hex",
@@ -9938,7 +9916,6 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
- "percent-encoding",
  "proptest",
  "rand 0.10.5",
  "reqwest",
@@ -10135,7 +10112,6 @@ dependencies = [
  "hex",
  "hmac-sha256",
  "itertools 0.16.0",
- "jiff 1.1.1",
  "reqwest",
  "rustix",
  "tar",
@@ -10232,7 +10208,6 @@ dependencies = [
  "base64 0.23.1",
  "fs-err",
  "hex-literal",
- "reqwest",
  "rstest",
  "serde",
  "serde-saphyr",
@@ -10293,7 +10268,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "aws-sdk-rds",
- "aws-sdk-secretsmanager",
+ "aws-smithy-types",
  "aws-smithy-types-convert",
  "axum",
  "azure_core",
@@ -10301,13 +10276,12 @@ dependencies = [
  "bytesize",
  "derive_more",
  "futures",
- "google-cloud-gax",
  "google-cloud-sql-v1",
+ "google-cloud-wkt",
  "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "reqwest",
- "rstest",
  "rust_decimal",
  "secrecy",
  "serde",
@@ -10406,7 +10380,6 @@ dependencies = [
  "http",
  "itertools 0.16.0",
  "nonempty-collections",
- "percent-encoding",
  "proptest",
  "reqwest",
  "rstest",
@@ -10638,6 +10611,7 @@ dependencies = [
  "nonempty-collections",
  "petgraph",
  "plist",
+ "proptest",
  "rstest",
  "rustix",
  "schemars 1.2.3",
@@ -10653,6 +10627,7 @@ dependencies = [
  "validated",
  "zbus",
  "zbus_systemd",
+ "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-machine",
  "zirbana-ssh",
@@ -10814,7 +10789,6 @@ name = "zirbana-valkey"
 version = "0.0.0"
 dependencies = [
  "bollard",
- "bytesize",
  "derive_more",
  "futures",
  "hex",
@@ -10824,10 +10798,12 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "redis",
+ "rstest",
  "secrecy",
  "serde",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-util",
  "zirbana-docker",
  "zirbana-registry",
  "zirbana-telemetry",

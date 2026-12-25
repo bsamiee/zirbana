@@ -3,7 +3,6 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use bytesize::ByteSize;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
@@ -91,7 +90,7 @@ impl fmt::Display for Offer {
             .filter(|(_, values)| !values.is_empty())
             .try_for_each(|(name, values)| write!(formatter, ", {name} [{}]", values.iter().format(", ")))?;
         self.vcpus.iter().try_for_each(|count| write!(formatter, ", {count} vCPUs"))?;
-        self.memory_bytes.iter().try_for_each(|bytes| write!(formatter, ", {} memory", ByteSize(*bytes)))?;
+        self.memory_bytes.iter().try_for_each(|bytes| write!(formatter, ", {bytes} bytes"))?;
         self.high_availability.iter().try_for_each(|enabled| write!(formatter, ", high availability {enabled}"))?;
         self.replicas.iter().try_for_each(|enabled| write!(formatter, ", read replicas {enabled}"))?;
         self.extensions.iter().try_for_each(|extensions| write!(formatter, ", {} extensions", extensions.len()))?;

@@ -73,7 +73,7 @@ fn body(key: &str) -> Option<&str> { key.split_whitespace().find(|field| field.s
 
 fn stated(HostKeyPolicy { keys, authorities, revoked, .. }: &HostKeyPolicy) -> Result<BTreeSet<(&'static str, String)>, Box<dyn Error>> {
     let marked = [("", keys), ("@cert-authority", authorities), ("@revoked", revoked)];
-    marked.into_iter().flat_map(|(marker, keys)| keys.iter().map(move |key| Ok((marker, body(&key.to_openssh()?).ok_or("a key without its body")?.to_owned())))).collect()
+    marked.into_iter().flat_map(|(marker, listed)| listed.iter().map(move |key| Ok((marker, body(&key.to_openssh()?).ok_or("a key without its body")?.to_owned())))).collect()
 }
 
 fn listed(file: &Path, name: &str) -> Result<BTreeSet<(&'static str, String)>, Box<dyn Error>> {

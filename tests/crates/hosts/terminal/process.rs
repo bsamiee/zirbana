@@ -1,8 +1,8 @@
 use core::error::Error;
 use core::future::pending;
+use core::net::Ipv4Addr;
 use core::time::Duration;
 use std::io;
-use std::net::Ipv4Addr;
 
 use rstest::rstest;
 use rustix::process::{Pid, test_kill_process_group};

@@ -1,10 +1,10 @@
+use core::time::Duration;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::Command;
 
 use itertools::Itertools;
 use semver::Version;
-use serde::{Deserialize, Deserializer, de};
 use zirbana_filesystem::Download;
 
 use crate::commands::{Privilege, shell};
@@ -24,8 +24,7 @@ pub const INSTALLER: Download<'static> = Download {
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Membership {
     Root,
     Effective,
@@ -42,10 +41,8 @@ pub enum Change {
     Reconnect,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installation {
-    #[serde(deserialize_with = "release")]
     pub release: Option<Version>,
     pub reachable: bool,
     pub cli: bool,
@@ -55,36 +52,37 @@ pub struct Installation {
 
 impl Installation {
     pub async fn observe(machine: &Machine, group: &str) -> Result<Self, MachineError> {
-        const STATUS: &str = r#"
-            group=$1 login=$2
-            holds() { names=$(id -nG "$@") || exit $?; case " $names " in *" $group "*) ;; *) return 1;; esac; }
-            if test "$(id -u)" = 0; then membership=root
-            elif holds; then membership=effective
-            elif holds -- "$login"; then membership=next-login
-            else membership=absent; fi
+        const SUBJECT: &str = "Docker daemon and login state";
+        const FACTS: &str = r#"
+            exec 2>/dev/null
             service() {
-                if test -d /run/systemd/system; then
-                    case $(systemctl is-active docker.service) in active) ;; inactive) systemctl is-active --quiet docker.socket;; *) return 1;; esac
-                else
-                    rc-service docker status
-                fi
+                if test -d /run/systemd/system; then systemctl is-active docker.service docker.socket
+                else rc-service docker status >&2 && echo active; fi
             }
-            active=false cli=false reachable=false release=
-            service >/dev/null 2>&1 && active=true
-            command -v docker >/dev/null 2>&1 && cli=true
-            if release=$(docker version --format '{{.Server.Version}}' 2>/dev/null) && test -n "$release"; then
-                reachable=true
-            elif command -v dockerd >/dev/null 2>&1; then
-                release=$(dockerd --version) || exit $?
-                release=${release#Docker version }
-                release=${release%%,*}
-            else
-                release=
-            fi
-            printf '{"release":"%s","reachable":%s,"cli":%s,"serviceActive":%s,"membership":"%s"}' "$release" "$reachable" "$cli" "$active" "$membership"
-        "#;
-        let reply = machine.exec(shell(STATUS, [group, &machine.user().await?]), &[], Privilege::User).await?;
-        machine.decode("Docker daemon and login state", &reply)
+            printf '%s\0' "$(id -u)" "$(id -nG)" "$(id -nG -- "$1")" \
+                "$(docker --version)" "$(docker version --format '{{.Server.Version}}')" "$(dockerd --version)" "$(service)""#;
+        let reply = machine.exec(shell(FACTS, [machine.user().await?]), &[], Privilege::User).await?;
+        let facts = machine.records(SUBJECT, &reply)?.pop().ok_or_else(|| machine.malformed(SUBJECT, None))?;
+        let [uid, held, granted, client, server, daemon, service] = facts.map(String::from_utf8_lossy);
+        let is_in = |names: &str| names.split_ascii_whitespace().any(|name| name == group);
+        let cli = client.starts_with("Docker version ");
+        let answered = Some(server.trim_ascii()).filter(|server| cli && !server.is_empty());
+        let release = answered.or_else(|| daemon.split([' ', ',']).nth(2)).map(|stated| {
+            let release = stated.trim_start_matches('v').replace('~', "-").parse::<Version>();
+            release.map_err(|source| machine.malformed(format!("Docker release `{stated}`"), Some(source.into())))
+        });
+        Ok(Self {
+            release: release.transpose()?,
+            reachable: answered.is_some(),
+            cli,
+            service_active: matches!(service.lines().collect::<Vec<_>>().as_slice(), ["active", ..] | ["inactive", "active"]),
+            membership: match &*uid {
+                "0" => Membership::Root,
+                _ if is_in(&held) => Membership::Effective,
+                _ if is_in(&granted) => Membership::NextLogin,
+                _ => Membership::Absent,
+            },
+        })
     }
 
     #[must_use]
@@ -107,18 +105,7 @@ pub struct PreparationError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn release<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Version>, D::Error> {
-    let stated = String::deserialize(deserializer)?.trim_ascii().trim_start_matches('v').replacen('~', "-", 1).replace('~', ".");
-    (!stated.is_empty()).then(|| stated.parse().map_err(de::Error::custom)).transpose()
-}
-
-pub async fn prepare<E: core::error::Error + Send + Sync + 'static>(
-    machine: &mut Machine,
-    changes: &[Change],
-    minimum: &Version,
-    group: &str,
-    mut installer: impl AsyncFnMut() -> Result<Vec<u8>, E>,
-) -> Result<(), PreparationError> {
+pub async fn prepare(machine: &mut Machine, changes: &[Change], minimum: &Version, group: &str, within: Duration) -> Result<(), PreparationError> {
     const START: &str = r"
         test ! -d /run/systemd/system || exec systemctl enable --now docker.service
         if command -v rc-service >/dev/null 2>&1; then rc-update add docker default && exec rc-service docker start; fi
@@ -130,8 +117,8 @@ pub async fn prepare<E: core::error::Error + Send + Sync + 'static>(
         async {
             match change {
                 Change::Install => {
-                    let script = installer().await.map_err(|source| machine.failed(format!("fetch Docker installer for {minimum}"), Some(source.into())))?;
-                    machine.install_packages(&shell(r#"exec sh -s -- --version "$1""#, [minimum.to_string()]), &script).await?;
+                    let script = INSTALLER.read().await.map_err(|source| machine.failed("fetch the Docker installer", Some(source.into())))?;
+                    machine.install_packages(r#"exec sh -s -- --version "$1""#, &minimum.to_string(), &script, within).await?;
                 }
                 Change::Start => drop(machine.exec(shell(START, [""; 0]), &[], Privilege::Root).await?),
                 Change::AddToGroup => drop(machine.exec(shell(JOIN, [group, &machine.user().await?]), &[], Privilege::Root).await?),
