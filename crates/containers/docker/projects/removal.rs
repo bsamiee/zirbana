@@ -148,6 +148,10 @@ impl Docker {
         Err(Conflict { name: id.to_owned(), owner }.into())
     }
 
+    pub async fn remove_each(&self, project: &Project, ids: impl IntoIterator<Item = &str>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
+        each(ids.into_iter().map(|id| self.remove_owned(project, id)).collect(), bound).await.map(drop)
+    }
+
     pub async fn remove_scope(&self, scope: Scope<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
         let (containers, networks, volumes) = self.resources(scope.filter()).await.ok()?;
         let owned = containers.into_iter().filter(|held| scope.holds(held.labels.as_ref()));

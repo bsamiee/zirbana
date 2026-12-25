@@ -70,7 +70,7 @@ impl LocalServices {
         let store = ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name })), &self.backend, None);
         let mut state = store.read(&literal!(Name, LOCAL)).await.map_err(io::Error::other)?;
         let name = instance(category);
-        state.contents.record.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
+        state.services.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
     }
 
     pub(crate) fn container(&self, category: ServiceKind) -> String { self.project.container_name(instance(category)) }

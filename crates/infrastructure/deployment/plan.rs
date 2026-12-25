@@ -338,7 +338,7 @@ impl<'project> Planner<'project> {
         keyed.keep_key(key);
         let is_covered = |app: &&App| placement.processes.iter().any(|placed| placed.process.app == app.id) && (self.is_whole() || self.apps.contains(&app.id));
         let covered = self.operator.document.apps.iter().filter(is_covered);
-        let contents = covered.map(|app| Ok((app.id.name().clone(), Contents::new(app, (self.named, placement, &digests), (&artifacts.builds, &self.operator.held.names), &mut keyed)?)));
+        let contents = covered.map(|app| Ok((app.id.name().clone(), Contents::new(app, self.named, placement, &digests, &artifacts.builds, &self.operator.held.names, &mut keyed)?)));
         contents.collect()
     }
 
@@ -358,6 +358,7 @@ impl<'project> Planner<'project> {
         let (contents, selection) = (self.contents(&placement, &artifacts, state, &key)?, placement.selection.clone());
         let assignment = Assignment { planner: self, placement, machines, works, contents };
         let Proposed { graph, scope, refusals } = Planning::new(&assignment, evidence, state)?.proposed()?;
+        let scope = if assignment.is_whole() && matches!(review, Review::Restore(_)) { crate::rollback::scope(&graph) } else { scope };
         let basis = state.parts(&scope)?;
         reviewed.map_or(Ok(()), |saved| saved.compare(&graph, &basis, state))?;
         if review.is_kept() && !plan.partial() {

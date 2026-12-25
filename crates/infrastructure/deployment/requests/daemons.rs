@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind, LOCAL, Segment};
+use zirbana::reference::{Address, Id, Kind, LOCAL, Segment};
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::{Scope, Start};
 use zirbana_service_manager::{Control, Manager, ProcessState, ServiceId, ServiceManager, ServiceStatus};
@@ -18,6 +18,7 @@ use zirbana_service_manager::{Control, Manager, ProcessState, ServiceId, Service
 use super::{Reply, declared};
 use crate::DeploymentError;
 use crate::accounts::requirements;
+use crate::development::checkouts::locked;
 use crate::host::{Host, Run};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
@@ -82,7 +83,7 @@ pub(super) async fn operate<const ACTION: DaemonAction>(request: Daemon<ACTION>,
             None => {
                 machine.is_none().ok_or_else(|| request.refused("select a named environment to use --machine"))?;
                 let project = checkout(&document.backend, &host.root);
-                let holding = OptionFuture::from((ACTION == DaemonAction::Restart).then(|| run.bounded(async || host.lock(&project).await.map_err(DeploymentError::from))));
+                let holding = OptionFuture::from((ACTION == DaemonAction::Restart).then(|| run.bounded(async || locked(&host.home, &project.name).await.map_err(DeploymentError::from))));
                 let _holding = holding.await.transpose()?;
                 let services = manager(Machine::Local, &host.home);
                 run.bounded(async || request.act(run, installed(None, &services, &format!("{}{}", service_prefix(&project), name.name())).await).await).await?
@@ -92,8 +93,8 @@ pub(super) async fn operate<const ACTION: DaemonAction>(request: Daemon<ACTION>,
                 match ACTION {
                     DaemonAction::Status => run.bounded(async || request.remote(run, &operator, named, &operator.state().await?).await).await?,
                     DaemonAction::Restart => {
-                        let claimed = (zirbana_state::Scope::everything(), format_args!("daemon restart {name}"));
-                        operator.claimed(run, claimed, async |claim| request.remote(run, &operator, named, &claim.state()).await).await?
+                        let scope = zirbana_state::Scope::write([Address::from(name)]);
+                        operator.claimed(run, scope, format!("daemon restart {name}"), async |claim| run.bounded(async || request.remote(run, &operator, named, &claim.state()).await).await).await?
                     }
                 }
             }
@@ -110,7 +111,7 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
 
     async fn remote(&self, run: &Run, operator: &Operator<'_>, named: &Environment, state: &Snapshot) -> Result<(Vec<Installation>, Vec<DeploymentError>), DeploymentError> {
         let is_held = |machine: &&zirbana::machine::Machine| state.record(&(&machine.id).into()).is_none_or(|record| !record.is_vacant());
-        let recorded = state.contents.declared.iter().flat_map(|prior| &prior.machines).filter(is_held);
+        let recorded = state.declared.iter().flat_map(|prior| &prior.machines).filter(is_held);
         let machines = recorded.chain(&named.machines).unique_by(|machine| &machine.id).cloned().collect();
         let deployment = Environment { machines, ..named.clone() };
         let eligible = deployment.machines.iter().filter(|machine| machine.uses_ssh() && self.machine.as_ref().is_none_or(|selected| machine.id == *selected));

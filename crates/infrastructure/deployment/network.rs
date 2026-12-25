@@ -325,6 +325,15 @@ impl<'deployment> Topology<'deployment> {
         Ok(found.map(|found| found.identity.id))
     }
 
+    pub(crate) async fn others(&self, state: &Snapshot, address: &Address, name: &Name) -> Result<BTreeSet<String>, DeploymentError> {
+        let Some(network) = state.held(address)? else { return Ok(BTreeSet::new()) };
+        let known = state.records.keys().filter(|held| address.contains(held) || held.segments().first().is_some_and(|root| matches!(root, Segment::Network(_))));
+        let known = known.map(|held| Ok(state.held(held)?.map(|held| held.identity.id))).collect::<Result<BTreeSet<_>, DeploymentError>>()?;
+        let client = self.clients().await.into_iter().find(|(declared, _)| declared.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?.1?;
+        let inside = client.contents(&network.identity.id).await?.into_iter().map(|found| found.identity.id);
+        Ok(inside.filter(|id| !known.contains(&Some(id.clone()))).collect())
+    }
+
     pub(crate) async fn retire(&self, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         self.remove(&self.open(state, |_| BTreeSet::new()).await?, step, state).await
     }

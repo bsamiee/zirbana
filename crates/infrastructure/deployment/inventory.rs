@@ -95,7 +95,7 @@ pub enum Stays {
 
 impl Stays {
     pub(crate) fn of(state: &Snapshot, address: &Address) -> Self {
-        match (state.protection(address), state.contents.record.home(address)) {
+        match (state.protection(address), state.services.home(address)) {
             _ if state.is_borrowed(address) => Self::Read,
             (Some(protected), _) => Self::Protected(protected.clone()),
             (None, Some(_)) => Self::Data,
