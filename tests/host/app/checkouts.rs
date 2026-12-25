@@ -22,7 +22,6 @@ use zirbana_docker::Host;
 use zirbana_docker_tests::Object;
 use zirbana_faults::{Fault, Line, wire};
 use zirbana_placement::catalog::Generated;
-use zirbana_registry::PinnedImage;
 use zirbana_valkey::container::PORT;
 
 use super::up::site;
@@ -147,22 +146,17 @@ async fn prune_takes_the_image_of_a_gone_checkout_and_leaves_the_one_another_hom
         own_project(&docker, &project.name)?;
         trial.define(&json!({ "backend": gone.backend, "apps": [site(trial, page)?] }))?;
         trial.up().await?.interrupted().await?;
-        Ok::<_, Box<dyn Error>>(format!("zirbana/{}/", project.name))
+        Ok::<_, Box<dyn Error>>(format!("zirbana/{}/*", project.name))
     };
     let (first, second) = tokio::join!(built(&gone, "first"), built(&other, "second"));
     let images = [first?, second?];
     let held = async || {
-        let listed = async |name: &String| docker.api().list_images(Some(ListImagesOptions { filters: Some([("reference".to_owned(), vec![format!("{name}*")])].into()), ..ListImagesOptions::default() })).await;
+        let listed = async |name: &String| docker.api().list_images(Some(ListImagesOptions { filters: Some([("reference".to_owned(), vec![name.clone()])].into()), ..ListImagesOptions::default() })).await;
         let [of_gone, of_other] = &images;
         let (left, kept) = tokio::join!(listed(of_gone), listed(of_other));
         Ok::<_, Box<dyn Error>>([left?.len(), kept?.len()])
     };
-    assert_eq!(held().await?, [0; 2], "each image ends with its session");
-
-    docker.acquire(&PinnedImage::parse(BUSYBOX)?, None).await?;
-    for name in &images {
-        docker.tag_image(BUSYBOX, &format!("{name}site:left")).await?;
-    }
+    assert_eq!(held().await?, [1; 2], "both images outlast their sessions");
 
     fs_err::remove_dir_all(gone.root.path())?;
     succeeded(pruning(&gone)?.output().await?)?;

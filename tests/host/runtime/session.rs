@@ -131,13 +131,13 @@ async fn a_session_shares_its_checkout_with_what_outlasts_it_and_takes_its_image
     Command::new("git").args(["init", "--quiet"]).arg(&host.root).status().await?.exit_ok()?;
     let base = services.document(&json!({}), &json!({ "containers": [{ "id": "container:search", "image": BUSYBOX, "command": ["sleep", "600"] }] }));
     let app = json!([{ "id": "app:docs", "source": { "files": { "folder": "./docs" } }, "processes": { "serve": {} }, "resources": { "sessions": { "kv": {} } } }]);
-    let stated = base.as_object().into_iter().flatten().map(|(field, value)| (field.clone(), if field == "apps" { app.clone() } else { value.clone() })).collect();
-    let (document, run) = (decoded(&stated)?, Run::new("up", host.started));
+    let declaration = base.as_object().into_iter().flatten().map(|(field, value)| (field.clone(), if field == "apps" { app.clone() } else { value.clone() })).collect();
+    let (document, run) = (decoded(&declaration)?, Run::new("up", host.started));
     let _server = session(&host.home).await?;
     let started = Box::pin(Session::start(&run, &document, host)).await?;
     assert!(started.outcome.failures.is_empty(), "{:?}", started.outcome.failures);
 
-    let refused = deployment_failure(services.apply_document(&stated).await).ok_or("an apply beside the session took its server")?;
+    let refused = deployment_failure(services.apply_document(&declaration).await).ok_or("an apply beside the session took its server")?;
     let named = |failure: &DeploymentError| failure.to_string().contains(&format!("belongs to the session `{project}`"));
     assert!(refused.class() == FailureClass::Retry && named(&refused), "{}", Report::new(&refused));
 
@@ -156,7 +156,7 @@ async fn a_session_shares_its_checkout_with_what_outlasts_it_and_takes_its_image
     timeout(WITHIN, leaving).await.map_err(|_| "the image stays after its session")??;
     let left = services.docker.project_containers(project).await?.into_iter().filter_map(|held| held.names?.into_iter().next()).collect::<Vec<_>>();
     assert_eq!((left, services.docker.network(&project.network().name).await?.is_some()), (vec![format!("/{}", project.container_name("search"))], true));
-    services.apply_document(&stated).await?;
+    services.apply_document(&declaration).await?;
 
     let applied = services.docker.project_containers(project).await?.into_iter().filter_map(|held| held.id).collect::<Vec<_>>();
     assert_eq!(applied.len(), 2, "the container and the server of `apply`");
