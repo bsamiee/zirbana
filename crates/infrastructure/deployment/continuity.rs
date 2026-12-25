@@ -45,6 +45,7 @@ use crate::storage::refused;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub mod removal;
 pub mod schedule;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -144,14 +145,16 @@ struct Submission {
 }
 
 impl Backups {
-    #[must_use]
-    pub fn failure(&self) -> Option<DeploymentError> { (!self.failures.is_empty()).then_some(DeploymentError::IncompleteBackup) }
+    pub fn failures(self) -> impl Iterator<Item = DeploymentError> {
+        let incomplete = (!self.failures.is_empty()).then_some(DeploymentError::IncompleteBackup);
+        incomplete.into_iter().chain(self.unread.into_iter().map(|unread| DeploymentError::Unread(Box::new(unread))))
+    }
 }
 
 impl fmt::Display for Backups {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.archives.iter().try_for_each(|Archive { subject, id, captured, bytes, .. }| writeln!(out, "{subject}  {id}  {captured}  {}", bytesize::ByteSize(*bytes)))?;
-        self.unread.iter().try_for_each(|unread| writeln!(out, "{unread}"))?;
+        self.unread.iter().try_for_each(|unread| writeln!(out, "{}", DeploymentError::Unread(Box::new(unread.clone()))))?;
         self.failures.iter().try_for_each(|failure| writeln!(out, "{}: {}", failure.database, failure.reason))?;
         self.excluded.iter().try_for_each(|share| writeln!(out, "Outside archive coverage, {share}"))
     }
@@ -202,7 +205,7 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
         .collect::<BTreeMap<_, _>>();
     let servers = owners.keys().map(|database| claimed(&state.services.address(&database.instance)));
     let scope = zirbana_state::Scope::write(owners.values()).reading(servers);
-    let (store, storage) = run.bounded(async || storage(&operator, named).await).await?;
+    let (store, storage) = (destination(named)?, run.bounded(async || storage(&operator, named).await).await?);
     let keep = named.backup.as_ref().and_then(|backups| backups.schedule).map(|schedule| schedule.keep);
     let saving = operator.claimed(run, scope, format!("backup create {environment}"), async |claim| {
         let save = async |database: &Database| {
@@ -222,35 +225,34 @@ async fn saved(
     save: impl AsyncFn(&Database) -> Result<Archive, DeploymentError>,
 ) -> Result<Backups, DeploymentError> {
     let save_one = async |database: &Database| {
-        let (archive, failure) = match DeploymentError::contained(run.bounded(async || save(database).await).await)? {
+        let (archive, unread, failure) = match DeploymentError::contained(run.bounded(async || save(database).await).await)? {
             Ok(archive) => {
                 let expiring = OptionFuture::from(keep.map(|keep| expire(storage, &archive, keep, run.parallel)));
-                let expired = run.bounded(async || expiring.await.transpose()).await;
-                (Some(archive), expired.err())
+                let (unread, failure) = run.bounded(async || expiring.await.transpose()).await.map_or_else(|source| (Vec::new(), Some(source)), Option::unwrap_or_default);
+                (Some(archive), unread, failure)
             }
-            Err(source) => (None, Some(source)),
+            Err(source) => (None, Vec::new(), Some(source)),
         };
-        Ok::<_, DeploymentError>((archive, failure.map(|source| Failure::new(database.clone(), source))))
+        Ok::<_, DeploymentError>((archive, unread, failure.map(|source| Failure::new(database.clone(), source))))
     };
     let databases = databases.into_iter().collect::<Vec<_>>();
     let servers = stream::iter(databases.chunk_by(|one, other| one.instance == other.instance));
     let archiving = servers.map(async |server| stream::iter(server).then(async |database| save_one(database).await).try_collect::<Vec<_>>().await);
     let outcomes = run.unlimited().bounded(async || archiving.buffered(run.parallel.get()).try_collect::<Vec<_>>().await).await?;
-    let (archives, failures) = outcomes.into_iter().flatten().unzip::<_, _, Vec<_>, Vec<_>>();
-    Ok(Backups { archives: archives.into_iter().flatten().collect(), failures: failures.into_iter().flatten().collect(), excluded, ..Backups::default() })
+    let (archives, unread, failures): (Vec<_>, Vec<_>, Vec<_>) = outcomes.into_iter().flatten().collect();
+    Ok(Backups { archives: archives.into_iter().flatten().collect(), unread: unread.into_iter().flatten().collect(), failures: failures.into_iter().flatten().collect(), excluded })
 }
 
-async fn expire(storage: &Repository, archive: &Archive, keep: NonZero<usize>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+async fn expire(storage: &Repository, archive: &Archive, keep: NonZero<usize>, bound: NonZero<usize>) -> Result<(Vec<Unread>, Option<DeploymentError>), DeploymentError> {
     let Archive { subject, id, captured, .. } = archive;
-    let (archives, _) = storage.list(Some(subject), bound).await?;
+    let (archives, unread) = storage.list(Some(subject), bound).await?;
     let is_kept = archives.iter().take(keep.get()).any(|held| held.id == *id);
     let misdated = || {
         let newer = format!("the {keep} newest archives of {subject} are dated after this one of {captured}, so none was removed");
-        DeploymentError::Reported(format!("{newer}. Check its server's clock and delete the archives with a wrong date"))
+        DeploymentError::Reported(format!("{newer}. Check its server's clock, then plan the removal of the archives with a wrong date with `backup remove`"))
     };
-    is_kept.ok_or_else(misdated)?;
-    storage.retain(subject, keep, bound).await?;
-    Ok(())
+    let failure = if is_kept { storage.retain(subject, keep, bound).await.err().map(DeploymentError::from) } else { Some(misdated()) };
+    Ok((unread, failure))
 }
 
 async fn recorded(run: &Run, operator: &Operator<'_>, (store, storage): (&Store, &Repository), database: &Database, owner: &Address, claim: &Claim) -> Result<Archive, DeploymentError> {
@@ -289,15 +291,19 @@ pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &
     let named = crate::plan::environment(document, environment)?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     run.bounded(async || {
-        let (archives, unread) = storage(&operator, named).await?.1.list(selected.map(Database::subject).as_ref(), run.parallel).await?;
+        let (archives, unread) = storage(&operator, named).await?.list(selected.map(Database::subject).as_ref(), run.parallel).await?;
         Ok(Backups { archives, unread, ..Backups::default() })
     })
     .await
 }
 
-async fn storage<'named>(operator: &Operator<'_>, named: &'named Environment) -> Result<(&'named Store, Repository), DeploymentError> {
+fn destination(named: &Environment) -> Result<&Store, DeploymentError> {
     let backups = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no backup destination"))?;
-    Ok((&backups.store, repository(&operator.document.backend, named.id.name(), &backups.store, &operator.accounts).await?))
+    Ok(&backups.store)
+}
+
+async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository, DeploymentError> {
+    repository(&operator.document.backend, named.id.name(), destination(named)?, &operator.accounts).await
 }
 
 async fn repository(backend: &Name, environment: &Name, store: &Store, accounts: &Accounts) -> Result<Repository, DeploymentError> {
@@ -311,7 +317,7 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
     let named = crate::plan::environment(document, environment)?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     run.bounded(async || {
-        let ((_, storage), subject) = (storage(&operator, named).await?, database.subject());
+        let (storage, subject) = (storage(&operator, named).await?, database.subject());
         let finding = async {
             match archive {
                 ArchiveId::Exact(id) => Ok(storage.find(&subject, id).await?.ok_or_else(|| RepositoryError::Missing { subject: subject.clone(), id })?),

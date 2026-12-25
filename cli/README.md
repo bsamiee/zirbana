@@ -53,7 +53,7 @@ zirbana apply --plan release.json
 - Plans of chosen apps stay valid when other apps are released
 - After an interruption, the same file continues
 - `--out` replaces a plan saved before, and refuses to write over any other file
-- `rollback --out` and `destroy --out` save such a file too. After an interruption, plan the rollback again
+- `rollback --out`, `destroy --out` and `backup remove --out` save such a file too. After an interruption, plan the rollback again
 
 ### [01.3]-[RUNNING_SYSTEM]
 
@@ -79,7 +79,7 @@ State records what the engine made, which releases an environment had and who ch
 
 ### [01.5]-[OTHER_COMMANDS]
 
-- `backup` archives the PostgreSQL databases on your machines and tests that an archive loads. [Backups](../docs/design/backup-and-movement.md)
+- `backup` archives the PostgreSQL databases on your machines, tests that an archive loads and removes one by its ID. [Backups](../docs/design/backup-and-movement.md)
 - `cost`, `metrics` and `telemetry` read prices and bills, sample an environment and check endpoints. [Observability](../docs/design/observability.md)
 - `mcp` serves these commands to an [agent](../crates/infrastructure/mcp/README.md)
 ## [02]-[OPTIONS]

@@ -36,6 +36,7 @@ struct Cut {
     held: Arc<InMemory>,
     line: Arc<Line>,
     may_read: bool = true,
+    may_remove: bool = true,
     saved: BTreeMap<Path, SystemTime> = BTreeMap::new(),
 }
 
@@ -64,7 +65,10 @@ impl ObjectStore for Cut {
         paths
             .and_then(move |path| {
                 let cut = cut.clone();
-                async move { cut.line.call(cut.held.delete(&path), lost).await.map(|()| path) }
+                async move {
+                    cut.may_remove.ok_or_else(|| object_store::Error::PermissionDenied { path: path.to_string(), source: "the login may not remove".into() })?;
+                    cut.line.call(cut.held.delete(&path), lost).await.map(|()| path)
+                }
             })
             .boxed()
     }
@@ -115,10 +119,7 @@ async fn latest_and_listed(archives: &[(i64, i64)]) -> Result<(Option<i64>, Opti
 }
 
 async fn retained(repository: &Repository, subject: &Subject, keep: usize) -> Result<(Vec<Uuid>, Vec<Unread>), Failure> {
-    let (removed, unread) = match repository.retain(subject, NonZero::new(keep).ok_or("an archive to keep")?, NonZero::<usize>::MIN).await {
-        Err(RepositoryError::Unremoved { removed, left, unread }) if left.is_empty() => (removed, unread),
-        outcome => (outcome?, Vec::new()),
-    };
+    let (removed, unread) = repository.retain(subject, NonZero::new(keep).ok_or("an archive to keep")?, NonZero::<usize>::MIN).await?;
     Ok((removed.into_iter().map(|archive| archive.id).collect(), unread))
 }
 
@@ -194,7 +195,7 @@ async fn an_archive_nobody_can_read_is_named_and_no_older_one_passes_for_the_lat
     let reader = repository(Arc::new(Cut { held: held.clone(), line: Arc::new(Line::intact()), saved, .. }));
     let save = async |id| Ok::<_, Failure>(writer.save(Capture { captured: at(id, 0)?, ..capture(&orders, id, source.path()) }).await?);
     let latest = async || match reader.latest(&orders).await {
-        Err(RepositoryError::Unread(named)) => Ok::<_, Failure>(Err(named)),
+        Err(RepositoryError::Unread(named)) => Ok::<_, Failure>(Err(*named)),
         found => Ok(Ok(found?.map(|archive| archive.id))),
     };
     let listed = async || reader.list(Some(&orders), NonZero::<usize>::MIN).await.map(|(archives, others)| (archives.into_iter().map(|archive| archive.id).collect::<Vec<_>>(), others));
@@ -206,7 +207,7 @@ async fn an_archive_nobody_can_read_is_named_and_no_older_one_passes_for_the_lat
     attributes.insert(damaged, "half".into());
     held.put_opts(&key, PutPayload::from_static(b"archive"), attributes.into()).await?;
 
-    let named = Unread { subject: orders.clone(), id: unread, version: None, bytes: 7, field };
+    let named = Unread { subject: orders.clone(), id: unread, version: None, bytes: 7, hold: None, field };
     assert_eq!(latest().await?, Err(named.clone()), "an older archive is no answer while a later one stands unread");
     assert_eq!(listed().await?, (vec![older], vec![named.clone()]), "beside the archives");
     assert_eq!(retained(&reader, &orders, 1).await?, (Vec::new(), vec![named.clone()]), "it takes the place of no other archive");
@@ -215,6 +216,24 @@ async fn an_archive_nobody_can_read_is_named_and_no_older_one_passes_for_the_lat
     assert_eq!(latest().await?, Ok(Some(newer)), "what was saved before the capture cannot be newer");
     assert_eq!(retained(&reader, &orders, 1).await?, (vec![older], vec![named.clone()]), "named again");
     assert_eq!(listed().await?, (vec![newer], vec![named]), "and never removed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_login_that_may_not_remove_leaves_what_expired_and_still_names_what_nobody_can_read() -> Result<(), Failure> {
+    let (held, orders, source, [older, newer, half]) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, [1, 2, 3].map(Uuid::from_u128));
+    let writer = repository(held.clone());
+    for id in [older, newer] {
+        writer.save(Capture { captured: Timestamp::from_second(i64::try_from(id.as_u128())?)?, ..capture(&orders, id, source.path()) }).await?;
+    }
+    held.put(&writer.key(&orders, half).into(), PutPayload::from_static(b"half")).await?;
+    let reader = repository(Arc::new(Cut { held, line: Arc::new(Line::intact()), may_remove: false, .. }));
+    let named = match reader.retain(&orders, NonZero::<usize>::MIN, NonZero::<usize>::MIN).await {
+        Err(RepositoryError::Unremoved { removed, left, unread }) =>
+            (removed.len(), left.into_iter().map(|(_, id, _)| id).collect::<Vec<_>>(), unread.into_iter().map(|archive| archive.id).collect::<Vec<_>>()),
+        outcome => return Err(format!("{outcome:?} by a login that may not remove").into()),
+    };
+    assert_eq!(named, (0, vec![older], vec![half]));
     Ok(())
 }
 
@@ -232,7 +251,7 @@ fn a_subject_sees_and_removes_its_own_archives_alone(
             repository.save(capture(subject, Uuid::nil(), source.path())).await?;
         }
         let (listed, _) = repository.list(Some(&own), one).await?;
-        repository.remove(&listed, one).await?;
+        repository.remove(&own, Uuid::nil(), None).await?;
         Ok((listed, repository.list(None, one).await?.0))
     })?;
     prop_assert_eq!(listed.iter().map(|archive| &archive.subject).collect::<Vec<_>>(), [&own]);

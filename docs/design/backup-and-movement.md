@@ -56,10 +56,11 @@ Its unit is `zirbana.<backend>.<environment>.backup`, and `zirbana daemon status
 
 After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. When you lower `keep`, the plan says `data: deleted`.
 
-Archives that cannot be read, for example after a copy without their metadata, count as none of them and are not deleted. `backup list` names them, and each run reports a failure until you delete them at the store.
+Archives that cannot be read, for example after a copy without their metadata, count as none of them and are not deleted. `backup list` names them, and each run reports a failure until you remove them.
 
 - Without a schedule, nothing is deleted. The same holds once the database or its schedule leaves the definition
-- No command deletes an archive. Delete it at the store, under `<backend>/<environment>/backups/<service>/`
+- `backup remove production <service> <database> <id>` shows one archive, readable or not, and deletes it with `--apply`
+- It refuses an archive under a lock, and one of a [protected](definition.md#022-protection) database. Lift the protection first
 - Archives carry no lock, so the credential on a machine can delete them. Set a default retention on the bucket to prevent that
 
 ## [04]-[TEST]

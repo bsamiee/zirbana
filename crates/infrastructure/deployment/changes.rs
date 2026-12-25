@@ -408,7 +408,7 @@ pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: V
     Change { address, action, reason, work, basis: record.and_then(Record::basis), within, .. }
 }
 
-fn origin(stated: &Value) -> Option<Origin> { Origin::deserialize(stated.get("origin")?).ok() }
+pub(crate) fn origin(stated: &Value) -> Option<Origin> { Origin::deserialize(stated.get("origin")?).ok() }
 
 fn adopted<'work>(address: &Address, work: &'work Value) -> Option<&'work str> {
     work.get("name").filter(|_| address.kind() == Kind::Database && matches!(origin(work), Some(Origin::Adopt(_))))?.as_str()
