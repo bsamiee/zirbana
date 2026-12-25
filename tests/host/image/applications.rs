@@ -80,6 +80,28 @@ async fn an_app_is_built_from_its_own_closure_and_its_image_runs(
     Ok(())
 }
 
+#[rstest]
+#[case::python(
+    "python",
+    Ecosystem::Python { folder: "./services/apps/web".into() },
+    ("services/apps/web/app_resources.py", "proof = 37\n"),
+    &["python", "-c", "import ssl; ssl.create_default_context().get_ca_certs()[0]"]
+)]
+#[case::rust(
+    "rust",
+    Ecosystem::Rust { folder: "./apps/tiler".into(), binary: None },
+    ("apps/tiler/backend/mod.rs", "pub const PROOF: u8 = 37;\n"),
+    &["test", "-s", "/etc/ssl/certs/ca-certificates.crt"]
+)]
+#[tokio::test]
+async fn an_app_trusts_the_authorities_of_public_servers(#[case] case: &str, #[case] ecosystem: Ecosystem, #[case] generated: (&str, &str), #[case] command: &[&str]) -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let image = Box::pin(built(&docker, case, Content::Application(application(ecosystem)), &[generated])).await?;
+    let (_, status, _, stderr) = run_image(&docker, &image.reference, command).await?;
+    assert_eq!((status, String::from_utf8_lossy(&stderr).as_ref()), (0, ""));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it() -> Result<(), Box<dyn Error>> {
     let (docker, project) = (local_docker().await?, Project::new(NAMESPACE, unique("host-files")));

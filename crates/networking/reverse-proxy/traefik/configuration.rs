@@ -2,7 +2,6 @@ use core::net::SocketAddr;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hex::FromHex;
-use jiff::SignedDuration;
 use serde::de::Error;
 use serde::{Deserialize, Serialize};
 use url::{Position, Url};
@@ -57,7 +56,7 @@ pub struct Router {
 #[serde(rename_all = "camelCase")]
 pub struct RespondingTimeouts {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_timeout: Option<Timeout>,
+    pub read_timeout: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,23 +108,9 @@ pub struct Transport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForwardingTimeouts {
     #[serde(rename = "responseHeaderTimeout", skip_serializing_if = "Option::is_none")]
-    pub response_header: Option<Timeout>,
+    pub response_header: Option<String>,
     #[serde(rename = "idleConnTimeout", skip_serializing_if = "Option::is_none")]
-    pub idle_connection: Option<Timeout>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(into = "String", try_from = "String")]
-pub struct Timeout(pub SignedDuration);
-
-impl From<Timeout> for String {
-    fn from(Timeout(limit): Timeout) -> Self { format!("{}ns", limit.as_nanos()) }
-}
-
-impl TryFrom<String> for Timeout {
-    type Error = jiff::Error;
-
-    fn try_from(limit: String) -> Result<Self, Self::Error> { limit.parse().map(Self) }
+    pub idle_connection: Option<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -160,13 +145,12 @@ pub(super) fn host_rule(host: &str) -> String { format!("Host({})", literal(host
 
 pub(super) fn routing_path(path: &str) -> Vec<u8> {
     let (first, escaped) = path.split_once('%').map_or((path, None), |(first, escaped)| (first, Some(escaped)));
-    let decoded = escaped.into_iter().flat_map(|escaped| escaped.split('%')).flat_map(|part| {
-        match part.split_at_checked(2).and_then(|(digits, rest)| Some((<[u8; 1]>::from_hex(digits).ok()?, rest))) {
+    let decoded =
+        escaped.into_iter().flat_map(|escaped| escaped.split('%')).flat_map(|part| match part.split_at_checked(2).and_then(|(digits, rest)| Some((<[u8; 1]>::from_hex(digits).ok()?, rest))) {
             Some(([byte], rest)) if RESERVED.contains(&byte) => format!("%{byte:02X}{rest}").into_bytes(),
             Some((byte, rest)) => [byte.as_slice(), rest.as_bytes()].concat(),
             None => format!("%25{part}").into_bytes(),
-        }
-    });
+        });
     first.bytes().chain(decoded).collect()
 }
 

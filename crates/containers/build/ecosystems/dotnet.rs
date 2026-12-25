@@ -86,7 +86,7 @@ fn select(path: &str, Sdk { version, roll_forward }: &Sdk, sdks: &'static [Pinne
     let mut admitted = releases::<Version>(sdks).filter(|(held, _)| *held >= wanted && iter::zip(parts(held), parts(&wanted)).take(shared).all(|(held, wanted)| held == wanted));
     let found = if newest { admitted.next_back() } else { admitted.next() };
     let images = found.and_then(|(held, sdk)| Some([sdk, releases::<Version>(&IMAGES.dotnet_runtime).find(|(runtime, _)| runtime.major == held.major)?.1]));
-    images.ok_or_else(|| EcosystemError::Unrolled { path: PathBuf::from(path), version: wanted, roll })
+    images.ok_or_else(|| EcosystemError::Unrolled { path: PathBuf::from(path), version: wanted, roll, offered: releases(sdks).map(|(held, _)| held).collect() })
 }
 
 pub(super) async fn read<E: From<EcosystemError>>(application: &Application, workspace: &Workspace<'_>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E> {

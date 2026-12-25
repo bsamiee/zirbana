@@ -10,6 +10,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, MediaType};
 use rstest::rstest;
 use serde_json::Value;
+use tokio::sync::Barrier;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_docker_tests::registry;
 use zirbana_faults::{Fault, Line, sweep, wire};
@@ -113,12 +114,19 @@ async fn a_copy_keeps_the_digest_the_content_and_what_refers_to_each_part_of_the
 #[tokio::test]
 async fn writers_that_claim_one_tag_together_agree_on_the_image_it_names() -> Outcome<()> {
     let (host, writers) = (registry(None)?, (0..8).map(|writer| writer.to_string()).collect::<Vec<_>>());
-    let shared = named(&host, "apps", "shared");
+    let (shared, together) = (named(&host, "apps", "shared"), Barrier::new(writers.len()));
     let written = join_all(writers.iter().map(async |writer| client().publish(&packed(images(&["linux/arm64"]), writer).await?, &named(&host, "apps", writer)).await))
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
-    let claimed = join_all(written.iter().map(async |image| client().claim(image, &shared).await)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let claiming = written.iter().map(async |image| {
+        let made = async || {
+            together.wait().await;
+            Ok::<_, RegistryError>(image.digest.clone())
+        };
+        client().claim(&shared, made).await
+    });
+    let claimed = join_all(claiming).await.into_iter().collect::<Result<Vec<_>, _>>()?;
     let held = client().find(&shared).await?;
     assert_eq!(claimed.iter().map(|image| &image.digest).collect::<HashSet<_>>(), held.iter().map(|image| &image.digest).collect(), "what each writer was told and what {shared} names");
     Ok(())
