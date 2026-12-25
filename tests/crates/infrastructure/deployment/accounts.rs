@@ -74,6 +74,11 @@ fn office(objects: &mut Objects) {
     objects.stock("subnets", "vpcs/office/subnets/apps", &json!({ "id": "apps", "name": "apps", "region": "fra1", "ip_range": "10.30.1.0/24", "default": false }));
 }
 
+fn shared_office(objects: &mut Objects) {
+    office(objects);
+    objects.stock("members", "vpcs/office/subnets/apps/members/stranger", &json!({ "name": "stranger", "urn": "do:droplet:99" }));
+}
+
 fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Record<Address>> {
     let outputs = outputs.iter().try_fold(Outputs::default(), |outputs, (name, value)| outputs.with(*name, value))?;
     let request = Request {
@@ -168,10 +173,7 @@ fn a_network_of_another_account_is_never_ordered_a_second_time() -> Outcome {
 }
 
 #[rstest]
-#[case::beside_a_stranger(true, |objects| {
-    office(objects);
-    objects.stock("members", "vpcs/office/subnets/apps/members/stranger", &json!({ "name": "stranger", "urn": "do:droplet:99" }));
-})]
+#[case::beside_a_stranger(true, shared_office)]
 #[case::alone(false, office)]
 fn a_subnet_stays_with_its_routes_while_somebody_else_has_a_machine_in_it(#[case] is_occupied: bool, #[case] prepare: fn(&mut Objects)) -> Outcome {
     const OWN: &str = "network:office/subnet:10.30.1.0/24";
