@@ -113,7 +113,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     vec(prop_oneof![3 => evaluate, 2 => deliver.prop_map(|(receiver, answer)| Step::Deliver(receiver, answer))], 1..20)
 }
 
-#[property_test(config = ProptestConfig::with_cases(64))]
+#[property_test]
 fn a_receiver_sees_the_alert_as_it_is_after_each_delivery(#[strategy = steps()] steps: Vec<Step>) {
     ran(async {
         let ((_folder, store), receiver) = (checks()?, Receiver::default());

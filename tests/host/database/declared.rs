@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::nonpoison::Mutex;
 
+use futures::{StreamExt, TryStreamExt, stream};
 use rstest::rstest;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, PgPool};
 use zirbana_postgres::databases::ServerPlan;
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::Declaration;
-use zirbana_postgres::schema::changes::HazardKind;
-use zirbana_postgres::{DatabaseSpec, PostgresError, Server, ServerSpec};
+use zirbana_postgres::schema::changes::{HazardKind, Lock, Work};
+use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError, Server, ServerSpec};
 
 use super::server::{TRAP, trapped};
 use crate::support::shared::{self, Shared};
@@ -106,7 +107,48 @@ const MANAGED: &str = r#"SELECT string_agg(concat_ws(' ', inhrelid::regclass, in
 
 async fn numbers(pool: &PgPool, statement: &'static str) -> Result<Vec<i64>, sqlx::Error> { sqlx::query_scalar(AssertSqlSafe(statement)).fetch_all(pool).await }
 
+const ORDERS: &str = "
+CREATE TABLE orders (id bigint PRIMARY KEY, total int, code text);
+CREATE VIEW recent AS SELECT id FROM orders;
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+";
+
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let held = Declared::new(&shared, "tests", &password);
+    let compared = async |sql: &str| {
+        let folder = Folder::new(sql, &[HazardKind::AlterColumnType]);
+        let plan = held.plan(DatabaseSpec { schema: Some(folder.declaration(PATIENT)), ..held.spec() }).await?;
+        let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
+        Ok::<_, Box<dyn Error>>(compared.transpose()?)
+    };
+    let first = Folder::new(ORDERS, &[]);
+    held.reconcile(DatabaseSpec { schema: Some(first.declaration(PATIENT)), ..held.spec() }).await?;
+    assert_eq!(compared(ORDERS).await?, None, "an applied folder changes nothing");
+    let orders = |reads, work| vec![Lock { relation: "public.orders".to_owned(), reads, work }];
+    let edits = [
+        ("ALTER TABLE orders ADD COLUMN note text;", orders(true, Work::Definition)),
+        ("ALTER TABLE orders ADD COLUMN drawn float DEFAULT random();", orders(true, Work::Rewrite)),
+        ("ALTER TABLE orders ADD CONSTRAINT single EXCLUDE USING btree (code WITH =);", orders(true, Work::Scan)),
+        ("ALTER TABLE orders ADD CONSTRAINT positive CHECK (total > 0);", orders(true, Work::Definition)),
+        ("CREATE INDEX by_code ON orders (code);", Vec::new()),
+        ("CREATE TRIGGER touched BEFORE UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION touch();", orders(false, Work::Definition)),
+        ("CREATE TABLE line (id bigint REFERENCES orders);", orders(false, Work::Definition)),
+        ("CREATE FUNCTION twice(int) RETURNS int LANGUAGE sql RETURN $1 * 2;", Vec::new()),
+    ];
+    let answers = stream::iter(&edits).map(async |(edit, _)| compared(&format!("{ORDERS}{edit}")).await).buffered(4).try_collect::<Vec<_>>().await?;
+    for ((edit, expected), found) in edits.into_iter().zip(answers) {
+        let found = found.ok_or("the edit changes the schema")?;
+        assert_eq!(found.locks, Ok(expected), "{edit} as {}", found.changes);
+    }
+    let widened = compared(&ORDERS.replace("total int", "total bigint")).await?.ok_or("the edit changes the schema")?;
+    let hazards = widened.changes.hazards.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!((hazards, widened.locks), (vec!["alter-column-type at public.orders.total".to_owned()], Ok(orders(true, Work::Rewrite))));
+    Ok(held.dropped().await?)
+}
 
 #[tokio::test]
 async fn a_change_to_every_kind_of_object_cut_at_any_statement_is_finished_by_its_retry_with_all_rows() -> Result<(), Box<dyn Error>> {
