@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
-use futures::future::{FutureExt, OptionFuture, join_all, try_join, try_join_all};
+use futures::future::{OptionFuture, join_all};
+use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::Timestamp;
 use serde_json::value::RawValue;
 use sqlx::error::DatabaseError;
@@ -156,7 +157,7 @@ impl OutboxRelay {
         *connected = Some(Instant::now());
         let maintained = PgPoolOptions::new().max_connections(1).connect_lazy_with(named(&self.options));
         let routes = self.destinations.iter().map(|destination| (destination, watch::Sender::<()>::default())).collect::<Vec<_>>();
-        let deliveries = try_join_all(routes.iter().map(|(destination, sent)| self.supply(destination, sent, record)));
+        let mut deliveries = routes.iter().map(|(destination, sent)| self.supply(destination, sent, record)).collect::<FuturesUnordered<_>>();
         let waking = async {
             loop {
                 match timeout(REQUEST_LIMIT, received(&mut listener)).await {
@@ -170,7 +171,8 @@ impl OutboxRelay {
         };
         tokio::select! {
             interrupted = waking => interrupted,
-            interrupted = try_join(self.schema.keep_maintained(&maintained).map(Ok), deliveries) => interrupted.map(|(never, _)| never),
+            Some(interrupted) = deliveries.next() => interrupted,
+            never = self.schema.keep_maintained(&maintained) => never,
         }
     }
 

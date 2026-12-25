@@ -56,7 +56,7 @@ impl Schema {
     pub(super) async fn record_step(&self, executor: impl PgExecutor<'_>, StepRequest { lease, position, operation, result, delay }: &StepRequest) -> Recorded {
         let recorded = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql("SELECT jobs.record_step($1, $2, $3::jobs.operation_kind, $4, $5, $6, $7)"));
         let recorded = recorded.bind(lease.id).bind(lease.delivery).bind(operation.kind).bind(&operation.name).bind(result.as_deref().map(Json));
-        Ok(recorded.bind(*delay).bind(position.map(|position| i64::from(position.get()))).fetch_one(executor).await?.map(|Json(value)| value))
+        Ok(recorded.bind(*delay).bind(position.map(NonZero::<i64>::from)).fetch_one(executor).await?.map(|Json(value)| value))
     }
 
     // --- [JOBS]

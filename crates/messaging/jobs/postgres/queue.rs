@@ -5,7 +5,7 @@ use sqlx::postgres::PgBindIterExt;
 use sqlx::{FromRow, Row, ValueRef};
 use tokio::time::Instant;
 
-use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, ask};
+use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, ask, until_answered};
 use crate::errors::JobsError;
 use crate::job::{Envelope, InitialPosition, Lease};
 use crate::worker::WorkerConfig;
@@ -90,7 +90,9 @@ impl Store for QueueConsumer {
         Ok(Occurrence { last: last.map(jiff_sqlx::Timestamp::to_jiff), clock: clock.to_jiff() })
     }
 
-    async fn record_step(&self, request: StepRequest) -> Recorded { self.postgres.ask_until_answered(async |connection| self.postgres.schema().record_step(connection, &request).await).await }
+    async fn record_step(&self, request: StepRequest) -> Recorded {
+        until_answered(async || ask(self.postgres.leases(), REQUEST_LIMIT, async |connection| self.postgres.schema().record_step(connection, &request).await).await).await
+    }
 }
 
 fn limit(config: &WorkerConfig) -> Duration { (config.lease.get() / 4).clamp(RESPONSE_LIMIT, REQUEST_LIMIT) }

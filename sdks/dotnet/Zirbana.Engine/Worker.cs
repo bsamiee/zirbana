@@ -25,14 +25,14 @@ public sealed record Outcome
 
     internal string Json { get; }
 
-    public static Outcome Retry(TimeSpan? delay = null, string? reason = null) => new(new JsonObject { ["retry"] = new JsonObject { ["delay"] = Duration(delay), ["reason"] = reason } });
+    public static Outcome Retry(TimeSpan? delay = null, string? reason = null) => new(new JsonObject { ["retry"] = new JsonObject { ["delay"] = Duration(delay, TimeSpan.Zero), ["reason"] = reason } });
 
     public static Outcome Failed(string? reason = null) => new(new JsonObject { ["failed"] = new JsonObject { ["reason"] = reason } });
 
-    internal static JsonNode? Duration(TimeSpan? stated, [CallerArgumentExpression(nameof(stated))] string? name = null)
+    internal static JsonNode? Duration(TimeSpan? stated, TimeSpan? least = null, [CallerArgumentExpression(nameof(stated))] string? name = null)
     {
         if (stated is not { } length) return null;
-        ArgumentOutOfRangeException.ThrowIfLessThan(length, TimeSpan.FromMicroseconds(1), name);
+        ArgumentOutOfRangeException.ThrowIfLessThan(length, least ?? TimeSpan.FromMicroseconds(1), name);
         return $"{length.Ticks / TimeSpan.TicksPerMicrosecond}us";
     }
 }

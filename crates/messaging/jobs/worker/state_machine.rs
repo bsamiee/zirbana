@@ -190,13 +190,13 @@ struct Cursor {
 impl Cursor {
     fn learn(&mut self, Schedule { cron, missed, .. }: &Schedule, Occurrence { last, clock }: Occurrence, now: Instant) {
         let opened = *self.opened.get_or_insert(clock);
-        let (slot, after) = match (missed, last) {
+        let (newest, after) = match (missed, last) {
             (MissedTimes::All, Some(last)) => (cron.following(last), Some(last)),
             (MissedTimes::All, None) => (cron.newest(opened), None),
             (MissedTimes::Newest, last) => (cron.newest(clock), last),
             (MissedTimes::Skip, last) => (cron.newest(clock), last.max(Some(opened))),
         };
-        let next = slot.filter(|&slot| slot <= clock && Some(slot) > after).or_else(|| cron.following(clock));
+        let next = newest.filter(|&slot| slot <= clock && Some(slot) > after).or_else(|| cron.following(clock));
         let wait = next.map_or(SignedDuration::MAX, |slot| slot.duration_since(clock)).clamp(SignedDuration::ZERO, SignedDuration::from_mins(1));
         self.due = next.filter(|&slot| slot <= clock + wait);
         self.next = Some(now + wait.unsigned_abs());
@@ -247,7 +247,8 @@ impl WorkerState {
 
     fn next(&mut self, now: Instant) -> ControlFlow<Result<(), JobsError>, Option<Instant>> {
         let cutoff = self.stopping.map(|until| until + self.config.lease.get());
-        let is_settled = self.held.is_empty() && self.notices.is_empty() && matches!(self.leasing, Leasing::Idle);
+        let is_leasing = !matches!(self.leasing, Leasing::Idle) && self.stopping.is_some_and(|until| now < until);
+        let is_settled = self.held.is_empty() && self.notices.is_empty() && !is_leasing;
         match cutoff {
             Some(cutoff) if is_settled || cutoff <= now => ControlFlow::Break(if self.held.is_empty() {
                 self.failure.take().map_or(Ok(()), Err)
@@ -269,9 +270,10 @@ impl WorkerState {
             Input::Tick => {}
             Input::Changed => self.lease_by(Some(now)),
             Input::Polled(slots) => self.slots = slots,
-            Input::ShutdownRequested => (self.stopping, self.next_update) = (Some(now + self.config.grace_period.get()), Some(now)),
+            Input::ShutdownRequested => self.stop(now),
             Input::Abandoned => {
-                (self.stopping, self.slots, self.next_update) = (Some(now), None, Some(now));
+                self.stop(now);
+                self.slots = None;
                 self.notices.clear();
                 self.held.values_mut().filter(|held| held.is_handled()).for_each(|held| held.give_back(&self.config.retry, now));
             }
@@ -343,6 +345,11 @@ impl WorkerState {
                 }
             }
         }
+    }
+
+    fn stop(&mut self, now: Instant) {
+        self.stopping.get_or_insert(now + self.config.grace_period.get());
+        self.next_update = Some(now);
     }
 
     fn lease_by(&mut self, due: Option<Instant>) { self.next_lease = [self.next_lease, due].into_iter().flatten().min(); }

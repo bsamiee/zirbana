@@ -126,12 +126,6 @@ impl Postgres {
     }
 
     fn hears(&self, queue: &str) -> bool { self.0.subscriptions.queues.borrow().get(queue).is_some_and(|subscription| subscription.is_heard) }
-
-    async fn ask_until_answered<T, E>(&self, question: impl AsyncFn(&mut PgConnection) -> Result<T, E>) -> Result<T, JobsError>
-    where JobsError: From<E> {
-        let asking = async || ask(self.leases(), REQUEST_LIMIT, &question).await;
-        asking.retry(ConstantBuilder::new().without_max_times()).when(JobsError::is_transient).await
-    }
 }
 
 // --- [REQUESTS]
@@ -149,6 +143,10 @@ where JobsError: From<E> {
         Ok::<_, JobsError>(answer?)
     };
     within(limit, asking).await.inspect_err(|error| tracing::warn!(error = %Report::new(error), "Job store request failed"))
+}
+
+async fn until_answered<T, Asked: Future<Output = Result<T, JobsError>>>(asking: impl FnMut() -> Asked) -> Result<T, JobsError> {
+    asking.retry(ConstantBuilder::new().without_max_times()).when(JobsError::is_transient).await
 }
 
 async fn bounded<T, E: From<sqlx::Error>>(request: impl Future<Output = Result<T, E>>) -> Result<T, JobsError>

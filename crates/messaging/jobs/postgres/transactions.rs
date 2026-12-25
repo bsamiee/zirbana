@@ -7,7 +7,7 @@ use serde_json::value::to_raw_value;
 use sqlx::{AssertSqlSafe, PgConnection, Transaction};
 use zirbana_postgres::errors::Cause;
 
-use super::{Postgres, REQUEST_LIMIT, bounded, within};
+use super::{Postgres, REQUEST_LIMIT, ask, bounded, until_answered, within};
 use crate::errors::{ErrorCode, JobsError, StepError};
 use crate::job::{Lease, Outcome};
 use crate::workflow::Delivery;
@@ -70,7 +70,11 @@ impl Delivery<'_> {
 impl Postgres {
     async fn has_completed(&self, lease: &Lease) -> Result<bool, JobsError> {
         let settled = "SELECT coalesce(settled = $2 AND outcome = 'done', false) FROM jobs.job WHERE id = $1 FOR SHARE";
-        self.ask_until_answered(async |connection| sqlx::query_scalar(self.schema().sql(settled)).bind(lease.id).bind(lease.delivery).fetch_one(connection).await).await
+        let asking = async || {
+            let settled = sqlx::query_scalar(self.schema().sql(settled)).bind(lease.id).bind(lease.delivery);
+            ask(self.leases(), REQUEST_LIMIT, async |connection| settled.fetch_one(connection).await).await
+        };
+        until_answered(asking).await
     }
 }
 

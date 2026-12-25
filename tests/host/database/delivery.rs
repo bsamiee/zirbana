@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_jobs::postgres::schema::Schema;
@@ -180,6 +180,7 @@ async fn a_row_held_past_its_lease_delays_its_own_settlement_alone() -> Result<(
         early = &mut completing => return Err(format!("{early:?} while another transaction held the row").into()),
         worked = working => worked?,
     }
+    rival.close().await?;
     transaction.rollback().await?;
     completing.await?;
     holder.complete(renewed.lease.completion(Outcome::Completed)).await?;
@@ -270,6 +271,16 @@ async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones
     let sent = Schema::default().send(&pool, ORDERS, &NewJob::new(&1)?).await?;
     assert_eq!(receiving.await?.lease.id, sent);
     Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_worker_told_to_stop_ends_within_its_grace_period_though_its_database_never_answers() -> Result<(), Box<dyn Error>> {
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(silent.local_addr()?.port());
+    let config = WorkerConfig { grace_period: seconds(1), ..WorkerConfig::default() };
+    let worker = Postgres::new(PgPoolOptions::new().connect_lazy_with(options), Schema::default()).queue(ORDERS.to_owned(), config);
+    let running = worker.run(NonZero::<u16>::MIN, sleep(Duration::from_millis(200)), async |_| Outcome::Completed);
+    Ok(timeout(Duration::from_secs(3), running).await??)
 }
 
 // --- [SCHEDULES]
