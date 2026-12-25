@@ -114,10 +114,12 @@ With `Some`, machines of a network and of its `peers` reach each other. The libr
 
 Rules somebody else made are never changed or closed. `Firewall` reports them beside yours, which are in `ingress`:
 - `unmanaged` holds those that apply to the whole network
-- `undecoded` describes those the library cannot compare: for single machines, for other security groups, and all that deny
-- `blocked` holds those of your rules that a denial of somebody else shuts out as a whole, each with that denial. `admits` answers false for them
+- `undecoded` describes the others: rules for single machines or other security groups, those that a denial cuts into, and all that deny
+- `blocked` holds those of your rules that denials of somebody else shut out as a whole, each with these denials. `admits` is false for them
 
-`reconcile` refuses a stated rule that is blocked and names the denial. One that shuts out a part, such as single addresses of a wider range, stops no run. Neither does one for single machines, so read `undecoded` before you rely on the rest.
+`blocked` also holds stated rules that no run has written yet. `reconcile` refuses a stated rule in it and names the denials, before it writes anything. Denials of a part, such as single addresses of a wider range, stop no run. Neither do those for single machines, so read `undecoded` before you rely on the rest.
+
+Your rules have priority 1000 at Google Cloud. At Azure, each takes the lowest free priority from 100 up and keeps it. At DigitalOcean, a denial wins over every rule. Some denials are never read: network ACLs at AWS, firewall policies at Google Cloud, and security groups of network interfaces at Azure.
 
 If an unmanaged rule covers one of yours, yours is not written. When its owner deletes it, that traffic is shut out until your next run.
 
@@ -138,14 +140,7 @@ At AWS, Azure and Google Cloud the run allows the machine to forward. Its operat
 
 ## [06]-[REFUSALS]
 
-`Topology::new` sends no request. It refuses networks that share an owner, new subnets outside their network, repeated destinations of routes, and peers with overlapping ranges or at different suppliers. It does not compare the subnets of a network with each other. What the run creates also has to meet these limits:
-
-| [INDEX] | [SUPPLIER]   | [NETWORK]                                  | [SUBNET]                         | [REFUSED_BESIDES]                         |
-| :-----: | :----------- | :----------------------------------------- | :------------------------------- | :---------------------------------------- |
-|  [01]   | AWS          | IPv4, `/16` to `/28`, one private block    | Same, or IPv6 `/44` to `/64`     | NAT gateway                               |
-|  [02]   | Azure        | At least one IPv4 range                    | IPv4, `/2` to `/29`              | NAT gateway, ICMP from an IPv6 source     |
-|  [03]   | DigitalOcean | Private IPv4, `/16` to `/28`               | Same                             | IPv6 routes, NAT gateway without `size`   |
-|  [04]   | Google Cloud | Not compared, as subnets alone hold ranges | IPv4, `/4` to `/29`, in a region | NAT gateway, route into a declared subnet |
+`Topology::new` sends no request and refuses what contradicts itself, but does not compare the subnets of a network with each other. Ranges have to fit the limits of the supplier. DigitalOcean takes private IPv4 alone, from `/16` to `/28`.
 
 `reconcile` stops before the first change when a resource has another owner, is outside the selected region, or would lose a range or move. Networks can gain ranges at AWS and Azure. With `ingress`, it also stops for these subnets:
 - Azure subnet with a security group of somebody else
@@ -163,7 +158,7 @@ Remove the machines first. Suppliers refuse to delete a network in use, and the 
 
 `reconcile` refuses to drop a network that holds a subnet, peering or NAT gateway of somebody else. It names them and changes nothing. `contents` on `dyn Networks` lists everything inside a network, also yours. Azure would delete unused subnets with their network, so removing one through its `Supplier` is refused there until the network is empty.
 
-DigitalOcean's default networks are never deleted. On AWS, the internet gateway the run made goes with the network.
+On AWS, the internet gateway the run made goes with the network.
 
 To replace a subnet by another over the same addresses, drop the old one in one run and declare the new one in the next, because removals come last.
 

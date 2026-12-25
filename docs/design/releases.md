@@ -63,7 +63,7 @@ Commands that change an environment first claim the addresses they write. If ano
 
 With state in local files, a claim ends with its process. In a shared store, a run keeps renewing its claim, which ends a minute after the last renewal. The next run then takes over by itself. A laptop that slept longer than that can record nothing more, and its command stops.
 
-[`state unlock`](../../cli/README.md#042-another_run_holds_an_address) ends a claim at once. Make sure that its program has ended. Its writes to the state are refused from then on, but a request that it already sent to a machine or supplier takes effect.
+[`state unlock`](../../cli/README.md#042-another_run_holds_an_address) ends a claim at once. Make sure that its program has ended. Its writes to the state are refused from then on, and it starts no further step. In Docker it only removes the container it was starting. A request that it already sent to a machine or supplier takes effect.
 
 State holds the generated passwords of databases, the owner of each object and every release. Machines cannot replace it. Without its state, the engine refuses to start a server on an existing volume, and `adopt` refuses an object that carries the mark of a lost order. Backups of databases do not contain the state, so turn on versioning in the bucket that holds it. [Stores](definition.md#05-stores)
 

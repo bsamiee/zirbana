@@ -8,6 +8,7 @@ use nodejs_semver::Version;
 use oci_spec::distribution::Reference;
 use rstest::rstest;
 use tempfile::TempDir;
+use zirbana_build::ecosystems::PackageManager;
 use zirbana_build::ecosystems::evaluation::Evaluation;
 use zirbana_build::{Application, BuildError, BuildInputs, Ecosystem, EcosystemError, VariableName, WorkingTree};
 
@@ -236,6 +237,11 @@ async fn a_crate_is_built_from_what_cargo_links_and_its_files_load_alone_with_ev
     &[],
     |refused: &EcosystemError| matches!(refused, EcosystemError::Unlocked { folder, .. } if folder == Path::new("apps/portfolio"))
 )]
+#[case::lockfiles_of_two_package_managers(
+    "web/apps/portfolio",
+    &[("yarn.lock", "")],
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Contested { folder, lockfiles } if folder == Path::new("web") && *lockfiles == ["pnpm-lock.yaml", "yarn.lock"])
+)]
 #[case::node_range_no_pin_admits(
     "web/apps/portfolio",
     &[("apps/portfolio/package.json", r#"{ "engines": { "node": ">=1000" } }"#)],
@@ -321,4 +327,16 @@ async fn dotnet_sdk_is_the_pinned_band_global_json_rolls_forward_to(#[case] sdk:
 #[case::platform_buildkit_sets("TARGETARCH")]
 fn a_name_no_variable_of_a_build_can_have_is_refused(#[case] name: &str) {
     assert_matches!(name.parse::<VariableName>(), Err(EcosystemError::Variable { name: refused }) if refused == name);
+}
+
+#[rstest]
+#[case::none(&["package.json"], Ok(None))]
+#[case::one(&["package.json", "bun.lock"], Ok(Some(PackageManager::Bun)))]
+#[case::two(&["package-lock.json", "pnpm-lock.yaml"], Err(["pnpm-lock.yaml", "package-lock.json"]))]
+fn a_folder_names_one_package_manager_or_every_lockfile_in_the_way(#[case] files: &[&str], #[case] want: Result<Option<PackageManager>, [&str; 2]>) -> io::Result<()> {
+    let folder = TempDir::new()?;
+    files.iter().try_for_each(|file| fs_err::write(folder.path().join(file), ""))?;
+    let found = PackageManager::of(folder.path()).map_err(|refused| if let EcosystemError::Contested { lockfiles, .. } = refused { lockfiles } else { Vec::new() });
+    assert_eq!(found, want.map_err(Vec::from));
+    Ok(())
 }

@@ -12,7 +12,7 @@ use crate::schema::{builder, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[record]
+#[record(derive_more::From)]
 pub enum Delivery {
     #[serde(rename = "github.delivery")]
     #[schemars(transform = builder(&["production"]))]
@@ -62,7 +62,7 @@ impl FromStr for Repository {
             .unwrap_or(value)
             .split_once('/')
             .filter(|(owner, name)| [owner, name].into_iter().all(spelled))
-            .ok_or_else(|| InvalidValue::new("a GitHub repository: its owner, `/` and its name", value))?;
+            .ok_or_else(|| InvalidValue::withheld("a GitHub repository such as `acme/shop`, with no login or token"))?;
         Ok(Self { owner: owner.to_owned(), name: name.to_owned() })
     }
 }
@@ -77,11 +77,7 @@ pub struct PreviewPolicy {
 }
 
 text! {
-    Branch("a valid Git branch name") where valid_branch;
-    Runner("a non-empty GitHub Actions runner label") where |label: &str| !label.trim().is_empty();
+    Branch(named "a Git branch name such as `main` or `release/1.2`, without `refs/heads/`")
+        where |branch: &str| !branch.starts_with('-') && !branch.starts_with("refs/heads/") && gix_validate::reference::branch_name(format!("refs/heads/{branch}").as_str().into()).is_ok();
+    Runner(named "the label of a GitHub Actions runner such as `ubuntu-latest`") where |label: &str| !label.is_empty() && label.trim() == label;
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[must_use]
-pub fn valid_branch(branch: &str) -> bool { !branch.starts_with('-') && gix_validate::reference::branch_name(format!("refs/heads/{branch}").as_str().into()).is_ok() }

@@ -36,7 +36,7 @@ async fn prepare(mut machine: Machine) -> Result<Host, Box<dyn Error>> {
 |  [06]   | `docker::prepare`                    | Linux distribution that Docker's install script supports, with systemd |
 |  [07]   | `Interface`, `Route`, `BlockDevice`  | `ip` from iproute2, `lsblk` from util-linux 2.37                       |
 
-On this computer, `sudo` asks for a password when standard input is a terminal. Files are read through `sudo` only when the login may not read them.
+Files are read through `sudo` only when the login may not read them.
 
 ## [02]-[HOST_CHANGES]
 
@@ -61,7 +61,7 @@ When you take a setting out of `sysctl::reconcile`, it leaves the file, and the 
 
 ## [03]-[COMMANDS]
 
-`run` returns stdout, stderr and status, and `exec` requires status zero. `lines` streams the output by line. `open` returns the running [`Process`](../terminal/README.md#03-run_with_pipes). `hold` does so for a command that stays, and `lines` uses it: over SSH it takes a connection of its own rather than the last free session. `batch` runs independent commands side by side in one session. `commands::shell` builds a command from a script and its arguments.
+`run` returns stdout, stderr and status, and `exec` requires status zero. `lines` streams the output by line. `open` returns the running [`Process`](../terminal/README.md#03-run_with_pipes). `hold` does so for a command that stays, and `lines` uses it: over SSH it takes a connection of its own rather than the last free session. `batch` runs independent commands side by side in one session.
 
 Dropping the future or the `Process` ends the command with the processes it started. This computer kills them. Over SSH they get `TERM`, and a process that ignores it runs on. A `sudo` that hands its command to the service manager, as `run0` does, leaves it running.
 
@@ -98,4 +98,4 @@ Package installations wait until another package manager has finished, for at mo
 
 `cloud_init::wait` waits for the first boot of a server and changes nothing. It connects again when the server restarts, and keeps trying while the login is still refused. `CloudInit::Degraded` holds warnings of a boot that ended, and a failed boot is an error.
 
-Feature `opentelemetry` adds `Host::metrics`, with names of the semantic conventions. Disks also state `system.device.number`, such as `8:0`, by which container engines name them.
+Feature `opentelemetry` adds `Host::metrics`, with names of the semantic conventions.

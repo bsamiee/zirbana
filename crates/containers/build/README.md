@@ -39,9 +39,7 @@ It returns the reference with its digest, which [zirbana-docker](../docker/READM
 
 `WorkingTree::read` takes the files as they are at that moment, uncommitted and untracked ones included, and leaves files and index alone. It reads Git, Jujutsu through the `jj` program, and folders outside version control. Later edits do not reach the build. Committed content is read from the object store of the checkout, so keep the checkout until the capture is built or published.
 
-`WorkingTree::capture` selects what the application needs. It refuses unmerged files, Git LFS pointers, submodules without a checkout and nested repositories with uncommitted work, if they are among the files it selects.
-
-.NET and Rust projects are read by MSBuild and Cargo in a container that the `Evaluator` starts. It has no network, except for .NET. Answers are kept in the `Cache` until the files they depend on change. `Cache::prune` removes outdated ones and those of checkouts that no longer exist.
+.NET and Rust projects are read by MSBuild and Cargo in a container that the `Evaluator` starts. It has no network, except for .NET. Answers are kept in the `Cache` until the files they depend on change. `Evaluator::retain` lets go of the answers that none of the named applications asks for. `Cache::prune` removes outdated ones and those of checkouts that no longer exist.
 
 ### [01.1]-[DIGEST]
 
@@ -52,7 +50,7 @@ It returns the reference with its digest, which [zirbana-docker](../docker/READM
 - Base images and build steps, which change with releases of this package
 - `Application.project` of a Rust application or one with `cache`, as it scopes the folders these keep between builds
 
-Give all environments of a product one `project`, so that they share these folders and the image. Another product on the same BuildKit needs another value. For other applications, `project` changes nothing.
+Give environments different values of `project` to keep such folders apart. Each of them then builds its own image. For other applications, `project` changes nothing.
 
 Digests name what goes in, and not what comes out: a build that downloads unpinned packages can give another image each time. An image that exists is returned without a build. To build the same capture again, delete the tags `<digest>` and `<digest>-<platform>` first.
 
@@ -74,7 +72,7 @@ No build is retried or ends by a time limit. Repeat the call, which continues fr
 - Interrupted publication -> Finished platforms are taken from their tags. `<digest>` is written last, so it never names an incomplete image
 - Interrupted build in engines -> The next build takes finished steps from the build cache. An image under `<digest>-` and a random name can stay until you remove it
 - No builder for a platform -> The others are published and `BuildError::Unoffered` names it. A runner that has one completes the index
-- Runners that build one capture together -> They agree on an image for each platform, as far as [`Client::claim`](../registry/README.md#02-write) can promise. If `<digest>` names an index by then, they return that one
+- Runners that build one capture together -> All return the same image, through [`Client::claim`](../registry/README.md#02-write)
 
 ### [02.2]-[OTHER_RUNNERS]
 
@@ -82,7 +80,7 @@ No build is retried or ends by a time limit. Repeat the call, which continues fr
 
 ### [02.3]-[SECRETS_AND_CACHES]
 
-For a token that build steps need, state its name in `Application.secrets` and its value in `Build.secrets`. Each step gets it as an environment variable. Image and capture hold the name alone, unless a command of yours writes the value into a file. A missing value is refused before the build as `BuildError::Secret`. Values of `Application.arguments` are public, as the capture shows them. `VariableName` refuses `BUILDPLATFORM`, `TARGETARCH` and `TARGETPLATFORM`, which BuildKit sets and the steps read.
+For a token that build steps need, state its name in `Application.secrets` and its value in `Build.secrets`. Each step gets it as an environment variable. Image and capture hold the name alone, unless a command of yours writes the value into a file. Values of `Application.arguments` are public, as the capture shows them. `VariableName` refuses `BUILDPLATFORM`, `TARGETARCH` and `TARGETPLATFORM`, which BuildKit sets and the steps read.
 
 `Application.cache` keeps folders between builds on one BuildKit, with one build at a time writing to them. Their content is not part of the image. `Build.cache` names a repository that shares finished steps between builders. It holds intermediate files with the source, and a failure to write it fails no build.
 
