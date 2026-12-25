@@ -46,7 +46,7 @@ client = [
     "dep:validated",
     "dep:walkdir",
 ]
-docker = ["client", "dep:bollard", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry"]
+docker = ["client", "dep:bollard", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry", "dep:zirbana-terminal"]
 opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
