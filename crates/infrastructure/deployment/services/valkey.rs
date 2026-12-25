@@ -59,6 +59,14 @@ pub(crate) const fn engine(placed: ServiceEngine) -> Option<Engine> {
     }
 }
 
+pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, DeploymentError> {
+    let asking = target.docker.with_loopback(target.stored.port(PORT)?, async |port| {
+        let server = Server::connect(port, target.stored.secret(Generated::Password)?, Ready::within().into()).await?;
+        Ok::<_, DeploymentError>(server.other_data(known).await?)
+    });
+    asking.await
+}
+
 pub(crate) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> {
     let clearing = target.docker.with_loopback(target.stored.port(PORT)?, async |port| {
         let server = Server::connect(port, target.stored.secret(Generated::Password)?, Ready::within().into()).await?;

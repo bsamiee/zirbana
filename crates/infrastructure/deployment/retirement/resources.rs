@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
@@ -10,6 +11,7 @@ use zirbana::machine::{Retirement, StorageDisposition};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_accounts::Recorded;
+use zirbana_docker::containers::is_running;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::POOLER;
@@ -38,7 +40,8 @@ pub(super) struct Stored<'state> {
     engine: ServiceEngine,
     name: &'state str,
     machine: Option<&'state Name>,
-    is_alone: bool,
+    is_leaving: bool,
+    unselected: Vec<&'state Address>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -75,7 +78,7 @@ impl Inputs<'_> {
         data: &BTreeSet<String>,
         bound: NonZero<usize>,
     ) -> Result<(Vec<(Target, Effect)>, Vec<Outcome>), DeploymentError> {
-        let kept = |target: Address, reason: &str| Outcome { target: Target::Resource(target), settlement: Settlement::Kept(Reason::Stated(reason.to_owned())) };
+        let kept = |target: Address, reason: Reason| Outcome { target: Target::Resource(target), settlement: Settlement::Kept(reason) };
         let undeclared = undeclared(state, self.named, |address| self.declares(address)).into_iter().filter(|address| !state.is_borrowed(address));
         let undeclared = undeclared.map(|address| Ok((self.is_default_subnet(state, &address)?, address))).collect::<Result<Vec<_>, DeploymentError>>()?;
         let (defaults, others): (Vec<_>, Vec<_>) = undeclared.into_iter().partition(|(is_default, _)| *is_default);
@@ -86,11 +89,11 @@ impl Inputs<'_> {
             let beside = effects.keys().chain(waiting.values().flatten()).chain(&defaults).cloned().collect();
             let (free, needed) = self.free(state, targets, &beside);
             outcomes.extend(needed);
-            let read = stream::iter(&free).map(async |target| (target.clone(), self.effect(state, machines, target, data).await)).buffered(bound.get()).collect::<Vec<_>>().await;
+            let read = stream::iter(&free).map(async |target| (target.clone(), self.effect(state, machines, target, data, bound).await)).buffered(bound.get()).collect::<Vec<_>>().await;
             for (target, effect) in read {
                 match DeploymentError::contained(effect)? {
                     Ok(Ok(effect)) => drop(effects.insert(target, effect)),
-                    Ok(Err(reason)) => outcomes.push(kept(target, &reason)),
+                    Ok(Err(reason)) => outcomes.push(kept(target, reason)),
                     Err(error) => outcomes.push(unavailable(Target::Resource(target), error)),
                 }
             }
@@ -99,8 +102,10 @@ impl Inputs<'_> {
         outcomes.extend(needed);
         effects.retain(|target, _| leaving.contains(target));
         let retained = defaults.into_iter().filter(|subnet| !leaving.iter().any(|target| target.contains(subnet)));
-        outcomes.extend(retained.map(|subnet| kept(subnet, "the default subnet belongs to its network")));
-        let unknown = data.iter().filter(|name| !leaving.iter().any(|target| target.to_string() == **name)).join(", ");
+        outcomes.extend(retained.map(|subnet| kept(subnet, Reason::Stated("the default subnet belongs to its network".to_owned()))));
+        let answered = outcomes.iter().filter(|outcome| matches!(outcome.settlement, Settlement::Kept(Reason::Unnamed(_)))).map(|outcome| outcome.target.to_string());
+        let answered = answered.chain(leaving.iter().map(ToString::to_string)).collect::<BTreeSet<_>>();
+        let unknown = data.difference(&answered).join(", ");
         unknown.is_empty().ok_or_else(|| DeploymentError::Destination {
             name: unknown,
             reason: format!("only retained data can be selected for deletion. Retained resources include {}", outcomes.iter().map(|outcome| &outcome.target).join(", ")),
@@ -120,25 +125,34 @@ impl Inputs<'_> {
         (leaving, needed)
     }
 
-    async fn effect(&self, state: &Snapshot, machines: &BTreeMap<Name, Runtime>, target: &Address, data: &BTreeSet<String>) -> Result<Result<Effect, String>, DeploymentError> {
+    async fn effect(&self, state: &Snapshot, machines: &BTreeMap<Name, Runtime>, target: &Address, data: &BTreeSet<String>, bound: NonZero<usize>) -> Result<Result<Effect, Reason>, DeploymentError> {
         let is_named = data.contains(&target.to_string());
         if let Some(held) = state.protection(target) {
-            return Ok(Err(protected(held)));
+            return Ok(Err(Reason::Stated(protected(held))));
         }
         if state.record(target).is_none_or(|record| record.standing.is_none()) {
-            return Ok(Err("the provider has not confirmed its creation or adoption".to_owned()));
+            return Ok(Err(Reason::Stated("the provider has not confirmed its creation or adoption".to_owned())));
         }
         if target.kind() != Kind::Disk && !is_named && is_adopted(state, target)? {
-            return Ok(Err(format!("this environment adopted it. Name `{target}` to delete it")));
+            return Ok(Err(Reason::Stated(format!("this environment adopted it. Name `{target}` to delete it"))));
         }
         let stored = Stored::find(state, target, |address| self.declares(address), data);
         let is_data = stored.is_some() || matches!(target.segments(), [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] | [Segment::Instance(_), Segment::Runtime]);
+        if is_named || !is_data {
+            let kept = match DeploymentError::contained(self.unnamed(state, machines, target, data, bound).await)? {
+                Err(error) if is_data => Some(format!("nobody can tell what else it holds: {}", Report::new(error))),
+                answered => answered?,
+            };
+            if let Some(reason) = kept {
+                return Ok(Err(Reason::Unnamed(reason)));
+            }
+        }
         let (object, attached) = match target.segments() {
             _ if let Some(stored) = &stored => (stored.describe(state, &self.operator.project, machines).await?, None),
             [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)] => {
                 let found = AssetWork::open(target, &self.recorded, &self.accounts, state).await?.look().await?;
                 if found.as_ref().is_some_and(|asset| matches!(asset.observed, AssetDetails::Address(_)) && asset.owner.is_none() && asset.identity.id == asset.identity.immutable) {
-                    return Ok(Err("the provider cannot identify this address reservation for release".to_owned()));
+                    return Ok(Err(Reason::Stated("the provider cannot identify this address reservation for release".to_owned())));
                 }
                 let attached = found.as_ref().and_then(|found| found.observed.attachments().first()).map(|attached| attached.machine.clone());
                 let described = found.map(|found| match found.observed {
@@ -149,16 +163,39 @@ impl Inputs<'_> {
                 (described, attached)
             }
             [Segment::Instance(_), Segment::Runtime] => (crate::hosted::find(&self.accounts, state, target).await?.map(|server| server.identity.id), None),
-            [Segment::Zone(_)] => (dns::held(&self.accounts, state, target).await?.map(|(bound, _)| bound.zone().observed.to_string()), None),
+            [Segment::Zone(_)] => (dns::held(&self.accounts, state, target).await?.map(|(zone, _)| zone.zone().observed.to_string()), None),
             [Segment::Zone(_), Segment::Tunnel] => (edge::find(&self.recorded, &self.accounts, state, target).await?, None),
             _ => (self.topology().find(state, target).await?, None),
         };
         let retiring = self.retiring().iter().map(|machine| Ok(state.held(machine)?.map(|held| held.identity.id))).collect::<Result<BTreeSet<_>, DeploymentError>>()?;
         Ok(match (object, attached) {
-            (Some(_), Some(machine)) if !retiring.contains(&Some(machine.clone())) => Err(format!("it is attached to machine {machine}")),
-            (Some(object), _) if is_data && !is_named => Err(format!("it holds data ({object}). Name `{target}` to delete it")),
+            (Some(_), Some(machine)) if !retiring.contains(&Some(machine.clone())) => Err(Reason::Stated(format!("it is attached to machine {machine}"))),
+            (Some(object), _) if is_data && !is_named => Err(Reason::Stated(format!("it holds data ({object}). Name `{target}` to delete it"))),
             (object, _) => Ok(Effect::Object(object)),
         })
+    }
+
+    pub(super) async fn unnamed(
+        &self,
+        state: &Snapshot,
+        machines: &BTreeMap<Name, Runtime>,
+        target: &Address,
+        data: &BTreeSet<String>,
+        bound: NonZero<usize>,
+    ) -> Result<Option<String>, DeploymentError> {
+        let ownership = |instance: &Address| state.services.instances.iter().find(|(name, held)| held.address(name) == *instance).and_then(|(_, held)| held.ownership.as_deref());
+        let answered = match target.segments() {
+            _ if let Some(stored) = Stored::find(state, target, |address| self.declares(address), data) => stored.others(state, &self.operator.project, machines, bound).await,
+            [instance @ Segment::Instance(_), Segment::Runtime] => {
+                let shares = ownership(&instance.clone().into()).into_iter().flat_map(|held| &held.shares).filter(|(_, owner)| data.contains(&owner.to_string()));
+                crate::hosted::others(target, &shares.map(|(name, _)| name.as_str()).collect(), &self.accounts, state, bound).await
+            }
+            [Segment::Network(name)] => self.topology().others(state, target, name).await,
+            [Segment::Zone(_)] => dns::others(&self.accounts, state, target).await,
+            _ => Ok(BTreeSet::new()),
+        };
+        let others = answered?;
+        Ok((!others.is_empty()).then(|| format!("it also holds {}, which nobody named", others.iter().join(", "))))
     }
 
     fn is_default_subnet(&self, state: &Snapshot, target: &Address) -> Result<bool, DeploymentError> {
@@ -173,8 +210,11 @@ fn consumer(state: &Snapshot, removed: &Address, leaving: &[&Address]) -> Option
         matches!(address.segments(), [_] | [Segment::Network(_), Segment::Subnet(_) | Segment::Peering(_)] | [.., Segment::Gateway | Segment::Tunnel] | [Segment::Instance(_), Segment::Runtime])
     };
     let is_left = |address: &Address| leaving.contains(&address) || !is_tracked(address) && leaving.iter().any(|held| held.contains(address));
+    let is_served = |needed: &BTreeSet<Address>| matches!(removed.segments(), [Segment::Instance(_), Segment::Runtime]) && removed.parent().is_some_and(|server| needed.contains(&server));
     let mut staying = state.records.iter().filter(|(address, _)| !matches!(address.segments(), [.., Segment::Attachment] | [Segment::Route(_)]) && !is_left(address));
-    staying.find(|(_, record)| record.standing.iter().chain(record.open()).any(|request| request.dependencies.contains(removed))).map(|(address, _)| address.clone())
+    staying
+        .find(|(_, record)| record.standing.iter().chain(record.open()).any(|request| request.dependencies.contains(removed) || is_served(&request.dependencies)))
+        .map(|(address, _)| address.clone())
 }
 
 fn is_adopted(state: &Snapshot, target: &Address) -> Result<bool, DeploymentError> {
@@ -188,8 +228,10 @@ impl<'state> Stored<'state> {
         let (instance, name) = state.services.home(owner)?;
         let ownership = state.services.instances.get(instance)?.ownership.as_deref()?;
         let machine = state.volumes.get(instance);
-        let is_alone = machine.is_some() && !declares(&state.services.address(instance)) && ownership.shares.values().all(|share| selected.contains(&share.to_string()));
-        Some(Self { instance, engine: ownership.engine, name, machine, is_alone })
+        let address = state.services.address(instance);
+        let is_leaving = machine.is_some() && !declares(&address) && state.protection(&address).is_none();
+        let unselected = ownership.shares.values().filter(|share| !selected.contains(&share.to_string())).collect();
+        Some(Self { instance, engine: ownership.engine, name, machine, is_leaving, unselected })
     }
 
     fn docker<'runtime>(&self, machines: &'runtime BTreeMap<Name, Runtime>) -> Result<Option<&'runtime Docker>, RemovalError> {
@@ -199,17 +241,32 @@ impl<'state> Stored<'state> {
     pub(super) async fn describe(&self, state: &Snapshot, project: &Project, machines: &BTreeMap<Name, Runtime>) -> Result<Option<String>, DeploymentError> {
         let volume = project.container_name(self.instance);
         match self.docker(machines)? {
-            Some(docker) if self.is_alone => Ok(docker.volume(&volume).await?.map(|held| format!("volume {}", held.name))),
+            Some(docker) if self.is_leaving => Ok(docker.volume(&volume).await?.map(|held| format!("volume {}", held.name))),
             _ => Ok(Some(format!("{} of {}", self.name, state.services.address(self.instance)))),
         }
     }
 
+    async fn others(&self, state: &Snapshot, project: &Project, machines: &BTreeMap<Name, Runtime>, bound: NonZero<usize>) -> Result<BTreeSet<String>, DeploymentError> {
+        let Some(docker) = self.docker(machines)?.filter(|_| self.is_leaving) else { return Ok(BTreeSet::new()) };
+        let (server, stored) = (project.container_name(self.instance), state.services.stored(self.instance)?);
+        let Some(volume) = docker.volume(&server).await? else { return Ok(BTreeSet::new()) };
+        stored.instance.volume_conflict(&server, Some(&volume)).map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
+        let unasked =
+            || RemovalError::refused(format!("{server} does not run, and gave no answer for this volume when it last stopped. To find out, declare its server and apply, then remove it again"));
+        let names = match docker.container(&server).await? {
+            Some(held) if is_running(&held) => ServiceTarget { docker, project, stored, bound }.unrecorded().await?,
+            held => stored.instance.unrecorded.as_ref().filter(|answer| answer.answers(&volume, held.as_ref())).ok_or_else(unasked)?.names.clone(),
+        };
+        Ok(self.unselected.iter().map(ToString::to_string).chain(names).collect())
+    }
+
     pub(super) async fn dispose(&self, state: &Snapshot, (project, accounts): (&Project, &Accounts), machines: &BTreeMap<Name, Runtime>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
         let Some(docker) = self.docker(machines)? else { return crate::hosted::dispose(&state.services.address(self.instance), self.name, accounts, state, bound).await };
-        if self.is_alone {
-            for part in [Some(POOLER), None] {
-                docker.stop_and_remove(&unit(project, self.instance, part)?).await?;
-            }
+        if self.is_leaving {
+            docker.stop_and_remove(&unit(project, self.instance, Some(POOLER))?).await?;
+            let arrived = self.others(state, project, machines, bound).await?;
+            arrived.is_empty().ok_or_else(|| RemovalError::refused(format!("it also holds {}, which nobody named", arrived.iter().join(", "))))?;
+            docker.stop_and_remove(&unit(project, self.instance, None)?).await?;
             return Ok(docker.remove_volume(&project.container_name(self.instance)).await?);
         }
         let target = ServiceTarget { docker, project, stored: state.services.stored(self.instance)?, bound };
@@ -223,7 +280,7 @@ impl<'state> Stored<'state> {
 
     pub(super) fn forget(&self, next: &mut Snapshot) {
         let address = next.services.address(self.instance);
-        if self.is_alone {
+        if self.is_leaving {
             next.services.instances.remove(self.instance);
             next.volumes.remove(self.instance);
             next.records.retain(|held, _| !address.contains(held));

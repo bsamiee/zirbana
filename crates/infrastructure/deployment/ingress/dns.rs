@@ -217,6 +217,13 @@ pub(crate) async fn release(accounts: &Accounts, step: &mut Step<'_, Address, De
     Ok(Outputs::default())
 }
 
+pub(crate) async fn others(accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<BTreeSet<String>, DeploymentError> {
+    let Some((bound, _)) = held(accounts, state, address).await? else { return Ok(BTreeSet::new()) };
+    let published = state.standing().filter(|held| held.kind() == Kind::Route).map(|route| standing(state, route)).collect::<Result<Vec<_>, _>>()?;
+    let known = published.into_iter().flatten().flatten().map(|set| set.key().clone()).collect();
+    Ok(bound.other_records(&known).await?.iter().map(ToString::to_string).collect())
+}
+
 pub(crate) async fn held(accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<Option<(ZoneClient, Recorded)>, DeploymentError> {
     let work = state.record(address).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
     let Some((work, held)) = work.zip(state.held(address)?) else { return Ok(None) };

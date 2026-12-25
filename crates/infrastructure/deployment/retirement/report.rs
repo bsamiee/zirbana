@@ -89,6 +89,8 @@ pub enum Reason {
     #[display("protected until an apply sets `protect` to `false`")]
     Protected,
     #[display("{_0}")]
+    Unnamed(String),
+    #[display("{_0}")]
     Stated(String),
 }
 
@@ -114,6 +116,8 @@ impl Outcome {
     pub(super) const fn blocks_retirement(&self) -> bool {
         matches!(self.settlement, Settlement::Unavailable(_) | Settlement::Kept(Reason::Ingress | Reason::Transition | Reason::AutoRemove | Reason::Attached))
     }
+
+    pub(super) const fn is_unresolved(&self) -> bool { self.blocks_retirement() || matches!(self.settlement, Settlement::Kept(Reason::Unnamed(_))) }
 
     pub(super) fn blocks_provider(&self, retiring: &BTreeSet<Address>) -> bool {
         let is_retiring = matches!(&self.target, Target::Resource(address @ Address { .. }) if matches!(address.segments(), [Segment::Machine(_)]) && retiring.contains(address));

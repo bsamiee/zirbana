@@ -1,6 +1,6 @@
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyArrayExt};
@@ -80,6 +80,10 @@ async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) 
     let administrator = AccessKey { id: stored.secret(Generated::AccessKeyId)?.expose_secret(), secret: stored.secret(Generated::SecretAccessKey)?.expose_secret(), session_token: None };
     let opened = |port| Server::connect(&format!("http://{}:{port}", Ipv4Addr::LOCALHOST), REGION, administrator, Ready::within().into());
     target.docker.with_loopback(stored.port(PORT)?, async |port| work(opened(port)).await).await
+}
+
+pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, DeploymentError> {
+    connected(target, async |server| Ok(server.storage().bucket_names().await?.into_iter().filter(|bucket| !known.contains(bucket.as_str())).collect())).await
 }
 
 pub(crate) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> {

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::Path;
 
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,6 +34,7 @@ use crate::host::{Host, Run, processors};
 use crate::machines::connections::Connections;
 use crate::machines::daemons::{manager, supervise};
 use crate::ownership::{WorkloadLabel, labelled};
+use crate::services::record_unrecorded;
 use crate::state::{Claim, Snapshot, claimed, environment, is_released};
 use crate::suppliers::Suppliers;
 
@@ -118,7 +120,7 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
 
 impl Retirement {
     #[must_use]
-    pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::blocks_retirement) }
+    pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::is_unresolved) }
 
     const fn is_whole(&self) -> bool { matches!(self.selection, Selection::Workloads) }
 
@@ -214,12 +216,14 @@ impl Retirement {
         let users = &clients | &all(|segments| matches!(segments, [Segment::Machine(_), Segment::Services]));
         let retiring = all(|segments| matches!(segments, [Segment::Machine(_)]));
         let hosts = all(|segments| matches!(segments, [Segment::Route(_)]));
+        let stored = addresses.iter().filter(|address| state.services.home(address).is_some()).cloned().collect::<BTreeSet<_>>();
         let changes = addresses.iter().map(|address| {
             let (dependencies, after) = match address.segments() {
                 [Segment::Machine(_), Segment::Release] | [Segment::Route(_)] => (entrances.clone(), BTreeSet::new()),
                 [Segment::Machine(_), Segment::Services] => (clients.clone(), BTreeSet::new()),
                 [Segment::Machine(_), Segment::Runtime] => (BTreeSet::new(), users.clone()),
-                [Segment::Machine(_)] | [Segment::Instance(_), ..] | [Segment::Machine(_), Segment::Daemon(_)] => (users.clone(), BTreeSet::new()),
+                [Segment::Instance(_), ..] => (&users | &stored, BTreeSet::new()),
+                [Segment::Machine(_)] | [Segment::Machine(_), Segment::Daemon(_)] => (users.clone(), BTreeSet::new()),
                 [Segment::Machine(_), ..] => Default::default(),
                 [Segment::Zone(_), ..] => (hosts.clone(), BTreeSet::new()),
                 _ if state.services.home(address).is_some() => (users.clone(), BTreeSet::new()),
@@ -251,6 +255,10 @@ impl Removing<'_> {
         }
         let (target, effect) = self.plan.actions.iter().find(|(target, _)| *target == Target::Resource(address.clone())).ok_or(RemovalError::Drift)?;
         self.require(target, effect)?;
+        if let Selection::Obsolete { data } = &self.plan.selection {
+            let reason = self.inputs.unnamed(&state, self.machines, address, data, processors()).await?;
+            reason.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
+        }
         match (address.segments(), effect) {
             ([Segment::Machine(name), part], _) => {
                 let zirbana_docker::Host::Ssh(connection) = self.runtime(name)?.docker.host() else {
@@ -298,6 +306,12 @@ impl Removing<'_> {
                 let is_service = matches!(effect, Effect::Container { stage: Stage::Service | Stage::ServiceFrontend, .. });
                 (!(self.is_blocked && is_service)).ok_or_else(in_use)?;
                 self.suppliers.claim.require_current().await?;
+                if let Effect::Container { owner: Some(owner), stage: Stage::Service, .. } = effect {
+                    let state = self.suppliers.claim.state();
+                    let server = state.volumes.keys().find(|instance| state.services.address(instance) == *owner);
+                    let asking = server.map(|server| record_unrecorded(&runtime.docker, self.suppliers.project, server, self.suppliers.claim, processors()));
+                    OptionFuture::from(asking).await.transpose()?;
+                }
                 runtime.docker.remove_owned(self.suppliers.project, id).await.map_err(RemovalError::from)?;
                 Ok::<_, DeploymentError>(Settlement::Removed)
             };
@@ -315,7 +329,7 @@ impl Removing<'_> {
 
 impl Applied {
     #[must_use]
-    pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::blocks_retirement) }
+    pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::is_unresolved) }
 }
 
 impl fmt::Display for Retirement {

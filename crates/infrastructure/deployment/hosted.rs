@@ -321,6 +321,12 @@ pub(crate) async fn find(accounts: &Accounts, state: &Snapshot, address: &Addres
     is_same.then_some(found).ok_or_else(|| refused(address, "differs from its recorded owner"))
 }
 
+pub(crate) async fn others(address: &Address, known: &BTreeSet<&str>, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Result<BTreeSet<String>, DeploymentError> {
+    let Some((configuration, found)) = configuration(state, address)?.zip(find(accounts, state, address).await?) else { return Ok(BTreeSet::new()) };
+    let (access, name) = (configuration.account(accounts).await?.connection(&found, false).await?, Name::try_new(&*configuration.resource)?);
+    Ok(postgres::server(administered(&name, &access)?, bound).other_databases(known).await?)
+}
+
 pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let address = instance.child(Segment::Runtime);
     let (configuration, held) = configuration(state, &address)?.zip(state.held(&address)?).ok_or_else(|| refused(&address, "has no recorded database"))?;
