@@ -199,6 +199,24 @@ async fn a_durable_store_keeps_acknowledged_writes_through_a_restart_and_a_new_c
     Ok(())
 }
 
+#[tokio::test]
+async fn a_local_server_whose_volume_was_deleted_starts_empty_on_its_port() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-lost-volume").await?;
+    let apply = async || case.apply(json!({"portfolio": {"sessions": { "kv": {} }}}), shared(ResourceKind::Kv, &[])).await;
+    apply().await?;
+    let held = case.stored(ServiceKind::KeyValue).await?;
+    let (port, admin, unit) = (recorded_port(&held, REDIS)?, secret(&held, Generated::Password)?, case.container(ServiceKind::KeyValue));
+    assert_eq!(call::<String>(&login(port, "default", admin).await?, &["SET", "kept", "value"]).await?, "OK");
+    case.docker.remove(&unit).await?;
+    case.docker.remove_volume(&unit).await?;
+    apply().await?;
+    let again = case.stored(ServiceKind::KeyValue).await?;
+    assert_eq!(recorded_port(&again, REDIS)?, port);
+    assert_ne!(again.volume_created_at, held.volume_created_at);
+    assert_eq!(call::<Option<String>>(&login(port, "default", secret(&again, Generated::Password)?).await?, &["GET", "kept"]).await?, None);
+    Ok(())
+}
+
 struct Buckets {
     share: aws_sdk_s3::Client,
     identities: aws_sdk_iam::Client,

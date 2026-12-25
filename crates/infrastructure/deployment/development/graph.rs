@@ -111,7 +111,8 @@ impl LocalEnvironment<'_> {
         let observing = async {
             let (runtime, engine) = tokio::join!(self.runtime(), guest::observe(EngineHome::User(&host.home)));
             let (runtime, engine) = both(runtime, engine.map_err(DeploymentError::from))?;
-            let observed = OptionFuture::from(engine.as_ref().map(|(docker, _)| docker.observe_project(project, *bound))).await.transpose()?;
+            let checked = engine.as_ref().map(|(docker, daemon)| state.checkout.as_ref().map_or(Ok(()), |checkout| checkout.require(daemon.info.id.as_deref())).map(|()| docker)).transpose()?;
+            let observed = OptionFuture::from(checked.map(|docker| docker.observe_project(project, *bound))).await.transpose()?;
             Ok::<_, DeploymentError>((runtime, engine.zip(observed)))
         };
         let (planned, reached, inputs) = tokio::join!(self.supervision(state), Box::pin(observing), self.schemas());
@@ -125,7 +126,8 @@ impl LocalEnvironment<'_> {
         let (contained, unplanned, (databases, unanswered)) = match engine.as_ref().filter(|_| is_docker_used) {
             None => (Vec::new(), Vec::new(), self.databases(state, &inputs.0, None).await),
             Some(((docker, daemon), observed)) => {
-                let (record, disposable) = (state.services.clone(), self.disposable(observed.clone(), state));
+                let (mut record, disposable) = (state.services.clone(), self.disposable(observed.clone(), state));
+                record.forget_lost(project, observed);
                 let (_, _, operations) = self.operations(&services, docker, daemon, disposable, record, &services.reserved_ports()).await?;
                 let read = self.databases(state, &inputs.0, Some((docker, observed, &operations))).await;
                 let effects = operations.plan.steps.iter().flat_map(|step| {

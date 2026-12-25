@@ -13,7 +13,9 @@ use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializin
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana_docker::Project;
 use zirbana_docker::containers::ports;
+use zirbana_docker::projects::Observation;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface, requirements};
 use zirbana_placement::services::NativeNames;
@@ -58,6 +60,17 @@ impl Record {
         });
         let resources = owned.flat_map(|(_, held)| held.shares.iter().map(|(native, owner)| (owner.clone(), native.clone())));
         NativeNames { instances: instances.collect(), resources: resources.collect() }
+    }
+
+    pub(crate) fn forget_lost(&mut self, project: &Project, observed: &Observation) -> Vec<String> {
+        let is_held = |unit: &str| !observed.volumes_complete || observed.volumes.iter().any(|volume| volume.name == unit);
+        let lost = self.instances.iter_mut().filter_map(|(name, held)| {
+            let unit = project.container_name(name);
+            held.volume_conflict(&unit, None).filter(|_| !is_held(&unit))?;
+            *held = Instance { ports: core::mem::take(&mut held.ports), ..Instance::default() };
+            Some(unit)
+        });
+        lost.collect()
     }
 
     pub(crate) fn stored<'record>(&'record self, name: &'record Name) -> Result<InstanceRecord<'record>, PlanError> {
