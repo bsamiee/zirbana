@@ -52,7 +52,7 @@ impl fmt::Display for InternetAccess {
         observed.ingress.difference(desired).try_for_each(|rule| writeln!(out, "  close {rule}"))?;
         observed.unmanaged.difference(desired).try_for_each(|rule| writeln!(out, "  keep {rule}, opened by another owner"))?;
         guarded.iter().try_for_each(|(machine, groups)| writeln!(out, "  {machine} answers what {} admits, as none of these rules reach it", groups.iter().format(", ")))?;
-        observed.undecoded.iter().try_for_each(|rule| writeln!(out, "  keep `{rule}`, opened by another owner. It may reach SSH"))
+        observed.undecoded.iter().try_for_each(|rule| writeln!(out, "  keep `{rule}` of another owner. It can change who reaches SSH"))
     }
 }
 

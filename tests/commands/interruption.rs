@@ -72,7 +72,7 @@ fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Si
 
 #[rstest]
 #[case::environment(r#"environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "127.0.0.1", port: 1 } } }] }]"#, &["state", "adopt", "production", "machine:web"], "production")]
-fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str, #[case] claiming: &[&str], #[case] environment: &str) -> Result<(), Box<dyn Error>> {
+fn the_command_a_refused_claim_advises_names_its_holder_and_ends_nothing(#[case] definition: &str, #[case] claiming: &[&str], #[case] environment: &str) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(definition)?;
     project.claim(environment)?;
     let refused = Answer::of(&mut project.engine(claiming))?;
@@ -80,7 +80,7 @@ fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str,
     assert_eq!((refused.status, next.is_empty()), (Some(75), false), "{}", refused.stderr);
     let advised = Answer::of(&mut project.engine(&next))?;
     let again = Answer::of(&mut project.engine(claiming))?;
-    assert_ne!(again.status, Some(75), "`{}` answered {advised:?}, and then: {}", next.join(" "), again.stderr);
+    assert_eq!((advised.status, advised.stdout.contains("Claimed since"), again.status), (Some(0), true, Some(75)), "`{}` answered {advised:?}, and then: {}", next.join(" "), again.stderr);
     Ok(())
 }
 
