@@ -6,11 +6,11 @@ use crate::app::App;
 use crate::container::{Container, Volume};
 use crate::daemon::Daemon;
 use crate::environment::{check_workloads, declared};
-use crate::errors::{Refusal, Site, Subject};
-use crate::hosting::{Instance, SelfHostedService, check_services, served};
+use crate::errors::{Refusal, Site, Subject, listed};
+use crate::hosting::{Instance, SelfHostedService, check_instances};
 use crate::project::Declaration;
 use crate::quantities::Size;
-use crate::reference::{Address, Kind};
+use crate::reference::Address;
 use crate::resource::postgres;
 use crate::schema::{builder, record, words};
 
@@ -64,8 +64,11 @@ pub enum DockerStart {
 
 pub(crate) fn check(local: &Local, apps: &[App]) -> Vec<Refusal> {
     let root = Site::from(Subject::Local);
-    let hosted = root.rows("instances", &local.instances).filter(|(_, instance)| instance.hosted.is_some()).map(|(at, _)| at.key("hosted").refuse("an instance on this computer runs here"));
-    let serving = served(&root, &local.instances, apps, |app| apps.iter().all(|held| held.id.name() != app).then(|| format!("`{}:{app}` is not declared", Kind::App)));
-    let services = check_services(&root, &[], &local.self_hosted);
-    check_workloads(&root, &local.containers, &local.daemons).chain(serving).chain(hosted).chain(services).collect()
+    let instances = check_instances(&root, &local.instances, &local.volumes, apps, |app| apps.iter().all(|held| held.id != *app).then(|| format!("`{app}` is not declared")));
+    let hosted = root.rows("instances", &local.instances).filter(|(_, instance)| instance.hosted.is_some());
+    let hosted = hosted.map(|(at, instance)| at.key("hosted").refuse(format!("`{}` runs on this computer. Omit `hosted`, or declare the instance in an environment", instance.id)));
+    let placed = root.rows("volumes", &local.volumes).filter(|(_, volume)| volume.on.is_some());
+    let placed = placed.map(|(at, volume)| at.key("on").refuse(format!("`{}` is on this computer, and `local` has no machines. Omit `on`", volume.id)));
+    let services = listed(&root.key("selfHosted"), &local.self_hosted);
+    check_workloads(&root, &local.containers, &local.daemons).chain(instances).chain(hosted).chain(placed).chain(services).collect()
 }

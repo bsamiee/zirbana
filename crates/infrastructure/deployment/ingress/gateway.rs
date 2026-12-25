@@ -160,7 +160,7 @@ impl<'deployment> Gateway<'deployment> {
                 (format!("{port}/tcp"), Some(bindings))
             })
             .collect::<HashMap<_, _>>();
-        let directory = certificates.and_then(|account| account.directory.as_ref()).map(ToString::to_string);
+        let directory = certificates.and_then(|account| account.directory.as_ref()).map(|directory| directory.as_ref().to_string());
         let startup = Startup {
             administration: ADMINISTRATION,
             routes: DIRECTORY,

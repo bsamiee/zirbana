@@ -4,9 +4,9 @@
     "apps": [
         {
             "id": "app:docs",
-            "source": { "files": { "folder": "./shop" } },
+            "source": { "related": { "files": { "folder": "./shop" } } },
             "resources": { "events": { "stream": {} }, "api": { "refused": { "process": "app:shop/process:web" } } },
-            "processes": { "web": { "entry": { "refused": ["serve"] } } },
+            "processes": { "web": { "entry": { "refused": ["serve"] } }, "fill": { "run": { "refused": "release" } } },
             "settings": { "title": "Docs", "toJSON": { "refused": "x" }, "token": { "refused": { "secret": {} } } }
         },
         {
@@ -14,7 +14,12 @@
             "source": { "related": { "node": { "path": "./shop", "env": { "SOURCE_DATE": "0" } } } },
             "resources": {
                 "db": { "related": { "postgres": { "queries": "./queries" } } },
-                "ledger": { "postgres": {} },
+                "ledger": {
+                    "postgres": {
+                        "extensions": { "refused": ["vector", { "name": "vector", "version": "0.8.1" }, "pg_trgm"] },
+                        "settings": { "Work_Mem": { "refused": "4MB" }, "work_mem": { "refused": "8MB" }, "jit": false }
+                    }
+                },
                 "cache": { "related": { "cache": {} } },
                 "history": { "stream": {} },
                 "events": { "related": { "stream": { "database": { "refused": "cache" } } } },
@@ -27,22 +32,20 @@
             "settings": { "db": { "refused": "main" }, "eventsApp": { "refused": "3d" }, "Cache": { "refused": "on" }, "dbPool": 9007199254740991, "limit": { "refused": -9007199254740992 }, "toJSON": { "refused": "x" } },
             "processes": {
                 "web": { "port": 3000 },
-                "fill": { "run": { "seed": "db" } },
+                "fill": { "run": { "seed": "db" }, "timeout": "10m" },
                 "import": { "run": { "seed": { "refused": "cache" } }, "port": { "refused": 4000 }, "keep": { "ready": { "refused": "notify" } } }
             }
         },
         {
             "id": "app:tiler",
-            "source": { "refused": { "rust": { "path": "./tiler", "env": { "SOURCE": "main" } } } },
+            "source": { "rust": { "path": "./tiler", "env": { "SOURCE": "main", "TARGETARCH": { "refused": "arm64" } }, "cache": ["tiler/cache", { "refused": "tiler" }] } },
             "resources": {
                 "db": { "postgres": { "queries": { "refused": "./queries" } } },
                 "images": { "refused": { "bucket": { "name": "images" } } },
                 "invoices": { "bucket": { "name": "invoices", "lock": true } },
                 "inbox": { "refused": { "receive": { "queue": { "name": "uploads" } } } },
                 "thumbs": { "related": { "receive": { "queue": { "name": "thumbs" } } } },
-                "orders": { "refused": { "queue": { "name": "orders" } } },
-                "own": { "receive": { "queue": { "refused": { "retention": "1d" } } } },
-                "borrowed": { "receive": { "queue": { "name": "sent", "database": { "refused": "db" } } } }
+                "orders": { "refused": { "queue": { "name": "orders" } } }
             }
         },
         {
@@ -62,6 +65,14 @@
             "source": { "dotnet": { "path": "./desk/Desk.csproj" } },
             "settings": { "toString": { "refused": "x" }, "queueSenderConnection": { "refused": "x" }, "load": { "refused": "x" }, "loader": "x", "limit": 9223372036854775807, "toJSON": "x" }
         },
+        { "id": "app:press", "source": { "dotnet": { "path": { "refused": "./services/press" } } } },
+        { "id": "app:guide", "source": { "refused": { "files": { "folder": "shop" } } } },
+        { "id": "app:resize", "source": { "rust": { "path": "./media", "bin": "resize" } } },
+        { "id": "app:encode", "source": { "rust": { "path": "media", "bin": "encode" } } },
+        { "id": "app:index", "source": { "related": { "rust": { "path": "./search", "bin": "index" } } } },
+        { "id": "app:query", "source": { "refused": { "rust": { "path": "search" } } } },
+        { "id": "app:crawl", "source": { "related": { "rust": { "path": "./crawl", "bin": "crawl" } } } },
+        { "id": "app:fetch", "source": { "refused": { "rust": { "path": "crawl", "bin": "crawl" } } } },
         {
             "id": "app:left",
             "source": { "node": { "path": "./left" } },
@@ -82,7 +93,7 @@
                 "api": { "port": 3003, "keep": { "ready": { "http": "/health" } } },
                 "web": { "port": 3004, "keep": { "ready": { "refused": "notify" } } },
                 "work": { "keep": { "ready": { "refused": { "http": "/health" } } } },
-                "watch": { "keep": { "ready": { "http": ":9100/health" } } }
+                "watch": { "timeout": { "refused": "5m" }, "keep": { "ready": { "http": ":9100/health" } } }
             }
         },
         {

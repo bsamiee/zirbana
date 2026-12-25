@@ -240,7 +240,7 @@ impl<'description> Bindings<'description> {
             (_, SchemaType::Named(shape)) if let Some(identity) = self.kinds.get(shape) => SchemaNode::union(self.targets(identity.kind)),
             (_, SchemaType::List { item, non_empty }) => SchemaNode::bare(SchemaType::List { item: held(item, "Item").into(), non_empty: *non_empty }),
             (_, SchemaType::Map(item)) => {
-                let linked = if let Some(Conversion::Linked { child, .. }) = self.conversion(node, &[]) { self.targets(child.kind) } else { Vec::new() };
+                let linked = if let Some(Conversion::Linked { child, .. }) = self.conversion(node) { self.targets(child.kind) } else { Vec::new() };
                 SchemaNode::bare(SchemaType::Map(SchemaNode::union(iter::once(held(item, "Value")).chain(linked)).into()))
             }
             (_, SchemaType::Record(fields)) => {
@@ -276,7 +276,7 @@ impl<'description> Bindings<'description> {
         }
     }
 
-    fn conversion(&self, node: &SchemaNode<'description>, beside: &[Parameter<'description>]) -> Option<Conversion<'description>> {
+    fn conversion(&self, node: &SchemaNode<'description>) -> Option<Conversion<'description>> {
         let referred = |target: &SchemaNode<'description>| match &target.role {
             Some(Annotation::Reference(kinds)) if !matches!(target.shape, SchemaType::List { .. }) => kinds.iter().find_map(|kind| self.child(kind)),
             _ => None,
@@ -285,7 +285,7 @@ impl<'description> Bindings<'description> {
             (&Some(Annotation::Children { kind, .. }), _) => self.child(kind).map(Conversion::Children),
             (&Some(Annotation::Copied(tag)), SchemaType::Named(copied)) => {
                 let kept = self.shapes.get(copied)?.shape.record()?;
-                Some(Conversion::Copied { tag, dropped: beside.iter().map(|parameter| parameter.key).filter(|key| kept.contains_key(key)).collect() })
+                Some(Conversion::Copied { tag, dropped: self.tagged(tag)?.parameters.iter().map(|parameter| parameter.key).filter(|key| !kept.contains_key(key)).collect() })
             }
             (_, SchemaType::Map(item)) => {
                 let shape = item.shape.named()?;
@@ -313,7 +313,7 @@ impl<'description> Bindings<'description> {
             shared: built.shared(),
             constants: built.parameters.iter().filter(|parameter| matches!(parameter.kind, ParameterKind::Version)).map(|parameter| (parameter.key, version)).collect(),
             declarations: kinds.collect(),
-            converted: built.parameters.iter().filter_map(|parameter| Some((parameter.key, read.conversion(&parameter.node, &built.parameters)?))).collect(),
+            converted: built.parameters.iter().filter_map(|parameter| Some((parameter.key, read.conversion(&parameter.node)?))).collect(),
         };
         serde_json::to_string(&call).expect("a call JSON writes")
     }

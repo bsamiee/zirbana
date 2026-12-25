@@ -11,6 +11,10 @@
                 "db": { "postgres": { "related": { "aliases": ["app:shop/database:main"] } } },
                 "ledger": { "postgres": { "aliases": [{ "refused": "app:store/database:db" }] } },
                 "cache": { "cache": { "aliases": [{ "refused": "app:shop/kv:sessions" }] } },
+                "orders": { "postgres": { "aliases": [{ "related": "app:shop/database:sales" }] } },
+                "receipts": { "postgres": { "aliases": [{ "refused": "app:store/database:sales" }] } },
+                "reports": { "postgres": { "aliases": [{ "refused": "database:statistics" }] } },
+                "sessions": { "kv": { "aliases": ["app:store/kv:sessions"] } },
                 "own": { "kv": { "aliases": [{ "refused": "app:shop/kv:own" }] } }
             }
         },
@@ -19,6 +23,6 @@
         { "id": "app:pages", "source": { "files": { "folder": "./pages" } }, "aliases": [{ "refused": "app:guide" }] }
     ],
     "environments": [
-        { "id": "environment:production", "apps": ["app:shop"], "zone": { "refused": { "cloudflare.zone": { "id": "zone:example.com", "aliases": ["zone:example.org"] } } } }
+        { "id": "environment:production", "apps": ["app:shop"], "zone": { "cloudflare.zone": { "id": "zone:example.com", "aliases": [{ "refused": "zone:example.org" }] } } }
     ]
 }

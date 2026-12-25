@@ -52,7 +52,7 @@ Definition and native extensions. Implement the [target interface](SHAPE.md) in 
 
 Pass values under the names a program reads. In `definition/project` and `deployment/application`, set environment variables of an app or container from resource outputs, plain settings and secrets. Name a secret as its store does and share it between apps. Select an existing Doppler project.
 
-Give workloads storage and size. Mount declared volumes in processes and containers. In `hosts/machine`, format, mount and grow a declared disk that a volume or service instance uses. State memory and CPU per environment in its place rules, and memory, CPU, settings and volume per service instance. `infrastructure/placement` accounts for each of them.
+Give workloads storage and size. Mount declared volumes in processes and containers. In `hosts/machine`, format, mount and grow a declared disk that a volume or service instance uses. State memory, CPU, settings and volume per service instance. `infrastructure/placement` accounts for each of them.
 
 Share a resource contract across independently packaged apps. Build on [single-resource readers and aggregate loading](design/definition.md#06-app_access) in `definition/configuration` and `sdks/`. A Python library and a TypeScript package should accept the connection their caller supplies without importing that app's generated file. Preserve producer and consumer roles when the library is published. Report a changed capability at its caller when regenerating.
 

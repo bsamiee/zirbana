@@ -99,7 +99,6 @@ syn = { version = "3.0.10", default-features = false, features = ["parsing"] }
 
 # --- [NEWTYPES]
 
-nutype = { version = "0.8.1", default-features = false, features = ["derive_unchecked"] }
 
 # --- [COLLECTIONS]
 

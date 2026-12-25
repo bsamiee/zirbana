@@ -114,6 +114,8 @@ fn a_port_of_this_computer_belongs_to_one_process(#[case] desk: &str, #[case] sh
 #[rstest]
 #[case::stated(NODE, r#"{"web":{"entry":["node","serve.js"]}}"#, Ok(Some(nev!["node".to_owned(), "serve.js".to_owned()])))]
 #[case::default_of_its_source(NODE, "{}", Ok(Some(nev!["npm".to_owned(), "start".to_owned()])))]
+#[case::executable_of_a_project_file(r#"{"dotnet":{"path":"shop/Acme.Shop.csproj"}}"#, "{}", Ok(Some(nev!["./Acme.Shop".to_owned()])))]
+#[case::custom_build_that_installs_no_binary(r#"{"rust":{"path":"shop","bin":"shop","build":["just","build"]}}"#, "{}", Err("`app:shop/process:web`".to_owned()))]
 #[case::left_to_the_file_server(FILES, "{}", Ok(None))]
 #[case::source_without_a_default(r#"{"python":{"path":"shop"}}"#, "{}", Err("`app:shop/process:web`".to_owned()))]
 fn a_process_runs_its_entry_or_the_default_of_its_source(#[case] source: &str, #[case] processes: &str, #[case] want: Result<Option<NEVec<String>>, String>) -> Result<(), Failure> {

@@ -18,7 +18,7 @@ bench   = false # No benchmark exists, so no harness builds
 croner.workspace = true
 email_address.workspace = true
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["as_ref", "debug", "display", "from_str"] }
+derive_more = { workspace = true, features = ["as_ref", "debug", "display", "from", "from_str"] }
 gix-validate.workspace = true
 heck.workspace = true
 hex.workspace = true
@@ -28,7 +28,6 @@ ipnet = { workspace = true, features = ["serde", "schemars1"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-nutype = { workspace = true, features = ["serde"] }
 oci-spec.workspace = true
 petgraph = { workspace = true, features = ["graphmap", "std"] }
 regex.workspace = true

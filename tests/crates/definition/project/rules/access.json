@@ -1,6 +1,7 @@
 {
     "schema": "<version>",
     "backend": "studio",
+    "state": { "related": { "cloudflare.r2": { "bucket": "studio", "credential": "STATE" } } },
     "apps": [{ "id": "app:site", "source": { "files": { "folder": "public" } } }],
     "environments": [
         {
@@ -44,6 +45,7 @@
         },
         {
             "id": "environment:preview",
+            "backup": { "store": { "refused": { "cloudflare.r2": { "bucket": "studio", "credential": "ARCHIVE" } } } },
             "zone": { "cloudflare.zone": { "id": "zone:example.net" } },
             "ingress": { "machine": "machine:preview" },
             "machines": [{ "id": "machine:preview", "existing": "7", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80 } }],
@@ -60,6 +62,7 @@
         },
         {
             "id": "environment:plain",
+            "backup": { "store": { "refused": { "s3Compatible": { "bucket": "studio", "endpoint": "https://0a1b.r2.cloudflarestorage.com", "region": "auto" } } } },
             "zone": { "externalZone": { "id": "zone:example.com" } },
             "ingress": { "machine": "machine:plain" },
             "machines": [

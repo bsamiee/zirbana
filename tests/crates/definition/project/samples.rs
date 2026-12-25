@@ -36,7 +36,7 @@ impl<'schema> Sampler<'schema> {
                 if self.together || rows.is_empty() { vec![Value::Object(rows)] } else { rows.into_iter().map(|row| Value::from_iter([row])).collect() }
             }
             (.., Some("array"), _) => node.get("items").into_iter().flat_map(each).map(|item| json!([item])).collect(),
-            (.., Some("integer"), _) => vec![json!(7)],
+            (.., Some("integer" | "number"), _) => vec![json!(7)],
             (.., Some("boolean"), _) => vec![json!(true)],
             _ => vec![json!(text(node, name))],
         }
