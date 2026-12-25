@@ -38,6 +38,8 @@ When none of its variables is set, these suppliers use the login of the computer
 - Azure uses the managed identity of the host, or else the login of its command line tools
 - Google Cloud uses Application Default Credentials
 
+[Compute](../../crates/cloud/compute/README.md#02-providers) lists the rights each credential needs.
+
 With `doppler.project()` as the secret store, credentials come from the Doppler config alone, and no login is used. Only the credential of the [state store](definition.md#05-stores) can still come from the environment or a login.
 
 To use a second account, state a prefix as `credential` on a machine, disk, snapshot, address, network, zone, store or service:
@@ -83,20 +85,20 @@ Some objects take no mark, such as reserved addresses of DigitalOcean and networ
 
 Suppliers can accept an order and lose the reply. The engine saves the ID of an order before it sends it, and the next `apply` looks for the object by that ID. When the object is there, `apply` continues with it. When it is not, the supplier decides:
 
-| [INDEX] | [SUPPLIER]   | [OBJECT]                                  | [FOUND_BY]  | [NOT_FOUND]                                 |
-| :-----: | :----------- | :---------------------------------------- | :---------- | :------------------------------------------ |
-|  [01]   | AWS          | Server, disk                              | Tag         | Sent again for 24 hours, then waits for you |
-|  [02]   | AWS          | Snapshot, image, address, network, subnet | Tag         | Waits for you                               |
-|  [03]   | Azure        | Every object                              | Name        | Sent again                                  |
-|  [04]   | Google Cloud | Every object                              | Name        | Sent again                                  |
-|  [05]   | Incus        | Server, disk, snapshot                    | Name        | Sent again                                  |
-|  [06]   | Incus        | Image                                     | Mark        | Waits for you                               |
-|  [07]   | DigitalOcean | Server, disk, snapshot, image             | Tag         | Waits for you                               |
-|  [08]   | DigitalOcean | NAT gateway                               | Name        | Waits for you                               |
-|  [09]   | DigitalOcean | Network, subnet, PostgreSQL server        | Name or tag | Sent again                                  |
-|  [10]   | DigitalOcean | Reserved address                          | Nothing     | Waits for you                               |
-|  [11]   | Hostinger    | Server                                    | Host name   | Waits for you                               |
-|  [12]   | Cloudflare   | Tunnel                                    | Name        | Sent again                                  |
+| [INDEX] | [SUPPLIER]          | [OBJECT]                               | [FOUND_BY]   | [NOT_FOUND]                                 |
+| :-----: | :------------------ | :------------------------------------- | :----------- | :------------------------------------------ |
+|  [01]   | AWS                 | Server, disk                           | Tag          | Sent again for 12 hours, then waits for you |
+|  [02]   | AWS                 | Image                                  | Tag          | Sent again                                  |
+|  [03]   | AWS                 | Snapshot, address                      | Tag          | Waits for you                               |
+|  [04]   | Azure, Google Cloud | Server, disk, snapshot, image, address | Name         | Sent again                                  |
+|  [05]   | Incus               | Server, disk, snapshot                 | Name         | Sent again                                  |
+|  [06]   | Incus               | Image                                  | Mark         | Waits for you                               |
+|  [07]   | DigitalOcean        | Disk, PostgreSQL server                | Tag          | Sent again                                  |
+|  [08]   | DigitalOcean        | Server, snapshot, image                | Tag          | Waits for you                               |
+|  [09]   | DigitalOcean        | Reserved address                       | Nothing      | Waits for you                               |
+|  [10]   | Hostinger           | Server                                 | Host name    | Waits for you                               |
+|  [11]   | Cloudflare          | Tunnel                                 | Name         | Sent again                                  |
+|  [12]   | All                 | Network, subnet, peering, NAT gateway  | Mark or name | Waits for you                               |
 
 Orders are sent again only where that cannot make a second object. AWS answers the same token with the first server, and the others refuse a name that exists.
 

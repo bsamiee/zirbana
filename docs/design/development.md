@@ -108,7 +108,7 @@ Local environments run on this computer. If `DOCKER_HOST` or the Docker context 
 - Linux uses the selected socket, then rootless Docker, then `/var/run/docker.sock`. If none answers, Zirbana installs or starts Docker with `sudo`
 - Macs use the selected socket, then Docker Desktop. If neither exists, Zirbana creates a Linux virtual machine in `~/.zirbana/lima`
 - Once that virtual machine exists, it is used before Docker Desktop. Its ports are forwarded to the Mac
-- It starts on first use and keeps running. `local({ docker: { start: 'login' } })` starts it at sign-in
+- It needs macOS 13, starts on first use and keeps running. `local({ docker: { start: 'login' } })` starts it at sign-in
 - Set its size with `cpus` and `memory` in the same place. A change restarts it and stops the containers in it, which `plan` names first
 
 One background process for each user and engine version removes ended sessions and writes to `~/.zirbana/logs/session.log`. If it is killed, a container called the reaper removes them at once, and each `up` ends with a failure. The reaper holds the Docker socket as root, has no network and removes only objects with a session label of this user. Set `ZIRBANA_REAPER=false` before the first session to run without it. Objects of a killed process then stay until the next session or `zirbana prune`. [Leases](../../crates/hosts/leases/README.md) is the library behind it.

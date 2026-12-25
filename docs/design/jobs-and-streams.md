@@ -29,7 +29,7 @@ Sending apps without a PostgreSQL database need no relay. Their `getReceipts()` 
 
 ## [02]-[SENDING]
 
-Pass the open transaction to `send`. When it commits, the order and its job exist together. When it rolls back, neither does.
+Pass the open transaction to `send`. When it commits, the order and its job exist together. When it rolls back, neither does. If the connection is lost during the commit, look for the row before you repeat the transaction. When it is there, the job is too.
 
 ```ts
 import postgres from 'postgres';

@@ -31,7 +31,7 @@ Each declaration and each recorded part has one address, written as `<kind>:<nam
 |  [06]   | Service and workload     | `instance:primary`, `container:search`            |
 |  [07]   | Domain                   | `zone:example.com`, `route:shop.example.com`      |
 
-Requests take the name of their app and their key under `resources`. Named buckets and queues have one address for every app that requests them. Naming a bucket that had no name gives it a new address.
+Requests take the name of their app and their key under `resources`. No app can be called `pg`, and no environment `local`. Named buckets and queues have one address for every app that requests them. Naming a bucket that had no name gives it a new address.
 
 Changing an address declares something new. A database under a new name is a new, empty database, and the old one stays behind with its data. `aliases` ties the new name to the old one. Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition.
 

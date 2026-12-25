@@ -59,7 +59,7 @@ On a server you own, as on an ordered one, the engine changes this:
 |  [05]   | Units in systemd                                          | Daemons, message relay, backup schedule                   |
 |  [06]   | One file in `/etc/sysctl.d` that enables forwarding       | Machine forwards a static route                           |
 
-Docker keeps its release when it answers. Older installations that keep images in a graph driver are refused, with the setting to change.
+Docker keeps its release when it answers. It has to reach `quay.io` for the helper of HTTP and TCP checks and of draining, beside the registries of your images. Older installations that keep images in a graph driver are refused, with the setting to change.
 
 No command removes Docker or the engine from a host. Once no daemon, relay or backup runs there, delete both folders of the fourth row. Its timer runs every 15 minutes and then removes itself.
 

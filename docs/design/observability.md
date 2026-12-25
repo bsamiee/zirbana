@@ -142,6 +142,7 @@ Webhooks receive a JSON `POST` when an alert starts to fire and when it ends, wi
 
 - Alerts start and end only while `slo` runs. If you stop its schedule during an incident, the receiver never learns of the end
 - Undetermined evidence leaves an alert as it was
+- State all rules of a probe in one `slo` command, as separate commands for one probe end each other's alerts
 - Leaving a rule out of the next `slo` ends its alert. Changing its numbers or the webhook address continues it
 - Without `--webhook`, `slo` prints the state of each rule and records nothing
 - Receivers that were away get their notifications from the next `slo`. Answers 400, 413 and 422 refuse a notification for good

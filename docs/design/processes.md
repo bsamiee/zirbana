@@ -70,12 +70,14 @@ Releases start all new copies of an app at the same time, each beside the one it
 
 Each wait ends early when nothing is connected. With the default of 10 seconds, a slow request has 20 seconds before the signal and 30 before the kill. Set `within` to the longest request or job that has to finish. Workers without a port get the signal as soon as the release is complete, and have that time for the job they hold. In a container, Linux ignores `TERM` for a program that does not handle it, and only the kill ends it.
 
-Both versions work at the same time, and have to accept the same data, jobs and calls. Queue workers of both take jobs. When another process calls this one by its name on the machine, it reaches the new copy as soon as that is ready, before the release is complete. With more than one copy, it reaches old and new ones until the end.
+Both versions work at the same time, and have to accept the same data, jobs and calls. Queue workers of both take jobs. When another process calls this one by its name on the machine, it reaches the new copy as soon as that is ready, before the release is complete. With more than one copy, it reaches old and new ones until the end. A process runs only on machines where each process it calls has a copy.
 
 When both versions need the same thing, the old copy stops first, and the process is away until the new one is ready:
 - `port` without a route, as one program at a time can listen on `127.0.0.1:<port>`. Only the first copy has it
 - GPU that the new copy needs
 - Volume that the image declares
+
+The old copy then gets its stop signal at once, and its connections are not waited for.
 
 `plan` prints `interruption: service` for such a change and `connections` for any other new version. New values of `memory` and `cpus` go to the running container. Removing one of them replaces the copy.
 

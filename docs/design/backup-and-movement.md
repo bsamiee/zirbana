@@ -58,6 +58,8 @@ Its unit name ends in `<backend>.<environment>`. `backup list` prints service, d
 
 After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. Unfinished uploads older than `every` go as well.
 
+An archive that cannot be read, for example after a copy without its metadata, counts as none of them and is not deleted. `backup list` names it, and each run reports a failure until you delete it at the store. While it can be newer than the newest readable one, `backup test` needs an archive ID.
+
 - Databases with failing runs lose no archive
 - Without a schedule, nothing is deleted. The same holds once the database or its schedule leaves the definition
 - No command deletes an archive. Delete it at the store, under `<backend>/<environment>/backups/<service>/`

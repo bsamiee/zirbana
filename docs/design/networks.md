@@ -74,7 +74,7 @@ Servers join their subnet when they are created. If you declare a running server
 
 `nat({ size, address })` gives a DigitalOcean subnet its way out. With `address`, an unassigned IPv4 address of your account, others always see that one. Plans show its cost as unknown.
 
-AWS networks get an internet gateway, and new machines in them a public IPv4 address unless `publicIp` is `false`. Only DigitalOcean has a NAT gateway here. At the others, a machine without a public address needs an exit of your own, as the engine installs Docker and pulls images on it.
+AWS networks get an internet gateway, and new machines in them a public IPv4 address unless `publicIp` is `false`. The route to that gateway stands in the main route table, so subnets that somebody else adds to the network reach the internet too. Only DigitalOcean has a NAT gateway here. At the others, a machine without a public address needs an exit of your own, as the engine installs Docker and pulls images on it.
 
 ## [04]-[PRIVATE_PATHS]
 

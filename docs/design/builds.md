@@ -89,7 +89,7 @@ Repeated builds reuse the steps whose files did not change, and share downloaded
 
 `<digest>` is that of the capture. Whoever can pull the image can also read the source it was built from, so keep the repository private for closed code. `plan --out` uploads the captures before anyone approves the plan. Another runner then applies it without your source files, and builds the images that do not exist yet.
 
-Images that the repository holds are not built again. Environments with one repository and the same platforms share it, so production gets the image that staging ran. Rust apps and apps with `cache` are built for each environment, as their build cache belongs to one. After a change of `registry`, or when someone deleted the image, the next `apply` publishes it again.
+Images that the repository holds are not built again. Environments with one repository and the same platforms share it, so production gets the image that staging ran. Rust apps and apps with `cache` are built for each environment, as their build cache belongs to one. After a change of `registry`, or when someone deleted the image, the next `apply` publishes it again. To build an unchanged app anew, delete its tags.
 
 Zirbana deletes nothing from a registry. Cleanup rules there must keep the images of the releases you want to go back to.
 
@@ -97,7 +97,7 @@ Without `registry`, the image stays in the Docker of the machine that built it. 
 
 Machines keep an image while [a release needs it](releases.md#05-rollback). To go back more than one release, declare a `registry`.
 
-Images built by `up` stay on the development computer until the last checkout of the backend is gone and `zirbana prune` or its timer runs.
+Each `up` removes the earlier images of the apps it built, and `zirbana prune` those of checkouts that are gone.
 
 ## [05]-[FAILURES]
 
