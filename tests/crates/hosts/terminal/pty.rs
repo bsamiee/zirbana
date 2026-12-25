@@ -1,6 +1,8 @@
 use core::error::Error;
 use core::future::pending;
 use core::time::Duration;
+use std::fs::File;
+use std::io::Read;
 use std::process::Stdio;
 use std::{env, thread};
 
@@ -10,6 +12,7 @@ use rustix::termios::Winsize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, duplex};
 use tokio::net::unix::pipe;
 use tokio::process::Command;
+use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use zirbana_terminal::process::{ExitStatus, run};
 use zirbana_terminal::pty::Pty;
@@ -80,11 +83,13 @@ async fn a_stopped_command_ends_with_every_process_it_started() -> Result<(), Bo
     Command::new("mkfifo").arg("started").arg("held").current_dir(&folder).status().await?.exit_ok()?;
     let started = folder.path().join("started");
     let ends = (pipe::OpenOptions::new().open_receiver(&started)?, pipe::OpenOptions::new().open_sender(&started)?);
-    let mut held = pipe::OpenOptions::new().open_receiver(folder.path().join("held"))?;
+    let held = pipe::OpenOptions::new().open_receiver(folder.path().join("held"))?;
     let script = "exec 9>held; sleep 60 & echo >started; wait";
     let status = timeout(DEADLINE, caller(script)?.stdout(Stdio::null()).current_dir(&folder).status()).await??;
     drop(ends);
     status.exit_ok()?;
-    assert_eq!(timeout(DEADLINE, held.read_to_end(&mut Vec::new())).await??, 0, "a process still holds what it opened");
+    let mut held = File::from(held.into_blocking_fd()?);
+    let ended = timeout(DEADLINE, spawn_blocking(move || held.read_to_end(&mut Vec::new()))).await???;
+    assert_eq!(ended, 0, "a process still holds what it opened");
     Ok(())
 }

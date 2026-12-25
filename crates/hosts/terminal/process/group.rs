@@ -5,6 +5,7 @@ use std::io::{self, ErrorKind};
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::Stdio;
+use std::thread::sleep;
 
 use rustix::io::{Errno, ioctl_fionread};
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -87,10 +88,17 @@ impl Group {
                 sending.args(["-n", "kill", &format!("-{}", signal.as_raw()), "--", &format!("-{group}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                 sending.status()?.success().ok_or_else(|| ErrorKind::PermissionDenied.into())
             }
-            Some(group) => match kill_process_group(group, signal) {
-                Err(Errno::SRCH) => Ok(()),
-                sent => sent.map_err(Into::into),
-            },
+            Some(group) => {
+                let sent = kill_process_group(group, signal);
+                if cfg!(target_os = "macos") && signal == Signal::KILL {
+                    let missed_while_forking = (0..1_000).take_while(|_| kill_process_group(group, signal).is_ok());
+                    missed_while_forking.for_each(|_| sleep(Duration::from_millis(1)));
+                }
+                match sent {
+                    Err(Errno::SRCH) => Ok(()),
+                    sent => sent.map_err(Into::into),
+                }
+            }
         }
     }
 }
