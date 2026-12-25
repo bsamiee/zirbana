@@ -9,7 +9,7 @@ use std::thread;
 
 use nonempty_collections::NEBTreeSet;
 use zirbana_docker_tests::{docker, named};
-use zirbana_reverse_proxy::traefik::proxy::{Drain, Switch};
+use zirbana_reverse_proxy::traefik::proxy::{Drain, HandOverError, Switch};
 use zirbana_reverse_proxy::traefik::{Proxy, Routes};
 use zirbana_reverse_proxy::{Listener, Route, RouteError};
 
@@ -86,6 +86,10 @@ async fn traffic_moves_to_new_backends_and_back_without_a_lost_request() -> Outc
     assert!(matches!(refused, Err(Failure::Route(RouteError::Unloaded { .. }))), "a rule Traefik refuses is not loaded");
     proxy.restore(&change, WITHIN).await?;
     assert_eq!(asked(&address)?, "old");
+    proxy.host.exec("rm \"$(command -v awk)\"", "")?;
+    let moving = proxy.prepare("orders", &second, &proxy.loaded().await?, None).await?;
+    let uncounted = proxy.hand_over(&moving, &second, WITHIN, Duration::from_secs(1)).await;
+    assert!(matches!(uncounted, Err(HandOverError::Unobserved(_))) && asked(&address)? == "new", "connections nobody could count are not a passed deadline: {uncounted:?}");
     let nothing = Routes::default();
     proxy.switch(&proxy.prepare("orders", &nothing, &proxy.loaded().await?, None).await?, &nothing, WITHIN).await?;
     assert_eq!((proxy.installed("orders").await?, asked(&address)?.contains("404")), (None, true), "no routes leave no file");
