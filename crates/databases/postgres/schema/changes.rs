@@ -290,7 +290,10 @@ impl<'schema> Comparison<'schema> {
         let is_changed = move |rows: Option<&Visibility>, known: &BTreeSet<&Visibility>| rows.is_some_and(|rows| self.live.contains_key(&rows.guard) && !known.contains(rows));
         let revealed = self.live.iter().filter(move |(id, held)| is_changed(held.hides.as_ref(), &hidden) && self.desired.contains_key(held.parent.as_ref().unwrap_or(id)));
         let opened = self.desired.values().filter(move |wanted| is_changed(wanted.shows.as_ref(), &shown));
-        let exposed = revealed.map(|(_, held)| held).chain(opened).map(|object| (HazardKind::ExposeRows, object));
+        let calls = |wanted: &Object| wanted.needs.iter().any(|need| need.starts_with("routine ") && self.fates.contains_key(need.as_str()));
+        let guarded = self.desired.iter().filter(|(id, _)| id.starts_with("policy ") && self.live.contains_key(*id)).map(|(_, wanted)| wanted);
+        let recalled = guarded.filter(move |wanted| wanted.hides.as_ref().or(wanted.shows.as_ref()).is_some_and(|rows| self.live.contains_key(&rows.guard)) && calls(wanted));
+        let exposed = revealed.map(|(_, held)| held).chain(opened).chain(recalled).map(|object| (HazardKind::ExposeRows, object));
         lost.chain(exposed).map(|(kind, object)| Hazard { kind, path: object.path.clone() })
     }
 

@@ -188,9 +188,9 @@ Archives, declared schemas and settings of the server need a container and are r
 |  [05]   | Refused by name | Collations, conversions, operators and their classes, text search objects, casts, transforms          |
 |  [06]   | Refused by name | Base types, languages, foreign tables and servers, typed tables, publications, subscriptions          |
 |  [07]   | Refused by name | Event triggers, extensions, schemas in `Server::reserved_schemas`                                     |
-|  [08]   | Without effect  | Rows, grants, default privileges, settings of a database                                              |
+|  [08]   | Refused by file | Statements that write rows, move a sequence, or change grants or settings                             |
 
-Compared objects that the database holds and the files lack are dropped, also when somebody made them by hand. For schemas, tables, columns, sequences and types, `allowed_hazards` has to hold the kind of loss. Indexes, constraints, views, functions, triggers and permissive policies are dropped without it. `ExposeRows` has to be allowed before rows show to more readers: through row security that goes or is no longer forced, a changed policy, or a view that loses `security_invoker`.
+Compared objects that the database holds and the files lack are dropped, also when somebody made them by hand. For schemas, tables, columns, sequences and types, `allowed_hazards` has to hold the kind of loss. Indexes, constraints, views, functions, triggers and permissive policies are dropped without it. `ExposeRows` has to be allowed before rows show to more readers: through row security that goes or is no longer forced, a changed policy or function that a policy calls, or a view that loses `security_invoker`.
 
 These objects stay in the database, whatever the files say:
 - Kinds that are refused in files, such as a publication made by hand
@@ -204,14 +204,14 @@ Some edits replace an object instead of changing it:
 - Views, policies, triggers and functions that depend on a replaced object are made again with it
 - New columns go to the end of the table. Order of columns is not compared
 
-Files are SQL alone, without commands of `psql`, and stand at the top of the folder. They run in the order of their names, and each statement commits on its own. When neither the files nor the database changed since the last apply, no temporary server starts. The deployment guide has [allowed losses](../../../docs/design/postgresql.md#034-losses), [order of the statements](../../../docs/design/postgresql.md#033-execution) and [what an interrupted change leaves](../../../docs/design/postgresql.md#035-order_and_failure).
+Files are SQL alone, without commands of `psql`, and stand at the top of the folder. They run in the order of their names, and each statement commits on its own. Values are read in the time zone and date format the database has after the same plan. When neither the files nor the database changed since the last apply, no temporary server starts. The deployment guide has [allowed losses](../../../docs/design/postgresql.md#034-losses), [order of the statements](../../../docs/design/postgresql.md#033-execution) and [what an interrupted change leaves](../../../docs/design/postgresql.md#035-order_and_failure).
 
 `Server::plan` returns the difference as `DatabaseChange::ApplySchema`. Its `compared` is `None` for a new database, or holds the reason when another change of the plan has to come first. Otherwise it is a `Comparison`:
 - `changes` holds the statements in run order, `before`, `together` and `online`, and the allowed `hazards` among them
 - `locks` names each locked table and whether reads wait too. `Definition` is brief, `Scan` reads all rows, `Rewrite` writes them
 - `locks` comes from a run on a copy without rows, and holds the error when that run failed
 
-`PostgresError::SchemaApply` names the statement that failed. A statement that blocks others and waited longer than `Declaration::lock_timeout`, 3 seconds unless stated, fails with the code `55P03`. Index builds and validations block nobody and wait without that limit. Repeat `reconcile` in both cases.
+`PostgresError::SchemaApply` names the statement that failed. A statement that blocks others and waited longer than `Declaration::lock_timeout`, 3 seconds unless stated, fails with the code `55P03`. Index builds and validations block nobody and wait without that limit. A new partition is attached beside running reads and writes. Repeat `reconcile` in both cases.
 
 To reconcile the rest of a database without its files, state `Desired::Applied` with the digest that `Declaration::digest` returned for them. Planning refuses a database that holds another schema.
 

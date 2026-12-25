@@ -110,8 +110,9 @@ with recursive managers(query) as (
     union all
     select 'pg_class'::regclass, r.oid, 0, r.id, r.path, null, null, json_object('origin': case when r.is_managed then 'managed' end, 'shape': concat(pg_get_partkeydef(r.oid)), 'drop': 'DROP TABLE ' || r.rel, 'loses': 'drop-table',
         'create': concat_ws(' ', 'CREATE', case r.relpersistence when 'u' then 'UNLOGGED' end, 'TABLE', r.rel,
-            case when r.relispartition then format('PARTITION OF %s %s', i.parents, pg_get_expr(r.relpartbound, r.oid)) else format('(%s)', l.clauses) end,
-            case when not r.relispartition then 'INHERITS (' || i.parents || ')' end, 'PARTITION BY ' || pg_get_partkeydef(r.oid), 'USING ' || quote_ident(r.method)) absent on null)
+            case when r.relispartition then format('(LIKE %s INCLUDING ALL EXCLUDING COMMENTS EXCLUDING IDENTITY EXCLUDING INDEXES EXCLUDING STATISTICS)', i.parents) else format('(%s)', l.clauses) end,
+            case when not r.relispartition then 'INHERITS (' || i.parents || ')' end, 'PARTITION BY ' || pg_get_partkeydef(r.oid), 'USING ' || quote_ident(r.method))
+            || case when r.relispartition then format('; ALTER TABLE ONLY %s ATTACH PARTITION %s %s', i.parents, r.rel, pg_get_expr(r.relpartbound, r.oid)) else '' end absent on null)
     from relations r left join lateral (select string_agg(inhparent::regclass::text, ', ' order by inhseqno) as parents from pg_inherits where inhrelid = r.oid) i on true left join lists l on l.oid = r.oid where r.relkind in ('r', 'p')
 
     union all

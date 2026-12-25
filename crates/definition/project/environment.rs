@@ -335,7 +335,7 @@ fn check_override(scope: &Scope<'_>, at: &Site, Override { app, settings, resour
         };
         Some(at.key("settings").key(key).refuse(reason))
     });
-    let resources = resources.iter().filter_map(|(key, origin)| {
+    let misstated = |(key, origin): (&Key, &Origin)| {
         let reason = match (found.resources.get(key), origin) {
             (Some(Request::Postgres(_)), Origin::Existing(_)) => {
                 let publishing = found.resources.keys().find(|&held| matches!(found.publishing_database(held), Ok(Some(database)) if database == key))?;
@@ -347,8 +347,23 @@ fn check_override(scope: &Scope<'_>, at: &Site, Override { app, settings, resour
             (None, _) => format!("`{app}` requests no `{key}`"),
         };
         Some(at.key("resources").key(key).refuse(reason))
+    };
+    let ignored = resources.iter().filter_map(|(key, origin)| match (found.resources.get(key)?, origin) {
+        (request @ Request::Postgres(held), Origin::Existing(_)) => {
+            let request = found.request_site(key).key(<&str>::from(request));
+            let stated = [
+                held.structure.is_some().then(|| request.key("structure")),
+                (!held.extensions.is_empty()).then(|| request.key("extensions")),
+                (!held.settings.is_empty()).then(|| request.key("settings")),
+                held.limits.temp_file_percent.map(|_| request.keys(&["limits", "tempFilePercent"])),
+            ];
+            let reason = format!("`{}` reads `{key}` as `existing`, which never changes a database. Remove this field, or state `adopt` to manage the database", scope.environment.id);
+            let named = at.key("resources").key(key);
+            Some(stated.into_iter().flatten().map(move |field| Refusal { related: Box::new([named.clone()]), ..field.refuse(reason.clone()) }))
+        }
+        _ => None,
     });
-    settings.chain(resources).collect()
+    settings.chain(resources.iter().filter_map(misstated)).chain(ignored.flatten()).collect()
 }
 
 pub(crate) fn check_workloads(root: &Site, containers: &[Container], daemons: &[Daemon]) -> impl Iterator<Item = Refusal> {

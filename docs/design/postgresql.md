@@ -53,7 +53,8 @@ Choose `structure` before the database holds objects. Apply refuses to add it on
 
 Files at the top of the folder run in the order of their names, one statement after the other, on a temporary server with the same settings, collation and extensions. Zirbana compares the resulting objects with the live database.
 
-- Rows, grants and database settings in the files never reach the live database. Fill a new one with a [`seed` task](processes.md)
+- Statements that write rows, or change grants or settings, are refused by file. On a server that does not exist yet, the first apply refuses them
+- Fill a new database with a [`seed` task](processes.md), and change the rows of a live one with a `release` task
 - `CREATE EXTENSION` is refused. State the extension under `extensions`
 - [Some kinds](../../crates/databases/postgres/README.md#05-declared_schemas), such as publications, are refused. Ones created by hand stay
 
@@ -89,7 +90,7 @@ Apply refuses a change that loses data, or shows rows to more readers, until `al
 - `alter-column-type` casts every value of a column. Casts cut values without an error: `varchar(10)` keeps 10 characters, and `date` loses the time
 - `restart-sequence` restarts a sequence when its position lies outside its new limits
 - `expose-rows` disables or no longer forces row security, or removes `security_invoker` from a view
-- `expose-rows` also covers a restrictive policy that goes or changes, and a permissive one that reads and comes or changes on an existing table
+- `expose-rows` also covers a restrictive policy dropped or changed, a permissive read policy new or changed, and a changed function either calls
 - Indexes, constraints, views, functions, triggers and permissive policies that the folder lacks are dropped without `allow`, those made by hand too
 - Some changes stay refused whatever `allow` says, such as removing an enum value while a column uses the type
 
