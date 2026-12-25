@@ -3,7 +3,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 
 use backon::{ExponentialBuilder, Retryable};
@@ -271,7 +271,7 @@ async fn login(services: &ServiceManager, start: Option<DockerStart>) -> Result<
     let (home, name) = (EngineHome::User(&canonical), service_name("lima"));
     let folders = home.path(Location::Directory(Directory::Lima));
     let lima = Lima::new(home.path(Location::Limactl), folders.clone(), OsStr::new(Manager::Launchd.default_path()))?;
-    let text = |path: &OsStr| path.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::from(io::Error::from(io::ErrorKind::InvalidFilename)));
+    let text = |path: &OsStr| path.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::from(io::Error::from(ErrorKind::InvalidFilename)));
     let arguments = ["-k".to_owned(), text(home.path(Location::GuestLock).as_os_str())?, text(home.path(Location::Limactl).as_os_str())?];
     let agent = Service {
         id: ServiceId::new(name.clone(), Scope::User),
