@@ -38,7 +38,7 @@ tokio = { workspace = true, features = ["io-util", "process", "rt", "sync"] }
 toml.workspace = true
 zirbana.workspace = true
 zirbana-filesystem.workspace = true
-zirbana-postgres = { workspace = true, optional = true }
+zirbana-postgres = { workspace = true, features = ["client"], optional = true }
 zirbana-resources.workspace = true
 zirbana-terminal.workspace = true
 

@@ -13,10 +13,11 @@ zirbana-registry = "0.0.0"
 
 | [INDEX] | [FEATURE]       | [ADDS]                                                                               |
 | :-----: | :-------------- | :----------------------------------------------------------------------------------- |
-|  [01]   | `docker`        | Servers in containers, archives, `switch`, declared schemas and disposable databases |
-|  [02]   | `opentelemetry` | Metrics from the samples of a server and its pools                                   |
+|  [01]   | `client`        | Sessions with a server, its administration and its statistics. On by default         |
+|  [02]   | `docker`        | Servers in containers, archives, `switch`, declared schemas and disposable databases |
+|  [03]   | `opentelemetry` | Metrics from the samples of a server and its pools                                   |
 
-No feature is on by default. Containers run PostgreSQL 19 alone. Other servers need version 17, `schema::installation` needs 18, and `statistics`, `repack` and `vacuum_priorities` need 19. Every session is refused while `PGOPTIONS` is set in the environment of your program.
+Without `client`, `installation` still states the settings a server keeps for itself and the libraries its extensions load. Containers run PostgreSQL 19 alone. Other servers need version 17, `schema::installation` needs 18, and `statistics`, `repack` and `vacuum_priorities` need 19. Every session is refused while `PGOPTIONS` is set in the environment of your program.
 
 ## [01]-[SERVER_ON_DOCKER]
 

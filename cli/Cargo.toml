@@ -105,7 +105,7 @@ zirbana-monitoring = { workspace = true, features = ["storage"] }
 zirbana-object-storage = { workspace = true, features = ["seaweedfs"] }
 zirbana-placement.workspace = true
 zirbana-placement-tests.workspace = true
-zirbana-postgres.workspace = true
+zirbana-postgres = { workspace = true, features = ["client"] }
 zirbana-project-tests.workspace = true
 zirbana-ssh-tests.workspace = true
 zirbana-provisioning.workspace = true

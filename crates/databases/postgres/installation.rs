@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 pub const IDLE_IN_TRANSACTION: (&str, &str) = ("idle_in_transaction_session_timeout", "1min");
 
+pub const KEPT_SETTINGS: [&str; 11] =
+    ["configuration.revision", "config_file", "data_directory", "hba_file", "ident_file", "include", "include_dir", "include_if_exists", "listen_addresses", "port", "unix_socket_directories"];
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

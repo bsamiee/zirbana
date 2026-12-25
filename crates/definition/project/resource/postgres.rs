@@ -6,6 +6,7 @@ use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
+use zirbana_postgres::installation::KEPT_SETTINGS;
 
 use crate::decoding::Either;
 use crate::errors::{InvalidValue, Refusal, Site, grouped};
@@ -163,12 +164,10 @@ pub enum SchemaRisk {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = (&str, String)> {
-    const OWNED: &[&str] =
-        &["port", "listen_addresses", "unix_socket_directories", "data_directory", "config_file", "hba_file", "ident_file", "include", "include_if_exists", "include_dir", "configuration.revision"];
     let spellings = grouped::<_, _, Vec<_>>(settings.keys().map(|name| (name.to_ascii_lowercase(), [name.as_str()])));
     spellings.into_iter().flat_map(|(setting, names)| {
         let reason = match names.as_slice() {
-            _ if OWNED.contains(&setting.as_str()) => Some("belongs to the PostgreSQL service, which the engine configures".to_owned()),
+            _ if KEPT_SETTINGS.contains(&setting.as_str()) => Some("belongs to the PostgreSQL service, which the engine configures".to_owned()),
             _ if setting.split('.').any(|part| part.parse::<VariableName>().is_err()) => Some("is not the name of a setting, such as `work_mem` or `auto_explain.log_min_duration`".to_owned()),
             [_, _, ..] => Some(format!("is stated in more than one spelling. PostgreSQL ignores case, so state `{setting}` once")),
             _ => None,
