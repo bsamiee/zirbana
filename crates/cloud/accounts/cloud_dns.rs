@@ -10,7 +10,7 @@ use crate::provider::{Operation, Progress, Provider};
 
 pub(crate) async fn progress(client: &Client, project: &str, zone: &str, change: &str) -> Result<Progress, ProviderError> {
     let answer = client.open(Changes::builder()).await?.get().set_project(project).set_managed_zone(zone).set_change_id(change).send().await;
-    match optional(answer, "read the Cloud DNS change")?.map(|change| change.status) {
+    match optional(answer, "read the Cloud DNS change")?.map(|found| found.status) {
         None => Ok(Progress::Expired),
         Some(Some(Status::Done)) => Ok(Progress::Finished),
         Some(Some(Status::Pending)) => Ok(Progress::Pending { after: None }),

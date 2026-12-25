@@ -56,7 +56,7 @@ macro_rules! natives {
     ($($native:ident $id:ident $tags:ident [$describe:ident $(.$setting:ident($value:expr))*] $([$delete:ident $named:ident])? $(except $gone:expr)?;)+) => {$(
         impl Native for $native {
             fn list(client: &Client, filters: Option<Vec<Filter>>) -> BoxStream<'static, Result<Self, ProviderError>> {
-                let rows = items(client.$describe()$(.$setting(($value)(&filters)))*.set_filters(filters).into_paginator().items().send(), concat!("call ec2.", stringify!($describe)));
+                let rows = items(client.$describe()$(.$setting(($value)(filters.as_ref())))*.set_filters(filters).into_paginator().items().send(), concat!("call ec2.", stringify!($describe)));
                 $(let rows = rows.try_filter(|native| ready(!($gone)(native)));)?
                 rows.boxed()
             }
@@ -79,7 +79,7 @@ macro_rules! deleted {
 }
 
 natives! {
-    Image image_id tags [describe_images.include_disabled(|_: &_| true).set_owners(own)] [deregister_image image_id] except |held: &Self| held.state() == Some(&ImageState::Deregistered);
+    Image image_id tags [describe_images.include_disabled(|_: Option<&_>| true).set_owners(own)] [deregister_image image_id] except |held: &Self| held.state() == Some(&ImageState::Deregistered);
     InternetGateway internet_gateway_id tags [describe_internet_gateways];
     NetworkInterface network_interface_id tag_set [describe_network_interfaces];
     RouteTable route_table_id tags [describe_route_tables] [delete_route_table route_table_id];
@@ -118,7 +118,7 @@ impl Native for Address {
     deleted!(release_address allocation_id);
 }
 
-fn own(filters: &Option<Vec<Filter>>) -> Option<Vec<String>> { filters.is_none().then(|| vec!["self".to_owned()]) }
+fn own(filters: Option<&Vec<Filter>>) -> Option<Vec<String>> { filters.is_none().then(|| vec!["self".to_owned()]) }
 
 fn is_ended(native: &Instance) -> bool {
     let by_request = |code: &str| ["Client.UserInitiatedShutdown", "Client.InstanceInitiatedShutdown"].contains(&code);
