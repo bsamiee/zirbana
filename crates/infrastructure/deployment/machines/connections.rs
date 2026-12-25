@@ -114,7 +114,7 @@ impl<'environment> Connections<'environment> {
         let (trusted, basis) = match (identity, presented, identities.state.hosts.get(machine.id.name())) {
             (Some(HostIdentity::Key(key)), ..) => (HostKeyPolicy { keys: vec![public_key(machine, key)?], .. }, "`connection.host` states"),
             (Some(HostIdentity::Authority(key)), ..) => (HostKeyPolicy { authorities: vec![public_key(machine, key)?], .. }, "`connection.host` states"),
-            (None, Some(key), _) => (HostKeyPolicy::Known(vec![key]), "it presented earlier in this run, which `connection.host` replaces"),
+            (None, Some(key), _) => (HostKeyPolicy { keys: vec![key], .. }, "it presented earlier in this run, which `connection.host` replaces"),
             (None, None, Some(key)) => (HostKeyPolicy { keys: vec![public_key(machine, key)?], .. }, "an earlier run recorded, which `connection.host` replaces"),
             (None, None, None) if machine.capacity.launches() => (HostKeyPolicy { accepts_new: true, .. }, "it presented first"),
             (None, None, None) => {
