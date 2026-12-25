@@ -20,7 +20,7 @@ use zirbana::route::{Edge, Target, Visibility};
 use zirbana_accounts::Recorded;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
-use zirbana_placement::placement::{Addressed, Placement};
+use zirbana_placement::placement::{Addressed, Intent, Placement};
 use zirbana_placement::resources::Run;
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_reverse_proxy::traefik::Routes;
@@ -118,10 +118,10 @@ pub(crate) struct Ingress<'deployment> {
 
 // --- [PLANNING]
 
-pub(crate) fn declares<Machines, Processes>(placement: &Placement<Machines, Processes>, address: &Address) -> bool {
+pub(crate) fn declares(intent: &Intent, address: &Address) -> bool {
     match address.segments() {
-        [Segment::Route(host)] => placement.routes.iter().any(|route| route.route.visibility == Visibility::Public && route.address.fqdn == *host),
-        _ => placement.dependencies.declares(address),
+        [Segment::Route(host)] => intent.routes.iter().any(|route| route.route.visibility == Visibility::Public && route.address.fqdn == *host),
+        _ => intent.dependencies.declares(address),
     }
 }
 
