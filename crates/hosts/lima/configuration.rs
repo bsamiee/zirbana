@@ -13,13 +13,13 @@ use crate::instances::{Change, Instance, Status};
 pub const DEBIAN_13: [Image; 2] = [
     Image {
         arch: Architecture::X86_64,
-        location: Cow::Borrowed("https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2"),
-        digest: Cow::Borrowed("sha512:f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407"),
+        location: Cow::Borrowed("https://cloud.debian.org/images/cloud/trixie/20261217-2695/debian-13-genericcloud-amd64-20261217-2695.qcow2"),
+        digest: Cow::Borrowed("sha512:95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42"),
     },
     Image {
         arch: Architecture::Aarch64,
-        location: Cow::Borrowed("https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-arm64-20261130-2678.qcow2"),
-        digest: Cow::Borrowed("sha512:8254d49dc756d25f7b0f4cf867eeef535882603734e8db258670da42e29cc58dc0c0b72792ae4be26a64aa75d9be80c608cba7e5928822f36394ea2b5ae7a050"),
+        location: Cow::Borrowed("https://cloud.debian.org/images/cloud/trixie/20261217-2695/debian-13-genericcloud-arm64-20261217-2695.qcow2"),
+        digest: Cow::Borrowed("sha512:d9edec26f04bb196caa6d49e351be5b2b1e34db01cfb954b4a70da605b4c64e2128b7520c8ca25e226da2c504ca56c35df186c3ee62368aa62b5a615c283135c"),
     },
 ];
 
@@ -75,7 +75,6 @@ impl Configuration {
         let settings = [
             ("vmType", json!("vz")),
             ("images", json!(self.images)),
-            ("mountTypesUnsupported", json!(["9p"])),
             ("containerd", json!({ "system": false, "user": false })),
             ("param", json!(self.parameters)),
             ("provision", json!(self.provision)),
@@ -83,20 +82,22 @@ impl Configuration {
             ("portForwards", json!(self.forwards)),
             ("cpus", json!(self.cpus)),
             ("memory", json!(self.memory.map(whole))),
-            ("disk", json!(self.disk.map(whole))),
         ];
-        settings.into_iter().filter(|(_, value)| !value.is_null()).map(|(key, value)| (key.to_owned(), value)).collect()
+        settings.into_iter().chain(self.disk.map(|size| ("disk", json!(whole(size))))).map(|(key, value)| (key.to_owned(), value)).collect()
     }
 
     pub fn change(&self, name: &str, held: Option<&Instance>) -> Result<Change, LimaError> {
         let Some(Instance { status, errors, template }) = held else { return Ok(Change::Create) };
+        let reports = |reasons: &[&str]| errors.iter().any(|error| reasons.iter().any(|&reason| error.contains(reason)));
         let running = match status {
             Status::Running => true,
             Status::Stopped | Status::Uninitialized => false,
-            Status::Broken => return Err(LimaError::Broken { instance: name.to_owned(), errors: errors.clone() }),
-            Status::Installing => return Err(LimaError::Installing { instance: name.to_owned() }),
+            Status::Broken if reports(&["host agent is unreachable", "driver is running but host agent is not"]) => false,
+            Status::Broken if !reports(&["host agent is running but driver is not"]) => return Err(LimaError::Broken { instance: name.to_owned(), errors: errors.clone() }),
+            Status::Broken | Status::Installing => return Err(LimaError::Installing { instance: name.to_owned() }),
         };
-        let settings = self.template().into_iter().filter(|(key, value)| key != "images" && template.get(key) != Some(value)).collect::<Map<_, _>>();
+        let applies = |key: &str| key != "images" || *status == Status::Uninitialized;
+        let settings = self.template().into_iter().filter(|(key, value)| applies(key) && template.get(key).unwrap_or(&Value::Null) != value).collect::<Map<_, _>>();
         Ok(match (settings.is_empty(), running) {
             (false, running) => Change::Edit { running, settings },
             (true, false) => Change::Start,
