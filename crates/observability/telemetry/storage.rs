@@ -27,6 +27,7 @@ use crate::signals::{Batch, Protocol, Signal, read};
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod database;
+mod display;
 mod errors;
 #[cfg(feature = "export")]
 mod exports;

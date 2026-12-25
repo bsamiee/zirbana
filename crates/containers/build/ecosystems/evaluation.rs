@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use bollard::models::{ContainerCreateBody, HostConfig};
 use hmac_sha256::Hash;
-use jiff::Timestamp;
 use oci_spec::image::Platform;
+use serde::Serialize;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::helpers::HelperContainer;
@@ -27,12 +26,12 @@ pub struct Evaluation<'held> {
 
 impl Evaluation<'_> {
     #[must_use]
-    #[expect(clippy::expect_used, reason = "Text under keys a map holds once is canonical JSON: `serde_jcs` refuses a number it cannot write and a repeated key alone")]
     pub fn key(&self, platform: &Platform) -> String {
         let Self { image, files, folder, command } = self;
-        let files = files.iter().map(|(&path, bytes)| (path, hex::encode(Hash::hash(bytes)))).collect::<BTreeMap<_, _>>();
-        hex::encode(Hash::hash(&serde_jcs::to_vec(&(image, files, folder, command, platform)).expect("canonical JSON of text")))
+        digest(&(image, files.iter().map(|(&path, bytes)| (path, hex::encode(Hash::hash(bytes)))).collect::<BTreeMap<_, _>>(), folder, command, platform))
     }
+
+    fn purpose(&self, platform: &Platform) -> String { digest(&(&self.folder, &self.command, platform)) }
 }
 
 #[derive(Debug)]
@@ -44,12 +43,10 @@ pub struct Evaluator {
 
 impl Evaluator {
     #[must_use]
-    pub const fn new(folder: PathBuf, namespace: Namespace, credentials: AuthConfig) -> Self { Self { cache: Cache::new(folder), namespace, credentials } }
-
-    pub async fn prune(&self, oldest: Timestamp) -> Result<usize, BuildError> { Ok(self.cache.prune(oldest).await?) }
+    pub const fn new(cache: Cache, namespace: Namespace, credentials: AuthConfig) -> Self { Self { cache, namespace, credentials } }
 
     pub async fn run(&self, docker: &Docker, platform: &Platform, evaluation: Evaluation<'_>) -> Result<Vec<u8>, BuildError> {
-        self.cache.get_or_insert(&evaluation.key(platform), async || self.evaluate(docker, platform, evaluation).await).await
+        self.cache.get_or_insert(&evaluation.key(platform), &evaluation.purpose(platform), async || self.evaluate(docker, platform, evaluation).await).await
     }
 
     async fn evaluate(&self, docker: &Docker, platform: &Platform, Evaluation { image, files, folder, command }: Evaluation<'_>) -> Result<Vec<u8>, BuildError> {
@@ -69,3 +66,8 @@ impl Evaluator {
         Ok(evaluated.await?)
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[expect(clippy::expect_used, reason = "Text under keys a map holds once is canonical JSON: `serde_jcs` refuses a number it cannot write and a repeated key alone")]
+fn digest(stated: &impl Serialize) -> String { hex::encode(Hash::hash(&serde_jcs::to_vec(stated).expect("canonical JSON of text"))) }

@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::requests::{Answer, Reply};
-use zirbana_deployment::{DeploymentError, Operation};
 use zirbana_terminal::program::ignore_broken_pipe;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -25,5 +25,5 @@ impl Reply for Output {
 
 pub(crate) fn print(bytes: &[u8]) -> Result<(), DeploymentError> {
     let mut out = io::stdout().lock();
-    ignore_broken_pipe(out.write_all(bytes).and_then(|()| out.flush())).map_err(|source| DeploymentError::Io { operation: Operation::Print, source })
+    ignore_broken_pipe(out.write_all(bytes).and_then(|()| out.flush())).map_err(|source| DeploymentError::from(source).during("print the result"))
 }
