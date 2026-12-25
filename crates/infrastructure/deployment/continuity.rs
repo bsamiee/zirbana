@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::errors::Site;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
@@ -104,7 +104,7 @@ impl Coverage {
             let reason = match (&share.kind, instance.category) {
                 (ShareKind::Database { .. }, _) if instance.placed.provider().is_some() => ExclusionReason::HostedPostgres,
                 (ShareKind::Bucket(_), _) => ExclusionReason::ObjectStorage,
-                (ShareKind::Prefix, ServiceKind::KeyValue) => ExclusionReason::KeyValue,
+                (ShareKind::Prefix, ServiceKind::Resource(ResourceKind::Kv)) => ExclusionReason::KeyValue,
                 _ => return None,
             };
             Some(Exclusion { resource: share.owner.clone(), instance: instance.name().clone(), reason })

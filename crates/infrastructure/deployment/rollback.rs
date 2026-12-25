@@ -184,7 +184,8 @@ fn declared(document: &Document, environment: &Name, state: &Snapshot, (chosen, 
     restored.apps.extend(held.values().map(|(contents, _)| contents.app.clone()));
     let named = restored.environments.iter_mut().find(|declared| declared.id.name() == environment).ok_or_else(|| RestoreError::Changed(environment.clone()))?;
     *named = without_apps(named);
-    named.apps = Some(NEVec::try_from_vec(held.keys().map(|app| Id::try_from(app.clone())).collect::<Result<_, _>>()?).ok_or(RestoreError::NoHistory)?);
+    let apps = held.keys().map(|app| Id::try_from(app.clone())).collect::<Result<_, _>>()?;
+    named.apps = Some(NEVec::try_from_vec(apps).ok_or(RestoreError::NoHistory)?.into());
     for (Contents { place, overrides, routes, .. }, _) in held.values() {
         named.place.extend_from_slice(place);
         named.overrides.extend_from_slice(overrides);

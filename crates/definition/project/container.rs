@@ -1,36 +1,36 @@
-use core::fmt;
 use core::num::NonZero;
+use core::str::FromStr;
 use std::collections::BTreeMap;
 
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
-use serde::de::Error;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_with::DeserializeAs;
+use serde::{Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::app::process::{Attempts, Restart, Start, Supervision};
-use crate::errors::{Refusal, Site};
+use crate::app::source::referenced;
+use crate::decoding::variables;
+use crate::errors::{InvalidValue, Refusal, Site};
 use crate::names::ContainerVariable;
 use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
-use crate::schema::{builder, record, words};
+use crate::schema::{builder, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[record]
 #[schemars(description = "Standalone Docker container with its own lifetime and restart policy.", rename = "Container", bound = "K: JsonSchema + Default", transform = builder(&["id"]))]
-#[serde(bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>", serialize = "K: Serialize, O: Serialize, I: fmt::Display"))]
+#[serde(bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: Deserialize<'de>", serialize = "K: Serialize, O: Serialize, I: Serialize"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
-pub struct Container<K = Supervision, O = (), I = Reference> {
+pub struct Container<K = Supervision, O = (), I = ImageReference> {
     pub id: Id<{ Kind::Container }>,
-    #[schemars(description = "Container image reference.", with = "String")]
-    #[serde_as(deserialize_as = "Pulled", serialize_as = "serde_with::DisplayFromStr")]
+    #[schemars(description = "Container image by tag or digest, such as `busybox:1.37.0`. Each deployment resolves a tag to the digest it names at that time.", with = "String")]
     pub image: I,
     #[schemars(description = "Command arguments replacing the image's default command. The image entry point still runs.", with = "Option<Vec<String>>", length(min = 1))]
     pub command: Option<NEVec<String>> = None,
     #[schemars(description = "Environment variables passed to the container.")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "variables")]
     pub env: BTreeMap<ContainerVariable, String> = BTreeMap::new(),
     #[schemars(description = "Container removal policy. Defaults to `stable`.")]
     #[serde(default)]
@@ -55,35 +55,57 @@ pub struct Container<K = Supervision, O = (), I = Reference> {
 
 impl Container {
     #[must_use]
+    pub fn new(id: Id<{ Kind::Container }>, image: ImageReference) -> Self { Self { id, image, keep: Supervision::default(), on: (), .. } }
+
+    #[must_use]
     pub fn supervision(&self) -> Supervision<Start, Restart> {
+        let (start, restart) = self.policy();
+        Supervision { start, restart, ..self.keep.clone() }
+    }
+
+    fn policy(&self) -> (Start, Restart) {
         let (start, restart) = match self.lifetime {
             Lifetime::Ephemeral => (Start::Manual, Restart::Never),
             Lifetime::Expiring { .. } | Lifetime::Stable => (Start::Boot, Restart::Always),
         };
-        Supervision { start: self.keep.start.unwrap_or(start), restart: self.keep.restart.unwrap_or(restart), ..self.keep.clone() }
+        (self.keep.start.unwrap_or(start), self.keep.restart.unwrap_or(restart))
     }
 
     pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
-        let Supervision { start, restart, attempts, ready, .. } = self.supervision();
-        let started = match (start, restart) {
-            (Start::Login, _) => Some("starts at `login`, which Docker does not know. State `boot` or `manual`"),
-            (Start::Boot, Restart::Never | Restart::OnFailure) => Some("starts at `boot`, which Docker does for a container that restarts `always`. State `start` as `manual`"),
-            (Start::Boot, Restart::Always) | (Start::Manual, _) => None,
+        let (start, restart) = self.policy();
+        let started = match (self.lifetime, start) {
+            (Lifetime::Ephemeral, Start::Boot | Start::Login) => Some("is ephemeral and starts on request alone. Omit `start`, or state another `lifetime`"),
+            (Lifetime::Expiring { .. } | Lifetime::Stable, Start::Login) => Some("starts at `login`, which Docker does not know. State `boot` or `manual`"),
+            (_, Start::Boot | Start::Manual) => None,
         };
-        let restarted = (self.lifetime == Lifetime::Ephemeral && restart != Restart::Never).then_some("is ephemeral and restarts `never`");
-        let counted = (matches!(attempts, Attempts::Count(_)) && restart != Restart::OnFailure).then_some("counts attempts, which Docker does when `restart` is `on-failure`");
-        let ready = ready.and_then(|ready| ready.unanswered(self.port));
-        let faults = [("start", started), ("restart", restarted), ("attempts", counted), ("ready", ready)];
-        let (id, keep) = (self.id.clone(), at.key("keep"));
-        faults.into_iter().filter_map(move |(field, reason)| Some(keep.key(field).refuse(format!("`{id}` {}", reason?))))
+        let restarted = match (self.lifetime, start, restart) {
+            (Lifetime::Ephemeral, _, Restart::OnFailure | Restart::Always) => Some("is ephemeral, and Docker removes it once it stops. Omit `restart`, or state another `lifetime`"),
+            (Lifetime::Expiring { .. } | Lifetime::Stable, Start::Boot, Restart::Never | Restart::OnFailure) =>
+                Some("starts at `boot`, which Docker does only for what restarts `always`. State `start` as `manual`, or omit `restart`"),
+            _ => None,
+        };
+        let counted = (matches!(self.keep.attempts, Attempts::Count(_)) && restart != Restart::OnFailure)
+            .then_some("limits its attempts, which Docker does only for what restarts `on-failure`. State that with `start` as `manual`, or omit `attempts`");
+        let unanswered = self.keep.ready.as_ref().and_then(|ready| ready.unanswered(self.port));
+        let faults = [("start", started), ("restart", restarted), ("attempts", counted), ("ready", unanswered)];
+        faults.map(|(field, reason)| reason.map(|reason| at.keys(&["keep", field]).refuse(format!("`{}` {reason}", self.id)))).into_iter().flatten()
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, DeserializeFromStr, SerializeDisplay, derive_more::AsRef, derive_more::Display)]
+pub struct ImageReference(Reference);
+
+impl FromStr for ImageReference {
+    type Err = InvalidValue;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> { referenced(text).map(|(reference, _)| Self(reference)) }
+}
+
 #[record]
-#[schemars(description = "Docker volume that outlives the containers using it. Declared volumes are unavailable.", transform = builder(&["id"]))]
+#[schemars(description = "Docker volume for the data of a service instance. It outlives the containers using it. Declared volumes are unavailable.", transform = builder(&["id"]))]
 pub struct Volume {
     pub id: Id<{ Kind::Volume }>,
-    #[schemars(description = "Machine holding the volume. Omit to use the machine of the workload that mounts it.")]
+    #[schemars(description = "Machine holding the volume. Omit to use the machine of the service instance that keeps its data there.")]
     pub on: Option<Id<{ Kind::Machine }>> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
@@ -91,29 +113,22 @@ pub struct Volume {
     pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[record(Copy, Default, strum::EnumDiscriminants)]
+#[record(Copy, Default)]
 #[schemars(description = "When the engine removes a container.")]
-#[strum_discriminants(derive(Deserialize, derive_more::Display), serde(rename_all = "lowercase"), display(rename_all = "lowercase"))]
 pub enum Lifetime {
     #[schemars(description = "Remove when the container stops or the last session connection closes.")]
     Ephemeral,
-    #[schemars(description = "Remove when the lifetime expires. The renewal rule can extend it.", transform = builder(&["time"]))]
+    #[schemars(description = "Remove once the time has passed.", transform = builder(&["time"]))]
     Expiring {
         #[schemars(description = "Lifetime before automatic removal.")]
         time: Duration,
-        #[schemars(description = "Event that renews the container's lifetime.")]
-        renew: Option<Renew>,
+        #[schemars(description = "Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use.")]
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        renew: bool = false,
     },
     #[schemars(description = "Keep until explicitly removed.")]
     #[default]
     Stable,
-}
-
-#[words]
-#[schemars(description = "Events that renew the lifetime of an expiring container.")]
-pub enum Renew {
-    #[schemars(description = "Renew on an engine operation or container traffic.")]
-    Activity,
 }
 
 #[record(Default, Copy)]
@@ -127,15 +142,3 @@ pub struct Logs {
 }
 
 pub(crate) const fn is_undeclared<O>(_: &O) -> bool { size_of::<O>() == 0 }
-
-struct Pulled;
-
-impl<'de, I> DeserializeAs<'de, I> for Pulled
-where I: From<Reference>
-{
-    fn deserialize_as<D>(deserializer: D) -> Result<I, D::Error>
-    where D: Deserializer<'de> {
-        let text = String::deserialize(deserializer)?;
-        crate::app::source::referenced(&text).map(|(reference, _)| I::from(reference)).map_err(D::Error::custom)
-    }
-}
