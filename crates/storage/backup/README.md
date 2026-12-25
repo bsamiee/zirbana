@@ -56,7 +56,7 @@ Choose a new `id` for each capture and store it with `captured` before the first
 - `Field`: metadata is missing or damaged, for example after somebody copied the archive without it
 - `Undescribed`: the store refused to describe the archive, with its error in `refusal`. Content can be whole, so look at the rights of the login
 
-`find` and `latest` fail with `Unread` for such an archive, `latest` while it can be the newest one. When the store gives no answer, `list` fails as a whole.
+`find` and `latest` fail with `Unread` for such an archive, `latest` while it can be the newest one. When the store gives no answer, fails itself or asks for fewer requests, all three fail with its error, as nothing is known of the archive then.
 
 `open` writes an archive into a file and compares its digest. Use the file only after `Ok`. After an error it can hold partial or wrong content.
 

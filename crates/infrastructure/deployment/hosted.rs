@@ -39,7 +39,7 @@ use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls
 use zirbana_placement::placement::Placement;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
-use zirbana_postgres::installation::IDLE_IN_TRANSACTION;
+use zirbana_postgres::installation::{ADMINISTRATOR, IDLE_IN_TRANSACTION};
 use zirbana_postgres::{Endpoints, PostgresError, connection};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::{Action, DataEffect, Interruption};
@@ -63,14 +63,6 @@ use crate::storage::refused;
 use crate::suppliers::{Identities, Suppliers, obtain, unsupported_by};
 use crate::worker::Transfers;
 
-// --- [MODULES] -------------------------------------------------------------------------
-
-pub(crate) mod restore;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ADMINISTRATOR: &str = "postgres";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -80,9 +72,7 @@ pub(crate) struct Configuration {
     resource: String,
     pub provider: HostedService,
     major: NonZero<u16>,
-    #[serde(default)]
     pub machines: BTreeSet<Id<{ Kind::Machine }>>,
-    #[serde(default)]
     pub origin: Origin,
 }
 
@@ -103,10 +93,10 @@ impl Configuration {
     async fn admission(&self, accounts: &Accounts, named: &Environment, identities: Identities<'_>) -> Result<Option<Admission>, DeploymentError> {
         let stated = self.provider.admits();
         let ranges = stated.iter().filter_map(|admits| if let hosting::Admission::Range(range) = admits { Some(Source::Network(*range)) } else { None });
-        let known = match (&self.origin, &self.provider) {
-            (Origin::Existing(_), _) => ranges.collect::<BTreeSet<_>>(),
-            (_, HostedService::AwsRds(server)) => server.security_groups.iter().map(|group| Source::SecurityGroup(group.to_string())).collect(),
-            _ => {
+        match (&self.origin, &self.provider) {
+            (Origin::Existing(_), _) => Ok(Admission::stated(ranges.collect())),
+            (Origin::Create | Origin::Adopt(_), HostedService::AwsRds(server)) => Ok(Admission::stated(server.security_groups.iter().map(|group| Source::SecurityGroup(group.to_string())).collect())),
+            (Origin::Create | Origin::Adopt(_), _) => {
                 let machines = named.machines.iter().filter(|machine| self.machines.contains(&machine.id));
                 let answers = join_all(machines.map(async |machine| self.sources(accounts, machine, identities).await.map(|sources| sources.ok_or(&machine.id)))).await;
                 let (sources, awaited): (Vec<_>, BTreeSet<_>) = answers.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().partition_result();
@@ -115,25 +105,28 @@ impl Configuration {
                 let own = OptionFuture::from((is_open || stated.contains(&hosting::Admission::Runner)).then(own_address)).await.transpose()?;
                 let sources = sources.into_iter().chain(own.map(Source::Network)).collect::<BTreeSet<_>>();
                 let sources = if sources.iter().any(Source::is_everyone) { [Source::EVERYONE].into() } else { sources };
-                return Ok(Some(Admission { sources, awaited: awaited.into_iter().cloned().collect() }));
+                Ok(Some(Admission { sources, awaited: awaited.into_iter().cloned().collect() }))
             }
-        };
-        Ok((!known.is_empty()).then_some(Admission { sources: known, awaited: BTreeSet::new() }))
+        }
     }
 
     async fn sources(&self, accounts: &Accounts, machine: &machine::Machine, identities: Identities<'_>) -> Result<Option<Vec<Source>>, DeploymentError> {
         let unnamed = |reason: &str| refused(&Address::from(&machine.id), format!("{reason}, by which `{}` could admit it. State the address it connects from in `admits` of the server", self.instance));
-        let addresses = match (&machine.capacity, identities.held(&(&machine.id).into())?, &self.provider) {
-            (machine::Capacity::Digitalocean(droplet), held, HostedService::DigitaloceanPostgres(server)) if droplet.credential == server.credential =>
-                return Ok(held.map(|held| vec![Source::Machine(held.identity.id)])),
-            (machine::Capacity::Ssh(server), ..) =>
-                lookup_host((server.host.to_string(), 0)).await.map_err(|error| unnamed(&format!("has a host name that leads to no address ({error})")))?.map(|found| found.ip()).collect(),
-            (.., None, _) => return Ok(None),
-            (capacity, Some(held), _) => accounts.compute(capacity, Some(&held.identity.id)).await?.machines().require(&held).await?.observed.public,
+        let reachable = |addresses: Vec<IpAddr>| {
+            let public = addresses.iter().map(IpAddr::to_canonical).filter(|address| address.is_ipv4() && address.is_global()).map(|address| Source::Network(address.into())).collect::<Vec<_>>();
+            let is_named = !public.is_empty() || self.provider.admits().iter().any(|admits| matches!(admits, hosting::Admission::Range(_)));
+            is_named.then_some(Some(public)).ok_or_else(|| unnamed("has no public IPv4 address"))
         };
-        let public = addresses.iter().map(IpAddr::to_canonical).filter(|address| address.is_ipv4() && address.is_global()).map(|address| Source::Network(address.into())).collect::<Vec<_>>();
-        let is_named = !public.is_empty() || self.provider.admits().iter().any(|admits| matches!(admits, hosting::Admission::Range(_)));
-        is_named.then_some(Some(public)).ok_or_else(|| unnamed("has no public IPv4 address"))
+        match (&machine.capacity, identities.held(&(&machine.id).into())?, &self.provider) {
+            (machine::Capacity::Digitalocean(droplet), held, HostedService::DigitaloceanPostgres(server)) if droplet.credential == server.credential =>
+                Ok(held.map(|held| vec![Source::Machine(held.identity.id)])),
+            (machine::Capacity::Ssh(server), ..) => {
+                let found = lookup_host((server.host.to_string(), 0)).await.map_err(|error| unnamed(&format!("has a host name that leads to no address ({error})")))?;
+                reachable(found.map(|found| found.ip()).collect())
+            }
+            (.., None, _) => Ok(None),
+            (capacity, Some(held), _) => reachable(accounts.compute(capacity, Some(&held.identity.id)).await?.machines().require(&held).await?.observed.public),
+        }
     }
 }
 
@@ -144,13 +137,13 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
+    fn stated(sources: BTreeSet<Source>) -> Option<Self> { (!sources.is_empty()).then_some(Self { sources, awaited: BTreeSet::new() }) }
+
     fn is_reached(&self, server: &Observation<Server>, origin: &Origin) -> bool {
-        let Some(held) = &server.observed.sources else { return false };
-        let is_within = |source: &Source| held.iter().any(|held| matches!((held, source), (Source::Network(held), Source::Network(source)) if held.contains(source)));
-        match origin {
-            Origin::Existing(_) => self.sources.iter().all(is_within),
+        server.observed.sources.as_ref().is_some_and(|held| match origin {
+            Origin::Existing(_) => self.sources.iter().all(|source| held.iter().any(|held| matches!((held, source), (Source::Network(held), Source::Network(source)) if held.contains(source)))),
             Origin::Create | Origin::Adopt(_) => self.awaited.is_empty() && *held == self.sources,
-        }
+        })
     }
 }
 
@@ -320,14 +313,18 @@ async fn attended<T>(
     let is_ours = held.owner.is_some() && servers.provider() != Provider::Aws;
     let guarded = server.observed.sources.as_ref().filter(|sources| is_ours && !sources.iter().any(Source::is_everyone));
     let own = OptionFuture::from(guarded.map(|_| own_address())).await.transpose()?;
-    let Some((sources, own)) = guarded.zip(own).filter(|(sources, own)| !sources.iter().any(|source| matches!(source, Source::Network(range) if range.contains(own)))) else { return work().await };
-    admit(servers, held, &sources.iter().cloned().chain([Source::Network(own)]).collect()).await?;
-    let worked = async {
-        arrive(address, server).await?;
-        work().await
-    };
-    let worked = worked.await;
-    both(worked, admit(servers, held, sources).await).map(|(done, ())| done)
+    match guarded.zip(own).filter(|(sources, own)| !sources.iter().any(|source| matches!(source, Source::Network(range) if range.contains(own)))) {
+        None => work().await,
+        Some((sources, own)) => {
+            admit(servers, held, &sources.iter().cloned().chain([Source::Network(own)]).collect()).await?;
+            let worked = async {
+                arrive(address, server).await?;
+                work().await
+            };
+            let worked = worked.await;
+            both(worked, admit(servers, held, sources).await).map(|(done, ())| done)
+        }
+    }
 }
 
 async fn admit(servers: &dyn Supplier<Server>, held: &Recorded, sources: &BTreeSet<Source>) -> Result<(), DeploymentError> {

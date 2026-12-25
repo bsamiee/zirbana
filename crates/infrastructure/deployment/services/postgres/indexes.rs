@@ -6,16 +6,14 @@ use itertools::Itertools;
 use serde::Serialize;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Origin};
-use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::services::{Instance, ServicePlacement};
+use zirbana_placement::services::{Instance, ServicePlacement, ShareKind};
 use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::maintenance::ExtensionIndex;
 use zirbana_postgres::{PostgresError, Server};
-use zirbana_state::Scope as ClaimScope;
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
-use crate::continuity::Database;
+use crate::continuity::{self, Database};
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::plan::{Target, local_resources, placement};
@@ -64,9 +62,8 @@ impl Rebuilt {
 
 impl fmt::Display for Rebuilt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.databases.is_empty() && self.failures.is_empty() {
-            return writeln!(f, "Every index is newer than the last update of its extension");
-        }
+        let is_current = self.databases.is_empty() && self.failures.is_empty();
+        is_current.then(|| writeln!(f, "Every index is newer than the last update of its extension")).transpose()?;
         self.databases.iter().try_for_each(|(database, indexes)| writeln!(f, "{database} rebuilt {indexes}"))
     }
 }
@@ -77,16 +74,14 @@ pub(crate) async fn rebuild(run: &Run, document: &Document, target: &Target, hos
     let environment = target.environment(document)?;
     let operator = Operator::open(run, document, environment, host, Scope::Access).await?;
     let state = run.bounded(async || operator.state().await).await?;
-    let mut covered = match environment {
-        None => managed(&local_resources(document, &state.native())?.instances),
-        Some(named) => managed(&placement(document, named, &state.native())?.resources.instances),
+    let databases = match environment {
+        None => owned(&local_resources(document, &state.native())?.instances, selected),
+        Some(named) => owned(&placement(document, named, &state.native())?.resources.instances, selected),
     };
-    let databases = match selected {
-        None => covered,
-        Some(database) => BTreeMap::from([covered.remove_entry(database).ok_or_else(|| DeploymentError::Destination { name: database.to_string(), reason: "no machine runs a PostgreSQL database of this name for the definition".to_owned() })?]),
-    };
+    let unmet = selected.filter(|_| databases.is_empty());
+    unmet.map_or(Ok(()), |database| Err(DeploymentError::Destination { name: database.to_string(), reason: "no machine runs a PostgreSQL database of this name for the definition".to_owned() }))?;
     let servers = databases.keys().map(|database| claimed(&state.services.address(&database.instance)));
-    let scope = ClaimScope::write(databases.values()).reading(servers);
+    let scope = zirbana_state::Scope::write(databases.values()).reading(servers);
     let rebuilding = operator.claimed(run, scope, format!("reindex {}", operator.name()), async |claim| {
         let held = claim.state();
         let rebuild_one = async |database: &Database| {
@@ -105,8 +100,8 @@ pub(crate) async fn rebuild(run: &Run, document: &Document, target: &Target, hos
     rebuilding.await
 }
 
-fn managed(instances: &[Instance<impl ServicePlacement>]) -> BTreeMap<Database, Address> {
-    let servers = instances.iter().filter(|instance| instance.placed.engine() == Some(ServiceEngine::Postgres));
-    let owned = servers.flat_map(|instance| instance.shares.iter().filter(|share| !matches!(share.origin, Origin::Existing(_))).map(move |share| (instance, share)));
-    owned.map(|(instance, share)| (Database { instance: instance.name().clone(), name: share.object().to_owned() }, share.owner.clone())).collect()
+fn owned(instances: &[Instance<impl ServicePlacement>], selected: Option<&Database>) -> BTreeMap<Database, Address> {
+    let held = continuity::databases(instances).filter(|(database, _)| selected.is_none_or(|selected| selected == database));
+    let owned = held.filter(|(_, share)| matches!(share.kind, ShareKind::Database { .. }) && !matches!(share.origin, Origin::Existing(_)));
+    owned.map(|(database, share)| (database, share.owner.clone())).collect()
 }

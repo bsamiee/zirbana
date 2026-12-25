@@ -18,9 +18,9 @@ use zirbana::reference::{Id, Kind, LOCAL};
 
 use super::{Answer, Reply, declared};
 use crate::continuity::removal;
+use crate::continuity::restoration::Restoration;
 use crate::disclosure::Kept;
 use crate::host::{Host, Run};
-use crate::hosted::restore::Restoration;
 use crate::plan::{Executable, Target};
 use crate::retirement::{Retirement, Selection};
 use crate::rollout::Applied;

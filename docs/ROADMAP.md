@@ -728,7 +728,7 @@ Missing:
 - Password of the administrator for `existing` and `adopt` at Cloud SQL and Azure
 - Schema, queues and streams on a hosted server. Queues need PostgreSQL 19
 - Comparison of a declared schema in a scratch database on the hosted server, as [decided](design/postgresql.md#08-not_built)
-- Former server of a `backup restore` (`deployment/hosted/restore.rs`), removed with `destroy --delete`. State keeps its ID and nothing reads it. The plan also lacks the price of the new server and how far back its supplier's log reaches
+- Former server of a `backup restore` (`deployment/continuity/restoration.rs`), removed with `destroy --delete`. State keeps its ID and nothing reads it. The plan also lacks the price of the new server and how far back its supplier's log reaches
 - Return of a server that is already deleted, from the final backup of Cloud SQL or RDS or within the five days of Azure
 - Databases that the team runs elsewhere, by address and secret
 - One trial of each operation on a real account
