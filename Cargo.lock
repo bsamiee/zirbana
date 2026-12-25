@@ -9704,7 +9704,6 @@ dependencies = [
  "idna_adapter",
  "itertools 0.16.0",
  "jiff 1.1.1",
- "jsonrpsee-types",
  "microlp",
  "nonempty-collections",
  "object_store",

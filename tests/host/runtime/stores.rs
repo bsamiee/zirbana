@@ -117,7 +117,7 @@ async fn an_object_store_keeps_state(#[case] opened: impl AsyncFn(&str) -> Resul
 async fn azure_keeps_archives() -> Result<(), Box<dyn Error>> {
     let store = Arc::new(Objects { store: azure(&unique("archives")).await?, provider: Provider::Azure });
     an_archive_keeps_its_first_contents("first/", Arc::clone(&store) as Arc<dyn ArchiveStore>).await?;
-    a_cut_backup_keeps_what_it_reports(&Line::intact(), "kept/", Arc::clone(&store) as Arc<dyn ArchiveStore>, store).await
+    Ok(a_cut_backup_keeps_what_it_reports(&Line::intact(), "kept/", Arc::clone(&store) as Arc<dyn ArchiveStore>, store).await?)
 }
 
 #[tokio::test]
