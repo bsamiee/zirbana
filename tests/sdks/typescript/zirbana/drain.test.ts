@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
-import { played, queue, scripted } from './exchange.ts';
+import { played, queue, quiet, scripted } from './exchange.ts';
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -37,4 +37,24 @@ await test('SIGTERM drains a worker, and a second one ends its program', { timeo
         }
         assert.deepEqual({ printed, ended: await closed }, { printed: output, ended });
     })));
+});
+
+await test('one signal drains every worker of a program, and Node warns of no leak', { timeout: 20_000 }, async (context) => {
+    const { path } = await scripted(context, { turns: [{ engine: [], worker: ['shutdown'] }, quiet] });
+    const program = `
+        import { setImmediate } from 'node:timers/promises';
+        import { Engine } from 'zirbana/engine';
+        import { work } from 'zirbana/jobs';
+        const engine = new Engine({ directory: process.argv[1], executable: process.execPath });
+        const count = () => { console.log(process.listenerCount('SIGTERM'), process.listenerCount('SIGINT')); };
+        process.on('warning', ({ message }) => { console.log(message); });
+        const working = Array.from({ length: 11 }, () => work(${JSON.stringify(queue)}, () => {}, { engine }));
+        await setImmediate();
+        count();
+        process.kill(process.pid, 'SIGTERM');
+        await Promise.all(working);
+        count();
+    `;
+    const { status, stdout } = spawnSync(process.execPath, ['--input-type=module', '--eval', program, path], { cwd: import.meta.dirname, encoding: 'utf8', timeout: 15_000 });
+    assert.deepEqual([status, stdout.trimEnd().split('\n')], [0, ['1 1', '0 0']]);
 });

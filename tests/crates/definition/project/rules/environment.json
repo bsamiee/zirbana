@@ -93,8 +93,7 @@
             "daemons": [
                 { "id": "daemon:sync", "command": ["sync"], "user": "sync", "keep": { "start": "boot", "ready": "notify" } },
                 { "id": "daemon:agent", "command": ["agent"], "keep": { "start": { "refused": "login" } } },
-                { "id": { "refused": "daemon:outbox-relay" }, "command": ["relay"] }
-            ],
+                { "id": { "refused": "daemon:outbox-relay" }, "command": ["relay"] }, { "id": { "refused": "daemon:backup" }, "command": ["backup"] }],
             "place": [
                 { "workload": "app:shop/process:work", "on": [{ "related": "machine:web" }, "machine:box", { "refused": "machine:web" }], "replicas": 3 },
                 { "workload": "app:shop/process:web", "on": { "refused": ["machine:web", "machine:ghost"] } },

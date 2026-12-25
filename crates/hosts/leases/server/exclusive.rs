@@ -35,7 +35,7 @@ impl Exclusive {
         key: &LeaseKey,
         lost: impl Future<Output = LeaseError>,
         decode: impl Fn(&[u8]) -> Result<LeaseRequest<R>, String>,
-        acquire: impl AsyncFn(LeaseRequest<R>, CancellationToken) -> Result<(L, V), E>,
+        acquire: impl AsyncFn(LeaseRequest<R>) -> Result<(L, V), E>,
         release: impl AsyncFn(&mut L) -> Result<(), E>,
     ) -> (Result<(), LeaseError>, Vec<(L, E)>)
     where
@@ -43,15 +43,15 @@ impl Exclusive {
         V: Serialize,
         E: core::error::Error,
     {
-        let requests = Requests::new(self.frame_limit, self.max_pending, true);
+        let requests = Requests::new(self.frame_limit, self.max_pending);
         let (acquiring, releasing) = (Semaphore::new(self.concurrency.get()), Semaphore::new(self.concurrency.get()));
         let keep = async |handle: Handle, request: LeaseRequest<R>, call: Call, mut returns: mpsc::UnboundedReceiver<Call>| {
             let (cancelled, ttl) = (call.cancelled.clone(), request.ttl_ms.map_or(Duration::MAX, |ttl| Duration::from_millis(ttl.get())));
-            let acquired = {
-                let _slot = cancelled.run_until_cancelled(acquiring.acquire()).await?;
-                acquire(request, cancelled.clone()).await
+            let acquired = async {
+                let _slot = acquiring.acquire().await;
+                acquire(request).await
             };
-            let mut resource = match acquired {
+            let mut resource = match cancelled.run_until_cancelled(acquired).await? {
                 Ok((resource, values)) => {
                     call.answer(Ok(&Lease { handle, values }));
                     resource

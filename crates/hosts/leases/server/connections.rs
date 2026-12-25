@@ -29,12 +29,11 @@ pub(super) struct Requests {
     frame_limit: NonZero<usize>,
     max_pending: NonZero<usize>,
     running: Mutex<BTreeMap<Id<'static>, CancellationToken>>,
-    outlives_input: bool,
 }
 
 impl Requests {
-    pub(super) fn new(frame_limit: NonZero<usize>, max_pending: NonZero<usize>, outlives_input: bool) -> Self {
-        Self { closed: CancellationToken::new(), frame_limit, max_pending, running: Mutex::default(), outlives_input }
+    pub(super) fn new(frame_limit: NonZero<usize>, max_pending: NonZero<usize>) -> Self {
+        Self { closed: CancellationToken::new(), frame_limit, max_pending, running: Mutex::default() }
     }
 
     pub(super) async fn serve(
@@ -45,9 +44,7 @@ impl Requests {
     ) -> Result<(), LeaseError> {
         let (sink, lines) = Framed::new(stream, Frame::new(self.frame_limit)).split();
         let ended = stream::poll_fn(|_| {
-            if !self.outlives_input {
-                self.closed.cancel();
-            }
+            self.running.lock().values().for_each(CancellationToken::cancel);
             Poll::Ready(None)
         });
         let mut admit = |line: Result<String, LeaseError>| {
@@ -120,7 +117,7 @@ struct Cancel<'line> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn serve<C: core::error::Error>(connection: usize, stream: impl AsyncRead + AsyncWrite, leases: &Mutex<SharedLeases<C>>, changed: &Notify, policy: Policy) -> Result<(), LeaseError> {
-    let (requests, asked) = (Requests::new(policy.frame_limit, policy.max_pending, false), CancellationToken::new());
+    let (requests, asked) = (Requests::new(policy.frame_limit, policy.max_pending), CancellationToken::new());
     let mut stream = TimeoutStream::new(stream);
     stream.set_write_timeout(policy.write_timeout);
     let serving = requests.serve(stream, None, |method, params, call| {

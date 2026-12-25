@@ -1,0 +1,25 @@
+{
+  "name": "@zirbana/cli-linux-x64",
+  "description": "Engine of zirbana for Linux on x64",
+  "homepage": "https://github.com/bsamiee/zirbana",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bsamiee/zirbana.git",
+    "directory": "sdks/typescript/cli-linux-x64"
+  },
+  "files": [
+    "zirbana"
+  ],
+  "publishConfig": {
+    "os": [
+      "linux"
+    ],
+    "cpu": [
+      "x64"
+    ],
+    "executableFiles": [
+      "zirbana"
+    ]
+  }
+}
