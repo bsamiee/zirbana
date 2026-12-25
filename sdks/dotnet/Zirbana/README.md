@@ -73,8 +73,6 @@ Console.WriteLine($"Sent job {id}");
 internal sealed record Order(string Id);
 ```
 
-If the connection is lost during the commit, look for the row before you repeat the transaction. When it is there, the job is too.
-
 - Outside a transaction, the job is sent at once and stays when a later statement fails
 - With Entity Framework Core, pass `context.Database.GetDbConnection()` after `BeginTransactionAsync`
 - `Key` in `SendOptions` adds no second job while one with that key waits or runs. On a stream, records with one key are handled in order
@@ -82,4 +80,4 @@ If the connection is lost during the commit, look for the row before you repeat 
 - Apps that are trimmed or compiled ahead of time pass a source-generated `JsonTypeInfo<T>`
 - Handlers in any language continue the trace of `Activity.Current`
 
-Jobs run at least once, so their handler has to stand a repeat. [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains delivery, retries and dead letters.
+Jobs run at least once, so their handler has to stand a repeat. [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains lost commits, delivery, retries and dead letters.
