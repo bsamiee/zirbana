@@ -17,9 +17,9 @@ fn publish(plan: &[u8]) -> std::io::Result<()> {
 
 `Cache::new` takes the folder of the entries and the folder that needs them, such as a checkout. Each purpose of that folder keeps the entry it read last as a hard link. `Cache::prune` removes the entries no existing folder keeps. The lock file of a key goes once its entry is stored, since each waiter reads the entry again.
 
-| [INDEX] | [FEATURE]   | [ADDS]                                                                                                          |
-| :-----: | :---------- | :-------------------------------------------------------------------------------------------------------------- |
-|  [01]   | `downloads` | `Download` verifies a SHA-256 while streaming and installs a file or replaces the whole directory of a gzip tar |
+| [INDEX] | [FEATURE]   | [ADDS]                                                                                                               |
+| :-----: | :---------- | :------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `downloads` | `Download` verifies a SHA-256 while streaming and installs a file or replaces the whole directory of a gzip tar      |
 |  [02]   | `cache`     | `Cache` runs one producer per key and keeps what a folder needs. `cache::prune` classifies the entries of any folder |
 
 Archives own their installation directories. Each receipt is published with its archive contents. Keep configuration and runtime data outside that directory.

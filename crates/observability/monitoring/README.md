@@ -57,7 +57,8 @@ Rule name and subject identify an alert. Subjects are a probe or a metric series
 - Destinations added during an incident learn that it is firing. Destinations removed during it still learn that it ended
 - Callers name each destination, and the store never holds its address
 - Undecided evidence leaves an alert as it was
-- Callers name the definition that states the rules, and all rules it states now. An alert of a rule that left it ends with the next `record_alerts`. Without rules, all alerts of that definition end
+- Callers name the definition that states the rules, and all rules it states now
+- Alerts whose rule left the definition end with the next `record_alerts`. Without rules, all alerts of that definition end
 - `deliver` posts notifications in order with `delivery` as the `Idempotency-Key`. Failed ones stay pending
 - `pending` and `acknowledge` serve any other transport. Acknowledging a notification settles the earlier ones of its alert
 - `BurnRateRule` alerts on how fast an objective spends its error budget
