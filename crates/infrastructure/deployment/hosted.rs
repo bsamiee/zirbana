@@ -40,7 +40,7 @@ use crate::application::task::intend_seeds;
 use crate::changes::acquisition;
 use crate::operator::Operator;
 use crate::plan::Planner;
-use crate::record::{CredentialKind, draw_credentials};
+use crate::record::{CredentialKind, InstanceRecord, draw_credentials};
 use crate::services::postgres::{self, DatabaseRequest};
 use crate::state::{Claim, Snapshot, object};
 use crate::storage::refused;
@@ -179,6 +179,7 @@ pub(crate) async fn share(
     Operator { document, accounts, .. }: &Operator<'_>,
     claim: &Claim,
     is_included: &dyn Fn(&Address) -> bool,
+    retires: bool,
     bound: NonZero<usize>,
 ) -> Result<Shared, DeploymentError> {
     let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
@@ -194,8 +195,9 @@ pub(crate) async fn share(
         Ok::<_, DeploymentError>(())
     });
     drawing.await?;
-    let state = claim.state();
-    let stored = state.services.stored(name)?;
+    let mut serving = claim.state().services.stored(name)?.instance.clone();
+    serving.shares.retain(|login, _| retires || logins.contains(login));
+    let stored = InstanceRecord { name, instance: &serving };
     let requests = instance.shares.iter().filter_map(|share| match &share.kind {
         ShareKind::Database { extensions, settings, limits, .. } => Some(DatabaseRequest { is_selected: is_included(&share.owner), ..DatabaseRequest::new(share, (extensions, settings), *limits) }),
         _ => None,

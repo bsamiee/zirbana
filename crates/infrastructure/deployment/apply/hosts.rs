@@ -32,7 +32,7 @@ use crate::application::image::is_built_for;
 use crate::application::{application, launching};
 use crate::changes::{self, within};
 use crate::containers::ContainerHost;
-use crate::hosted::{Shared, share};
+use crate::hosted::{Shared, release_pools, share, unclaimed};
 use crate::ingress::{ContainerScope, Gateway, retained_backends};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
@@ -300,21 +300,24 @@ impl<'run> Deploying<'run> {
             return Box::pin(self.contents(on.name(), name, false, settled)).await;
         }
         let change = self.inventory.managed.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
-        let Shared { endpoint, databases, failures } = Box::pin(share(change, instance, &self.operator, self.claim, &|owner| self.includes(owner), self.bound)).await?;
+        let Shared { endpoint, databases, failures } = Box::pin(share(change, instance, &self.operator, self.claim, &|owner| self.includes(owner), false, self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         databases.into_iter().for_each(|(owner, result)| settled(&owner, result));
         DeploymentError::all(failures)
     }
 
+        let state = self.claim.state();
+        let unclaimed = unclaimed(instance, &state);
     pub(super) async fn release_shares(&self, address: &Address) -> Result<(), DeploymentError> {
         let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
         match (&instance.placed.hosting, self.inventory.managed.get(instance.name())) {
             (Hosting::Machine { on, .. }, _) => self.contents(on.name(), instance.name(), true, |_, _| ()).await,
-            (Hosting::Provider(_), Some(change)) => {
-                let state = self.claim.state();
-                crate::hosted::release_pools(change, address, &crate::hosted::unclaimed(instance, &state), &self.operator.accounts, &state).await
+            (Hosting::Provider(_), Some(change)) if !unclaimed.is_empty() => {
+                let Shared { failures, .. } = Box::pin(share(change, instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
+                let released = release_pools(change, address, &unclaimed, &self.operator.accounts, &state).await;
+                crate::errors::both(DeploymentError::all(failures), released).map(drop)
             }
-            (Hosting::Provider(_), None) => Ok(()),
+            (Hosting::Provider(_), _) => Ok(()),
         }
     }
 
