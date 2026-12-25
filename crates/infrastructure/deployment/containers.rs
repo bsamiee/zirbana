@@ -125,7 +125,7 @@ pub(crate) fn spec<I>(
 
 pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifetime>, DockerError> {
     match lifetime {
-        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew.is_some()).map(Some),
+        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew).map(Some),
         Lifetime::Ephemeral | Lifetime::Stable => Ok(None),
     }
 }
@@ -161,7 +161,7 @@ pub(crate) async fn planned(
     let handed = serving.filter_map(|container| slot(project, container)).collect::<BTreeSet<_>>();
     let now = Timestamp::now();
     let specified = |container: &Container<_>| {
-        let mut row = declared(project, container, daemon.gateway, &images(&container.image)?, now, (&observed.containers, &deadlines))?;
+        let mut row = declared(project, container, daemon.gateway, &images(container.image.as_ref())?, now, (&observed.containers, &deadlines))?;
         let routed = ingress.filter(|routed| routed.containers.contains(&container.id));
         if routed.is_some() || handed.contains(&container.id) {
             row.retention = Retention::KeepRunning;

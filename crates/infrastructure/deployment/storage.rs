@@ -1,6 +1,5 @@
 use core::net::IpAddr;
 use core::num::NonZero;
-use std::borrow::Cow;
 
 use futures::future::OptionFuture;
 use serde::{Deserialize, Serialize};
@@ -10,7 +9,7 @@ use zirbana::machine::Machine;
 use zirbana::machine::assets::{AddressFamily, Asset, DiskPlacement, DiskSlot, DiskSnapshot, SnapshotSource};
 use zirbana::quantities::Size;
 use zirbana::reference::{self, Id, Kind, Origin, Segment};
-use zirbana_accounts::{Lookup, Observation, Recorded, Supplier, is_same};
+use zirbana_accounts::{Lookup, Observation, Recorded, is_same};
 use zirbana_compute::addresses::{self, Address};
 use zirbana_compute::disks::{self, Disk, Placement, Snapshot};
 use zirbana_compute::images::Image;
@@ -18,7 +17,7 @@ use zirbana_compute::machines::{self, PowerState};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::supplier::Native;
 
-use crate::accounts::providers::Account;
+use crate::accounts::providers::{Account, Stocked};
 use crate::accounts::{Accounts, AssetDetails};
 use crate::changes::{joined, stated};
 use crate::inventory::each;
@@ -29,24 +28,13 @@ use crate::{DeploymentError, state};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 macro_rules! supplied {
-    ($work:expr, $supplier:ident => $use:expr) => {
+    ($work:expr, $supplier:ident => $use:expr) => { supplied!($work, $supplier => $use; Disk, Snapshot, Address, Image) };
+    ($work:expr, $supplier:ident => $use:expr; $($kind:ident),+) => {
         match $work.asset {
-            Asset::Disk(_) => {
-                let $supplier = $work.provider.storage::<Disk>()?;
+            $(Asset::$kind(_) => {
+                let $supplier = $work.provider.storage::<$kind>()?;
                 $use
-            }
-            Asset::Snapshot(_) => {
-                let $supplier = $work.provider.storage::<Snapshot>()?;
-                $use
-            }
-            Asset::Address(_) => {
-                let $supplier = $work.provider.addresses()?;
-                $use
-            }
-            Asset::Image(_) => {
-                let $supplier = $work.provider.storage::<Image>()?;
-                $use
-            }
+            })+
         }
     };
 }
@@ -111,9 +99,10 @@ impl<'definition> AssetWork<'definition> {
     pub(crate) async fn look(&self) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
         let lookup = self.held.as_ref().map(|held| held.identity.id.as_str()).or(self.asset.origin().id());
         let Some(id) = lookup else { return Ok(None) };
-        let found = supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| found.map(AssetDetails::from)));
-        let is_recorded = found.as_ref().zip(self.held.as_ref()).is_none_or(|(found, held)| found.is(self.provider.machines().provider(), &held.identity));
-        is_recorded.ok_or_else(|| self.refuse("has a different native identity from the recorded one"))?;
+        let found = supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| {
+            let is_recorded = self.held.as_ref().is_none_or(|held| found.is(supplier.provider(), &held.identity) && supplier.owns(&found, held.owner));
+            is_recorded.then(|| found.map(AssetDetails::from)).ok_or_else(|| self.refuse("has another native identity or owner than the recorded one"))
+        }).transpose()?);
         match (found, self.asset.origin()) {
             (Some(found), Origin::Existing(_)) => self.usable(found).map(Some),
             (found, _) => Ok(found),
@@ -144,14 +133,7 @@ impl<'definition> AssetWork<'definition> {
             }
     }
 
-    pub(crate) fn stands(&self, found: &Observation<AssetDetails>) -> bool {
-        let is_owned = || supplied!(self, supplier => Ok::<_, DeploymentError>(!supplier.marks()));
-        let is_held = self.held.as_ref().is_some_and(|held| held.owner.is_some_and(|owner| found.is_owned_by(owner)) || found.owner.is_none() && is_owned().unwrap_or(false));
-        let is_read = matches!(self.asset.origin(), Origin::Existing(_)) && self.held.is_some();
-        (is_held || is_read) && self.is_grown(found)
-    }
-
-    pub(crate) fn is_placed(&self, found: &Observation<AssetDetails>) -> bool {
+    fn is_placed(&self, found: &Observation<AssetDetails>) -> bool {
         let is_recorded = self.previous.as_ref().map(|previous| &previous.machine) == self.asset.attachment();
         is_recorded && self.holder.as_ref().is_some_and(|holder| self.is_attached(found, &holder.identity.id))
     }
@@ -162,38 +144,29 @@ impl<'definition> AssetWork<'definition> {
         let source = || self.source.as_ref().ok_or_else(|| self.refuse("its source is not ready"));
         let ordered = step.request.work.get("size").map(serde_path_to_error::deserialize::<_, Size>).transpose()?;
         let (held, found) = match self.asset {
-            Asset::Disk(disk) => {
-                let disks = self.provider.storage::<Disk>()?;
-                let create = async |ordering: &mut Step<'_, _, _>| {
+            Asset::Disk(disk) =>
+                self.obtained::<Disk>(step, async |ordering| {
                     let bytes = ordered.ok_or_else(|| self.refuse("a new disk needs a size"))?.0;
                     let snapshot = disk.snapshot.as_ref().map(|_| source()).transpose()?.map(|held| &held.identity);
-                    Ok(ordering.create(disks, disks::Request { bytes, kind: None, snapshot }).await?)
-                };
-                self.obtained(disks, step, create).await?
-            }
-            Asset::Snapshot(_) => {
-                let snapshots = self.provider.storage::<Snapshot>()?;
-                let create = async |ordering: &mut Step<'_, _, _>| Ok(ordering.create(snapshots, &self.provider.storage::<Disk>()?.require(source()?).await?).await?);
-                self.obtained(snapshots, step, create).await?
-            }
-            Asset::Address(address) => {
-                let addresses = self.provider.addresses()?;
-                let create = async |ordering: &mut Step<'_, _, _>| {
+                    Ok(ordering.create(self.provider.storage()?, disks::Request { bytes, kind: None, snapshot }).await?)
+                })
+                .await?,
+            Asset::Snapshot(_) =>
+                self.obtained::<Snapshot>(step, async |ordering| Ok(ordering.create(self.provider.storage()?, &self.provider.storage::<Disk>()?.require(source()?).await?).await?)).await?,
+            Asset::Address(address) =>
+                self.obtained::<Address>(step, async |ordering| {
                     let family = if address.family == AddressFamily::Ipv4 { addresses::AddressFamily::Ipv4 } else { addresses::AddressFamily::Ipv6 };
                     let machine = OptionFuture::from(self.holder.as_ref().map(|holder| self.machine(self.target_machine(), holder))).await.transpose()?;
-                    Ok(ordering.create(addresses, addresses::Request { family, machine: machine.as_ref() }).await?)
-                };
-                self.obtained(addresses, step, create).await?
-            }
-            Asset::Image(_) => {
-                let images = self.provider.storage::<Image>()?;
-                let create = async |ordering: &mut Step<'_, _, _>| {
+                    Ok(ordering.create(self.provider.storage()?, addresses::Request { family, machine: machine.as_ref() }).await?)
+                })
+                .await?,
+            Asset::Image(_) =>
+                self.obtained::<Image>(step, async |ordering| {
                     let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the image source does not have a recorded machine allocation"))?;
                     let machine = self.stopped(self.scope, holder, "capture requires the recorded source machine to be stopped").await?;
-                    Ok(ordering.create(images, &machine).await?)
-                };
-                self.obtained(images, step, create).await?
-            }
+                    Ok(ordering.create(self.provider.storage()?, &machine).await?)
+                })
+                .await?,
         };
         let origin = self.asset.origin();
         let is_ordered = self.held.is_none() && origin.id().is_none();
@@ -206,16 +179,15 @@ impl<'definition> AssetWork<'definition> {
         Ok(state::object(&held, origin)?.with(OBSERVED, &found.observed)?)
     }
 
-    async fn obtained<T: Native>(
+    async fn obtained<T: Native + Stocked>(
         &self,
-        supplier: &dyn Supplier<T>,
         step: &mut Step<'_, reference::Address, DeploymentError>,
         create: impl AsyncFnOnce(&mut Step<'_, reference::Address, DeploymentError>) -> Result<Observation<T>, DeploymentError>,
     ) -> Result<(Recorded, Observation<AssetDetails>), DeploymentError>
     where
         AssetDetails: From<T>,
     {
-        let (held, found) = obtain(supplier, &self.asset.address(), self.asset.origin(), self.held.clone(), step, create).await?;
+        let (held, found) = obtain(self.provider.storage::<T>()?, &self.asset.address(), self.asset.origin(), self.held.clone(), step, create).await?;
         Ok((held, found.map(AssetDetails::from)))
     }
 
@@ -225,25 +197,21 @@ impl<'definition> AssetWork<'definition> {
         let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the attachment target has no verified provider allocation"))?;
         let machine = self.machine(location, holder).await?;
         let slot = interface(self.asset);
-        let attached = Attached { machine: location.id.clone(), object: holder.clone(), interface: slot.as_deref().map(str::to_owned) };
-        if held.owner.is_none() {
-            self.look().await?.ok_or_else(|| self.refuse("was not found at its declared native identity"))?;
-            return Ok(Outputs::default().with(ATTACHMENT, &attached)?);
-        }
+        let attached = Attached { machine: location.id.clone(), object: holder.clone(), interface: slot.clone() };
         let place = Placement { machine: &machine, interface: slot.as_deref() };
         let previous = self.previous.as_ref().filter(|previous| !self.is_same(&previous.object.identity.id, &holder.identity.id));
         match (self.asset, previous) {
+            _ if held.owner.is_none() => drop(self.look().await?.ok_or_else(|| self.refuse("was not found at its declared native identity"))?),
             (Asset::Address(_), Some(previous)) if Address::moves_directly(self.provider.machines().provider()) =>
                 drop(step.change(self.provider.addresses()?, held, addresses::Change::Move { from: &previous.object.identity.id, to: place }, None).await?),
             (Asset::Address(_), previous) => {
                 self.leave(step, previous).await?;
                 drop(step.change(self.provider.addresses()?, held, addresses::Change::Assign(place), None).await?);
             }
-            (Asset::Disk(_), previous) => {
+            (_, previous) => {
                 self.leave(step, previous).await?;
                 drop(step.change(self.provider.storage::<Disk>()?, held, disks::Change::Attach(place), None).await?);
             }
-            (Asset::Image(_) | Asset::Snapshot(_), _) => return Err(self.refuse("this asset cannot attach to a machine")),
         }
         Ok(Outputs::default().with(ATTACHMENT, &attached)?)
     }
@@ -273,10 +241,11 @@ impl<'definition> AssetWork<'definition> {
     }
 
     pub(crate) async fn remove(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let is_borrowed = self.asset.origin().id().is_some() && supplied!(self, supplier => !supplier.marks());
-        (!is_borrowed).ok_or_else(|| self.refuse("the provider records no owner on it, so it stays with the account it was borrowed from"))?;
-        let held = self.object()?;
-        supplied!(self, supplier => step.remove(supplier, held).await?);
+        let (held, is_adopted) = (self.object()?, self.asset.origin().id().is_some());
+        supplied!(self, supplier => {
+            (!is_adopted || supplier.marks()).ok_or_else(|| self.refuse("the provider records no owner on it, so it stays with the account it was borrowed from"))?;
+            step.remove(supplier, held).await?;
+        });
         Ok(Outputs::default())
     }
 
@@ -287,9 +256,7 @@ impl<'definition> AssetWork<'definition> {
     fn target_machine(&self) -> &'definition Machine { self.asset.attachment().and_then(|wanted| self.environment.machines.iter().find(|machine| machine.id == *wanted)).unwrap_or(self.scope) }
 
     async fn machine(&self, machine: &Machine, holder: &Recorded) -> Result<Observation<machines::Machine>, DeploymentError> {
-        let observed = located(&self.accounts, &machine.capacity, &holder.identity.id, Some(holder)).await?;
-        let marked = self.provider.machines();
-        holder.owner.is_none_or(|owner| marked.owns(&observed, Some(owner))).then_some(observed).ok_or_else(|| self.refuse("the machine belongs to another owner than its record states"))
+        located(&self.accounts, &machine.capacity, &holder.identity.id, Some(holder)).await
     }
 
     async fn stopped(&self, machine: &Machine, holder: &Recorded, reason: &str) -> Result<Observation<machines::Machine>, DeploymentError> {
@@ -333,7 +300,7 @@ pub(crate) async fn observe(
         let read = async {
             let work = AssetWork::open(&address, environment, accounts, state.into()).await?;
             let found = work.look().await?;
-            let stands = found.as_ref().filter(|found| work.stands(found)).map(|_| address.clone());
+            let stands = found.as_ref().filter(|found| work.held.is_some() && work.is_grown(found)).map(|_| address.clone());
             let placed = found.as_ref().filter(|found| work.is_placed(found)).map(|_| address.child(Segment::Attachment));
             Ok((found, stands.into_iter().chain(placed).collect()))
         };
@@ -342,13 +309,13 @@ pub(crate) async fn observe(
     .await
 }
 
-fn interface(asset: Asset<'_>) -> Option<Cow<'_, str>> {
+fn interface(asset: Asset<'_>) -> Option<String> {
     match asset {
         Asset::Disk(disk) => disk.slot.as_ref().map(|slot| match slot {
-            DiskSlot::Device(name) => Cow::Borrowed(name.as_str()),
-            DiskSlot::Lun(index) => Cow::Owned(index.to_string()),
+            DiskSlot::Device(name) => name.to_string(),
+            DiskSlot::Lun(index) => index.to_string(),
         }),
-        Asset::Address(address) => address.interface.as_deref().map(Cow::Borrowed),
+        Asset::Address(address) => address.interface.as_ref().map(ToString::to_string),
         Asset::Snapshot(_) | Asset::Image(_) => None,
     }
 }

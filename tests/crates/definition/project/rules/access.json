@@ -1,6 +1,7 @@
 {
     "schema": "<version>",
     "backend": "studio",
+    "state": { "related": { "cloudflare.r2": { "bucket": "studio", "credential": "STATE" } } },
     "apps": [{ "id": "app:site", "source": { "files": { "folder": "public" } } }],
     "environments": [
         {
@@ -13,8 +14,7 @@
                 { "id": "machine:ops", "existing": "3", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": { "refused": 443 } } },
                 { "id": "machine:inner", "existing": "4", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80, "private": true } },
                 { "id": "machine:other", "existing": "5", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 443 } },
-                { "id": "machine:open", "existing": "6", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } } },
-                { "id": "machine:shared", "existing": "10", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80 } }
+                { "id": "machine:open", "existing": "6", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } } }
             ],
             "networks": [
                 {
@@ -23,13 +23,6 @@
                     "blocks": ["10.20.0.0/16"],
                     "operators": ["0.0.0.0/1", "::/0", { "refused": "192.0.2.7/24" }],
                     "subnets": [{ "cidr": "10.20.0.0/24", "machines": ["machine:web", "machine:inner"] }, { "cidr": "10.20.1.0/24", "machines": ["machine:admin", "machine:ops"] }]
-                },
-                {
-                    "id": "network:everyone",
-                    "provider": { "digitalocean.vpc": { "region": "sfo3" } },
-                    "blocks": ["10.70.0.0/16"],
-                    "operators": ["0.0.0.0/1", "128.0.0.0/1", "::/0"],
-                    "subnets": [{ "cidr": "10.70.0.0/24", "machines": ["machine:web", "machine:shared"] }]
                 },
                 {
                     "id": "network:separate",
@@ -51,7 +44,25 @@
             ]
         },
         {
+            "id": "environment:everyone",
+            "ingress": { "machine": "machine:edge" },
+            "machines": [
+                { "id": "machine:edge", "existing": "10", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } } },
+                { "id": "machine:shared", "existing": "11", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80 } }
+            ],
+            "networks": [
+                {
+                    "id": "network:main",
+                    "provider": { "digitalocean.vpc": { "region": "sfo3" } },
+                    "blocks": ["10.70.0.0/16"],
+                    "operators": ["0.0.0.0/1", "128.0.0.0/1", "::/0"],
+                    "subnets": [{ "cidr": "10.70.0.0/24", "machines": ["machine:edge", "machine:shared"] }]
+                }
+            ]
+        },
+        {
             "id": "environment:preview",
+            "backup": { "store": { "refused": { "cloudflare.r2": { "bucket": "studio", "credential": "ARCHIVE" } } } },
             "zone": { "cloudflare.zone": { "id": "zone:example.net" } },
             "ingress": { "machine": "machine:preview" },
             "machines": [{ "id": "machine:preview", "existing": "7", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80 } }],
@@ -68,6 +79,7 @@
         },
         {
             "id": "environment:plain",
+            "backup": { "store": { "refused": { "s3Compatible": { "bucket": "studio", "endpoint": "https://0a1b.r2.cloudflarestorage.com", "region": "auto" } } } },
             "zone": { "externalZone": { "id": "zone:example.com" } },
             "ingress": { "machine": "machine:plain" },
             "machines": [

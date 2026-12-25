@@ -4,9 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::{Either, Itertools};
 use microlp::SolveOptions;
 use oci_spec::image::Arch;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use tokio::time::Instant;
+use zirbana::app::process::Cpus;
 use zirbana::errors::grouped;
+use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
@@ -16,7 +19,7 @@ use zirbana_compute::offers::{self, Availability, LocationKind, Storage};
 use zirbana_docker::containers::{is_running, labels};
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_placement::PlanError;
-use zirbana_placement::placement::{Candidates, Placement};
+use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::scheduling::{Allocation, Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::Role;
 use zirbana_placement::services::{BucketPolicy, ShareKind};
@@ -25,7 +28,7 @@ use super::{Demand, Inventory, Machine, Provision, Reached, ssh, unread};
 use crate::DeploymentError;
 use crate::accounts::compute::provider;
 use crate::application::launching;
-use crate::ingress::{Gateway, Reach, dns};
+use crate::ingress::{Exposure, Gateway, dns};
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Planner, works};
 use crate::state::Snapshot;
@@ -96,7 +99,7 @@ fn compute(reached: &BTreeMap<Name, Reached>) -> BTreeMap<Address, Compute> {
         let devices = limits.device_requests.iter().flatten().flat_map(|request| request.device_ids.iter().flatten()).count();
         let positive = |value: Option<i64>| value.and_then(|value| NonZero::new(u64::try_from(value).ok()?));
         let compute = Compute {
-            cpus: positive(limits.nano_cpus).and_then(|nanos| NonZero::new(u16::try_from(nanos.get().div_ceil(1_000_000_000)).ok()?)),
+            cpus: positive(limits.nano_cpus).and_then(|nanos| Cpus::from_thousandths(u32::try_from(nanos.get().div_ceil(1_000_000)).ok()?)),
             memory: positive(limits.memory).map(Size),
             gpus: u16::try_from(devices).ok().and_then(NonZero::new),
             ..
@@ -120,7 +123,7 @@ impl Machine {
                 Limits {
                     available: match (self.provision, server) {
                         (Some(Provision::Allocate | Provision::Resize), _) => is_sold,
-                        (None, None) => is_sold && offer.is_some() && !declared.uses_ssh(),
+                        (None, None) => is_sold && offer.is_some() && declared.reach() == Reach::Priced,
                         _ => true,
                     },
                     cpus: known().find_map(|held| held.vcpus),
@@ -168,7 +171,7 @@ impl Inventory {
     pub(crate) async fn assign(
         &mut self,
         planner: &Planner<'_>,
-        requested: &Placement<Candidates, Candidates>,
+        requested: &Intent,
         state: Option<&Snapshot>,
         reached: &BTreeMap<Name, Reached>,
         deadline: Option<Instant>,
@@ -197,7 +200,6 @@ impl Inventory {
             running: grouped(observed.running.into_iter().chain(standing)),
             compute: compute(reached),
             addresses: private.filter(|(_, held)| !held.is_empty()).chain(observed.addresses).collect(),
-            pending_network: starting.clone(),
             overlay_addresses: observed.overlay_addresses,
             allocating: starting,
             quotas,
@@ -231,24 +233,24 @@ impl Inventory {
         let ip = |address: Address| self.assets.iter().find(|(held, _)| *held == address)?.1.as_ref()?.observed.ip();
         let seen = self.machines.get(entrance.name()).zip(reached.get(entrance.name())).and_then(|(machine, reached)| {
             let reserved = reserved(named, entrance).map(ip).collect();
-            Reach::of((named, placement), entrance, (machine.host.as_ref()?, &self.peers), (machine.server.as_ref(), reached.connection.host()), reserved).map(|reach| (reach, &reached.engine))
+            Exposure::of((named, placement), entrance, (machine.host.as_ref()?, &self.peers), (machine.server.as_ref(), reached.connection.host()), reserved).map(|exposure| (exposure, &reached.engine))
         });
-        let Some((reach, engine)) = seen else { return self.notes.push(format!("who reaches the routes shows once {entrance} runs and has its addresses")) };
-        self.failures.extend(reach.refusals(placement).map(|(subject, error)| error.at(subject)));
+        let Some((exposure, engine)) = seen else { return self.notes.push(format!("who reaches the routes shows once {entrance} runs and has its addresses")) };
+        self.failures.extend(exposure.refusals(placement).map(|(subject, error)| error.at(subject)));
         let entered = Address::from(entrance).child(Segment::Ingress);
         if let Some((docker, _, observed)) = engine {
-            let planned = Gateway::new(docker, &operator.project, entrance).planned(&launching(observed.clone(), BTreeSet::new()), &reach, named.public_ingress(&placement.routes));
+            let planned = Gateway::new(docker, &operator.project, entrance).planned(&launching(observed.clone(), BTreeSet::new()), &exposure, named.public_ingress(&placement.routes));
             let planned = self.settle(entered.clone(), planned);
             self.live.extend(planned.map(|planned| (entered, planned)));
         }
         let ttl = named.ingress.as_ref().and_then(|ingress| ingress.ttl);
         let public = placement.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| (&route.address.fqdn, route.route.edge.is_none())).unique();
         for ((host, is_direct), recorded) in public.filter_map(|public| Some((public, state?))) {
-            let (address, origins) = (Address::from(Segment::Route(host.clone())), is_direct.then_some(&reach.public));
+            let (address, origins) = (Address::from(Segment::Route(host.clone())), is_direct.then_some(&exposure.public));
             let drifted = self.settle(address.clone(), dns::drifted(recorded, host, origins, ttl));
             self.live.extend(drifted.flatten().map(|drifted| (address, drifted)));
         }
-        self.reach = Some(reach);
+        self.exposure = Some(exposure);
     }
 
     fn quotas(&self) -> (Vec<Quota>, Vec<String>) {
@@ -289,7 +291,7 @@ fn demand(Allocation { workload, copies, compute, .. }: &Allocation<'_>) -> Dema
         containers: counted(kind == Kind::Container),
         services: counted(kind == Kind::Instance),
         daemons: counted(kind == Kind::Daemon),
-        cpus: cpus.map_or(0, |count| u128::from(count.get()) * copies),
+        cpus: cpus.map_or(Decimal::ZERO, |count| zirbana_placement::errors::cpus(u128::from(count.thousandths().get()) * copies)),
         memory_bytes: memory.map_or(0, |Size(bytes)| u128::from(bytes.get()) * copies),
         gpus: gpus.map_or(0, |count| u128::from(count.get()) * copies),
         unspecified_cpu: counted(cpus.is_none()),

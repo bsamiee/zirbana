@@ -40,11 +40,11 @@ pub(crate) mod dns;
 pub(crate) mod edge;
 mod gateway;
 mod publication;
-mod reach;
+mod exposure;
 
 pub(crate) use gateway::{Gateway, ProxyContainer, account, close};
 pub(crate) use publication::{Publication, Published, ROUTES, detach, file, live_backends, occupied, publications, retained_backends};
-pub use reach::Reach;
+pub use exposure::Exposure;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -102,7 +102,7 @@ struct Destination<'deployment> {
 pub(crate) struct Opened<'deployment> {
     container: String,
     loaded: LoadedConfiguration,
-    reach: Reach,
+    exposure: Exposure,
     destinations: BTreeMap<&'deployment Domain, Destination<'deployment>>,
     is_certified: bool,
 }
@@ -132,9 +132,9 @@ pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&Addressed>
 
 fn destinations<'deployment>(environment: &'deployment Environment, placement: &'deployment Placement) -> BTreeMap<&'deployment Domain, Result<Destination<'deployment>, DeploymentError>> {
     let public = placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public);
-    let named = public.map(|Addressed { address, route }| (&address.fqdn, [environment.route_zone(route).map(|zone| Destination { zone, edge: route.edge.as_ref() })]));
+    let named = public.map(|Addressed { address, route }| (&address.fqdn, [Destination { zone: &address.zone, edge: route.edge.as_ref() }]));
     let hosts = grouped::<_, _, Vec<_>>(named).into_iter().map(|(host, stated)| {
-        let agreed = stated.into_iter().all_equal_value().ok().flatten();
+        let agreed = stated.into_iter().all_equal_value().ok();
         (host, agreed.ok_or_else(|| refused(environment.id.name(), format!("the routes of {host} name different DNS zones or edges, and one name leads to one place"))))
     });
     hosts.collect()
@@ -171,12 +171,12 @@ pub(crate) fn owner(placement: &Placement, state: &Snapshot) -> Result<Option<Id
 // --- [ENTRANCE]
 
 impl<'deployment> Ingress<'deployment> {
-    pub(crate) async fn open(&self, reach: Reach, account: Option<&[u8]>) -> Result<(), DeploymentError> {
+    pub(crate) async fn open(&self, exposure: Exposure, account: Option<&[u8]>) -> Result<(), DeploymentError> {
         let opening = self.proxy.get_or_try_init(async || {
             let agreed = destinations(self.environment, self.placement).into_iter().filter_map(|(host, agreed)| Some((host, agreed.ok()?))).collect::<BTreeMap<_, _>>();
             let public = self.environment.public_ingress(&self.placement.routes);
-            let (container, loaded) = self.gateway.listening(self.observed, &reach, public, account).await?;
-            Ok::<_, DeploymentError>(Opened { container, loaded, reach, destinations: agreed, is_certified: public.is_some_and(|public| public.certificates.is_some()) })
+            let (container, loaded) = self.gateway.listening(self.observed, &exposure, public, account).await?;
+            Ok::<_, DeploymentError>(Opened { container, loaded, exposure, destinations: agreed, is_certified: public.is_some_and(|public| public.certificates.is_some()) })
         });
         opening.await.map(drop)
     }
@@ -201,8 +201,8 @@ impl<'deployment> Ingress<'deployment> {
         Published { standing, open }: Published,
         record: impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>,
     ) -> Result<Publication, DeploymentError> {
-        let (Opened { container, loaded, reach, is_certified, .. }, owner) = (self.opened()?, self.gateway.owner);
-        routes.iter().find_map(|route| reach.refusal(route)).map_or(Ok(()), Err)?;
+        let (Opened { container, loaded, exposure, is_certified, .. }, owner) = (self.opened()?, self.gateway.owner);
+        routes.iter().find_map(|route| exposure.refusal(route)).map_or(Ok(()), Err)?;
         let targets = routes.iter().filter_map(|route| target(route)).collect::<BTreeSet<_>>();
         let reading = stream::iter(targets).map(async |address| Ok::<_, DeploymentError>((address, self.upstream(address, &engines, backends).await?)));
         let upstreams = reading.buffer_unordered(self.bound.get()).try_collect::<BTreeMap<_, _>>().await?;
@@ -251,7 +251,7 @@ impl<'deployment> Ingress<'deployment> {
 
     pub(crate) async fn announce(&self, host: &Domain, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let Gateway { project, owner, .. } = self.gateway;
-        let Opened { container, reach, destinations, is_certified, .. } = self.opened()?;
+        let Opened { container, exposure, destinations, is_certified, .. } = self.opened()?;
         let &Destination { zone, edge } = destinations.get(host).ok_or_else(|| refused(owner.name(), format!("no public route leads {host} here")))?;
         let bound = accounts.zone_client(zone).await?;
         let names = dns::Names { accounts, host, declared: zone, zone: &bound, gateway: owner, owner: ownership::owner(project) };
@@ -261,7 +261,7 @@ impl<'deployment> Ingress<'deployment> {
             return Ok(names.publish(vec![entrance.record(host)?], step, state).await?.0.outputs()?);
         }
         let ttl = self.environment.ingress.as_ref().and_then(|entry| entry.ttl);
-        let (published, replaced) = names.publish(dns::addresses(host, &reach.public, ttl)?, step, state).await?;
+        let (published, replaced) = names.publish(dns::addresses(host, &exposure.public, ttl)?, step, state).await?;
         if *is_certified {
             let certified = serving(self.gateway.docker, container).certify(RESOLVER, &BTreeSet::from([host.to_string()]), step.remaining()? / 2).await;
             if let Err(error) = certified {

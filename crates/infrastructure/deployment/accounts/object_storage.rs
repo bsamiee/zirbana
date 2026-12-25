@@ -40,7 +40,7 @@ impl Opened {
     }
 
     fn objects<S: ObjectStore>(provider: Provider, build: impl Fn(ClientOptions, RetryConfig) -> object_store::Result<S>) -> Result<Self, StateFailure> {
-        let transfers = ClientOptions::new().with_timeout_disabled().with_read_timeout(Duration::from_mins(2));
+        let transfers = ClientOptions::new().with_timeout_disabled();
         let resumed = RetryConfig { retry_timeout: Duration::MAX, backoff: BackoffConfig { init_backoff: Duration::from_secs(1), ..BackoffConfig::default() }, ..RetryConfig::default() };
         let (state, archives) = (build(ClientOptions::new(), RetryConfig::default())?, build(transfers, resumed)?);
         Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(Objects { store: Arc::new(archives), provider })) })
@@ -103,7 +103,7 @@ impl Accounts {
     pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<Box<dyn Supplier<Bucket>>>, DeploymentError> {
         let accounts = self.scope(offering.credential_scope());
         Ok(match offering {
-            HostedService::AwsObjectStorage(spec) => Some(Box::new(ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?, Location { region: Some(spec.region.clone()), zone: None }))),
+            HostedService::AwsObjectStorage(spec) => Some(Box::new(ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?, Location { region: Some(spec.region.to_string()), zone: None }))),
             HostedService::DigitaloceanSpaces(spec) => {
                 let [id, secret] = accounts.keys(SPACES, offering)?;
                 Some(Box::new(ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None })))
@@ -122,7 +122,7 @@ impl Accounts {
         let opened = match store {
             Store::Aws(spec) => {
                 let region = match &spec.region {
-                    Some(region) => region.clone(),
+                    Some(region) => region.to_string(),
                     None => accounts.region_of(name, store).await?,
                 };
                 let config = accounts.aws(&region, store).await?;
@@ -160,7 +160,7 @@ impl Accounts {
                 let client = accounts.azure(store)?;
                 let endpoint = client.blob_endpoint(&spec.account);
                 let credentials = accounts.issuing(Issued(client), credentials::AZURE, store).await?;
-                let container = MicrosoftAzureBuilder::new().with_account(&spec.account).with_container_name(name).with_endpoint(endpoint).with_credentials(credentials);
+                let container = MicrosoftAzureBuilder::new().with_account(spec.account.as_ref()).with_container_name(name).with_endpoint(endpoint).with_credentials(credentials);
                 Opened::objects(Provider::Azure, |limits, retries| container.clone().with_client_options(limits).with_retry(retries).build())?
             }
             Store::Postgres(spec) => {

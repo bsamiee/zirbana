@@ -14,7 +14,7 @@ pub struct Bucket {
     pub public: bool = false,
     #[schemars(description = "Expire objects after this many whole days. Omit to keep objects until deleted.")]
     pub expire: Option<Days> = None,
-    #[schemars(description = "Prevent app credentials from deleting or replacing stored objects. Defaults to `false`.")]
+    #[schemars(description = "Keep app credentials from deleting or replacing stored objects. Each stays held until `expire`, for 36,500 days at most, even after `lock` is turned off. Defaults to `false`.")]
     pub lock: bool = false,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },

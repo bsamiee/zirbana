@@ -2,14 +2,34 @@ use core::error::Error;
 use std::collections::BTreeSet;
 use std::process::Output;
 
+use bollard::models::ExecConfig;
+use futures::future::join_all;
 use rstest::rstest;
 use serde_json::{Value, json};
+use zirbana_placement::catalog::ServiceEngine;
 
 use crate::support::machine::{Machine, answering, app, with};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn placed(name: &str, on: &str) -> Value { json!({ "place": [{ "workload": format!("app:{name}/process:serve"), "on": on, "replicas": 2 }] }) }
+fn placed(name: &str, on: &str) -> Value { json!({ "place": [copies(name, on, 2)] }) }
+
+fn copies(name: &str, on: &str, replicas: usize) -> Value { json!({ "workload": format!("app:{name}/process:serve"), "on": on, "replicas": replicas }) }
+
+fn keeping(name: &str, stated: &Value) -> Value {
+    let write = "test -s /data/mark || hostname > /data/mark; exec sleep infinity";
+    let serve = json!({ "entry": ["sh", "-c", write], "keep": { "ready": { "exec": ["test", "-s", "/data/mark"] }, "stop": { "within": "1s" } } });
+    let image = json!({ "source": { "image": { "reference": ServiceEngine::Seaweedfs.image().to_string() } } });
+    with(with(app(name, &json!({}), &json!({ "serve": serve })), &image), stated)
+}
+
+async fn marks(machine: &Machine, name: &str, replicas: usize) -> Result<Vec<String>, Box<dyn Error>> {
+    let reading = (1..=replicas).map(async |replica| {
+        let (unit, command) = (machine.project.container_name(format_args!("app.{name}.serve.{replica}")), ["cat", "/data/mark"].map(str::to_owned));
+        Ok(String::from_utf8(machine.docker.output(&unit, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?)?)
+    });
+    join_all(reading).await.into_iter().collect()
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -56,5 +76,30 @@ async fn a_rename_keeps_the_data_the_containers_the_route_and_the_history_of_an_
     let (reason, word) = (String::from_utf8_lossy(&stderr), request.map_or("first", |_| "second"));
     assert_eq!((status.success(), reason.contains("app:shop/database:db was renamed or removed after that release")), (request.is_none(), request.is_some()), "{reason}");
     assert_eq!((machine.served("example.org").await?.as_str(), (services().await?, stored().await?)), (word, held), "a release from before the rename returns with its database, or not at all");
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_an_app_keeps_in_a_volume_follows_its_rename_and_holds_it_to_its_machine() -> Result<(), Box<dyn Error>> {
+    let (machine, web) = (Machine::start("volume").await?, keeping("web", &json!({})));
+    machine.define(&json!([web]), &placed("web", "machine:web"))?;
+    machine.converge().await?;
+    let kept = marks(&machine, "web", 2).await?;
+
+    machine.define(&json!([keeping("shop", &json!({ "aliases": ["app:web"] }))]), &json!({ "place": [copies("shop", "machine:web", 1)] }))?;
+    machine.converge().await?;
+    assert_eq!(marks(&machine, "shop", 1).await?.first(), kept.first(), "the renamed app finds what it wrote");
+
+    let both = json!([keeping("shop", &json!({})), web]);
+    let place = |on: &str| json!({ "place": [copies("shop", on, 2), copies("web", on, 2)] });
+    machine.define(&both, &place("machine:web"))?;
+    machine.converge().await?;
+    assert_eq!(marks(&machine, "shop", 2).await?, kept, "a copy that comes back finds what it wrote under the former name");
+    assert!(marks(&machine, "web", 2).await?.iter().all(|mark| !kept.contains(mark)), "another app under the former name has volumes of its own");
+
+    machine.define(&both, &with(place("machine:edge"), &json!({ "machines": [machine.named("machine:edge")] })))?;
+    let Output { status, stdout, stderr } = machine.engine(&["plan", "production"]).output().await?;
+    let printed = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+    assert!(!status.success() && printed.lines().any(|line| line.contains("app:shop") && line.contains("volume")), "a move leaves the volume behind: {printed}");
     Ok(())
 }

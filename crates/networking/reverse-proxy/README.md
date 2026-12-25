@@ -154,8 +154,6 @@ Each file changes as a whole. Give hostnames that you release separately their o
 - Longer paths win, and `/api` matches `/api` and `/api/users` but not `/apis`. Backends receive the path unchanged
 - `*.example.com` covers one label, and routes that name the host in full win over it
 - Backends are IP addresses with a port and speak plain HTTP
-- Request bodies have no time limit
-- Routes that repeat host, path and entry point in one file are refused
 
 `Proxy::install` writes any other file of routers, services and middlewares from `traefik::configuration`. Servers that you state there by name are not drained, as connections show addresses alone.
 
@@ -189,12 +187,9 @@ Mount the folder of `directory` at `routes`, here `/srv/traefik` at `/routes`, a
 
 ## [06]-[CERTIFICATES]
 
-HTTPS routes order no certificate. Without one, Traefik serves a self-signed certificate of its own. Point DNS at the proxy, open port 80 to the internet and call `Proxy::certify` with the name of the resolver, the hostnames and a time limit. It returns at once if valid certificates cover all of them.
-
-Otherwise it orders them and repeats a failed order after 20 seconds at least and 12 minutes at most, to stay within the limits of the certificate authority. When the time ends, `RouteError::Uncertified` holds what the authority said. 15 minutes leave time for four orders. Traefik renews the certificates itself.
+HTTPS routes order no certificate. Without one, Traefik serves a self-signed certificate of its own. Point DNS at the proxy, open port 80 to the internet and call `Proxy::certify` with the name of the resolver, the hostnames and a time limit. It orders what no valid certificate covers, and repeats a failed order after 20 seconds at least and 12 minutes at most, to stay within the limits of the certificate authority. When the time ends, `RouteError::Uncertified` holds what the authority said. 15 minutes leave time for four orders. Traefik renews the certificates itself.
 
 - `Resolver` redirects every request on its `http` entry point to HTTPS. Give plain HTTP routes another entry point
 - Orders are proven over HTTP, which gives no wildcard certificates
 - `Proxy::certificates` looks once and returns `None` if one hostname is not covered
 - It judges the certificate Traefik serves for the hostname. An expired one of the exact name hides a valid wildcard
-- It does not recognize a default certificate you set in Traefik. In that case look at the TLS handshake

@@ -1,0 +1,62 @@
+use core::error::Error;
+use core::pin::pin;
+use std::io;
+use std::process::Output;
+use std::sync::Arc;
+
+use hyper::{Method, Uri};
+use rstest::rstest;
+use serde_json::json;
+use zirbana_faults::{Fault, Line};
+
+use crate::support::machine::{Machine, app};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn release(machine: &Machine, word: &str) -> io::Result<()> {
+    let serving = format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www");
+    let serve = json!({ "entry": ["sh", "-c", serving], "port": 8080, "keep": { "ready": { "http": "/" }, "stop": { "signal": "KILL" } } });
+    machine.define(&json!([app("web", &json!({}), &json!({ "serve": serve, "migrate": { "entry": ["true"], "run": "release" } }))]), &machine.routed("app:web/process:serve"))
+}
+
+async fn succeeds(machine: &Machine, arguments: &[&str]) -> Result<(), Box<dyn Error>> {
+    let Output { status, stderr, .. } = machine.engine(arguments).output().await?;
+    status.success().ok_or_else(|| format!("{arguments:?}: {status}\n{}", String::from_utf8_lossy(&stderr)).into())
+}
+
+fn waits_for_a_task(_: &Method, uri: &Uri) -> bool { uri.path().ends_with("/wait") }
+
+fn creates_a_candidate(_: &Method, uri: &Uri) -> bool { uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".incoming.") && query.contains(".app.web.serve.")) }
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::in_its_migration(waits_for_a_task)]
+#[case::while_it_creates_a_candidate(creates_a_candidate)]
+#[tokio::test]
+async fn a_run_that_lost_its_environment_touches_only_what_it_made(#[case] is_held: fn(&Method, &Uri) -> bool) -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("takeover").await?;
+    release(&machine, "first")?;
+    machine.converge().await?;
+
+    release(&machine, "second")?;
+    let line = Arc::new(Line::new(Fault::Held, 0));
+    machine.through(&line, is_held)?;
+    let mut former = pin!(async { machine.engine(&["apply", "production"]).output().await });
+    let early = line.until_killed(&mut former).await;
+    assert!(early.is_none(), "the former run ended before it was held: {early:?}");
+    succeeds(&machine, &["state", "unlock", "production"]).await?;
+    release(&machine, "third")?;
+    machine.converge().await?;
+
+    let standing = async || Ok::<_, Box<dyn Error>>(machine.docker.project_containers(&machine.project).await?.into_iter().map(|held| (held.id, held.names, held.state)).collect::<Vec<_>>());
+    let released = standing().await?;
+    line.release();
+    let (Output { status, stderr, .. }, changes) = machine.changes(async { Ok(former.await?) }).await?;
+    let said = String::from_utf8_lossy(&stderr);
+    assert!(!status.success(), "the former run reports a release: {said}");
+    assert_eq!(standing().await?, released, "{changes:?}\n{said}");
+    let touched = changes.iter().filter(|change| released.iter().any(|(id, ..)| id.as_ref().is_some_and(|id| change.contains(id.as_str())))).collect::<Vec<_>>();
+    assert_eq!((touched, machine.served("example.org").await?.as_str()), (Vec::new(), "third"), "{said}");
+    machine.converge().await
+}

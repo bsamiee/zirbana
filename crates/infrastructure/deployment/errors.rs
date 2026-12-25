@@ -18,7 +18,7 @@ use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::{Key, Name};
 use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Address, Kind, Segment, reserved};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
@@ -235,10 +235,10 @@ impl DeploymentError {
     }
 
     pub(crate) fn is_superseded(&self) -> bool {
+        let is_ended = |cause: &(dyn Error + 'static)| matches!(cause.downcast_ref(), Some(StateFailure::Ended { .. }));
         self.leaves().any(|leaf| match leaf {
-            Self::Store(StateFailure::Ended { .. }) => true,
-            Self::Change(ChangeError { fault: Fault::Unrecorded(source), .. }) => matches!(source.downcast_ref(), Some(StateFailure::Ended { .. })),
-            _ => false,
+            Self::Store(failure) => is_ended(failure),
+            leaf => iter::successors(leaf.source(), |&cause| cause.source()).any(is_ended),
         })
     }
 
@@ -434,7 +434,7 @@ pub(crate) fn both<A, B>(first: Result<A, DeploymentError>, second: Result<B, De
 
 fn listed(kind: Kind, missing: &Name, held: &[Name]) -> impl fmt::Display {
     fmt::from_fn(move |out| {
-        let names = iter::chain(reserved(kind), held.iter().map(AsRef::<str>::as_ref)).filter(|name| *name != missing.as_ref()).collect::<Vec<_>>();
+        let names = iter::chain(kind.reserved(), held.iter().map(AsRef::<str>::as_ref)).filter(|name| *name != missing.as_ref()).collect::<Vec<_>>();
         match names.as_slice() {
             [] => Ok(()),
             names => write!(out, ", where it holds {}", names.iter().format_with(", ", |name, to| to(&format_args!("`{name}`")))),

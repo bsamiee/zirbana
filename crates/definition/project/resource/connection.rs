@@ -2,7 +2,7 @@ use strum::VariantArray;
 
 use crate::app::Setting;
 use crate::app::source::Source;
-use crate::hosting::ServiceKind;
+use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, VariableName};
 use crate::resource::identity::Identity;
 use crate::resource::queue::Queue;
@@ -71,17 +71,17 @@ impl Interface {
 
     const fn terms(self) -> (ServiceKind, Option<&'static str>, &'static str) {
         match self {
-            Self::RelationalDatabase => (ServiceKind::RelationalDatabase, None, "PostgreSQL database."),
-            Self::ObjectStorage => (ServiceKind::ObjectStorage, None, "Bucket behind the S3 API."),
-            Self::Cache => (ServiceKind::Cache, None, "Keys and channels of a cache, which can evict them."),
-            Self::KeyValue => (ServiceKind::KeyValue, None, "Keys and channels that stay until they are deleted or expire."),
+            Self::RelationalDatabase => (ServiceKind::Resource(ResourceKind::Postgres), None, "PostgreSQL database."),
+            Self::ObjectStorage => (ServiceKind::Resource(ResourceKind::Bucket), None, "Bucket behind the S3 API."),
+            Self::Cache => (ServiceKind::Resource(ResourceKind::Cache), None, "Keys and channels of a cache, which can evict them."),
+            Self::KeyValue => (ServiceKind::Resource(ResourceKind::Kv), None, "Keys and channels that stay until they are deleted or expire."),
             Self::Queue => (ServiceKind::Queue, Some("private"), "Queue of this app alone, which sends and receives."),
             Self::QueueSender => (ServiceKind::Queue, Some("sender"), "Queue this app sends to and another app receives from."),
             Self::QueueReceiver => (ServiceKind::Queue, Some("receiver"), "Queue this app receives from."),
-            Self::Stream => (ServiceKind::Stream, None, "Event stream this app publishes and subscribes to."),
-            Self::Identity => (ServiceKind::Identity, None, "Identity provider whose tokens this app verifies."),
-            Self::IdentityPublicClient => (ServiceKind::Identity, Some("public-client"), "Identity provider that signs users in to this app, which holds no secret."),
-            Self::IdentityConfidentialClient => (ServiceKind::Identity, Some("confidential-client"), "Identity provider that signs users in to this app."),
+            Self::Stream => (ServiceKind::Resource(ResourceKind::Stream), None, "Event stream this app publishes and subscribes to."),
+            Self::Identity => (ServiceKind::Resource(ResourceKind::Identity), None, "Identity provider whose tokens this app verifies."),
+            Self::IdentityPublicClient => (ServiceKind::Resource(ResourceKind::Identity), Some("public-client"), "Identity provider that signs users in to this app, which holds no secret."),
+            Self::IdentityConfidentialClient => (ServiceKind::Resource(ResourceKind::Identity), Some("confidential-client"), "Identity provider that signs users in to this app."),
             Self::Process => (ServiceKind::Process, None, "Process of another app."),
         }
     }
@@ -116,7 +116,7 @@ impl Interface {
     #[must_use]
     pub const fn describe(self, property: Property) -> Option<&'static str> {
         match property {
-            Property::Url if matches!(self.kind().server(), ServiceKind::RelationalDatabase) => Some("Direct connection, for session state, `LISTEN` and advisory locks."),
+            Property::Url if matches!(self.kind().server(), ServiceKind::Resource(ResourceKind::Postgres)) => Some("Direct connection, for session state, `LISTEN` and advisory locks."),
             Property::PoolUrl => Some("Connection through the transaction pool, for request handlers and workers."),
             Property::ReadUrl => Some("Connection of a role that only reads, to the reader endpoint or the primary."),
             Property::Prefix => Some("Start of every key and channel this app can use."),

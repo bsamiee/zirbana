@@ -23,13 +23,13 @@ use crate::state::claimed;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Reach {
+pub struct Exposure {
     pub machine: Id<{ Kind::Machine }>,
     pub public: BTreeSet<IpAddr>,
     pub private: BTreeSet<IpAddr>,
 }
 
-impl Reach {
+impl Exposure {
     pub(crate) fn of(
         (environment, placement): (&Environment, &Placement),
         machine: &Id<{ Kind::Machine }>,
@@ -67,7 +67,7 @@ impl Reach {
     pub(crate) fn refusals(&self, placement: &Placement) -> impl Iterator<Item = (Subject, DeploymentError)> { placement.routes.iter().filter_map(|route| Some((claimed(target(route)?).into(), self.refusal(route)?))) }
 }
 
-impl fmt::Display for Reach {
+impl fmt::Display for Exposure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { machine, public, private } = self;
         write!(f, "routes enter at {machine}")?;

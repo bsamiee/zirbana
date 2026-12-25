@@ -233,6 +233,15 @@ impl ObjectStorage {
         Ok(Some(Observation { name: Some(name.to_owned()), location: storage.location, ..Observation::new(name, name, owner, true, observed) }))
     }
 
+    pub async fn delete_bucket(&self, name: &str) -> Result<(), ProviderError> {
+        const DELETE: &str = "delete the bucket";
+        match self.s3.delete_bucket().bucket(name).send().await {
+            Err(error) if error.code() == Some("NoSuchBucket") => Ok(()),
+            Err(error) if error.code() == Some("BucketNotEmpty") => Err(self.read_error(DELETE)(error)),
+            answer => answer.map(drop).map_err(self.write_error(DELETE)),
+        }
+    }
+
     pub async fn change_bucket(&self, name: &str, change: &BucketChange) -> Result<(), ProviderError> {
         const VERSIONING: &str = "write the bucket's versioning";
         match change {
@@ -364,14 +373,7 @@ impl Supplier<Bucket> for ObjectStorage {
         in_turn(&found.observed.required(name, *spec, self.provider)?, |change| storage.change_bucket(name, change)).await.map(|()| None)
     }
 
-    async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        const DELETE: &str = "delete the bucket";
-        match self.at(&found.location).s3.delete_bucket().bucket(&found.identity.id).send().await {
-            Err(error) if error.code() == Some("NoSuchBucket") => Ok(None),
-            Err(error) if error.code() == Some("BucketNotEmpty") => Err(self.read_error(DELETE)(error)),
-            answer => answer.map(|_| None).map_err(self.write_error(DELETE)),
-        }
-    }
+    async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.at(&found.location).delete_bucket(&found.identity.id).await.map(|()| None) }
 }
 
 async fn in_turn<'change, Running>(changes: &'change [BucketChange], run: impl Fn(&'change BucketChange) -> Running) -> Result<(), ProviderError>

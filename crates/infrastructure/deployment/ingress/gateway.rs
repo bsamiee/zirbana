@@ -25,7 +25,7 @@ use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
 use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
 
-use super::{LOADS_WITHIN, Publication, Reach, refused};
+use super::{Exposure, LOADS_WITHIN, Publication, refused};
 use crate::DeploymentError;
 use crate::changes::{Live, Standing};
 use crate::containers::{pinned, write_file};
@@ -125,22 +125,21 @@ impl<'deployment> Gateway<'deployment> {
     pub(super) async fn listening(
         &self,
         observed: &Observation,
-        reach: &Reach,
+        exposure: &Exposure,
         public: Option<&Ingress>,
         account: Option<&[u8]>,
     ) -> Result<(String, LoadedConfiguration), DeploymentError> {
+        let proxy = Box::pin(self.container(observed, exposure, public)).await?;
         let answered = async {
-            let proxy = self.container(observed, reach, public).await?;
             if let Some(account) = account.filter(|_| public.is_some_and(|public| public.certificates.is_some())) {
                 self.adopt(&proxy, account).await?;
             }
-            let loaded = serving(self.docker, &proxy).answering(LOADS_WITHIN).await?;
-            Ok((proxy, loaded))
+            serving(self.docker, &proxy).answering(LOADS_WITHIN).await
         };
         match Box::pin(answered).await {
-            Ok(listening) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&listening.0)) => Ok(listening),
-            Ok(listening) => Ok(self.docker.settle(self.project, &self.name, Handover::Complete).await.map(|()| listening)?),
-            Err(error) => DeploymentError::cleaned(Err(error), Box::pin(self.docker.settle(self.project, &self.name, Handover::RollBack)).await.map_err(DeploymentError::from)),
+            Ok(loaded) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&proxy)) => Ok((proxy, loaded)),
+            Ok(loaded) => Ok(self.docker.settle(self.project, &proxy, Handover::Complete).await.map(|()| (proxy, loaded))?),
+            Err(error) => DeploymentError::cleaned(Err(error), Box::pin(self.docker.settle(self.project, &proxy, Handover::RollBack)).await.map_err(DeploymentError::from)),
         }
     }
 
@@ -157,7 +156,7 @@ impl<'deployment> Gateway<'deployment> {
 
     fn held<'observed>(&self, observed: &'observed Observation) -> Option<&'observed ContainerInspectResponse> { observed.containers.iter().find(|held| name_of(held) == Some(&self.name)) }
 
-    async fn container(&self, observed: &Observation, reach: &Reach, public: Option<&Ingress>) -> Result<String, DeploymentError> {
+    async fn container(&self, observed: &Observation, exposure: &Exposure, public: Option<&Ingress>) -> Result<String, DeploymentError> {
         let volume = state_volume(&self.name);
         if !observed.volumes.iter().any(|held| held.name == volume) {
             self.held(observed).is_none().ok_or_else(|| refused(self.owner.name(), format!("retained ingress state {volume} is missing")))?;
@@ -165,11 +164,11 @@ impl<'deployment> Gateway<'deployment> {
             let labels = self.project.labels().into_iter().chain(marks).collect();
             self.docker.ensure_volume(&self.project.namespace, VolumeCreateRequest { name: Some(volume.clone()), labels: Some(labels), ..VolumeCreateRequest::default() }).await?;
         }
-        Ok(self.docker.converge_from(&self.spec(reach, public), observed).await?)
+        Ok(self.docker.converge_from(&self.spec(exposure, public), observed).await?)
     }
 
-    pub(crate) fn planned(&self, observed: &Observation, reach: &Reach, public: Option<&Ingress>) -> Result<Live, DeploymentError> {
-        let plan = Plan::new(self.project, &[self.spec(reach, public)], &[], observed)?;
+    pub(crate) fn planned(&self, observed: &Observation, exposure: &Exposure, public: Option<&Ingress>) -> Result<Live, DeploymentError> {
+        let plan = Plan::new(self.project, &[self.spec(exposure, public)], &[], observed)?;
         let replacing = plan.steps.into_iter().find_map(|step| if let Change::Install(members) = step.change { Some(members) } else { None });
         let (standing, interruption) = match (self.held(observed), replacing) {
             (None, _) => (Standing::Absent, Interruption::None),
@@ -180,20 +179,20 @@ impl<'deployment> Gateway<'deployment> {
         Ok(Live { standing, effects: (interruption, DataEffect::Retained), shown: Value::Null })
     }
 
-    fn spec(&self, Reach { public: addresses, private, .. }: &Reach, public: Option<&Ingress>) -> ContainerSpec {
+     fn spec(&self, Exposure { public: addresses, private, .. }: &Exposure, public: Option<&Ingress>) -> ContainerSpec {
         let certificates = public.and_then(|public| public.certificates.as_ref());
         let (http, https) = (public.map(|_| Entry::Public), certificates.map(|_| Entry::Tls));
         let families = [Some(Ipv4Addr::UNSPECIFIED.into()), addresses.iter().any(IpAddr::is_ipv6).then_some(Ipv6Addr::UNSPECIFIED.into())];
         let open = [http, https].into_iter().flatten().cartesian_product(families.into_iter().flatten());
         let ports = private.iter().map(|&address| (Entry::Private, address)).chain(open);
         let ports = ports.filter_map(|(entry, address)| NonZero::new(entry.port()).map(|port| PublishedPort::tcp(port, address, Some(port))));
-        let directory = certificates.and_then(|account| account.directory.as_ref()).map(ToString::to_string);
+        let directory = certificates.and_then(|account| account.directory.as_ref()).map(|directory| directory.as_ref().to_string());
         let startup = Startup {
             administration: ADMINISTRATION,
             routes: DIRECTORY,
             entry_points: &[Some(Entry::Private), Some(Entry::Edge), http, https].into_iter().flatten().map(EntryPoint::from).collect::<Vec<_>>(),
             ping: None,
-            resolver: certificates.map(|account| Resolver { name: RESOLVER, email: account.email.as_str(), directory: directory.as_deref(), http: Entry::Public.into(), https: Entry::Tls.into() }),
+            resolver: certificates.map(|account| Resolver { name: RESOLVER, email: account.email.as_ref(), directory: directory.as_deref(), http: Entry::Public.into(), https: Entry::Tls.into() }),
         };
         let body = ContainerCreateBody {
             cmd: Some(core::iter::once("traefik".to_owned()).chain(startup.arguments()).collect()),

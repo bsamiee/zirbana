@@ -1,13 +1,11 @@
-use std::borrow::Cow;
+use core::ops::Deref;
 
-use itertools::Itertools;
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use url::{Position, Url};
+use url::Url;
 
-use crate::errors::{InvalidValue, Refusal, Site};
-use crate::names::VariableName;
-use crate::network::Endpoint;
+use crate::errors::InvalidValue;
+use crate::names::{Endpoint, VariableName, public, text};
 use crate::reference::{Origin, ResourceOptions, ZoneId};
 use crate::schema::{builder, record};
 
@@ -22,22 +20,30 @@ pub mod google;
 pub mod hostinger;
 pub mod incus;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const AMAZON: &str = "amazonaws.com";
-const BACKBLAZE: &str = "backblazeb2.com";
-const GOOGLE: &str = "storage.googleapis.com";
-
 // --- [TYPES] ---------------------------------------------------------------------------
+
+text! {
+    ProviderName(
+        withheld "a name or ID as the provider writes it, such as `eu-west-1`: not empty, with no space at either end",
+        r"[^\s\x00-\x1F\x7F](?:[^\x00-\x1F\x7F]*[^\s\x00-\x1F\x7F])?"
+    );
+}
+
+impl Deref for ProviderName {
+    type Target = str;
+
+    fn deref(&self) -> &str { &self.0 }
+}
 
 // --- [STORES]
 
-#[record(derive_more::Display)]
+#[record(derive_more::Display, derive_more::From)]
 #[schemars(description = "Existing store for remote state or backups.")]
 pub enum Store {
     #[serde(rename = "aws.s3")]
     #[schemars(description = "An existing Amazon S3 bucket.", transform = builder(&["bucket"]))]
     #[display("Amazon S3 bucket `{}`", _0.bucket)]
+    #[from]
     Aws(aws::S3),
     #[serde(rename = "cloudflare.r2")]
     #[schemars(description = "Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials.", transform = builder(&["bucket"]))]
@@ -54,66 +60,116 @@ pub enum Store {
     #[serde(rename = "azure.blob")]
     #[schemars(description = "Existing Azure Blob Storage container.", transform = builder(&["account", "container"]))]
     #[display("Azure Blob Storage container `{}/{}`", _0.account, _0.container)]
+    #[from]
     Azure(azure::Blob),
     #[serde(rename = "s3Compatible")]
     #[schemars(description = "Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`.", transform = builder(&["bucket"]))]
-    #[display("bucket `{}` of {}", _0.bucket, &_0.endpoint.as_ref()[Position::BeforeHost..Position::AfterPort])]
+    #[display("bucket `{}` of {}", _0.bucket, _0.endpoint)]
+    #[from]
     Compatible(CompatibleBucket),
     #[serde(rename = "postgresStore")]
     #[schemars(description = "Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.", transform = builder(&["url"]))]
-    #[display("PostgreSQL database `{}`", _0.url)]
+    #[display("PostgreSQL database `{}`", public(_0.url.as_ref()))]
+    #[from]
     Postgres(PostgresStore),
 }
 
 impl Store {
     #[must_use]
-    pub fn supports_conditional_writes(&self) -> bool { self.location().0 != BACKBLAZE }
+    pub fn supports_conditional_writes(&self) -> bool { self.service() != Some(Service::Backblaze) }
 
     #[must_use]
-    pub fn name(&self) -> &str { self.located().1 }
-
-    #[must_use]
-    pub fn credential_scope(&self) -> Option<&VariableName> { self.located().2 }
-
-    pub(crate) fn location(&self) -> (Cow<'_, str>, &str) {
-        let (service, name, _) = self.located();
-        (service, name)
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Aws(aws::S3 { bucket, .. })
+            | Self::Cloudflare(AccountBucket { bucket, .. })
+            | Self::Backblaze(AccountBucket { bucket, .. })
+            | Self::Google(AccountBucket { bucket, .. })
+            | Self::Compatible(CompatibleBucket { bucket, .. })
+            | Self::Azure(azure::Blob { container: bucket, .. }) => bucket,
+            Self::Postgres(PostgresStore { url, .. }) => url.database(),
+        }
     }
 
-    fn located(&self) -> (Cow<'_, str>, &str, Option<&VariableName>) {
-        let (service, name, credential) = match self {
-            Self::Aws(store) => (AMAZON.into(), store.bucket.as_str(), &store.credential),
-            Self::Backblaze(store) => (BACKBLAZE.into(), store.bucket.as_str(), &store.credential),
-            Self::Google(store) => (GOOGLE.into(), store.bucket.as_str(), &store.credential),
-            Self::Cloudflare(store) => (format!("cloudflare {}", store.credential.iter().format("")).into(), store.bucket.as_str(), &store.credential),
-            Self::Azure(store) => (format!("{}.blob.core.windows.net", store.account).into(), store.container.as_str(), &store.credential),
-            Self::Compatible(store) => {
-                let url = store.endpoint.as_ref();
-                let within = |service: &&str| url.host_str().and_then(|host| host.strip_suffix(service)).is_some_and(|above| above.is_empty() || above.ends_with('.'));
-                let service = [AMAZON, BACKBLAZE, GOOGLE].into_iter().find(within).unwrap_or_else(|| url.as_str().trim_end_matches('/'));
-                (service.into(), store.bucket.as_str(), &store.credential)
-            }
-            Self::Postgres(PostgresStore { url, credential }) => (format!("{}:{}", url.0.host_str().unwrap_or_default(), url.0.port().unwrap_or(5432)).into(), url.database(), credential),
+    #[must_use]
+    pub const fn credential_scope(&self) -> Option<&VariableName> {
+        match self {
+            Self::Aws(aws::S3 { credential, .. })
+            | Self::Cloudflare(AccountBucket { credential, .. })
+            | Self::Backblaze(AccountBucket { credential, .. })
+            | Self::Google(AccountBucket { credential, .. })
+            | Self::Compatible(CompatibleBucket { credential, .. })
+            | Self::Azure(azure::Blob { credential, .. })
+            | Self::Postgres(PostgresStore { credential, .. }) => credential.as_ref(),
+        }
+    }
+
+    pub(crate) fn shares_bucket(&self, other: &Self) -> bool {
+        let is_one_service = match (self.service(), other.service()) {
+            (Some(Service::Cloudflare(account)), Some(Service::Cloudflare(owner))) => account.zip(owner).is_none_or(|(account, owner)| account == owner),
+            (Some(Service::Azure(account)), Some(Service::Azure(owner))) => account.eq_ignore_ascii_case(owner),
+            (Some(service), Some(held)) => service == held,
+            (None, _) | (_, None) => false,
         };
-        (service, name, credential.as_ref())
+        is_one_service && self.name() == other.name()
     }
+
+    fn service(&self) -> Option<Service<'_>> {
+        match self {
+            Self::Aws(_) => Some(Service::Amazon),
+            Self::Cloudflare(_) => Some(Service::Cloudflare(None)),
+            Self::Backblaze(_) => Some(Service::Backblaze),
+            Self::Google(_) => Some(Service::Google),
+            Self::Azure(blob) => Some(Service::Azure(&blob.account)),
+            Self::Compatible(store) => Some(store.service()),
+            Self::Postgres(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Service<'store> {
+    Amazon,
+    Backblaze,
+    Google,
+    Azure(&'store str),
+    Cloudflare(Option<&'store str>),
+    Server { host: &'store str, port: Option<u16>, path: &'store str },
 }
 
 #[record]
 #[schemars(rename = "S3Compatible")]
 pub struct CompatibleBucket {
-    pub bucket: String,
+    pub bucket: ProviderName,
+    #[schemars(description = "URL of the S3 API without the bucket, such as `https://fra1.digitaloceanspaces.com`.")]
     pub endpoint: Endpoint,
-    pub region: String,
+    #[schemars(description = "Region that signs the requests, as the store documents it.")]
+    pub region: ProviderName,
     #[schemars(description = "Credential variable prefix for the S3-compatible store.")]
     pub credential: Option<VariableName> = None,
+}
+
+impl CompatibleBucket {
+    fn service(&self) -> Service<'_> {
+        let (url, bucket): (&Url, &str) = (self.endpoint.as_ref(), &self.bucket);
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+        let host = host.strip_prefix(bucket).and_then(|server| server.strip_prefix('.')).unwrap_or(host);
+        let path = url.path().trim_matches('/');
+        let path = path.strip_suffix(bucket).filter(|above| above.is_empty() || above.ends_with('/')).unwrap_or(path).trim_end_matches('/');
+        let above = |domain: &str| host.strip_suffix(domain).filter(|above| above.is_empty() || above.ends_with('.'));
+        let global =
+            [("amazonaws.com", Service::Amazon), ("amazonaws.com.cn", Service::Amazon), ("backblazeb2.com", Service::Backblaze), ("storage.googleapis.com", Service::Google)];
+        let global = global.into_iter().find(|(domain, _)| above(domain).is_some()).map(|(_, service)| service);
+        let account = || above("r2.cloudflarestorage.com").map(|account| Service::Cloudflare(Some(account)));
+        global.or_else(account).unwrap_or(Service::Server { host, port: url.port(), path })
+    }
 }
 
 #[record]
 #[schemars(description = "Existing bucket located by name in the provider account.")]
 pub struct AccountBucket {
     #[schemars(description = "Provider-assigned bucket name.")]
-    pub bucket: String,
+    pub bucket: ProviderName,
     #[schemars(description = "Credential variable prefix for the bucket's account.")]
     pub credential: Option<VariableName> = None,
 }
@@ -142,11 +198,11 @@ impl core::str::FromStr for DatabaseUrl {
     type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let shown = format!("{}://…", text.split_once("://").map_or("", |(scheme, _)| scheme));
-        let url = Url::parse(text).map_err(|reason| InvalidValue::new(format!("a PostgreSQL URI ({reason})"), &*shown))?;
-        let hidden = url.password().is_some() || url.query_pairs().any(|(name, _)| name == "password");
-        let is_usable = !hidden && matches!(url.scheme(), "postgres" | "postgresql") && url.has_host() && url.path().len() > 1;
-        is_usable.then_some(Self(url)).ok_or_else(|| InvalidValue::new("a PostgreSQL URI of a host and a database, with its password in the credential variables", shown))
+        const EXPECTED: &str = "a PostgreSQL URI such as `postgresql://zirbana@state.internal/deployments`, with its password in the variable `PGPASSWORD`";
+        let url = Self(Url::parse(text).map_err(|reason| InvalidValue::withheld(format!("{EXPECTED} ({reason})")))?);
+        let is_open = url.0.password().is_none() && url.0.query_pairs().all(|(name, _)| !["pass", "secret", "scram"].iter().any(|word| name.to_ascii_lowercase().contains(word)));
+        let is_located = matches!(url.0.scheme(), "postgres" | "postgresql") && url.0.has_host() && !url.database().is_empty();
+        (is_open && is_located).then_some(url).ok_or_else(|| InvalidValue::withheld(EXPECTED))
     }
 }
 
@@ -154,80 +210,83 @@ impl core::str::FromStr for DatabaseUrl {
 #[schemars(description = "Regional hosted object storage configuration for app buckets.")]
 pub struct ObjectStorage {
     #[schemars(description = "Provider region for the bucket.")]
-    pub region: String,
+    pub region: ProviderName,
     #[schemars(description = "Credential variable prefix for the provider account.")]
     pub credential: Option<VariableName> = None,
 }
 
 // --- [DNS]
 
-#[record(PartialOrd, Ord)]
-#[schemars(description = "DNS zone at its provider. Without `existing` or `adopt`, the engine reads the zone the account serves for this domain.")]
-#[schemars(rename = "Zone")]
-pub enum DnsZone {
-    #[serde(rename = "cloudflare.zone")]
-    #[schemars(description = "Cloudflare zone located by exact domain and optional account.", transform = builder(&["id"]))]
-    Cloudflare(Zone<cloudflare::Zone>),
-    #[serde(rename = "digitalocean.zone")]
-    #[schemars(description = "DigitalOcean DNS zone in the account selected by the credentials.", transform = builder(&["id"]))]
-    Digitalocean(Zone<digitalocean::Zone>),
-    #[serde(rename = "aws.route53")]
-    #[schemars(description = "Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.", transform = builder(&["id"]))]
-    Aws(Zone<aws::Zone>),
-    #[serde(rename = "google.dns")]
-    #[schemars(description = "Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`.", transform = builder(&["id"]))]
-    Google(Zone<google::Zone>),
-    #[serde(rename = "azure.dns")]
-    #[schemars(description = "A public Azure DNS zone in its subscription and resource group.", transform = builder(&["id"]))]
-    Azure(Zone<azure::Zone>),
-    #[serde(rename = "externalZone")]
-    #[schemars(description = "Domain managed outside the engine. DNS records are observed through DNS queries.", transform = builder(&["id"]))]
-    External { id: ZoneId },
+macro_rules! zones {
+    (External = $external:tt, $observed:tt; $($provider:ident($at:ty) = $tag:tt, $description:tt;)+) => {
+        #[record(PartialOrd, Ord, derive_more::From)]
+        #[schemars(description = "DNS zone at its provider. Without `existing` or `adopt`, the engine reads the one public zone the account holds for this domain.")]
+        #[schemars(rename = "Zone")]
+        pub enum DnsZone {
+            $(
+                #[serde(rename = $tag)]
+                #[schemars(description = $description, transform = builder(&["id"]))]
+                $provider(Zone<$at>),
+            )+
+            #[serde(rename = $external)]
+            #[schemars(description = $observed, transform = builder(&["id"]))]
+            #[from(skip)]
+            External { id: ZoneId },
+        }
+
+        impl DnsZone {
+            #[must_use]
+            pub const fn id(&self) -> &ZoneId {
+                match self {
+                    $(Self::$provider(Zone { id, .. }))|+ | Self::External { id } => id,
+                }
+            }
+
+            #[must_use]
+            pub const fn credential_scope(&self) -> Option<&VariableName> {
+                match self {
+                    $(Self::$provider(Zone { credential, .. }))|+ => credential.as_ref(),
+                    Self::External { .. } => None,
+                }
+            }
+
+            #[must_use]
+            pub const fn managed(&self) -> Option<(&Origin, &ResourceOptions)> {
+                match self {
+                    $(Self::$provider(Zone { origin, options, .. }))|+ => Some((origin, options)),
+                    Self::External { .. } => None,
+                }
+            }
+
+            pub(crate) const fn tag(&self) -> &'static str {
+                match self {
+                    $(Self::$provider(_) => $tag,)+
+                    Self::External { .. } => $external,
+                }
+            }
+        }
+    };
+}
+
+zones! {
+    External = "externalZone", "Domain managed outside the engine. DNS records are observed through DNS queries.";
+    Cloudflare(cloudflare::Zone) = "cloudflare.zone", "Cloudflare zone located by exact domain and optional account.";
+    Digitalocean(digitalocean::Zone) = "digitalocean.zone", "DigitalOcean DNS zone in the account selected by the credentials.";
+    Aws(aws::Zone) = "aws.route53", "Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain.";
+    Google(google::Zone) = "google.dns", "Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.";
+    Azure(azure::Zone) = "azure.dns", "A public Azure DNS zone in its subscription and resource group.";
 }
 
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "{At}")]
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Zone<At> {
     pub id: ZoneId,
     #[serde(flatten)]
     pub at: At,
-    pub credential: Option<VariableName>,
+    pub credential: Option<VariableName> = None,
     #[serde(flatten)]
-    pub origin: Origin,
+    pub origin: Origin = Origin::Create,
     #[serde(flatten)]
-    pub options: ResourceOptions,
-}
-
-impl DnsZone {
-    #[must_use]
-    pub const fn id(&self) -> &ZoneId { self.parts().0 }
-
-    #[must_use]
-    pub const fn credential_scope(&self) -> Option<&VariableName> { self.parts().1 }
-
-    #[must_use]
-    pub const fn managed(&self) -> Option<(&Origin, &ResourceOptions)> { self.parts().2 }
-
-    #[must_use]
-    pub const fn chooses_ttl(&self) -> bool { matches!(self, Self::Cloudflare(_) | Self::External { .. }) }
-
-    const fn parts(&self) -> (&ZoneId, Option<&VariableName>, Option<(&Origin, &ResourceOptions)>) {
-        match self {
-            Self::Cloudflare(Zone { id, credential, origin, options, .. })
-            | Self::Digitalocean(Zone { id, credential, origin, options, .. })
-            | Self::Aws(Zone { id, credential, origin, options, .. })
-            | Self::Google(Zone { id, credential, origin, options, .. })
-            | Self::Azure(Zone { id, credential, origin, options, .. }) => (id, credential.as_ref(), Some((origin, options))),
-            Self::External { id } => (id, None, None),
-        }
-    }
-
-    pub(crate) fn check(&self, at: &Site) -> Option<Refusal> {
-        let tag = match self {
-            Self::Aws(Zone { origin: Origin::Create, .. }) => "aws.route53",
-            Self::Google(Zone { origin: Origin::Create, .. }) => "google.dns",
-            _ => return None,
-        };
-        Some(at.key(tag).refuse(format!("needs the provider's own ID of `{}` as `existing` or `adopt`", self.id())))
-    }
+    pub options: ResourceOptions = ResourceOptions { .. },
 }

@@ -59,9 +59,9 @@ async fn a_plan_says_who_reaches_a_route_and_refuses_one_that_nobody_can() -> Re
         planned.push(machine.plan().await?);
     }
     let [reached, unreached, public] = planned.as_slice() else { return Err("three environments were planned".into()) };
-    assert_eq!((reached.pointer("/reach/private"), refusal(reached)), (Some(&json!([machine.private])), 0), "{reached}");
-    assert_eq!((unreached.pointer("/reach/private"), refusal(unreached)), (Some(&json!([])), 1), "{unreached}");
-    let open = public.pointer("/reach/public").and_then(Value::as_array).ok_or("the plan names the public addresses")?;
+    assert_eq!((reached.pointer("/exposure/private"), refusal(reached)), (Some(&json!([machine.private])), 0), "{reached}");
+    assert_eq!((unreached.pointer("/exposure/private"), refusal(unreached)), (Some(&json!([])), 1), "{unreached}");
+    let open = public.pointer("/exposure/public").and_then(Value::as_array).ok_or("the plan names the public addresses")?;
     assert!(!open.iter().any(|address| address == &json!(machine.private) || address.as_str().is_some_and(|address| address.starts_with("127."))), "{public}");
     assert_eq!(refusal(public), usize::from(open.is_empty()), "{public}");
     assert_eq!(texts(reached, "notes").iter().filter(|note| note.contains("app:web/bucket:files is public")).count(), 1, "{reached}");
@@ -77,7 +77,7 @@ fn a_private_route_is_served_over_a_mesh_alone() -> Result<(), Box<dyn Error>> {
             let environment = with(started.routed("app:web/process:serve"), &json!({ "networks": [] }));
             started.define_in(&json!({ "netbird.network": { "endpoint": "https://netbird.example/api" } }), &Value::from(vec![app("web", &json!({}), &json!({ "serve": answering("a page", 8080) }))]), &environment)?;
             let plan = started.plan().await?;
-            assert_eq!(plan.pointer("/reach/private"), Some(&json!([started.private])), "{:?} {plan}", texts(&plan, "notes"));
+            assert_eq!(plan.pointer("/exposure/private"), Some(&json!([started.private])), "{:?} {plan}", texts(&plan, "notes"));
             started.converge().await?;
             assert_eq!(started.served("example.org").await?, "a page");
             Ok(())

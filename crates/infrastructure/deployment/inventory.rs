@@ -10,11 +10,13 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
+use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::hosting::{HostedService, Replicas};
+use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::network::{Mesh, Vpc};
 use zirbana::reference::{Address, Kind, Origin, Segment};
@@ -25,14 +27,14 @@ use zirbana_docker::Project;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec};
-use zirbana_placement::placement::{Candidates, Placement};
+use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::services::{BucketPolicy, ServicePlacement, Share, ShareKind};
 use zirbana_provisioning::graph::Action;
 
 use self::holdings::Surveying;
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering};
 use crate::changes::Live;
-use crate::ingress::{Reach, dns, edge};
+use crate::ingress::{Exposure, dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::servers::{self, Access};
 use crate::plan::Planner;
@@ -64,7 +66,7 @@ pub struct Inventory {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub connectivity: BTreeMap<Name, crate::network::Network>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reach: Option<Reach>,
+    pub exposure: Option<Exposure>,
     pub platforms: BTreeMap<String, Vec<Arch>>,
     pub zones: Vec<Observation<Zone>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -200,7 +202,8 @@ pub struct Demand {
     pub containers: u128,
     pub services: u128,
     pub daemons: u128,
-    pub cpus: u128,
+    #[serde(with = "rust_decimal::serde::float")]
+    pub cpus: Decimal,
     pub memory_bytes: u128,
     pub gpus: u128,
     pub unspecified_cpu: u128,
@@ -216,7 +219,7 @@ impl fmt::Display for Demand {
             stated(containers, "containers"),
             stated(services, "services"),
             stated(daemons, "daemons"),
-            stated(cpus, "CPUs"),
+            (cpus > Decimal::ZERO).then(|| format!("{cpus} CPUs")),
             (memory_bytes > 0).then(|| format!("{} memory", ByteSize(u64::try_from(memory_bytes).unwrap_or(u64::MAX)))),
             stated(gpus, "GPUs"),
             stated(unspecified_cpu, "without a CPU limit"),
@@ -259,7 +262,7 @@ impl fmt::Display for Inventory {
             observed.into_iter().flat_map(|observed| &observed.changes).try_for_each(|(key, action)| writeln!(f, "  {action} {key}"))?;
             observed.and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.id.name()))
         })?;
-        self.reach.iter().try_for_each(|reach| writeln!(f, "{reach}"))?;
+        self.exposure.iter().try_for_each(|exposure| writeln!(f, "{exposure}"))?;
         self.zones.iter().try_for_each(|zone| writeln!(f, "zone {}", zone.observed))?;
         self.holdings.iter().try_for_each(|held| write!(f, "{held}"))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
@@ -282,14 +285,14 @@ pub(crate) async fn each<Subject, Found>(subjects: impl IntoIterator<Item = Subj
     stream::iter(subjects).map(|subject| read(subject)).buffered(bound.get()).collect().await
 }
 
-async fn offered(Planner { operator, named, bound, .. }: &Planner<'_>, placement: &Placement<Candidates, Candidates>, missing: Vec<Refusal>) -> Inventory {
+async fn offered(Planner { operator, named, bound, .. }: &Planner<'_>, placement: &Intent, missing: Vec<Refusal>) -> Inventory {
     let (document, accounts, bound) = (operator.document, &operator.accounts, *bound);
     let (at, instances) = (Timestamp::now(), &placement.resources.instances);
     let is_offered = |machine: &&zirbana::machine::Machine| !matches!(machine.origin, Origin::Existing(_));
     let capacities = named.machines.iter().filter(is_offered).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
     let (capacities, zones, hosted) = tokio::join!(
         each(capacities, bound, async |capacity| (capacity, accounts.offering(capacity, at).await.map_err(Arc::new))),
-        each(named.served_zones(&document.apps), bound, async |zone| (zone.id(), accounts.zone_client(zone).await.map(|client| client.zone().clone()))),
+        each(named.served_zones(&placement.routes), bound, async |zone| (zone.id(), accounts.zone_client(zone).await.map(|client| client.zone().clone()))),
         each(instances.iter().filter_map(|instance| Some((instance, instance.placed.provider()?))), bound, async |(instance, offering)| {
             let (offer, buckets) = tokio::join!(accounts.database_offer(offering, instance.placed.major, at), buckets(accounts, offering, &instance.shares, bound));
             (instance, offer, buckets)
@@ -337,7 +340,7 @@ async fn buckets<'placed>(
     let Some(storage) = accounts.service_storage(offering).await? else { return Ok(Vec::new()) };
     let policies = shares.iter().filter_map(|share| if let ShareKind::Bucket(policy) = &share.kind { Some((share, policy)) } else { None });
     let read = async |share: &Share, &BucketPolicy { public, expire, lock }: &BucketPolicy| {
-        let expiration_days = expire.map(|days| NonZero::<u32>::try_from(days.0).unwrap_or(NonZero::<u32>::MAX));
+        let expiration_days = expire.map(|days| days.0.into());
         let spec = BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() };
         match (storage.find(Lookup::Id(share.object())).await?, share.origin.id()) {
             (Some(found), _) => {
@@ -400,7 +403,7 @@ impl Inventory {
 
     pub(crate) async fn observe(
         planner: &Planner<'_>,
-        requested: &Placement<Candidates, Candidates>,
+        requested: &Intent,
         missing: Vec<Refusal>,
         stored: Result<Snapshot, DeploymentError>,
     ) -> Result<(Self, Observed), DeploymentError> {
@@ -421,7 +424,7 @@ impl Inventory {
         };
         let observing = async {
             let (held, connections) = (stored.as_ref().ok(), operator.connections(named));
-            let hosts = named.machines.iter().filter(|machine| machine.uses_ssh());
+            let hosts = named.machines.iter().filter(|machine| machine.reach() != Reach::Priced);
             let seeing = held.map(|held| each(hosts, bound, async |machine| (machine.id.name().clone(), observe_machine(&operator.project, requested, &connections, machine, held, bound).await)));
             tokio::join!(
                 OptionFuture::from(seeing),
@@ -572,7 +575,7 @@ struct Seen {
 
 async fn observe_machine(
     project: &Project,
-    requested: &Placement<Candidates, Candidates>,
+    requested: &Intent,
     connections: &Connections<'_>,
     machine: &zirbana::machine::Machine,
     state: &Snapshot,
