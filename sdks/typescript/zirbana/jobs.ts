@@ -188,12 +188,10 @@ const explained = (error: unknown): string => {
 
 // --- [TELEMETRY]
 
-const telemetry = () => import('@opentelemetry/api').catch((error: unknown): undefined => {
-    if (!(Error.isError(error) && 'code' in error && error.code === 'ERR_MODULE_NOT_FOUND')) throw error;
-});
+const telemetry = import('@opentelemetry/api').catch(() => undefined);
 
 const traced = async (handler: Handler): Promise<Handler> => {
-    const found = await telemetry();
+    const found = await telemetry;
     if (found === undefined) return handler;
     const { context, propagation, ROOT_CONTEXT } = found;
     return (job, signal) => {
@@ -213,7 +211,7 @@ const selected = async (transaction: Transaction, text: string, parameters: (str
 export const send = async (transaction: Transaction, queue: QueueProducer | Stream, payload: Payload, { key, delay, headers }: SendOptions = {}): Promise<SendReceipt> => {
     const message = JSON.stringify(payload, exact);
     const trace = {};
-    const found = await telemetry();
+    const found = await telemetry;
     found?.propagation.inject(found.context.active(), trace);
     const id = await selected(transaction, 'SELECT jobs.send($1, $2::text::json, $3, $4::interval, $5::text::jsonb)::text', [
         queue.name, message, key ?? null, delay ?? null, JSON.stringify({ ...trace, ...headers }),
@@ -229,91 +227,76 @@ export const signal = async (transaction: Transaction, queue: QueueProducer | Qu
 
 const performing = new AsyncLocalStorage<string>();
 
-const worded = <Stated extends { readonly reason?: string | undefined }>(stated: Stated): Stated => ({ ...stated, reason: stated.reason?.toWellFormed() });
+const settlement = (answer: unknown) => {
+    const { failed, retry }: { failed?: { reason?: string }; retry?: { delay?: Duration; reason?: string } } = answer === 'failed' ? { failed: {} } : { ...answer as object };
+    return typeof failed === 'object' ? { failed: { reason: failed.reason?.toWellFormed() } }
+        : typeof retry === 'object' ? { retry: { delay: retry.delay ?? null, reason: retry.reason?.toWellFormed() } }
+        : undefined;
+};
 
-const isOutcome = (answer: unknown): answer is Outcome =>
-    answer === 'failed' || (typeof answer === 'object' && answer !== null && ['failed', 'retry'].some((key) => typeof (answer as { readonly [name: string]: unknown })[key] === 'object'));
-
-const settlement = (outcome: Outcome | 'completed'): unknown =>
-    outcome === 'completed' ? outcome
-    : outcome === 'failed' ? { failed: {} }
-    : 'failed' in outcome ? { failed: worded(outcome.failed) }
-    : { retry: { ...worded(outcome.retry), delay: outcome.retry.delay ?? null } };
-
-const opened = (delivered: Delivered, controller: AbortController, write: (message: unknown) => void) => {
-    const { delivery } = delivered;
+const attempted = (queue: string, delivered: Delivered, handler: Handler, write: (message: unknown) => void) => {
+    const { headers, payload, ...entry } = { ...delivered, enqueued: new Date(delivered.enqueued) };
+    const { id, delivery, attempt } = entry;
+    const subject = `Job ${id} attempt ${attempt} of ${queue}`;
+    const controller = new AbortController();
     const { signal: over } = controller;
     const { promise: suspended, resolve: suspend } = Promise.withResolvers<void>();
     const replies = new EventEmitter<{ recorded: [Answer] }>();
     let turn: Promise<unknown> = Promise.resolve();
 
-    const take = <Result>(name: string, operation: () => Promise<Result>): Promise<Result> => {
+    const perform = (kind: 'step' | 'sleep' | 'wait', request: { name: string; timeout?: Duration } | { duration: Duration }, effect: () => unknown): Promise<unknown> => {
         const outer = performing.getStore();
-        if (outer !== undefined) return Promise.reject(new TypeError(`The effect of step ${outer} asks for ${name}. Ask for it after the step`));
-        const taken = turn.then(() => {
+        if (outer !== undefined) return Promise.reject(new TypeError(`The effect of step ${outer} asks for ${kind} ${'name' in request ? request.name : request.duration}. Ask for it after the step`));
+        const ask = async (result?: { readonly result: unknown }): Promise<Answer> => {
+            write({ [kind]: { delivery, ...request, ...result } });
+            const [answer] = await once(replies, 'recorded', { signal: over }) as [Answer];
+            return answer;
+        };
+        const taken = turn.then(async () => {
             over.throwIfAborted();
-            return operation();
+            const replayed = await ask();
+            const { result } = 'result' in replayed ? replayed : await ask({ result: recordable(await effect()) });
+            return result;
         });
         taken.catch(() => {});
         turn = taken;
         return taken;
     };
-    const ask = async (request: object): Promise<Answer> => {
-        write(request);
-        const [answer] = await once(replies, 'recorded', { signal: over }) as [Answer];
-        return answer;
-    };
-    const pause = (name: string, request: object): Promise<unknown> => take(name, async () => {
-        const answer = await ask(request);
-        if ('result' in answer) return answer.result;
+    const pause = (): Promise<never> => {
         controller.abort('suspended');
         suspend();
         return Promise.withResolvers<never>().promise;
-    });
-
-    const { headers, payload, ...entry } = { ...delivered, enqueued: new Date(delivered.enqueued) };
+    };
     const methods = {
-        step: <Result>(name: string, effect: () => Result | PromiseLike<Result>) => take(`step ${name}`, async () => {
-            const replayed = await ask({ step: { delivery, name } });
-            const { result } = 'result' in replayed ? replayed : await ask({ step: { delivery, name, result: recordable(await performing.run(name, effect)) } });
-            return result as Recorded<Result>;
-        }),
-        sleep: async (duration: Duration) => { await pause('a sleep', { sleep: { delivery, duration } }); },
-        wait: (name: string, { timeout }: { readonly timeout: Duration }) => pause(`signal ${name}`, { wait: { delivery, name, timeout } }) as ReturnType<Job['wait']>,
+        step: <Result>(name: string, effect: () => Result | PromiseLike<Result>) => perform('step', { name }, () => performing.run(name, effect)) as Promise<Recorded<Result>>,
+        sleep: async (duration: Duration) => { await perform('sleep', { duration }, pause); },
+        wait: (name: string, { timeout }: { readonly timeout: Duration }) => perform('wait', { name, timeout }, pause) as ReturnType<Job['wait']>,
         toJSON: () => entry,
         [inspect.custom]: () => entry,
     };
     const job: Job = Object.assign(Object.create(methods) as typeof methods, entry, { headers, payload });
-    return { job, suspended, turns: () => turn, answer: (answer: Answer) => { replies.emit('recorded', answer); } };
-};
 
-const attempted = (queue: string, delivered: Delivered, handler: Handler, write: (message: unknown) => void) => {
-    const { id, delivery, attempt } = delivered;
-    const subject = `Job ${id} attempt ${attempt} of ${queue}`;
-    const controller = new AbortController();
-    const { signal: over } = controller;
-    const { job, suspended, turns, answer } = opened(delivered, controller, write);
-
-    const handled = async (): Promise<Outcome | 'completed'> => {
+    const handled = async () => {
         try {
-            const answer: unknown = await handler(job, over);
-            return isOutcome(answer) ? answer : await turns().then(() => (over.aborted ? { retry: {} } : 'completed'));
-        } finally {
-            await Promise.allSettled([turns()]);
+            const outcome = settlement(await handler(job, over));
+            if (outcome !== undefined) return outcome;
+            await turn;
+            over.throwIfAborted();
+            return 'completed';
+        } catch (error) {
+            if (over.aborted && (error === over.reason || (Error.isError(error) && error.name === 'AbortError'))) return settlement({ retry: {} });
+            console.error(`${subject} failed:`, error);
+            return settlement({ retry: { reason: explained(error) } });
         }
     };
-    const failed = (error: unknown): Outcome => {
-        if (over.aborted && (error === over.reason || (Error.isError(error) && error.name === 'AbortError'))) return { retry: {} };
-        console.error(`${subject} failed:`, error);
-        return { retry: { reason: explained(error) } };
-    };
     const settle = async (): Promise<void> => {
-        const outcome = await Promise.race([suspended, handled().then(settlement).catch((error: unknown) => settlement(failed(error)))]);
-        if (outcome !== undefined) write({ complete: { id, delivery, outcome } });
+        const outcome = await handled();
+        await Promise.allSettled([turn]);
+        write({ complete: { id, delivery, outcome } });
     };
     return {
-        settled: settle(),
-        answer,
+        settled: Promise.race([suspended, settle()]),
+        answer: (answer: Answer): void => { replies.emit('recorded', answer); },
         cancel: (reason: string): void => { controller.abort(reason); },
         refuse: (code: string): void => {
             console.error(`${subject} was refused: ${code}`);
@@ -323,20 +306,6 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
 };
 
 // --- [WORKERS]
-
-const onStop = (stop: AbortSignal | undefined, drain: () => void): Disposable => {
-    const listeners = new DisposableStack();
-    const stopped = (): void => {
-        listeners.dispose();
-        drain();
-    };
-    if (stop !== undefined) listeners.use(addAbortListener(stop, stopped));
-    for (const event of stop === undefined ? ['SIGTERM', 'SIGINT'] : []) {
-        process.on(event, stopped);
-        listeners.defer(() => { process.off(event, stopped); });
-    }
-    return listeners;
-};
 
 const run = async (
     { url, poolUrl, name }: Pick<QueueReceiver, 'url' | 'poolUrl' | 'name'>,
@@ -348,7 +317,16 @@ const run = async (
     const { child, closed, messages, send: write } = exchange(engine, 'work');
     write({ source: { url, pool_url: poolUrl, name, group }, slots, worker: { ...worker, grace_period: grace } });
 
-    using _stopping = onStop(stop, () => { write('shutdown'); });
+    using listeners = new DisposableStack();
+    const drain = (): void => {
+        listeners.dispose();
+        write('shutdown');
+    };
+    if (stop !== undefined) listeners.use(addAbortListener(stop, drain));
+    for (const event of stop === undefined ? ['SIGTERM', 'SIGINT'] : []) {
+        process.on(event, drain);
+        listeners.defer(() => { process.off(event, drain); });
+    }
 
     const running = new Map<string, ReturnType<typeof attempted>>();
     const receive = async (): Promise<'shutdown' | 'lost'> => {
@@ -377,8 +355,8 @@ const run = async (
     const status = await closed.catch((cause: unknown) => { throw new Error(`The worker of ${name} could not start`, { cause }); });
     const failure =
         typeof ended === 'object' ? `stopped: ${explained(ended.cause)}`
-        : ended === 'lost' ? `exited with ${status ?? 'status 0'} before acknowledging shutdown`
-        : status === undefined ? undefined : `exited with ${status}`;
+        : ended === 'lost' ? `exited with ${status} before acknowledging shutdown`
+        : child.exitCode === 0 ? undefined : `exited with ${status}`;
     if (failure !== undefined) throw new Error(`The worker of ${name} ${failure}`, typeof ended === 'object' ? ended : undefined);
 };
 
