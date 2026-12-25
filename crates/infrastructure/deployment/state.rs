@@ -228,11 +228,11 @@ impl Snapshot {
         fronted.map(|name| reverse_proxy(self.volumes.get(name), |engine| engine).name).collect()
     }
 
-    pub(crate) fn kept_units(&self, project: &Project, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
+    pub(crate) fn kept_units(&self, project: &Project, awaited: &BTreeSet<Name>, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
         let is_kept = |address: &Address| !is_declared(address) && self.protection(address).is_some();
         let containers = self.records.keys().filter(|address| is_kept(address)).filter_map(|address| if let [Segment::Container(name)] = address.segments() { Some(name.clone()) } else { None });
         let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
-        let instances = self.services.instances.keys().filter(|name| is_kept(&self.services.address(name)));
+        let instances = self.services.instances.keys().filter(|&name| awaited.contains(name) || is_kept(&self.services.address(name)));
         let units = instances.flat_map(|name| units(project, name));
         containers.chain(proxies).map(|name| project.container_name(name)).chain(units).collect()
     }

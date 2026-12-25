@@ -18,6 +18,7 @@ use zirbana::reference::{Address, ProcessReference, Segment};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_machine::Machine;
+use zirbana_placement::services::Instance;
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
 
 use super::{Lifetime, LocalEnvironment, Session, cleanup, durable, guest};
@@ -38,7 +39,7 @@ use crate::services::Services;
 use crate::services::ports::{settle, start};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, sealed};
-use crate::worker::routes;
+use crate::worker::{awaited, routes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -218,7 +219,7 @@ impl<'run> Starting<'run> {
                 Some(_) => docker.observe_project(project, *bound).await?,
             };
             let state = self.claim.state();
-            let disposable = self.environment.disposable(observed, &state);
+            let disposable = self.environment.disposable(docker, observed, &state).await?;
             let (record, replaced, operations) = self.environment.operations(services, docker, daemon, disposable, state.services.clone(), taken).await?;
             let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&services.address(name))));
             let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
@@ -246,7 +247,9 @@ impl<'run> Starting<'run> {
     async fn relay(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { document, resources, project, bound, .. } = self.environment;
         let (state, mut relay) = (self.claim.state(), routes(&resources.instances, &document.backend)?);
-        relay.retain((&self.engine()?.docker, project), &state.services, *bound).await?;
+        let runtime = (&self.engine()?.docker, project);
+        let expecting = awaited(runtime, resources.instances.iter().map(Instance::name), &state.services, *bound).await?;
+        relay.retain(runtime, &state.services, expecting, *bound).await?;
         let started = relay.start(&state.services).await?;
         self.session.lock().relays = Kept(Some(started));
         Ok(())

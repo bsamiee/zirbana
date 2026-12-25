@@ -239,7 +239,7 @@ Restoring one database takes it back in time alone, and the other keeps what cam
 
 Queues that leave the definition refuse new sends, and their jobs stay in the database. Remove the sending side first, and the receiving side once the queue is empty. Declaring the same name again continues with what is left.
 
-When the receiving app leaves with its database while an outbox holds messages for it, that server keeps running until the relay has delivered them. `plan` lists it under `undeclared:`, and the next complete `apply` after the delivery stops it. Set-aside messages do not hold it.
+When the receiving app leaves with its database while an outbox holds messages for it, that server keeps running until the relay has delivered them. The `plan` of a named environment lists it under `undeclared:`, and the next complete `apply` after the delivery stops it. On your computer, `zirbana up` delivers them. Set-aside messages do not hold it.
 
 Queues change their database only when they are empty. If you change the receiving app or its `database` earlier, `apply` refuses. Remove the queue, resolve messages that were set aside, and wait until its jobs ended, its dead letters and signals expired and a day passed since the last delivery. Then declare it in its new place.
 
