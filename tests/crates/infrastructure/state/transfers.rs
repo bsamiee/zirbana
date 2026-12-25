@@ -1,16 +1,14 @@
 use core::assert_matches;
 use std::sync::Arc;
 
-use futures::FutureExt;
 use proptest::collection::vec;
-use proptest::prelude::{Strategy, any, prop_assert_eq, prop_oneof};
+use proptest::prelude::{Strategy, prop_oneof};
 use proptest::property_test;
-use proptest::sample::Index;
 use rstest::rstest;
 use secrecy::ExposeSecret;
 use tempfile::TempDir;
 use tokio::time::sleep;
-use zirbana_faults::{Broken, Fault, interleaved, paused, sweep};
+use zirbana_faults::{Broken, Fault, overtaken, paused, sweep};
 use zirbana_state::{Environment, Files, Scope, StateFailure, StateKey};
 use zirbana_state_tests::{Memory, holder, over};
 
@@ -51,11 +49,19 @@ async fn standing(environment: &Environment) -> Result<Option<String>, StateFail
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let pair = (0_usize..4, 0_usize..4);
-    vec(prop_oneof![6 => pair.clone().prop_map(|(from, to)| Step::Move { from, to }), 2 => (0_usize..4).prop_map(|at| Step::Write { at }), 1 => pair.prop_map(|(from, to)| Step::Copy { from, to })], 1..12)
+    vec(
+        prop_oneof![6 => pair.clone().prop_map(|(from, to)| Step::Move { from, to }), 2 => (0_usize..4).prop_map(|at| Step::Write { at }), 1 => pair.prop_map(|(from, to)| Step::Copy { from, to })],
+        1..12,
+    )
 }
 
 async fn follows(steps: Vec<Step>) -> Result<(), StateFailure> {
-    let mut places = ["ann", "bob"].map(|value| Place::Live { moves: Vec::new(), value: value.to_owned() }).into_iter().chain([Place::Empty, Place::Empty]).map(|place| (Memory::default(), place)).collect::<Vec<_>>();
+    let mut places = ["ann", "bob"]
+        .map(|value| Place::Live { moves: Vec::new(), value: value.to_owned() })
+        .into_iter()
+        .chain([Place::Empty, Place::Empty])
+        .map(|place| (Memory::default(), place))
+        .collect::<Vec<_>>();
     for (store, place) in &places {
         if let Place::Live { value, .. } = place {
             written(&over(store.clone()), value).await?;
@@ -150,7 +156,10 @@ async fn a_move_waits_for_every_claim_and_keeps_an_earlier_holder_fenced() -> Re
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_half_done_move_is_finished_by_its_own_state_alone(#[values(Fault::KilledBefore, Fault::KilledAfter)] fault: Fault, #[values(false, true)] is_older_copy: bool) -> Result<(), Broken<StateFailure>> {
+async fn a_half_done_move_is_finished_by_its_own_state_alone(
+    #[values(Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
+    #[values(false, true)] is_older_copy: bool,
+) -> Result<(), Broken<StateFailure>> {
     sweep(fault, 1, async |line| {
         let [first, bucket] = [Memory::default(), Memory::default()];
         written(&over(first.clone()), "first").await?;
@@ -177,18 +186,22 @@ async fn a_half_done_move_is_finished_by_its_own_state_alone(#[values(Fault::Kil
 #[property_test]
 fn a_state_lives_in_one_store_whatever_moves_and_a_store_it_left_takes_nothing_older(#[strategy = steps()] steps: Vec<Step>) { paused(follows(steps))??; }
 
-#[property_test]
-fn a_move_taken_over_at_any_moment_neither_loses_nor_reopens_the_state(#[strategy = vec(any::<Index>(), 0..200)] order: Vec<Index>) {
-    let [stands, left] = paused(async {
+#[tokio::test(start_paused = true)]
+async fn a_move_taken_over_at_any_moment_loses_no_write_of_the_next_holder() -> Result<(), StateFailure> {
+    for polls in 0.. {
         let [from, to] = [Memory::default(), Memory::default()].map(over);
         written(&from, "w1").await?;
         let taking = async {
             from.take_over(&Scope::everything()).await?;
-            moved(&from, &to).await
+            written(&from, "w2").await
         };
-        interleaved(&order, [moved(&from, &to).boxed_local(), taking.boxed_local()]).await;
+        let (_, taken, is_moved) = overtaken(polls, moved(&from, &to), taking).await;
         moved(&from, &to).await?;
-        Ok::<_, StateFailure>([standing(&to).await?, standing(&from).await?])
-    })??;
-    prop_assert_eq!([stands.as_deref(), left.as_deref()], [Some("w1"), None]);
+        let expected = if taken.is_ok() { "w2" } else { "w1" };
+        assert_eq!((standing(&to).await?.as_deref(), standing(&from).await?), (Some(expected), None), "taken over after {polls} polls");
+        if is_moved {
+            break;
+        }
+    }
+    Ok(())
 }
