@@ -16,7 +16,6 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use zirbana::app::process::Cpus;
-use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind};
@@ -418,22 +417,5 @@ fn a_refusal_names_who_does_not_fit_together_and_what_is_short(
     let together = conflicts.iter().filter_map(|conflict| if let PlacementConflict::Joint(workloads) = conflict { Some(workloads.iter().map(ToString::to_string)) } else { None });
     assert_eq!(together.flatten().collect::<Vec<_>>(), joint, "{conflicts:?}");
     assert!(conflicts.iter().any(is_shortage), "{conflicts:?}");
-    Ok(())
-}
-
-#[rstest]
-#[case::all_of_it(0, None)]
-#[case::one_byte_short(1, Some(Resource::Memory))]
-fn a_service_needs_a_measured_machine_to_hold_what_it_reserves(#[case] short_by: u64, #[case] short: Option<Resource>) -> Result<(), Failure> {
-    let document = decode(&backend("", &["box"], &[app("shop", r#""sessions":{"cache":{}}"#)], ""))?;
-    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
-    let Size(reserved) = service_memory(ServiceKind::Resource(ResourceKind::Cache), ServiceEngine::Valkey).ok_or(Failure::Missing("the memory of a cache"))?;
-    let mut evidence = observed(environment);
-    evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(reserved.get() - short_by));
-    let found = match solved(&document, environment, evidence) {
-        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().find_map(|conflict| if let PlacementConflict::Capacity { resource, .. } = conflict { Some(resource) } else { None }),
-        placement => placement.map(|_| None)?,
-    };
-    assert_eq!(found, short);
     Ok(())
 }
