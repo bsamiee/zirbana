@@ -402,7 +402,7 @@ foreign! {
     LimaError => class::lima,
     MachineError => class::machine,
     ProjectError => |error: &_| match error {
-        ProjectError::Unread { source, .. } => source.as_ref().into(),
+        ProjectError::Inaccessible { source, .. } => source.as_ref().into(),
         ProjectError::Unavailable { .. } => FailureClass::Unavailable,
         _ => FailureClass::Refused,
     },
