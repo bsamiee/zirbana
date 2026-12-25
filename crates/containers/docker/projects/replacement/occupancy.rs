@@ -94,13 +94,7 @@ impl<'held> From<&'held ContainerInspectResponse> for Occupancy<'held> {
             let is_read_only = mount.rw == Some(false);
             Storage::mounted(mount).map(move |storage| Mounted { storage, is_read_only })
         });
-        Self {
-            host,
-            addresses: addresses(networks),
-            mounts: mounts.collect(),
-            nodes: host.into_iter().flat_map(mapped).collect(),
-            devices: host.map_or_default(|host| requested(host, environment)),
-        }
+        Self { host, addresses: addresses(networks), mounts: mounts.collect(), nodes: host.into_iter().flat_map(mapped).collect(), devices: host.map_or_default(|host| requested(host, environment)) }
     }
 }
 
@@ -109,7 +103,7 @@ impl Occupancy<'_> {
         let current = Occupancy::from(held);
         ports::conflict(self.host, held)
             || !self.addresses.is_disjoint(&current.addresses)
-            || iproduct!(&self.mounts, &current.mounts).any(|(next, held)| next.conflicts(held))
+            || iproduct!(&self.mounts, &current.mounts).any(|(next, mounted)| next.conflicts(mounted))
             || self.shares_device(&current)
     }
 

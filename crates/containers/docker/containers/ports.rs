@@ -50,7 +50,7 @@ impl PublishedPort {
     pub fn socket(&self) -> Option<SocketAddr> { Some(SocketAddr::new(self.address?, self.port?.get())) }
 
     fn overlaps(&self, other: &Self) -> bool {
-        let shares_address = |(one, other): (IpAddr, IpAddr)| one == other || one.is_ipv4() == other.is_ipv4() && (one.is_unspecified() || other.is_unspecified());
+        let shares_address = |(left, right): (IpAddr, IpAddr)| left == right || left.is_ipv4() == right.is_ipv4() && (left.is_unspecified() || right.is_unspecified());
         self.port.is_some() && self.port == other.port && self.container.protocol == other.container.protocol && self.address.zip(other.address).is_none_or(shares_address)
     }
 }

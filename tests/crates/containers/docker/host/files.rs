@@ -39,13 +39,13 @@ async fn a_file_is_replaced_whole_and_keeps_the_mode_it_had(#[case] image: Pinne
         engine.replace_file(&spec.project.namespace, &id, Upload { path: path.clone(), mode, bytes: content.to_vec().into(), .. }).await?;
     }
     let mode = engine.file_status(&id, &path).await?.map(|held| held.file_mode & 0o777);
-    assert_eq!((mode, engine.read_file(&id, &path, 64).await?.as_deref()), (Some(0o640), Some(b"second \0 generation".as_slice())));
+    assert_eq!((mode, engine.read_file(&id, &path, Limits { .. }).await?.as_deref()), (Some(0o640), Some(b"second \0 generation".as_slice())));
     let mut archive = Vec::new();
     engine.download_archive(&id, folder, &mut archive).await?;
     assert!(!archive.windows(7).any(|name| name == b".staged"), "no staged file is left in {folder}");
-    assert_matches!(engine.read_file(&id, folder, 64).await, Err(DockerError::NotRegularFile { .. }));
-    assert_matches!(engine.read_file(&id, &path, 4).await, Err(DockerError::OutputLimit { limit: 4, .. }));
-    assert_eq!(engine.read_file(&id, &format!("{folder}/absent"), 64).await?, None);
+    assert_matches!(engine.read_file(&id, folder, Limits { .. }).await, Err(DockerError::NotRegularFile { .. }));
+    assert_matches!(engine.read_file(&id, &path, Limits { bytes: 4, .. }).await, Err(DockerError::OutputLimit { limit: 4, .. }));
+    assert_eq!(engine.read_file(&id, &format!("{folder}/absent"), Limits { .. }).await?, None);
     Ok(())
 }
 

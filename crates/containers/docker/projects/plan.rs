@@ -167,7 +167,7 @@ struct Ownership<'plan> {
 impl<'plan> Ownership<'plan> {
     fn new(project: &'plan Project, specs: &[&'plan ContainerSpec], observed: &'plan Observation) -> Self {
         let mut projects = iter::once(project).chain(specs.iter().map(|spec| &spec.project));
-        let home = observed.home.as_deref().or_else(|| projects.find_map(|project| Some(project.owner.as_ref()?.home.as_str())));
+        let home = observed.home.as_deref().or_else(|| projects.find_map(|owned| Some(owned.owner.as_ref()?.home.as_str())));
         Self { project, home, is_whole: specs.is_empty() && home.is_none() }
     }
 
@@ -209,10 +209,11 @@ impl<'plan> Index<'plan> {
     fn new(project: &'plan Project, specs: Vec<&'plan ContainerSpec>, observed: &'plan Observation) -> Self {
         let ownership = Ownership::new(project, &specs, observed);
         let networks = observed.networks.iter().filter(|held| ownership.covers(held.labels.as_ref())).filter_map(|held| Some((held.name.as_deref()?, held))).collect();
+        let requests = networks::requested(project, specs.iter().copied());
         let ours = observed.containers.iter().filter(|held| ownership.covers(labels(held))).filter_map(|held| Some((name_of(held)?, held))).collect::<BTreeMap<_, _>>();
         let mut transactions = Transaction::read(project, ours.values().copied().filter_map(Named::inspected));
         transactions.retain(|transaction| specs.iter().any(|spec| transaction.concerns(&spec.name)));
-        Self { observed, requests: networks::requested(project, specs.iter().copied()), specs, ownership, networks, ours, transactions }
+        Self { observed, specs, ownership, requests, networks, ours, transactions }
     }
 
     fn volumes(&self) -> impl Iterator<Item = (&'plan str, &'plan ContainerSpec)> { self.specs.iter().flat_map(|spec| spec.volumes().map(move |volume| (volume, *spec))) }
@@ -303,9 +304,9 @@ impl<'plan> Index<'plan> {
         let is_recorded = settling.iter().flat_map(|settlement| &settlement.transaction.records).any(|record| record.address == spec.name);
         let untouched = (!is_recorded).then_some(&spec.name);
         let held = holder.map(|record| &record.address).or(untouched).and_then(|address| self.ours.get(address.as_str()).copied());
-        let is_former = |held: &ContainerInspectResponse| spec.replaces.as_deref().is_some_and(|former| [name_of(held), held.id.as_deref()].contains(&Some(former)));
+        let is_former = |other: &ContainerInspectResponse| spec.replaces.as_deref().is_some_and(|former| [name_of(other), other.id.as_deref()].contains(&Some(former)));
         Standing {
-            held: held.or_else(|| self.ours.values().copied().find(|held| is_former(held))),
+            held: held.or_else(|| self.ours.values().copied().find(|other| is_former(other))),
             is_renamed: held.is_none(),
             is_restored: holder.is_some_and(Record::was_running),
             needs: settling.iter().map(|settlement| settlement.resource()).collect(),
@@ -398,7 +399,7 @@ impl<'plan> Index<'plan> {
         let inputs = steps.iter().map(|step| step.change.inputs().filter(|input| provisions.contains_key(input)).collect::<BTreeSet<_>>()).collect::<Vec<_>>();
         let needs = iter::zip(&steps, &inputs).map(|(step, own)| {
             let successors = iter::zip(&steps, &inputs).filter(|(next, _)| step.change.is_removal() && step.provides(&next.needs));
-            step.needs.iter().chain(own).chain(successors.flat_map(|(_, inputs)| inputs)).cloned().collect::<BTreeSet<_>>()
+            step.needs.iter().chain(own).chain(successors.flat_map(|(_, next)| next)).cloned().collect::<BTreeSet<_>>()
         });
         let needs = needs.collect::<Vec<_>>();
         let changes = iter::zip(steps, needs).map(|(step, needs)| Step { needs, ..step });
@@ -464,9 +465,9 @@ impl Plan {
         let sets = containers.iter().map(slice::from_ref).chain(sets.iter().map(|set| set.as_ref().as_slice()));
         let planned = sets.map(|set| index.steps(set, &settlements)).flatten_ok().collect::<Result<Vec<_>, _>>()?;
         let settling = settlements.iter().unique_by(|settlement| settlement.transaction.name()).map(Settlement::step);
-        let steps = index.orphans(&planned)?.into_iter().chain(settling).chain(planned).collect::<Vec<_>>();
-        let releases = releases(&steps, &settlements);
-        let waiting = steps.into_iter().map(|step| Step { needs: &step.needs | &index.occupants(&step.change, &releases), ..step });
+        let changes = index.orphans(&planned)?.into_iter().chain(settling).chain(planned).collect::<Vec<_>>();
+        let releases = releases(&changes, &settlements);
+        let waiting = changes.into_iter().map(|step| Step { needs: &step.needs | &index.occupants(&step.change, &releases), ..step });
         let steps = ordered(waiting.collect()).into_iter().chain(index.unused_networks(&releases)).collect();
         Ok(Self { steps: index.provisioned(steps) })
     }
@@ -510,21 +511,21 @@ impl Plan {
         let needed = needs_of(&self.steps);
         let (shared, steps): (Vec<_>, Vec<_>) = self.steps.into_iter().partition(|step| step.change.is_provision() && step.provides(&needed));
         let provided = shared.iter().flat_map(|step| step.change.resources()).collect::<BTreeSet<_>>();
-        let mut parts = UnionFind::<usize>::new(steps.len());
-        let shares = steps.iter().enumerate().flat_map(|(position, step)| {
+        let mut connected = UnionFind::<usize>::new(steps.len());
+        let touches = steps.iter().enumerate().flat_map(|(position, step)| {
             let resources = step.change.resources();
             let owners = resources.iter().filter_map(&owner).map(Either::Left).collect::<Vec<_>>();
             let touched = resources.into_iter().chain(step.needs.iter().filter(|need| !provided.contains(*need)).cloned());
-            owners.into_iter().chain(touched.map(Either::Right)).map(move |share| (share, position))
+            owners.into_iter().chain(touched.map(Either::Right)).map(move |touch| (touch, position))
         });
         let mut first = BTreeMap::new();
-        shares.for_each(|(share, position)| _ = parts.union(*first.entry(share).or_insert(position), position));
-        let grouped = iter::zip(parts.into_labeling(), steps).into_group_map().into_iter().sorted_by_key(|(part, _)| *part);
-        let separate = grouped.map(|(_, steps)| {
-            let owners = steps.iter().flat_map(|step| step.change.resources()).filter_map(|resource| owner(&resource)).collect();
-            let needed = needs_of(&steps);
-            let provisions = shared.iter().filter(|provision| provision.provides(&needed)).cloned().collect::<Vec<_>>();
-            (owners, Self { steps: provisions.into_iter().chain(steps).collect() })
+        touches.for_each(|(touch, position)| _ = connected.union(*first.entry(touch).or_insert(position), position));
+        let grouped = iter::zip(connected.into_labeling(), steps).into_group_map().into_iter().sorted_by_key(|(part, _)| *part);
+        let separate = grouped.map(|(_, part)| {
+            let owners = part.iter().flat_map(|step| step.change.resources()).filter_map(|resource| owner(&resource)).collect();
+            let inputs = needs_of(&part);
+            let provisions = shared.iter().filter(|provision| provision.provides(&inputs)).cloned();
+            (owners, Self { steps: provisions.chain(part).collect() })
         });
         separate.collect()
     }

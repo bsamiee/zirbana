@@ -47,14 +47,7 @@ impl Lifetime {
         namespace.keyed([(Label::Time, self.time.to_string()), (Label::Deadline, deadline.to_string())].into_iter().chain(renewal)).collect()
     }
 
-    pub fn deadline(
-        &self,
-        project: &Project,
-        name: &str,
-        observed: &[ContainerInspectResponse],
-        deadlines: &BTreeMap<String, Deadline>,
-        now: Timestamp,
-    ) -> Result<Timestamp, DockerError> {
+    pub fn deadline(&self, project: &Project, name: &str, observed: &[ContainerInspectResponse], deadlines: &BTreeMap<String, Deadline>, now: Timestamp) -> Result<Timestamp, DockerError> {
         let namespace = &project.namespace;
         let has_this_lifetime = |held: &ContainerInspectResponse| {
             let renews_on_activity = namespace.value(labels(held), Label::Renew).is_some();

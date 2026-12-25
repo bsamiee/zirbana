@@ -43,10 +43,10 @@ pub struct ContainerState {
     pub restarts: Option<i64>,
     pub health: Option<HealthStatusEnum>,
     pub failing_streak: Option<i64>,
-    pub network_mode: Option<String>,
     pub cpu_limit: Option<f64>,
     pub memory_limit_bytes: Option<u64>,
     pub task_limit: Option<u64>,
+    pub network_mode: Option<String>,
 }
 
 impl ContainerState {
@@ -117,10 +117,11 @@ impl Measurements {
             };
             let major_faults = count("pgmajfault");
             let owns_network = container.and_then(|held| held.network_mode.as_deref()).is_some_and(|mode| !mode.starts_with("container:"));
+            let cores = started.zip(previous).and_then(|(started, earlier)| Cores::between(started, earlier, time, &cpu));
             Self {
                 time,
-                cores: started.zip(previous).and_then(|(started, earlier)| Cores::between(started, earlier, time, &cpu)),
                 cpu,
+                cores,
                 online_cpus: processor.online_cpus,
                 throttling: processor.throttling_data.filter(|data| data.periods > Some(0)),
                 memory_bytes: memory.usage,
@@ -156,9 +157,7 @@ impl Cores {
 // --- [SAMPLING]
 
 impl Docker {
-    pub fn usage(&self, id: &str, every: Duration) -> impl Stream<Item = ContainerUsage> {
-        stream::unfold((Instant::now(), None), move |(due, previous)| self.sampled(id, every, due, previous))
-    }
+    pub fn usage(&self, id: &str, every: Duration) -> impl Stream<Item = ContainerUsage> { stream::unfold((Instant::now(), None), move |(due, previous)| self.sampled(id, every, due, previous)) }
 
     async fn sampled(&self, id: &str, every: Duration, due: Instant, previous: Option<Measurements>) -> Option<(ContainerUsage, (Instant, Option<Measurements>))> {
         sleep_until(due).await;
@@ -170,9 +169,9 @@ impl Docker {
 
     pub async fn statistics(&self, id: &str, previous: Option<&Measurements>, deadline: Instant) -> ContainerUsage {
         const WINDOW: Duration = Duration::from_secs(1);
-        let (container, frame) = future::join(self.inspected_state(id, deadline), self.frame(id, deadline)).await;
+        let (container, sampled) = future::join(self.inspected_state(id, deadline), self.frame(id, deadline)).await;
         let held = container.as_ref().ok();
-        let sample = match (frame.and_then(|frame| Measurements::new(frame, held, previous)), previous) {
+        let sample = match (sampled.and_then(|frame| Measurements::new(frame, held, previous)), previous) {
             (Ok(Some(first)), None) if held.is_some() && Instant::now() + WINDOW < deadline => {
                 sleep(WINDOW).await;
                 let second = self.frame(id, deadline).await.and_then(|frame| Measurements::new(frame, held, Some(&first)));
@@ -269,12 +268,8 @@ impl fmt::Display for Measurements {
             self.online_cpus.map(|count| format!("online CPUs {count}")),
             self.throttling.as_ref().and_then(throttled),
         ];
-        let memory = [
-            size("used", self.memory_bytes),
-            size("working set", self.working_set_bytes),
-            size("anonymous", self.rss_bytes),
-            self.memory_limit_hits.map(|count| format!("limit hits {count}")),
-        ];
+        let memory =
+            [size("used", self.memory_bytes), size("working set", self.working_set_bytes), size("anonymous", self.rss_bytes), self.memory_limit_hits.map(|count| format!("limit hits {count}"))];
         line(out, "Sample", [Some(self.time.to_string()), self.tasks.map(|count| format!("tasks {count}"))])?;
         line(out, "CPU", processor)?;
         line(out, "Memory", memory)?;

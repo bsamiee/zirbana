@@ -247,12 +247,12 @@ fn effective_limits(host: &HostConfig, memory_swap: Option<i64>) -> Result<Map<S
 
 fn limit_changes(wanted: &HostConfig, held: &HostConfig) -> Result<(Vec<String>, Option<ContainerUpdateBody>), DockerError> {
     const UNLIMITED: i64 = -1;
-    let default_swap = wanted.memory.map(|limit| match held.memory_swap {
+    let default = wanted.memory.map(|limit| match held.memory_swap {
         Some(UNLIMITED) => UNLIMITED,
         _ => limit.saturating_mul(2),
     });
-    let swap = wanted.memory_swap.filter(|&limit| limit != 0).or(default_swap);
-    let (wanted, held) = (effective_limits(wanted, swap)?, effective_limits(held, held.memory_swap)?);
+    let wanted = effective_limits(wanted, wanted.memory_swap.filter(|&limit| limit != 0).or(default))?;
+    let held = effective_limits(held, held.memory_swap)?;
     let differs = |field: &&String| !wanted.get(*field).zip(held.get(*field)).is_some_and(|(wanted, held)| agrees(wanted, held) && agrees(held, wanted));
     let paths = |devices: Option<&Value>| devices.and_then(Value::as_array).into_iter().flatten().filter_map(|device| device.get("Path")).cloned().collect::<Vec<_>>();
     let applies = |field: &&String| match (field.as_str(), wanted.get(*field)) {
@@ -260,9 +260,10 @@ fn limit_changes(wanted: &HostConfig, held: &HostConfig) -> Result<(Vec<String>,
         ("MemorySwap", Some(limit)) => *limit != UNLIMITED,
         (_, limit) => paths(held.get(*field)).iter().all(|path| paths(limit).contains(path)),
     };
-    let (applied, fixed): (Vec<_>, Vec<_>) = wanted.keys().chain(held.keys()).unique().filter(differs).partition(applies);
-    let swap = applied.iter().any(|field| *field == "Memory").then(|| wanted.get_key_value("MemorySwap")).flatten();
-    let update = applied.into_iter().filter_map(|field| wanted.get_key_value(field)).chain(swap).map(|(field, limit)| (field.clone(), limit.clone())).collect::<Map<_, _>>();
-    let update = (!update.is_empty()).then(|| serde_json::from_value(Value::Object(update))).transpose()?;
+    let (live, fixed): (Vec<_>, Vec<_>) = wanted.keys().chain(held.keys()).unique().filter(differs).partition(applies);
+    let beside_memory = live.iter().any(|field| *field == "Memory").then(|| wanted.get_key_value("MemorySwap")).flatten();
+    let changes = live.into_iter().filter_map(|field| wanted.get_key_value(field)).chain(beside_memory).map(|(field, limit)| (field.clone(), limit.clone())).collect::<Map<_, _>>();
+    let update = (!changes.is_empty()).then(|| serde_path_to_error::deserialize(Value::Object(changes)));
+    let update = update.transpose().map_err(|source| DockerError::Decode { subject: "limits of a container".to_owned(), source })?;
     Ok((fixed.into_iter().map(|field| format!("HostConfig.{field}")).collect(), update))
 }

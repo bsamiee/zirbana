@@ -14,7 +14,7 @@ use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::names::Name;
 use zirbana::provider::Store;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
-use zirbana_docker::{DockerError, Host, Project};
+use zirbana_docker::{Host, Project};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;

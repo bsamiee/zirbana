@@ -10,7 +10,8 @@ use futures::future::OptionFuture;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
-use zirbana_docker::containers::{is_running, name_of};
+use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::containers::{is_running, labels, name_of, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, Project};
@@ -21,7 +22,7 @@ use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
 
 use super::{LOADS_WITHIN, Publication, refused};
 use crate::DeploymentError;
-use crate::containers::{pinned, read_file, write_file};
+use crate::containers::{pinned, write_file};
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
 use crate::services::traefik::{ADMINISTRATION, USER};

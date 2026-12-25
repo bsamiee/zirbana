@@ -97,7 +97,7 @@ impl Docker {
                 }
             }
         };
-        self.finishing(starting).await
+        self.finishing(Box::pin(starting)).await
     }
 }
 

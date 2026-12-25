@@ -1,7 +1,7 @@
 use core::net::{IpAddr, SocketAddr};
 use std::collections::{BTreeSet, HashMap};
 
-use bollard::models::{ContainerInspectResponse, MountType, Network};
+use bollard::models::{ContainerInspectResponse, MountType, Network, NetworkSettings, PortSummaryTypeEnum};
 use itertools::Itertools;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};

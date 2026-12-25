@@ -5,7 +5,7 @@ use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
-use zirbana_docker::DockerError;
+use zirbana_docker::{ConnectionError, DockerError};
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;

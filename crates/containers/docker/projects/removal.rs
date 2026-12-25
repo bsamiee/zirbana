@@ -68,8 +68,9 @@ pub struct Reaper {
 
 impl Reaper {
     async fn hold(&mut self, filters: [HashMap<String, Vec<String>>; 2]) -> Result<(), DockerError> {
-        let lines = filters.iter().map(|filter| serde_json::to_string(filter).map(|line| line + "\n")).collect::<Result<String, _>>()?;
-        self.input.write_all(lines.as_bytes()).await?;
+        for filter in &filters {
+            self.input.write_all(format!("{}\n", serde_json::to_string(filter)?).as_bytes()).await?;
+        }
         self.input.flush().await?;
         for _ in filters {
             self.answered().await?;
@@ -162,12 +163,12 @@ impl Docker {
     }
 
     async fn remove_containers(&self, filter: HashMap<String, Vec<String>>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
-        let held = self.containers(filter).await?;
-        each(held.iter().map(async |held| self.stop_and_remove(summary_id(held)?).await).collect(), bound).await.map(drop)
+        let listed = self.containers(filter).await?;
+        each(listed.iter().map(async |held| self.stop_and_remove(summary_id(held)?).await).collect(), bound).await.map(drop)
     }
 
     async fn remove_networks(&self, filter: HashMap<String, Vec<String>>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
-        let held = self.networks(filter).await?;
+        let listed = self.networks(filter).await?;
         let remove = async |held: &Network| {
             let name = held.name.as_deref().unwrap_or_default();
             let id = held.id.as_deref().ok_or_else(|| DockerError::missing(format!("ID of network {name}")))?;
@@ -179,11 +180,11 @@ impl Docker {
                 removed => removed,
             }
         };
-        each(held.iter().map(remove).collect(), bound).await.map(drop)
+        each(listed.iter().map(remove).collect(), bound).await.map(drop)
     }
 
     async fn remove_volumes(&self, filter: HashMap<String, Vec<String>>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
-        let held = self.volumes(filter).await?;
+        let listed = self.volumes(filter).await?;
         let remove = async |held: &Volume| match self.remove_volume(&held.name).await {
             Err(used) if used.status() == Some(409) => {
                 tracing::warn!(volume = held.name, used = %Report::new(used), "a volume of an ended scope stays while other containers use it");
@@ -191,7 +192,7 @@ impl Docker {
             }
             removed => removed,
         };
-        each(held.iter().map(remove).collect(), bound).await.map(drop)
+        each(listed.iter().map(remove).collect(), bound).await.map(drop)
     }
 }
 

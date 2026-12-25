@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::num::NonZero;
 use core::pin::{Pin, pin};
 use core::time::Duration;
@@ -10,7 +11,7 @@ use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerState, ExecConfig, ExecInspectResponse};
 use bollard::query_parameters::{EventsOptions, LogsOptions, WaitContainerOptions};
 use futures::future::{self, OptionFuture};
-use futures::{FutureExt, Stream, TryStreamExt};
+use futures::{Stream, TryStreamExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use zirbana_terminal::capture::Capture;
 
@@ -104,9 +105,10 @@ impl Docker {
                     LogOutput::StdOut { message } | LogOutput::Console { message } => stdout.extend(message),
                     LogOutput::StdIn { message: _ } => (),
                 }
-                future::ready((stdout.len() <= limits.bytes).ok_or_else(|| DockerError::OutputLimit { container: container.to_owned(), limit: limits.bytes }))
+                ready((stdout.len() <= limits.bytes).ok_or_else(|| DockerError::OutputLimit { container: container.to_owned(), limit: limits.bytes }))
             });
-            let (written, ()) = future::try_join(writing.map(Ok::<_, DockerError>), reading).await?;
+            let (written, read) = future::join(writing, reading).await;
+            read?;
             match (self.finished_exec(&id).await?, written) {
                 (0, Some(Err(failure))) if !is_unread(&failure) => Err(DockerError::from(failure)),
                 (status, _) => Ok(Output { stdout, stderr: stderr.finish().into(), status }),
@@ -159,7 +161,7 @@ impl Docker {
         let options = LogsOptions { stderr: true, stdout: true, tail: lines.to_string(), ..LogsOptions::default() };
         let reading = self.api().logs(container, Some(options)).map_ok(LogOutput::into_bytes).try_fold(Capture::new(EACH_END), |mut printed, bytes| {
             printed.push(&bytes);
-            future::ready(Ok(printed))
+            ready(Ok(printed))
         });
         let printed = within(limit, container, reading).await?;
         Ok(String::from_utf8_lossy(&Vec::from(printed.finish())).trim_end().to_owned())

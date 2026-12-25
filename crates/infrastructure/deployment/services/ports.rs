@@ -58,9 +58,9 @@ impl Operations {
         let started = parts.iter().flat_map(|(owners, _)| owners).collect::<BTreeSet<_>>();
         let idle = units.values().chain(unread.iter().map(|(owner, _)| owner)).filter(|owner| !started.contains(owner)).cloned().collect::<BTreeSet<_>>();
         let parts = parts.into_iter().chain(idle.into_iter().map(|owner| (BTreeSet::from([owner]), Plan::default())));
-        let groups = parts.map(|(owners, plan)| {
+        let groups = parts.map(|(owners, part)| {
             let operations = Self {
-                plan,
+                plan: part,
                 instances: instances.extract_if(.., |address, _| owners.contains(address)).collect(),
                 units: units.iter().filter(|(_, owner)| owners.contains(owner)).map(|(unit, owner)| (unit.clone(), owner.clone())).collect(),
                 unread: unread.extract_if(.., |(owner, _)| owners.contains(owner)).collect(),

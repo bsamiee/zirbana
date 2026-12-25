@@ -13,7 +13,7 @@ use nonempty_collections::NEVec;
 
 use crate::client::Docker;
 use crate::containers::comparison::agrees;
-use crate::containers::{ContainerSpec, id_of, is_running, summary_id};
+use crate::containers::{ContainerSpec, id_of, is_running, names, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found, unclaimed};
 use crate::projects::{Namespace, Project, filters, warn};
 
@@ -34,7 +34,7 @@ impl Membership {
     fn read(network: NetworkInspect, listed: &[ContainerSummary]) -> Result<Self, DockerError> {
         let name = network.name.unwrap_or_default();
         let id = network.id.ok_or_else(|| DockerError::missing(&name))?;
-        let is_named = |container: &ContainerSummary, endpoint: &EndpointResource| container.names.iter().flatten().any(|name| Some(name.trim_start_matches('/')) == endpoint.name.as_deref());
+        let is_named = |container: &ContainerSummary, endpoint: &EndpointResource| names(container).any(|held| Some(held) == endpoint.name.as_deref());
         let holder = |key: &str, endpoint: &EndpointResource| {
             let is_between = key.starts_with("ep-");
             listed.iter().find(|container| if is_between { is_named(container, endpoint) } else { container.id.as_deref() == Some(key) })
@@ -43,7 +43,7 @@ impl Membership {
             let mut joined = container.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::values));
             joined.any(|endpoint| endpoint.network_id.as_ref() == Some(&id))
         };
-        let member = |container: &ContainerSummary| summary_id(container).map(|id| (id.to_owned(), Some(container.clone())));
+        let member = |container: &ContainerSummary| summary_id(container).map(|member| (member.to_owned(), Some(container.clone())));
         let attached = network.containers.into_iter().flatten().map(|(key, endpoint)| holder(&key, &endpoint).map_or(Ok((key, None)), member));
         let members = attached.chain(listed.iter().filter(has_joined).map(member)).collect::<Result<_, DockerError>>()?;
         Ok(Self { id, name, members })
@@ -178,19 +178,19 @@ fn aliased(held: &ContainerInspectResponse) -> BTreeMap<String, EndpointSettings
     stated.collect()
 }
 
-fn addresses(held: &ContainerInspectResponse) -> BTreeSet<[Option<&str>; 3]> {
-    endpoints(held).map(|(_, endpoint)| [&endpoint.network_id, &endpoint.ip_address, &endpoint.global_ipv6_address].map(Option::as_deref)).collect()
+fn addresses(held: &ContainerInspectResponse) -> BTreeSet<[Option<String>; 3]> {
+    endpoints(held).map(|(_, endpoint)| [&endpoint.network_id, &endpoint.ip_address, &endpoint.global_ipv6_address].map(Clone::clone)).collect()
 }
 
 impl Docker {
     pub(crate) async fn attach_aliases(&self, container: &str, networks: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
-        let before = self.container(container).await?;
+        let running = async || Ok::<_, DockerError>(self.container(container).await?.filter(is_running).as_ref().map(addresses));
+        let before = running().await?;
         for (network, endpoint) in networks {
-            self.rejoin(container, network, endpoint.clone(), None).await?;
+            Box::pin(self.rejoin(container, network, endpoint.clone(), None)).await?;
         }
-        let after = self.container(container).await?.filter(is_running);
-        match before.zip(after) {
-            Some((before, after)) if addresses(&before) != addresses(&after) => self.api().restart_container(container, None).await.map_err(DockerError::operation("restart", container)),
+        match before.zip(running().await?) {
+            Some((before, after)) if before != after => self.api().restart_container(container, None).await.map_err(DockerError::operation("restart", container)),
             _ => Ok(()),
         }
     }
@@ -204,7 +204,7 @@ impl Docker {
                 ipv6_address: endpoint.global_ipv6_address.clone(),
                 ..stated.ipam_config.clone().unwrap_or_default()
             });
-            self.rejoin(container, &network, EndpointSettings { aliases: None, ..stated }, pinned).await?;
+            Box::pin(self.rejoin(container, &network, EndpointSettings { aliases: None, ..stated }, pinned)).await?;
         }
         Ok(())
     }

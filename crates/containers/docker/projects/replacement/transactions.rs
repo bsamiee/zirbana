@@ -99,9 +99,7 @@ pub(crate) struct Transaction {
 }
 
 impl Transaction {
-    pub(super) fn begin(name: &str, retention: Retention) -> Self {
-        Self { id: format!("{}-{}-{}", key(name), Uuid::new_v4().simple(), retention != Retention::Remove), records: Vec::new() }
-    }
+    pub(super) fn begin(name: &str, retention: Retention) -> Self { Self { id: format!("{}-{}-{}", key(name), Uuid::new_v4().simple(), retention != Retention::Remove), records: Vec::new() } }
 
     pub(crate) fn read<'held>(project: &Project, containers: impl IntoIterator<Item = Named<'held>>) -> Vec<Self> {
         let read = containers.into_iter().filter_map(|held| Record::read(project, held)).into_group_map();

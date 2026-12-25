@@ -7,6 +7,7 @@ use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{NetworkInspect, SystemInfo};
+use futures::future::BoxFuture;
 use futures::{Stream, StreamExt, future, stream};
 use oci_spec::image::Platform;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -69,7 +70,7 @@ impl Docker {
         Self { api, ..self }
     }
 
-    pub(crate) async fn finishing<T, E>(&self, effect: impl Future<Output = Result<T, E>> + Send + 'static) -> Result<T, E>
+    pub(crate) async fn finishing<T, E>(&self, effect: BoxFuture<'static, Result<T, E>>) -> Result<T, E>
     where
         T: Send + 'static,
         E: From<DockerError> + Send + 'static,

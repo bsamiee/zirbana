@@ -23,13 +23,13 @@ async fn waited(fault: Fault, line: &Arc<Line>) -> Outcome<()> {
     let id = engine.create(&spec).await?;
     engine.api().start_container(&id, None).await?;
     let (docker, wire) = cut(home.path(), line)?;
-    drop(line.until_killed(docker.wait_ready(&spec, &id)).await);
+    drop(Box::pin(line.until_killed(docker.wait_ready(&spec, &id))).await);
     drop(docker);
     let helpers = async || engine.project_containers(&Project::helper(project.namespace.clone())).await;
     let left = helpers().await?;
     let _dropped = (fault == Fault::Dropped).then_some(wire);
     let later = Timestamp::now() + ENDING;
-    let sweep = Sweep { namespace: &project.namespace, home: "", deadlines: home.path(), now: later, helpers_before: later, bound: BOUND };
+    let sweep = Sweep { namespace: &project.namespace, home: "", deadlines: home.path(), now: later, bound: BOUND };
     engine.remove_expired(sweep).await.map_err(shown)?;
     for helper in left.into_iter().chain(helpers().await?).filter_map(|held| held.id) {
         removed(&engine, &helper).await?;

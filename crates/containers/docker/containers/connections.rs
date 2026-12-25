@@ -49,14 +49,14 @@ wait"#;
         let printed = self.capture(container, config, None, limits).await?.success(container, "nc".to_owned())?;
         let printed = String::from_utf8_lossy(&printed);
         let answers = printed.lines().filter_map(|line| {
-            let [status, command, reason] = line.splitn(3, '\t').collect_array()?;
-            Some((command, (status.parse::<i64>().ok()?, reason)))
+            let [status, dialed, reason] = line.splitn(3, '\t').collect_array()?;
+            Some((dialed, (status.parse::<i64>().ok()?, reason)))
         });
         let answers = answers.collect::<HashMap<_, _>>();
-        let unreached = dials.into_iter().filter_map(|(end, command)| match answers.get(command.as_str()) {
+        let unreached = dials.into_iter().filter_map(|(end, dialed)| match answers.get(dialed.as_str()) {
             Some((0, _)) => None,
-            Some(&(status, reason)) => Some((end, DockerError::Exited { container: container.to_owned(), command, status, stderr: reason.to_owned() })),
-            None => Some((end, DockerError::missing(command))),
+            Some(&(status, reason)) => Some((end, DockerError::Exited { container: container.to_owned(), command: dialed, status, stderr: reason.to_owned() })),
+            None => Some((end, DockerError::missing(dialed))),
         });
         Ok(unreached.collect())
     }
@@ -86,15 +86,15 @@ impl Docker {
         Ok(match self.host() {
             #[cfg(feature = "ssh")]
             Host::Ssh(connection) => {
-                let loopback = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                let loopback = |number| SocketAddr::from((Ipv4Addr::LOCALHOST, number));
                 let forward = connection.forward_local(loopback(0), loopback(port.get()).into()).await?;
-                let port = forward.port();
+                let local = forward.port();
                 let closing = async move {
                     if let Err(error) = forward.close().await {
-                        tracing::warn!(%port, error = %Report::new(&error), "a forwarded port ended in failure");
+                        tracing::warn!(port = %local, error = %Report::new(&error), "a forwarded port ended in failure");
                     }
                 };
-                Tunnel { port, closing: closing.boxed() }
+                Tunnel { port: local, closing: closing.boxed() }
             }
             Host::Socket(_) | Host::VirtualMachine(_) => Tunnel { port, closing: ready(()).boxed() },
         })
@@ -156,10 +156,10 @@ impl Docker {
         let Some(held) = self.container(id).await?.filter(is_running) else { return Ok(None) };
         let mode = held.host_config.as_ref().and_then(|host| host.network_mode.as_deref()).unwrap_or_default();
         (mode != "host" && !mode.starts_with("container:")).ok_or_else(|| DockerError::SharedNetwork { container: id.to_owned() })?;
-        match self.count_accepted(namespace, id, held).await {
+        match Box::pin(self.count_accepted(namespace, id, held)).await {
             Ok(accepted) => Ok(Some(accepted)),
             Err(failure) => match self.container(id).await {
-                Ok(held) if !held.as_ref().is_some_and(is_running) => Ok(None),
+                Ok(current) if !current.as_ref().is_some_and(is_running) => Ok(None),
                 _ => Err(failure),
             },
         }
@@ -204,9 +204,9 @@ fn rules(container: &str, networks: &HashMap<String, EndpointSettings>) -> Resul
         Some(network.map(|network| (destination, network.trunc())).map_err(malformed))
     });
     let grouped = parsed.collect::<Result<BTreeSet<_>, _>>()?.into_iter().into_group_map();
-    let rules = grouped.into_iter().sorted().map(|(destination, networks)| {
-        let networks = networks.iter().join(", ");
-        format!("add rule netdev activity egress {destination} {{ {networks} }} tcp flags & (syn | ack) == syn | ack counter name accepted")
+    let rules = grouped.into_iter().sorted().map(|(destination, addresses)| {
+        let set = addresses.iter().join(", ");
+        format!("add rule netdev activity egress {destination} {{ {set} }} tcp flags & (syn | ack) == syn | ack counter name accepted")
     });
     Ok(rules.into_iter().join("\n"))
 }

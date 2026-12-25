@@ -124,7 +124,7 @@ impl Docker {
                 failed => DockerError::cleaned(failed, docker.run_as_root(&namespace, &id, &["rm", "-f", "--"], &[&staged]).await),
             }
         };
-        self.finishing(replacing).await
+        self.finishing(Box::pin(replacing)).await
     }
 
     async fn run_as_root(&self, namespace: &Namespace, container: &str, command: &[&str], paths: &[&str]) -> Result<(), DockerError> {
@@ -145,8 +145,8 @@ impl Docker {
 
     async fn run_beside(&self, namespace: &Namespace, container: &str, host: HostConfig, command: Vec<String>) -> Result<(), DockerError> {
         let invocation = command.join(" ");
-        let helper = HelperContainer::with_curl(self, namespace, host).await?;
-        helper.scoped(async |helper| helper.run(command, Limits { .. }).await?.success(container, invocation).map(drop)).await
+        let started = HelperContainer::with_curl(self, namespace, host).await?;
+        started.scoped(async |helper| helper.run(command, Limits { .. }).await?.success(container, invocation).map(drop)).await
     }
 }
 

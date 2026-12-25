@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bollard::models::PortBinding;
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::SecretString;

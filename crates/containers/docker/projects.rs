@@ -191,17 +191,18 @@ impl Docker {
 
     pub async fn observe_project(&self, project: &Project, bound: NonZero<usize>) -> Result<Observation, NEVec<DockerError>> {
         let prefix = regex_syntax::escape(&project.container_name(""));
-        let containers = async {
+        let inspecting = async {
             let owned = self.project_containers(project).await?;
             let ids = owned.iter().map(|held| summary_id(held).map(str::to_owned)).collect::<Result<BTreeSet<_>, _>>()?;
             self.inspected_containers(&ids, bound).await
         };
-        let listed = self.containers(filters("name", vec![format!("^/{prefix}")])).map_err(NEVec::from);
-        let (containers, listed, networks, volumes) = future::join4(containers, listed, self.project_networks(project, bound), self.project_volumes(project, &prefix)).await;
-        let observed = Validated::from(containers)
-            .map4(Validated::from(listed), Validated::from(networks), Validated::from(volumes), |containers, listed, networks, volumes| (containers, listed, networks, volumes));
-        let (mut containers, listed, (mut networks, memberships), Inventory { volumes, is_complete }) =
-            observed.ok().map_err(|failures| failures.into_nonempty_iter().flat_map(identity).collect::<NEVec<_>>())?;
+        let listing = self.containers(filters("name", vec![format!("^/{prefix}")])).map_err(NEVec::from);
+        let (inspected, named, joined, stored) = future::join4(inspecting, listing, self.project_networks(project, bound), self.project_volumes(project, &prefix)).await;
+        let observed = Validated::from(inspected).map4(Validated::from(named), Validated::from(joined), Validated::from(stored), |containers, listed, (networks, memberships), inventory| {
+            (containers, listed, networks, memberships, inventory)
+        });
+        let observed = observed.ok().map_err(|failures| failures.into_nonempty_iter().flat_map(identity).collect::<NEVec<_>>());
+        let (mut containers, listed, mut networks, memberships, Inventory { volumes, is_complete }) = observed?;
 
         let ids = |held: &[ContainerInspectResponse]| held.iter().filter_map(|held| held.id.clone()).collect::<BTreeSet<_>>();
         let members = |owner: &Project| memberships.iter().flat_map(|membership| membership.owned_by(owner)).cloned().collect::<BTreeSet<_>>();
@@ -211,8 +212,8 @@ impl Docker {
         containers.extend(arrived);
 
         let helpers = members(&Project::helper(project.namespace.clone()));
-        let remaining = |members: BTreeMap<String, _>| members.into_keys().filter(|member| !gone.contains(member)).collect::<BTreeSet<_>>();
-        let network_members = memberships.into_iter().map(|Membership { id, members, .. }| (id, remaining(members))).collect::<BTreeMap<_, _>>();
+        let remaining = |membership: Membership| (membership.id, membership.members.into_keys().filter(|member| !gone.contains(member)).collect());
+        let network_members = memberships.into_iter().map(remaining).collect::<BTreeMap<_, _>>();
         networks.retain(|held| !project.owns(held.labels.as_ref()) || held.id.as_ref().is_some_and(|id| network_members.contains_key(id)));
         Ok(Observation { containers, networks, network_members, helpers, listed, volumes, volumes_complete: is_complete, ..Observation::default() })
     }

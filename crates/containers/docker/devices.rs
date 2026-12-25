@@ -98,7 +98,7 @@ pub(crate) fn mapped(host: &HostConfig) -> impl Iterator<Item = &Path> { host.de
 
 pub(crate) fn are_apart(one: &str, other: &str) -> bool {
     let identities = Identity::of(one).zip(Identity::of(other));
-    identities.is_some_and(|(one, other)| discriminant(&one) == discriminant(&other) && one != other)
+    identities.is_some_and(|(left, right)| discriminant(&left) == discriminant(&right) && left != right)
 }
 
 fn qualified(name: &str) -> String { if name.contains('=') { name.to_owned() } else { format!("{NVIDIA}={name}") } }
@@ -131,15 +131,14 @@ impl Accelerators {
         let processes = computing(machine, &machine.require_success(processes, || "nvidia-smi --query-compute-apps".to_owned())?)?;
         let devices = distinct(&offered, &gpus);
         (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: machine.host().into_owned() })?;
-        let holder = |container: &ContainerInspectResponse| match workload(container) {
+        let holder_of = |container: &ContainerInspectResponse| match workload(container) {
             Some(name) => Holder::Workload(name.to_owned()),
             None => Holder::Container(name_of(container).unwrap_or_default().to_owned()),
         };
-        let assigned = containers.values().map(|container| Ok((holder(container), assigned(container, &gpus, &devices)?))).collect::<Result<BTreeMap<_, _>, DeviceError>>()?;
+        let assigned = containers.values().map(|container| Ok((holder_of(container), assigned(container, &gpus, &devices)?))).collect::<Result<BTreeMap<_, _>, DeviceError>>()?;
         let instances = gpus.iter().filter(|(name, _)| matches!(Identity::of(name), Some(Identity::Instance(_)))).flat_map(|(_, nodes)| nodes).collect::<BTreeSet<_>>();
         let used = processes.iter().filter_map(|Process { id, gpu, containers: ids }| {
-            let container = ids.iter().find_map(|id| containers.get(id));
-            let holder = container.map_or(Holder::Process(*id), &holder);
+            let holder = ids.iter().find_map(|container| containers.get(container)).map_or(Holder::Process(*id), holder_of);
             match gpus.get(gpu) {
                 Some(nodes) => Some(Ok((holder, nodes.iter().collect()))),
                 None if assigned.get(&holder).is_some_and(|nodes| !nodes.is_empty()) => None,
@@ -149,7 +148,7 @@ impl Accelerators {
         });
         let used = used.collect::<Result<Vec<_>, _>>()?;
         let held = assigned.into_iter().chain(used).collect::<Vec<_>>();
-        let holders = |device: &BTreeSet<String>| held.iter().filter(|(_, nodes)| device.iter().all(|node| nodes.contains(node))).map(|(holder, _)| holder.clone()).collect();
+        let holders = |device: &BTreeSet<String>| held.iter().filter(|(_, nodes)| device.iter().all(|node| nodes.contains(node))).map(|(by, _)| by.clone()).collect();
         Ok(Self { devices: devices.into_iter().map(|(nodes, name)| (name.to_owned(), holders(nodes))).collect() })
     }
 }
@@ -168,8 +167,8 @@ fn assigned<'gpu>(
 ) -> Result<BTreeSet<&'gpu String>, DeviceError> {
     let (host, environment) = (container.host_config.as_ref(), container.config.as_ref().and_then(|config| config.env.as_deref()));
     let unknown = || DeviceError::Assignments { container: name_of(container).unwrap_or_default().to_owned() };
-    let names = host.map_or_default(|host| requested(host, environment));
-    let named = names.iter().filter(|name| is_gpu(name)).map(|name| gpus.get(name).ok_or_else(unknown)).collect::<Result<Vec<_>, _>>()?;
+    let stated = host.map_or_default(|host| requested(host, environment));
+    let named = stated.iter().filter(|name| is_gpu(name)).map(|name| gpus.get(name).ok_or_else(unknown)).collect::<Result<Vec<_>, _>>()?;
     let paths = host.into_iter().flat_map(mapped);
     let reached = paths.flat_map(|path| devices.keys().copied().filter(move |nodes| nodes.iter().any(|node| Path::new(node).starts_with(path))));
     Ok(named.into_iter().chain(reached).flatten().collect())

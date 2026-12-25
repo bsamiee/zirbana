@@ -76,7 +76,7 @@ impl Docker {
     pub async fn image(&self, name: &str, platform: Option<&Platform>) -> Result<Option<Image>, DockerError> {
         const WITHOUT_CONTENT: &str = "missing field `Type`";
         let wanted = platform.map(serde_json::to_string).transpose()?;
-        let options = wanted.map(|platform| InspectImageOptions { platform: Some(platform), ..InspectImageOptions::default() });
+        let options = wanted.map(|wanted| InspectImageOptions { platform: Some(wanted), ..InspectImageOptions::default() });
         let held = match self.api().inspect_image(name, options).await {
             Err(Error::JsonDataError { message, .. }) if message.starts_with(WITHOUT_CONTENT) => None,
             answer => found(answer)?,
@@ -153,7 +153,7 @@ impl Docker {
         };
         if !layout.names().is_empty() {
             let naming = self.clone().give_names(digest.to_owned(), layout.names().to_vec(), served);
-            self.finishing(naming).await?;
+            self.finishing(Box::pin(naming)).await?;
         }
         self.image(digest, Some(platform)).await?.ok_or_else(|| DockerError::ImageMissing { image: digest.to_owned() })
     }

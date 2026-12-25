@@ -17,8 +17,8 @@ use validated::Validated;
 
 pub(crate) use self::occupancy::Occupancy;
 use self::occupancy::is_same_storage;
-use self::transactions::{Stage, retained_address};
 pub(crate) use self::transactions::{Named, Phase, Record, Transaction};
+use self::transactions::{Stage, retained_address};
 use crate::client::Docker;
 use crate::containers::comparison::Difference;
 use crate::containers::health::NotReady;
@@ -119,7 +119,7 @@ impl Docker {
         let replacement = Replacement::new(project, transaction, retention, candidates)?;
         let (docker, abandoned) = (self.clone(), CancellationToken::new());
         let _caller = abandoned.clone().drop_guard();
-        self.finishing(async move { docker.perform(&replacement, &abandoned).await }).await
+        self.finishing(Box::pin(async move { docker.perform(&replacement, &abandoned).await })).await
     }
 
     async fn candidate(&self, Member { spec, predecessor, .. }: Member, retention: Retention, receipt: String) -> Result<Candidate, DockerError> {
@@ -296,23 +296,22 @@ impl Docker {
             return Ok(());
         }
         let (docker, project) = (self.clone(), project.clone());
-        self.finishing(async move {
-            let settling = transactions.iter().map(|transaction| docker.settled(&project, transaction, handover));
-            all(future::join_all(settling).await.into_iter().filter_map(Result::err).flatten().collect())
-        })
-        .await
+        let settling = async move {
+            let settled = transactions.iter().map(|transaction| docker.settled(&project, transaction, handover));
+            all(future::join_all(settled).await.into_iter().filter_map(Result::err).flatten().collect())
+        };
+        self.finishing(Box::pin(settling)).await
     }
 
     async fn settled(&self, project: &Project, transaction: &Transaction, handover: Handover) -> Result<(), NEVec<DockerError>> {
-        let handover = match (transaction.phase(), handover) {
+        let direction = match (transaction.phase(), handover) {
             (Phase::Kept, Handover::Resume) => return Ok(()),
-            (Phase::Leaving(asked), Handover::Resume) => asked,
+            (Phase::Preparing, Handover::Complete | Handover::Archive) | (Phase::Leaving(_), Handover::RollBack) => return Err(transaction.conflict(ConflictOwner::Replacement).into()),
             (Phase::Installed, Handover::Resume) => self.confirmed(project, transaction).await?,
             (Phase::Preparing, Handover::Resume) => Handover::RollBack,
-            (Phase::Preparing, Handover::Complete | Handover::Archive) | (Phase::Leaving(_), Handover::RollBack) => return Err(transaction.conflict(ConflictOwner::Replacement).into()),
-            (_, asked) => asked,
+            (Phase::Leaving(asked), Handover::Resume) | (_, asked) => asked,
         };
-        match handover {
+        match direction {
             Handover::RollBack => self.restore(project, transaction).await,
             forward => Ok(self.finish(project, transaction, forward).await?),
         }

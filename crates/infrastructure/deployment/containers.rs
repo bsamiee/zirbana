@@ -61,9 +61,7 @@ pub fn declared(
     (observed, deadlines): (&[ContainerInspectResponse], &BTreeMap<String, Deadline>),
 ) -> Result<ContainerSpec, DeploymentError> {
     let name = project.container_name(container.id.name());
-    let labels = expiry(container.lifetime)?
-        .map(|lifetime| lifetime.deadline(project, &name, observed, deadlines, now).map(|deadline| lifetime.labels(&project.namespace, deadline)))
-        .transpose()?;
+    let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.deadline(project, &name, observed, deadlines, now).map(|deadline| lifetime.labels(&project.namespace, deadline))).transpose()?;
     spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])
 }
 
@@ -141,7 +139,7 @@ pub(crate) async fn planned(
     let folder = home.path(Location::Directory(Directory::Deadlines));
     let expiring = containers.iter().filter_map(|container| {
         let ended = ended_lifetime(project, &container.id.to_string(), &folder);
-        expiry(container.lifetime).map(|lifetime| lifetime.map(|lifetime| (project.container_name(container.id.name()), (ended, lifetime)))).transpose()
+        expiry(container.lifetime).map(|expiring| expiring.map(|expiring| (project.container_name(container.id.name()), (ended, expiring)))).transpose()
     });
     let expiring = expiring.collect::<Result<BTreeMap<_, _>, _>>()?;
     let held = observed.containers.iter().filter(|container| name_of(container).is_some_and(|name| expiring.contains_key(name))).filter_map(|container| container.id.as_deref());
@@ -152,7 +150,7 @@ pub(crate) async fn planned(
         Deadline::decode(file, read.get(file)?).inspect_err(unreadable).ok().map(|deadline| ((*id).to_owned(), deadline))
     });
     let deadlines = recorded.collect::<BTreeMap<_, _>>();
-    let has_ended = |(ended, lifetime): &(PathBuf, zirbana_docker::expiry::Lifetime)| read.get(ended).is_some_and(|record| lifetime.has_ended(record));
+    let has_ended = |(ended, policy): &(PathBuf, zirbana_docker::expiry::Lifetime)| read.get(ended).is_some_and(|record| policy.has_ended(record));
     let has_expired = |container: &Container<_>| expiring.get(&project.container_name(container.id.name())).is_some_and(has_ended);
     let protected = observed.containers.iter().filter(|container| ingress.is_some_and(|scope| scope.protects(container)));
     let handed = protected.filter_map(|container| ContainerScope::declared(project, container)).collect::<BTreeSet<_>>();

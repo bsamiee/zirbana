@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::iter;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
@@ -132,9 +133,9 @@ impl Docker {
         let closed = OptionFuture::from(closing).await.unwrap_or(Ok(()));
         closed.unwrap_or_else(|error| tracing::warn!(container = name, error = %Report::new(&error), "could not remove a probe's helper container, which ends with its connection"));
         match outcome {
-            Err(DockerError::NotReady { name, reason: NotReady::Failed { command, status, output: None } }) => {
+            Err(DockerError::NotReady { reason: NotReady::Failed { command, status, output: None }, .. }) => {
                 let output = self.tail_logs(&id, 8, probe.longest_pause()).await.ok();
-                Err(DockerError::NotReady { name, reason: NotReady::Failed { command, status, output } })
+                Err(DockerError::NotReady { name: name.to_owned(), reason: NotReady::Failed { command, status, output } })
             }
             outcome => outcome,
         }
@@ -178,7 +179,7 @@ impl Waiting<'_> {
         let filters = HashMap::from([("container".to_owned(), vec![id.to_owned()]), ("event".to_owned(), CHANGES.map(str::to_owned).into())]);
         let options = EventsOptions { since: known, filters: Some(filters), ..EventsOptions::default() };
         let events = self.docker.allows_idle().then(|| self.docker.api().events(Some(options)));
-        stream::iter(events).flatten().take_while(|event| future::ready(event.is_ok()))
+        stream::iter(events).flatten().take_while(|event| ready(event.is_ok()))
     }
 
     async fn expired(&mut self, id: &str) -> DockerError {
@@ -226,7 +227,7 @@ impl Waiting<'_> {
 
     async fn checked(&self, id: &str, held: &ContainerInspectResponse, check: Option<Vec<String>>) -> Result<Readiness, DockerError> {
         let status = held.state.as_ref().and_then(|state| state.health.as_ref()?.status);
-        let has_passed = last_check(held).is_some_and(|check| check.exit_code == Some(0) && check.start != self.checked_before);
+        let has_passed = last_check(held).is_some_and(|last| last.exit_code == Some(0) && last.start != self.checked_before);
         match (check, status) {
             (None, _) => Ok(Readiness::Ready),
             (Some(_), Some(HealthStatusEnum::STARTING)) => Ok(Readiness::Checking),
@@ -255,8 +256,7 @@ impl Waiting<'_> {
             Host::VirtualMachine(_) => silent_ports(held, self.probe.longest_dial()).await?,
             _ => BTreeSet::new(),
         };
-        let unpublished = (!silent.is_empty()).then(|| NotReady::Unpublished(silent));
-        Ok(unpublished.map_or(Readiness::Ready, |reason| Readiness::Unready(Some(reason))))
+        Ok(if silent.is_empty() { Readiness::Ready } else { Readiness::Unready(Some(NotReady::Unpublished(silent))) })
     }
 }
 
@@ -269,14 +269,14 @@ impl Docker {
         let Attached { id, input: _input, output } = self.attach_exec(container, ExecConfig { cmd: Some(words), ..ExecConfig::default() }).await?;
         let printed = output.map_ok(LogOutput::into_bytes).try_fold(Capture::new(EXPLANATION), |mut printed, bytes| {
             printed.push(&bytes);
-            future::ready(Ok(printed))
+            ready(Ok(printed))
         });
         let printed = printed.await?;
         Ok(match self.exit_status(&id).await? {
             0 => Readiness::Ready,
             status => {
-                let output = String::from_utf8_lossy(&Vec::from(printed.finish())).trim_end().to_owned();
-                Readiness::Unready(Some(NotReady::Failed { command, status, output: Some(output) }))
+                let explanation = String::from_utf8_lossy(&Vec::from(printed.finish())).trim_end().to_owned();
+                Readiness::Unready(Some(NotReady::Failed { command, status, output: Some(explanation) }))
             }
         })
     }

@@ -1,6 +1,5 @@
-use core::fmt;
-use core::iter;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::BTreeSet;
 use std::error::Report;
 use std::io;
@@ -188,8 +187,10 @@ impl DockerError {
 impl From<Error> for DockerError {
     fn from(source: Error) -> Self {
         match source {
-            Error::DockerResponseServerError { status_code: 400, ref message } if message.strip_prefix("client version ").is_some_and(|rest| rest.contains(" is too new")) => Self::Outdated { source },
-            Error::DockerResponseServerError { status_code: 500, ref message } if let Some(port) = ports::allocated(message) => Self::PortAllocated { port, source },
+            Error::DockerResponseServerError { status_code: 400, message } if message.strip_prefix("client version ").is_some_and(|rest| rest.contains(" is too new")) =>
+                Self::Outdated { source: Error::DockerResponseServerError { status_code: 400, message } },
+            Error::DockerResponseServerError { status_code: 500, message } if let Some(port) = ports::allocated(&message) =>
+                Self::PortAllocated { port, source: Error::DockerResponseServerError { status_code: 500, message } },
             Error::IOError { err } => match Self::from(err) {
                 Self::Io(err) => Self::Engine(Error::IOError { err }),
                 held => held,
@@ -202,8 +203,8 @@ impl From<Error> for DockerError {
 
 impl From<io::Error> for DockerError {
     fn from(source: io::Error) -> Self {
-        let held = source.downcast::<Self>().or_else(|source| source.downcast::<Error>().map(Self::from));
-        held.unwrap_or_else(|source| lost_connection(&source).map_or(Self::Io(source), Self::Unreachable))
+        let held = source.downcast::<Self>().or_else(|other| other.downcast::<Error>().map(Self::from));
+        held.unwrap_or_else(|other| lost_connection(&other).map_or(Self::Io(other), Self::Unreachable))
     }
 }
 

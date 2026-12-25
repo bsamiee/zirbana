@@ -2,7 +2,7 @@ use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bollard::models::{ContainerInspectResponse, ContainerSummary, DeviceRequest, RestartPolicyNameEnum};
+use bollard::models::{ContainerSummary, DeviceRequest};
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
 use zirbana::names::Name;

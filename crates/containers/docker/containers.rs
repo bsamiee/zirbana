@@ -186,7 +186,7 @@ impl Docker {
             Some(_) => Err(DockerError::from(Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })),
             None => Err(DockerError::InputChanged { resource: Resource::Volume(volume.to_owned()) }),
         });
-        future::try_join_all(checking).await?;
+        future::join_all(checking).await.into_iter().collect::<Result<(), _>>()?;
         let stated = body.labels.clone().unwrap_or_default();
         let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
         match self.api().create_container(Some(options), body).await {
@@ -247,7 +247,7 @@ impl Docker {
             }));
             removed.await.into_iter().collect::<Result<(), DockerError>>()
         };
-        self.finishing(removing).await
+        self.finishing(Box::pin(removing)).await
     }
 
     pub(crate) async fn stop_and_retire(&self, container: &str, carried: &BTreeSet<String>) -> Result<(), DockerError> {
@@ -284,7 +284,7 @@ impl Docker {
 
     async fn anonymous_volumes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
         let mounted = held.mounts.iter().flatten().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.name.as_deref()).unique();
-        let volumes = future::try_join_all(mounted.map(|name| self.volume(name))).await?;
+        let volumes = future::join_all(mounted.map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(volumes.into_iter().flatten().filter(|volume| volume.labels.contains_key(ANONYMOUS)).map(|volume| volume.name).collect())
     }
 }
