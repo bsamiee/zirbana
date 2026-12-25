@@ -74,8 +74,11 @@ async fn routes_traefik_refuses_leave_the_previous_ones_serving_and_name_what_is
         assert_eq!(asked(&address, HOST, "/")?, Some(old), "beside the invalid {invalid}");
     }
     proxy.host.write(&neighbor, None).await?;
+    proxy.host.exec("rm \"$(command -v awk)\"", "").await?;
+    let uncounted = proxy.hand_over(&proxy.prepare(FILE, &second, &proxy.loaded().await?, None).await?, &second, WITHIN, Duration::from_secs(1)).await;
+    assert_matches!(uncounted, Err(HandOverError::Unobserved(_)), "connections nobody could count are not a passed deadline");
     let nothing = Routes::default();
-    proxy.hand_over(&proxy.prepare(FILE, &nothing, &proxy.loaded().await?, None).await?, &nothing, WITHIN, WITHIN).await?;
+    proxy.install(FILE, &nothing, WITHIN).await?;
     assert_eq!((proxy.installed(FILE).await?, asked(&address, HOST, "/")?), (None, None), "no routes leave no file");
     Ok(())
 }

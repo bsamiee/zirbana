@@ -20,10 +20,8 @@ Entries of a phase proceed in parallel unless one names another under `Needs`. `
 
 Existing operations still lack these points, which precede phase 1:
 - Native identities, addresses and host keys reach later changes as typed outputs of the change that made them
-- Saved plans accept what an earlier run of the same plan already did
 - Rollback knows for each app which migrations ran, and an app keeps its volumes under a new name
 - No command, plan or log prints a secret
-- Commands end when their terminal goes away
 
 ## [01]-[ONE_MACHINE]
 

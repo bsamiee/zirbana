@@ -42,6 +42,8 @@ where Account: Natives<Self::Native>
 
     fn rows<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Self::Native, ProviderError>> { account.rows(Self::ENDPOINT, lookup) }
 
+    async fn fetch(account: &Account, id: &str) -> Result<Option<Self::Native>, ProviderError> { account.fetch(Self::ENDPOINT, id).await }
+
     async fn observe(account: &Account, native: Self::Native) -> Result<Observation<Self>, ProviderError>;
 
     fn id(account: &Account, _: &Self::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { account.id(Self::ENDPOINT, owner) }
@@ -74,7 +76,7 @@ where
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
         match lookup {
-            Lookup::Id(id) => OptionFuture::from(self.fetch(T::ENDPOINT, id).await?.map(|native| T::observe(self, native))).await.transpose(),
+            Lookup::Id(id) => OptionFuture::from(T::fetch(self, id).await?.map(|native| T::observe(self, native))).await.transpose(),
             Lookup::Owner(_) => lookup.select(self.provider(), observed(self, Some(lookup))).await,
         }
     }
