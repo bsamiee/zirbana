@@ -201,8 +201,10 @@ impl Machine {
         Ok(login(recorded_port(server, PORT)?, "postgres", secret(server, Generated::Password)?, database).await?)
     }
 
-    pub(crate) async fn served(&self, host: &str) -> Result<String, DockerError> {
-        let command = ["wget", "-qO-", "--header", &format!("Host: {host}"), &format!("http://{}:8081/", self.private)].map(str::to_owned);
+    pub(crate) async fn served(&self, host: &str) -> Result<String, DockerError> { self.visited(host, &format!("http://{}:8081", self.private)).await }
+
+    pub(crate) async fn visited(&self, host: &str, entrance: &str) -> Result<String, DockerError> {
+        let command = ["wget", "-qO-", "--header", &format!("Host: {host}"), &format!("{entrance}/")].map(str::to_owned);
         let answer = self.docker.output(&self.project.container_name("ingress.proxy"), ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
         Ok(String::from_utf8_lossy_owned(answer))
     }
@@ -240,4 +242,6 @@ pub(crate) fn unrouted(word: &str) -> Value {
 
 pub(crate) fn answering(word: &str) -> Value { with(unrouted(word), &json!({ "port": 8080 })) }
 
-fn internet() -> impl Iterator<Item = (&'static str, OsString)> { ["https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NETBIRD_TOKEN"].into_iter().filter_map(|name| Some((name, env::var_os(name)?))) }
+pub(crate) fn internet() -> impl Iterator<Item = (&'static str, OsString)> {
+    ["https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NETBIRD_TOKEN", "CLOUDFLARE_API_TOKEN"].into_iter().filter_map(|name| Some((name, env::var_os(name)?)))
+}
