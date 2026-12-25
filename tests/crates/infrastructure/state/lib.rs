@@ -75,7 +75,9 @@ impl Store for Memory {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn holder(user: impl Into<String>) -> Holder { Holder { user: user.into(), host: "runner".into(), program: "deployer 1.0".into(), command: "apply production".into(), started: Timestamp::UNIX_EPOCH } }
+pub fn holder(user: impl Into<String>) -> Holder {
+    Holder { user: user.into(), host: "runner".into(), program: "deployer 1.0".into(), command: "apply production".into(), started: Timestamp::UNIX_EPOCH }
+}
 
 pub fn over(store: impl Store + 'static) -> Environment { Environment { store: Arc::new(store), root: Path::from("shop/production"), .. } }
 
