@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, online, reply};
 use zirbana_docker_tests::docker as native;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_postgres::server::PORT;
+use zirbana_postgres::installation::PORT;
 
 use crate::database::settings::Own;
 use crate::support::Report;
@@ -74,7 +74,7 @@ impl Cloud for Digitalocean {
             ("DELETE", ["databases", CLUSTER, "pools", name]) => pools.remove(*name).map(|_| json!({})),
             _ => None,
         };
-        answer.map_or_else(|| reply(StatusCode::NOT_FOUND, "{}"), |held| reply(StatusCode::OK, held.to_string()))
+        answer.map_or_else(|| reply(StatusCode::NOT_FOUND, "{}"), |found| reply(StatusCode::OK, found.to_string()))
     }
 
     fn is_near(&self) -> bool { false }
@@ -108,7 +108,7 @@ async fn applied(machine: &Machine, trusted: &OsStr) -> Outcome {
     let both = machine.path("authorities.pem");
     fs_err::write(&both, [fs_err::read(trusted)?, fs_err::read(authorities())?].concat())?;
     let mut command = machine.engine(&["apply", "--json", "production"]);
-    command.envs(env::var_os("HTTPS_PROXY").map(|proxy| ("HTTPS_PROXY", proxy))).env("NO_PROXY", "public.ecr.aws,cloudfront.net").env("SSL_CERT_FILE", &both).env("DIGITALOCEAN_TOKEN", "token");
+    command.envs(env::var_os("HTTPS_PROXY").map(|proxy| ("HTTPS_PROXY", proxy))).env("NO_PROXY", "public.ecr.aws,cloudfront.net,ghcr.io,githubusercontent.com").env("SSL_CERT_FILE", &both).env("DIGITALOCEAN_TOKEN", "token");
     Report::read(&timeout(WITHIN, command.output()).await??)?.whole()
 }
 
