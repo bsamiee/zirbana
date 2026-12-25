@@ -88,13 +88,15 @@ pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareReques
             let (held, stated) = (observed?, wanted.get(tenancy.user));
             let is_missing = held.bucket.is_none() && stated.is_some_and(|(share, _)| share.origin.id().is_some());
             (!is_missing).ok_or_else(|| Provider::S3Compatible.refuse(tenancy.bucket, Refusal::Absent))?;
-            let access = stated.map(|&(share, spec)| stored.credential(tenancy.user, Generated::AccessKeyId).map(|key| Grant { key: key.expose_secret(), spec, is_read: share.is_read() }));
-            Ok(held.plan(tenancy, access.transpose()?)?)
+            let access = stated.map(|&(share, spec)| {
+                let read = |word| stored.credential(tenancy.user, word).map(SecretString::expose_secret);
+                let key = AccessKey { id: read(Generated::AccessKeyId)?, secret: read(Generated::SecretAccessKey)?, session_token: None };
+                Ok::<_, DeploymentError>(Grant { key, spec, is_read: share.is_read(), .. })
+            });
+            Ok((tenancy, held.plan(tenancy, access.transpose()?)?))
         });
-        let (changes, refused): (Vec<_>, Vec<DeploymentError>) = planned.partition_result();
-        let changes = changes.into_iter().flatten().collect::<Vec<_>>();
-        let keys = |user: &str| stored.credential(user, Generated::AccessKeyId).ok().zip(stored.credential(user, Generated::SecretAccessKey).ok());
-        let failed = server.apply(&changes, keys, target.bound).await.into_values().filter_map(|outcome| outcome.failed).map(|(_, error)| DeploymentError::from(error));
+        let (changes, refused): (BTreeMap<_, _>, Vec<DeploymentError>) = planned.partition_result();
+        let failed = server.apply(&changes, target.bound).await.into_iter().map(|(tenancy, (_, error))| DeploymentError::from(error).during(format!("change bucket {}", tenancy.bucket)));
         Ok(refused.into_iter().chain(failed).collect())
     })
     .await

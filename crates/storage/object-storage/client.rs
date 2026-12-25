@@ -1,11 +1,11 @@
 use core::error::Error;
-use std::sync::{Arc, OnceLock};
+#[cfg(feature = "transfers")]
+use std::sync::Arc;
 
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider, SharedHttpClient};
+use aws_sdk_s3::config::{BehaviorVersion, Builder, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
-use aws_smithy_http_client::tls::Provider as TlsProvider;
-use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
+use aws_sdk_s3::primitives::DateTime;
 use aws_types::SdkConfig;
 use http::StatusCode;
 use zirbana_accounts::{Location, Provider, ProviderError, Refusal, aws_sdk};
@@ -16,7 +16,7 @@ const AUTOMATIC: &str = "auto";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccessKey<'credential> {
     pub id: &'credential str,
     pub secret: &'credential str,
@@ -65,7 +65,7 @@ impl ObjectStorage {
     #[must_use]
     pub fn aws(config: &SdkConfig, location: Location) -> Self {
         let region = location.region.clone().map(Region::new).or_else(|| config.region().cloned()).unwrap_or(Region::from_static("us-east-1"));
-        let storage = Self::new(Client::from_conf(aws_sdk_s3::config::Builder::from(config).region(region).build()), Provider::Aws);
+        let storage = Self::new(Client::from_conf(Builder::from(config).region(region).build()), Provider::Aws);
         Self { location, ..storage }
     }
 
@@ -79,20 +79,28 @@ impl ObjectStorage {
     pub fn compatible(endpoint: &str, region: &str, key: AccessKey<'_>, addressing: AddressingStyle) -> Self { Self::of(Provider::S3Compatible, endpoint, region, key, addressing) }
 
     pub(crate) fn of(provider: Provider, endpoint: &str, region: &str, key: AccessKey<'_>, addressing: AddressingStyle) -> Self {
-        let config = aws_sdk_s3::config::Builder::from(&compatible(endpoint, region, key).build()).force_path_style(addressing == AddressingStyle::Path);
+        let config = Builder::from(&compatible(endpoint, region, key).build()).force_path_style(addressing == AddressingStyle::Path);
         Self::new(Client::from_conf(config.build()), provider)
     }
 
     #[must_use]
     pub const fn s3(&self) -> &Client { &self.s3 }
 
+    #[must_use]
+    pub fn configured(&self, change: impl FnOnce(Builder) -> Builder) -> Self {
+        let storage = Self::new(Client::from_conf(change(self.s3.config().to_builder()).build()), self.provider);
+        Self { location: self.location.clone(), ..storage }
+    }
+
     pub(crate) fn at(&self, location: &Location) -> Self {
         match &location.region {
-            Some(region) if self.s3.config().region().is_some_and(|held| held.as_ref() != region) =>
-                Self::new(Client::from_conf(self.s3.config().to_builder().region(Region::new(region.clone())).build()), self.provider),
+            Some(region) if self.s3.config().region().is_none_or(|held| held.as_ref() != region) =>
+                Self { location: location.clone(), ..self.configured(|config| config.region(Region::new(region.clone()))) },
             _ => self.clone(),
         }
     }
+
+    pub(crate) fn now(&self) -> Option<DateTime> { self.s3.config().time_source().map(|clock| clock.now().into()) }
 
     pub(crate) fn read_error<E>(&self, operation: &'static str) -> impl Fn(SdkError<E>) -> ProviderError + use<E>
     where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
@@ -121,11 +129,32 @@ impl ObjectStorage {
     }
 }
 
+pub(crate) async fn settled<T: PartialEq, Reading, Writing>(
+    read: impl Fn() -> Reading,
+    merged: impl Fn(&T) -> Result<Option<T>, ProviderError>,
+    write: impl Fn(T) -> Writing,
+) -> Result<(), ProviderError>
+where
+    Reading: Future<Output = Result<T, ProviderError>>,
+    Writing: Future<Output = Result<(), ProviderError>>,
+{
+    let (mut answered, mut outcome) = (Vec::new(), Ok(()));
+    loop {
+        match read().await.and_then(|held| Ok((merged(&held)?, held))) {
+            Ok((None, _)) => return Ok(()),
+            Ok((Some(stated), held)) if !answered.iter().any(|earlier| merged(earlier).is_ok_and(|written| written.as_ref() == Some(&stated))) => {
+                outcome = write(stated).await;
+                answered.push(held);
+            }
+            Ok(_) => return outcome,
+            Err(error) => return outcome.and(Err(error)),
+        }
+    }
+}
+
 pub(crate) fn compatible(endpoint: &str, region: &str, key: AccessKey<'_>) -> aws_types::sdk_config::Builder {
-    static CLIENT: OnceLock<SharedHttpClient> = OnceLock::new();
     SdkConfig::builder()
         .behavior_version(BehaviorVersion::latest())
-        .http_client(CLIENT.get_or_init(|| aws_smithy_http_client::Builder::new().tls_provider(TlsProvider::Rustls(CryptoMode::AwsLc)).build_https()).clone())
         .endpoint_url(endpoint)
         .region(Region::new(region.to_owned()))
         .credentials_provider(SharedCredentialsProvider::new(key.credentials()))
@@ -135,7 +164,7 @@ pub(crate) fn compatible(endpoint: &str, region: &str, key: AccessKey<'_>) -> aw
 
 // --- [FAILURES]
 
-pub(crate) fn has_code<E: ProvideErrorMetadata>(error: &SdkError<E>, expected: &str) -> bool { error.as_service_error().and_then(ProvideErrorMetadata::code) == Some(expected) }
+pub(crate) fn has_code<E: ProvideErrorMetadata>(error: &SdkError<E>, expected: &str) -> bool { error.code() == Some(expected) }
 
 pub(crate) fn is_unsupported(error: &ProviderError) -> bool {
     matches!(error.status(), Some(StatusCode::NOT_IMPLEMENTED | StatusCode::METHOD_NOT_ALLOWED)) || matches!(error.refusal(), Some(Refusal::Unsupported(_)))

@@ -167,7 +167,7 @@ fn exec_binds_only_the_selected_apps_settings_and_keeps_bytes() -> io::Result<()
         "\"${ZIRBANA_APP_WEB__STRIPE_KEY-unset}\" \"${ZIRBANA_APP_WORKER__STRIPE_KEY-unset}\""
     );
     let output = Process::captured(&mut exec(&root, "web", &["/bin/sh", "-c", script].map(OsStr::new), Some(OsStr::from_bytes(value))))?;
-    let expected = [b"info\n".as_slice(), value, b"\nweb\nhttp/protobuf\nenv,host,os,process\nunset\nunset\nunset\n"].concat();
+    let expected = [b"info\n".as_slice(), value, b"\nweb\nhttp/protobuf\nhost,os,process,env\nunset\nunset\nunset\n"].concat();
     assert_eq!((output.status.code(), output.stdout, output.stderr), (Some(0), expected, Vec::new()), "setting, raw value, telemetry, and absence of input variables");
     Ok(())
 }

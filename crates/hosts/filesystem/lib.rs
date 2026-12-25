@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "downloads", feature(once_cell_try))]
+
 use std::io::{self, ErrorKind};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -21,7 +23,7 @@ pub use replacement::replace;
 
 pub fn existing<T>(held: io::Result<T>) -> io::Result<Option<T>> {
     match held {
-        Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(None),
+        Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         held => held.map(Some),
     }
 }

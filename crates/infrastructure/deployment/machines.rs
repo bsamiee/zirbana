@@ -1,6 +1,6 @@
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeSet;
-use std::io;
 
 use semver::Version;
 use zirbana::app::process::{Ready, Restart, Start, Supervision};
@@ -10,7 +10,7 @@ use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
-use zirbana_machine::docker::{GROUP, INSTALLER, Installation, RELEASE, prepare};
+use zirbana_machine::docker::{GROUP, Installation, RELEASE, prepare};
 use zirbana_placement::services::Instance;
 
 use crate::DeploymentError;
@@ -49,7 +49,7 @@ pub(crate) fn required_release(installation: &Installation, failure: &DockerErro
     installation.release.clone().filter(|_| !matches!(failure, DockerError::Outdated { .. })).unwrap_or(RELEASE)
 }
 
-pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_ssh::Client, Docker, Daemon), DeploymentError> {
+pub(crate) async fn engine(connection: zirbana_ssh::Client, within: Duration) -> Result<(zirbana_ssh::Client, Docker, Daemon), DeploymentError> {
     let answered = async |client: zirbana_ssh::Client| {
         let docker = Docker::connect(zirbana_docker::Host::from(&client))?;
         let daemon = docker.daemon().await?;
@@ -63,8 +63,8 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_s
                 let mut prepared = machine.clone();
                 let installation = Installation::observe(&prepared, GROUP).await?;
                 let release = required_release(&installation, &failure);
-                prepare(&mut prepared, &installation.changes(&release), &release, GROUP, async || INSTALLER.read(&reqwest::Client::new()).await).await?;
-                Ok(answered(prepared.into_client().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?).await?)
+                prepare(&mut prepared, &installation.changes(&release), &release, GROUP, within).await?;
+                Ok(answered(prepared.into_client()?).await?)
             };
             machine.while_locked(&EngineHome::System.path(Location::InstallLock), Privilege::Root, preparing, DeploymentError::from).await
         }

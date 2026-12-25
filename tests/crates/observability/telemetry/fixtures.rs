@@ -1,43 +1,65 @@
-use core::time::Duration;
+use core::error::Error;
+use core::net::Ipv4Addr;
 use std::io;
 
+use axum::Router;
+use jiff::{SignedDuration, Timestamp};
+use opentelemetry::KeyValue;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::AnyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
-use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
-use opentelemetry_proto::tonic::metrics::v1::{Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point};
-use opentelemetry_proto::tonic::resource::v1::Resource;
-use tiny_http::Header;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const DEADLINE: Duration = Duration::from_secs(8);
-pub(crate) const PROTOBUF: &str = "application/x-protobuf";
-pub(crate) const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+use opentelemetry_proto::tonic::logs::v1::LogRecord;
+use opentelemetry_proto::tonic::metrics::v1::Metric;
+use opentelemetry_proto::tonic::trace::v1::Span;
+use opentelemetry_proto::transform::common::tonic::Attributes;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
+use zirbana_telemetry::metrics::{Instrument, Series, number};
+use zirbana_telemetry::signals::{resource_logs, resource_metrics, resource_spans};
+use zirbana_telemetry::{Batch, TelemetryStore};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(crate) fn header(name: &str, value: &str) -> io::Result<Header> {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).map_err(|()| io::Error::other(format!("invalid {name} fixture header: {value}")))
+pub(crate) type Failure = Box<dyn Error + Send + Sync>;
+
+pub(crate) const SECOND: u64 = 1_000_000_000;
+
+pub(crate) fn history() -> io::Result<(TempDir, TelemetryStore)> {
+    let folder = TempDir::new()?;
+    let store = TelemetryStore::new(&folder.path().join("history.sqlite"));
+    Ok((folder, store))
 }
 
-pub(crate) fn media(value: &str) -> io::Result<Header> { header("Content-Type", value) }
+pub(crate) fn at(second: u64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second.cast_signed()) }
 
-pub(crate) fn request_header(request: &tiny_http::Request, name: &'static str) -> Option<String> {
-    request.headers().iter().find(|header| header.field.equiv(name)).map(|header| header.value.as_str().to_owned())
+pub(crate) fn attributes(pairs: &[(&'static str, &str)]) -> Vec<opentelemetry_proto::tonic::common::v1::KeyValue> {
+    Attributes::from(pairs.iter().map(|(key, value)| KeyValue::new(*key, (*value).to_owned()))).0
 }
 
-pub(crate) fn attribute(key: &str, value: &str) -> KeyValue { KeyValue { key: key.to_owned(), value: Some(AnyValue { value: Some(Value::StringValue(value.to_owned())) }), ..KeyValue::default() } }
+fn resource(pairs: &[(&'static str, &str)]) -> Vec<KeyValue> { pairs.iter().map(|(key, value)| KeyValue::new(*key, (*value).to_owned())).collect() }
 
-pub(crate) fn gauge(service: &str, points: impl IntoIterator<Item = (u64, i64)>) -> ExportMetricsServiceRequest {
-    let data_points = points.into_iter().map(|(time_unix_nano, value)| NumberDataPoint { time_unix_nano, value: Some(number_data_point::Value::AsInt(value)), ..NumberDataPoint::default() }).collect();
-    ExportMetricsServiceRequest {
-        resource_metrics: vec![ResourceMetrics {
-            resource: Some(Resource { attributes: vec![attribute("service.name", service)], ..Resource::default() }),
-            scope_metrics: vec![ScopeMetrics {
-                metrics: vec![Metric { name: "orders.pending".to_owned(), unit: "{order}".to_owned(), data: Some(metric::Data::Gauge(Gauge { data_points })), ..Metric::default() }],
-                ..ScopeMetrics::default()
-            }],
-            ..ResourceMetrics::default()
-        }],
-    }
+pub(crate) fn metrics(described: &[(&'static str, &str)], held: Vec<Metric>) -> Batch {
+    Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: vec![resource_metrics(resource(described), held)] })
+}
+
+pub(crate) fn logs(described: &[(&'static str, &str)], held: Vec<LogRecord>) -> Batch { Batch::Logs(ExportLogsServiceRequest { resource_logs: vec![resource_logs(resource(described), held)] }) }
+
+pub(crate) fn traces(described: &[(&'static str, &str)], held: Vec<Span>) -> Batch { Batch::Traces(ExportTraceServiceRequest { resource_spans: vec![resource_spans(resource(described), held)] }) }
+
+pub(crate) fn line(second: u64, text: &str) -> LogRecord {
+    LogRecord { time_unix_nano: second * SECOND, body: Some(AnyValue { value: Some(Value::StringValue(text.to_owned())) }), ..LogRecord::default() }
+}
+
+pub(crate) fn gauge(described: &[(&'static str, &str)]) -> Batch {
+    let series = Series { time: at(1), start: None, name: "jobs", unit: "{job}" };
+    metrics(described, series.reading(number(3), Instrument::Gauge).into_iter().collect())
+}
+
+pub(crate) async fn served(router: Router) -> io::Result<(String, JoinSet<io::Result<()>>)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    Ok((endpoint, JoinSet::from_iter([axum::serve(listener, router).into_future()])))
 }

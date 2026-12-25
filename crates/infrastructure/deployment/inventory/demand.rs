@@ -189,7 +189,7 @@ impl Inventory {
             machines: machines.collect(),
             running: grouped(observed.running.into_iter().chain(recorded.running)),
             compute: compute(reached),
-            pending_disk: &observed.pending_disk | &starting,
+            pending_disk: self.machines.iter().filter(|(_, machine)| machine.host.is_none()).map(|(name, _)| name.clone()).chain(observed.pending_disk).collect(),
             addresses: private.filter(|(_, held)| !held.is_empty()).chain(observed.addresses).collect(),
             pending_network: starting.clone(),
             overlay_addresses: observed.overlay_addresses,
