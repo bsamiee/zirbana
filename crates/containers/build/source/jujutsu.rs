@@ -11,27 +11,26 @@ use tokio::process::Command;
 use zirbana_filesystem::existing;
 use zirbana_terminal::process::{Process, line};
 
-use crate::source::{Captured, Refusal, SourceError, bare, git};
+use crate::source::git::{self, Checkout};
+use crate::source::{Refusal, SourceError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct WorkingCopy {
     store: PathBuf,
     root: PathBuf,
-    folder: PathBuf,
     commit: ObjectId,
     conflicted: Vec<(BString, Refusal)>,
 }
 
 impl WorkingCopy {
-    pub(super) fn capture(self) -> Result<Captured, SourceError> {
-        let mut repository = gix::open(self.store)?;
+    pub(super) fn checkout(self) -> Result<Checkout, SourceError> {
+        let (mut repository, storage) = git::overlaid(gix::open(self.store)?)?;
         repository.set_workdir(self.root)?;
         let tree = repository.find_commit(self.commit)?.tree_id()?.detach();
         let mut index = repository.index_from_tree(&tree)?;
         index.entries_mut().iter_mut().for_each(|entry| entry.flags.insert(Flags::ASSUME_VALID));
-        let (storage, _) = bare(repository.object_hash())?;
-        git::write(storage, repository, &index.into(), &self.folder, self.conflicted)
+        Ok(Checkout { repository, storage, index: index.into(), tree, refused: self.conflicted })
     }
 }
 
@@ -42,11 +41,11 @@ pub(super) async fn working_copy(folder: &Path) -> Result<Option<WorkingCopy>, S
     let working = ask(root, &["log", "--revisions", "@", "--no-graph", "--template", r#"commit_id ++ self.conflicted_files().map(|file| "\0" ++ file.path()).join("")"#]).await?;
     let store = ask(root, &["--ignore-working-copy", "git", "root"]).await?;
     let (commit, conflicted) = match working.split_once_str("\0") {
-        Some((commit, paths)) => (commit, paths.split(|&byte| byte == 0).map(|path| (BString::from(path), Refusal::Conflicted)).collect()),
+        Some((commit, paths)) => (commit, paths.split(|&byte| byte == 0).map(|path| (BString::from(path), Refusal::Unmerged)).collect()),
         None => (working.as_slice(), Vec::new()),
     };
     let commit = ObjectId::from_hex(commit.trim_ascii())?;
-    Ok(Some(WorkingCopy { store: root.join(OsStr::from_bytes(store.trim_ascii_end())), root: root.to_owned(), folder: folder.to_owned(), commit, conflicted }))
+    Ok(Some(WorkingCopy { store: root.join(OsStr::from_bytes(store.trim_ascii_end())), root: root.to_owned(), commit, conflicted }))
 }
 
 fn workspace(folder: &Path) -> Result<Option<&Path>, SourceError> {

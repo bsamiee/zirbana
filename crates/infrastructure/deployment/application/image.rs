@@ -19,7 +19,7 @@ use zirbana::app::source::{Base, Crate, Files, Package, Source};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
-use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, WorkingTree};
+use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, EcosystemError, WorkingTree};
 use zirbana_configuration::{GeneratedFile, ProjectError, SourceTree};
 use zirbana_docker::images::Image;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
@@ -74,7 +74,7 @@ impl Sources {
         Ok(Self {
             host: host.clone(),
             working,
-            evaluator: Evaluator::new(Cache::new(home.path(Location::Directory(Directory::Readings)), host.root.clone()), NAMESPACE, Client::new(host.registries(None))),
+            evaluator: Evaluator { cache: Cache::new(home.path(Location::Directory(Directory::Readings)), host.root.clone()), namespace: NAMESPACE },
             local: OnceCell::new(),
             view,
             located,
@@ -102,8 +102,8 @@ impl Sources {
     pub(crate) async fn capture(&self, project: &Project, app: &App, platforms: NEVec<Platform>, engine: Option<(&Docker, &Platform)>) -> Result<Capture, DeploymentError> {
         let content = match &app.source {
             Source::Image(source) => return Err(missing(source.reference()).into()),
-            Source::Base(base) => Content::Application(application(project, base)),
-            Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(project, base)) },
+            Source::Base(base) => Content::Application(application(project, base)?),
+            Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(project, base)).transpose()? },
         };
         let request = zirbana_build::Image {
             content,
@@ -307,16 +307,16 @@ fn ecosystem(base: &Base) -> Ecosystem {
     }
 }
 
-fn application(project: &Project, base: &Base) -> Application {
+fn application(project: &Project, base: &Base) -> Result<Application, EcosystemError> {
     let Package { build, cache, env, .. } = base.package();
-    Application {
+    Ok(Application {
         project: project.name.clone(),
         ecosystem: ecosystem(base),
         command: build.clone(),
         cache: cache.iter().map(|folder| folder.to_path_buf()).collect(),
-        arguments: env.iter().map(|(variable, value)| (variable.to_string(), value.clone())).collect(),
+        arguments: env.iter().map(|(variable, value)| Ok((variable.as_ref().parse()?, value.clone()))).collect::<Result<_, EcosystemError>>()?,
         ..
-    }
+    })
 }
 
 pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (backend, app): (&Name, &App), capture: Option<Capture>, bound: NonZero<usize>) -> Result<Runnable, DeploymentError> {
