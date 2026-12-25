@@ -1,5 +1,6 @@
 use core::iter;
 use std::collections::HashMap;
+use std::error::Report;
 
 use async_trait::async_trait;
 use bytesize::{GB, GIB};
@@ -69,7 +70,7 @@ impl Catalog for Project {
             };
             let hardware = hardware(&machine);
             let limit = machine.maximum_persistent_disks_size_gb.and_then(|maximum| u64::try_from(maximum).ok()?.checked_mul(GIB));
-            let quoted = meters.as_ref().map_err(ToString::to_string).and_then(|meters| meters.hourly(&machine, &hardware));
+            let quoted = meters.as_ref().map_err(|error| Report::new(error).to_string()).and_then(|meters| meters.hourly(&machine, &hardware));
             let shared = (machine.is_shared_cpu == Some(true)).then(|| "Compute Engine reports shared vCPUs without a sustained capacity guarantee".to_owned());
             Offer {
                 provider: PROVIDER,
@@ -78,7 +79,7 @@ impl Catalog for Project {
                 storage: limit.map(|total_bytes| Storage::AttachmentLimit { total_bytes, devices: machine.maximum_persistent_disks.and_then(|count| count.try_into().ok()) }),
                 locations: [Location { kind: LocationKind::Zone { region: Some(region.to_owned()) }, id: zone.to_owned(), availability }].into(),
                 prices: quoted.iter().cloned().collect(),
-                warnings: status.as_ref().err().map(ToString::to_string).into_iter().chain(unlisted).chain(shared).collect(),
+                warnings: status.as_ref().err().map(|error| Report::new(error).to_string()).into_iter().chain(unlisted).chain(shared).collect(),
                 price_warnings: quoted.err().into_iter().collect(),
                 ..
             }
@@ -189,7 +190,7 @@ fn meter(description: &str) -> String {
 }
 
 fn hourly_cost(sku: &Sku, quantity: Decimal) -> Result<Decimal, String> {
-    let Price { amount, product, measure, period, .. } = price(sku).map_err(|error| error.to_string())?;
+    let Price { amount, product, measure, period, .. } = price(sku).map_err(|error| Report::new(error).to_string())?;
     let unit = match measure {
         Measure::Item => 1,
         Measure::Gibibyte => GIB,

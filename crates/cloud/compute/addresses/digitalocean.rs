@@ -58,7 +58,7 @@ impl Kind<Team> for Address {
             (AddressFamily::Ipv4, None) => ("reserved_ips", json!({ "region": team.region()? })),
             (AddressFamily::Ipv6, _) => ("reserved_ipv6", json!({ "region_slug": team.region()? })),
         };
-        team.post::<Self>(&[path], body).await
+        team.post(&[path], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use async_trait::async_trait;
 use bytesize::MIB;
@@ -12,7 +13,7 @@ use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, serde_as};
 use zirbana_accounts::hostinger::{Client, cents};
 use zirbana_accounts::{ProviderError, Scope};
-use zirbana_costs::prices::{Charge, Period, Price, PriceScope};
+use zirbana_costs::prices::{Charge, Period, Price};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::Hardware;
@@ -56,7 +57,6 @@ impl PlanPrice {
         let period = self.period_unit?;
         Some(Price {
             product: self.id?,
-            scope: PriceScope::Account,
             currency: self.currency?,
             amount: self.price?,
             charge: Charge::Prepaid,
@@ -85,7 +85,7 @@ impl Catalog for Account {
     async fn offers(&self, size: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let name = size.map(|size| size.name(PROVIDER)).transpose()?;
         let (plans, centers) = future::join(plans(&self.client), self.client.get::<Vec<DataCenter>>(["vps", "v1", "data-centers"], &[])).await;
-        let warnings = centers.as_ref().err().map(ToString::to_string).into_iter().collect::<Vec<_>>();
+        let warnings = centers.as_ref().err().map(|error| Report::new(error).to_string()).into_iter().collect::<Vec<_>>();
         let selected = self.location().region.as_ref();
         let listed = centers.as_deref().unwrap_or_default().iter().filter(|center| selected.is_none_or(|id| center.id.to_string() == *id));
         let listed = listed.map(|center| (center.id.to_string(), center.location.clone(), Availability::Unknown)).collect::<Vec<_>>();

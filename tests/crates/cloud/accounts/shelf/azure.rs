@@ -23,6 +23,8 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let listed = objects.held.iter().filter(|(held, _)| held.split('/').nth_back(1) == Some(kind.to_ascii_lowercase().as_str()));
             answered(StatusCode::OK, &json!({ "value": listed.filter_map(|(held, _)| Some(merged(whole(objects, held)?, &view))).collect_vec() }))
         }
+        ("GET", [.., "capabilities"]) => answered(StatusCode::OK, &json!({ "value": [objects.published("capabilities")] })),
+        ("GET", [.., "firewallRules"]) => answered(StatusCode::OK, &json!({ "value": objects.within(&place).collect_vec() })),
         ("GET", [zone @ .., "all"]) => {
             let zone = format!("{}/", zone.iter().join("/").to_ascii_lowercase());
             let sets = objects.held.iter().filter(|(held, _)| held.starts_with(&zone)).map(|(_, set)| set).collect_vec();
@@ -54,6 +56,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let tags = json!({ "tags": at(&call.body, "/properties/tags") });
             objects.edit(&owner.iter().join("/").to_ascii_lowercase(), &tags).map_or_else(missing, |_| answered(StatusCode::OK, &call.body))
         }
+        ("PATCH", _) => objects.edit(&place, &call.body).map_or_else(missing, |held| answered(StatusCode::OK, &held)),
         ("DELETE", _) if objects.remove(&place).is_some() => reply(StatusCode::OK, ""),
         _ => missing(),
     }

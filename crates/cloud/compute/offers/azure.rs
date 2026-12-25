@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use zirbana_accounts::azure::{Subscription, resource_url};
+use zirbana_accounts::azure::Subscription;
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_costs::prices::azure::hourly;
 use zirbana_costs::prices::{Listing, Product};
@@ -123,14 +123,14 @@ fn is_linux_on_demand(product: &Product) -> bool {
 pub(crate) fn location_name(region: &str) -> String { region.replace(' ', "").to_ascii_lowercase() }
 
 async fn skus(subscription: &Subscription, region: &str) -> Result<Arc<[ResourceSku]>, ProviderError> {
-    let (account, region) = (subscription.id.to_ascii_lowercase(), location_name(region));
+    let region = location_name(region);
     let read = async || {
-        let mut url = resource_url(&account, &["providers", "Microsoft.Compute", "skus"], "2021-07-01")?;
+        let mut url = subscription.resource_url(["providers", "Microsoft.Compute", "skus"], "2021-07-01")?;
         url.query_pairs_mut().append_pair("$filter", &format!("location eq '{region}'"));
         let listed = subscription.client.list::<ResourceSku>(url).try_filter(|sku| ready(sku.resource_type.eq_ignore_ascii_case("virtualMachines")));
         listed.try_collect::<Vec<_>>().await.map(Arc::<[_]>::from)
     };
-    subscription.client.cached(&format!("{account}/{region}"), read).await
+    subscription.client.cached(&format!("{}/{region}", subscription.id.to_ascii_lowercase()), read).await
 }
 
 pub(crate) async fn sku(subscription: &Subscription, region: &str, size: &str) -> Result<ResourceSku, ProviderError> {

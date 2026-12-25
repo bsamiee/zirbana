@@ -1,6 +1,6 @@
 cloudflared = "docker.io/cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4"
-postgres = "ghcr.io/bsamiee/zirbana-postgres:19@sha256:6d83ce94a9800022e4ffb478959ca7211e45693b9e2d6ccb41b3e5dd7e36d9b3"
-postgres_spatial = "ghcr.io/bsamiee/zirbana-postgres:19-spatial@sha256:173da33f7fd2888c3e1fda3a43a9c3c9086ba0101fb88c71064dbe6f02594688"
+postgres = "ghcr.io/bsamiee/zirbana-postgres:19@sha256:f691df23f843c60d479d0301fc65bbeaa75c9fafb3829ac2f2b86c2d477353f7"
+postgres_spatial = "ghcr.io/bsamiee/zirbana-postgres:19-spatial@sha256:4b94a81ca568ecec4ed66025d480b4cf0beddd02692077e8d0c594d3b2766c99"
 redis = "public.ecr.aws/docker/library/redis:8.12.2@sha256:f0f308ce3b9a22a57e11df9e8d7fdfc48daf4351c3ca3d2c017a2fb0e9df071a"
 rustfs = "ghcr.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
 seaweedfs = "ghcr.io/chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9"

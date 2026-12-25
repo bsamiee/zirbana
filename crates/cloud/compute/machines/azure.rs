@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, InterfaceAddress, NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Subscription, identified_url, resource_url};
+use zirbana_accounts::azure::{COMPUTE_API, InterfaceAddress, NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Subscription};
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, is_same};
 
 use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Request};
@@ -83,14 +83,17 @@ impl Image {
             Self::Id(id) => {
                 let definition = ResourceId::parse(id).and_then(|version| version.parent("images", "versions")).unwrap_or(id);
                 match ResourceId::parse(definition).and_then(|image| image.parent("galleries", "images")?.split('/').nth(2)) {
-                    Some(holder) => client.find::<Resource<ImageSource>>(&identified_url(holder, definition, VIRTUAL_MACHINES.namespace, "galleries/images", "2025-12-03")?).await?,
+                    Some(holder) => {
+                        let held = Subscription { id: holder.to_owned(), ..subscription.clone() };
+                        client.find::<Resource<ImageSource>>(&held.url(ResourceType { name: "galleries/images", version: "2025-12-03", ..VIRTUAL_MACHINES }, definition)?).await?
+                    }
                     None => None,
                 }
             }
             Self::Marketplace { publisher, offer, sku, .. } => {
                 let region = location_name(subscription.region()?);
                 let path: [&str; _] = ["providers", VIRTUAL_MACHINES.namespace, "locations", &region, "publishers", publisher, "artifacttypes", "vmimage", "offers", offer, "skus", sku, "versions"];
-                let newest = queried(resource_url(&subscription.id, &path, COMPUTE_API)?, [("$expand", "properties"), ("$top", "1"), ("$orderby", "name desc")]);
+                let newest = queried(subscription.resource_url(path, COMPUTE_API)?, [("$expand", "properties"), ("$top", "1"), ("$orderby", "name desc")]);
                 client.find::<Vec<Resource<ImageSource>>>(&newest).await?.into_iter().flatten().next()
             }
         };
@@ -396,7 +399,7 @@ where P: DeserializeOwned + Send + 'static {
             let read = join_all(own.map(async |id| subscription.client.find::<Resource<P>>(&queried(subscription.url(kind, id)?, query)).await)).await;
             read.into_iter().flatten_ok().collect::<Result<Vec<_>, _>>()?
         }
-        None => subscription.client.list::<Resource<P>>(queried(resource_url(&subscription.id, &["providers", kind.namespace, kind.name], kind.version)?, query)).try_collect().await?,
+        None => subscription.client.list::<Resource<P>>(queried(subscription.resource_url(["providers", kind.namespace, kind.name], kind.version)?, query)).try_collect().await?,
     };
     Ok(found.into_iter().filter_map(|held| Some((held.id.as_deref()?.to_ascii_lowercase(), held))).collect())
 }

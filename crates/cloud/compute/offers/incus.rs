@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::error::Report;
 
 use async_trait::async_trait;
 use futures::future;
@@ -80,7 +81,7 @@ async fn offered(Project { client, location, .. }: &Project, sized: Hardware, at
     let (host, held, architectures) = future::join3(client.read::<Resources>(&["resources"], member.as_slice()), usage(client), architectures(client, member)).await;
     let is_closed = matches!(held, Ok(None)) || architectures.as_ref().is_ok_and(Vec::is_empty);
     let availability = if is_closed { Availability::Unavailable } else { Availability::Unknown };
-    let warnings = [host.as_ref().err(), held.as_ref().err(), architectures.as_ref().err()].into_iter().flatten().map(ToString::to_string).collect();
+    let warnings = [host.as_ref().err(), held.as_ref().err(), architectures.as_ref().err()].into_iter().flatten().map(|error| Report::new(error).to_string()).collect();
     let host_resources = host.ok().map(|host| HostResources {
         architecture: host.cpu.architecture,
         cpu_threads: host.cpu.total,

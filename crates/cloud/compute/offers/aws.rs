@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
@@ -41,7 +42,7 @@ impl Catalog for Account {
                     let zones = zones(&client).await;
                     let listing = match price_region(zones.as_deref().unwrap_or_default(), name) {
                         Ok(group) => machine_prices(self, group, size).await,
-                        Err(unpriced) => unpriced.into(),
+                        Err(unpriced) => Listing { products: Vec::new(), failure: Some(unpriced) },
                     };
                     (zones, listing)
                 }
@@ -50,7 +51,7 @@ impl Catalog for Account {
         let (types, offered, (zones, listing)) = join3(types, offered, quoted).await;
         let types: Vec<InstanceTypeInfo> = types?;
         let offered = offered.map_err(read_error("list the zones that offer EC2 instance types"));
-        let warnings = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(ToString::to_string).collect::<Vec<_>>();
+        let warnings = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
         let sold = offered.as_ref().ok().map(|rows| rows.iter().filter_map(|row| Some((row.instance_type()?, row.location()?))).collect::<BTreeSet<_>>());
         let places = zones.as_ref().ok().map(|zones| places(zones, region, selected));
         let offers = types.iter().filter_map(|spec| {

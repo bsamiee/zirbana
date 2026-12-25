@@ -3,7 +3,7 @@ use futures::TryStreamExt;
 use futures::future::{OptionFuture, join};
 use jiff::Timestamp;
 use serde::Deserialize;
-use zirbana_accounts::azure::{COMPUTE_API, Resource, Subscription, resource_url};
+use zirbana_accounts::azure::{COMPUTE_API, Resource, Subscription};
 use zirbana_accounts::{ProviderError, Scope, is_same};
 
 use super::{Allowance, Quota, QuotaScope};
@@ -38,7 +38,7 @@ struct VmFamily {
 impl Allowance for Subscription {
     async fn quotas(&self, size: &Size, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
         let region = location_name(self.region()?);
-        let url = resource_url(&self.id, &["providers", "Microsoft.Compute", "locations", &region, "usages"], COMPUTE_API)?;
+        let url = self.resource_url(["providers", "Microsoft.Compute", "locations", &region, "usages"], COMPUTE_API)?;
         let (sku, usages) = join(sku(self, &region, size.name(PROVIDER)?), self.client.list::<Usage>(url).try_collect::<Vec<_>>()).await;
         let (sku, usages) = (sku?, usages?);
         let family = match &sku.family {
@@ -57,7 +57,7 @@ impl Allowance for Subscription {
 }
 
 async fn quota_name(subscription: &Subscription, region: &str, family: &str, usages: &[Usage]) -> Result<String, ProviderError> {
-    let url = resource_url(&subscription.id, &["providers", "Microsoft.ComputeLimit", "locations", region, "vmFamilies", family], "2026-07-31")?;
+    let url = subscription.resource_url(["providers", "Microsoft.ComputeLimit", "locations", region, "vmFamilies", family], "2026-07-31")?;
     let has_categories = usages.iter().any(|usage| usage.name.value.ends_with("Category"));
     let found = OptionFuture::from(has_categories.then(|| subscription.client.find::<Resource<VmFamily>>(&url))).await.transpose()?.flatten();
     Ok(found.and_then(|found| found.properties?.category).unwrap_or_else(|| family.to_owned()))
