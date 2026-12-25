@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Data.Common;
 using System.Globalization;
-using System.Linq;
 
 namespace Zirbana;
 
@@ -58,16 +57,9 @@ public sealed class Variables(Func<string, string?> source)
 
     private T Parsed<T>(string name, string expected, Parser<T> parse)
     {
-        if (source(name) is { } text)
-        {
-            if (parse(text, out T value)) return value;
-            faults.Add(new(name, text, expected));
-        }
-        else
-        {
-            faults.Add(new(name, null, null));
-        }
-
+        string? text = source(name);
+        if (text is not null && parse(text, out T value)) return value;
+        faults.Add(new(name, text, expected));
         return default!;
     }
 }
@@ -139,30 +131,24 @@ internal static class PostgresKeywords
     {
         Uri uri = new(url);
         string[] user = uri.UserInfo.Split(':', 2);
-        IEnumerable<(string Name, object? Value)> address =
-        [
-            ("Host", uri.DnsSafeHost),
-            ("Username", Uri.UnescapeDataString(user[0])),
-            ("Port", uri.Port > 0 ? uri.Port : null),
-            ("Password", user is [_, { } password] ? Uri.UnescapeDataString(password) : null),
-            ("Database", Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/'))),
-            ("SSL Mode", tls ? "VerifyFull" : "Disable"),
-        ];
-        IEnumerable<(string Name, object? Value)> options =
-            from part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
-            let pair = part.Split('=', 2)
-            where pair.Length == 2
-            select Keyword(Uri.UnescapeDataString(pair[0]), Uri.UnescapeDataString(pair[1]));
-        DbConnectionStringBuilder keywords = new();
-        foreach ((string name, object? value) in address.Concat(options))
+        DbConnectionStringBuilder keywords = new()
         {
-            if (value is not (null or "") && name.Length > 0) keywords[name] = value;
+            ["Host"] = uri.DnsSafeHost,
+            ["Username"] = Uri.UnescapeDataString(user[0]),
+            ["Port"] = uri.Port > 0 ? uri.Port : null,
+            ["Password"] = user is [_, { Length: > 0 } password] ? Uri.UnescapeDataString(password) : null,
+            ["Database"] = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/')),
+            ["SSL Mode"] = tls ? "VerifyFull" : "Disable",
+        };
+        foreach (string option in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (option.Split('=', 2) is [var name, { Length: > 0 } value] && Keyword(name, Uri.UnescapeDataString(value)) is var (keyword, stated)) keywords[keyword] = stated;
         }
 
         return keywords;
     }
 
-    private static (string Name, object? Value) Keyword(string name, string value) => name switch
+    private static (string Name, string Value)? Keyword(string name, string value) => name switch
     {
         "sslmode" => ("SSL Mode", value switch
         {
@@ -182,6 +168,6 @@ internal static class PostgresKeywords
         "target_session_attrs" => ("Target Session Attributes", value),
         "channel_binding" => ("Channel Binding", value),
         "application_name" => ("Application Name", value),
-        _ => ("", null),
+        _ => null,
     };
 }

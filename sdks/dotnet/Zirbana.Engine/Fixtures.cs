@@ -9,24 +9,18 @@ public sealed class Fixture : IAsyncDisposable
 {
     private Process? session;
 
-    internal Fixture(Process session, RelationalDatabaseConnection connection) => (this.session, Connection) = (session, connection);
+    internal Fixture(Process session, IReadOnlyDictionary<string, string> variables, RelationalDatabaseConnection connection) =>
+        (this.session, Variables, Connection) = (session, variables, connection);
 
     public RelationalDatabaseConnection Connection { get; }
+
+    public IReadOnlyDictionary<string, string> Variables { get; }
 
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref session, null) is { } held)
         {
-            await ReleaseAsync(held).ConfigureAwait(false);
-        }
-    }
-
-    internal static async Task ReleaseAsync(Process session)
-    {
-        using (session)
-        {
-            session.StandardInput.BaseStream.Dispose();
-            await session.WaitForExitAsync().ConfigureAwait(false);
+            await Engine.EndAsync(held).ConfigureAwait(false);
         }
     }
 }
@@ -37,6 +31,7 @@ public sealed partial class Engine
 {
     public async Task<Fixture> FixtureAsync(Resource<RelationalDatabaseConnection> database, bool dedicated = false, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         JsonObject request = new()
         {
             ["jsonrpc"] = "2.0",
@@ -53,12 +48,13 @@ public sealed partial class Engine
         {
             await AnswerAsync(session, cancellationToken).ConfigureAwait(false);
             await session.StandardInput.WriteLineAsync(request.ToJsonString().AsMemory(), cancellationToken).ConfigureAwait(false);
-            JsonNode? values = (await AnswerAsync(session, cancellationToken).ConfigureAwait(false))?["values"];
-            return new(session, database.Read(name => (string?)values?[name[(database.Variable.Length + 1)..]]));
+            JsonNode? lease = await AnswerAsync(session, cancellationToken).ConfigureAwait(false);
+            Dictionary<string, string> variables = lease!["values"]!.AsObject().ToDictionary(value => $"{database.Variable}_{value.Key}", static value => value.Value!.GetValue<string>());
+            return new(session, variables, database.Read(name => variables.GetValueOrDefault(name)));
         }
         catch
         {
-            await Fixture.ReleaseAsync(session).ConfigureAwait(false);
+            await EndAsync(session).ConfigureAwait(false);
             throw;
         }
     }

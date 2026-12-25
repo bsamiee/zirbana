@@ -6,7 +6,7 @@ namespace Zirbana;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-public sealed class EngineException(string message) : Exception(message);
+public sealed class EngineException(string message, Exception? source = null) : Exception(message, source);
 
 public sealed partial class Engine
 {
@@ -33,10 +33,17 @@ public sealed partial class Engine
 
     public async Task<ProcessTextOutput> RunAsync(IEnumerable<string> arguments, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using Microsoft.Win32.SafeHandles.SafeFileHandle input = File.OpenNullHandle();
         ProcessStartInfo command = Command(arguments);
         (command.StandardInputHandle, command.RedirectStandardOutput, command.RedirectStandardError) = (input, true, true);
-        return await Process.RunAndCaptureTextAsync(command, cancellationToken).ConfigureAwait(false);
+        using Process engine = Process.Start(command)!;
+        using CancellationTokenRegistration interruption = cancellationToken.Register(() => engine.Signal(PosixSignal.SIGTERM));
+        (string output, string error) = await engine.ReadAllTextAsync(CancellationToken.None).ConfigureAwait(false);
+        ProcessExitStatus ended = await engine.WaitForExitStatusAsync(CancellationToken.None).ConfigureAwait(false);
+        return ended.ExitCode is 0 || !cancellationToken.IsCancellationRequested
+            ? new ProcessTextOutput(ended, output, error, engine.Id)
+            : throw new OperationCanceledException(error, cancellationToken);
     }
 
     private Process Attach(string exchange)
@@ -44,6 +51,16 @@ public sealed partial class Engine
         ProcessStartInfo command = Command("internal", exchange);
         (command.RedirectStandardInput, command.RedirectStandardOutput) = (true, true);
         return Process.Start(command)!;
+    }
+
+    internal static async Task<ProcessExitStatus> EndAsync(Process engine)
+    {
+        using (engine)
+        {
+            engine.StandardInput.BaseStream.Dispose();
+            engine.StandardOutput.Dispose();
+            return await engine.WaitForExitStatusAsync(CancellationToken.None).ConfigureAwait(false);
+        }
     }
 
     private static string PackagedExecutable()

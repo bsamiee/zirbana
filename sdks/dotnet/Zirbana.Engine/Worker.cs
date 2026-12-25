@@ -1,5 +1,5 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -29,10 +29,10 @@ public sealed record Outcome
 
     public static Outcome Retry(TimeSpan? delay = null) => new(new JsonObject { ["retry"] = new JsonObject { ["delay"] = Duration(delay) } });
 
-    internal static JsonNode? Duration(TimeSpan? stated)
+    internal static JsonNode? Duration(TimeSpan? stated, [CallerArgumentExpression(nameof(stated))] string? name = null)
     {
         if (stated is not { } length) return null;
-        ArgumentOutOfRangeException.ThrowIfLessThan(length, TimeSpan.FromMicroseconds(1), nameof(stated));
+        ArgumentOutOfRangeException.ThrowIfLessThan(length, TimeSpan.FromMicroseconds(1), name);
         return $"{length.Ticks / TimeSpan.TicksPerMicrosecond}us";
     }
 }
@@ -70,7 +70,7 @@ public sealed record WorkerOptions
         new(from field in fields where field.Value is not null select KeyValuePair.Create(field.Name, field.Value));
 }
 
-[JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
+[JsonSourceGenerationOptions(JsonSerializerDefaults.Web, MaxDepth = int.MaxValue)]
 [JsonSerializable(typeof(Job))]
 [JsonSerializable(typeof(JsonElement))]
 [JsonSerializable(typeof(JsonNode))]
@@ -94,71 +94,98 @@ public sealed partial class Engine
 
     public async Task WorkAsync(IJobReceiver queue, Func<Job, CancellationToken, Task<Outcome>> handler, WorkerOptions? options = null, CancellationToken stopping = default)
     {
+        if (stopping.IsCancellationRequested) return;
         WorkerOptions stated = options ?? new();
-        ConcurrentDictionary<string, CancellationTokenSource> running = [];
         Channel<JsonNode> requests = Channel.CreateUnbounded<JsonNode>();
         requests.Writer.TryWrite(queue.Store is "postgres" ? stated.Open(queue) : throw new NotSupportedException($"Queue {queue.Name} is on {queue.Store}, which has no worker"));
-        using Process child = Attach("work");
-        Task writing = JsonSerializer.SerializeAsyncEnumerable(child.StandardInput.BaseStream, requests.Reader.ReadAllAsync(CancellationToken.None), Exchange.Default.JsonNode, topLevelValues: true, CancellationToken.None);
-        using CancellationTokenRegistration drain = stopping.Register(() => requests.Writer.TryWrite("shutdown"));
+        Dictionary<string, (Task Attempt, CancellationTokenSource Cancellation)> held = [];
+        (bool drained, JsonException? unreadable) = (false, null);
+        ProcessExitStatus ended;
+        Process child = Attach("work");
+        Task sending = SendAsync(child.StandardInput.BaseStream, requests.Reader);
         try
         {
-            await Parallel.ForEachAsync(Deliveries(child, running), new ParallelOptions { MaxDegreeOfParallelism = stated.Slots + 1 }, async (job, _) =>
+            using CancellationTokenRegistration drain = stopping.Register(() => requests.Writer.TryWrite("shutdown"));
+            await foreach (JsonElement message in JsonSerializer.DeserializeAsyncEnumerable(child.StandardOutput.BaseStream, Exchange.Default.JsonElement, topLevelValues: true, CancellationToken.None).ConfigureAwait(false))
             {
-                Outcome outcome = await AttemptAsync(queue, job, handler, stated.Failed, running[job.Delivery].Token).ConfigureAwait(false);
-                running.TryRemove(job.Delivery, out CancellationTokenSource? _);
-                requests.Writer.TryWrite(new JsonObject { ["complete"] = new JsonObject { ["id"] = job.Id, ["delivery"] = job.Delivery, ["outcome"] = JsonNode.Parse(outcome.Json) } });
-            }).ConfigureAwait(false);
-        }
-        finally
-        {
-            requests.Writer.Complete();
-            await writing.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            child.StandardInput.BaseStream.Dispose();
-            await child.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-
-        if (child.ExitCode is not 0) throw new EngineException($"The worker of queue {queue.Name} ended with status {child.ExitCode}. It wrote the cause to standard error");
-    }
-
-    private static async IAsyncEnumerable<Job> Deliveries(Process child, ConcurrentDictionary<string, CancellationTokenSource> running)
-    {
-        try
-        {
-            await foreach (JsonElement message in JsonSerializer.DeserializeAsyncEnumerable(child.StandardOutput.BaseStream, Exchange.Default.JsonElement, topLevelValues: true).ConfigureAwait(false))
-            {
-                if (message.ValueKind is JsonValueKind.String) yield break;
+                drained = message.ValueKind is JsonValueKind.String;
+                if (drained) break;
                 if (message.TryGetProperty("work", out JsonElement work))
                 {
+                    foreach (string settled in held.Where(static entry => entry.Value.Attempt.IsCompleted).Select(static entry => entry.Key))
+                    {
+                        held.Remove(settled);
+                    }
+
                     Job job = work.Deserialize(Exchange.Default.Job)!;
-                    running[job.Delivery] = new();
-                    yield return job;
+                    CancellationTokenSource cancellation = new();
+                    held[job.Delivery] = (Task.Run(() => AttemptAsync(queue, job, handler, stated.Failed, requests.Writer, cancellation.Token), CancellationToken.None), cancellation);
                 }
-                else if (running.TryGetValue(message.GetProperty("cancel").GetProperty("delivery").GetString()!, out CancellationTokenSource? cancelled))
+                else if (held.TryGetValue(message.GetProperty("cancel").GetProperty("delivery").GetString()!, out (Task Attempt, CancellationTokenSource Cancellation) running))
                 {
-                    await cancelled.CancelAsync().ConfigureAwait(false);
+                    _ = running.Cancellation.CancelAsync();
                 }
             }
         }
+        catch (JsonException error)
+        {
+            unreadable = error;
+        }
         finally
         {
-            await Task.WhenAll(running.Values.Select(static cancelled => cancelled.CancelAsync())).ConfigureAwait(false);
+            await Task.WhenAll(held.Values.Select(static entry => Task.WhenAll(entry.Attempt, entry.Cancellation.CancelAsync()))).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            requests.Writer.TryComplete();
+            await sending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            ended = await EndAsync(child).ConfigureAwait(false);
+        }
+
+        await sending.ConfigureAwait(false);
+        if (drained && ended.ExitCode is 0) return;
+        throw new EngineException(
+            ended.Signal is { } signal
+                ? $"The worker of queue {queue.Name} was ended by {signal}"
+                : $"The worker of queue {queue.Name} ended with status {ended.ExitCode}. It wrote the cause to standard error",
+            unreadable);
+    }
+
+    private static async Task SendAsync(Stream input, ChannelReader<JsonNode> requests)
+    {
+        using (input)
+        {
+            try
+            {
+                await JsonSerializer.SerializeAsyncEnumerable(input, requests.ReadAllAsync(CancellationToken.None), Exchange.Default.JsonNode, topLevelValues: true, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+            }
         }
     }
 
-    private static async Task<Outcome> AttemptAsync(IJobReceiver queue, Job job, Func<Job, CancellationToken, Task<Outcome>> handler, Action<Job, Exception> failed, CancellationToken cancelled)
+    private static async Task AttemptAsync(
+        IJobReceiver queue, Job job, Func<Job, CancellationToken, Task<Outcome>> handler, Action<Job, Exception> failed, ChannelWriter<JsonNode> requests, CancellationToken cancelled)
     {
-        using Activity? activity = Activities.StartActivity($"process {queue.Name}", ActivityKind.Consumer, job.Headers.GetValueOrDefault("traceparent"));
+        ActivityContext.TryParse(job.Headers.GetValueOrDefault("traceparent"), job.Headers.GetValueOrDefault("tracestate"), isRemote: true, out ActivityContext sender);
+        using Activity? activity = Activities.StartActivity($"process {queue.Name}", ActivityKind.Consumer, sender);
         activity?.SetTag("messaging.operation.name", "process").SetTag("messaging.destination.name", queue.Name).SetTag("messaging.message.id", job.Id);
+        string outcome = Outcome.Retry().Json;
         try
         {
-            return await handler(job, cancelled).ConfigureAwait(false);
+            outcome = (await handler(job, cancelled).ConfigureAwait(false)).Json;
         }
         catch (Exception error)
         {
             activity?.AddException(error).SetStatus(ActivityStatusCode.Error);
-            failed(job, error);
-            return Outcome.Retry();
+            try
+            {
+                failed(job, error);
+            }
+            catch (Exception unreported)
+            {
+                requests.TryComplete(new AggregateException($"Job {job} failed, and so did the report of it", error, unreported));
+            }
         }
+
+        requests.TryWrite(new JsonObject { ["complete"] = new JsonObject { ["id"] = job.Id, ["delivery"] = job.Delivery, ["outcome"] = JsonNode.Parse(outcome) } });
     }
 }
