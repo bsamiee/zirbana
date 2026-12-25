@@ -129,7 +129,6 @@ Definitions come from the production branch, and the app files and schemas from 
 - Templates whose apps read secrets need a hosted secret store, with another `secretConfig` than production
 - Template with a public route and no tunnel serves one pull request at a time, as it takes ports of its machine. Another is refused with its number
 - Preview ends when its pull request closes or moves to another branch, or `lifetime` after the pull request was opened
-- A run killed while it publishes the public address of a preview leaves one that a closed pull request cannot remove. Reopen the pull request within `lifetime`, let its delivery finish, and close it again. A merged one cannot be reopened, so its containers and DNS records are removed by hand
 - Its volumes, databases and passwords go with it, also under `protect`, and a reopened one starts empty. The output names each volume
 - Its images go with it, apart from names you gave them yourself and those in a `registry`
 - Tunnels and DNS names it made go as well. A tunnel under `adopt` stays

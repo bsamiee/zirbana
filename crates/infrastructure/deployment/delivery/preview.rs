@@ -30,6 +30,7 @@ use crate::accounts::requirements::Scope;
 use crate::apply::execute;
 use crate::changes::change;
 use crate::host::{Host, Run};
+use crate::ingress::dns;
 use crate::machines::connections::Connections;
 use crate::operator::Operator;
 use crate::plan::{Apps, Proposal};
@@ -161,8 +162,12 @@ async fn clear(run: &Run, document: &Document, host: &Host, declared: &Environme
         releasing.await?;
         let state = &claim.state();
         let suppliers = operator.suppliers(connections, claim, state);
-        let tunnels = state.records.iter().filter(|(address, _)| is_tunnel(address));
-        let ordered = tunnels.filter_map(|(tunnel, record)| Some(record.open().filter(|order| order.action != Action::Remove)?.resumed(tunnel.clone())));
+        let open = state.records.iter().filter_map(|(address, record)| Some((address, record.open().filter(|order| order.action != Action::Remove)?)));
+        let (routes, others): (Vec<_>, Vec<_>) = open.partition(|(address, _)| matches!(address.segments(), [Segment::Route(_)]));
+        for (route, order) in routes {
+            dns::close(&operator.accounts, claim, route, order).await?;
+        }
+        let ordered = others.into_iter().filter(|(address, _)| is_tunnel(address)).map(|(tunnel, order)| order.resumed(tunnel.clone()));
         DeploymentError::all(performed(run, &suppliers, claim, ordered.collect()).await?.into_values().filter_map(Result::err))
     });
     settling.await?;

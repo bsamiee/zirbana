@@ -22,12 +22,12 @@ use zirbana_dns::zones::{Zone, ZoneClient};
 use zirbana_docker::{Docker, Project};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::{Action, DataEffect, Interruption};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 
 use super::edge;
 use crate::accounts::{AccountError, Accounts};
 use crate::changes::{Live, Standing, within};
-use crate::state::{Snapshot, object};
+use crate::state::{Claim, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::obtain;
 use crate::{DeploymentError, ownership};
@@ -118,6 +118,25 @@ pub(crate) async fn confirm(accounts: &Accounts, step: &Step<'_, Address, Deploy
     (is_written && !leaves_edge).ok_or_else(|| refused(address, "is between two publications. Run `apply` to continue it"))?;
     let confirmed = bound.confirm(publication, &[], within(address)).await?;
     Ok(Published { publication: confirmed, ..sent }.outputs()?)
+}
+
+pub(crate) async fn close(accounts: &Accounts, claim: &Claim, address: &Address, order: &Request<Address>) -> Result<(), DeploymentError> {
+    let sent = order.receipt.as_ref().map(serde_path_to_error::deserialize::<_, Published>).transpose()?;
+    let finishing = sent.map(async |begun| {
+        let Some(zone) = opened(accounts, &begun.declared, begun.account.as_deref()).await? else { return Ok(None) };
+        let plan = zone.plan(&begun.publication, true).await?;
+        if !plan.is_begun() {
+            return Ok(None);
+        }
+        zone.apply(&plan).await?;
+        Ok::<_, DeploymentError>(Some(Published { publication: begun.publication.settled(Timestamp::now()), ..begun }.outputs()?))
+    });
+    let finished = OptionFuture::from(finishing).await.transpose()?.flatten();
+    let closing = claim.record(address, |record| match finished {
+        Some(outputs) => record.complete(outputs),
+        None => record.reject("the publication was never sent".to_owned()),
+    });
+    Ok(closing.await?)
 }
 
 pub(super) fn standing(state: &Snapshot, address: &Address) -> Result<Option<Vec<RecordSet>>, DeploymentError> {
