@@ -69,7 +69,7 @@ struct Service {
 
 enum Destination {
     Machine(zirbana_ssh::Client),
-    Container { docker: Docker, id: String, execution: Box<ExecConfig> },
+    Container(Box<(Docker, String, ExecConfig)>),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -236,7 +236,7 @@ impl Connect {
                 ExecConfig { cmd: Some(words.collect::<Result<_, _>>()?), ..ExecConfig::default() }
             }
         };
-        Ok(Destination::Container { docker, id, execution: Box::new(execution) })
+        Ok(Destination::Container(Box::new((docker, id, execution))))
     }
 }
 
@@ -247,7 +247,10 @@ impl Destination {
                 let terminal = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_owned());
                 Ok(connection.attach((!command.is_empty()).then_some(command), console, &terminal).await?)
             }
-            Self::Container { docker, id, execution } => terminal::attached(&docker, &id, *execution, console).await,
+            Self::Container(container) => {
+                let (docker, id, execution) = *container;
+                terminal::attached(&docker, &id, execution, console).await
+            }
         }
     }
 }
