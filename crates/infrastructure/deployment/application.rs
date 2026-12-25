@@ -7,7 +7,7 @@ use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
 use zirbana::names::Name;
 use zirbana::reference::ProcessReference;
-use zirbana_docker::containers::{has_ended, is_completed};
+use zirbana_docker::containers::{has_ended, is_completed, names};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Daemon, Docker, DockerError, Label, Project};
@@ -86,7 +86,7 @@ impl AppHost<'_> {
             labelled(labels, WorkloadLabel::Application).is_some()
                 && has_same_owner(labels, Some(&owner))
                 && project.runs_currently(held)
-                && !held.names.iter().flatten().any(|name| wanted.contains(name.trim_start_matches('/')))
+                && !names(held).any(|name| wanted.contains(name))
                 && !launched.iter().any(|launch| launch.predecessor == held.id)
         };
         let removing = stream::iter(containers.into_iter().filter(is_obsolete)).map(async |held| {

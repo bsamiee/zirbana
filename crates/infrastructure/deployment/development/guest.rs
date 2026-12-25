@@ -12,6 +12,7 @@ use zirbana::local::DockerStart;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
+use zirbana_docker::containers::names;
 use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
@@ -218,7 +219,7 @@ pub(crate) async fn converge(document: &Document, client: &crate::host::Host, ne
 pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> Result<Vec<String>, DockerError> {
     let Some((docker, _)) = OptionFuture::from(change.filter(|change| change.restarts()).map(|_| observe(home))).await.transpose()?.flatten() else { return Ok(Vec::new()) };
     let listed = docker.api().list_containers(None::<ListContainersOptions>).await?;
-    Ok(listed.into_iter().flat_map(|held| held.names.unwrap_or_default()).map(|name| name.trim_start_matches('/').to_owned()).collect())
+    Ok(listed.iter().flat_map(names).map(str::to_owned).collect())
 }
 
 pub(crate) async fn agent(client: &crate::host::Host, start: Option<DockerStart>) -> Result<Plan, DeploymentError> {
