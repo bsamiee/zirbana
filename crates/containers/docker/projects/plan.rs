@@ -15,7 +15,7 @@ use crate::containers::comparison::{Difference, live_update};
 use crate::containers::{ContainerSpec, auto_removes, id_of, is_active, is_completed, is_running, labels, name_of};
 use crate::errors::{Conflict, ConflictOwner, DockerError, unclaimed};
 use crate::networks;
-use crate::projects::replacement::{Handover, Member, Occupancy, Record, Transaction};
+use crate::projects::replacement::{Handover, Member, Occupancy, Record, Retention, Transaction};
 use crate::projects::{Label, Observation, Project};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -242,7 +242,9 @@ impl<'plan> Index<'plan> {
             foreign.map(|id| (name.clone(), ConflictOwner::ForeignEndpoint(id.clone())))
         });
         let foreign = |name: &String| self.observed.networks.iter().any(|held| held.name.as_ref() == Some(name) && self.is_foreign_network(held.labels.as_ref()));
-        let attached = self.specs.iter().filter_map(|spec| self.ours.get(spec.name.as_str())).flat_map(|held| attached(held).map(move |network| (network, name_of(held).unwrap_or_default())));
+        let is_mode = |held: &ContainerInspectResponse, network: &str| held.host_config.as_ref().and_then(|host| host.network_mode.as_deref()).is_some_and(|mode| mode == network);
+        let joined = |held: &'plan ContainerInspectResponse| attached(held).filter(move |network| !is_mode(held, network)).map(move |network| (network, name_of(held).unwrap_or_default()));
+        let attached = self.specs.iter().filter_map(|spec| self.ours.get(spec.name.as_str()).copied()).flat_map(joined);
         let attached = attached.filter(|(network, _)| !self.requests.contains_key(*network) && foreign(network));
         let attached = attached.map(|(network, container)| (network.clone(), ConflictOwner::ForeignNetwork { container: container.to_owned() }));
         let volumes = self.volumes().filter(|(volume, spec)| self.observed.volumes.iter().any(|held| held.name == *volume && !spec.owns_volume(&held.labels)));
@@ -252,6 +254,11 @@ impl<'plan> Index<'plan> {
 
     // --- [CONTAINERS]
 
+    fn can_serve(&self, record: &Record) -> bool {
+        let is_unstarted = |held: &ContainerInspectResponse| held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
+        self.ours.get(record.address.as_str()).is_some_and(|held| is_active(held) || is_unstarted(held))
+    }
+
     fn standing(&self, spec: &ContainerSpec) -> Result<Standing<'plan>, DockerError> {
         let named = self.ours.get(spec.name.as_str()).copied();
         let former = || spec.replaces.as_ref().and_then(|former| self.ours.iter().find(|(name, held)| *name == former || held.id.as_ref() == Some(former))).map(|(_, held)| *held);
@@ -259,11 +266,19 @@ impl<'plan> Index<'plan> {
         let Some(transaction) = self.transaction(&spec.name) else { return Ok(standing(named)) };
         let handover = match transaction.is_kept() {
             true if !matches!(self.compare(spec, &standing(named))?, Change::Install(_)) => return Ok(standing(named)),
+            true if transaction.has_lost_predecessors() =>
+                if spec.retention == Retention::Remove {
+                    Handover::Complete
+                } else {
+                    Handover::Archive
+                },
             true => transaction.superseded(&self.observed.serving, spec.retention, named.is_some_and(|held| is_running(held) || is_completed(held)))?,
+            false if transaction.is_installed() && !transaction.has_lost_predecessors() && !transaction.candidates().all(|record| self.can_serve(record)) => Handover::RollBack,
             false => Handover::Resume,
         };
         let holder = transaction.holder(&spec.name, handover);
-        let held = holder.and_then(|record| self.ours.get(record.address.as_str()).copied());
+        let untouched = named.filter(|_| !transaction.records.iter().any(|record| record.address == spec.name));
+        let held = holder.map_or(untouched, |record| self.ours.get(record.address.as_str()).copied());
         Ok(Standing { restores: holder.is_some_and(Record::was_running), settles: Some((transaction.name().to_owned(), handover)), ..standing(held) })
     }
 

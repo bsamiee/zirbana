@@ -535,6 +535,9 @@ debug = false
 [profile.dev.package.hmac-sha256]
 opt-level = 3
 
+[profile.dev.package.microlp]
+opt-level = 3
+
 [profile.dev.package.zirbana-cli]
 incremental = true
 
