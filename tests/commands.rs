@@ -10,11 +10,14 @@ mod session;
 
 use core::error::Error;
 use core::mem;
+use core::net::SocketAddr;
 use std::env;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::thread;
 
 use jiff::Timestamp;
 use serde_json::Value;
@@ -110,6 +113,20 @@ fn parsed(text: &str) -> io::Result<Value> {
     let value = serde_path_to_error::deserialize(&mut document).map_err(io::Error::other)?;
     document.end().map_err(|error| io::Error::other(format!("{error}: {text}")))?;
     Ok(value)
+}
+
+// --- [PEERS]
+
+fn answering(status: &'static str) -> io::Result<SocketAddr> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?;
+    thread::spawn(move || {
+        listener.incoming().flatten().try_for_each(|mut asked| {
+            let head = BufReader::new(&asked).lines().take_while(|line| line.as_ref().is_ok_and(|line| !line.is_empty())).collect::<io::Result<Vec<_>>>()?.join("\n");
+            write!(asked, "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}", head.len())
+        })
+    });
+    Ok(address)
 }
 
 // --- [LIFETIMES]

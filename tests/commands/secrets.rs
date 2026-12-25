@@ -1,11 +1,9 @@
 use core::error::Error;
 use core::net::SocketAddr;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::OnceLock;
-use std::thread;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -22,7 +20,7 @@ use zirbana_provisioning::graph::Action;
 use zirbana_state::StateKey;
 
 use super::mcp::Client;
-use super::Project;
+use super::{Project, answering};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -75,18 +73,6 @@ fn root_key() -> &'static str {
 fn marked(bytes: &[u8]) -> BTreeSet<String> {
     let text = String::from_utf8_lossy(bytes).replace(&login(), &format!("{MARK}registry")).replace(root_key(), &format!("{MARK}root-key"));
     text.split(MARK).skip(1).map(|rest| rest.chars().take_while(|letter| matches!(letter, 'a'..='z' | '-')).collect()).collect()
-}
-
-fn echoing() -> io::Result<SocketAddr> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let address = listener.local_addr()?;
-    thread::spawn(move || {
-        listener.incoming().flatten().try_for_each(|mut asked| {
-            let head = BufReader::new(&asked).lines().take_while(|line| line.as_ref().is_ok_and(|line| !line.is_empty())).collect::<io::Result<Vec<_>>>()?.join("\n");
-            write!(asked, "HTTP/1.1 403 Forbidden\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}", head.len())
-        })
-    });
-    Ok(address)
 }
 
 fn declared(peer: SocketAddr, state: &Value) -> Value {
@@ -162,7 +148,7 @@ fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
 #[case::files_of_this_computer(false)]
 #[case::shared_store(true)]
 fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case] is_shared: bool) -> Result<(), Box<dyn Error>> {
-    let peer = echoing()?;
+    let peer = answering("403 Forbidden")?;
     let document = declared(peer, &is_shared.into());
     let reports = REQUESTS.into_iter().filter(|(name, _)| !["config", "connect", "exec", "logs"].contains(name)).map(|asked| (asked, Some("--json")));
     let started = REQUESTS.into_iter().map(|asked| (asked, None)).chain(reports).map(|((name, arguments), form)| {
