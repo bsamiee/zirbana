@@ -72,14 +72,12 @@ impl Effect {
     }
 }
 
-pub fn supervised<'plan>(kind: &str, plan: &'plan supervisor::Plan) -> impl Iterator<Item = (&'plan str, Effect)> {
-    plan.stages().flatten().filter_map(move |change| Some((change.service.name.as_str(), Effect::supervised(kind, change)?)))
-}
+pub fn supervised(kind: &str, plan: &supervisor::Plan) -> impl Iterator<Item = Effect> { plan.stages().flatten().filter_map(move |change| Effect::supervised(kind, change)) }
 
 #[must_use]
 pub fn installed(Installation { version, scope, differs, timer }: &Installation) -> Vec<Effect> {
     let copy = differs.then(|| Effect { action: "install", subject: format!("engine {version} {scope}"), .. });
-    copy.into_iter().chain(supervised("timer", timer).map(|(_, effect)| effect)).collect()
+    copy.into_iter().chain(supervised("timer", timer)).collect()
 }
 
 #[must_use]
