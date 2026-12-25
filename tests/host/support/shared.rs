@@ -15,6 +15,7 @@ use zirbana::app::process::Ready;
 use zirbana_deployment::host::Engine;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, session};
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::{ContainerSpec, Docker, Project};
@@ -25,6 +26,7 @@ use zirbana_placement::postgres::PORT;
 use zirbana_postgres::docker::Container;
 use zirbana_postgres::{Endpoints, Server};
 use zirbana_registry::PinnedImage;
+use zirbana_valkey::container::{self, ServerConfig, Storage};
 
 use super::endpoint::local_docker;
 use super::{ENGINE, leases, unique};
@@ -42,7 +44,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) async fn start(name: &str, image: PinnedImage, port: NonZero<u16>, body: ContainerCreateBody, check: Check) -> Result<Self, Box<dyn Error>> {
+    pub(crate) async fn start(name: &str, image: PinnedImage, port: NonZero<u16>, body: ContainerCreateBody, check: Check, uploads: Vec<Upload>) -> Result<Self, Box<dyn Error>> {
         static HELD: Mutex<Vec<Client<UnixStream>>> = Mutex::new(Vec::new());
         let (docker, engine, key) = (local_docker().await?, Engine::read(ENGINE.into())?, LeaseKey::try_new(name)?);
         let folder = PathBuf::from(format!("/tmp/zirbana-host-{}", rustix::process::getuid().as_raw()));
@@ -57,7 +59,7 @@ impl Shared {
         let host_config = Some(HostConfig { port_bindings: Some([(format!("{port}/tcp"), Some(vec![binding]))].into()), ..HostConfig::default() });
         let networking_config = Some(NetworkingConfig { endpoints_config: Some([(project.network().name, EndpointSettings::default())].into()) });
         let body = ContainerCreateBody { host_config, networking_config, ..body };
-        let spec = ContainerSpec { identity: name.to_owned(), name: project.container_name(name), project: project.clone(), image, body, probe: Probe { check: Some(check), .. }, .. };
+        let spec = ContainerSpec { identity: name.to_owned(), name: project.container_name(name), project: project.clone(), image, body, probe: Probe { check: Some(check), .. }, uploads, .. };
         let starting = fs_err::File::create(folder.join(format!("{name}.lock")))?;
         starting.lock()?;
         let id = Box::pin(docker.converge(&spec)).await.map_err(|failures| format!("{failures:?}"))?;
@@ -120,5 +122,21 @@ pub(crate) async fn postgres() -> Result<Shared, Box<dyn Error>> {
         ..ContainerCreateBody::default()
     };
     let ready = ["pg_isready", "--host=127.0.0.1", "--username=postgres"].map(str::to_owned).into_nonempty_vec();
-    Shared::start("postgres", PinnedImage::new(&image.reference, image.digest.clone(), None), PORT, body, Check::Command(ready)).await
+    Shared::start("postgres", PinnedImage::new(&image.reference, image.digest.clone(), None), PORT, body, Check::Command(ready), Vec::new()).await
+}
+
+pub(crate) fn cache_image(engine: container::Engine) -> PinnedImage {
+    let image = match engine {
+        container::Engine::Valkey => ServiceEngine::Valkey,
+        container::Engine::Redis => ServiceEngine::Redis,
+    }
+    .image();
+    PinnedImage::new(&image.reference, image.digest.clone(), None)
+}
+
+pub(crate) async fn cache(engine: container::Engine) -> Result<Shared, Box<dyn Error>> {
+    let config = ServerConfig { engine, storage: Storage::Cache, max_memory: None, administrator: &SecretString::from(PASSWORD) };
+    let environment = vec![format!("{}={PASSWORD}", container::Engine::PASSWORD_VARIABLE)];
+    let body = ContainerCreateBody { cmd: Some(config.command().into()), env: Some(environment), ..ContainerCreateBody::default() };
+    Shared::start(&engine.to_string(), cache_image(engine), container::PORT, body, Check::Command(engine.ready()), vec![config.users()]).await
 }

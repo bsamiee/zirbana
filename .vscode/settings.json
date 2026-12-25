@@ -5,6 +5,7 @@
 
     // --- [EXPLORER] --------------------------------------------------------------------
 
+    "explorer.excludeGitIgnore": true,
     "explorer.fileNesting.enabled": true,
     "explorer.fileNesting.patterns": {
         "*.rs": "${capture}.sql",
@@ -12,68 +13,25 @@
         "Cargo.toml": ".rustfmt.toml, Cargo.lock, rust-toolchain.toml",
         "CLAUDE.md": "AGENTS.md",
         "flake.nix": "flake.lock",
-        "package.json": "pnpm-lock.yaml, pnpm-workspace.yaml, tsconfig*.json",
-        "pyproject.toml": "uv.lock"
+        "package.json": ".oxlintrc.json, pnpm-lock.yaml, pnpm-workspace.yaml, tsconfig*.json",
+        "pyproject.toml": "uv.lock",
+        "README.md": "LICENSE"
     },
 
     // --- [FILES] -----------------------------------------------------------------------
 
-    // --- [ASSOCIATIONS]
-
-    "files.associations": {
-        "actions.lock": "yaml"
-    },
-
-    // --- [EXCLUSIONS]
-
-    "files.exclude": {
-        "**/*.tsbuildinfo": true,
-        "**/.cache": true,
-        "**/.pytest_cache": true,
-        "**/.ruff_cache": true,
-        "**/.venv": true,
-        "**/__pycache__": true,
-        "**/dist": true,
-        "**/node_modules": true,
-        "sdks/dotnet/**/{bin,obj}": true,
-        "target": true,
-        "tests/**/dotnet/**/{bin,obj}": true
-    },
+    "files.associations": { "actions.lock": "yaml" },
     "files.watcherExclude": {
         "**/.cache/**": true,
-        "**/.pytest_cache/**": true,
-        "**/.ruff_cache/**": true,
         "**/.venv/**": true,
         "**/__pycache__/**": true,
-        "**/dist/**": true,
+        "**/dotnet/**/{bin,obj}/**": true,
         "**/node_modules/**": true,
-        "sdks/dotnet/**/{bin,obj}/**": true,
-        "target/**": true,
-        "tests/**/dotnet/**/{bin,obj}/**": true
-    },
-
-    // --- [FORMATTING] ------------------------------------------------------------------
-
-    "[csharp]": { "editor.defaultFormatter": "ms-dotnettools.csharp" },
-    "[nix]": { "editor.defaultFormatter": "jnoortheen.nix-ide" },
-    "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" },
-    "[rust]": { "editor.defaultFormatter": "rust-lang.rust-analyzer" },
-    "[toml]": { "editor.defaultFormatter": "tombi-toml.tombi" },
-
-    // --- [JSON] ------------------------------------------------------------------------
-
-    "json.schemas": [{ "fileMatch": ["/global.json"], "url": "https://json.schemastore.org/global.json" }],
-
-    // --- [MATERIAL_ICON_THEME] ---------------------------------------------------------
-
-    "material-icon-theme.files.associations": {
-        "*.props": "visualstudio",
-        "actions.lock": "lock"
+        "target/**": true
     },
 
     // --- [OXC] -------------------------------------------------------------------------
 
-    "oxc.configPath": ".config/oxlint.json",
     "oxc.enable.oxfmt": false,
 
     // --- [RUFF] ------------------------------------------------------------------------
@@ -82,17 +40,17 @@
 
     // --- [RUST_ANALYZER] ---------------------------------------------------------------
 
-    "rust-analyzer.cargo.targetDir": "target/rust-analyzer",
+    "rust-analyzer.cargo.extraEnv": { "CARGO_BUILD_BUILD_DIR": "{workspace-root}/.cache/.build/rust-analyzer" },
+    "rust-analyzer.cargo.features": "all",
+    "rust-analyzer.cargo.targetDir": ".cache/.build/rust-analyzer",
     "rust-analyzer.check.workspace": false,
     "rust-analyzer.server.path": "${workspaceFolder}/.cache/editor-tools/bin/rust-analyzer",
 
     // --- [SEARCH] ----------------------------------------------------------------------
 
     "search.exclude": {
-        "**/Cargo.lock": true,
-        "**/pnpm-lock.yaml": true,
-        "**/uv.lock": true,
-        "flake.lock": true
+        "**/*.lock": true,
+        "**/pnpm-lock.yaml": true
     },
 
     // --- [TY] --------------------------------------------------------------------------

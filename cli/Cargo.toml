@@ -27,14 +27,11 @@ test = false
 [dependencies]
 clap = { workspace = true, features = ["env", "suggestions"] }
 clap-verbosity-flag.workspace = true
-derive_more.workspace = true
 fs-err.workspace = true
 futures = { workspace = true, features = ["std"] }
 idna_adapter.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["std"] }
 secrecy.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 sysexits.workspace = true
 thiserror.workspace = true
@@ -56,13 +53,13 @@ aws-sdk-iam.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
-base64.workspace = true
 bollard.workspace = true
 bollard-stubs.workspace = true
-cargo_metadata.workspace = true
+derive_more.workspace = true
 flate2.workspace = true
 hex.workspace = true
 http.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
 hyper.workspace = true
 microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
@@ -71,17 +68,14 @@ oci-spec.workspace = true
 plist.workspace = true
 proptest.workspace = true
 rand = { workspace = true, features = ["std_rng", "sys_rng"] }
-rcgen.workspace = true
 redis.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls"] }
 rmcp.workspace = true
 rstest.workspace = true
 russh.workspace = true
 rustix.workspace = true
-schemars.workspace = true
-semver.workspace = true
+serde.workspace = true
 serde_path_to_error.workspace = true
-shlex.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
 tar.workspace = true
 tempfile.workspace = true
@@ -93,7 +87,6 @@ url.workspace = true
 uuid = { workspace = true, features = ["std"] }
 zirbana-accounts.workspace = true
 zirbana-backup.workspace = true
-zirbana-bindings.workspace = true
 zirbana-build.workspace = true
 zirbana-configuration.workspace = true
 zirbana-docker.workspace = true
@@ -103,8 +96,6 @@ zirbana-faults.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-jobs-tests.workspace = true
 zirbana-lima.workspace = true
-zirbana-machine.workspace = true
-zirbana-mcp.workspace = true
 zirbana-monitoring = { workspace = true, features = ["storage"] }
 zirbana-object-storage = { workspace = true, features = ["seaweedfs"] }
 zirbana-placement.workspace = true
@@ -115,7 +106,6 @@ zirbana-provisioning.workspace = true
 zirbana-reverse-proxy.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
-zirbana-ssh-tests.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
 zirbana-valkey.workspace = true
 

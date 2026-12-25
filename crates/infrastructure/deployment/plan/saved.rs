@@ -8,6 +8,7 @@ use serde_with::serde_as;
 use zirbana::names::Name;
 use zirbana::project::{Document, Version};
 use zirbana::reference::{Address, Segment};
+use zirbana_provisioning::execution::Exposed;
 use zirbana_provisioning::graph::{Change, Graph, Reason};
 use zirbana_state::records::Fingerprint;
 
@@ -16,7 +17,7 @@ use crate::DeploymentError;
 use crate::apply::graph::Assignment;
 use crate::host::{Host, Run};
 use crate::rollout::Applied;
-use crate::state::{Exposed, Snapshot};
+use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
