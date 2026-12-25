@@ -90,8 +90,8 @@ fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &
             }
             let authority = json!(["ns-cloud-a1.googledomains.com. cloud-dns-hostmaster.google.com. 1 21600 3600 259200 300"]);
             for (kind, data) in [("NS", at(&object, "/nameServers")), ("SOA", &authority)] {
-                let set = json!({ "name": object["dnsName"], "type": kind, "ttl": 21_600, "rrdatas": data });
-                objects.hold(format!("{held}/rrsets/{} {kind}", object["dnsName"].as_str().unwrap_or_default()), set);
+                let set = json!({ "name": at(&object, "/dnsName"), "type": kind, "ttl": 21_600, "rrdatas": data });
+                objects.hold(format!("{held}/rrsets/{} {kind}", at(&object, "/dnsName").as_str().unwrap_or_default()), set);
             }
             answered(StatusCode::OK, &object)
         }
