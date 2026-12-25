@@ -1,7 +1,7 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::nonpoison::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
@@ -10,15 +10,14 @@ use aws_sdk_s3::types::{
     ObjectLockConfiguration, ObjectLockRetentionMode,
 };
 use futures::{StreamExt, TryStreamExt, stream};
-use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
 use uuid::Uuid;
-use zirbana_accounts::http::{self, Response};
+use zirbana_accounts::http::{self, Grant, Issuer};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier};
 
 use super::access::Access;
@@ -41,37 +40,38 @@ const EXPIRATION: &str = "expiration-rule";
 pub struct Buckets {
     pub storage: ObjectStorage,
     api: http::Client,
-    issuer: Issuer,
-    token: Mutex<HeaderValue>,
     account: String,
     granted: Vec<Option<String>>,
 }
 
 impl Buckets {
     pub async fn open(key: AccessKey<'_>) -> Result<Self, ProviderError> {
-        let issuer = Issuer { id: key.id.to_owned(), secret: key.secret.into() };
-        let authorization = issuer.issue().await?;
-        let token = Mutex::new(authorization.header()?);
-        let Authorization { account_id: account, api_info: ApiInfo { storage_api: StorageApi { native, s3, allowed } }, .. } = authorization;
+        let issuer = Key { api: http::Client::hosted(PROVIDER, "https://api.backblazeb2.com/b2api/v4/")?, id: key.id.to_owned(), secret: key.secret.into() };
+        let Authorization { account_id: account, token, api_info: ApiInfo { storage_api: StorageApi { native, s3, allowed } } } = issuer.authorize().await?;
         let region = s3.host_str().and_then(|host| host.strip_prefix("s3.")?.split_once('.')).ok_or_else(|| PROVIDER.refuse(&s3, "the endpoint names no region"))?.0;
         let storage = ObjectStorage::of(PROVIDER, s3.as_str(), region, key, AddressingStyle::Path);
-        let api = http::Client::new(PROVIDER, http::client()?, native.join("b2api/v4/").map_err(ProviderError::sdk(PROVIDER, "address the API"))?)?;
+        let api = http::Client::new(PROVIDER, http::client()?, native.join("b2api/v4/").map_err(ProviderError::sdk(PROVIDER, "address the API"))?)?.authorized("", token.expose_secret())?.issued(Arc::new(issuer));
         let granted = allowed.buckets.map_or_else(|| vec![None], |buckets| buckets.into_iter().map(|bucket| Some(bucket.id)).collect());
-        Ok(Self { storage, api, issuer, token, account, granted })
+        Ok(Self { storage, api, account, granted })
     }
 }
 
 #[derive(Debug)]
-struct Issuer {
+struct Key {
+    api: http::Client,
     id: String,
     secret: SecretString,
 }
 
-impl Issuer {
-    async fn issue(&self) -> Result<Authorization, ProviderError> {
-        const AUTHORIZE: &str = "https://api.backblazeb2.com/b2api/v4/b2_authorize_account";
-        http::read(PROVIDER, http::client()?.get(AUTHORIZE).basic_auth(&self.id, Some(self.secret.expose_secret()))).await
+impl Key {
+    async fn authorize(&self) -> Result<Authorization, ProviderError> {
+        self.api.send(self.api.request(Method::GET, ["b2_authorize_account"])?.basic_auth(&self.id, Some(self.secret.expose_secret()))).await?.decode()
     }
+}
+
+#[async_trait]
+impl Issuer for Key {
+    async fn issue(&self) -> Result<Grant, ProviderError> { Grant::new(PROVIDER, "", self.authorize().await?.token.expose_secret(), None) }
 }
 
 #[derive(Deserialize)]
@@ -81,14 +81,6 @@ struct Authorization {
     #[serde(rename = "authorizationToken")]
     token: SecretString,
     api_info: ApiInfo,
-}
-
-impl Authorization {
-    fn header(&self) -> Result<HeaderValue, ProviderError> {
-        let mut header = HeaderValue::from_str(self.token.expose_secret()).map_err(ProviderError::sdk(PROVIDER, "encode the authorization token"))?;
-        header.set_sensitive(true);
-        Ok(header)
-    }
 }
 
 #[derive(Deserialize)]
@@ -119,10 +111,8 @@ struct Granted {
 #[derive(PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Code {
-    BadAuthToken,
     BadBucketId,
     DuplicateBucketName,
-    ExpiredAuthToken,
 }
 
 impl Code {
@@ -314,7 +304,7 @@ impl Buckets {
                 return Ok(stated);
             }
             let guard = [("accountId", json!(self.account)), ("bucketId", json!(id)), ("ifRevisionIs", json!(revision))];
-            match self.call("b2_update_bucket", false, &iter::chain(guard, fields).collect()).await {
+            match self.api.write(Method::POST, ["b2_update_bucket"], &iter::chain(guard, fields).collect::<Value>()).await {
                 Err(error) if error.status() == Some(StatusCode::CONFLICT) && refused.insert(revision) => {}
                 answer => return answer,
             }
@@ -327,30 +317,11 @@ impl Buckets {
             buckets: Vec<Native>,
         }
         let body = http::stated(json!({ "accountId": self.account, "bucketTypes": ["all"], "bucketName": name, "bucketId": id }));
-        match self.call::<Listing>("b2_list_buckets", true, &body).await {
+        match self.api.ask::<Listing>(["b2_list_buckets"], &body).await {
             Err(error) if Code::of(&error) == Some(Code::BadBucketId) => Ok(Vec::new()),
             listing => listing.map(|listing| listing.buckets),
         }
     }
-
-    async fn call<T>(&self, operation: &str, is_read: bool, body: &Value) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
-        let attempt = async |token: HeaderValue| {
-            let request = self.api.request(Method::POST, [operation])?.header(AUTHORIZATION, token).json(body);
-            if is_read { self.api.query(request).await?.decode() } else { self.api.send(request).await.and_then(Response::decode).map_err(ProviderError::mutation) }
-        };
-        let held = self.token().clone();
-        match attempt(held).await {
-            Err(error) if matches!(Code::of(&error), Some(Code::BadAuthToken | Code::ExpiredAuthToken)) => {
-                let issued = self.issuer.issue().await?.header()?;
-                self.token().clone_from(&issued);
-                attempt(issued).await
-            }
-            answer => answer,
-        }
-    }
-
-    fn token(&self) -> MutexGuard<'_, HeaderValue> { self.token.lock() }
 }
 
 #[async_trait]
@@ -381,7 +352,7 @@ impl Supplier<Bucket> for Buckets {
     async fn create(&self, (name, spec): (&str, BucketSpec), owner: Uuid) -> Result<Submission, ProviderError> {
         let info = json!({ (Owner::KEY): owner });
         let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": info, "fileLockEnabled": spec.append_only });
-        match self.call::<IgnoredAny>("b2_create_bucket", false, &body).await {
+        match self.api.write::<IgnoredAny>(Method::POST, ["b2_create_bucket"], &body).await {
             Err(error) if Code::of(&error) == Some(Code::DuplicateBucketName) && is_made(self, name, owner).await? => Ok(Submission::new(name, None)),
             answer => answer.map(|_| Submission::new(name, None)),
         }
@@ -409,7 +380,7 @@ impl Supplier<Bucket> for Buckets {
 
     async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let body = json!({ "accountId": self.account, "bucketId": found.identity.immutable });
-        match self.call::<IgnoredAny>("b2_delete_bucket", false, &body).await {
+        match self.api.write::<IgnoredAny>(Method::POST, ["b2_delete_bucket"], &body).await {
             Err(error) if Code::of(&error) == Some(Code::BadBucketId) => Ok(None),
             answer => answer.map(|_| None),
         }

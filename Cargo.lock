@@ -9381,6 +9381,7 @@ dependencies = [
  "zirbana-bindings",
  "zirbana-configuration",
  "zirbana-filesystem",
+ "zirbana-jobs",
  "zirbana-registry",
 ]
 
@@ -10249,6 +10250,7 @@ dependencies = [
  "opentelemetry_sdk",
  "proptest",
  "rstest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_path_to_error",
