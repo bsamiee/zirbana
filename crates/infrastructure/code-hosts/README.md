@@ -27,7 +27,7 @@ Tokens need to read contents and, for `pull`, pull requests. Public repositories
 
 ## [01]-[COMMITS]
 
-`Commit` holds an object ID with the ID of its repository. `open` follows a repository to its new name, where a `Commit` you stored stays valid. `checkout` refuses a `Commit` of another repository with `WrongOrigin`.
+`Commit` holds an object ID with the ID of its repository. `open` follows a repository to its new name, where a `Commit` you stored stays valid.
 
 `pull` returns a pull request with its base, head, merge commit and creation time. Turn `head.sha` into a `Commit` with `GitHub::commit`. That gives it the ID of the open repository, and GitHub serves the commits of a pull request from a fork there as well. To keep the code of strangers away from your credentials, go on only when `head.repository.map(|held| held.id)` is `Some(github.id())`. A deleted fork is `None`.
 
