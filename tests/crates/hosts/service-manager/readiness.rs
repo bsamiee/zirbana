@@ -234,7 +234,7 @@ async fn an_exec_probe_preserves_the_last_exit_and_reaps_its_stalled_retry() -> 
         outcome?,
         Err(ServiceError::NotReady { service, within: elapsed, source, .. }) if service == NAME && elapsed == within
             && matches!(source.as_ref(), CheckError::Machine(MachineError::Command { source: CommandError { command: failed, status: ExitStatus::Exited(17), stderr }, .. })
-                if failed.contains("/bin/sh") && failed.contains(script_name) && stderr == "index is rebuilding\n")
+                if failed.contains("/bin/sh") && failed.contains(script_name) && stderr == "index is rebuilding")
     );
     Ok(())
 }

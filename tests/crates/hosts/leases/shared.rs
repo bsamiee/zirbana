@@ -169,6 +169,7 @@ async fn listener_recovers_from_rejected_frames_on_the_same_connection() -> Resu
             b"{\"jsonrpc\":\"2.0\",\"id\":23}\n",
             b"{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"hold\",\"params\":{\"key\":\"\"}}\n",
             b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"ping\"}{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"ping\"}\n",
             b"{\"jsonrpc\":\"2.0\",\"id\":\"hold-catalog\",\"method\":\"hold\",\"params\":{\"key\":\"catalog\"}}\n",
         ];
         client.get_mut().write_all(&batch.concat()).await?;
@@ -180,6 +181,7 @@ async fn listener_recovers_from_rejected_frames_on_the_same_connection() -> Resu
             json!({"jsonrpc":"2.0", "id":22, "error":{"code":-32601, "message":"Method not found"}}),
             json!({"jsonrpc":"2.0", "id":23, "error":{"code":-32600, "message":"Invalid request"}}),
             json!({"jsonrpc":"2.0", "id":24, "error":{"code":-32602, "message":"Invalid params", "data":"key"}}),
+            json!({"jsonrpc":"2.0", "id":null, "error":{"code":-32700, "message":"Parse error"}}),
             json!({"jsonrpc":"2.0", "id":"hold-catalog", "result":"catalog"}),
         ] {
             assert_eq!(response(&mut client).await?, expected);
@@ -310,7 +312,9 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
         assert_eq!(retry_cleanup.label, fixture);
         let mut cancelled = waiting_for_hold(listener, "cancelled", &fixture).await?;
         assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Cleaning { waiters: 2 }));
-        assert_eq!(disconnect(&mut cancelled).await?, 0, "a disconnected waiter receives no admission");
+        cancelled.get_mut().shutdown().await?;
+        assert_eq!(response(&mut cancelled).await?, json!({"jsonrpc":"2.0", "id":"cancelled", "error":{"code":-32800, "message":"Request cancelled"}}), "a waiter that leaves receives no admission");
+        assert_eq!(cancelled.read_line(&mut String::new()).await?, 0);
         assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Cleaning { waiters: 1 }));
 
         retry_cleanup.settle(Ok(()))?;

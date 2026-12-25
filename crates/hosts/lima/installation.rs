@@ -10,12 +10,12 @@ use crate::instances::Lima;
 
 const RELEASE: Option<Download<'static>> = cfg_select! {
     all(target_os = "macos", target_arch = "aarch64") => Some(Download {
-        url: "https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-arm64.tar.gz",
-        sha256: hex_literal::hex!("79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1"),
+        url: "https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-Darwin-arm64.tar.gz",
+        sha256: hex_literal::hex!("40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51"),
     }),
     all(target_os = "macos", target_arch = "x86_64") => Some(Download {
-        url: "https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-x86_64.tar.gz",
-        sha256: hex_literal::hex!("56a2c9f6a78267d333ebd48da3e254898dc5dce81eb16757e8908404de909baf"),
+        url: "https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-Darwin-x86_64.tar.gz",
+        sha256: hex_literal::hex!("ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f"),
     }),
     _ => None,
 };
