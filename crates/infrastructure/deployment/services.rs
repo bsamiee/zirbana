@@ -32,7 +32,7 @@ use self::containers::{Definition, ServiceContainer, ServiceInstance, specs};
 use self::ports::{Installing, Operations};
 use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
-use self::postgres::{DatabaseRequest, InstalledServer};
+use self::postgres::{DatabaseRequest, InstalledServer, Reconciled};
 use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
@@ -325,10 +325,13 @@ impl<'definition> Services<'definition> {
         claim: &Claim,
         retires: bool,
         settled: impl Fn(&Address, Result<(), DeploymentError>),
-    ) -> Result<(), DeploymentError> {
-        let Some(plan) = self.entries.iter().find(|plan| !plan.is_proxy()) else { return Ok(()) };
+    ) -> Result<bool, DeploymentError> {
+        let Some(plan) = self.entries.iter().find(|plan| !plan.is_proxy()) else { return Ok(false) };
         let filling = Box::pin(self.fill(plan, document, docker, claim, retires, settled));
-        let Some(proxy) = self.entries.iter().find(|entry| entry.is_proxy()) else { return DeploymentError::all(filling.await?) };
+        let Some(proxy) = self.entries.iter().find(|entry| entry.is_proxy()) else {
+            let Reconciled { leaves_databases, failures } = filling.await?;
+            return DeploymentError::all(failures).map(|()| leaves_databases);
+        };
         let _writing = proxies.lock().await;
         let state = claim.state();
         let proxy = self.target(docker, state.services.stored(proxy.source.name())?);
@@ -338,10 +341,10 @@ impl<'definition> Services<'definition> {
         });
         let overwritable = overwritable.collect::<Vec<_>>();
         let retained = traefik::tighten_buckets(proxy, &overwritable).await?;
-        let failed = filling.await?;
+        let Reconciled { leaves_databases, failures: failed } = filling.await?;
         let enabled = overwritable.iter().filter(|entry| failed.is_empty() && entry.0 == *plan.source.name() || retained.contains(entry)).collect::<Vec<_>>();
         let opened = if enabled.len() == retained.len() { Ok(()) } else { traefik::load_buckets(proxy, enabled).await };
-        DeploymentError::all(failed.into_iter().chain(opened.err()))
+        DeploymentError::all(failed.into_iter().chain(opened.err())).map(|()| leaves_databases)
     }
 
     async fn fill(
@@ -352,7 +355,7 @@ impl<'definition> Services<'definition> {
         claim: &Claim,
         retires: bool,
         settled: impl Fn(&Address, Result<(), DeploymentError>),
-    ) -> Result<Vec<DeploymentError>, DeploymentError> {
+    ) -> Result<Reconciled, DeploymentError> {
         let state = claim.state();
         let (record, name) = (&state.services, plan.source.name());
         let movers = plan.requests.iter().map(|request| engine_role(&request.share.native_name, EngineRole::Mover));
@@ -360,18 +363,19 @@ impl<'definition> Services<'definition> {
         let mut held = record.stored(name)?.instance.clone();
         held.shares.retain(|login, _| retires || wanted.contains(login));
         let store = self.target(docker, InstanceRecord { name, instance: &held });
+        let others = |failures| Reconciled { failures, .. };
         let reconciled = match plan.source.placed {
-            ServiceEngine::Redis | ServiceEngine::Valkey => valkey::reconcile(store, &plan.requests).await,
-            ServiceEngine::Seaweedfs => seaweedfs::reconcile(store, &plan.requests).await,
+            ServiceEngine::Redis | ServiceEngine::Valkey => valkey::reconcile(store, &plan.requests).await.map(others),
+            ServiceEngine::Seaweedfs => seaweedfs::reconcile(store, &plan.requests).await.map(others),
             ServiceEngine::Postgres => {
                 let transfers = transfers((docker, self.project), self.names(), self.instances, record, self.bound).await?;
                 let databases = plan.requests.iter().filter_map(ShareRequest::database).map(|request| request.beside(&state)).collect::<Vec<_>>();
                 let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
                 postgres::reconcile(&store.postgres()?, store.stored, &databases, (&transfers, retires), created, async |_, _| Ok(()), settled).await
             }
-            ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => Ok(Vec::new()),
+            ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => Ok(others(Vec::new())),
         };
-        Ok(DeploymentError::contained(reconciled)?.unwrap_or_else(|error| vec![error]))
+        Ok(DeploymentError::contained(reconciled)?.unwrap_or_else(|error| others(vec![error])))
     }
 }
 

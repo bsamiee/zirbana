@@ -20,7 +20,7 @@ use zirbana_docker::containers::{labels, name_of};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
-use zirbana_placement::services::{Hosting, Instance, InstancePlacement, Share};
+use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
 use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
 use zirbana_state::Scope;
@@ -29,6 +29,7 @@ use crate::application::application;
 use crate::application::container::process_name;
 use crate::application::task::data_shares;
 use crate::changes::{Decisions, Evidence, Goal, Order, Wanted, above, acquisition, apps, contents, daemons, machine, nature, protected, services, stated};
+use crate::hosted::unclaimed;
 use crate::ingress::{Publication, ROUTES, dns, edge, publications, routed};
 use crate::inventory::{Inventory, Provision, Reached, ssh};
 use crate::machines::servers;
@@ -445,12 +446,11 @@ impl<'plan> Relations<'plan> {
         let retained = planning.published.iter().flat_map(|(_, held)| held.backends.keys()).collect::<BTreeSet<_>>();
         let has_routes = self.routes.keys().chain(&self.withdrawn).any(|owner| owner.kind() == Kind::Container);
         let removed = planning.undeclared().into_iter().map(|name| Wanted::new(Address::from(Segment::App(name)).child(Segment::Release), Goal::Withdrawn, Value::Null));
-        let leaves = |share: &Share| planning.inventory.live.get(&share.owner).is_some_and(|live| live.leaves_databases);
-        let holds_unclaimed = |instance: &&Instance<InstancePlacement>| {
-            matches!(instance.placed.hosting, Hosting::Machine { engine: ServiceEngine::Postgres, .. } | Hosting::Provider(_))
-                && (instance.shares.iter().any(leaves) || !crate::hosted::unclaimed(instance, planning.state).is_empty())
-        };
-        let shares = planning.placement.resources.instances.iter().filter(holds_unclaimed).map(|instance| Wanted::step(instance.address().child(Segment::Release), Action::Remove));
+        let is_shared = |instance: &&Instance<InstancePlacement>| matches!(instance.placed.hosting, Hosting::Machine { engine: ServiceEngine::Postgres, .. } | Hosting::Provider(_));
+        let shares = planning.placement.resources.instances.iter().filter(is_shared).map(|instance| {
+            let action = if unclaimed(instance, planning.state).is_empty() { Action::Check } else { Action::Remove };
+            Wanted::step(instance.address().child(Segment::Release), action)
+        });
         let hosts = planning.hosts().filter_map(|name| {
             let action = if planning.has_undeclared(name) { Action::Remove } else { Action::Check };
             (action == Action::Remove || has_routes || retained.contains(name)).then(|| Wanted::step(machine(name, Some(Segment::Release)), action))
