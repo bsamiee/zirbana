@@ -13,7 +13,7 @@ use russh::{Channel, ChannelOpenFailure, ChannelStream};
 use tokio::io::copy_bidirectional_with_sizes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -195,18 +195,20 @@ impl Client {
         if let SocketAddr::V6(address) = &mut address {
             address.set_flowinfo(0);
         }
-        complete_or_release(bind(self.clone(), address, target), async |result| {
-            if let Ok(forward) = result {
-                report(forward.close().await);
+        let connection = self.clone();
+        let bound = complete_or_release(bind(self.clone(), address, target), async move |result| {
+            if let Ok((mut forward, routes)) = result {
+                forward.release = None;
+                report(cancel(connection, forward.address, routes).await);
             }
-        })
-        .await
+        });
+        bound.await.map(|(forward, _)| forward)
     }
 }
 
-async fn bind(connection: Client, address: SocketAddr, target: Option<SocketAddr>) -> Result<Forward, SshError> {
+async fn bind(connection: Client, address: SocketAddr, target: Option<SocketAddr>) -> Result<(Forward, OwnedMutexGuard<BTreeMap<SocketAddr, Route>>), SshError> {
     let state = connection.0.state.clone();
-    let mut routes = state.routes.0.lock().await;
+    let mut routes = state.routes.0.clone().lock_owned().await;
     let denied = || SshError::Forward { host: connection.host().to_owned(), address };
     (!routes.contains_key(&address)).ok_or_else(denied)?;
     let invalid = |port| SshError::ForwardPort { host: connection.host().to_owned(), address, port };
@@ -224,17 +226,19 @@ async fn bind(connection: Client, address: SocketAddr, target: Option<SocketAddr
         Entry::Occupied(_) => return Err(denied()),
         Entry::Vacant(entry) => entry.insert(route.clone()),
     };
-    drop(routes);
-    Ok(Forward::new((bound, port), route.ended.clone(), cancel(connection, bound, route.relays)))
+    let releasing = async move {
+        let held = connection.0.state.routes.0.clone().lock_owned().await;
+        cancel(connection, bound, held).await
+    };
+    Ok((Forward::new((bound, port), route.ended, releasing), routes))
 }
 
-async fn cancel(connection: Client, bound: SocketAddr, relays: TaskTracker) -> Result<(), SshError> {
-    let state = &connection.0.state;
-    let mut routes = state.routes.0.lock().await;
-    routes.remove(&bound);
+async fn cancel(connection: Client, bound: SocketAddr, mut routes: OwnedMutexGuard<BTreeMap<SocketAddr, Route>>) -> Result<(), SshError> {
+    let Some(Route { ended, relays, .. }) = routes.remove(&bound) else { return Ok(()) };
+    ended.cancel();
     relays.close();
     let request = connection.0.handle.cancel_tcpip_forward(tcp_host(bound), u32::from(bound.port()));
-    let ((), cancelled) = tokio::join!(relays.wait(), state.ended.run_until_cancelled(request));
+    let ((), cancelled) = tokio::join!(relays.wait(), connection.0.state.ended.run_until_cancelled(request));
     drop(routes);
     cancelled.unwrap_or(Ok(())).map_err(|source| connection.failure("cancel the remote forward", source))
 }

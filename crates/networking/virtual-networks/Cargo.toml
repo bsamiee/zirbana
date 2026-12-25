@@ -20,6 +20,11 @@ path = "../../../tests/crates/networking/virtual-networks/host/main.rs"
 test = false
 required-features = ["aws"]
 
+[[test]]
+name = "suppliers"
+path = "../../../tests/crates/networking/virtual-networks/suppliers.rs"
+required-features = ["azure", "digitalocean", "google"]
+
 [features]
 aws = ["dep:aws-sdk-ec2", "zirbana-accounts/aws-compute"]
 azure = ["dep:azure_core", "dep:reqwest", "zirbana-accounts/azure"]
@@ -47,6 +52,7 @@ uuid = { workspace = true, features = ["serde", "std", "v4", "v5"] }
 zirbana-accounts.workspace = true
 
 [dev-dependencies]
+zirbana-accounts-tests.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 zirbana-docker-tests.workspace = true
 
