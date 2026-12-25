@@ -10,7 +10,7 @@ use rstest::rstest;
 use tokio::time::timeout;
 use zirbana_machine::cloud_init::{self, CloudInit};
 use zirbana_machine::commands::{Privilege, shell};
-use zirbana_machine::docker::{Installation, Membership};
+use zirbana_machine::docker::{Daemon, Installation, Membership};
 use zirbana_machine::facts::Host;
 use zirbana_machine::facts::network::{Interface, Route};
 use zirbana_machine::facts::storage::{BlockDevice, Filesystem};
@@ -100,9 +100,9 @@ async fn a_bare_host_reports_its_facts_and_takes_a_package_and_a_kernel_setting(
     let host = Host::observe(&machine).await?;
     assert_eq!((host.operating_system, host.distribution.0?.id.as_deref()), (Os::Linux, Some("debian")));
     assert!(host.memory.0?.available.is_some());
-    assert_eq!(Filesystem::observe(&machine, Path::new("/tmp")).await?.mount.0?.target, Path::new("/tmp"));
+    assert_eq!(Filesystem::observe(&machine, Path::new("/tmp")).await?.mount, Path::new("/tmp"));
     assert_eq!(cloud_init::wait(&mut machine, Duration::from_secs(10)).await?, CloudInit::Absent);
-    assert_matches!(Installation::observe(&machine, "docker").await?, Installation { release: None, reachable: false, cli: false, service_active: false, membership: Membership::Absent });
+    assert_matches!(Installation::observe(&machine, "docker").await?, Installation { release: None, cli: false, daemon: Daemon::Stopped, membership: Membership::Absent });
 
     let patience = Duration::from_mins(2);
     machine.ensure_program("tree", "tree", patience).await?;

@@ -7,6 +7,8 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 #[cfg(feature = "opentelemetry")]
+use itertools::Itertools;
+#[cfg(feature = "opentelemetry")]
 use opentelemetry_proto::tonic::common::v1::any_value;
 #[cfg(feature = "opentelemetry")]
 use opentelemetry_proto::tonic::metrics::v1::{metric::Data, number_data_point::Value};
@@ -61,23 +63,24 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
                 "disks": {"vda":{"reads":120,"readBytes":1_024_000,"writes":7,"writtenBytes":8192}},
                 "interfaces": {"eth7":{"receivedBytes":9001,"receiveErrors":2,"sentBytes":512,"sendErrors":1}},
                 "filesystems": [
-                    {"device":"/dev/vda1","kind":"ext4","mount":"/my data","readOnly":false,"capacityBytes":1_024_000,"usedBytes":614_400,"availableBytes":358_400},
-                    {"device":"/dev/loop0","kind":"squashfs","mount":"/snap/core/1","readOnly":true,"capacityBytes":131_072,"usedBytes":131_072,"availableBytes":0},
+                    {"device":"/dev/vda1","kind":"ext4","mount":"/","options":"rw,relatime","capacityBytes":1_024_000,"freeBytes":409_600,"availableBytes":358_400,"totalInodes":64,"freeInodes":9},
+                    {"device":"disk#1","kind":"xfs","mount":"/my data","options":"ro,nosuid","capacityBytes":8192,"freeBytes":4096,"availableBytes":4096,"totalInodes":0,"freeInodes":0},
+                    {"device":"/dev/loop0","kind":"squashfs","mount":"/snap/core/1","options":"ro,errors=continue","capacityBytes":131_072,"freeBytes":0,"availableBytes":0,"totalInodes":7,"freeInodes":0},
+                    {"device":"/dev/vdb2","kind":"ext4","mount":"/srv/data","options":"ro,nosuid,errors=remount-ro","capacityBytes":4096,"freeBytes":0,"availableBytes":0,"totalInodes":1,"freeInodes":1},
                 ],
             })
         );
-        assert!(observed.to_string().ends_with(" · /my data 63% full"), "a read-only image is always full: {observed}");
+        assert!(observed.to_string().ends_with(" · / 63% full"), "a read-only image is always full: {observed}");
         assert_matches!(report.pointer("/bootId/error"), Some(serde_json::Value::String(message)) if message.contains(&name));
         assert_matches!(report.pointer("/pressure/io/error"), Some(serde_json::Value::String(message)) if message.contains("pressure accounting unavailable"));
 
         let filesystem = filesystem?;
-        assert_eq!(filesystem.writable_bytes(), Some(0), "the read-only mount has a known writable capacity of zero");
+        assert_eq!(filesystem.writable_bytes(), 0, "the read-only mount has a known writable capacity of zero");
         assert_eq!(
             serde_json::to_value(filesystem)?,
             json!({
-                "id": 0xc431, "kind": "ext4", "capacityBytes": 1_064_960, "freeBytes": 372_736,
-                "availableBytes": 299_008, "totalInodes": 64, "freeInodes": 64,
-                "mount": {"target":"/srv/data", "source":"/dev/vdb2", "options":"ro,nosuid,errors=remount-ro"}
+                "device": "/dev/vdb2", "kind": "ext4", "mount": "/srv/data", "options": "ro,nosuid,errors=remount-ro",
+                "capacityBytes": 1_064_960, "freeBytes": 372_736, "availableBytes": 299_008, "totalInodes": 64, "freeInodes": 64
             })
         );
         let interfaces = interfaces?;
@@ -143,43 +146,43 @@ async fn host_metrics_carry_the_names_units_and_states_dashboards_read() -> Resu
             })
         });
         assert_eq!(
-            points.filter(|point| !point.contains("/snap/core/1")).collect::<Vec<_>>(),
+            points.filter(|point| !point.contains("system.filesystem.mode=ro")).sorted().collect::<Vec<_>>(),
             [
-                "system.uptime s  4210.57",
+                "system.cpu.linux.pressure.some_time s  0.360009",
+                "system.cpu.load_average.15m {thread}  0.75",
+                "system.cpu.load_average.1m {thread}  0.5",
+                "system.cpu.load_average.5m {thread}  1.25",
                 "system.cpu.logical.count {cpu}  3",
                 "system.cpu.time s cpu.mode=idle 9",
                 "system.cpu.time s cpu.mode=iowait 0.3",
                 "system.cpu.time s cpu.mode=nice 0.01",
                 "system.cpu.time s cpu.mode=system 0.02",
                 "system.cpu.time s cpu.mode=user 1.8",
-                "system.cpu.load_average.1m {thread}  0.5",
-                "system.cpu.load_average.5m {thread}  1.25",
-                "system.cpu.load_average.15m {thread}  0.75",
-                "system.memory.limit By  8389632",
-                "system.memory.usage By system.memory.state=used 8389632",
-                "system.memory.usage By system.memory.state=available 0",
-                "system.memory.utilization 1 system.memory.state=used 1",
-                "system.memory.utilization 1 system.memory.state=available 0",
-                "system.paging.usage By system.paging.state=used 3072",
-                "system.paging.usage By system.paging.state=free 1024",
-                "system.paging.utilization 1 system.paging.state=used 0.75",
-                "system.paging.utilization 1 system.paging.state=free 0.25",
-                "system.memory.linux.available By  0",
                 "system.disk.io By system.device=vda,disk.io.direction=read 1024000",
                 "system.disk.io By system.device=vda,disk.io.direction=write 8192",
                 "system.disk.operations {operation} system.device=vda,disk.io.direction=read 120",
                 "system.disk.operations {operation} system.device=vda,disk.io.direction=write 7",
-                "system.network.io By network.interface.name=eth7,network.io.direction=receive 9001",
-                "system.network.io By network.interface.name=eth7,network.io.direction=transmit 512",
+                "system.filesystem.limit By system.device=/dev/vda1,system.filesystem.mountpoint=/,system.filesystem.type=ext4,system.filesystem.mode=rw 1024000",
+                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=free 358400",
+                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=reserved 51200",
+                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=used 614400",
+                "system.memory.limit By  8389632",
+                "system.memory.linux.available By  0",
+                "system.memory.linux.pressure.full_time s  0.001997",
+                "system.memory.linux.pressure.some_time s  0.002242",
+                "system.memory.usage By system.memory.state=available 0",
+                "system.memory.usage By system.memory.state=used 8389632",
+                "system.memory.utilization 1 system.memory.state=available 0",
+                "system.memory.utilization 1 system.memory.state=used 1",
                 "system.network.errors {error} network.interface.name=eth7,network.io.direction=receive 2",
                 "system.network.errors {error} network.interface.name=eth7,network.io.direction=transmit 1",
-                "system.filesystem.limit By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw 1024000",
-                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=used 614400",
-                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=free 358400",
-                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=reserved 51200",
-                "system.cpu.linux.pressure.some_time s  0.360009",
-                "system.memory.linux.pressure.some_time s  0.002242",
-                "system.memory.linux.pressure.full_time s  0.001997",
+                "system.network.io By network.interface.name=eth7,network.io.direction=receive 9001",
+                "system.network.io By network.interface.name=eth7,network.io.direction=transmit 512",
+                "system.paging.usage By system.paging.state=free 1024",
+                "system.paging.usage By system.paging.state=used 3072",
+                "system.paging.utilization 1 system.paging.state=free 0.25",
+                "system.paging.utilization 1 system.paging.state=used 0.75",
+                "system.uptime s  4210.57",
             ],
         );
         Ok(())
@@ -190,32 +193,21 @@ async fn host_metrics_carry_the_names_units_and_states_dashboards_read() -> Resu
 // --- [NATIVE_REPLIES] ------------------------------------------------------------------
 
 fn linux(command: &str) -> (u32, Vec<u8>) {
+    const TABLE: &str = r"28 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+31 28 253:1 /srv/www /exported ro,relatime - ext4 /dev/vda1 rw
+33 28 0:21 / /proc rw - proc proc rw
+35 28 7:0 / /snap/core/1 ro - squashfs /dev/loop0 ro,errors=continue
+40 28 0:44 / /srv/remote rw - nfs4 files:/export rw,hard
+41 28 0:45 / /srv/unreadable rw - fuse.portal portal rw
+52 28 253:9 / /my\040data ro,nosuid - xfs disk\0431 rw
+90 28 253:17 / /srv/data rw,relatime shared:2 - xfs /dev/vdb1 rw
+93 90 253:19 / /srv/data/below rw - ext4 /dev/vdb3 rw
+96 90 253:18 / /srv/data rw,nosuid - ext4 /dev/vdb2 ro,errors=remount-ro";
     let words = shlex::split(command).unwrap_or_default();
-    match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["sh", "-c", _, "sh", count, batch @ ..] if let Some((commands, arguments)) = count.parse().ok().and_then(|count| batch.split_at_checked(count)) => {
-            let framed = commands.iter().map(|command| {
-                let (status, output) = answered(command, arguments);
-                let (stdout, stderr) = if status == 0 { (output, "") } else { ("", output) };
-                STANDARD.encode(format!("{stdout}\0{stderr}\0{status}")) + "\0"
-            });
-            (0, framed.collect::<String>().into_bytes())
-        }
-        _ => {
-            let (status, output) = answered(command, &[]);
-            (status, output.as_bytes().to_vec())
-        }
-    }
-}
-
-fn answered<'command>(command: &'command str, arguments: &[&str]) -> (u32, &'command str) {
-    let capacity = r#"{"id":"c431","kind":"ext2/ext3","unit":4096,"total":260,"free":91,"available":73,"total_inodes":64,"free_inodes":-1}"#;
-    let mounts = concat!(
-        "/srv/data\n28 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n",
-        "90 28 253:17 / /srv/data rw,relatime shared:2 - xfs /dev/vdb1 rw\n",
-        "96 90 253:18 / /srv/data rw,nosuid - ext4 /dev/vdb2 ro,errors=remount-ro"
-    );
-    match (command, arguments) {
-        ("ip -json -details address show", _) => (
+    let words = words.iter().map(String::as_str).collect::<Vec<_>>();
+    let around = ["4096 260 91 73 64 -1", "/srv/data", TABLE].map(|field| [field, "\0"].concat()).concat();
+    let (status, output) = match command {
+        "ip -json -details address show" => (
             0,
             r#"[
             {"ifindex":4,"ifname":"eth7","mtu":1450,"operstate":"UP","flags":["UP","LOWER_UP"],"addr_info":[
@@ -227,19 +219,31 @@ fn answered<'command>(command: &'command str, arguments: &[&str]) -> (u32, &'com
             {"ifindex":9,"ifname":"tun8","flags":["UP"],"operstate":"OTHER","linkinfo":{"info_kind":"tun"}}
         ]"#,
         ),
-        (script, ["/srv/data"]) if script.starts_with("exec stat -f ") => (0, capacity),
-        (script, ["/srv/data"]) if script.starts_with("readlink ") => (0, mounts),
-        ("uname -srm", _) => (0, "Linux 6.19.12-edge aarch64\n"),
-        ("test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release", _) => (0, "ID=edge\nVERSION_ID=39.2\nPRETTY_NAME=\"Edge Linux\"\n"),
-        ("cat /proc/sys/kernel/random/boot_id", _) => (0, "unknown-boot\n"),
-        ("cat /proc/stat", _) => (0, "cpu  180 1 2 900 30\ncpu0 30 0 1 300 10\ncpu3 50 1 1 300 10\ncpu19 100 0 0 300 10\nintr 8290\nctxt 77\nbtime 1797740000\nprocesses 91\n"),
-        ("cat /proc/meminfo", _) => (0, "MemTotal:       8193 kB\nMemFree:        1087 kB\nMemAvailable:      0 kB\nSwapTotal:         4 kB\nSwapFree:          1 kB\n"),
-        ("cat /proc/loadavg", _) => (0, "0.50 1.25 0.75 1/83 3969\n"),
-        ("cat /proc/pressure/cpu", _) => (0, "some avg10=4.20 avg60=7.50 avg300=1.20 total=360009\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
-        ("cat /proc/pressure/memory", _) => (0, "some avg10=2.70 avg60=1.64 avg300=6.10 total=2242\nfull avg10=0.20 avg60=0.03 avg300=0.41 total=1997\n"),
-        ("cat /proc/uptime", _) => (0, "4210.57 9000.12\n"),
-        ("cat /proc/diskstats", _) => (0, " 253 0 vda 120 0 2000 40 7 0 16 3 0 9 12 0 0 0 0\n   7 0 loop0 0 0 0 0 0 0 0 0 0 0 0\n"),
-        ("cat /proc/net/dev", _) => (
+        _ => match words.as_slice() {
+            ["cat", "/proc/self/mountinfo"] => (0, TABLE),
+            ["sh", "-c", _, "sh", "/srv/data"] => (0, around.as_str()),
+            ["sh", "-c", _, "sh", "/", "/proc", "/srv/unreadable", "/snap/core/1", "/my data", "/srv/data"] =>
+                (0, "4 4096 2 1 1 0 0\n0 1024 1000 400 350 64 9\n1 4096 0 0 0 0 0\n5 4096 1 0 0 1 1\n3 131072 1 0 0 7 0\n"),
+            ["sh", "-c", _, "sh", "12", probes @ ..] => return (0, probes.iter().flat_map(|probe| answered(probe)).collect()),
+            _ => (127, command),
+        },
+    };
+    (status, output.as_bytes().to_vec())
+}
+
+fn answered(probe: &str) -> Vec<u8> {
+    let (status, output) = match probe {
+        "uname -srm" => (0, "Linux 6.19.12-edge aarch64\n"),
+        "test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release" => (0, "ID=edge\nVERSION_ID=39.2\nPRETTY_NAME=\"Edge Linux\"\n"),
+        "cat /proc/sys/kernel/random/boot_id" => (0, "unknown-boot\n"),
+        "cat /proc/stat" => (0, "cpu  180 1 2 900 30\ncpu0 30 0 1 300 10\ncpu3 50 1 1 300 10\ncpu19 100 0 0 300 10\nintr 8290\nctxt 77\nbtime 1797740000\nprocesses 91\n"),
+        "cat /proc/meminfo" => (0, "MemTotal:       8193 kB\nMemFree:        1087 kB\nMemAvailable:      0 kB\nSwapTotal:         4 kB\nSwapFree:          1 kB\n"),
+        "cat /proc/loadavg" => (0, "0.50 1.25 0.75 1/83 3969\n"),
+        "cat /proc/pressure/cpu" => (0, "some avg10=4.20 avg60=7.50 avg300=1.20 total=360009\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
+        "cat /proc/pressure/memory" => (0, "some avg10=2.70 avg60=1.64 avg300=6.10 total=2242\nfull avg10=0.20 avg60=0.03 avg300=0.41 total=1997\n"),
+        "cat /proc/uptime" => (0, "4210.57 9000.12\n"),
+        "cat /proc/diskstats" => (0, " 253 0 vda 120 0 2000 40 7 0 16 3 0 9 12 0 0 0 0\n   7 0 loop0 0 0 0 0 0 0 0 0 0 0 0\n"),
+        "cat /proc/net/dev" => (
             0,
             concat!(
                 "Inter-|   Receive                                                |  Transmit\n",
@@ -247,16 +251,10 @@ fn answered<'command>(command: &'command str, arguments: &[&str]) -> (u32, &'com
                 "  eth7: 9001 12 2 0 0 0 0 0 512 4 1 0 0 0 0 0\n"
             ),
         ),
-        (table, []) if table.contains("/proc/self/mountinfo") => (
-            0,
-            concat!(
-                "squashfs\x1f/dev/loop0\x1f/snap/core/1\x1fro\x1f131072 1 0 0\x1e",
-                "ext4\x1f/dev/vda1\x1f/my data\x1frw\x1f1024 1000 400 350\x1e",
-                "proc\x1fproc\x1f/proc\x1frw\x1f4096 0 0 0\x1e",
-                "tmpfs\x1ftmpfs\x1f/srv/unreadable\x1frw\x1f\x1e"
-            ),
-        ),
-        ("cat /proc/pressure/io", _) => (4, "pressure accounting unavailable\n"),
-        _ => (127, command),
-    }
+        "cat /proc/pressure/io" => (4, "pressure accounting unavailable\n"),
+        _ => (127, probe),
+    };
+    let [stdout, stderr] = if status == 0 { [output, ""] } else { ["", output.trim_end()] };
+    let encoded = STANDARD.encode(format!("{stdout}\0{stderr}\0{status}"));
+    [encoded.as_bytes(), b"\0"].concat()
 }
