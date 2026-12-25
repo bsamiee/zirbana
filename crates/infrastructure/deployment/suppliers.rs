@@ -75,7 +75,7 @@ pub(crate) async fn obtain<T: Native>(
     let request = Some(step.request.id);
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
     let recorded = async |found: Observation<T>, owner| Ok::<_, DeploymentError>((supplier.record(found.identity.clone(), owner).await?, found));
-    let left = step.abandoned(supplier).await?.filter(|(_, left)| T::removal(left) != Standing::Settled).map(|(former, left)| {
+    let left = step.abandoned(supplier).await?.into_iter().find(|(_, left)| T::removal(left) != Standing::Settled).map(|(former, left)| {
         let is_stated = origin.id().is_none_or(|id| [&left.identity.id, &left.identity.immutable].into_iter().any(|native| is_same(supplier.provider(), native, id)));
         match left.failure.clone().or_else(|| (!is_stated).then(|| "the declaration names another object".to_owned())) {
             None => Ok((left, Some(former))),

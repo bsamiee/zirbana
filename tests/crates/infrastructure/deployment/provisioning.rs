@@ -198,7 +198,7 @@ impl Studio {
     }
 
     async fn recorded(&self) -> Result<Request<Address>, Box<dyn Error>> {
-        let Record { standing, latest } = self.state().await?.record(&self.disk).cloned().ok_or("missing disk request")?;
+        let Record { standing, latest, .. } = self.state().await?.record(&self.disk).cloned().ok_or("missing disk request")?;
         Ok(latest.or(standing).ok_or("missing disk request")?)
     }
 

@@ -43,7 +43,7 @@ pub(super) fn container(memory: Option<Size>, secrets: &BTreeMap<Generated, Secr
     let secured = [(Generated::AccessKeyId, "AWS_ACCESS_KEY_ID"), (Generated::SecretAccessKey, "AWS_SECRET_ACCESS_KEY"), (Generated::KeyEncryptionKey, "WEED_S3_SSE_KEK")];
     let env = secured.into_iter().map(|(word, variable)| (variable, secrets[&word].clone())).chain(memory.map(|Size(bytes)| ("GOMEMLIMIT", bytes.to_string().into())));
     let (port, ready) = ready();
-    ServiceContainer { command: command.map(str::to_owned).into_nonempty_vec(), env: env.collect(), port, ready, .. }
+    ServiceContainer { command: command.map(str::to_owned).into_nonempty_vec(), env: env.collect(), volume: Some("/data"), port, ready, .. }
 }
 
 async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -57,7 +57,13 @@ pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) ->
     connected(target, async |server| Ok(server.storage().bucket_names().await?.into_iter().filter(|bucket| !known.contains(bucket.as_str())).collect())).await
 }
 
-pub(super) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.storage().delete_bucket(name).await?)).await }
+pub(super) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> {
+    connected(target, async |server| {
+        server.storage().empty(name).await?;
+        Ok(server.storage().delete_bucket(name).await?)
+    })
+    .await
+}
 
 pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {
     let wanted = requests.iter().filter_map(|request| {

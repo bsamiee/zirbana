@@ -59,7 +59,7 @@ impl Kind<Subscription> for Server {
         let (state, ready, failure) = STATES.read(text("/state").as_deref());
         let storage = properties.pointer("/storage/storageSizeGB").and_then(Value::as_u64);
         let observed = Self {
-            engine: Engine::Postgres,
+            engine: Engine::Postgres.into(),
             version: text("/version"),
             capacity: native.sku.as_ref().and_then(|sku| sku.name.clone()).map(|size| Capacity::observed(size, is_replicated, storage)),
             state,

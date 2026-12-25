@@ -199,4 +199,4 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 - Hosts that answered are asked again after a failure. All APIs of Google Cloud count as one host
 - Tasks that the work of `look_once` spawns look for themselves
 
-Build an AWS or S3 client of your own on `aws_sdk::http_client`. These services can repeat your session token when they refuse a request, and this transport removes it before an error or the log shows it.
+AWS and S3 services can repeat your session token when they refuse a request. Build a client of the AWS SDK on `aws_sdk::http_client`, and one of `object_store` on `object_store::RedactingConnector`. Both remove the token before an error or the log shows it.

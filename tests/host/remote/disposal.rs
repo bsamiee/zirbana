@@ -1,35 +1,38 @@
 use core::error::Error;
 use core::iter;
+use core::num::NonZero;
 use core::pin::pin;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::process::Output;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
+use aws_sdk_s3::primitives::ByteStream;
 use hyper::Method;
 use rstest::rstest;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::process::Command;
-use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_docker_tests::{Store, docker as native, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_object_storage::{AddressingStyle, ObjectStorage};
-use zirbana_placement::catalog::{ServiceEngine, requirements};
+use zirbana_placement::catalog::{Generated, REGION, ServiceEngine, ports};
 use zirbana_postgres::installation::PORT;
 
 use crate::database::server::{login, sqlstate};
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
 use crate::support::machine::{Machine, app, with};
-use crate::support::services::recorded_port;
+use crate::support::services::{recorded_port, secret};
 use crate::support::succeeded;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DATABASES: &str = "SELECT datname::text FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname";
+
+const STORE: NonZero<u16> = *ports(ServiceEngine::Seaweedfs).first().unwrap();
 
 const ALONE: &str = r#"exec postgres --single -D "$PGDATA" postgres"#;
 
@@ -50,6 +53,8 @@ impl Kind {
             Self::Kv => ("kv", "kv"),
         }
     }
+
+    fn options(self) -> Value { if self == Self::Bucket { json!({ "lock": true }) } else { json!({}) } }
 
     const fn adding_by_hand(self) -> &'static str {
         match self {
@@ -89,9 +94,7 @@ fn removal(machine: &Machine, data: &[&str]) -> Command {
 fn printed(Output { status, stdout, stderr }: &Output) -> String { format!("{status}\n{}{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr)) }
 
 fn on_its_volume(unit: &str, script: &str, input: &str) -> Result<String, Box<dyn Error>> {
-    let (engine, category) = (ServiceEngine::Postgres, ServiceKind::Resource(ResourceKind::Postgres));
-    let folder = requirements(category, engine).and_then(|held| held.volume).ok_or("PostgreSQL keeps no volume")?;
-    let (volume, image) = (format!("--volume={unit}:{folder}"), engine.image().to_string());
+    let (volume, image) = (format!("--volume={unit}:/var/lib/postgresql"), ServiceEngine::Postgres.image().to_string());
     Ok(native(&["run", "--rm", "--interactive", "--user=postgres", "--entrypoint=sh", &volume, &image, "-ec", script], input)?)
 }
 
@@ -217,7 +220,7 @@ async fn archives_of_a_protected_database_stay_also_where_an_app_only_reads_it()
     (Kind::Postgres, Beside::MadeBeforeAKill),
     (Kind::Postgres, Beside::MadeSinceItStopped),
 ])]
-#[case::with_buckets_and_keys(&[(Kind::Bucket, Beside::Nothing), (Kind::Bucket, Beside::MadeByHand), (Kind::Kv, Beside::Nothing), (Kind::Kv, Beside::MadeByHand)])]
+#[case::with_buckets_and_keys(&[(Kind::Bucket, Beside::Nothing), (Kind::Bucket, Beside::AnotherApp), (Kind::Bucket, Beside::MadeByHand), (Kind::Kv, Beside::Nothing), (Kind::Kv, Beside::MadeByHand)])]
 #[case::that_cannot_say_what_it_holds(&[(Kind::Postgres, Beside::Unreadable), (Kind::Postgres, Beside::Replaced)])]
 #[tokio::test]
 async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_its_content(#[case] servers: &[(Kind, Beside)]) -> Result<(), Box<dyn Error>> {
@@ -228,7 +231,7 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
         .map(|(index, &(kind, beside))| {
             let (service, _) = kind.request();
             let users = iter::chain([format!("web{index}")], (beside == Beside::AnotherApp).then(|| format!("blog{index}")));
-            let apps = users.map(|name| holding(&name, &json!({ "held": { service: {} } }))).collect::<Vec<_>>();
+            let apps = users.map(|name| holding(&name, &json!({ "held": { service: kind.options() } }))).collect::<Vec<_>>();
             let instance = sharing(service, &format!("instance:s{index}"), &apps);
             (apps, instance)
         })
@@ -238,6 +241,16 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
 
     machine.define(&json!(apps.concat()), &json!({ "instances": instances }))?;
     machine.converge().await?;
+    for held in machine.state().await?.services.instances.values().filter(|held| held.ports.contains_key(&STORE)) {
+        let endpoint = format!("http://127.0.0.1:{}", recorded_port(held, STORE)?);
+        let key = AccessKey { id: secret(held, Generated::AccessKeyId)?.expose_secret(), secret: secret(held, Generated::SecretAccessKey)?.expose_secret(), session_token: None };
+        let storage = ObjectStorage::compatible(&endpoint, REGION, key, AddressingStyle::Path);
+        for bucket in held.shares.keys() {
+            storage.s3().put_object().bucket(bucket).key("locked").body(ByteStream::from_static(b"kept")).send().await?;
+            let stored = storage.s3().head_object().bucket(bucket).key("locked").send().await?;
+            assert!(stored.object_lock_retain_until_date.is_some(), "the lock holds the object: {stored:?}");
+        }
+    }
     for (unit, (kind, _)) in iter::zip(&units, servers).filter(|(_, (_, beside))| matches!(beside, Beside::MadeByHand | Beside::MadeBeforeAKill)) {
         native(&["exec", unit, "sh", "-ec", kind.adding_by_hand()], "")?;
     }
@@ -440,6 +453,47 @@ async fn what_a_dropped_container_stored_stays_and_each_plan_names_it() -> Resul
     declare(&["first"])?;
     machine.converge().await?;
     assert_eq!(machine.volumes().await?, whole, "a container that returns stores where it did");
+    Ok(())
+}
+
+// --- [CACHES]
+
+#[tokio::test]
+async fn a_cache_keeps_its_login_through_a_replacement_and_leaves_nothing_behind() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("cached").await?;
+    let shop = holding("shop", &json!({ "hot": { "cache": {} } }));
+    let declare = |app: &Value, services: &[&str]| machine.define(&json!([app]), &json!({ "selfHosted": services }));
+    declare(&shop, &[])?;
+    machine.converge().await?;
+    let state = machine.state().await?;
+    let (name, held) = state.services.instances.iter().find(|(_, held)| !held.shares.is_empty()).ok_or("no record of the cache")?;
+    let (unit, user) = (machine.project.container_name(name), held.shares.keys().next().ok_or("the cache has no login")?);
+    let password = held.share_secret(user, Generated::Password).ok_or("the login has no password")?.expose_secret();
+    let writes = |client: &str| {
+        let script = format!("until {client} -e ping > /dev/null; do sleep 0.1; done; {client} --no-auth-warning --user {user} -a {password} SET {user}:entry 1");
+        native(&["exec", &unit, "sh", "-ec", &script], "")
+    };
+    let stored = async || -> Result<(String, String), Box<dyn Error>> {
+        let container = machine.docker.container(&unit).await?.ok_or("the cache does not stand")?;
+        let volume = container.mounts.into_iter().flatten().find_map(|mount| mount.name).ok_or("the cache keeps its logins in no volume")?;
+        Ok((container.id.ok_or("the container has no ID")?, volume))
+    };
+
+    let first = stored().await?;
+    native(&["restart", &unit], "")?;
+    assert_eq!(writes("valkey-cli")?.trim(), "OK", "a restart keeps the login of the app");
+    declare(&shop, &["redis"])?;
+    machine.converge().await?;
+    let second = stored().await?;
+    assert_eq!((first.0 == second.0, &first.1), (false, &second.1), "another engine takes over the volume with the logins");
+    assert_eq!(writes("redis-cli")?.trim(), "OK", "so does a replacement");
+
+    declare(&holding("web", &json!({})), &[])?;
+    machine.converge().await?;
+    let after = machine.state().await?;
+    let volumes = native(&["volume", "ls", "--quiet", "--filter", &format!("name={}", first.1)], "")?;
+    let left = (machine.docker.container(&unit).await?.is_some(), volumes, machine.volumes().await?, after.volumes, after.services.instances.into_keys().collect::<Vec<_>>());
+    assert_eq!(left, (false, String::new(), BTreeSet::new(), BTreeMap::new(), Vec::new()), "container, its volume, volumes of the project, machines that hold a volume, and records after the app left");
     Ok(())
 }
 

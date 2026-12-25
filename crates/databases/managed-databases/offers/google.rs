@@ -41,8 +41,8 @@ impl Catalog for Project {
             let releases = flags.items.into_iter().flat_map(|flag| flag.applies_to);
             releases.filter_map(|release| release.name()?.strip_prefix("POSTGRES_").map(str::to_owned)).collect()
         });
-        Ok((is_placed || is_unplaced).then(|| Offer {
-            engine: terms.engine.clone(),
+        Ok((is_placed || is_unplaced).then_some(Offer {
+            engine: terms.engine,
             versions,
             high_availability: Some(true),
             replicas: Some(true),

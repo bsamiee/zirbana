@@ -12,6 +12,7 @@ use zirbana::names::Name;
 use zirbana::reference::LOCAL;
 use zirbana_docker::projects::{Namespace, Owner};
 use zirbana_docker::{Label, Project};
+use zirbana_postgres::pgbouncer;
 
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 
@@ -49,6 +50,8 @@ pub fn checkout(backend: &Name, root: &Path) -> Project {
 }
 
 pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, InvalidValue> { unit_name(instance, unit).map(|name| project.container_name(name)) }
+
+pub(crate) fn units(project: &Project, instance: &Name) -> impl Iterator<Item = String> { [None, Some(pgbouncer::NAME)].into_iter().filter_map(|part| unit(project, instance, part).ok()) }
 
 pub fn unit_name(instance: &Name, unit: Option<&str>) -> Result<Name, InvalidValue> { unit.map_or_else(|| Ok(instance.clone()), |suffix| Name::try_new(format!("{instance}-{suffix}"))) }
 

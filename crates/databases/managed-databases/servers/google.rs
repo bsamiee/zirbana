@@ -22,7 +22,7 @@ use zirbana_accounts::cloud_sql::Mutation;
 use zirbana_accounts::google::{Project, items, optional};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Source, State, check_engine, has_standby, networks, reachable};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, State, check_engine, has_standby, networks, reachable};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -114,7 +114,7 @@ impl Access for Project {
         let client = self.client.open(SqlConnectService::builder()).await?;
         let answer = client.get_connect_settings().set_project(&self.id).set_instance(&server.identity.id).send().await;
         let settings = answer.map_err(ProviderError::sdk(PROVIDER, "read the certificate authorities of the Cloud SQL instance"))?;
-        let database = (server.observed.engine == Engine::Postgres).then(|| "postgres".to_owned());
+        let database = (server.observed.engine == Software::Known(Engine::Postgres)).then(|| "postgres".to_owned());
         Ok(Connection { endpoint, login: None, database, authority: settings.server_ca_cert.map(|authority| authority.cert) })
     }
 
@@ -180,9 +180,9 @@ fn admitted(sources: &BTreeSet<Source>) -> Result<Vec<AclEntry>, ProviderError> 
 fn describe(native: DatabaseInstance) -> Result<Observation<Server>, ProviderError> {
     let (family, version) = native.database_version.name().and_then(|name| name.split_once('_')).ok_or_else(|| ProviderError::incomplete(PROVIDER, &native.name))?;
     let (engine, port) = match family {
-        "POSTGRES" => (Engine::Postgres, 5432),
-        "MYSQL" => (Engine::Other("mysql".to_owned()), 3306),
-        family => (Engine::Other(family.to_ascii_lowercase()), 1433),
+        "POSTGRES" => (Engine::Postgres.into(), 5432),
+        "MYSQL" => (Software::Other("mysql".to_owned()), 3306),
+        family => (Software::Other(family.to_ascii_lowercase()), 1433),
     };
     let immutable = native.create_time.map_or_else(|| native.name.clone(), |at| format!("{}@{}.{:09}", native.name, at.seconds(), at.nanos()));
     let role = match native.instance_type {

@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryFutureExt, stream};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
@@ -27,7 +26,7 @@ use zirbana_machine::Machine;
 use zirbana_state::{Holder, Scope, StateFailure};
 
 use super::cleanup::{entries, vacant};
-use crate::application::image::{built, built_app};
+use crate::application::image::discard_unneeded;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::{manager, service_prefix};
@@ -198,17 +197,13 @@ pub(super) async fn collect(engines: &BTreeMap<String, Docker>, folder: &Path, b
     Ok((removed.into_iter().flatten().collect(), failures))
 }
 
-pub(super) async fn discard_images(docker: &Docker, project: &Project, _holding: &Lock, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
-    docker.prune_images(Some(&built(project)), |_, image| built_app(project, image).is_none(), bound).await.map(drop)
-}
-
 async fn remove(engines: &BTreeMap<String, Docker>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<Option<PathBuf>, DeploymentError> {
     let Some(holding) = vacant(lock(folder, &project.name)).await? else { return Ok(None) };
     let Some(checkout) = registered(folder, &project.name).await? else { return Ok(None) };
     let engine = checkout.docker.as_ref().and_then(|held| engines.get(&held.daemon));
     if !checkout.is_gone().await? {
-        let discarding = engine.map(|docker| discard_images(docker, project, &holding, bound));
-        return Ok(OptionFuture::from(discarding).await.transpose().map(|_| None)?);
+        let discarding = engine.map(|docker| discard_unneeded(docker, project, &[], &[], true, bound));
+        return OptionFuture::from(discarding).await.transpose().map(|_| None);
     }
     let root = PathBuf::from(&checkout.folder);
     let incomplete = |source: DeploymentError| source.during(format!("finish Docker cleanup for checkout `{}`. Rerun `zirbana prune`", root.display()));
@@ -227,8 +222,7 @@ async fn remove(engines: &BTreeMap<String, Docker>, folder: &Path, project: &Pro
     if let Some((docker, observed)) = observed? {
         let removing = async {
             docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
-            discard_images(docker, project, &holding, bound).await?;
-            Ok::<_, DeploymentError>(())
+            discard_unneeded(docker, project, &[], &[], true, bound).await
         };
         removing.await.map_err(incomplete)?;
         if !observed.volumes.is_empty() {

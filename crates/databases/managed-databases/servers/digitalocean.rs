@@ -18,11 +18,13 @@ use zirbana_accounts::digitalocean::{self, Answer, Team, marked, owner_tag};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Source, State};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, States};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const PROVIDER: Provider = Provider::Digitalocean;
+
+const STATES: States = States { ready: &["online"], ended: &["decommissioned", "poweroff", "unhealthy"], deleting: &[] };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -104,12 +106,13 @@ impl Kind<Team> for Server {
             (&cluster.standby_private_connection, Role::Replica, true),
         ];
         let endpoints = connections.into_iter().filter_map(|(access, role, private)| access.as_ref()?.endpoint(role, private)).collect();
+        let (state, ready, failure) = STATES.read(cluster.status.as_deref());
         let storage_bytes = cluster.storage_size_mib.and_then(|mib| mib.checked_mul(MIB)).and_then(NonZero::new);
         let observed = Self {
             engine: engine(&cluster.engine),
             version: cluster.version,
             capacity: cluster.size.map(|size| Capacity { size, nodes: cluster.num_nodes, storage_bytes }),
-            state: cluster.status.clone().map(State::Native),
+            state,
             role: Role::Primary,
             network: cluster.private_network_uuid.filter(|network| !network.is_empty()),
             sources,
@@ -117,7 +120,7 @@ impl Kind<Team> for Server {
             ..
         };
         let (owner, location) = (marked(cluster.tags.iter().flatten()), Location { region: Some(cluster.region), zone: None });
-        Ok(Observation { name: Some(cluster.name), location, ..Observation::new(&cluster.id, &cluster.id, owner, cluster.status.as_deref() == Some("online"), observed) })
+        Ok(Observation { name: Some(cluster.name), location, failure, ..Observation::new(&cluster.id, &cluster.id, owner, ready, observed) })
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -131,7 +134,7 @@ impl Kind<Team> for Server {
         let sources = request.sources.or_else(|| copied.as_ref()?.0.observed.sources.as_ref());
         let body = json!({
             "name": request.name,
-            "engine": slug(&request.engine),
+            "engine": slug(request.engine),
             "version": version,
             "size": size,
             "num_nodes": nodes.unwrap_or(NonZero::<u32>::MIN),
@@ -162,7 +165,7 @@ impl Kind<Team> for Server {
 impl Access for Team {
     async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError> {
         let id = &server.identity.id;
-        let issuer = (server.observed.engine != Engine::Valkey).then(|| self.client.get::<Answer<Certificate>>(["databases", id, "ca"], &[]));
+        let issuer = (server.observed.engine != Software::Known(Engine::Valkey)).then(|| self.client.get::<Answer<Certificate>>(["databases", id, "ca"], &[]));
         let (found, issuer) = futures::join!(self.client.find::<Answer<Cluster>>(["databases", id]), OptionFuture::from(issuer));
         let cluster = found?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?.item;
         let selected = if private { cluster.private_connection } else { cluster.connection };
@@ -211,12 +214,11 @@ fn rules(sources: &BTreeSet<Source>) -> Result<Value, ProviderError> {
     if *sources == everyone() { Ok(json!([])) } else { sources.iter().map(rule).collect() }
 }
 
-pub(crate) fn engine(name: &str) -> Engine { [Engine::Postgres, Engine::Valkey].into_iter().find(|known| slug(known) == name).unwrap_or_else(|| Engine::Other(name.to_owned())) }
+pub(crate) fn engine(name: &str) -> Software { [Engine::Postgres, Engine::Valkey].into_iter().find(|&known| slug(known) == name).map_or_else(|| Software::Other(name.to_owned()), Software::Known) }
 
-pub(crate) fn slug(engine: &Engine) -> &str {
+pub(crate) const fn slug(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgres => "pg",
         Engine::Valkey => "valkey",
-        Engine::Other(name) => name,
     }
 }

@@ -42,9 +42,7 @@ struct Trial {
 
 impl Trial {
     async fn of(named: Value, recorded: impl FnOnce(&mut Snapshot, Timestamp) -> Outcome) -> Outcome<Self> {
-        let mut production = json!({ "id": "environment:production" });
-        production.as_object_mut().into_iter().zip(named.as_object()).for_each(|(held, named)| held.extend(named.clone()));
-        let document = json!({ "schema": Version::VERSION, "backend": "tools", "environments": [production] });
+        let document = json!({ "schema": Version::VERSION, "backend": "tools", "environments": [with_id(named)] });
         let (document, home, started) = (Project::from_json(document.to_string().as_bytes())?.into_document(), TempDir::new()?, Timestamp::now());
         let engine = Engine::read(env::current_exe()?)?;
         let host = Host { root: home.path().to_owned(), home: home.path().to_owned(), path: OsString::new(), engine, auth_config: None, doppler_token: None, started };
@@ -66,6 +64,11 @@ impl Trial {
     async fn holds(&self, address: &Address) -> Outcome<bool> { Ok(self.store.read(&self.environment).await?.record(address).is_some_and(|record| record.standing.is_some())) }
 }
 
+fn with_id(mut named: Value) -> Value {
+    named["id"] = "environment:production".into();
+    named
+}
+
 fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Record<Address>> {
     let outputs = outputs.iter().try_fold(Outputs::default(), |outputs, (name, value)| outputs.with(*name, value))?;
     let request = Request {
@@ -82,7 +85,7 @@ fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Re
         outcome: Some(Ok(outputs)),
         ended: None,
     };
-    Ok(Record { standing: Some(request), latest: None })
+    Ok(Record { standing: Some(request), latest: None, .. })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -130,6 +133,42 @@ fn a_network_of_another_account_is_never_ordered_a_second_time() -> Outcome {
         }
         Ok(())
     })
+}
+
+#[test]
+fn a_subnet_stays_with_its_routes_while_somebody_else_has_a_machine_in_it() -> Outcome {
+    const OCCUPANT: &str = "vpcs/office/subnets/apps/members/stranger";
+    const OWN: &str = "network:office/subnet:10.30.1.0/24";
+    let shelf = |is_occupied: bool| {
+        Shelf::digitalocean(move |objects| {
+            objects.stock("vpcs", "vpcs/office", &json!({ "id": "office", "name": "office", "region": "fra1", "ip_range": "10.30.0.0/16" }));
+            objects.stock("subnets", "vpcs/office/subnets/apps", &json!({ "id": "apps", "name": "apps", "region": "fra1", "ip_range": "10.30.1.0/24", "default": false }));
+            if is_occupied {
+                objects.stock("members", OCCUPANT, &json!({ "name": "stranger", "urn": "do:droplet:99" }));
+            }
+        })
+    };
+    let office = |subnets: Value| json!({ "networks": [{ "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } }, "subnets": subnets }] });
+    for is_occupied in [true, false] {
+        connected(shelf(is_occupied), |_, runtime| {
+            let recorded = |state: &mut Snapshot, at| {
+                let earlier = json!({ "schema": Version::VERSION, "backend": "tools", "environments": [with_id(office(json!([{ "cidr": "10.30.1.0/24" }])))] });
+                state.declared = Project::from_json(earlier.to_string().as_bytes())?.into_document().environments.into_iter().next().map(Box::new);
+                for (address, id) in [("network:office", "office"), (OWN, "apps")] {
+                    let object = json!({ "identity": { "id": id, "immutable": id }, "owner": ORDER, "account": "token" });
+                    state.records.insert(address.parse()?, standing(at, Value::Null, &[("object", object)])?);
+                }
+                Ok(())
+            };
+            let trial = runtime.block_on(Trial::of(office(json!([])), recorded))?;
+            let settled = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(trial.destroy(&[])))?;
+            let left = runtime.block_on(Client::connect("token")?.list::<Value>(["vpcs", "office", "subnets"], []))?.len();
+            let names_it = matches!(settled.as_slice(), [Settlement::Kept(reason)] if reason.to_string().contains("do:droplet:99"));
+            assert_eq!((names_it, left), (is_occupied, usize::from(is_occupied)), "a machine of somebody else inside: {settled:?}");
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[rstest]

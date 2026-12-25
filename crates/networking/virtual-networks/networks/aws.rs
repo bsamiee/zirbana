@@ -11,7 +11,7 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
-use zirbana_accounts::ec2::{Native, Regional, made, owner_tags};
+use zirbana_accounts::ec2::{Native, Regional, filter, made, owner_tags};
 use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Networks, Reach, each, looped};
@@ -29,6 +29,7 @@ const PROVIDER: Provider = Provider::Aws;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[async_trait]
 impl Networks for Account {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
         let ranges = &spec.prefixes;
@@ -46,6 +47,16 @@ impl Networks for Account {
     fn routes_peerings(&self) -> bool { true }
 
     fn admits(&self) -> Reach { Reach::Network }
+
+    async fn occupants(&self, _: &str, subnet: &str) -> Result<BTreeSet<String>, ProviderError> {
+        let interfaces = types::NetworkInterface::list(&Client::new(self.config()), Some(vec![filter("subnet-id", subnet)])).try_collect::<Vec<_>>().await?;
+        let served = interfaces.iter().filter_map(|held| {
+            let machine = held.attachment().and_then(|attached| attached.instance_id());
+            let gateway = held.description().and_then(|text| text.split_whitespace().find(|word| word.starts_with("nat-")));
+            Some(machine.or(gateway).or(held.network_interface_id())?.to_owned())
+        });
+        Ok(served.collect())
+    }
 }
 
 fn is_block(range: &IpNet) -> bool {

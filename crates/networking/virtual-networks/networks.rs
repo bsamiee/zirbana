@@ -3,6 +3,7 @@ use core::future::ready;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
+use async_trait::async_trait;
 #[cfg(any(feature = "digitalocean", feature = "google"))]
 use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -46,6 +47,7 @@ pub enum Reach {
     Peers,
 }
 
+#[async_trait]
 pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + Supplier<Peering> + Supplier<RouteTable> + Supplier<IpForwarding> {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError>;
 
@@ -54,6 +56,8 @@ pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + 
     fn routes_peerings(&self) -> bool { false }
 
     fn admits(&self) -> Reach { Reach::Peers }
+
+    async fn occupants(&self, network: &str, subnet: &str) -> Result<BTreeSet<String>, ProviderError>;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
