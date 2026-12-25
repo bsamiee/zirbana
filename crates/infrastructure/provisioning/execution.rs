@@ -15,6 +15,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
+use serde_with::{SerializeAs, serde_as};
 use tokio::sync::{Semaphore, SemaphorePermit, SetOnce};
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
@@ -27,11 +28,19 @@ use crate::record::{Record, Request};
 
 // --- [OUTPUTS]
 
+#[derive(Debug)]
+pub struct Exposed;
+
+impl SerializeAs<SecretString> for Exposed {
+    fn serialize_as<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(secret.expose_secret()) }
+}
+
+#[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Outputs {
     pub values: BTreeMap<String, Value>,
-    #[serde(serialize_with = "exposed")]
+    #[serde_as(serialize_as = "BTreeMap<_, Exposed>")]
     pub secrets: BTreeMap<String, SecretString>,
 }
 
@@ -56,8 +65,6 @@ impl PartialEq for Outputs {
         self.values == other.values && self.secrets.len() == other.secrets.len() && self.secrets.iter().all(is_same)
     }
 }
-
-fn exposed<S: Serializer>(secrets: &BTreeMap<String, SecretString>, out: S) -> Result<S::Ok, S::Error> { out.collect_map(secrets.iter().map(|(name, secret)| (name, secret.expose_secret()))) }
 
 // --- [ERRORS]
 
