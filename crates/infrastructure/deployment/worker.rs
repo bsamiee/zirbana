@@ -22,9 +22,10 @@ use zirbana_jobs::postgres::schema::{Installed, QueueWork, RelayWork, RemoteQueu
 use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
-use zirbana_placement::postgres::{EngineRole, PORT, engine_role};
+use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, Instance, Share, ShareKind};
 use zirbana_postgres::Endpoints;
+use zirbana_postgres::server::PORT;
 use zirbana_provisioning::execution::Exposed;
 
 use crate::DeploymentError;
