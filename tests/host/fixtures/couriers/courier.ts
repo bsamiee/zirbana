@@ -14,8 +14,8 @@ interface Parcel {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const [executable = '', url = '', poolUrl = ''] = process.argv.slice(2);
-const queue = (name: string) => ({ store: 'postgres', role: 'private', name, url, poolUrl }) as const;
+const [executable = '', url = ''] = process.argv.slice(2);
+const queue = (name: string) => ({ store: 'postgres', role: 'private', name, url, poolUrl: url }) as const;
 
 const settings = {
     prepare: false,
@@ -25,12 +25,12 @@ const settings = {
 await using sql = postgres<{}>(url, settings);
 
 const carry = async ({ id, attempt, payload }: Job, signal: AbortSignal): Promise<void> => {
-    const { parcel, route: [stop, ...route], cargo } = payload as Parcel;
+    const parcel = payload as Parcel;
     await sql.begin(async (transaction) => {
-        const archive = () => send(transaction, queue('archive'), { parcel, attempt, cargo }, { key: id, delay: '1 hour', headers: { stop: 'typescript' } });
+        const archive = () => send(transaction, queue('archive'), { ...parcel, attempt }, { key: id, delay: '1 hour', headers: { stop: 'typescript' } });
         const [first, repeated] = await Promise.all([archive(), archive()]);
         await transaction`INSERT INTO receipt (job) VALUES (${first.id}::uuid), (${repeated.id}::uuid)`;
-        if (stop !== undefined) await send(transaction, queue(stop), { parcel, route, cargo });
+        await Promise.all(parcel.route.map((stop) => send(transaction, queue(stop), { ...parcel, route: [] })));
         if (attempt === 1 && !signal.aborted) await once(signal, 'abort');
         signal.throwIfAborted();
     });

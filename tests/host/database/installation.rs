@@ -12,6 +12,7 @@ use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::installation::{SchemaChange, SchemaObjects, install, is_current, reconcile};
 
 use super::queue::{installed, local};
+use super::server::{cut_at_each_statement, described};
 use crate::support::shared::{self, Shared};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -24,23 +25,9 @@ CREATE FUNCTION jobs.enqueue_scheduled(name text, due timestamptz, first boolean
 CREATE FUNCTION jobs.refund(int) RETURNS int LANGUAGE sql AS 'SELECT 0';
 ";
 
-const CUTS: &str = "
-CREATE FUNCTION cut() RETURNS event_trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF EXISTS (SELECT FROM pg_namespace WHERE nspname ~ '^jobs_[0-9]+$') THEN RETURN; END IF;
-    PERFORM set_config('cuts.remaining', (current_setting('cuts.remaining')::int - 1)::text, false);
-    IF current_setting('cuts.remaining') = '0' THEN RAISE EXCEPTION 'cut at %', tg_tag; END IF;
-END $$;
-CREATE EVENT TRIGGER cut_before ON ddl_command_start EXECUTE FUNCTION cut();
-CREATE EVENT TRIGGER cut_after ON ddl_command_end EXECUTE FUNCTION cut();
-";
-
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn described(server: &Shared, pool: &PgPool) -> Result<BTreeSet<String>, Box<dyn Error>> {
-    let dump = server.dump(pool.connect_options().get_database().unwrap_or_default(), "jobs").await?;
-    Ok(dump.lines().filter(|line| !line.starts_with("COMMENT ON SCHEMA")).map(|line| line.trim_end_matches(',').to_owned()).collect())
-}
+async fn objects(server: &Shared, pool: &PgPool) -> Result<BTreeSet<String>, Box<dyn Error>> { described(server, pool.connect_options().get_database().unwrap_or_default(), "jobs").await }
 
 async fn number(pool: &PgPool, statement: &str) -> Result<i64, sqlx::Error> { sqlx::query_scalar(AssertSqlSafe(statement)).fetch_one(pool).await }
 
@@ -66,24 +53,17 @@ async fn an_upgrade_cut_at_any_statement_leaves_the_former_schema_serving_and_it
     let refused = reconcile(&mut owner, &SchemaObjects { lock_timeout: Duration::from_nanos(1), ..next.schema_objects() }).await;
     assert_eq!(refused.as_ref().err().and_then(PostgresError::code), Some("55P03"), "{refused:?} behind an open send");
     open.commit().await?;
-    sqlx::raw_sql(CUTS).execute(&pool).await?;
-    for at in 1.. {
-        sqlx::raw_sql(AssertSqlSafe(format!("SET cuts.remaining = {at}"))).execute(&mut *owner).await?;
-        match reconcile(&mut owner, &next.schema_objects()).await {
-            Ok(change) => {
-                assert!(at > 10 && change == SchemaChange::Repaired, "{change:?} at statement {at}");
-                break;
-            }
-            Err(cut) if cut.code() == Some("P0001") => {}
-            Err(other) => return Err(other.into()),
-        }
-        assert_eq!(is_current(&mut owner, &former.schema_objects()).await?, Some(true), "the former schema after a cut at statement {at}");
+    let serving = async |cut: &str| {
+        assert_eq!(is_current(&mut *pool.acquire().await?, &former.schema_objects()).await?, Some(true), "the former schema after {cut}");
         sqlx::query(SEND).bind("beside").execute(&pool).await?;
-    }
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let change = cut_at_each_statement(&pool, async || reconcile(&mut *pool.acquire().await?, &next.schema_objects()).await, &serving).await?;
+    assert_eq!(change, SchemaChange::Repaired, "the retry that no cut met");
     assert_eq!((reconcile(&mut owner, &next.schema_objects()).await?, install(&mut owner, &next.schema_objects()).await?), (SchemaChange::Unchanged, false), "repeating it, then starting up");
     let created = join_all([(); 3].map(async |()| install(&mut *fresh.acquire().await?, &next.schema_objects()).await)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
     assert_eq!(created.iter().filter(|is_created| **is_created).count(), 1, "{created:?} of three replicas that start on an empty database");
-    let (upgraded, wanted) = (described(&server, &pool).await?, described(&server, &fresh).await?);
+    let (upgraded, wanted) = (objects(&server, &pool).await?, objects(&server, &fresh).await?);
     assert_eq!(upgraded.symmetric_difference(&wanted).collect::<Vec<_>>(), [""; 0], "what pg_dump reads of the upgraded schema or of a new one alone");
     assert!(sqlx::query_scalar::<_, bool>("SELECT jobs.complete($1::uuid, $2::uuid)").bind(id).bind(delivery).fetch_one(&pool).await?, "the delivery from before the upgrade");
     let worker = Postgres::new(pool.clone(), Schema::default()).queue("orders".to_owned(), WorkerConfig::default());
@@ -101,7 +81,7 @@ async fn startup_refuses_each_drift_and_reconciling_repairs_it_beside_what_the_a
     let pool = installed(&server, "drift", &[]).await?;
     let mut owner = pool.acquire().await?;
     sqlx::raw_sql("CREATE TABLE jobs.note (body text); CREATE AGGREGATE jobs.revenue(int) (SFUNC = int4pl, STYPE = int, INITCOND = '0')").execute(&mut *owner).await?;
-    let declared = described(&server, &pool).await?;
+    let declared = objects(&server, &pool).await?;
     for drift in [
         "DROP INDEX jobs.job_ready",
         "DROP TABLE jobs.worker_version",
@@ -113,7 +93,7 @@ async fn startup_refuses_each_drift_and_reconciling_repairs_it_beside_what_the_a
         sqlx::raw_sql(drift).execute(&mut *owner).await?;
         assert_matches!(schema.install(&mut owner).await, Err(JobsError::Schema { source: deref!(PostgresError::SchemaChanged { .. }), .. }), "a start after {drift}");
         assert_eq!([schema.reconcile(&mut owner).await?, schema.reconcile(&mut owner).await?], [SchemaChange::Repaired, SchemaChange::Unchanged], "after {drift}");
-        assert_eq!(described(&server, &pool).await?.symmetric_difference(&declared).collect::<Vec<_>>(), [""; 0], "what pg_dump reads differently after {drift} was repaired");
+        assert_eq!(objects(&server, &pool).await?.symmetric_difference(&declared).collect::<Vec<_>>(), [""; 0], "what pg_dump reads differently after {drift} was repaired");
     }
     drop(owner);
     Ok(server.dropped(&pool).await?)

@@ -73,7 +73,11 @@ pub(super) async fn woken<T>(worker: &Worker, pool: &PgPool, event: impl AsyncFn
         sleeping = until(pool, asleep) => sleeping?,
     }
     drop(event().await?);
-    let WorkerEvent::Work(envelope) = receiving.await?? else { return Err("the worker ended in place of a job".into()) };
+    let Ok(received) = receiving.await else {
+        let jobs = sqlx::query_scalar::<_, String>("SELECT coalesce(jsonb_agg(to_jsonb(j)), '[]')::text FROM jobs.job j").fetch_one(pool).await?;
+        return Err(format!("nothing woke the worker for {jobs}").into());
+    };
+    let WorkerEvent::Work(envelope) = received? else { return Err("the worker ended in place of a job".into()) };
     Ok(envelope.lease)
 }
 

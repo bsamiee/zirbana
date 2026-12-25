@@ -1,13 +1,14 @@
 use http::StatusCode;
 use itertools::Itertools;
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::{Call, Objects, at, json as answered, merged};
 use crate::internet::{Reply, reply};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const UNIQUE: [(&str, &str); 6] = [("domains", "name"), ("volumes", "name"), ("vpc_peerings", "name"), ("vpcs", "name"), ("vpcs", "ip_range"), ("subnets", "ip_range")];
+const UNIQUE: [(&str, &str); 7] = [("databases", "name"), ("domains", "name"), ("volumes", "name"), ("vpc_peerings", "name"), ("vpcs", "name"), ("vpcs", "ip_range"), ("subnets", "ip_range")];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -37,7 +38,11 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             held.into_iter().for_each(|rules| if method == "POST" { rules.extend(changed.iter().cloned()) } else { withdraw(rules, &changed) });
             reply(StatusCode::NO_CONTENT, "")
         }
+        ("PUT", ["databases", id, "resize" | "firewall"]) =>
+            objects.edit(&format!("databases/{id}"), &call.body).map_or_else(|| failed(StatusCode::NOT_FOUND, "not found"), |_| reply(StatusCode::NO_CONTENT, "")),
         ("PUT" | "PATCH", _) => objects.edit(&place, &undotted(&call.body)).map_or_else(|| failed(StatusCode::NOT_FOUND, "not found"), |held| answered(StatusCode::OK, &json!({ "changed": held }))),
+        ("POST", ["databases"]) if call.body.get("backup_restore").is_some_and(|copy| objects.within("databases").all(|held| held["name"] != copy["database_name"])) =>
+            failed(StatusCode::NOT_FOUND, "cluster not found"),
         ("POST", [.., collection]) => {
             let mut unique = UNIQUE.into_iter().filter(|(kind, _)| kind == collection);
             if unique.any(|(_, field)| objects.within(&place).any(|held| Some(&held[field]) == call.body.get(field))) {
@@ -46,10 +51,10 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let made = created(objects, &place, &undotted(&call.body));
             answered(StatusCode::CREATED, &json!({ (singular(collection)): made }))
         }
-        ("GET", [.., collection, _]) if path.len() % 2 == 0 => objects.held.get(&place).map_or_else(
-            || failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found."),
-            |held| answered(StatusCode::OK, &json!({ (singular(collection)): held })),
-        ),
+        ("GET", [.., collection, _]) if path.len() % 2 == 0 => objects
+            .held
+            .get(&place)
+            .map_or_else(|| failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found."), |held| answered(StatusCode::OK, &json!({ (singular(collection)): held }))),
         ("GET", [.., collection]) => {
             let is_asked = |held: &&Value| match *collection {
                 "droplets" => call.asks("type") != Some("gpus"),
@@ -62,7 +67,8 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
                 _ => true,
             };
             let listed = objects.within(&place).filter(is_asked).collect_vec();
-            answered(StatusCode::OK, &json!({ (*collection): listed, "links": {}, "meta": { "total": listed.len() } }))
+            let rows = Some(&listed).filter(|rows| *collection != "databases" || !rows.is_empty());
+            answered(StatusCode::OK, &json!({ (*collection): rows, "links": {}, "meta": { "total": listed.len() } }))
         }
         ("DELETE", _) if objects.remove(&place).is_some() => reply(StatusCode::NO_CONTENT, ""),
         _ => failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found."),
@@ -98,6 +104,7 @@ fn created(objects: &mut Objects, collection: &str, stated: &Value) -> Value {
     let (field, id) = match kind.as_str() {
         "droplets" | "records" => ("id", json!(number)),
         "domains" => ("name", stated.get("name").cloned().unwrap_or_default()),
+        "databases" => ("id", json!(Uuid::from_u128(number.into()).to_string())),
         "reserved_ips" => ("ip", json!(format!("203.0.113.{number}"))),
         "reserved_ipv6" => ("ip", json!(format!("2001:db8::{number}"))),
         _ => ("id", json!(number.to_string())),
@@ -122,6 +129,7 @@ fn tagged(objects: &mut Objects, named: &Value, tag: &str) {
     let collection = match named["resource_type"].as_str() {
         Some("droplet") => "droplets",
         Some("volume") => "volumes",
+        Some("database") => "databases",
         _ => "snapshots",
     };
     let held = objects.held.get_mut(&format!("{collection}/{}", named["resource_id"].as_str().unwrap_or_default()));

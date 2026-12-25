@@ -65,13 +65,16 @@ fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &
             let zones = objects.within(place).filter(|zone| call.asks("dnsName").is_none_or(|name| zone["dnsName"] == name));
             answered(StatusCode::OK, &json!({ "managedZones": zones.collect_vec() }))
         }
-        ("GET", [.., "networks" | "firewalls" | "routes" | "images" | "snapshots"]) => {
+        ("GET", [.., "networks" | "firewalls" | "routes" | "images" | "snapshots" | "instances"]) => {
             let listed = objects.held.keys().filter(|held| held.rsplit_once('/').is_some_and(|(parent, _)| parent == place));
             answered(StatusCode::OK, &json!({ "items": listed.map(|held| peered(objects, held)).collect_vec() }))
         }
+        ("GET", ["v1", .., "backups"]) => {
+            let copies = objects.within(place).filter(|copy| call.asks("filter").is_some_and(|filter| filter == format!("instance={}", copy["instance"])));
+            answered(StatusCode::OK, &json!({ "backups": copies.collect_vec() }))
+        }
         ("GET", _) => peered(objects, place).map_or_else(|| failed(StatusCode::NOT_FOUND), |held| answered(StatusCode::OK, &held)),
-        ("POST", [owner @ .., "setLabels"]) =>
-            objects.edit(&owner.iter().join("/"), &json!({ "labels": at(&call.body, "/labels") })).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("labels")),
+        ("POST", [owner @ .., "setLabels"]) => objects.edit(&owner.iter().join("/"), &json!({ "labels": at(&call.body, "/labels") })).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("labels")),
         ("POST", [owner @ .., action @ ("addPeering" | "removePeering")]) => {
             let owner = owner.iter().join("/");
             let held = objects.held.get(&owner).and_then(|network| network["peerings"].as_array()).cloned().unwrap_or_default();
@@ -81,6 +84,10 @@ fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &
             let kept = held.into_iter().filter(|peering| peering["name"] != *at(&call.body, "/name"));
             let added = (*action == "addPeering").then(|| at(&call.body, "/networkPeering").clone());
             objects.edit(&owner, &json!({ "peerings": kept.chain(added).collect_vec() })).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("peering"))
+        }
+        ("POST", [server @ .., "restoreBackup"]) => {
+            objects.hold(server.iter().join("/"), objects.like("instances", at(&call.body, "/restoreInstanceSettings")));
+            done("restore")
         }
         ("POST", [.., collection]) => {
             let name = at(&call.body, "/name").as_str().unwrap_or_default();
@@ -92,10 +99,25 @@ fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &
             objects.hold(held, object.clone());
             if *collection == "managedZones" { answered(StatusCode::OK, &object) } else { done(name) }
         }
-        ("PATCH" | "PUT", _) => objects.edit(place, &call.body).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("patch")),
-        ("DELETE", [.., collection, name]) if objects.remove(place).is_some() => {
-            if *collection == "managedZones" { reply(StatusCode::NO_CONTENT, "") } else { done(name) }
+        ("PUT", _) => {
+            drop(objects.edit(place, &json!({ "settings": null })));
+            objects.edit(place, &call.body).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("update"))
         }
+        ("PATCH", _) => objects.edit(place, &call.body).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("patch")),
+        ("DELETE", ["v1", "projects", project, "instances", name]) if call.asks("enableFinalBackup") == Some("true") => objects.remove(place).map_or_else(
+            || failed(StatusCode::NOT_FOUND),
+            |removed| {
+                let copy = format!("projects/{project}/backups/{}", objects.number());
+                objects.hold(format!("v1/{copy}"), json!({ "name": copy, "instance": name, "databaseVersion": removed["databaseVersion"], "state": "SUCCESSFUL" }));
+                done(name)
+            },
+        ),
+        ("DELETE", [.., collection, name]) if objects.remove(place).is_some() =>
+            if *collection == "managedZones" {
+                reply(StatusCode::NO_CONTENT, "")
+            } else {
+                done(name)
+            },
         _ => failed(StatusCode::NOT_FOUND),
     }
 }

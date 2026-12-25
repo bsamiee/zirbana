@@ -5,166 +5,92 @@
     "worker": { "timeout": "90000000us", "retry": { "attempts": 3, "initial": "1000us", "cap": "2000us", "jitter": false }, "version": "v2" }
   },
   "failure": "no such upload",
-  "outcomes": {
-    "completed": "completed",
-    "failed": { "retry": { "delay": null } },
-    "cancelled": { "retry": { "delay": null } }
-  },
   "served": [
     {
       "name": "a failed attempt, its retry and the next job each settle under their own delivery",
+      "jobs": { "a": [["fail"], []], "b": [["stop"]] },
       "turns": [
-        {
-          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["fail"], []] } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "failed" }]
-        },
-        {
-          "engine": [{ "work": { "id": "a", "delivery": "a2", "attempt": 2, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["fail"], []] } }],
-          "worker": [{ "id": "a", "delivery": "a2", "outcome": "completed" }]
-        },
-        {
-          "engine": [{ "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [["stop"]] } }],
-          "worker": ["shutdown", { "id": "b", "delivery": "b1", "outcome": "completed" }]
-        },
-        { "engine": ["shutdown"], "worker": [] }
+        { "engine": [{ "work": { "of": "a1" } }], "worker": [{ "complete": { "of": "a1", "outcome": { "retry": { "delay": null } } } }] },
+        { "engine": [{ "work": { "of": "a2" } }], "worker": [{ "complete": { "of": "a2", "outcome": "completed" } }] },
+        { "engine": [{ "work": { "of": "b1" } }], "worker": ["shutdown", { "complete": { "of": "b1", "outcome": "completed" } }] },
+        { "engine": ["shutdown"] }
       ],
-      "jobs": [["done", 2], ["done", 1]]
+      "left": [["done", 2], ["done", 1]]
     },
     {
       "name": "an attempt cut off by its timeout is tried again, whether its handler gives up or finishes, and during a shutdown too",
       "worker": { "timeout": "1s" },
+      "jobs": { "a": [["hold"], ["stop", "absorb"]] },
       "turns": [
-        {
-          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["hold"], ["stop", "absorb"]] } }],
-          "worker": []
-        },
-        {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a1", "attempt": 1, "reason": "timeout" } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "cancelled" }]
-        },
-        {
-          "engine": [{ "work": { "id": "a", "delivery": "a2", "attempt": 2, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["hold"], ["stop", "absorb"]] } }],
-          "worker": ["shutdown"]
-        },
-        {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a2", "attempt": 2, "reason": "timeout" } }],
-          "worker": [{ "id": "a", "delivery": "a2", "outcome": "cancelled" }]
-        },
-        { "engine": ["shutdown"], "worker": [] }
+        { "engine": [{ "work": { "of": "a1" } }] },
+        { "engine": [{ "cancel": { "of": "a1", "reason": "timeout" } }], "worker": [{ "complete": { "of": "a1", "outcome": { "retry": { "delay": null } } } }] },
+        { "engine": [{ "work": { "of": "a2" } }], "worker": ["shutdown"] },
+        { "engine": [{ "cancel": { "of": "a2", "reason": "timeout" } }], "worker": [{ "complete": { "of": "a2", "outcome": { "retry": { "delay": null } } } }] },
+        { "engine": ["shutdown"] }
       ],
       "reasons": ["timeout", "timeout"],
-      "jobs": [["waiting", 2]]
+      "left": [["waiting", 2]]
     },
     {
       "name": "an attempt whose job another worker took is cancelled, and its answer leaves the job to the next attempt",
       "worker": { "lease": "2s" },
+      "jobs": { "a": [["absorb"], ["stop"]] },
       "turns": [
-        {
-          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["absorb"], ["stop"]] } }],
-          "worker": []
-        },
-        {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a1", "attempt": 1, "reason": "lost" } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "cancelled" }]
-        },
-        {
-          "engine": [{ "work": { "id": "a", "delivery": "a2", "attempt": 2, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["absorb"], ["stop"]] } }],
-          "worker": ["shutdown", { "id": "a", "delivery": "a2", "outcome": "completed" }]
-        },
-        { "engine": ["shutdown"], "worker": [] }
+        { "engine": [{ "work": { "of": "a1" } }] },
+        { "engine": [{ "cancel": { "of": "a1", "reason": "lost" } }], "worker": [{ "complete": { "of": "a1", "outcome": { "retry": { "delay": null } } } }] },
+        { "engine": [{ "work": { "of": "a2" } }], "worker": ["shutdown", { "complete": { "of": "a2", "outcome": "completed" } }] },
+        { "engine": ["shutdown"] }
       ],
       "reasons": ["lost"],
-      "jobs": [["done", 2]]
+      "left": [["done", 2]]
     },
     {
       "name": "an attempt that outlives the grace period of a shutdown is given back, while the one beside it completes",
       "worker": { "grace_period": "1s" },
+      "jobs": { "a": [["hold"]], "b": [["stop"]] },
       "turns": [
-        {
-          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["hold"]] } }],
-          "worker": []
-        },
-        {
-          "engine": [{ "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [["stop"]] } }],
-          "worker": ["shutdown", { "id": "b", "delivery": "b1", "outcome": "completed" }]
-        },
-        {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a1", "attempt": 1, "reason": "shutdown" } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "cancelled" }]
-        },
-        { "engine": ["shutdown"], "worker": [] }
+        { "engine": [{ "work": { "of": "a1" } }] },
+        { "engine": [{ "work": { "of": "b1" } }], "worker": ["shutdown", { "complete": { "of": "b1", "outcome": "completed" } }] },
+        { "engine": [{ "cancel": { "of": "a1", "reason": "shutdown" } }], "worker": [{ "complete": { "of": "a1", "outcome": { "retry": { "delay": null } } } }] },
+        { "engine": ["shutdown"] }
       ],
       "reasons": ["shutdown"],
-      "jobs": [["waiting", 0], ["done", 1]]
+      "left": [["waiting", 0], ["done", 1]]
     }
   ],
   "faulted": [
     {
       "name": "a cancellation that arrives after its delivery settled leaves the next attempt of that job alone",
+      "jobs": { "a": [["fail"], ["hold"]], "b": [[]] },
       "turns": [
+        { "engine": [{ "work": { "of": "a1" } }], "worker": [{ "complete": { "of": "a1", "outcome": { "retry": { "delay": null } } } }] },
         {
-          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["fail"], ["hold"]] } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "failed" }]
+          "engine": [{ "work": { "of": "a2" } }, { "cancel": { "of": "a1", "reason": "lost" } }, { "work": { "of": "b1" } }],
+          "worker": [{ "complete": { "of": "b1", "outcome": "completed" } }]
         },
-        {
-          "engine": [
-            { "work": { "id": "a", "delivery": "a2", "attempt": 2, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["fail"], ["hold"]] } },
-            { "cancel": { "id": "a", "delivery": "a1", "attempt": 1, "reason": "lost" } },
-            { "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[]] } }
-          ],
-          "worker": [{ "id": "b", "delivery": "b1", "outcome": "completed" }]
-        },
-        {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a2", "attempt": 2, "reason": "timeout" } }],
-          "worker": [{ "id": "a", "delivery": "a2", "outcome": "cancelled" }]
-        },
-        { "engine": ["shutdown"], "worker": [] }
+        { "engine": [{ "cancel": { "of": "a2", "reason": "timeout" } }], "worker": [{ "complete": { "of": "a2", "outcome": { "retry": { "delay": null } } } }] },
+        { "engine": ["shutdown"] }
       ],
       "reasons": ["timeout"]
     },
     {
       "name": "an engine that no longer reads leaves the verdict to its acknowledgement and its exit",
+      "jobs": { "a": [[]] },
       "deaf": true,
-      "turns": [
-        {
-          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[]] } }, "shutdown"],
-          "worker": []
-        }
-      ]
+      "turns": [{ "engine": [{ "work": { "of": "a1" } }, "shutdown"] }]
     },
     {
-      "name": "an engine that fails after its acknowledgement fails the worker",
-      "turns": [{ "engine": ["shutdown"], "worker": [] }],
+      "name": "an engine that fails after its acknowledgement fails the worker, once its handler has cleaned up",
+      "jobs": { "a": [["linger"]] },
+      "turns": [{ "engine": [{ "work": { "of": "a1" } }, "shutdown"] }],
       "status": 75,
-      "fails": true
-    },
-    {
-      "name": "an engine that ends without an acknowledgement fails the worker and takes the delivery from its handler",
-      "turns": [
-        {
-          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["hold"]] } }],
-          "worker": []
-        }
-      ],
-      "reasons": ["lost"],
-      "fails": true
+      "reasons": ["shutdown"],
+      "fails": "status 75"
     },
     {
       "name": "an acknowledgement cut short is none",
-      "turns": [{ "engine": [], "raw": "\"shutdown\"", "worker": [] }],
-      "fails": true
-    },
-    {
-      "name": "a line outside the protocol ends the engine and takes the delivery from its handler",
-      "turns": [
-        {
-          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["hold"]] } }, null],
-          "worker": []
-        }
-      ],
-      "reasons": ["lost"],
-      "status": null,
-      "fails": true
+      "turns": [{ "raw": "\"shutdown\"" }],
+      "fails": "worker"
     }
   ]
 }

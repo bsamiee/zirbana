@@ -289,6 +289,7 @@ async fn a_stream_past_its_size_drops_its_oldest_full_partitions_and_tells_the_r
     }
     let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
     assert_eq!(work(&reader).await?.position, Some(0), "the first position");
+    until(&pool, MAINTAINED).await?;
     let newest = number(&pool, "SELECT sum(pg_total_relation_size(relation))::bigint FROM jobs.stream_partition WHERE first_position >= 10").await?;
     for (limit, oldest) in [(newest.cast_unsigned(), 10), (1, 20)] {
         schema.define(&pool, &stored(NonZero::new(limit))).await?;

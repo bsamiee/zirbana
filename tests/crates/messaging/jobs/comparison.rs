@@ -235,11 +235,6 @@ impl<S: Store> Run<'_, S> {
         while !matches!(self.model.job(last), Some(Job { state: State::Held { .. }, .. })) && !self.next().is_empty() {
             self.apply(&Command::Take { worker: 0 }).await?;
         }
-        if self.next().is_empty() {
-            let [idle, _] = &self.workers;
-            let unexpected = timeout(Duration::from_millis(20), work(idle)).await;
-            assert!(unexpected.is_err(), "{unexpected:?} was handed over with nothing due: {:#?}", self.model);
-        }
         for job in &self.model.jobs {
             let Some(status) = self.store.status(job.id.as_deref().unwrap_or_default()).await? else { continue };
             let is_agreed = match (&job.state, status) {
@@ -249,6 +244,11 @@ impl<S: Store> Run<'_, S> {
                 _ => false,
             };
             assert!(is_agreed, "{status:?} of {job:?}");
+        }
+        if self.next().is_empty() {
+            let [idle, _] = &self.workers;
+            let unexpected = timeout(Duration::from_millis(20), work(idle)).await;
+            assert!(unexpected.is_err(), "{unexpected:?} was handed over with nothing due: {:#?}", self.model);
         }
         Ok(())
     }
