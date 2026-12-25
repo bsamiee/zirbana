@@ -107,6 +107,8 @@ axum = { workspace = true, features = ["http1", "tokio"] }
 proptest.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rstest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+zirbana-placement-tests.workspace = true
 
 [lints]
 workspace = true
