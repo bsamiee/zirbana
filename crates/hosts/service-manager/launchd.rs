@@ -19,6 +19,7 @@ use zirbana_terminal::process::ExitStatus;
 
 use crate::errors::{ServiceError, duration};
 use crate::manager::{Control, ServiceManager, Supervisor};
+use crate::plan::Difference;
 use crate::schedule::{Recurrence, Schedule};
 use crate::service::{Service, ServiceId};
 use crate::status::{ProcessState, ServiceStatus};
@@ -299,6 +300,14 @@ fn rows(Recurrence { years, months, days, from_end, weekdays, hours, minutes, se
 }
 
 // --- [READING]
+
+pub(crate) fn settings(bytes: &[u8]) -> Vec<(Difference, [String; 1])> {
+    const VARIABLES: &str = "EnvironmentVariables";
+    let list = plist::from_bytes::<Dictionary>(bytes).unwrap_or_default();
+    let variables = list.get(VARIABLES).and_then(Value::as_dictionary).into_iter().flatten().map(|(name, value)| (Difference::Variable(name.clone()), [format!("{value:?}")]));
+    let settings = list.iter().filter(|(name, _)| *name != VARIABLES).map(|(name, value)| (Difference::Setting(name.clone()), [format!("{value:?}")]));
+    variables.chain(settings).collect()
+}
 
 pub(crate) fn command(bytes: &[u8]) -> Option<BTreeSet<String>> {
     let list = plist::from_bytes::<Dictionary>(bytes).ok()?;

@@ -6,8 +6,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
 
 use fs_err::os::unix::fs::symlink;
-use hmac_sha256::Hash;
 use itertools::Itertools;
+use sha2::{Digest, Sha256};
 
 use crate::locks::{Access, Lock};
 use crate::{blocking, existing, replacement};
@@ -94,7 +94,7 @@ impl Cache {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn name(stated: impl AsRef<[u8]>) -> String { hex::encode(Hash::hash(stated.as_ref())) }
+fn name(stated: impl AsRef<[u8]>) -> String { hex::encode(Sha256::digest(stated)) }
 
 fn links(folder: &Path) -> PathBuf { folder.with_added_extension("links") }
 

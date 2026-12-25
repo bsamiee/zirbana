@@ -5,14 +5,17 @@ use std::sync::Arc;
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
+use serde_json::{Value, json};
 use zirbana::names::Name;
 use zirbana::reference::Address;
 use zirbana::resource::postgres::{SchemaRisk, Structure};
 use zirbana_placement::services::{Instance, ShareKind};
 use zirbana_postgres::schema::changes::HazardKind;
 use zirbana_postgres::schema::{Declaration, read};
+use zirbana_provisioning::graph::{DataEffect, Interruption};
 
 use crate::DeploymentError;
+use crate::changes::{Live, Standing};
 use crate::report::Schema;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -37,6 +40,8 @@ impl SchemaInput {
         });
         Self { files, source: structure.clone(), allowed_hazards: allowed_hazards.collect() }
     }
+
+    pub(crate) fn first(&self) -> Value { json!({ "schema": { "first": self.declared().ordered().filter_map(Result::ok).map(|(path, _)| path).collect::<Vec<_>>() } }) }
 
     pub(crate) fn declared(&self) -> Declaration<'_> { Declaration { files: &self.files, allowed_hazards: &self.allowed_hazards, lock_timeout: self.source.lock_timeout.into() } }
 }
@@ -83,6 +88,11 @@ impl SchemaInputs {
 
     pub(crate) fn digests(&self) -> impl Iterator<Item = Schema> {
         self.0.iter().flat_map(|(instance, shares)| shares.iter().map(move |(owner, input)| Schema { instance: instance.clone(), owner: owner.clone(), digest: input.declared().approval_digest() }))
+    }
+
+    pub(crate) fn first(&self) -> impl Iterator<Item = (&Address, Live)> {
+        let effects = (Interruption::None, DataEffect::None);
+        self.0.values().flatten().map(move |(owner, input)| (owner, Live { standing: Standing::Absent, effects, shown: input.first() }))
     }
 
     pub(crate) fn get(&self, instance: &Name, owner: &Address, structure: &Structure) -> Option<Arc<SchemaInput>> {

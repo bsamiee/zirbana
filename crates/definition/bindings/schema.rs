@@ -2,7 +2,9 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use serde::Deserialize;
+use serde::de::{Error, IgnoredAny};
+use serde::{Deserialize, Deserializer};
+use serde_untagged::UntaggedEnumVisitor;
 use zirbana::schema::Annotation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -10,10 +12,8 @@ use zirbana::schema::Annotation;
 #[derive(Debug, Deserialize)]
 pub(crate) struct Root<'description> {
     pub(crate) title: &'description str,
-    #[serde(borrow, default, rename = "$defs")]
+    #[serde(default, rename = "$defs")]
     pub(crate) shapes: BTreeMap<&'description str, SchemaNode<'description>>,
-    #[serde(borrow, flatten)]
-    pub(crate) node: SchemaNode<'description>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
@@ -59,26 +59,22 @@ impl<'description> SchemaNode<'description> {
 impl<'description> TryFrom<Keywords<'description>> for SchemaNode<'description> {
     type Error = &'static str;
 
-    fn try_from(Keywords { doc, role, ty, word, words, reference, variants, items, min_items, properties, patterns, required, additional }: Keywords<'description>) -> Result<Self, Self::Error> {
+    fn try_from(keywords: Keywords<'description>) -> Result<Self, Self::Error> {
+        let Keywords { description: doc, role, r#type, reference, r#const, r#enum, any_of, all_of, items, min_items, properties, pattern_properties, additional_properties, required } = keywords;
         let field = |(name, node)| (name, Field { required: required.contains(name), node });
-        let shape = match (reference, properties, variants, items, word, words) {
-            (Some(reference), ..) => SchemaType::Named(reference.strip_prefix("#/$defs/").ok_or("refers to no local definition")?),
-            (_, Some(properties), ..) => SchemaType::Record(properties.into_iter().map(field).collect()),
-            (_, _, Some(variants), ..) => SchemaType::Union(variants),
-            (_, _, _, Some(item), ..) => SchemaType::List { item, non_empty: min_items > 0 },
-            (.., Some(word), _) => SchemaType::Word(word),
-            (.., Some(words)) => SchemaType::Union(words.into_iter().map(SchemaType::Word).map(Self::bare).collect()),
-            _ => match (ty, patterns.and_then(|patterns| patterns.into_values().next()), additional) {
-                (Some(Json::Object), Some(item), _) => SchemaType::Map(Box::new(item)),
-                (Some(Json::Object), None, Some(Additional::Each(item))) => SchemaType::Map(item),
-                (Some(Json::Object), None, Some(Additional::Allowed(false))) => SchemaType::Record(BTreeMap::new()),
-                (Some(Json::String), ..) => SchemaType::String,
-                (Some(Json::Integer), ..) => SchemaType::Integer,
-                (Some(Json::Number), ..) => SchemaType::Number,
-                (Some(Json::Boolean), ..) => SchemaType::Boolean,
-                _ => return Err("holds a shape no generator reads"),
-            },
-        };
+        let stated = [
+            reference.map(|target| SchemaType::Named(target.strip_prefix("#/$defs/").unwrap_or(target))),
+            properties.map(|fields| SchemaType::Record(fields.into_iter().map(field).collect())),
+            any_of.map(SchemaType::Union),
+            items.map(|item| SchemaType::List { item, non_empty: min_items > 0 }),
+            r#const.map(SchemaType::Word),
+            r#enum.map(|words| SchemaType::Union(words.into_iter().map(SchemaType::Word).map(Self::bare).collect())),
+        ];
+        let maps = pattern_properties.into_values().chain(additional_properties).map(|item| SchemaType::Map(Box::new(item)));
+        let shape = match (all_of, stated.into_iter().flatten().chain(maps).at_most_one()) {
+            (None, Ok(shape)) => shape.or(r#type).ok_or("states no type. Give it a `type` other than `null`, a `$ref`, words, variants, items, fields or a map"),
+            _ => Err("states more than one type, as a flattened enum or map does. Give each a field of its own"),
+        }?;
         let shape = match shape {
             SchemaType::Union(mut members) if matches!(members.as_slice(), [Self { doc: None, role: None, .. }]) => members.swap_remove(0).shape,
             shape => shape,
@@ -115,50 +111,49 @@ pub(crate) struct Field<'description> {
     pub(crate) node: SchemaNode<'description>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Json {
-    String,
-    Integer,
-    Number,
-    Boolean,
-    Array,
-    Object,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", expecting = "a schema that states one type")]
 struct Keywords<'description> {
-    #[serde(borrow, rename = "description")]
-    doc: Option<&'description str>,
-    #[serde(borrow, rename = "x-builder")]
+    description: Option<&'description str>,
+    #[serde(rename = "x-builder")]
     role: Option<Annotation<'description>>,
-    #[serde(rename = "type")]
-    ty: Option<Json>,
-    #[serde(borrow, rename = "const")]
-    word: Option<&'description str>,
-    #[serde(borrow, rename = "enum")]
-    words: Option<Vec<&'description str>>,
-    #[serde(borrow, rename = "$ref")]
+    #[serde(deserialize_with = "plain")]
+    r#type: Option<SchemaType<'description>>,
+    #[serde(rename = "$ref")]
     reference: Option<&'description str>,
-    #[serde(borrow, rename = "anyOf", alias = "oneOf")]
-    variants: Option<Vec<SchemaNode<'description>>>,
-    #[serde(borrow)]
+    r#const: Option<&'description str>,
+    r#enum: Option<Vec<&'description str>>,
+    #[serde(alias = "oneOf")]
+    any_of: Option<Vec<SchemaNode<'description>>>,
+    all_of: Option<IgnoredAny>,
     items: Option<Box<SchemaNode<'description>>>,
-    #[serde(rename = "minItems", default)]
     min_items: u64,
-    #[serde(borrow)]
     properties: Option<BTreeMap<&'description str, SchemaNode<'description>>>,
-    #[serde(borrow, rename = "patternProperties")]
-    patterns: Option<BTreeMap<&'description str, SchemaNode<'description>>>,
-    #[serde(borrow, default)]
+    pattern_properties: BTreeMap<&'description str, SchemaNode<'description>>,
+    #[serde(deserialize_with = "additional")]
+    additional_properties: Option<SchemaNode<'description>>,
     required: BTreeSet<&'description str>,
-    #[serde(borrow, rename = "additionalProperties")]
-    additional: Option<Additional<'description>>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum Additional<'description> {
-    Allowed(bool),
-    Each(#[serde(borrow)] Box<SchemaNode<'description>>),
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn plain<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SchemaType<'de>>, D::Error> {
+    let word = UntaggedEnumVisitor::new().expecting("the name of one type, without `null`").string(|word| {
+        Ok(match word {
+            "string" => Some(SchemaType::String),
+            "integer" => Some(SchemaType::Integer),
+            "number" => Some(SchemaType::Number),
+            "boolean" => Some(SchemaType::Boolean),
+            "object" => Some(SchemaType::Record(BTreeMap::new())),
+            _ => None,
+        })
+    });
+    word.deserialize(deserializer)
+}
+
+fn additional<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SchemaNode<'de>>, D::Error> {
+    UntaggedEnumVisitor::new()
+        .bool(|is_open| if is_open { Err(Error::custom("admits fields of any value, which no type states")) } else { Ok(None) })
+        .map(|schema| schema.deserialize().map(Some))
+        .deserialize(deserializer)
 }
