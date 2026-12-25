@@ -34,8 +34,9 @@ async fn a_host_reports_what_its_kernel_states_and_counts_at_that_moment() -> Re
             awk '$1 + $5 {printf "%s/reads %.0f\n%s/readBytes %.0f\n%s/writes %.0f\n%s/writtenBytes %.0f\n", at, $1, at, $3 * 512, at, $5, at, $7 * 512}' "at=/activity/disks/${disk##*/}" "$disk/stat"
         done"#;
     const ROUNDING: f64 = 0.006;
-    let (_container, client) = Container::start().await?;
-    let machine = Machine::from(client);
+    let (container, _) = Container::start().await?;
+    container.configure("MaxSessions 3", "")?;
+    let machine = Machine::from(container.connect().await?);
     machine.exec(shell(FREEZE, [""; 0]), &[], Privilege::Root).await?;
     let stated = async || Ok::<_, Box<dyn Error>>(String::from_utf8(machine.exec(shell(STATED, [""; 0]), &[], Privilege::User).await?)?);
     let (before, host, after) = (stated().await?, Host::observe(&machine).await?, stated().await?);
@@ -88,14 +89,13 @@ async fn a_source_that_cannot_be_read_takes_its_own_facts_alone() -> Result<(), 
 async fn a_filesystem_has_writable_bytes_exactly_when_the_topmost_mount_takes_one() -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
     let machine = Machine::from(client);
-    let folder = "/srv/two words";
+    let folder = "/srv/two #words";
     machine.exec(["mkdir", folder], &[], Privilege::Root).await?;
-    for (source, options, is_writable) in [("free", "size=64k", true), ("closed", "size=64k,ro", false), ("full", "size=64k,nr_inodes=1", false), ("again", "size=64k", true)] {
+    for (source, options, is_writable) in [("free", "size=64k", true), ("closed", "size=64k,ro", false), ("full", "size=64k,nr_inodes=1", false), ("again", "size=64k", true), ("again", "remount,bind,ro", false)] {
         machine.exec(["mount", "-t", "tmpfs", "-o", options, source, folder], &[], Privilege::Root).await?;
         let filesystem = Filesystem::observe(&machine, Path::new(folder)).await?;
         let written = machine.run(shell(r#"echo byte >"$1/file""#, [folder]), &[], Privilege::Root).await?.status == ExitStatus::Exited(0);
-        let stated = filesystem.writable_bytes().is_some_and(|bytes| bytes > 0);
-        assert_eq!((filesystem.capacity_bytes, stated, written, filesystem.mount.0?.source.as_str()), (65_536, is_writable, is_writable, source));
+        assert_eq!((filesystem.capacity_bytes, filesystem.writable_bytes() > 0, written, filesystem.device.as_str()), (65_536, is_writable, is_writable, source));
     }
     Ok(())
 }

@@ -15,6 +15,7 @@ use zirbana_accounts_tests::connected;
 use zirbana_code_hosts_tests::{CodeHosts, State, TOKEN, committed, git, pull};
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::Label;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker_tests::Object;
 
 use super::release::{Trial, WITHIN, prepared, succeeded};
@@ -92,7 +93,7 @@ impl Delivery<'_> {
             let unit = format!("{environment}{}", held.names.and_then(|names| names.into_iter().next()).unwrap_or_default());
             let container = held.id.ok_or("a container has an ID")?;
             let page = match held.state {
-                Some(ContainerSummaryStateEnum::RUNNING) => self.trial.docker.read_file(&container, "/public/index.html", 64).await?.map(String::from_utf8).transpose()?,
+                Some(ContainerSummaryStateEnum::RUNNING) => self.trial.docker.read_file(&container, "/public/index.html", Limits { .. }).await?.map(String::from_utf8).transpose()?,
                 _ => None,
             };
             served.insert(unit, (container, page));
