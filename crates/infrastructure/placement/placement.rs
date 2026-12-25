@@ -6,7 +6,6 @@ use microlp::TerminationReason;
 use nonempty_collections::{NEBTreeSet, NEVec};
 use validated::Validated;
 use zirbana::app::App;
-use zirbana::app::process::Start;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::environment::Environment;
@@ -130,7 +129,7 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
             let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
             let published = process.port.filter(|_| !answering.contains(&Address::from(&reference)));
             let (on, process) = (on((&reference).into()), environment.sized(&reference, process));
-            on.map(|on| Run { published, on, ..Run::of(app, reference, &process, Start::Boot) })
+            on.map(|on| Run { published, on, ..Run::of(app, reference, &process) })
         })
     });
     let running = running.collect::<Validated<Vec<_>, _>>();

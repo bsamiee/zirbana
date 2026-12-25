@@ -203,7 +203,7 @@ impl<'deployment> Gateway<'deployment> {
             }),
             ..ContainerCreateBody::default()
         };
-        let probe = Probe { check: Some(Check::Command(startup.healthcheck())), within: LOADS_WITHIN };
+        let probe = Probe { check: Some(Check::Command(startup.healthcheck())), within: LOADS_WITHIN, .. };
         ContainerSpec { retention: Retention::Keep, ..self.service(&self.name, ServiceEngine::Traefik, probe, body) }
     }
 

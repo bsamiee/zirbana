@@ -189,7 +189,6 @@ pub(crate) fn local_resources(document: &Document, native: &NativeNames) -> Resu
 fn unavailable(declaration: &Declaration<'_>, hosted: &BTreeSet<Address>) -> Option<Refusal> {
     let Declaration { address, at, origin, .. } = declaration;
     let reason = match (address.kind(), origin) {
-        (Kind::Volume, _) => "this engine creates a volume for each service. A declared volume is unavailable",
         (Kind::Tunnel, Origin::Existing(_)) => "a tunnel serves the routes the engine writes to it, which changes it. `adopt` takes it over",
         (Kind::Container, Origin::Existing(_) | Origin::Adopt(_)) => "Docker fixes the labels and settings of a container when it creates it, so nothing can take over one made elsewhere",
         (Kind::Daemon, Origin::Existing(_) | Origin::Adopt(_)) => "a service manager records no owner of a unit, so nothing can tell one made elsewhere from another tool's",
@@ -274,14 +273,15 @@ impl<'project> Planner<'project> {
     }
 
     fn unavailable(&self, candidates: &Intent) -> Vec<Refusal> {
-        let (root, instances) = (&Site::from(&self.named.id), &candidates.resources.instances);
+        let instances = &candidates.resources.instances;
         let hosted = instances.iter().filter(|instance| instance.placed.provider().is_some()).map(Instance::address).collect();
-        let declared = self.operator.document.declarations(Some(self.named)).into_iter().filter_map(|declaration| unavailable(&declaration, &hosted));
-        let volumes = self.named.instances.iter().enumerate().filter(|(_, instance)| instance.volume.is_some());
-        let volumes = volumes.map(|(index, _)| root.key("instances").index(index).key("volume").refuse("selecting a volume is unavailable"));
+        let declared = self.operator.document.declarations(Some(self.named)).into_iter().filter_map(|declaration| {
+            let refused = unavailable(&declaration, &hosted)?;
+            Some(if declaration.address.kind() == Kind::Container { Refusal { at: declaration.address.into(), ..refused } } else { refused })
+        });
         let unstated = self.named.machines.iter().filter(|machine| machine.reach() == Reach::Priced);
         let unstated = unstated.map(|machine| Site::from(&machine.id).refuse("states neither the image a new server launches from nor the ID of an existing one"));
-        unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).chain(volumes).collect()
+        unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).collect()
     }
 
     async fn survey(

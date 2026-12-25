@@ -174,7 +174,7 @@ impl<'run> Deploying<'run> {
     fn app(&self, name: &Name) -> Result<&AppRelease<'run>, DeploymentError> { self.apps.get(name).ok_or_else(|| refused(&Segment::App(name.clone()).into(), "has no part in this release")) }
 
     fn apps_on<'host>(&'host self, runtime: &'host hosts::Runtime, docker: &'host Docker) -> AppHost<'host> {
-        AppHost { docker, daemon: &runtime.daemon, project: &self.operator.project, observed: &runtime.settled, bound: self.bound }
+        AppHost { docker, daemon: &runtime.daemon, project: &self.operator.project, observed: &runtime.settled, document: self.operator.document, environment: Some(self.named), bound: self.bound }
     }
 
     // --- [ARTIFACTS]
@@ -255,7 +255,7 @@ impl<'run> Deploying<'run> {
         let own = recorded.into_iter().filter(|(point, _)| point.replica.process.app == app.id).chain(mounted.clone());
         held.advance(self.claim, |next| next.volumes.extend(own)).await?;
         let running = Runtime { machine: on.name(), published: *published, origin, devices: &runtime.devices, release: self.release.revision, volumes: &mounted };
-        let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
+        let mode = Mode::Release(&running);
         let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplanned { name: reference.process.clone() })?;
         let process = self.named.sized(reference, process);
         let workload = Workload { app, name, process: &process, mode, image, configuration: &configuration };

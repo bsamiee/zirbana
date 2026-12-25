@@ -15,7 +15,7 @@ app:api/process:web ready at 127.0.0.1:8080 (sha256:…)
 - Checkouts that declare the same process `port` cannot serve at once
 - Containers reach a program on this computer as `host.docker.internal`
 - Agents use the `up` tool of `zirbana mcp`. Its session lasts until `down`, the next `up` there or the end of that server
-- `up` shows no logs, which `zirbana logs app:api --follow` does, and gives processes no `OTEL_` variables
+- `up` shows no logs, which `zirbana logs app:api --follow` does. The collector in `telemetry` of the backend gets the signals of processes and tasks
 
 `up` does not watch files. After an edit, run it again in a second terminal. It builds what changed, brings the databases to the declared schema and replaces the processes that differ. When the build fails, the old processes keep running as long as the first terminal does. A schema change that loses data needs [`structure.allow`](postgresql.md#03-declarative_schema), as in a deployment.
 

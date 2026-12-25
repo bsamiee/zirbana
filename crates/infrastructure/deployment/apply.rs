@@ -419,7 +419,8 @@ async fn begin(
             state.begin_release(&identity, covered)?;
         }
         state.guard(&Protections::stated(document, Some(named)), |address| claim.writes(address));
-        state.services = core::mem::take(&mut state.services).place(owned(placement).filter(|(instance, _)| claim.writes(&instance.address()))).0;
+        let is_taken = |address: &Address| claim.writes(address) && !deployment.refusals.contains_key(address);
+        state.services = core::mem::take(&mut state.services).place(owned(placement).filter(|(instance, _)| is_taken(&instance.address()))).0;
         Ok(identity)
     });
     beginning.await

@@ -137,7 +137,6 @@ __all__ = [
     "Supervision",
     "Telemetry",
     "Visibility",
-    "Volume",
     "Vpc",
     "Zone",
     "acme",
@@ -200,7 +199,6 @@ __all__ = [
     "subnet",
     "tailscale",
     "telemetry",
-    "volume",
     "vpc",
 ]
 
@@ -299,7 +297,7 @@ type Ipv6Net = str
 """An IPv6 address with prefix length"""
 
 
-type Lifetime = Literal["ephemeral", "stable"] | Expiring
+type Lifetime = Literal["stable"] | Expiring
 """When the engine removes a container."""
 
 
@@ -335,7 +333,7 @@ type ResourceKind = Literal["postgres", "bucket", "cache", "kv", "stream", "iden
 
 
 type Restart = Literal["never", "on-failure", "always"]
-"""Restart policy after a daemon or container exits."""
+"""Restart policy after a daemon exits."""
 
 
 type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence", "expose-rows"]
@@ -378,7 +376,7 @@ type SshIdentity = SshAgent | SshCertificate
 
 
 type Start = Literal["boot", "login", "manual"]
-"""When a daemon or container starts."""
+"""When a daemon starts."""
 
 
 type StorageDisposition = Literal["retain", "delete"]
@@ -663,7 +661,7 @@ def ssh(*, host: str, port: int | None = None, user: str | None = None) -> Ssh:
 
 
 class Container(Declaration):
-    """Standalone Docker container with its own lifetime and restart policy."""
+    """Standalone Docker container with its own lifetime. Docker restarts it after every exit and at boot."""
 
     __slots__ = ()
 
@@ -678,13 +676,13 @@ def container(
     command: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
     existing: str | None = None,
-    keep: Supervision | None = None,
+    keep: Lifecycle | None = None,
     lifetime: Lifetime | None = None,
     logs: Logs | None = None,
     port: int | None = None,
     protect: bool | None = None,
 ) -> Container:
-    """Standalone Docker container with its own lifetime and restart policy.
+    """Standalone Docker container with its own lifetime. Docker restarts it after every exit and at boot.
 
     Args:
         name: Unique container name within its environment. The document writes it as `container:<name>`.
@@ -694,10 +692,10 @@ def container(
         command: Command arguments replacing the image's default command. The image entry point still runs.
         env: Environment variables passed to the container.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        keep: Startup, restart, readiness, and shutdown settings.
+        keep: Readiness and shutdown settings.
         lifetime: Container removal policy. Defaults to `stable`.
         logs: Rotation policy for Docker's `json-file` logging driver.
-        port: Listening port used by routes and readiness probes that omit a port.
+        port: Listening port used by routes and readiness.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return build(
@@ -890,7 +888,7 @@ class Environment(Declaration):
 def environment(
     name: str,
     /,
-    *declarations: ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry | Volume,
+    *declarations: ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry,
     apps: ListOf[App] | None = None,
     hosted: ListOf[HostedService] | None = None,
     label: str | None = None,
@@ -943,7 +941,6 @@ def environment(
             RetireMachine: "retireMachines",
             Route: "routes",
             DiskSnapshot: "snapshots",
-            Volume: "volumes",
         },
     )
 
@@ -994,7 +991,6 @@ def instance(
     major: int | None = None,
     protect: bool | None = None,
     serves: ListOf[App | Queue] | None = None,
-    volume: Volume | None = None,
 ) -> Instance:
     """Named service instance. Assign resources to it with `serves` and select its machine with a placement rule.
 
@@ -1008,7 +1004,6 @@ def instance(
         major: Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         serves: Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. A PostgreSQL instance takes a named queue whose receiving app has no database.
-        volume: Volume holding the data of a self-hosted instance. Selecting a volume is unavailable.
     """
     return build(
         Instance,
@@ -1022,7 +1017,6 @@ def instance(
             "major": major,
             "protect": protect,
             "serves": serves,
-            "volume": volume,
         },
     )
 
@@ -1050,7 +1044,7 @@ class Local(Declaration):
 
 
 def local(
-    *declarations: Container | Daemon | Instance | Volume,
+    *declarations: Container | Daemon | Instance,
     docker: Docker | None = None,
     postgres: Mapping[str, SettingValue] | None = None,
     self_hosted: ListOf[SelfHostedService] | None = None,
@@ -1066,7 +1060,7 @@ def local(
         Local,
         {"docker": docker, "postgres": postgres, "selfHosted": self_hosted},
         declarations,
-        many={Container: "containers", Daemon: "daemons", Instance: "instances", Volume: "volumes"},
+        many={Container: "containers", Daemon: "daemons", Instance: "instances"},
     )
 
 
@@ -1455,19 +1449,18 @@ def receive(queue: Queue, /, *, database: str | Postgres | None = None) -> Recei
 
 
 class Identity(Declaration):
-    """Request sign-in for an app or native client. Identity provider deployment is unavailable."""
+    """Request sign-in for an app. Identity provider deployment is unavailable."""
 
     __slots__ = ()
 
 
-def identity(*, callback: str | None = None, native: ListOf[str] | None = None) -> Identity:
-    """Request sign-in for an app or native client. Identity provider deployment is unavailable.
+def identity(*, callback: str | None = None) -> Identity:
+    """Request sign-in for an app. Identity provider deployment is unavailable.
 
     Args:
         callback: Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE.
-        native: Redirect URIs for an optional separate native client.
     """
-    return build(Identity, {"callback": callback, "native": native}, tag="identity")
+    return build(Identity, {"callback": callback}, tag="identity")
 
 
 class ReservedAddress(Declaration):
@@ -1824,45 +1817,6 @@ def telemetry(
             "request": request,
             "response": response,
             "traces": traces,
-        },
-    )
-
-
-class Volume(Declaration):
-    """Docker volume for the data of a service instance. It outlives the containers using it. Declared volumes are unavailable."""
-
-    __slots__ = ()
-
-
-def volume(
-    name: str,
-    /,
-    *,
-    adopt: str | None = None,
-    aliases: ListOf[Address] | None = None,
-    existing: str | None = None,
-    on: Machine | None = None,
-    protect: bool | None = None,
-) -> Volume:
-    """Docker volume for the data of a service instance. It outlives the containers using it. Declared volumes are unavailable.
-
-    Args:
-        name: Unique volume name within its environment. The document writes it as `volume:<name>`.
-        adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
-        aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-        existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        on: Machine holding the volume. Omit to use the machine of the service instance that keeps its data there.
-        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
-    """
-    return build(
-        Volume,
-        {
-            "id": f"volume:{name}",
-            "adopt": adopt,
-            "aliases": aliases,
-            "existing": existing,
-            "on": on,
-            "protect": protect,
         },
     )
 

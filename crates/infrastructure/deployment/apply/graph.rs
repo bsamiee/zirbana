@@ -8,7 +8,7 @@ use bollard::models::HostConfig;
 use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::app::App;
-use zirbana::app::process::{Start, Trigger};
+use zirbana::app::process::Trigger;
 use zirbana::container::Lifetime;
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
@@ -194,11 +194,11 @@ impl<'plan> Planning<'plan> {
 
     fn is_up(&self, address: &Address) -> bool {
         let (placed, container) = (self.placed(address), self.placement.resources.containers.iter().find(|held| Address::from(&held.id) == *address));
-        let (is_expiring, starts) = container.map_or((false, true), |held| (matches!(held.lifetime, Lifetime::Expiring { .. }), held.keep.start == Start::Boot));
+        let is_expiring = container.is_some_and(|held| matches!(held.lifetime, Lifetime::Expiring { .. }));
         let recorded = self.state.record(address).and_then(|record| record.outputs()?.values.get(CONTAINERS)?.as_object());
         let is_present = |on: &Name, unit: &str, id: Option<&str>| {
             let held = self.inventory.machines.get(on).and_then(|machine| machine.host.as_ref()?.containers()?.get(unit));
-            self.is_silent(on) || held.is_some_and(|held| (held.running || !starts) && id.is_none_or(|id| held.id == id))
+            self.is_silent(on) || held.is_some_and(|held| held.running && id.is_none_or(|id| held.id == id))
         };
         let is_same = |(unit, id): (&String, &Value)| placed.iter().any(|(on, held)| held == unit && is_present(on, unit, id.as_str()));
         is_expiring || !placed.is_empty() && placed.iter().all(|(on, unit)| is_present(on, unit, None)) && recorded.into_iter().flatten().all(is_same)

@@ -25,7 +25,7 @@ async fn deploy(image: PinnedImage) -> Result<Option<SocketAddr>, NEVec<DockerEr
     let project = Project::new(Namespace::new("example"), "shop");
 
     let service = ContainerSpec::service(&project, "web", image, &[(PORT, None)], ContainerCreateBody::default());
-    let probe = Probe { check: Some(Check::Http { port: PORT, path: "/health".to_owned() }), within: Duration::from_secs(30) };
+    let probe = Probe { check: Some(Check::Http { port: PORT, path: "/health".to_owned() }), within: Duration::from_secs(30), .. };
     let web = ContainerSpec { probe, drain: Duration::from_secs(20), ..service };
 
     let observed = docker.observe_project(&project, BOUND).await?;
@@ -97,15 +97,17 @@ Settle before you plan the next version. A plan that finds both goes by `Observa
 
 ## [03]-[READINESS]
 
-| [INDEX] | [PROBE]         | [READY_WHEN]                                  | [AFTERWARDS]                     |
-| :-----: | :-------------- | :-------------------------------------------- | :------------------------------- |
-|  [01]   | None            | Running, and healthy if the image has a check | Engine repeats the image's check |
-|  [02]   | `Command`       | Command exits with status 0                   | Engine repeats the command       |
-|  [03]   | `Http` or `Tcp` | Status below 400, or an accepted connection   | Next plan asks, unless recorded  |
+| [INDEX] | [PROBE]         | [READY_WHEN]                                    | [AFTERWARDS]                    |
+| :-----: | :-------------- | :---------------------------------------------- | :------------------------------ |
+|  [01]   | `Command`       | Command exits with status 0                     | Engine repeats the command      |
+|  [02]   | `Http` or `Tcp` | Status below 400, or an accepted connection     | Next plan asks, unless recorded |
+|  [03]   | None            | Check of the image or request passes            | Engine repeats that check       |
+|  [04]   | `port` alone    | Port accepts, if neither image nor request asks | Next plan asks, unless recorded |
+|  [05]   | Neither         | Running, also when its program ends right after | Nothing asks                    |
 
-HTTP and TCP probes dial the container's network address, so its program has to listen on more than `127.0.0.1`. `Probe::within` bounds the wait, one minute by default.
+`ContainerSpec::service` states its first port. HTTP and TCP probes dial the container's network address, so its program has to listen on more than `127.0.0.1`. `Probe::within` bounds the wait, one minute by default.
 
-Each plan asks these probes again for a running container. State the IDs of containers you saw ready in `Observation::ready` to spare that. Plans then ask only after a restart within the last `Probe::within`, and do not notice a container that stopped answering. A command runs again while Docker does not call its container healthy. A running container that fails its probe is reported and left as it is.
+Each plan asks these probes, and a `port` alone, again for a running container. State the IDs of containers you saw ready in `Observation::ready` to spare that. Plans then ask only after a restart within the last `Probe::within`, and do not notice a container that stopped answering. A command runs again while Docker does not call its container healthy. A running container that fails its probe is reported and left as it is.
 
 ## [04]-[REMOVAL]
 

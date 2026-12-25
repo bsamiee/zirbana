@@ -20,7 +20,7 @@ use crate::accounts::credentials::is_app_variable;
 use crate::application::container::listening;
 use crate::development::{Lifetime, LocalEnvironment, Session};
 use crate::host::{Host, Run};
-use crate::observation::{EXPORT_PREFIX, instrumentation};
+use crate::observation::{EXPORT_PREFIX, identity, instrumentation, settings};
 use crate::plan::local_resources;
 use crate::requests::access::Exec;
 use crate::requests::{self, Streams, defined};
@@ -87,8 +87,7 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
         Ok(shares) => shares,
         Err(error) => return session.finish(Err(error)).await,
     };
-    let service = app.id.name().as_ref();
-    let identity = ServiceIdentity { instance: Some(format!("{service}.{}", process::id())), ..ServiceIdentity::new(document.backend.as_ref(), LOCAL, service) };
+    let identity = ServiceIdentity { instance: Some(format!("{}.{}", app.id.name(), process::id())), ..identity(document, None, app) };
     let folder = app.source.folder().map_or_else(|| host.root.clone(), |folder| host.root.join(&*folder).components().collect());
     let mut spawned = Command::new(program);
     let exports = |name: &OsStr| name.as_encoded_bytes().starts_with(EXPORT_PREFIX.as_bytes());
@@ -100,7 +99,7 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
         .current_dir(&folder)
         .env("PWD", &folder)
         .env("PATH", &host.path)
-        .envs(instrumentation(&identity, None, document.telemetry.as_ref(), &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
+        .envs(instrumentation(&identity, None, crate::observation::settings(document, None), &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
         .envs(app.processes().filter_map(|(_, process)| app.serving_port(process)).exactly_one().map(listening))
         .envs(settings.iter().map(|(name, value)| (name.as_ref(), value)))
         .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())));
