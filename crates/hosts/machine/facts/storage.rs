@@ -68,7 +68,8 @@ impl Filesystem {
             let (index, sizes) = str::from_utf8(line).ok()?.split_once(' ')?;
             disks.get(index.parse::<usize>().ok()?)?.sized(sizes)
         });
-        Ok(held.filter(|held| held.capacity_bytes > 0).sorted_by(|left, right| left.mount.cmp(&right.mount)).collect())
+        let held = held.filter(|held| held.capacity_bytes > 0).sorted_by(|left, right| left.mount.cmp(&right.mount)).collect::<Vec<_>>();
+        (!held.is_empty()).then_some(held).ok_or_else(|| machine.malformed("filesystem sizes", None))
     }
 
     #[must_use]
