@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-from subprocess import CompletedProcess, DEVNULL, PIPE, Popen
+from subprocess import CompletedProcess, DEVNULL, PIPE, Popen, TimeoutExpired
 import sys
 from typing import IO, TypedDict, Unpack
 lazy from asyncio.subprocess import create_subprocess_exec, Process
@@ -20,14 +20,25 @@ class _Streams(TypedDict, total=False):
 
 
 def _executable() -> Path:
-    """Find the binary the wheel installed, through its record or in the `bin` folder of a `--target` install. From a source checkout, `PATH` holds it."""
+    """Find the binary the wheel installed, through its record or in the `bin` folder of a `--target` install."""
     name = __name__.partition(".")[0]
     try:
         installed = distribution(name)
-    except PackageNotFoundError:
-        return Path(name)
-    recorded = (Path(str(file.locate())) for file in installed.files or () if file.name == name)
-    return next(filter(Path.is_file, recorded), Path(str(installed.locate_file("bin")), name))
+        recorded = (Path(str(file.locate())) for file in installed.files or () if file.name == name)
+        return next(filter(Path.is_file, (*recorded, Path(str(installed.locate_file("bin")), name))))
+    except PackageNotFoundError, StopIteration:
+        raise FileNotFoundError(f"No engine is installed with the package `{name}`. Install its wheel, or name an engine with `Engine(executable=...)`") from None
+
+
+def _drained(child: Popen[bytes]) -> tuple[bytes, bytes]:
+    """Read both streams until the engine stops, whatever a process it started still holds open."""
+    while True:
+        stopped = child.poll() is not None
+        try:
+            return child.communicate(timeout=1)
+        except TimeoutExpired as pending:
+            if stopped:
+                return bytes(pending.output or b""), bytes(pending.stderr or b"")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -56,9 +67,11 @@ class Engine:
         with self.start(*arguments, stdin=DEVNULL, stdout=PIPE, stderr=PIPE) as child:
             try:
                 output, errors = child.communicate(timeout=timeout)
-            except BaseException:
+            except BaseException as cause:
                 child.terminate()
-                child.communicate()
+                ended = _drained(child)
+                if isinstance(cause, TimeoutExpired):
+                    cause.output, cause.stderr = ended
                 raise
             return CompletedProcess(child.args, child.returncode, output, errors)
 

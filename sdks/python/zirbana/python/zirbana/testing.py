@@ -1,12 +1,11 @@
 """Use isolated databases described by a request or by generated application resources."""
 
-from collections import defaultdict
 from collections.abc import Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
 import json
 from pathlib import Path
 from subprocess import CalledProcessError, PIPE, Popen
-from typing import Any, Final, Literal, overload, Protocol
+from typing import Any, Final, Literal, overload, override, Protocol
 from zirbana import Postgres
 from zirbana.database import fixtures, RelationalDatabase
 from zirbana.engine import Engine
@@ -26,16 +25,30 @@ class FixtureError(RuntimeError):
     """The engine refused a fixture request."""
 
     def __init__(self, code: int, message: str, data: object = None) -> None:
-        """Keep the engine's error code and its details, such as the path of an invalid field."""
+        """Keep the engine's error code and optional details for callers."""
         super().__init__(code, message, data)
         self.code = code
         self.message = message
         self.data = data
 
+    @override
+    def __str__(self) -> str:
+        """Engine's message with its details, such as the path of an invalid field."""
+        return self.message if self.data is None else f"{self.message}: {self.data}"
+
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
-_idle: Final = defaultdict[object, list[Popen[bytes]]](list)
+_idle: Final[dict[tuple[object, ...], list[Popen[bytes]]]] = {}
+
+
+def _resumed(idle: list[Popen[bytes]]) -> Popen[bytes] | None:
+    """Take an idle engine that still runs."""
+    with suppress(IndexError):
+        while (child := idle.pop()).poll() is not None:
+            child.communicate()
+        return child
+    return None
 
 
 def _ask(child: Popen[bytes], method: str, **params: object) -> Any:
@@ -62,8 +75,8 @@ def fixture(source: Postgres | _Fixture[object], *, engine: Engine | None = None
     """Lease a fresh database and release it on scope exit. A failure ends the engine that holds the lease, which releases it and leaves the failure to the caller."""
     engine = engine or Engine()
     request, read = (serialize(source)[0], fixtures.database.read) if isinstance(source, Postgres) else (source.request, source.read)
-    idle = _idle[engine.executable, Path(engine.directory or ".").absolute(), frozendict(engine.environment)]
-    child = idle.pop() if idle else engine.start("internal", "hold", stdin=PIPE, stdout=PIPE)
+    idle = _idle.setdefault((engine.executable, Path(engine.directory or ".").absolute(), frozendict(engine.environment)), [])
+    child = _resumed(idle) or engine.start("internal", "hold", stdin=PIPE, stdout=PIPE)
     try:
         lease = _ask(child, "fixture", request=request, instance=instance)
         yield read(lease["values"])

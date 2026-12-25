@@ -10,7 +10,7 @@ from pathlib import Path
 from selectors import DefaultSelector, SelectorKey
 import sys
 from textwrap import dedent
-from typing import Literal, override
+from typing import ClassVar, Literal, override
 import pytest
 from zirbana.engine import Engine
 from zirbana.jobs import Job, work
@@ -24,7 +24,7 @@ class Receiver:
 
     store: str = "postgres"
     name: str = "receipts"
-    role: Literal["receiver"] = "receiver"
+    role: ClassVar[Literal["receiver"]] = "receiver"
     url: str = "postgresql://worker@db.example:5432/studio"
     pool_url: str = "postgresql://worker@pool.example:6432/studio"
 
