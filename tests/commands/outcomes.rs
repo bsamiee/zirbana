@@ -6,8 +6,10 @@ use std::process::Stdio;
 
 use rstest::rstest;
 use rustix::io::Errno;
+use secrecy::ExposeSecret;
+use zirbana_state::StateKey;
 
-use super::{Answer, Project, parsed};
+use super::{Answer, Project, answering, parsed};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -43,6 +45,21 @@ fn a_failure_states_its_class_and_reads_alike_as_text_and_as_json(#[case] defini
 }
 
 #[rstest]
+fn what_a_supplier_answers_decides_the_status_whichever_request_met_it(
+    #[values(&["state", "inspect", "production"], &["backup", "list", "production"])] arguments: &[&str],
+    #[values(("401 Unauthorized", 77), ("403 Forbidden", 77), ("429 Too Many Requests", 75), ("500 Internal Server Error", 69))] (answer, status): (&'static str, i32),
+) -> io::Result<()> {
+    let peer = answering(answer)?;
+    let store = |bucket: &str| format!(r#"{{ "s3Compatible": {{ bucket: "{bucket}", endpoint: "http://{peer}", region: "here" }} }}"#);
+    let state = if arguments.first() == Some(&"state") { format!("state: {},", store("state")) } else { String::new() };
+    let project = Project::declaring(&format!(r#"{state} environments: [{{ id: "environment:production", backup: {{ store: {} }} }}]"#, store("archives")))?;
+    let asked = project.engine(arguments).envs([("S3_ACCESS_KEY_ID", "trial"), ("S3_SECRET_ACCESS_KEY", "trial"), ("ZIRBANA_ROOT_KEY", StateKey::generate().expose_secret())]).output();
+    let ended = Answer::from(asked?);
+    assert_eq!(ended.status, Some(status), "{arguments:?} met {answer}: {}", ended.stderr);
+    Ok(())
+}
+
+#[rstest]
 #[case::undeclared(&["plan"])]
 #[case::named(&["plan", "production"])]
 #[case::claims(&["state", "unlock", "production"])]
@@ -72,11 +89,11 @@ fn a_plan_leaves_the_project_and_the_home_as_they_were() -> io::Result<()> {
 }
 
 #[test]
-fn a_report_that_nobody_reads_keeps_the_status_of_its_failure() -> io::Result<()> {
+fn logs_and_a_report_that_nobody_reads_keep_the_status_of_the_failure() -> io::Result<()> {
     let (reader, writer) = io::pipe()?;
     drop(reader);
-    let status = Project::new(&[])?.engine(&["config"]).stderr(writer).status()?;
-    assert_eq!(status.code(), Some(65));
+    let status = Project::new(&[])?.engine(&PROBE).arg("-vvvv").stderr(writer).stdout(Stdio::null()).status()?;
+    assert_eq!(status.code(), Some(69));
     Ok(())
 }
 
@@ -95,14 +112,17 @@ fn a_reader_that_left_ends_a_command_as_a_success_and_a_full_disk_does_not() -> 
 
 #[cfg(target_os = "linux")]
 #[rstest]
-fn local_work_stays_on_this_computer(#[values("tcp://engine.example:2375", "ssh://engine.example")] elsewhere: &str
-) -> io::Result<()> {
+fn local_work_asks_this_computer_and_never_the_engine_docker_host_names(#[values("tcp", "ssh")] scheme: &str) -> io::Result<()> {
     let project = Project::declaring(r#"local: { containers: [{ id: "container:web", image: "busybox:1.37.0" }] }"#)?;
-    let docker = UnixListener::bind(project.docker())?;
-    let mut engine = project.engine(&["plan"]).env("DOCKER_HOST", elsewhere).env("XDG_RUNTIME_DIR", project.home.path()).spawn()?;
-    drop(docker.accept()?);
-    engine.kill()?;
-    engine.wait().map(drop)
+    let (here, elsewhere) = (UnixListener::bind(project.docker())?, TcpListener::bind(("127.0.0.1", 0))?);
+    elsewhere.set_nonblocking(true)?;
+    let named = format!("{scheme}://{}", elsewhere.local_addr()?);
+    let engine = project.engine(&["--timeout", "2s", "plan"]).env("DOCKER_HOST", named).env("XDG_RUNTIME_DIR", project.home.path()).stderr(Stdio::piped()).spawn()?;
+    let _asking = here.accept()?;
+    let ended = Answer::from(engine.wait_with_output()?);
+    let asked = elsewhere.accept().map(drop).map_err(|error| error.kind());
+    assert_eq!((ended.status, asked), (Some(75), Err(io::ErrorKind::WouldBlock)), "{}", ended.stderr);
+    Ok(())
 }
 
 #[test]

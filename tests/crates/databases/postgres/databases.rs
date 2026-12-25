@@ -46,7 +46,7 @@ fn structured() -> DatabaseChange {
         allowed_hazards: BTreeSet::new(),
         digest: DIGEST.to_owned(),
         lock_timeout: Duration::from_secs(3),
-        desired: None,
+        compared: None,
     }
 }
 
