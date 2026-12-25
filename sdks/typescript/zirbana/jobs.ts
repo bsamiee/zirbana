@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { EventEmitter, addAbortListener, once } from 'node:events';
+import { addAbortListener, once } from 'node:events';
 import { format, inspect } from 'node:util';
 import type { Duration } from '#definition';
 import { Engine } from '#engine';
@@ -176,7 +176,7 @@ const exact = (_key: string, value: unknown): unknown => {
 };
 
 const recordable = (value: unknown): unknown =>
-    JSON.parse(JSON.stringify(value, exact) ?? 'null', (_key, held: unknown, { source = '' }) => (typeof held === 'number' ? JSON.rawJSON(source) : held));
+    (JSON.parse(JSON.stringify([value], exact), (_key, held: unknown, { source = '' }) => (typeof held === 'number' ? JSON.rawJSON(source) : held)) as [unknown])[0];
 
 const explained = (error: unknown): string => {
     const causes = new Set([error]);
@@ -189,11 +189,11 @@ const explained = (error: unknown): string => {
 
 // --- [TELEMETRY]
 
-const telemetry = import('@opentelemetry/api').catch(() => undefined);
+const telemetry = () => import('@opentelemetry/api').catch(() => null);
 
 const traced = async (handler: Handler): Promise<Handler> => {
-    const found = await telemetry;
-    if (found === undefined) return handler;
+    const found = await telemetry();
+    if (found === null) return handler;
     const { context, propagation, ROOT_CONTEXT } = found;
     return (job, signal) => {
         const carried = Object.fromEntries(Object.entries(job.headers).map(([name, value]) => [name.toLowerCase(), value]));
@@ -212,7 +212,7 @@ const selected = async (transaction: Transaction, text: string, parameters: (str
 export const send = async (transaction: Transaction, queue: QueueProducer | Stream, payload: Payload, { key, delay, headers }: SendOptions = {}): Promise<SendReceipt> => {
     const message = JSON.stringify(payload, exact);
     const trace = {};
-    const found = await telemetry;
+    const found = await telemetry();
     found?.propagation.inject(found.context.active(), trace);
     const id = await selected(transaction, 'SELECT jobs.send($1, $2::text::json, $3, $4::interval, $5::text::jsonb)::text', [
         queue.name, message, key ?? null, delay ?? null, JSON.stringify({ ...trace, ...headers }),
@@ -242,7 +242,7 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
     const controller = new AbortController();
     const { signal: over } = controller;
     const { promise: suspended, resolve: suspend } = Promise.withResolvers<void>();
-    const replies = new EventEmitter<{ recorded: [Answer] }>();
+    const replies = new EventTarget();
     let turn: Promise<unknown> = Promise.resolve();
 
     const perform = (kind: 'step' | 'sleep' | 'wait', request: { name: string; timeout?: Duration } | { duration: Duration }, effect: () => unknown): Promise<unknown> => {
@@ -250,8 +250,8 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
         if (outer !== undefined) return Promise.reject(new TypeError(`The effect of step ${outer} asks for ${kind} ${'name' in request ? request.name : request.duration}. Ask for it after the step`));
         const ask = async (result?: { readonly result: unknown }): Promise<Answer> => {
             write({ [kind]: { delivery, ...request, ...result } });
-            const [answer] = await once(replies, 'recorded', { signal: over }) as [Answer];
-            return answer;
+            const [{ detail }] = await once(replies, 'recorded', { signal: over }) as [CustomEvent<Answer>];
+            return detail;
         };
         const taken = turn.then(async () => {
             over.throwIfAborted();
@@ -297,7 +297,7 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
     };
     return {
         settled: Promise.race([suspended, settle()]),
-        answer: (answer: Answer): void => { replies.emit('recorded', answer); },
+        answer: (detail: Answer): void => { replies.dispatchEvent(new CustomEvent('recorded', { detail })); },
         cancel: (reason: string): void => { controller.abort(reason); },
         refuse: (code: string): void => {
             console.error(`${subject} was refused: ${code}`);
