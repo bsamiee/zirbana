@@ -145,12 +145,12 @@ impl Kind<Account> for Subnet {
         let mut associations = native.ipv6_cidr_block_association_set().iter().filter_map(|held| held.ipv6_cidr_block_state()?.state());
         let is_ready = native.state() == Some(&SubnetState::Available) && !associations.any(|code| *code == SubnetCidrBlockStateCode::Associating);
         let failure = native.state().filter(|state| matches!(state, SubnetState::Failed | SubnetState::FailedInsufficientCapacity)).map(|state| state.as_str().to_owned());
-        let is_assigning = native.cidr_block().is_none() || native.assign_ipv6_address_on_creation() == Some(true);
         let zones = [native.availability_zone_id(), native.availability_zone()];
         let zone = account.zone(zones);
         let subnet = Self {
             network: native.vpc_id().ok_or_else(|| missing(native.subnet_id().unwrap_or("a subnet")))?.to_owned(),
-            prefixes: held_ranges(&native).filter(|range| is_assigning || range.addr().is_ipv4()).collect(),
+            prefixes: held_ranges(&native).collect(),
+            assigns_ipv6: native.cidr_block().is_none() || native.assign_ipv6_address_on_creation() == Some(true),
             location: zones.into_iter().flatten().find(|name| zone.as_deref() != Some(*name)).map(str::to_owned),
             default: false,
         };
@@ -172,31 +172,32 @@ impl Kind<Account> for Subnet {
 
     async fn apply(account: &Account, found: &Observation<Self>, wanted: &Segment<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (id, client) = (&found.identity.id, account.writer(&found.location));
-        let beside = types::Subnet::list(&Client::new(&account.at(&found.location)), Some(vec![filter("vpc-id", wanted.network)])).try_collect::<Vec<_>>().await?;
-        let is_ranged = beside.iter().filter(|subnet| subnet.subnet_id() == Some(id.as_str())).flat_map(held_ranges).any(|range| range.addr().is_ipv6());
-        if is_ranged {
+        if found.observed.prefixes.iter().any(|range| range.addr().is_ipv6()) {
             let assigned = AttributeBooleanValue::builder().value(true).build();
             let assignment = client.modify_subnet_attribute().subnet_id(id).assign_ipv6_address_on_creation(assigned);
             return assignment.send().await.map(|_| None).map_err(write_error("assign IPv6 addresses in the subnet"));
         }
+        let beside = types::Subnet::list(&Client::new(&account.at(&found.location)), Some(vec![filter("vpc-id", wanted.network)])).try_collect::<Vec<_>>().await?;
         let network = Supplier::<Network>::find(account, Lookup::Id(wanted.network)).await?.ok_or_else(|| missing(wanted.network))?;
-        let range = free_range(&network.observed, wanted.prefix, &beside.iter().flat_map(held_ranges).collect());
-        let range = range.ok_or_else(|| PROVIDER.refuse(id, Refusal::State("its network has no free IPv6 range for a subnet")))?;
-        match client.associate_subnet_cidr_block().subnet_id(id).ipv6_cidr_block(range.to_string()).send().await {
-            Err(refused) if refused.code() == Some("InvalidSubnet.Conflict") => Ok(None),
-            answer => answer.map(|_| None).map_err(write_error("add an IPv6 range to the subnet")),
+        for range in free_ranges(&network.observed, wanted.prefix, &beside.iter().flat_map(held_ranges).collect()) {
+            match client.associate_subnet_cidr_block().subnet_id(id).ipv6_cidr_block(range.to_string()).send().await {
+                Err(refused) if refused.code() == Some("InvalidSubnet.Conflict") => (),
+                answer => return answer.map(|_| None).map_err(write_error("add an IPv6 range to the subnet")),
+            }
         }
+        Err(PROVIDER.refuse(id, Refusal::State("its network has no free IPv6 range for a subnet")))
     }
 }
 
-fn free_range(network: &Network, beside: IpNet, taken: &BTreeSet<IpNet>) -> Option<IpNet> {
-    let assigned = network.prefixes.iter().find_map(|range| if let IpNet::V6(range) = range { range.subnets(64).ok() } else { None })?.map(IpNet::V6).collect_vec();
+fn free_ranges(network: &Network, beside: IpNet, taken: &BTreeSet<IpNet>) -> Vec<IpNet> {
+    let assigned = network.prefixes.iter().find_map(|range| if let IpNet::V6(range) = range { range.subnets(64).ok() } else { None });
+    let assigned = assigned.into_iter().flatten().map(IpNet::V6).collect_vec();
     let place = match beside {
         IpNet::V4(range) => u32::from(range.network()).checked_shr((range.max_prefix_len() - range.prefix_len()).into()).map_or(0, |place| place.to_be_bytes()[3]),
         IpNet::V6(_) => 0,
     };
     let is_free = |range: &&IpNet| !taken.iter().any(|held| overlap(held, range));
-    assigned.iter().cycle().skip(place.into()).take(assigned.len()).find(is_free).copied()
+    assigned.iter().cycle().skip(place.into()).take(assigned.len()).filter(is_free).copied().collect()
 }
 
 // --- [PEERINGS]

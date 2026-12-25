@@ -131,7 +131,7 @@ impl Supplier<Subnet> for Team {
 
 async fn subnets(team: &Team, network: &str) -> Result<Vec<Observation<Subnet>>, ProviderError> {
     let subnet = |Vpc { id, name, region, ip_range, default }: Vpc| {
-        let subnet = Subnet { network: network.to_owned(), prefixes: [ip_range].into(), location: Some(region.clone()), default };
+        let subnet = Subnet { network: network.to_owned(), prefixes: [ip_range].into(), assigns_ipv6: false, location: Some(region.clone()), default };
         observed(&id, name, Some(region), true, subnet)
     };
     present(team.client.list(["vpcs", network, "subnets"], []).await).map(|held| held.into_iter().flatten().map(subnet).collect())
