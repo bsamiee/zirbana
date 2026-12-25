@@ -19,6 +19,7 @@ use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace,
 use zirbana_docker_tests::{Object, own};
 use zirbana_faults::{Fault, Line, sweep, wire};
 
+mod comparison;
 mod conflicts;
 mod expiry;
 mod files;
