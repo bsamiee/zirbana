@@ -5,6 +5,7 @@ use std::process::{Child, Stdio};
 
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
+use zirbana::reference::LOCAL;
 
 use super::{Answer, Lifeline, Project, released};
 
@@ -69,6 +70,7 @@ fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Si
 }
 
 #[rstest]
+#[case::checkout("", &["apply"], LOCAL)]
 #[case::environment(r#"environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "127.0.0.1", port: 1 } } }] }]"#, &["state", "adopt", "production", "machine:web"], "production")]
 fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str, #[case] claiming: &[&str], #[case] environment: &str) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(definition)?;
