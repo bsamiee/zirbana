@@ -95,7 +95,7 @@ async fn listed(repository: &Path, tree: &str) -> io::Result<Vec<String>> {
 
 fn scope(paths: &[&str]) -> Vec<PathBuf> { if paths.is_empty() { vec![PathBuf::new()] } else { paths.iter().map(PathBuf::from).collect() } }
 
-async fn taken(cache: &Path, folder: &Path, paths: &[&str]) -> Result<Snapshot, SourceError> { WorkingTree::read(cache, folder).await?.scope(scope(paths).into_iter().collect()).await }
+async fn taken(folder: &Path, paths: &[&str]) -> Result<Snapshot, SourceError> { WorkingTree::read(folder).await?.scope(scope(paths).into_iter().collect()).await }
 
 async fn index(folder: &Path) -> io::Result<Vec<u8>> { fs_err::tokio::read(folder.join(".git/index")).await }
 
@@ -133,6 +133,21 @@ async fn clean_filter(folder: &Path) -> io::Result<()> {
     git(folder, &["config", "filter.upper.clean", "tr a-z A-Z"]).await?;
     wrote(folder, ".gitattributes", b"*.up filter=upper\n").await?;
     wrote(folder, "apps/web/shout.up", b"quiet words\n").await
+}
+
+async fn intent_to_add(folder: &Path) -> io::Result<()> {
+    wrote(folder, "apps/web/planned.js", b"planned\n").await?;
+    git(folder, &["add", "--intent-to-add", "apps/web/planned.js"]).await.map(drop)
+}
+
+async fn sparse_index(folder: &Path) -> io::Result<()> {
+    git(folder, &["sparse-checkout", "set", "--sparse-index", "apps/web"]).await?;
+    wrote(folder, "apps/web/index.js", b"console.log('changed on disk')\n").await
+}
+
+async fn file_replaced_by_a_folder(folder: &Path) -> io::Result<()> {
+    fs_err::tokio::remove_file(folder.join("apps/web/index.js")).await?;
+    wrote(folder, "apps/web/index.js/main.js", b"console.log('inside')\n").await
 }
 
 async fn links(folder: &Path) -> io::Result<()> {
@@ -257,13 +272,16 @@ async fn large_file_inside(folder: &Path) -> io::Result<()> {
 #[case::large_file_outside(large_file_outside, &["apps"])]
 #[case::two_paths(staged_and_on_disk, &["apps/web", "libs"])]
 #[case::outside_a_submodule_with_no_checkout(submodule_absent, &["libs"])]
+#[case::intent_to_add(intent_to_add, &["apps"])]
+#[case::sparse_index(sparse_index, &["apps/web"])]
+#[case::file_replaced_by_a_folder(file_replaced_by_a_folder, &["apps"])]
 #[case::nothing_changed(async |_: &Path| Ok(()), &[])]
 #[tokio::test]
 async fn a_snapshot_is_the_tree_git_writes_from_a_copy_of_the_index(#[case] changed: impl AsyncFn(&Path) -> io::Result<()>, #[case] paths: &[&str]) -> Result<(), Box<dyn Error>> {
-    let (home, folder) = repository().await?;
+    let (_home, folder) = repository().await?;
     changed(&folder).await?;
     let (before, want) = (index(&folder).await?, oracle(&folder, paths).await?);
-    let taken = taken(&home.path().join("snapshots"), &folder, paths).await?;
+    let taken = taken(&folder, paths).await?;
     assert_eq!(listed(taken.repository(), &taken.tree().to_string()).await?, listed(&folder, &want).await?, "{paths:?} of the tree `git add -A` writes from a copied index");
     assert_eq!(taken.tree().to_string(), want);
     assert_eq!(index(&folder).await?, before, "the user's index is untouched");
@@ -275,7 +293,7 @@ async fn a_snapshot_is_the_tree_git_writes_from_a_copy_of_the_index(#[case] chan
 #[case::on_disk(submodule_moved)]
 #[tokio::test]
 async fn a_snapshot_takes_a_moved_submodule_at_its_checked_out_commit(#[case] moved: impl AsyncFn(&Path) -> io::Result<()>) -> Result<(), Box<dyn Error>> {
-    let (home, folder) = repository().await?;
+    let (_home, folder) = repository().await?;
     moved(&folder).await?;
     let (before, expected) = (index(&folder).await?, oracle(&folder, &["apps"]).await?);
     let original = git(&folder, &["rev-parse", "HEAD:apps/sub"]).await?;
@@ -283,7 +301,7 @@ async fn a_snapshot_takes_a_moved_submodule_at_its_checked_out_commit(#[case] mo
     assert_ne!(checked_out, original, "the submodule fixture moves the gitlink");
     let content = git(&folder.join("apps/sub"), &["rev-parse", "HEAD:"]).await?;
     assert_eq!(git(&folder, &["rev-parse", &format!("{expected}:apps/sub")]).await?, content, "Git holds the files of the checked out commit");
-    assert_eq!(taken(&home.path().join("snapshots"), &folder, &["apps"]).await?.tree().to_string(), expected, "the snapshot holds the submodule's files as Git writes them");
+    assert_eq!(taken(&folder, &["apps"]).await?.tree().to_string(), expected, "the snapshot holds the submodule's files as Git writes them");
     assert_eq!(index(&folder).await?, before, "taking a moved gitlink preserves the checkout index");
     Ok(())
 }
@@ -291,15 +309,16 @@ async fn a_snapshot_takes_a_moved_submodule_at_its_checked_out_commit(#[case] mo
 #[rstest]
 #[case::large_file_untracked(large_file_inside, "apps/web/model.bin", Refusal::LfsPointer)]
 #[case::conflict(async |folder: &Path| conflicted(folder, "apps/web/index.js").await, "apps/web/index.js", Refusal::Unmerged)]
+#[case::nested_repository_without_a_commit(async |folder: &Path| git(folder, &["init", "-q", "apps/nest"]).await.map(drop), "apps/nest", Refusal::DirtySubmodule)]
 #[case::submodule_dirty(submodule_dirty, "apps/sub", Refusal::DirtySubmodule)]
 #[case::submodule_untracked(submodule_untracked, "apps/sub", Refusal::DirtySubmodule)]
 #[case::submodule_dirty_ignored_by_its_own_setting(submodule_dirty_ignored_by_its_own_setting, "apps/sub", Refusal::DirtySubmodule)]
 #[tokio::test]
 async fn a_path_no_builder_can_take_is_refused_by_name(#[case] changed: impl AsyncFn(&Path) -> io::Result<()>, #[case] named: &str, #[case] reason: Refusal) -> Result<(), Box<dyn Error>> {
-    let (home, folder) = repository().await?;
+    let (_home, folder) = repository().await?;
     changed(&folder).await?;
     let before = index(&folder).await?;
-    let taken = taken(&home.path().join("snapshots"), &folder, &["apps"]).await;
+    let taken = taken(&folder, &["apps"]).await;
     assert_matches!(
         &taken,
         Err(SourceError::Refused { paths }) if paths.iter().map(|(path, refusal)| (path.to_string(), *refusal)).eq([(named.to_owned(), reason)]),
@@ -309,11 +328,36 @@ async fn a_path_no_builder_can_take_is_refused_by_name(#[case] changed: impl Asy
     Ok(())
 }
 
+#[tokio::test]
+async fn each_path_a_build_cannot_have_is_named_in_one_answer() -> Result<(), Box<dyn Error>> {
+    let (_home, folder) = repository().await?;
+    submodule_dirty(&folder).await?;
+    let refusals = async |paths: &[&str]| match taken(&folder, paths).await {
+        Err(SourceError::Refused { paths }) => Ok(paths.into_iter().map(|(path, reason)| (path.to_string(), reason)).collect::<Vec<_>>()),
+        other => Err(format!("{other:?}")),
+    };
+    let absent = ["apps/one", "apps/two"].map(|path| (path.to_owned(), Refusal::Absent));
+    assert_eq!(refusals(&["apps/one", "apps/two", "libs"]).await?, absent);
+    assert_eq!(refusals(&["../beside"]).await?, [("../beside".to_owned(), Refusal::Outside)]);
+    assert_eq!(refusals(&["apps/sub/libs"]).await?, [("apps/sub".to_owned(), Refusal::DirtySubmodule)], "an input inside the refused path");
+    Ok(())
+}
+
 // --- [FOLDERS] -------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_folder_outside_git_is_taken_under_its_ignore_files_into_a_repository_the_engine_keeps() -> Result<(), Box<dyn Error>> {
-    let (engine, home) = (TempDir::new()?, TempDir::new()?);
+async fn a_project_folder_named_like_a_pattern_is_taken_with_its_changes() -> Result<(), Box<dyn Error>> {
+    let (_home, folder) = repository().await?;
+    let project = folder.join("app[1]");
+    wrote(&project, "main.js", b"new\n").await?;
+    let want = git(&folder, &["rev-parse", &format!("{}:app[1]", oracle(&folder, &[]).await?)]).await?;
+    assert_eq!(WorkingTree::read(&project).await?.tree().to_string(), want);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_folder_outside_git_is_taken_under_its_ignore_files() -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new()?;
     let (folder, copy) = (home.path().join("folder"), home.path().join("copy"));
     stream::iter([&folder, &copy])
         .then(async |root| {
@@ -328,15 +372,11 @@ async fn a_folder_outside_git_is_taken_under_its_ignore_files_into_a_repository_
     git(&copy, &["init", "-q"]).await?;
     git(&copy, &["add", "-A"]).await?;
     let want = git(&copy, &["write-tree"]).await?;
-    let cache = engine.path().join("snapshots");
-    let taken = taken(&cache, &folder, &[]).await?;
-    let kept = fs_err::read_dir(&cache)?.map(|entry| Ok(entry?.path())).collect::<io::Result<Vec<_>>>()?;
-    let [repository] = <[PathBuf; 1]>::try_from(kept).map_err(|kept| io::Error::other(format!("the cache holds {kept:?}")))?;
-    let walked = git(&repository, &["config", "core.worktree"]).await?;
+    let taken = taken(&folder, &[]).await?;
     assert_eq!(
-        (taken.tree().to_string(), fs_err::tokio::try_exists(folder.join(".git")).await?, walked),
-        (want, false, fs_err::tokio::canonicalize(&folder).await?.display().to_string()),
-        "a folder that is no Git repository gives the tree `git add -A` writes, gains no `.git`, and the repository the cache keeps names the folder"
+        (taken.tree().to_string(), fs_err::tokio::try_exists(folder.join(".git")).await?),
+        (want, false),
+        "a folder that is no Git repository gives the tree `git add -A` writes and gains no `.git`"
     );
     Ok(())
 }
@@ -350,15 +390,14 @@ async fn jujutsu(folder: &Path) -> io::Result<()> {
 
 #[tokio::test]
 async fn a_jujutsu_checkout_is_the_tree_git_writes_and_refuses_a_large_file_it_holds_as_a_pointer() -> Result<(), Box<dyn Error>> {
-    let (home, folder) = repository().await?;
-    let cache = home.path().join("snapshots");
+    let (_home, folder) = repository().await?;
     jujutsu(&folder).await?;
     let want = oracle(&folder, &["apps"]).await?;
-    assert_eq!(taken(&cache, &folder, &["apps"]).await?.tree().to_string(), want);
+    assert_eq!(taken(&folder, &["apps"]).await?.tree().to_string(), want);
     large_file_inside(&folder).await?;
-    let refused = taken(&cache, &folder, &["apps"]).await;
+    let refused = taken(&folder, &["apps"]).await;
     assert_matches!(&refused, Err(SourceError::Refused { paths }) if paths.iter().map(|(path, reason)| (path.to_string(), *reason)).eq([("apps/web/model.bin".to_owned(), Refusal::LfsPointer)]));
-    assert!(taken(&cache, &folder, &["libs"]).await.is_ok(), "paths beside the pointer are taken");
+    assert!(taken(&folder, &["libs"]).await.is_ok(), "paths beside the pointer are taken");
     Ok(())
 }
 
@@ -367,12 +406,12 @@ async fn a_jujutsu_checkout_is_the_tree_git_writes_and_refuses_a_large_file_it_h
 #[case::the_whole_folder(&[], &["apps"])]
 #[tokio::test]
 async fn a_folder_below_a_repository_s_root_takes_its_paths_inside_that_repository(#[case] paths: &[&str], #[case] inside: &[&str]) -> Result<(), Box<dyn Error>> {
-    let (home, folder) = repository().await?;
+    let (_home, folder) = repository().await?;
     staged_and_on_disk(&folder).await?;
     let project = folder.join("apps");
     let refs = async || git(&folder, &["for-each-ref", "--format=%(objectname) %(refname)"]).await;
     let (want, before, held) = (oracle(&folder, inside).await?, index(&folder).await?, refs().await?);
-    let working = WorkingTree::read(&home.path().join("snapshots"), &project).await?;
+    let working = WorkingTree::read(&project).await?;
     wrote(&project, "web/index.js", b"console.log('edit after capture')\n").await?;
     wrote(&project, "web/package.json", b"{\"name\":\"edit-after-capture\"}\n").await?;
     let manifest = working.manifests().await?.get("web/package.json").map(Vec::as_slice);

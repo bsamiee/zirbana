@@ -2,14 +2,14 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use bollard::models::{ContainerInspectResponse, Volume};
+use bollard::models::Volume;
 use itertools::Itertools;
 use jiff::Timestamp;
 use rand::distr::{Alphabetic, Alphanumeric, SampleString};
 use rand::{CryptoRng, RngExt};
 use secrecy::SecretString;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_with::{DeserializeAs, DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as, skip_serializing_none};
+use serde::{Deserialize, Serialize};
+use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
@@ -18,23 +18,12 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface, requirements};
 use zirbana_placement::services::NativeNames;
 use zirbana_postgres::installation::Installation;
+use zirbana_provisioning::execution::Exposed;
 
 use crate::RecordError;
 use crate::services::postgres::role_names;
-use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub(crate) struct Identified<const KIND: Kind>;
-
-impl<const KIND: Kind> SerializeAs<Name> for Identified<KIND> {
-    fn serialize_as<S: Serializer>(source: &Name, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&format_args!("{KIND}:{source}")) }
-}
-
-impl<'de, const KIND: Kind> DeserializeAs<'de, Name> for Identified<KIND> {
-    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Name, D::Error> { Id::<KIND>::deserialize(deserializer).map(|id| id.name().clone()) }
-}
 
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -111,7 +100,7 @@ impl Record {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ownership {
-    category: ServiceKind,
+    pub(crate) category: ServiceKind,
     pub(crate) engine: ServiceEngine,
     declared: Option<Id<{ Kind::Instance }>>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
@@ -132,22 +121,7 @@ pub struct Instance {
     pub postgres: Option<Box<Installation>>,
     pub system_identifier: Option<u64>,
     pub volume_created_at: Option<Timestamp>,
-    pub unrecorded: Option<Unrecorded>,
     pub ownership: Option<Box<Ownership>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Unrecorded {
-    pub volume: Timestamp,
-    pub started: Option<Timestamp>,
-    pub names: BTreeSet<String>,
-}
-
-impl Unrecorded {
-    pub(crate) fn answers(&self, volume: &Volume, server: Option<&ContainerInspectResponse>) -> bool {
-        created(volume) == Some(self.volume) && server.is_none_or(|server| started(server) == self.started)
-    }
 }
 
 impl Instance {
@@ -227,8 +201,6 @@ pub struct CredentialRequest<'part> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn is_durable(category: ServiceKind, engine: ServiceEngine) -> bool { requirements(category, engine).is_some_and(|service| service.volume.is_some()) }
-
-pub(crate) fn started(server: &ContainerInspectResponse) -> Option<Timestamp> { server.state.as_ref()?.started_at.as_deref()?.parse().ok() }
 
 pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
 

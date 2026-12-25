@@ -2,11 +2,10 @@ use genco::lang::rust;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use heck::{AsShoutySnakeCase, AsSnakeCase};
-use strum::VariantArray;
-use zirbana::resource::connection::{Encoding, Interface};
+use zirbana::resource::connection::Encoding;
 
 use crate::location::Library;
-use crate::variables::{Record, Typed, Variables, formatted};
+use crate::variables::{LIBRARY, Record, Typed, Variables, WHOLE, formatted, passage};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -33,7 +32,7 @@ fn identifier(property: &str) -> String {
     }
 }
 
-fn typed(encoding: Encoding) -> rust::Tokens {
+fn scalar(encoding: Encoding) -> rust::Tokens {
     match encoding {
         Encoding::Text => quote!(String),
         Encoding::Secret => quote!(Secret),
@@ -71,7 +70,7 @@ fn declaration(name: &str, doc: &str, fields: impl IntoIterator<Item = Field>) -
 }
 
 fn connection(record: Record) -> rust::Tokens {
-    let fields = record.fields().map(|field| Field { property: field.property.to_string(), doc: field.doc, typed: typed(field.encoding) });
+    let fields = record.fields().map(|field| Field { property: field.property.to_string(), doc: field.doc, typed: scalar(field.encoding) });
     declaration(&record.interface.to_string(), record.interface.description(), fields)
 }
 
@@ -79,13 +78,12 @@ fn connection(record: Record) -> rust::Tokens {
 
 #[must_use]
 pub fn library() -> String {
-    let records = Interface::VARIANTS.iter().map(|&interface| connection(Record { interface, is_public: false }));
     let tokens = quote! {
         use crate::reading::{Secret, Value, Variables};
         $['\n']
-        $(for record in records join ($['\n']) => $record)
+        $(for record in Record::shared() join ($['\n']) => $(connection(record)))
     };
-    ["// Written by `cargo xtask generate` from `crates/definition/project/resource/connection.rs`.\n\n", &formatted(&tokens)].concat()
+    ["// ", LIBRARY, "\n\n", &formatted(&tokens)].concat()
 }
 
 pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
@@ -94,10 +92,10 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
         Library::Embedded => "self::reading",
         Library::Referenced => "zirbana_resources",
     };
-    let (shared, own) = variables.records.iter().copied().partition::<Vec<_>, _>(|record| library == Library::Referenced && record.is_shared());
+    let (shared, own) = variables.shared_and_own(library);
     let entries = variables.entries.iter().map(|entry| {
         let typed = match entry.typed {
-            Typed::Value(encoding) => typed(encoding),
+            Typed::Value(encoding) => scalar(encoding),
             Typed::Record(record) => quote!($(record.interface.to_string())),
         };
         (AsShoutySnakeCase(entry.key.as_ref()).to_string(), entry.variable.as_ref(), typed)
@@ -107,15 +105,17 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
 
     let heading: rust::Tokens = quote! {
         $(format!("// {}", variables.heading()))
-        #![allow(dead_code, unused_imports, reason = "an app reads the part of its resources it uses")]
+        #![cfg_attr(rustfmt, rustfmt::skip)]
+        #![allow(unused, unreachable_pub, clippy::all, clippy::pedantic, clippy::nursery, reason = "an app uses a part of this file and formats none of it")]
     };
     let tokens = quote! {
         $(for record in shared => pub use $source::$(record.interface.to_string());$['\r'])
         pub use $source::{Fault, Reason, Resource, Secret, Unset, Value, Variables};
         $['\n']
         $(for record in own => $(connection(record))$['\n'])
-        $(declaration("Resources", &format!("Every resource of app `{}`.", variables.app), fields))
+        $(declaration("Resources", &variables.description(), fields))
         $['\n']
+        $(documented(WHOLE))
         pub const $RESOURCES: Resource<Resources> = Resource::new($app, "ZIRBANA");
         $['\n']
         $(for (property, variable, typed) in entries =>
@@ -123,7 +123,7 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
         $(if library == Library::Embedded {
             $['\n']
             mod reading {
-                $(for paragraph in zirbana_resources::SOURCE.split("\n\n") join ($['\n']) => $(for line in paragraph.lines() join ($['\r']) => $line))
+                $(passage(zirbana_resources::SOURCE.lines()))
             }
         })
     };

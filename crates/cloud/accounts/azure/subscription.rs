@@ -11,8 +11,8 @@ use super::{Client, PROVIDER, Resource, Revision, identified_url, resource_url};
 use crate::errors::ProviderError;
 use crate::http::stated;
 use crate::provider::{Operation, Progress, Provider, Submission};
-use crate::resource::{Location, Observation, Owner};
-use crate::rest::{Kind, Rest};
+use crate::kind::{Kind, Natives};
+use crate::resource::{Location, Lookup, Observation, Owner};
 use crate::supplier::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -52,13 +52,13 @@ impl Subscription {
         Ok(stated.flatten().collect())
     }
 
-    pub async fn put<T: Kind<Self>>(&self, name: &str, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
+    pub async fn put<T: Kind<Self, Native = Resource<Value>>>(&self, name: &str, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
         let (url, body) = (self.url(T::ENDPOINT, name)?, if T::MARKS { self.tracked(owner, body)? } else { body });
         let operation = self.client.change(Method::Put, &url, Some(Revision::New), owner, Some(&stated(body))).await?;
         Ok(Submission::new(url.path(), operation))
     }
 
-    pub async fn patch<T: Kind<Self>>(&self, found: &Observation<T>, request: Uuid, body: Value) -> Result<Option<Operation>, ProviderError> {
+    pub async fn patch<T: Kind<Self, Native = Resource<Value>>>(&self, found: &Observation<T>, request: Uuid, body: Value) -> Result<Option<Operation>, ProviderError> {
         let url = self.url(T::ENDPOINT, &found.identity.id)?;
         self.client.change(Method::Patch, &url, found.revision.as_deref().map(Revision::Match), request, Some(&stated(body))).await
     }
@@ -76,6 +76,8 @@ impl Scope for Subscription {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 impl Resource<Value> {
@@ -105,26 +107,23 @@ pub fn failure(state: Option<&PollerStatus>) -> Option<String> {
 }
 
 #[async_trait]
-impl Rest for Subscription {
+impl Natives<Resource<Value>> for Subscription {
     type Endpoint = ResourceType;
-    type Native = Resource<Value>;
 
-    fn rows(&self, endpoint: ResourceType) -> BoxStream<'_, Result<Resource<Value>, ProviderError>> { self.resources(endpoint) }
-
-    fn id(&self, endpoint: ResourceType, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(self.named_url(endpoint, &Owner::name("resource", owner))?.path().to_owned())) }
+    fn rows(&self, endpoint: ResourceType, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Resource<Value>, ProviderError>> { self.resources(endpoint) }
 
     async fn fetch(&self, endpoint: ResourceType, id: &str) -> Result<Option<Resource<Value>>, ProviderError> {
         let url = self.url(endpoint, id)?;
         Ok(self.client.resource(&url).await?.map(|found| Resource { id: Some(url.path().to_owned()), ..found }))
     }
 
-    async fn tag(&self, endpoint: ResourceType, id: &str, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.tag(&self.url(endpoint, id)?, "Merge", &json!({ (Owner::KEY): owner }), owner).await.map(|()| None)
+    fn id(&self, endpoint: ResourceType, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(self.named_url(endpoint, &Owner::name("resource", owner))?.path().to_owned())) }
+
+    async fn tag<T: Sync>(&self, endpoint: ResourceType, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.tag(&self.url(endpoint, &found.identity.id)?, "Merge", &json!({ (Owner::KEY): owner }), owner).await.map(|()| None)
     }
 
-    async fn erase(&self, endpoint: ResourceType, id: &str, revision: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.change(Method::Delete, &self.url(endpoint, id)?, revision.map(Revision::Match), request, None::<&Value>).await
+    async fn erase<T: Sync>(&self, endpoint: ResourceType, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.change(Method::Delete, &self.url(endpoint, &found.identity.id)?, found.revision.as_deref().map(Revision::Match), request, None::<&Value>).await
     }
-
-    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }

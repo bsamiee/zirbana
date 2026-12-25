@@ -41,13 +41,13 @@ fn edits(file: &Path, text: String) -> Result<Vec<(PathBuf, String)>, ProjectErr
     let observe = || {
         let held = existing(fs_err::read(file))?.map(|held| String::from_utf8_lossy(&held).into_owned());
         let names = existing(fs_err::read_dir(folder))?.into_iter().flatten().map_ok(|entry| entry.file_name());
-        let own = names.process_results(|names| names.filter(|name| !name.as_encoded_bytes().starts_with(b".")).min())?;
+        let own = names.process_results(|names| names.filter(|name| name != "__pycache__" && !name.as_encoded_bytes().starts_with(b".")).min())?;
         Ok::<_, io::Error>((held, existing(fs_err::read(&mark))?, own))
     };
     match observe().map_err(unread(file))? {
         (Some(held), ..) if held == text => Ok(Vec::new()),
-        (_, Some(rule), _) if rule == MARK.as_bytes() => Ok(vec![(file.to_owned(), text)]),
-        (Some(held), None, _) if held.contains(SIGNATURE) => Ok(vec![(file.to_owned(), text)]),
+        (_, Some(rule), _) if rule.trim_ascii() == MARK.trim_ascii().as_bytes() => Ok(vec![(file.to_owned(), text)]),
+        (Some(held), ..) if held.lines().take(3).any(|line| line.contains(SIGNATURE)) => Ok(vec![(file.to_owned(), text)]),
         (_, None, None) => Ok(vec![(mark, MARK.to_owned()), (file.to_owned(), text)]),
         (_, rule, own) => {
             let held = rule.and(mark.file_name()).or(own.as_deref()).unwrap_or_default();
