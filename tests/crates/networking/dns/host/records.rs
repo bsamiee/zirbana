@@ -26,6 +26,10 @@ fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
     rows.iter().map(|(name, kind, values)| RecordSet::parse(&format!("{name}.{DOMAIN}"), kind, TTL, values.iter().copied())).collect()
 }
 
+fn stated(zone: &ZoneClient, owner: Uuid, previous: &[RecordSet], desired: &[RecordSet]) -> Publication {
+    Publication { previous: previous.to_vec(), ..Publication::new(zone.zone().clone(), owner, desired.to_vec()) }
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
@@ -36,7 +40,7 @@ fn route53_orders_and_publishes_once() -> Result<(), Box<dyn Error>> {
         let (held, wanted) =
             (sets(&[("www", "A", &["203.0.113.7", "203.0.113.8"]), ("old", "TXT", &["\"proof\""])])?, sets(&[("www", "A", &["203.0.113.9"]), ("shop", "CNAME", &["www.example.com."])])?);
         let publish = async |zone: &ZoneClient, [previous, desired]: [&[RecordSet]; 2], resumed| {
-            zone.publish(&Publication { previous: previous.to_vec(), ..Publication::new(zone.zone().clone(), OWNER, desired.to_vec()) }, resumed).await
+            zone.publish(&stated(zone, OWNER, previous, desired), resumed).await
         };
         let opened = async || {
             let id = zones.create(DOMAIN, OWNER).await?.id;
@@ -64,20 +68,20 @@ async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() 
         ("policy", "CAA", &["0 issue \"letsencrypt.org\""]),
         ("key", "TXT", &[&parts, "\"say \\\"hello\\\"\""]),
     ])?;
-    let changes = zone.apply(&zone.plan(OWNER, &[], &first, false).await?).await?;
+    let changes = zone.apply(&zone.plan(&stated(&zone, OWNER, &[], &first), false).await?).await?;
     for change in &changes {
         assert_ne!(zones.status(change).await?, Progress::Expired);
     }
-    assert!(zone.plan(OWNER, &first, &first, false).await?.changes().is_empty(), "what was written reads back as itself");
-    assert!(zone.plan(Uuid::new_v4(), &[], &first, false).await.is_err_and(|error| error.rejected()), "records nobody recorded belong to someone else");
+    assert!(zone.plan(&stated(&zone, OWNER, &first, &first), false).await?.changes().is_empty(), "what was written reads back as itself");
+    assert!(zone.plan(&stated(&zone, Uuid::new_v4(), &[], &first), false).await.is_err_and(|error| error.rejected()), "records nobody recorded belong to someone else");
 
     let second = sets(&[("www", "A", &["203.0.113.9"]), ("shop", "A", &["203.0.113.9"])])?;
-    let (moved, late) = (zone.plan(OWNER, &first, &second, false).await?, zone.plan(OWNER, &first, &[], false).await?);
+    let (moved, late) = (zone.plan(&stated(&zone, OWNER, &first, &second), false).await?, zone.plan(&stated(&zone, OWNER, &first, &[]), false).await?);
     zone.apply(&moved).await?;
     assert!(matches!(zone.apply(&late).await, Err(DnsError::Stale(_))), "a plan made before the last change is refused");
-    assert_eq!(zone.plan(OWNER, &second, &second, false).await?.changes(), []);
-    zone.apply(&zone.plan(OWNER, &second, &[], false).await?).await?;
-    assert!(zone.plan(OWNER, &[], &first, false).await.is_ok_and(|plan| plan.changes().len() == first.len()), "nothing is left at the names");
+    assert_eq!(zone.plan(&stated(&zone, OWNER, &second, &second), false).await?.changes(), []);
+    zone.apply(&zone.plan(&stated(&zone, OWNER, &second, &[]), false).await?).await?;
+    assert!(zone.plan(&stated(&zone, OWNER, &[], &first), false).await.is_ok_and(|plan| plan.changes().len() == first.len()), "nothing is left at the names");
     Ok(())
 }
 
@@ -89,7 +93,7 @@ async fn a_challenge_keeps_the_proofs_of_other_orders_at_its_name() -> Result<()
     let [first, second, both] =
         [&["\"first\""][..], &["\"second\""], &["\"first\"", "\"second\""]].map(|values| RecordSet::parse(&format!("_acme-challenge.{DOMAIN}"), "TXT", TTL, values.iter().copied()));
     let (first, second, both) = (first?, second?, both?);
-    let serves = async |set: &RecordSet| zone.plan(OWNER, core::slice::from_ref(set), core::slice::from_ref(set), false).await.map(|plan| plan.changes().is_empty());
+    let serves = async |set: &RecordSet| zone.plan(&stated(&zone, OWNER, core::slice::from_ref(set), core::slice::from_ref(set)), false).await.map(|plan| plan.changes().is_empty());
     zone.apply(&zone.present_challenge(OWNER, &first, false).await?).await?;
     zone.apply(&zone.present_challenge(OWNER, &second, false).await?).await?;
     assert!(serves(&both).await?, "the second order keeps the proof of the first");

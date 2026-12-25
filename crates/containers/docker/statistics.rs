@@ -13,8 +13,8 @@ use futures::{Stream, TryStreamExt, future, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
-use zirbana_machine::facts;
 use tokio::time::{Instant, sleep, sleep_until};
+use zirbana_machine::facts;
 
 use crate::client::{Docker, within};
 use crate::containers::instant;

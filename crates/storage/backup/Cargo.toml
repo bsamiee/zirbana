@@ -16,7 +16,6 @@ bench = false
 
 [dependencies]
 async-trait.workspace = true
-aws-lc-rs.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-types-convert = { workspace = true, features = ["convert-jiff-1-x"] }
 fs-err = { workspace = true, features = ["tokio"] }
@@ -32,6 +31,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 uuid = { workspace = true, features = ["serde", "std"] }
 zirbana-accounts.workspace = true
+zirbana-filesystem = { workspace = true, features = ["digests"] }
 zirbana-object-storage = { workspace = true, features = ["transfers"] }
 
 [lints]

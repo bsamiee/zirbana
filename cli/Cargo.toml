@@ -61,11 +61,10 @@ flate2.workspace = true
 hex.workspace = true
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
-jsonrpsee-types.workspace = true
+hyper.workspace = true
 microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
-oci-client.workspace = true
+object_store = { workspace = true, features = ["aws", "azure"] }
 oci-spec.workspace = true
 plist.workspace = true
 proptest.workspace = true

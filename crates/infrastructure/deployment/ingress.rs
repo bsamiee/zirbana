@@ -215,20 +215,19 @@ impl<'deployment> Ingress<'deployment> {
         let serves = grouped(upstreams.into_iter().flat_map(|upstream| upstream.containers).map(|(machine, id)| (machine, [id])));
         let ((proxy, loaded), owner) = (self.opened()?, self.gateway.owner);
         let serving = serving(self.gateway.docker, proxy);
-        let installed = serving.installed(file).await?.unwrap_or_default();
         let is_wanted = |held: &Publication| (&held.gateway, &held.proxy, &held.routes, &held.backends) == (owner, proxy, &configured, &serves);
-        let is_served = open.is_none() && installed == configured && configured.are_loaded(loaded);
+        let is_served = open.is_none() && loaded.serves(file, &configured);
         if let Some(held) = standing.filter(|held| is_served && is_wanted(held)) {
             return Ok(held);
         }
         let unfinished = open.as_ref().filter(|held| held.gateway == *owner).map(|held| &held.change);
-        let change = serving.prepare(file, &configured, unfinished).await?;
+        let change = serving.prepare(file, &configured, loaded, unfinished).await?;
         let publication = Publication { gateway: owner.clone(), proxy: proxy.clone(), change, routes: configured, backends: serves };
         record(&publication).await?;
         let drain_for = routes.iter().filter_map(|route| self.drains(route)).max().unwrap_or(LEAVES_WITHIN);
         let switched = match self.gateway.probe(proxy, &publication.routes).await {
             Ok(()) => handed_over(&serving, &publication.change, &publication.routes, drain_for).await,
-            Err(error) => DeploymentError::cleaned(Err(error), serving.restore(&publication.change, LOADS_WITHIN).await),
+            Err(error) => DeploymentError::cleaned(Err(error), serving.restore(&publication.change, LOADS_WITHIN).await.map(drop)),
         };
         switched.map(|()| publication)
     }

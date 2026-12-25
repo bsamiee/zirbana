@@ -197,7 +197,7 @@ impl<'deployment> Gateway<'deployment> {
 
     pub(crate) async fn restore(&self, Publication { change, .. }: &Publication) -> Result<(), DeploymentError> {
         match retained_proxy(self.docker, self.project).await? {
-            Some(proxy) => serving(self.docker, &proxy).restore(change, LOADS_WITHIN).await,
+            Some(proxy) => serving(self.docker, &proxy).restore(change, LOADS_WITHIN).await.map(drop),
             None => Ok(()),
         }
     }

@@ -8,7 +8,7 @@ use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana_docker::containers::{labels, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_placement::postgres::POOLER;
+use zirbana_postgres::pgbouncer;
 
 use super::discovery::Inputs;
 use super::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
@@ -109,8 +109,9 @@ impl<'run> Observing<'run> {
                 let slot = original.parse::<Id<{ Kind::Container }>>().map_err(|_| Reason::Transition)?;
                 let canonical = self.project().container_name(slot.name());
                 let instances = self.state.services.instances.keys().chain(self.instances);
-                let named =
-                    instances.flat_map(|instance| [None, Some(POOLER)].map(|part| (instance, part))).find(|(instance, part)| unit(self.project(), instance, *part).is_ok_and(|unit| unit == canonical));
+                let named = instances
+                    .flat_map(|instance| [None, Some(pgbouncer::NAME)].map(|part| (instance, part)))
+                    .find(|(instance, part)| unit(self.project(), instance, *part).is_ok_and(|unit| unit == canonical));
                 let is_service = labelled(labels, WorkloadLabel::ServiceEngine).is_some();
                 let (stage, instance) = match named {
                     Some((instance, None)) if is_service => (Stage::Service, Some(instance)),

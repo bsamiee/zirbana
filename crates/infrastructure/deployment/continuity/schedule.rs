@@ -19,8 +19,9 @@ use zirbana_docker::{Host, Project};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
-use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_placement::services::Instance;
+use zirbana_postgres::pgbouncer;
+use zirbana_postgres::server::PORT;
 use zirbana_service_manager::supervision::{Scope, Stop};
 use zirbana_service_manager::{Schedule, Service, ServiceId};
 
@@ -78,7 +79,7 @@ pub(crate) async fn schedule(
             let stored = record.stored(name)?;
             let source = record::Instance {
                 secrets: [(Generated::Password, stored.secret(Generated::Password)?.clone())].into(),
-                ports: [(PORT, stored.port(PORT)?), (POOLER_PORT, stored.port(POOLER_PORT)?)].into(),
+                ports: [(PORT, stored.port(PORT)?), (pgbouncer::PORT, stored.port(pgbouncer::PORT)?)].into(),
                 system_identifier: Some(stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(name))?),
                 ..record::Instance::default()
             };

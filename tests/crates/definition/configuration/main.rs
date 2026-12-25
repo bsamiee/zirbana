@@ -2,17 +2,19 @@
 
 mod crates;
 mod placement;
+#[cfg(feature = "postgres")]
+mod queries;
 mod reading;
+mod records;
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::string::FromUtf8Error;
 
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana::errors::InvalidValue;
+use zirbana::app::App;
 use zirbana_configuration::{ProjectError, Target};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -33,16 +35,15 @@ const SHARED_CSHARP: &str = concat!(
 enum Failure {
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error(transparent)]
-    Text(#[from] FromUtf8Error),
     #[error("`{}` ended {status}: {printed}", program.display())]
     Ended { program: PathBuf, status: ExitStatus, printed: String },
-    #[error(transparent)]
-    Name(#[from] InvalidValue),
     #[error(transparent)]
     Placed(#[from] ProjectError),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[cfg(feature = "postgres")]
+    #[error(transparent)]
+    Queried(#[from] zirbana_configuration::queries::QueryError),
     #[error("`{}` takes no app file", project.display())]
     Unplaced { project: PathBuf },
 }
@@ -53,6 +54,27 @@ fn passed(command: &mut Command) -> Result<String, Failure> {
     let output = command.output()?;
     let printed = [output.stdout, output.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).concat();
     if output.status.success() { Ok(printed) } else { Err(Failure::Ended { program: command.get_program().into(), status: output.status, printed }) }
+}
+
+const fn extension(target: &Target) -> &'static str {
+    match target {
+        Target::TypeScript => "ts",
+        Target::JavaScript => "js",
+        Target::Python => "py",
+        Target::Rust { .. } => "rs",
+        Target::CSharp { .. } => "cs",
+    }
+}
+
+fn write_apps(folder: &Path, target: &Target, apps: &[App]) -> io::Result<()> {
+    apps.iter().try_for_each(|app| {
+        let name = app.id.name().to_string();
+        let target = match target {
+            Target::CSharp { library, .. } => Target::CSharp { namespace: format!("Studio.{name}"), library: *library },
+            target => target.clone(),
+        };
+        fs_err::write(folder.join(name).with_extension(extension(&target)), target.render(app))
+    })
 }
 
 fn write_csproj(project: &Path, output: &str, configuration: &str) -> io::Result<()> {
@@ -125,12 +147,9 @@ guide.resources({}).db.password  # ty: ignore[missing-attribute]
 )]
 fn app_code_is_checked_against_the_types_of_what_it_reads(#[case] target: Target, #[case] consumer: &str) -> Result<(), Failure> {
     let project = TempDir::new()?;
-    let extension = if target == Target::Python { "py" } else { "ts" };
-    let apps = reading::apps()?;
-    apps.iter()
-        .filter(|app| ["server", "guide"].contains(&app.id.name().as_ref()))
-        .try_for_each(|app| fs_err::write(project.path().join(app.id.name().as_ref()).with_extension(extension), target.render(app)))?;
-    fs_err::write(project.path().join("consumer").with_extension(extension), consumer)?;
+    let apps = reading::apps()?.into_iter().filter(|app| ["server", "guide"].contains(&app.id.name().as_ref())).collect::<Vec<_>>();
+    write_apps(project.path(), &target, &apps)?;
+    fs_err::write(project.path().join("consumer").with_extension(extension(&target)), consumer)?;
     let root = Path::new(ROOT);
     if target == Target::Python {
         return passed(Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(project.path()).arg(project.path())).map(drop);
