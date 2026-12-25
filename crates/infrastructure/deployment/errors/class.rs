@@ -160,7 +160,7 @@ pub(super) const fn route(error: &RouteError) -> FailureClass {
         RouteError::Path { .. } | RouteError::Duplicate { .. } | RouteError::Upstream(_) => FailureClass::Refused,
         RouteError::Encode(_) => FailureClass::Defect,
         RouteError::Unanswered { .. } => FailureClass::Retry,
-        RouteError::Decode(_) | RouteError::Answer(_) | RouteError::Unloaded { .. } | RouteError::Uncertified { .. } => FailureClass::Unavailable,
+        RouteError::Decode(_) | RouteError::Unloaded { .. } | RouteError::Uncertified { .. } => FailureClass::Unavailable,
     }
 }
 

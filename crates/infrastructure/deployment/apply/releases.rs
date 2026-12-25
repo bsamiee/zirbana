@@ -36,7 +36,7 @@ use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
 use crate::application::task::{Purpose, Task, TaskRun, data_identity, data_shares};
 use crate::application::{AppHost, Runtime, launching};
-use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, dns, origin, publications, routed};
+use crate::ingress::{self, Gateway, Ingress, Publication, Published, ROUTES, dns, origin, publications, routed};
 use crate::release::{Contents, MountPoint, Replica, Running, volumes};
 use crate::state::{Claim, Snapshot};
 use crate::storage::refused;
@@ -334,9 +334,7 @@ impl<'run> Deploying<'run> {
 
     async fn entered<'seen>(&self, host: &'seen Host<'run>, observed: &'seen Observation, account: Option<&[u8]>) -> Result<Ingress<'seen>, DeploymentError> {
         let gateway = Gateway::new(&host.ready()?.docker, &self.operator.project, &host.machine.id);
-        let ingress = Ingress { gateway, claim: self.claim, observed, environment: self.named, placement: &self.placement, proxy: OnceCell::new(), tunnels: Mutex::default(), bound: self.bound };
-        ingress.open(self.exposure(host).await?, account, &self.claim.state()).await?;
-        Ok(ingress)
+        Ingress::open(gateway, self.claim, observed, (self.named, &self.placement), self.exposure(host).await?, account, self.bound).await
     }
 
     pub(super) async fn leave_gateway(&self, name: &Name, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
@@ -345,17 +343,14 @@ impl<'run> Deploying<'run> {
             outlast(step, self.expiry(&self.claim.state(), |_| true)?).await?;
             return ingress::close(&host.ready()?.docker, &self.operator.project, self.bound).await.map(|()| Outputs::default());
         }
-        let former = ingress::former(&self.placement, &self.claim.state())?;
+        let former = dns::former(&self.placement, &self.claim.state())?;
         outlast(step, dns::expiry(&self.claim.state(), |address| matches!(address.segments(), [Segment::Route(named)] if former.contains(named)))?).await?;
         step.bounded(Box::pin(self.leave_entrances(host, &former))).await?.map(|()| Outputs::default())
     }
 
     async fn leave_entrances(&self, host: &Host<'run>, former: &BTreeSet<&Domain>) -> Result<(), DeploymentError> {
-        let (docker, project, before) = (&host.ready()?.docker, &self.operator.project, self.claim.state());
-        self.claim.admit().await?;
-        let leaving = join_all(former.iter().map(async |named| Box::pin(dns::leave(project, &self.operator.accounts, &before, named)).await)).await;
-        DeploymentError::all(leaving.into_iter().filter_map(Result::err))?;
-        self.claim.update(|state| former.iter().try_for_each(|named| dns::settle(state, named))).await?;
+        let (docker, project) = (&host.ready()?.docker, &self.operator.project);
+        Box::pin(dns::leave(project, &self.operator.accounts, self.claim, former)).await?;
         let observed = launching(docker.observe_project(project, self.bound).await?, BTreeSet::new());
         let entrance = Box::pin(self.entered(host, &observed, None)).await?;
         let publishing = routed(&self.placement).into_keys().map(async |owner| Box::pin(self.publish_again(&entrance, &owner)).await);
@@ -393,12 +388,9 @@ impl<'run> Deploying<'run> {
     async fn publish_app<'seen>(&self, entrance: &Ingress<'seen>, name: &Name, published: Published) -> Result<(), DeploymentError>
     where 'run: 'seen {
         let held = self.app(name)?;
-        let launched = held.launched.lock().await;
-        let backends = launched.iter().filter_map(|(host, launch)| Some((host.clone(), Backend { process: launch.reference.clone(), id: launch.id.clone()?, port: launch.port? })));
-        let (backends, id) = (backends.collect::<Vec<_>>(), Segment::App(name.clone()).into());
-        drop(launched);
+        let launched = held.launched.lock().await.clone();
         let record = async |publication: &Publication| held.advance(self.claim, |running| running.routes = Some(publication.clone())).await;
-        self.publish(entrance, &id, &backends, published, record).await.map(drop)
+        self.publish(entrance, &Segment::App(name.clone()).into(), &launched, published, record).await.map(drop)
     }
 
     pub(super) async fn publish_container(&self, owner: &Address, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
@@ -412,7 +404,7 @@ impl<'run> Deploying<'run> {
         &self,
         entrance: &Ingress<'seen>,
         owner: &Address,
-        backends: &[(Name, Backend)],
+        launched: &[(Name, Launch)],
         held: Published,
         record: impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>,
     ) -> Result<Publication, DeploymentError>
@@ -425,7 +417,7 @@ impl<'run> Deploying<'run> {
         };
         let routes = routed(&self.deployment.assignment.placement).remove(owner).unwrap_or_default();
         let file = ingress::file(owner, &publications(&self.claim.state())?);
-        entrance.publish(&file, &routes, engine, backends, held, record).await
+        entrance.publish(&file, &routes, engine, launched, held, record).await
     }
 
     pub(super) async fn announce(&self, host: &Domain, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
@@ -467,7 +459,7 @@ impl<'run> Deploying<'run> {
             return Err(DeploymentError::Unreleased { app: held.name.clone(), needs });
         }
         if let Some(open) = held.published().await.open {
-            Gateway::new(&self.host(open.gateway.name())?.ready()?.docker(within), &self.operator.project, &open.gateway).restore(&open).await?;
+            ingress::restore(&self.host(open.gateway.name())?.ready()?.docker(within), &self.operator.project, &open.change).await?;
         }
         let is_serving = self.running_apps().contains_key(app.id.name());
         let wanted = self.wanted().filter(|(process, ..)| process.app == app.id).collect::<Vec<_>>();

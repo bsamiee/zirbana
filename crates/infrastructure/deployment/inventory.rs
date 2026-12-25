@@ -41,6 +41,7 @@ use crate::ingress::{Exposure, dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::registries;
 use crate::machines::servers::{self, Access};
+use crate::network::Topology;
 use crate::plan::Planner;
 use crate::report::ErrorReport;
 use crate::retirement::data::holds_data;
@@ -441,7 +442,8 @@ impl Inventory {
 
     pub(crate) async fn observe(planner: &Planner<'_>, requested: &Intent, missing: Vec<Refusal>, stored: Result<Snapshot, DeploymentError>) -> Result<(Self, Observed), DeploymentError> {
         let Planner { operator, named, bound, .. } = planner;
-        let (accounts, topology, bound, mesh) = (&operator.accounts, operator.topology(named), *bound, operator.document.network.as_ref());
+        let topology = Topology { ingress: named.public_ingress(&requested.routes), ..operator.topology(named) };
+        let (accounts, unrecorded, bound, mesh) = (&operator.accounts, Snapshot::default(), *bound, operator.document.network.as_ref());
         let instances = &requested.resources.instances;
         let look_up = async |held: &Snapshot| {
             let databases = instances.iter().filter_map(|instance| Some((instance.address(), hosted::managed(instance)?))).collect();
@@ -462,7 +464,7 @@ impl Inventory {
                 held.map(|held| each(hosts, bound, async |machine| (machine.id.name().clone(), observe_machine(&operator.project, requested, &connections, machine, held, &registries, bound).await)));
             tokio::join!(
                 OptionFuture::from(seeing),
-                topology.observe(held, named.public_ingress(&requested.routes), bound),
+                topology.observe(held.unwrap_or(&unrecorded), bound),
                 OptionFuture::from(mesh.map(|mesh| accounts.mesh_peers(mesh))),
                 OptionFuture::from(held.map(|held| Box::pin(look_up(held)))),
             )

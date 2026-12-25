@@ -10,6 +10,8 @@ use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NS, PTR, SRV, SVCB, T
 use hickory_resolver::proto::rr::{Label, Name, RData, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecoder, Restrict};
 use itertools::Itertools;
+#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
+use serde_json::{Map, Value};
 
 use super::RecordKey;
 use crate::errors::DnsError;
@@ -206,4 +208,35 @@ fn bare(is_sought: impl Fn(char) -> bool) -> impl FnMut(char) -> bool {
         is_escaped = stands_alone && character == '\\';
         stands_alone && is_sought(character)
     }
+}
+
+// --- [FIELDS]
+
+#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
+pub(crate) fn decode(key: &RecordKey, names: &[&str], fields: &Value) -> Result<RData, DnsError> {
+    let stated = |name: &&str| match fields.get(*name) {
+        Some(Value::String(text)) if key.kind == RecordType::CAA && Some(name) == names.last() || key.kind == RecordType::TXT && !text.starts_with('"') =>
+            Ok(text.as_bytes().chunks(u8::MAX.into()).pad_using(1, |_| &[]).map(|part| TextForm::ZONE.quoted(part)).join(" ")),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::Number(number)) => Ok(number.to_string()),
+        Some(Value::Array(parts)) if let Some(parts) = parts.iter().map(Value::as_str).collect::<Option<Vec<_>>>() =>
+            Ok(parts.into_iter().map(|part| TextForm::ZONE.quoted(part.as_bytes())).join(" ")),
+        _ if [RecordType::HTTPS, RecordType::SVCB].contains(&key.kind) => Ok(String::new()),
+        _ => Err(DnsError::refused(key, "the provider does not state each part of its value")),
+    };
+    TextForm::ZONE.parse(key, &names.iter().map(stated).collect::<Result<Vec<_>, _>>()?.join(" "))
+}
+
+#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
+pub(crate) fn encode(value: &RData, names: &[&str]) -> Result<Map<String, Value>, DnsError> {
+    let written = match value {
+        RData::CAA(issuer) => format!("{} {} {}", issuer.flags(), issuer.tag, str::from_utf8(&issuer.value).map_err(DnsError::protocol("write the value of a CAA record as text"))?),
+        other => TextForm::ZONE.write(other),
+    };
+    let texts = written.splitn(names.len(), ' ').chain(iter::repeat(""));
+    let stated = iter::zip(names, texts).map(|(name, text)| match text.parse::<u16>() {
+        Ok(number) if Some(name) != names.last() => ((*name).to_owned(), number.into()),
+        _ => ((*name).to_owned(), text.into()),
+    });
+    Ok(stated.collect())
 }

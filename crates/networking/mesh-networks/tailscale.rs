@@ -1,6 +1,7 @@
 use core::net::IpAddr;
+use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -18,12 +19,6 @@ use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, Prov
 
 use crate::peers::{EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, Routes};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Tailscale;
-
-const ALL_FIELDS: [(&str, &str); 1] = [("fields", "all")];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [CLIENTS]
@@ -39,7 +34,7 @@ pub struct Client(http::Client);
 
 impl Client {
     pub fn connect(credential: Credential<'_>) -> Result<Self, ProviderError> {
-        let api = http::Client::hosted(PROVIDER, "https://api.tailscale.com/api/v2/")?;
+        let api = http::Client::hosted(Provider::Tailscale, "https://api.tailscale.com/api/v2/")?;
         match credential {
             Credential::AccessToken(token) => api.authorized("Bearer", token).map(Self),
             Credential::OauthClient { id, secret } => Ok(Self(api.clone().issued(Arc::new(Login { api, id: id.to_owned(), secret: secret.into() })))),
@@ -67,7 +62,7 @@ impl Issuer for Login {
         }
         let fields = [("grant_type", "client_credentials"), ("client_id", self.id.as_str()), ("client_secret", self.secret.expose_secret())];
         let Answer { access_token, expires_in } = self.api.query(self.api.request(Method::POST, ["oauth", "token"])?.form(&fields)).await?.decode()?;
-        Grant::new(PROVIDER, "Bearer", access_token.expose_secret(), Some(Duration::from_secs(expires_in)))
+        Grant::new(Provider::Tailscale, "Bearer", access_token.expose_secret(), Some(Duration::from_secs(expires_in)))
     }
 }
 
@@ -79,25 +74,9 @@ pub struct Tailnet {
     name: String,
 }
 
-impl Tailnet {
-    fn observe(device: Device) -> Observation<Peer> {
-        let Device { id, hostname, addresses, tags, connected_to_control, authorized, key_expiry_disabled, expires, tailnet_lock_error, advertised_routes, enabled_routes } = device;
-        let peer = Peer {
-            addresses,
-            groups: tags.unwrap_or_default(),
-            connected: connected_to_control,
-            approved: authorized != Some(false),
-            expires: expires.filter(|_| key_expiry_disabled != Some(true)),
-            routes: Some(Routes { advertised: advertised_routes.unwrap_or_default(), enabled: enabled_routes.unwrap_or_default() }),
-        };
-        let ready = peer.connected != Some(false) && peer.approved && tailnet_lock_error.is_none();
-        Observation { name: Some(hostname), failure: tailnet_lock_error, ..Observation::new(&id, &id, None, ready, peer) }
-    }
-}
-
 #[async_trait]
 impl Scope for Tailnet {
-    fn provider(&self) -> Provider { PROVIDER }
+    fn provider(&self) -> Provider { Provider::Tailscale }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.name.clone())) }
 }
@@ -109,21 +88,19 @@ impl Supplier<Peer> for Tailnet {
         struct Listing {
             devices: Vec<Device>,
         }
-        let listed = self.api.get::<Listing>(["tailnet", &self.name, "devices"], &ALL_FIELDS);
-        listed.map_ok(|listing| stream::iter(listing.devices.into_iter().map(Self::observe).map(Ok))).try_flatten_stream().boxed()
+        let listed = self.api.get::<Listing>(["tailnet", &self.name, "devices"], &[("fields", "all")]);
+        listed.map_ok(|listing| stream::iter(listing.devices.into_iter().map(|device| Ok(device.observed())))).try_flatten_stream().boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Peer>>, ProviderError> {
         let Lookup::Id(id) = lookup else { return Ok(None) };
-        Ok(present(self.api.get(["device", id], &ALL_FIELDS).await)?.map(Self::observe))
+        Ok(present(self.api.get(["device", id], &[("fields", "all")]).await)?.map(Device::observed))
     }
 
     fn marks(&self) -> bool { false }
 
     async fn apply(&self, found: &Observation<Peer>, change: &<Peer as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let held = found.observed.routes.iter().flat_map(|routes| &routes.enabled).map(|route| (*route, true));
-        let stated = held.chain(change.iter().map(|(route, enabled)| (route.trunc(), *enabled))).collect::<BTreeMap<_, _>>();
-        let body = json!({ "routes": stated.into_iter().filter_map(|(route, enabled)| enabled.then_some(route)).collect::<Vec<_>>() });
+        let body = json!({ "routes": found.observed.routes.as_ref().map(|routes| routes.after(change)) });
         self.api.submit(Method::POST, ["device", &found.identity.id, "routes"], Some(&body)).await.map(|()| None)
     }
 
@@ -153,9 +130,9 @@ impl Peers for Tailnet {
         Ok(auth.map(|Listed { id, description, expires, invalid, .. }| EnrollmentKey { id, name: description, expires, usable: !invalid }).collect())
     }
 
-    async fn issue_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<IssuedKey, ProviderError> {
+    async fn issue_key(&self, spec: &EnrollmentKeySpec<'_>, seconds: NonZero<u64>) -> Result<IssuedKey, ProviderError> {
         let device = json!({ "ephemeral": spec.ephemeral, "preauthorized": true, "reusable": false, "tags": spec.groups });
-        let body = json!({ "description": spec.name(), "expirySeconds": spec.seconds(PROVIDER)?, "capabilities": { "devices": { "create": device } } });
+        let body = json!({ "description": spec.name(), "expirySeconds": seconds, "capabilities": { "devices": { "create": device } } });
         self.api.write(Method::POST, ["tailnet", &self.name, "keys"], &body).await
     }
 
@@ -182,4 +159,19 @@ struct Device {
     tailnet_lock_error: Option<String>,
     advertised_routes: Option<BTreeSet<IpNet>>,
     enabled_routes: Option<BTreeSet<IpNet>>,
+}
+
+impl Device {
+    fn observed(self) -> Observation<Peer> {
+        let peer = Peer {
+            addresses: self.addresses,
+            groups: self.tags.unwrap_or_default(),
+            connected: self.connected_to_control,
+            approved: self.authorized != Some(false),
+            expires: self.expires.filter(|_| self.key_expiry_disabled != Some(true)),
+            routes: Some(Routes { advertised: self.advertised_routes.unwrap_or_default(), enabled: self.enabled_routes.unwrap_or_default() }),
+        };
+        let ready = peer.connected != Some(false) && peer.approved && self.tailnet_lock_error.is_none();
+        Observation { name: Some(self.hostname), failure: self.tailnet_lock_error, ..Observation::new(&self.id, &self.id, None, ready, peer) }
+    }
 }

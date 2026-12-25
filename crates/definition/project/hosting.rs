@@ -12,7 +12,7 @@ use crate::decoding::{Either, OneOrMore};
 use crate::environment::Scope;
 use crate::errors::{Refusal, Site, grouped, listed, repeated};
 use crate::names::VariableName;
-use crate::network::canonical;
+use crate::network::host_bits;
 use crate::provider::{ObjectStorage, ProviderName, aws, azure, digitalocean, google};
 use crate::quantities::Size;
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, ResourceOptions, Segment};
@@ -152,7 +152,7 @@ impl HostedService {
             _ => "digitalocean.postgres",
         };
         let refused = root.key(supplier).rows("admits", self.admits()).filter_map(|(at, admission)| match admission {
-            Admission::Range(range @ IpNet::V4(_)) => canonical((at, range)),
+            Admission::Range(range @ IpNet::V4(_)) => Some(at.refuse(host_bits(range)?)),
             Admission::Range(range @ IpNet::V6(_)) => Some(at.refuse(format!("a hosted database admits IPv4 ranges alone, and `{range}` is IPv6"))),
             Admission::Runner => None,
         });

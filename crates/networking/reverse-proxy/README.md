@@ -31,7 +31,7 @@ use nonempty_collections::NEBTreeSet;
 use tokio::process::Command;
 use zirbana_reverse_proxy::traefik::proxy::Switch;
 use zirbana_reverse_proxy::traefik::{Administration, Host, Proxy, Routes};
-use zirbana_reverse_proxy::{Listener, Route, RouteError};
+use zirbana_reverse_proxy::{Route, RouteError};
 
 const CHANGE: &str = "orders.json";
 
@@ -90,8 +90,8 @@ impl Host for Container {
 
 pub async fn release(proxy: &Proxy<Container>, backend: SocketAddr) -> Result<BTreeSet<SocketAddr>, Box<dyn Error>> {
     let backends = NEBTreeSet::new(backend);
-    let listener = Listener::Https { entry_point: "websecure" };
-    let routes = Routes::new([Route { host: "orders.example.com", path: None, listener, backends: &backends, response_timeout: None }])?;
+    let route = Route { host: "orders.example.com", path: None, entry_point: "websecure", terminates_tls: true, backends: &backends, response_timeout: None };
+    let routes = Routes::new([route])?;
 
     let unfinished = fs::read(CHANGE).ok().map(|held| serde_json::from_slice::<Switch>(&held)).transpose()?;
     let change = proxy.prepare("orders", &routes, &proxy.loaded().await?, unfinished.as_ref()).await?;
@@ -114,7 +114,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 Wait until the new backend answers before you call `release`, and make sure that Traefik can reach it. Otherwise visitors get 502.
 
-`hand_over` writes `orders.toml`, waits up to 30 seconds until Traefik runs it, and then up to 5 minutes until the old backends hold no connection.
+`hand_over` writes `orders.yml`, waits up to 30 seconds until Traefik runs it, and then up to 5 minutes until the old backends hold no connection.
 
 ## [02]-[OLD_BACKENDS]
 
@@ -138,7 +138,7 @@ When a hostname changes its entry point, visitors can already use the new one be
 |  [02]   | `Unrestored` | Unknown                               | Stop no backend, repair what `restoring` names, then call `restore` |
 |  [03]   | `Unobserved` | New backends, old connections unknown | Run it again, or keep the old ones                                  |
 
-One invalid file in the folder keeps Traefik from loading any change, in other files too. If you call `switch` and `drain` yourself, call `restore` after a failed `switch`, as its file stays.
+One invalid file in the folder keeps Traefik from loading any change, in other files too. If you call `install` and `drain` yourself, call `restore` after a failed `install`, as its file stays.
 
 ## [04]-[ROUTES]
 

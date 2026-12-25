@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::app::App;
 use crate::app::process::RoutePath;
 use crate::environment::{Environment, Scope, divided};
-use crate::errors::{InvalidValue, Refusal, Site, contested, led, repeated};
+use crate::errors::{InvalidValue, Refusal, Site, contested, grouped, led, repeated};
 use crate::names::{Domain, HttpsEndpoint, text};
 use crate::provider::{DnsZone, cloudflare};
 use crate::quantities::Duration;
@@ -162,18 +162,12 @@ impl Environment {
     pub fn route_zone<'zone>(&'zone self, route: &'zone Route) -> Option<&'zone DnsZone> { route.zone.as_ref().or(self.zone.as_ref()) }
 
     pub fn route_address(&self, route: &Route) -> Result<Option<Hostname>, InvalidValue> {
-        let addressed = self.route_zone(route).map(|zone| {
-            let domain = zone.id().domain();
-            let subdomain = route.subdomain.as_ref().map(AsRef::<str>::as_ref).or_else(|| (route.target == Target::Identity).then_some("auth"));
-            let fqdn = match (&self.label, subdomain) {
-                (None, None) => Ok(domain.clone()),
-                (None, Some(subdomain)) => format!("{subdomain}.{domain}").parse(),
-                (Some(label), None) => format!("{label}.{domain}").parse(),
-                (Some(label), Some(subdomain)) => format!("{label}-{subdomain}.{domain}").parse(),
-            };
-            fqdn.map(|fqdn| Hostname { zone: zone.clone(), fqdn })
-        });
-        addressed.transpose()
+        let Some(zone) = self.route_zone(route) else { return Ok(None) };
+        let (label, domain) = (self.label.as_ref().map(AsRef::<str>::as_ref), zone.id().domain());
+        let subdomain = route.subdomain.as_ref().map(AsRef::as_ref).or_else(|| (route.target == Target::Identity).then_some("auth"));
+        let prefix = iter::chain(label, subdomain).join("-");
+        let fqdn = if prefix.is_empty() { domain.clone() } else { format!("{prefix}.{domain}").parse()? };
+        Ok(Some(Hostname { zone: zone.clone(), fqdn }))
     }
 
     #[must_use]
@@ -198,12 +192,10 @@ impl Environment {
     }
 
     #[must_use]
-    pub fn served_zones<'route>(&self, routes: impl IntoIterator<Item = &'route Addressed, IntoIter: Clone>) -> BTreeSet<&DnsZone> {
-        let routes = routes.into_iter();
-        let answering = |visibility: Visibility| routes.clone().filter(move |held| held.route.visibility == visibility).map(|held| held.address.zone.id()).collect::<BTreeSet<_>>();
-        let private = &answering(Visibility::Private) - &answering(Visibility::Public);
-        let is_adopted = |zone: &DnsZone| matches!(zone.managed(), Some((Origin::Adopt(_), _)));
-        self.zones().map(|(_, zone)| zone).filter(|&zone| is_adopted(zone) || !private.contains(zone.id())).collect()
+    pub fn served_zones<'route>(&self, routes: impl IntoIterator<Item = &'route Addressed>) -> BTreeSet<&DnsZone> {
+        let answering = grouped::<_, _, BTreeSet<_>>(routes.into_iter().map(|held| (held.address.zone.id(), [held.route.visibility])));
+        let is_public = |zone: &DnsZone| answering.get(zone.id()).is_none_or(|answered| answered.contains(&Visibility::Public));
+        self.zones().map(|(_, zone)| zone).filter(|zone| is_public(zone) || matches!(zone.managed(), Some((Origin::Adopt(_), _)))).collect()
     }
 
     pub fn public_ingress<'route>(&self, routes: impl IntoIterator<Item = &'route Addressed>) -> Option<&Ingress> {
@@ -249,8 +241,7 @@ fn check_routes(scope: &Scope<'_>) -> Vec<Refusal> {
             (Visibility::Public, _) => Some(format!("a tunnel publishes in a Cloudflare zone, and `{}` is at another provider", zone.id())),
             (Visibility::Private, _) => Some(format!("a tunnel publishes {target}, and its route is private. Leave out one of the two")),
         });
-        let faults = [("target", unanswered(target)), ("zone", unzoned), ("edge", untunnelled)];
-        faults.into_iter().filter_map(move |(field, reason)| Some(at.key(field).refuse(reason?)))
+        at.faults([(&["target"], unanswered(target)), (&["zone"], unzoned), (&["edge"], untunnelled)])
     });
     let unrouted = if environment.zone.is_some() && environment.routes.is_empty() { listening(running.iter().copied()) } else { BTreeSet::new() };
     let unchosen = (unrouted.len() > 1).then(|| {
@@ -285,15 +276,15 @@ fn check_hosts(Scope { routes, .. }: &Scope<'_>) -> Vec<Refusal> {
     claimed.into_iter().chain(entrances).chain(tunnels).collect()
 }
 
-fn check_ingress(scope: &Scope<'_>) -> Vec<Refusal> {
-    let Scope { environment, site, routes, .. } = scope;
+fn check_ingress(Scope { environment, site, routes, .. }: &Scope<'_>) -> Option<Refusal> {
     let at = site.key("ingress");
-    let Some(Ingress { ttl, .. }) = &environment.ingress else {
-        let unreached = routes.first().map(|(_, held)| format!("no machine receives the requests for `{}`. State an `ingress` on one of the environment's machines", held.address.fqdn));
-        return unreached.map(|reason| at.refuse(reason)).into_iter().collect();
-    };
-    let mut direct = routes.iter().map(|(_, held)| held).filter(|held| held.route.is_direct());
-    let untimed = direct.find(|held| ttl.is_none() && !matches!(held.address.zone, DnsZone::Cloudflare(_) | DnsZone::External { .. }));
-    let untimed = untimed.map(|held| at.key("ttl").refuse(format!("the provider of `{}` needs a time to live for each DNS record, such as 300", held.address.zone.id())));
-    untimed.into_iter().collect()
+    let mut addressed = routes.iter().map(|(_, held)| held);
+    match &environment.ingress {
+        None => addressed.next().map(|held| at.refuse(format!("no machine receives the requests for `{}`. State an `ingress` on one of the environment's machines", held.address.fqdn))),
+        Some(Ingress { ttl: Some(_), .. }) => None,
+        Some(_) => {
+            let untimed = addressed.find(|held| held.route.is_direct() && !matches!(held.address.zone, DnsZone::Cloudflare(_) | DnsZone::External { .. }));
+            untimed.map(|held| at.key("ttl").refuse(format!("the provider of `{}` needs a time to live for each DNS record, such as 300", held.address.zone.id())))
+        }
+    }
 }

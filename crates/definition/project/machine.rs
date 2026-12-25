@@ -66,7 +66,7 @@ impl Machine {
         let is_closed = created.is_some_and(|offering| offering.login == Login::Root) && port.is_some_and(|port| port != Ssh::default_port());
         let closed = is_closed.then(|| format!("`{id}` launches with SSH on port {} alone. Another port needs a post-install script in the order that sets it", Ssh::default_port()));
 
-        let faults: [(&[&str], _); 8] = [
+        at.faults([
             (&["capacity"], issued),
             (&["capacity"], relaunched),
             (&["capacity"], lacking),
@@ -75,9 +75,7 @@ impl Machine {
             (&["connection"], doubled),
             (&["connection", "user"], unnamed),
             (&["connection", "port"], closed),
-        ];
-        let at = at.clone();
-        faults.into_iter().filter_map(move |(field, reason)| Some(at.keys(field).refuse(reason?)))
+        ])
     }
 }
 

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, Resource, ResourceType, Subscription};
-use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Observation, ProviderError, Refusal, Submission};
 
 use super::Image;
 use crate::disks::bytes;
@@ -63,6 +63,6 @@ impl Kind<Subscription> for Image {
             "location": machine.location.region,
             "properties": { "sourceVirtualMachine": { "id": id }, "hyperVGeneration": view.hyper_v_generation }
         });
-        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
+        subscription.put::<Self>(&machine, owner, body).await
     }
 }

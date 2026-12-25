@@ -56,7 +56,7 @@ pub(crate) fn undeclared(state: &Snapshot, named: &Environment, declares: impl F
 }
 
 impl Inputs<'_> {
-    pub(super) const fn topology(&self) -> Topology<'_> { Topology { backend: &self.operator.document.backend, environment: &self.recorded, accounts: &self.accounts } }
+    pub(super) const fn topology(&self) -> Topology<'_> { Topology { backend: &self.operator.document.backend, environment: &self.recorded, accounts: &self.accounts, .. } }
 
     pub(super) async fn objects(
         &self,
@@ -206,8 +206,7 @@ impl Inputs<'_> {
                 let known = shares.filter(|(_, owner)| data.contains(&owner.to_string())).map(|(name, _)| name.as_str()).collect();
                 crate::hosted::others(target, &known, &self.accounts, state, bound).await?
             }
-            [Segment::Network(name)] => self.topology().others(state, target, name, &self.named.retire_machines).await?,
-            [Segment::Network(name), Segment::Subnet(_)] => self.topology().occupants(state, target, name, &self.named.retire_machines).await?,
+            [Segment::Network(_), ..] => self.topology().others(state, target, &self.named.retire_machines).await?,
             [Segment::Zone(_)] => dns::others(&self.accounts, state, target).await?,
             _ => BTreeSet::new(),
         };

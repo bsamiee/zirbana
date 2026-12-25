@@ -71,7 +71,7 @@ zirbana-costs = { workspace = true, features = ["aws", "azure", "digitalocean", 
 zirbana-managed-databases = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }
 zirbana-dns = { workspace = true, features = ["aws", "azure", "cloudflare", "digitalocean", "google"] }
 zirbana-docker = { workspace = true, features = ["opentelemetry"] }
-zirbana-edge = { workspace = true, features = ["cloudflare"] }
+zirbana-edge.workspace = true
 zirbana.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache", "downloads"] }
 zirbana-code-hosts.workspace = true
