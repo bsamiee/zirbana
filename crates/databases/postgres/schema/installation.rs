@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection};
 
-use super::changes::Catalog;
+use super::changes::{Catalog, HazardKind};
 use super::digest;
 use crate::connection::{LOCK_TIMEOUT, execute, identifier, literal, milliseconds};
 use crate::errors::PostgresError;
@@ -106,7 +106,7 @@ impl SchemaObjects<'_> {
         let is_owned = self.identity_column.is_none_or(|(table, column, data_type)| live.columns(table).any(|held| held == (column, data_type)));
         let receipt = recorded.and_then(|text| PostgresError::decode::<Receipt>("comment", text.as_bytes()).ok()).filter(|receipt| is_owned && receipt.schema == self.name);
         let receipt = receipt.ok_or_else(|| PostgresError::UnmanagedSchema { schema: self.name.to_owned() })?;
-        let live = live.installed(&receipt.objects).map_err(|foreign| PostgresError::refused(foreign, "exists in this schema and its owner did not install it"))?;
+        let live = live.installed(&receipt.objects).map_err(Self::foreign)?;
         let is_current = receipt.signature == self.signature(&live) && (!self.private_functions || self.exposed(connection).await?.is_none());
         Ok(Some(Observed { receipt, live, is_current }))
     }
@@ -146,6 +146,8 @@ impl SchemaObjects<'_> {
         Ok(live)
     }
 
+    fn foreign(object: impl core::fmt::Display) -> PostgresError { PostgresError::refused(object, "exists in this schema and its owner did not install it") }
+
     fn replaced(object: impl core::fmt::Display) -> PostgresError { PostgresError::refused(object, "cannot change to its declaration without being replaced") }
 
     async fn repair(&self, connection: &mut PgConnection, receipt: &Receipt, live: Catalog) -> Result<(), PostgresError> {
@@ -155,10 +157,8 @@ impl SchemaObjects<'_> {
         let wanted = self.catalog(&mut scratch).await?;
         scratch.rollback().await?;
         let declared = wanted.names().map(str::to_owned).collect::<BTreeSet<_>>();
-        if let Some(foreign) = live.names().find(|name| !receipt.objects.contains(*name) && !declared.contains(*name)) {
-            return Err(Self::replaced(foreign));
-        }
-        let changes = live.changes(&wanted, self.name, &BTreeSet::new()).map_err(|failure| match failure {
+        live.added([&receipt.objects, &declared]).map_or(Ok(()), |added| Err(Self::foreign(added)))?;
+        let changes = live.changes(&wanted, self.name, &BTreeSet::from([HazardKind::ExposeRows])).map_err(|failure| match failure {
             PostgresError::Hazards { hazards, .. } => Self::replaced(&hazards.first().path),
             other => other,
         })?;
