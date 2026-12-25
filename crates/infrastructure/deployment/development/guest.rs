@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use bollard::query_parameters::ListContainersOptions;
 use futures::future::OptionFuture;
 use hmac_sha256::Hash;
-use zirbana::machine::DockerStart;
+use zirbana::local::DockerStart;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
@@ -126,8 +126,8 @@ async fn lima(client: &crate::host::Host) -> Result<Lima, DeploymentError> {
 fn is_managed(home: EngineHome<'_>) -> Result<bool, DockerError> { Ok(SYSTEM == Os::Macos && endpoint(home)?.is_none()) }
 
 #[must_use]
-pub fn configuration(settings: &zirbana::machine::Docker) -> Configuration {
-    let zirbana::machine::Docker { cpus, memory, start: _ } = *settings;
+pub fn configuration(settings: &zirbana::local::Docker) -> Configuration {
+    let zirbana::local::Docker { cpus, memory, start: _ } = *settings;
     Configuration {
         images: DEBIAN_13.to_vec(),
         cpus,
@@ -168,7 +168,7 @@ pub fn provision(installer: String) -> Vec<Provision> {
     ]
 }
 
-async fn provisioned(settings: &zirbana::machine::Docker, held: Option<&Instance>) -> Result<Configuration, LimaError> {
+async fn provisioned(settings: &zirbana::local::Docker, held: Option<&Instance>) -> Result<Configuration, LimaError> {
     let steps = held.and_then(|held| held.template.get("provision")?.as_array()).into_iter().flatten();
     let kept = steps.filter_map(|step| step.get("content")?.as_str()).find(|content| Hash::hash(content.as_bytes()) == INSTALLER.sha256);
     let installer = match kept {

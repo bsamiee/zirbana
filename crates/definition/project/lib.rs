@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod environment;
 pub mod errors;
 pub mod hosting;
+pub mod local;
 pub mod machine;
 pub mod names;
 pub mod network;
