@@ -31,8 +31,7 @@ impl InternetAccess {
 
     fn strangers(&self) -> BTreeSet<IpNet> {
         let reaches = |rule: &&IngressRule| self.operators.iter().any(|operator| rule.protocol.covers(operator.protocol));
-        let sources = self.observed.unmanaged.iter().filter(reaches).map(|rule| rule.source).collect::<BTreeSet<_>>();
-        sources.into_iter().filter(|source| self.operators.iter().all(|rule| !rule.source.contains(source))).collect()
+        self.observed.unmanaged.iter().filter(reaches).map(|rule| rule.source).filter(|source| self.operators.iter().all(|rule| !rule.source.contains(source))).collect()
     }
 }
 
