@@ -5,10 +5,10 @@ use std::collections::BTreeSet;
 
 use croner::time::{days_in_month, is_leap_year};
 use croner::{Cron, CronPattern, Weekday};
-use hmac_sha256::Hash;
 use itertools::{Either, Itertools, iproduct};
 use jiff::tz::TimeZone;
 use nonempty_collections::NEVec;
+use sha2::{Digest, Sha256};
 
 use crate::errors::{ServiceError, duration};
 use crate::manager::ServiceManager;
@@ -108,7 +108,7 @@ impl Recurrence {
         const WEEK: u16 = 7 * DAY;
         let step = u16::try_from(period.as_secs() / 60).ok().filter(|&step| Duration::from_mins(step.into()) == period)?;
         let calendar = DAY.is_multiple_of(step) || (step.is_multiple_of(HOUR) && WEEK.is_multiple_of(step));
-        let [first, second, ..] = Hash::hash(name.as_bytes());
+        let [first, second, ..] = Sha256::digest(name.as_bytes()).0;
         let slots = calendar.then(|| (u16::from_be_bytes([first, second]) % step..WEEK).step_by(step.into()))?;
         let clocks = grouped::<_, _, Vec<_>>(slots.map(|slot| ((slot / DAY, slot % DAY / HOUR), [slot % HOUR])));
         let daily = grouped::<_, _, Vec<_>>(clocks.into_iter().map(|((weekday, hour), minutes)| ((weekday, minutes), [hour])));
