@@ -197,12 +197,9 @@ pub struct Draft<'claim, A, V> {
     pub(crate) state: Snapshot<A, V>,
     pub(crate) changes: Vec<Change<A, V>>,
     pub(crate) scope: &'claim Scope,
-    pub(crate) requires_current: bool,
 }
 
 impl<A: Address, V: Value> Draft<'_, A, V> {
-    pub const fn require_current(&mut self) { self.requires_current = true; }
-
     pub fn set(&mut self, address: A, value: Option<V>) -> Result<(), StateFailure> {
         let value = value.map(Arc::new);
         let change = (!self.holds(&address, value.as_ref())?).then(|| Change::Set(address, value));

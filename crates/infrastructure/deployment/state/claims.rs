@@ -193,7 +193,8 @@ impl Claim {
     }
 
     pub(crate) async fn record<T>(&self, address: &Address, change: impl FnOnce(&mut Record<Address>) -> T) -> Result<T, StateFailure> {
-         self.held.update(|state| {
+        self.held
+            .update(|state| {
                 let mut part = state.get(address).cloned().unwrap_or_default();
                 let held = part.records.entry(address.clone()).or_default();
                 let output = change(held);

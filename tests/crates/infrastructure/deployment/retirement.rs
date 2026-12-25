@@ -19,16 +19,14 @@ use zirbana::decoding::read;
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
 use zirbana::literal;
-use zirbana::machine::{Retirement, StorageDisposition};
+use zirbana::machine::Retirement;
 use zirbana::project::{Document, DocumentError, Project};
 use zirbana::reference::{Address, Id};
-use zirbana_accounts::Provider;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf};
-use zirbana_compute::machines::{DiskRetention, MachineDisk, PowerState};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::plan::Proposal;
-use zirbana_deployment::retirement::report::{Allocation, Effect, ProviderImpact, Settlement};
+use zirbana_deployment::retirement::report::Settlement;
 use zirbana_deployment::retirement::{Selection, plan};
 use zirbana_deployment::state::Snapshot;
 use zirbana_provisioning::execution::Outputs;
@@ -43,6 +41,8 @@ const OBJECTS: [&str; 4] = ["disk:data", "disk:ledger", "disk:restored", "snapsh
 
 const VOLUMES: &str = "/1.0/storage-pools/fast/volumes/custom?project=studio";
 
+const OPERATION: &str = "6916c8a6-9b7d-4abd-90b3-aedfec7ec7da";
+
 const ELSEWHERE: Uuid = uuid!("9ef941d1-8d13-4a98-94b7-4e58ea3c86bb");
 
 const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
@@ -53,6 +53,7 @@ const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
 
 #[derive(Debug, Clone, Copy)]
 enum Answer {
+    Failed,
     Forbidden,
     NoRoute,
     Replaced,
@@ -61,6 +62,7 @@ enum Answer {
 impl Answer {
     fn response(self) -> Option<Response> {
         match self {
+            Self::Failed => Some(json!({"metadata": {"id": OPERATION, "status_code": 400, "err": "No space left on device"}}).to_string().into_response()),
             Self::Forbidden => Some(StatusCode::FORBIDDEN.into_response()),
             Self::NoRoute => Some((StatusCode::NOT_FOUND, "{}").into_response()),
             Self::Replaced => None,
@@ -128,6 +130,12 @@ impl Account {
             objects.stock("resources", "resources", &json!({"cpu": {"architecture": "x86_64", "total": 8}, "memory": {"total": 34_359_738_368_u64, "used": 1_073_741_824}}));
             objects.stock("state", "projects/studio/state", &json!({"resources": {}}));
             objects.stock("instances", "instances/build-03", &json!({"name": "build-03", "config": {"user.owning-request": ELSEWHERE, "volatile.uuid": ORIGINAL}}));
+            let attached = json!({"type": "disk", "pool": "fast", "source": "ledger"});
+            objects.stock(
+                "instances",
+                "instances/build-04",
+                &json!({"name": "build-04", "config": {"user.owning-request": ELSEWHERE, "volatile.uuid": ORIGINAL}, "expanded_devices": {"data": attached}}),
+            );
         }));
         shelf.reset().await?;
         let mark = ledger.owner.map_or(Value::Null, |owner| json!({"user.owning-request": owner}));
@@ -172,6 +180,21 @@ impl Account {
         });
         let production = json!({"id": "environment:production", "machines": [web], "disks": disks, "snapshots": snapshots});
         Project::from_json(json!({"schema": env!("CARGO_PKG_VERSION"), "backend": "tools", "environments": [production]}).to_string().as_bytes()).map(Project::into_document)
+    }
+
+    async fn retiring(&self, machine: &str, project: &str, server: &str) -> Outcome<Retirement> {
+        let capacity = json!({"incus.machine": {"endpoint": {"unix": self.checkout.host.home.join("incus.sock")}, "project": project}});
+        let retired = read::<Retirement>(json!({"machine": format!("machine:{machine}"), "capacity": capacity, "providerId": server, "storage": "delete"}).to_string().as_bytes())?;
+        let object = json!({"identity": {"id": server, "immutable": ORIGINAL}, "owner": ELSEWHERE});
+        let made = Outputs::default().with("object", &object)?.with("scope", &retired.capacity.provider_scope())?;
+        let recording = self.checkout.update(|state| {
+            let record = state.records.entry((&retired.machine).into()).or_default();
+            _ = record.intend(Action::Create, Value::Null, Value::Null);
+            record.complete(made);
+            state.hosts.insert(retired.machine.name().clone(), format!("host key of {}", retired.machine));
+        });
+        recording.await?;
+        Ok(retired)
     }
 
     async fn apply(&self, document: &Document, refused: Option<&str>) -> Outcome {
@@ -226,26 +249,17 @@ fn emptied(retire_machines: Vec<Retirement>) -> Outcome<Document> {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::kept(PowerState::Running, false, &[(Some("vol-1"), DiskRetention::Retain)], "stop and delete AWS server i-1 (running). It leaves vol-1, which can cost money")]
-#[case::beside_a_declared_disk(
-    PowerState::Running,
-    false,
-    &[(Some("vol-1"), DiskRetention::Delete), (Some("vol-2"), DiskRetention::Retain)],
-    "stop and delete AWS server i-1 (running), and erase its boot disk vol-1. It leaves vol-2, which can cost money"
-)]
-#[case::never_stopped(PowerState::Running, true, &[(None, DiskRetention::Delete)], "delete AWS server i-1 (running), and erase its boot disk")]
-fn a_plan_names_the_disks_a_removal_erases_and_leaves(#[case] power: PowerState, #[case] is_removed_running: bool, #[case] disks: &[(Option<&str>, DiskRetention)], #[case] want: &str) {
-    let disks = disks.iter().enumerate().map(|(index, &(id, retention))| MachineDisk { id: id.map(str::to_owned), interface: None, retention, boot: index == 0 }).collect();
-    let effect = Effect::Machine(ProviderImpact {
-        provider: Provider::Aws,
-        id: "i-1".to_owned(),
-        immutable_id: "i-1".to_owned(),
-        storage: StorageDisposition::Retain,
-        volumes: BTreeSet::new(),
-        allocation: Some(Allocation { power, is_removed_running, disks }),
-    });
-    assert_eq!(effect.to_string(), want);
+#[tokio::test]
+async fn a_retired_server_takes_its_boot_disk_along_and_leaves_every_other() -> Outcome {
+    let account = Account::open(Ledger { owner: None, origin: "existing" }).await?;
+    let document = emptied(vec![account.retiring("worker", "studio", "build-04").await?])?;
+    let Checkout { environment, host, .. } = &account.checkout;
+    let planned = Box::pin(plan(&Run::new("destroy", Timestamp::now()), &document, environment, host, Selection::Obsolete { data: BTreeSet::new() })).await?;
+    assert!(planned.to_string().contains("fast/ledger"), "the plan names the disk that stays: {planned}");
+    let plain = BTreeMap::new();
+    let removed = account.destroy(&document, &BTreeSet::new(), [&plain, &plain]).await?;
+    assert_eq!((removed, account.peer().removed.as_slice()), (Some(BTreeSet::from(["machine:worker".to_owned()])), ["instances/build-04".to_owned()].as_slice()));
+    Ok(())
 }
 
 #[rstest]
@@ -277,6 +291,19 @@ async fn a_removal_deletes_what_was_named_and_nothing_else(#[case] ledger: Ledge
     Ok(())
 }
 
+#[tokio::test]
+async fn a_removal_deletes_the_disk_that_a_failed_order_left() -> Outcome {
+    let (ledger, plain, address) = (Ledger { owner: None, origin: "existing" }, BTreeMap::new(), "disk:restored");
+    let account = Account::open(ledger).await?;
+    account.peer().answers = BTreeMap::from([(format!("operations/{OPERATION}"), Answer::Failed)]);
+    account.apply(&account.document(&[address], "", ledger)?, Some(address)).await?;
+    let named = BTreeSet::from([address.to_owned()]);
+    let gone = account.destroy(&emptied(Vec::new())?, &named, [&plain, &plain]).await?;
+    let is_recorded = account.checkout.state().await?.record(&address.parse()?).is_some_and(|record| record.standing.is_some());
+    assert_eq!((gone, account.peer().removed.len(), is_recorded), (Some(named), 1, false));
+    Ok(())
+}
+
 #[rstest]
 #[case::unreadable_disk("disk:restored", true, Answer::Forbidden)]
 #[case::disk_made_again("disk:restored", false, Answer::Replaced)]
@@ -286,22 +313,7 @@ async fn a_removal_deletes_what_was_named_and_nothing_else(#[case] ledger: Ledge
 async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_be_gone(#[case] address: &str, #[case] has_receipt: bool, #[case] unknown: Answer) -> Outcome {
     let (ledger, is_machine) = (Ledger { owner: None, origin: "existing" }, address.starts_with("machine:"));
     let account = Account::open(ledger).await?;
-    let retired = [("worker", "studio"), ("spare", "reserve")].into_iter().map(|(name, project)| {
-        let capacity = json!({"incus.machine": {"endpoint": {"unix": account.checkout.host.home.join("incus.sock")}, "project": project}});
-        read::<Retirement>(json!({"machine": format!("machine:{name}"), "capacity": capacity, "providerId": "build-03", "storage": "delete"}).to_string().as_bytes())
-    });
-    let retired = retired.collect::<Result<Vec<_>, _>>()?;
-    let recording = account.checkout.update(|state| {
-        for Retirement { machine, capacity, provider_id, .. } in &retired {
-            let record = state.records.entry(machine.into()).or_default();
-            _ = record.intend(Action::Create, Value::Null, Value::Null);
-            let object = json!({"identity": {"id": provider_id, "immutable": ORIGINAL}, "owner": ELSEWHERE});
-            record.complete(Outputs::default().with("object", &object)?.with("scope", &capacity.provider_scope())?);
-            state.hosts.insert(machine.name().clone(), format!("host key of {machine}"));
-        }
-        Ok::<_, serde_json::Error>(())
-    });
-    recording.await??;
+    let retired = vec![account.retiring("worker", "studio", "build-03").await?, account.retiring("spare", "reserve", "build-03").await?];
     let stated = ["disk:data", address].into_iter().filter(|address| address != &"machine:worker").collect::<Vec<_>>();
     account.apply(&account.document(&stated, "", ledger)?, None).await?;
     let owned = account.checkout.state().await?;

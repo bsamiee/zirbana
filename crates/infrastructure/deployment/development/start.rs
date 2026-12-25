@@ -15,7 +15,6 @@ use zirbana::app::process::{Process, Trigger};
 use zirbana::app::source::Source;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ProcessReference, Segment};
-use zirbana_docker::images::Image;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_machine::Machine;
@@ -25,7 +24,7 @@ use super::{Lifetime, LocalEnvironment, Session, cleanup, durable, guest};
 use crate::DeploymentError;
 use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
-use crate::application::image::{Runnable, Sources, built, built_app, image};
+use crate::application::image::{Runnable, Sources, discard_unneeded, image};
 use crate::application::process::Launch;
 use crate::application::task::{Purpose, Task, data_identity, data_shares, settle_interrupted};
 use crate::application::{AppHost, application, launching};
@@ -327,11 +326,8 @@ impl<'run> Starting<'run> {
             }
             Lifetime::Session | Lifetime::Command => {
                 let retired = self.retire(|owner| self.apps.values().all(|held| held.app.names().all(|known| known != owner))).await;
-                let is_current =
-                    |held: &Image, app: &Name| self.apps.get(app).is_some_and(|current| current.acquired.get().is_none_or(|Acquired { image, .. }| held.has_digest(&image.reference.digest)));
-                let is_needed = |held: &Image, image: &str| built_app(&self.project, image).is_none_or(|app| is_current(held, &app));
-                let pruned = self.engine()?.docker.prune_images(Some(&built(&self.project)), is_needed, *bound).await;
-                DeploymentError::cleaned(retired, pruned.map(drop).map_err(DeploymentError::from))
+                let needed = self.apps.values().filter_map(|held| Some(held.acquired.get()?.image.reference.digest.clone())).collect::<Vec<_>>();
+                DeploymentError::cleaned(retired, discard_unneeded(&self.engine()?.docker, &self.project, &[], &needed, true, *bound).await)
             }
         }
     }

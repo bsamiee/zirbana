@@ -119,7 +119,7 @@ pub enum Target {
     JavaScript,
     Python,
     Rust { library: Library },
-    CSharp { namespace: String, library: Library },
+    CSharp { library: Library },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +137,7 @@ impl Target {
             Self::JavaScript => crate::typescript::render(&variables, false, None),
             Self::Python => crate::python::render(&variables, None),
             Self::Rust { library } => crate::rust::render(&variables, *library),
-            Self::CSharp { namespace, library } => crate::csharp::render(&variables, namespace, *library),
+            Self::CSharp { library } => crate::csharp::render(&variables, *library),
         }
     }
 }

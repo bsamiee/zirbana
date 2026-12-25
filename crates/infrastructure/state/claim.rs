@@ -108,13 +108,7 @@ impl<A: Address, V: Value> Claim<A, V> {
     #[must_use]
     pub fn state(&self) -> Snapshot<A, V> { self.state.borrow().clone() }
 
-    pub async fn set(&self, address: A, value: Option<V>) -> Result<(), StateFailure> {
-        let setting = self.update(|draft| {
-            draft.require_current();
-            draft.set(address, value)
-        });
-        setting.await
-    }
+    pub async fn set(&self, address: A, value: Option<V>) -> Result<(), StateFailure> { self.update(|draft| draft.set(address, value)).await }
 
     pub async fn update<T, E>(&self, change: impl FnOnce(&mut Draft<'_, A, V>) -> Result<T, E>) -> Result<T, E>
     where E: From<StateFailure> {
@@ -127,17 +121,17 @@ impl<A: Address, V: Value> Claim<A, V> {
     async fn begin(&self) -> Result<(MutexGuard<'_, Log<A, V>>, Draft<'_, A, V>), StateFailure> {
         let mut log = self.log.lock().await;
         (!log.is_released).ok_or_else(|| self.environment.ended())?;
-        let requires_current = self.append(&mut log).await?;
-        Ok((log, Draft { state: self.state(), changes: Vec::new(), scope: &self.scope, requires_current }))
+        self.append(&mut log).await?;
+        Ok((log, Draft { state: self.state(), changes: Vec::new(), scope: &self.scope }))
     }
 
-    async fn commit(&self, mut log: MutexGuard<'_, Log<A, V>>, Draft { state, changes, requires_current, .. }: Draft<'_, A, V>) -> Result<(), StateFailure> {
+    async fn commit(&self, mut log: MutexGuard<'_, Log<A, V>>, Draft { state, changes, .. }: Draft<'_, A, V>) -> Result<(), StateFailure> {
         if !changes.is_empty() {
             log.unanswered = Some(Unanswered { entry: self.seal.seal(&self.environment.entry(self.id, log.next), serde_json::to_vec(&changes)?)?, changes, state });
         }
-        let is_written = self.append(&mut log).await?;
+        self.append(&mut log).await?;
         drop(log);
-        if is_written || requires_current { self.require_current().await } else { Ok(()) }
+        self.require_current().await
     }
 
     pub async fn require_current(&self) -> Result<(), StateFailure> { self.environment.require_held(self.id).await }
@@ -173,15 +167,15 @@ impl<A: Address, V: Value> Claim<A, V> {
         Box::pin(self.environment.fold(self.id, &log.written, readers)).await
     }
 
-    async fn append(&self, log: &mut Log<A, V>) -> Result<bool, StateFailure> {
-        let Some(Unanswered { entry, .. }) = &log.unanswered else { return Ok(false) };
+    async fn append(&self, log: &mut Log<A, V>) -> Result<(), StateFailure> {
+        let Some(Unanswered { entry, .. }) = &log.unanswered else { return Ok(()) };
         put(&*self.environment.store, &self.environment.entry(self.id, log.next), None, entry).await?.ok_or_else(|| self.environment.ended())?;
         if let Some(Unanswered { changes, state, .. }) = log.unanswered.take() {
             self.state.send_replace(state);
             log.written.extend(changes);
             log.next += 1;
         }
-        Ok(true)
+        Ok(())
     }
 }
 

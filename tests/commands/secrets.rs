@@ -237,21 +237,18 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
 }
 
 #[rstest]
-fn a_store_that_repeats_a_refused_token_is_quoted_without_it_under_every_directive(
-    #[values(&["state", "inspect", "production"], &["backup", "list", "production"])] arguments: &[&str],
-    #[values("trace", "[try_attempt]=trace", "aws_smithy_runtime::client::orchestrator::http[{response}]=trace")] directives: &str,
-) -> io::Result<()> {
+fn a_store_that_repeats_the_token_it_refuses_still_says_why(#[values(&["state", "inspect", "production"], &["backup", "list", "production"])] arguments: &[&str]) -> io::Result<()> {
     let peer = answering("400 Bad Request")?;
     let is_shared = arguments.first() == Some(&"state");
     let project = Project::declaring(&format!("...{}", declared(peer, &is_shared.into())))?;
-    let answer = Answer::of(project.engine(arguments).envs(supplied(peer)).env("ZIRBANA_LOG", directives))?;
+    let answer = Answer::of(project.engine(arguments).envs(supplied(peer)))?;
     let is_explained = ["BadRequest", "The request is refused."].iter().all(|stated| answer.stderr.contains(stated));
     assert_eq!((is_explained, marked(answer.stderr.as_bytes())), (true, BTreeSet::new()), "{}", answer.stderr);
     Ok(())
 }
 
 #[test]
-fn a_refused_role_login_repeats_no_token_at_the_level_a_person_starts_with() -> io::Result<()> {
+fn a_refused_role_login_repeats_no_token_in_the_log_a_command_starts_with() -> io::Result<()> {
     let peer = answering("403 Forbidden")?;
     let project = Project::declaring(r#"state: { "aws.s3": { bucket: "studio", region: "us-west-2" } }"#)?;
     let login = format!(

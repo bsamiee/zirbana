@@ -184,12 +184,24 @@ endpoint! {
 
 #[must_use]
 pub fn python_identifier(word: &str) -> String {
-    const RESERVED: &[&str] = &[
-        "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
-        "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
-    ];
-    let name = AsSnakeCase(word).to_string();
-    if RESERVED.contains(&name.as_str()) { format!("{name}_") } else { name }
+    const RESERVED: &str = "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with \
+        yield";
+    identifier(AsSnakeCase(word).to_string(), RESERVED)
+}
+
+#[must_use]
+pub fn javascript_identifier(name: String) -> String {
+    const RESERVED: &str = "arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in \
+        instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield";
+    identifier(name, RESERVED)
+}
+
+fn identifier(name: String, reserved: &str) -> String {
+    match name {
+        name if reserved.split(' ').any(|word| word == name) => format!("{name}_"),
+        name if name.starts_with(char::is_alphabetic) => name,
+        name => format!("_{name}"),
+    }
 }
 
 #[expect(clippy::expect_used, reason = "The origin, path and names of an address are an address")]

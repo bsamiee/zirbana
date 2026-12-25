@@ -1,6 +1,8 @@
 use core::error::Error;
+use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
@@ -13,7 +15,9 @@ use sqlx::AssertSqlSafe;
 use tokio::runtime::Runtime;
 use tokio::time::timeout;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, online, reply};
+use zirbana_docker_tests::docker as native;
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_postgres::server::PORT;
 
 use crate::database::settings::Own;
 use crate::support::Report;
@@ -25,10 +29,13 @@ const CLUSTER: &str = "9cc10173-e9ea-4176-9dbc-a4cee4c4ff30";
 
 const PASSWORD: &str = "managed-trial";
 
+const SIZE: &str = "db-s-1vcpu-1gb";
+
 #[derive(Debug)]
 struct Digitalocean {
     connection: Value,
     authority: String,
+    cluster: Mutex<Option<Value>>,
     pools: Mutex<BTreeMap<String, Value>>,
 }
 
@@ -36,21 +43,26 @@ struct Digitalocean {
 impl Cloud for Digitalocean {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let body = str::from_utf8(request.body()).ok().and_then(|text| text.parse::<Value>().ok()).unwrap_or_default();
-        let (Self { connection, authority, .. }, mut pools) = (self, self.pools.lock());
+        let (Self { connection, authority, .. }, mut held, mut pools) = (self, self.cluster.lock(), self.pools.lock());
         let pooled = |name: &str| {
             let reached = with(connection.clone(), &json!({ "database": body.get("db") }));
             with(body.clone(), &json!({ "name": name, "connection": reached }))
         };
-        let cluster = json!({ "id": CLUSTER, "name": "ledgers", "engine": "pg", "version": "19", "size": "db-s-1vcpu-1gb", "num_nodes": 1, "region": "nyc3", "status": "online", "rules": [], "connection": connection });
+        let cluster = |ordered: &Value| with(ordered.clone(), &json!({ "id": CLUSTER, "engine": "pg", "version": "19", "num_nodes": 1, "status": "online", "rules": [], "connection": connection }));
         let path = request.uri().path().trim_start_matches("/v2/").split('/').collect::<Vec<_>>();
         let answer = match (request.method().as_str(), path.as_slice()) {
             ("GET", ["account"]) => Some(json!({ "account": { "status": "active", "team": { "uuid": "team" } } })),
             ("GET", ["databases", "options"]) => {
-                let offered = json!({ "regions": ["nyc3"], "versions": ["19"], "layouts": [{ "num_nodes": 1, "sizes": ["db-s-1vcpu-1gb"] }] });
+                let offered = json!({ "regions": ["nyc3"], "versions": ["19"], "layouts": [{ "num_nodes": 1, "sizes": [SIZE] }] });
                 Some(json!({ "options": { "pg": offered } }))
             }
-            ("GET", ["databases"]) => Some(json!({ "databases": [cluster] })),
-            ("GET", ["databases", CLUSTER]) => Some(json!({ "database": cluster })),
+            ("GET", ["catalog", ..]) => {
+                let attributes = [("vcpu", "1"), ("memory_gb", "1"), ("cpu_type", "Shared")].map(|(name, value)| json!({ "name": name, "value": value }));
+                Some(json!({ "skus": [{ "sku": SIZE, "attributes": attributes, "prices": [{ "currency": "USD", "rate": "0.02", "unit": "ITEM_PER_HOUR" }] }] }))
+            }
+            ("GET", ["databases"]) => Some(json!({ "databases": held.iter().map(cluster).collect::<Vec<_>>() })),
+            ("POST", ["databases"]) => Some(json!({ "database": cluster(held.insert(body)) })),
+            ("GET", ["databases", CLUSTER]) => held.as_ref().map(|ordered| json!({ "database": cluster(ordered) })),
             ("GET", ["databases", CLUSTER, "ca"]) => Some(json!({ "ca": { "certificate": BASE64_STANDARD.encode(authority) } })),
             ("GET", ["databases", CLUSTER, "pools"]) => Some(json!({ "pools": pools.values().collect::<Vec<_>>() })),
             ("GET", ["databases", CLUSTER, "pools", name]) => pools.get(*name).map(|pool| json!({ "pool": pool })),
@@ -68,8 +80,8 @@ impl Cloud for Digitalocean {
     fn is_near(&self) -> bool { false }
 }
 
-async fn served_over_tls(own: &Own) -> Result<(Value, String), Box<dyn Error>> {
-    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(["127.0.0.1".to_owned()])?;
+async fn served_over_tls(own: &Own, (host, reached): (&str, NonZero<u16>), cluster: Option<Value>) -> Result<Digitalocean, Box<dyn Error>> {
+    let CertifiedKey { cert, signing_key } = generate_simple_self_signed([host.to_owned()])?;
     let [port, _] = own.ports;
     let mut administrator = own.login(port, "postgres").await?;
     for (file, text) in [("crt", cert.pem()), ("key", signing_key.serialize_pem())] {
@@ -86,7 +98,18 @@ async fn served_over_tls(own: &Own) -> Result<(Value, String), Box<dyn Error>> {
     ] {
         sqlx::raw_sql(statement).execute(&mut administrator).await?;
     }
-    Ok((json!({ "host": "127.0.0.1", "port": port, "user": "doadmin", "password": PASSWORD, "database": "defaultdb", "ssl": true }), cert.pem()))
+    let connection = json!({ "host": host, "port": reached, "user": "doadmin", "password": PASSWORD, "database": "defaultdb", "ssl": true });
+    Ok(Digitalocean { connection, authority: cert.pem(), cluster: Mutex::new(cluster), pools: Mutex::default() })
+}
+
+fn authorities() -> OsString { env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()) }
+
+async fn applied(machine: &Machine, trusted: &OsStr) -> Outcome {
+    let both = machine.path("authorities.pem");
+    fs_err::write(&both, [fs_err::read(trusted)?, fs_err::read(authorities())?].concat())?;
+    let mut command = machine.engine(&["apply", "--json", "production"]);
+    command.envs(env::var_os("HTTPS_PROXY").map(|proxy| ("HTTPS_PROXY", proxy))).env("NO_PROXY", "public.ecr.aws,cloudfront.net").env("SSL_CERT_FILE", &both).env("DIGITALOCEAN_TOKEN", "token");
+    Report::read(&timeout(WITHIN, command.output()).await??)?.whole()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -96,32 +119,60 @@ fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_rea
     let runtime = Runtime::new()?;
     let (own, machine, cloud) = runtime.block_on(async {
         let own = Own::start("host-managed", ServiceEngine::Postgres.image(), &BTreeMap::new()).await?;
-        let (connection, authority) = served_over_tls(&own).await?;
-        Ok::<_, Box<dyn Error>>((own, Machine::start("managed").await?, Digitalocean { connection, authority, pools: Mutex::default() }))
+        let [port, _] = own.ports;
+        let cloud = served_over_tls(&own, ("127.0.0.1", port), Some(json!({ "name": "ledgers", "size": SIZE, "region": "nyc3" }))).await?;
+        Ok::<_, Box<dyn Error>>((own, Machine::start("managed").await?, cloud))
     })?;
-    let trusted = env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into());
+    let trusted = authorities();
     online(cloud, async move |_| {
-        let authorities = machine.path("authorities.pem");
-        fs_err::write(&authorities, [fs_err::read(trusted)?, fs_err::read(env::var_os("SSL_CERT_FILE").ok_or("the supplier has no authority")?)?].concat())?;
         let [port, _] = own.ports;
         for statement in ["SET ROLE doadmin; CREATE ROLE ledger LOGIN", "CREATE DATABASE ledger", "REVOKE CONNECT ON DATABASE ledger FROM PUBLIC"] {
             sqlx::raw_sql(statement).execute(&mut own.login(port, "postgres").await?).await?;
         }
         sqlx::raw_sql("ALTER DATABASE ledger OWNER TO doadmin").execute(&mut own.login(port, "postgres").await?).await?;
 
-        let applied = async |readers: &[&str]| -> Result<Vec<String>, Box<dyn Error>> {
+        let entering = async |readers: &[&str]| -> Result<Vec<String>, Box<dyn Error>> {
             let apps = ["shop", "desk"].map(|name| app(name, &json!({ "db": { "postgres": {} } }), &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } })));
             let overrides = readers.iter().map(|name| json!({ "app": format!("app:{name}"), "resources": { "db": { "existing": "ledger" } } })).collect::<Vec<_>>();
-            let cluster = json!({ "service": "postgres", "id": "instance:rows", "serves": ["app:shop", "app:desk"], "existing": CLUSTER, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-1vcpu-1gb" } } });
+            let cluster = json!({ "service": "postgres", "id": "instance:rows", "serves": ["app:shop", "app:desk"], "existing": CLUSTER, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": SIZE } } });
             machine.define(&json!(apps), &json!({ "instances": [cluster], "overrides": overrides }))?;
-            let mut command = machine.engine(&["apply", "--json", "production"]);
-            command.envs(env::var_os("HTTPS_PROXY").map(|proxy| ("HTTPS_PROXY", proxy))).env("NO_PROXY", "public.ecr.aws,cloudfront.net").env("SSL_CERT_FILE", &authorities).env("DIGITALOCEAN_TOKEN", "token");
-            Report::read(&timeout(WITHIN, command.output()).await??)?.whole()?;
-            let entering = "SELECT rolname::text FROM pg_roles WHERE rolname IN ('shop_db', 'desk_db') AND has_database_privilege(rolname, 'ledger', 'CONNECT') ORDER BY 1";
-            Ok(sqlx::query_scalar(entering).fetch_all(&mut own.login(port, "postgres").await?).await?)
+            applied(&machine, &trusted).await?;
+            let logins = "SELECT rolname::text FROM pg_roles WHERE rolname IN ('shop_db', 'desk_db') AND has_database_privilege(rolname, 'ledger', 'CONNECT') ORDER BY 1";
+            Ok(sqlx::query_scalar(logins).fetch_all(&mut own.login(port, "postgres").await?).await?)
         };
-        assert_eq!(applied(&["shop", "desk"]).await?, ["desk_db", "shop_db"], "two apps read one database");
-        assert_eq!(applied(&["desk"]).await?, ["desk_db"], "one of them got a database of its own");
+        assert_eq!(entering(&["shop", "desk"]).await?, ["desk_db", "shop_db"], "two apps read one database");
+        assert_eq!(entering(&["desk"]).await?, ["desk_db"], "one of them got a database of its own");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_database_ordered_at_a_provider_is_filled_once_over_a_verified_connection() -> Outcome {
+    let image = json!({ "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } } });
+    let serve = json!({ "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } });
+    let (runtime, trusted) = (Runtime::new()?, authorities());
+    let (own, machine, cloud) = runtime.block_on(async {
+        let machine = Machine::start("ordered").await?;
+        machine.define(&json!([with(app("web", &json!({}), &json!({ "serve": serve })), &image)]), &json!({}))?;
+        machine.converge().await?;
+        let own = Own::start("host-ordered", ServiceEngine::Postgres.image(), &BTreeMap::new()).await?;
+        let (network, server) = (machine.project.network().name, own.container());
+        native(&["network", "connect", &network, &server], "")?;
+        let address = native(&["inspect", &server, "--format", &format!("{{{{(index .NetworkSettings.Networks {network:?}).IPAddress}}}}")], "")?;
+        let cloud = served_over_tls(&own, (address.trim(), PORT), None).await?;
+        Ok::<_, Box<dyn Error>>((own, machine, cloud))
+    })?;
+    online(cloud, async move |_| {
+        let statement = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 --command='CREATE TABLE seeded AS SELECT 1 AS filled'"#;
+        let processes = json!({ "serve": serve, "fill": { "entry": ["sh", "-c", statement], "run": { "seed": "db" } } });
+        let web = with(app("web", &json!({ "db": { "postgres": {} } }), &processes), &image);
+        machine.define(&json!([web]), &json!({ "hosted": [{ "digitalocean.postgres": { "region": "nyc3", "size": SIZE } }] }))?;
+        for _ in 0..2 {
+            applied(&machine, &trusted).await?;
+        }
+        let [port, _] = own.ports;
+        let rows = sqlx::query_scalar::<_, i32>("SELECT filled FROM seeded").fetch_all(&mut own.login(port, "web_db").await?).await?;
+        assert_eq!(rows, [1], "the first apply fills the new database, and a second seed would fail on the table that exists");
         Ok(())
     })
 }

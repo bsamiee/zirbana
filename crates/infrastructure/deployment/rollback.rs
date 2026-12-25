@@ -34,8 +34,7 @@ pub struct Rollback {
     backend: Name,
     pub(crate) environment: Name,
     release: Option<Revision>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    basis: Option<BTreeMap<Address, Fingerprint>>,
+    basis: Fingerprint,
     apps: BTreeMap<Name, Restored>,
     #[serde(skip)]
     pub(crate) reviewed: Kept<Option<Box<Executable>>>,
@@ -99,8 +98,7 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let (restored, contents) = declared(document, environment, &state, (&chosen, &selected))?;
     let mut plan = Proposal::restoring(run, &restored, environment, host, &contents, &selected, Review::Capture).await?.into_report();
     let reviewed = plan.executable.take().map(|Kept(executable)| executable);
-    let basis = reviewed.is_none().then(|| state.parts(&zirbana_state::Scope::everything())).transpose()?;
-    Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, basis, apps, reviewed: Kept(reviewed), plan: Some(Box::new(plan)) })
+    Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, basis: state.basis()?, apps, reviewed: Kept(reviewed), plan: Some(Box::new(plan)) })
 }
 
 impl Rollback {
@@ -111,17 +109,18 @@ impl Rollback {
         let Self { backend, environment, release, basis, apps, reviewed: Kept(reviewed), .. } = self;
         (backend == document.backend).ok_or_else(|| RestoreError::Changed(environment.clone()))?;
         let state = recorded(run, document, &environment, host).await?;
+        (reviewed.is_some() || basis == state.basis()?).ok_or_else(|| RestoreError::Changed(environment.clone()))?;
         let selected = reviewed.as_ref().map_or_else(|| selected(&state, release, &apps), |saved| Ok(saved.apps.clone()))?;
         let chosen = apps.iter().filter_map(|(name, app)| Some((name.clone(), app.to?))).collect();
         let (document, contents) = declared(document, &environment, &state, (&chosen, &selected))?;
         let source = release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
         let restores = release.map(|release| release.id).or_else(|| apps.values().find(|app| app.from != app.to)?.to);
-        let promotion = Some(Promotion { source, restores, expected: None });
+        let promotion = Some(Promotion { source, restores, expected: reviewed.is_none().then_some(basis) });
         if let Some(saved) = reviewed {
             return saved.resume(run, &document, host, Some(&contents), promotion).await;
         }
-        (basis == Some(state.parts(&zirbana_state::Scope::everything())?)).ok_or_else(|| RestoreError::Changed(environment.clone()))?;
         let proposal = Proposal::restoring(run, &document, &environment, host, &contents, &selected, Review::Direct).await?;
+        let (proposal, promotion) = Box::pin(proposal.admitted(run, promotion)).await?;
         if proposal.report().partial() { Err(DeploymentError::PartialPlan(Box::new(proposal.into_report()))) } else { Box::pin(proposal.apply(run, promotion)).await }
     }
 }

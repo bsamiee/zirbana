@@ -65,8 +65,13 @@ impl Trial {
 }
 
 fn with_id(mut named: Value) -> Value {
-    named.as_object_mut().and_then(|fields| fields.insert("id".to_owned(), "environment:production".into()));
+    named.as_object_mut().into_iter().for_each(|held| drop(held.insert("id".to_owned(), "environment:production".into())));
     named
+}
+
+fn office(objects: &mut Objects) {
+    objects.stock("vpcs", "vpcs/office", &json!({ "id": "office", "name": "office", "region": "fra1", "ip_range": "10.30.0.0/16" }));
+    objects.stock("subnets", "vpcs/office/subnets/apps", &json!({ "id": "apps", "name": "apps", "region": "fra1", "ip_range": "10.30.1.0/24", "default": false }));
 }
 
 fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Record<Address>> {
@@ -85,7 +90,7 @@ fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Re
         outcome: Some(Ok(outputs)),
         ended: None,
     };
-    Ok(Record { standing: Some(request), latest: None })
+    Ok(Record { standing: Some(request), latest: None, .. })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -115,6 +120,33 @@ fn a_machine_of_another_account_is_never_taken_for_a_removed_one() -> Outcome {
     })
 }
 
+#[rstest]
+#[case::machine("droplets", "machine:web", &[])]
+#[case::database("databases", "instance:main/runtime", &["instance:main/runtime"])]
+fn a_removal_deletes_what_a_failed_order_left(#[case] kind: &str, #[case] address: &str, #[case] named: &[&str]) -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        objects.stock("droplets", "droplets/7", &json!({ "id": 7, "status": "off", "region": { "slug": "fra1" }, "tags": [owner_tag(ORDER)] }));
+        objects.stock("databases", "databases/7", &json!({ "id": "7", "engine": "pg", "version": "18", "status": "online", "region": "fra1", "tags": [owner_tag(ORDER)] }));
+    });
+    connected(shelf, |_, runtime| {
+        let droplet = json!({ "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } });
+        let (retired, target) = (json!([{ "machine": "machine:web", "capacity": droplet, "providerId": "7", "storage": "delete" }]), address.parse::<Address>()?);
+        let work = json!({ "capacity": droplet, "resource": "db-0", "provider": { "size": "db-s-1vcpu-1gb", "region": "fra1" }, "major": 18 });
+        let recorded = |state: &mut Snapshot, at| {
+            let object = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": "token" });
+            let receipt = json!({ "call": 1, "sent": at, "account": "token", "submission": null, "object": object });
+            let failed = |order| Request { outcome: Some(Err("no capacity".to_owned())), receipt: Some(receipt), ..order };
+            state.records.insert(target.clone(), Record { standing: standing(at, work, &[])?.standing.map(failed), latest: None, .. });
+            Ok(())
+        };
+        let trial = runtime.block_on(Trial::of(if named.is_empty() { json!({ "retireMachines": retired }) } else { json!({}) }, recorded))?;
+        let removed = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(trial.destroy(named)))?;
+        let left = runtime.block_on(Client::connect("token")?.list::<Value>([kind], []))?;
+        assert_eq!((removed, left.len(), runtime.block_on(trial.holds(&target))?), (vec![Settlement::Removed], 0, false));
+        Ok(())
+    })
+}
+
 #[test]
 fn a_network_of_another_account_is_never_ordered_a_second_time() -> Outcome {
     connected(Shelf::digitalocean(|_| ()), |_, runtime| {
@@ -135,39 +167,32 @@ fn a_network_of_another_account_is_never_ordered_a_second_time() -> Outcome {
     })
 }
 
-#[test]
-fn a_subnet_stays_with_its_routes_while_somebody_else_has_a_machine_in_it() -> Outcome {
-    const OCCUPANT: &str = "vpcs/office/subnets/apps/members/stranger";
+#[rstest]
+#[case::beside_a_stranger(true, |objects| {
+    office(objects);
+    objects.stock("members", "vpcs/office/subnets/apps/members/stranger", &json!({ "name": "stranger", "urn": "do:droplet:99" }));
+})]
+#[case::alone(false, office)]
+fn a_subnet_stays_with_its_routes_while_somebody_else_has_a_machine_in_it(#[case] is_occupied: bool, #[case] prepare: fn(&mut Objects)) -> Outcome {
     const OWN: &str = "network:office/subnet:10.30.1.0/24";
-    fn vacant(objects: &mut Objects) {
-        objects.stock("vpcs", "vpcs/office", &json!({ "id": "office", "name": "office", "region": "fra1", "ip_range": "10.30.0.0/16" }));
-        objects.stock("subnets", "vpcs/office/subnets/apps", &json!({ "id": "apps", "name": "apps", "region": "fra1", "ip_range": "10.30.1.0/24", "default": false }));
-    }
-    let occupied = Shelf::digitalocean(|objects| {
-        vacant(objects);
-        objects.stock("members", OCCUPANT, &json!({ "name": "stranger", "urn": "do:droplet:99" }));
-    });
-    let office = |subnets: Value| json!({ "networks": [{ "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } }, "subnets": subnets }] });
-    for (is_occupied, shelf) in [(true, occupied), (false, Shelf::digitalocean(vacant))] {
-        connected(shelf, |_, runtime| {
-            let recorded = |state: &mut Snapshot, at| {
-                let earlier = json!({ "schema": Version::VERSION, "backend": "tools", "environments": [with_id(office(json!([{ "cidr": "10.30.1.0/24" }])))] });
-                state.declared = Project::from_json(earlier.to_string().as_bytes())?.into_document().environments.into_iter().next().map(Box::new);
-                for (address, id) in [("network:office", "office"), (OWN, "apps")] {
-                    let object = json!({ "identity": { "id": id, "immutable": id }, "owner": ORDER, "account": "token" });
-                    state.records.insert(address.parse()?, standing(at, Value::Null, &[("object", object)])?);
-                }
-                Ok(())
-            };
-            let trial = runtime.block_on(Trial::of(office(json!([])), recorded))?;
-            let settled = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(trial.destroy(&[])))?;
-            let left = runtime.block_on(Client::connect("token")?.list::<Value>(["vpcs", "office", "subnets"], []))?.len();
-            let names_it = matches!(settled.as_slice(), [Settlement::Kept(reason)] if reason.to_string().contains("do:droplet:99"));
-            assert_eq!((names_it, left), (is_occupied, usize::from(is_occupied)), "a machine of somebody else inside: {settled:?}");
+    let stated = |subnets: Value| json!({ "networks": [{ "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } }, "subnets": subnets }] });
+    connected(Shelf::digitalocean(prepare), |_, runtime| {
+        let recorded = |state: &mut Snapshot, at| {
+            let earlier = json!({ "schema": Version::VERSION, "backend": "tools", "environments": [with_id(stated(json!([{ "cidr": "10.30.1.0/24" }])))] });
+            state.declared = Project::from_json(earlier.to_string().as_bytes())?.into_document().environments.into_iter().next().map(Box::new);
+            for (address, id) in [("network:office", "office"), (OWN, "apps")] {
+                let object = json!({ "identity": { "id": id, "immutable": id }, "owner": ORDER, "account": "token" });
+                state.records.insert(address.parse()?, standing(at, Value::Null, &[("object", object)])?);
+            }
             Ok(())
-        })?;
-    }
-    Ok(())
+        };
+        let trial = runtime.block_on(Trial::of(stated(json!([])), recorded))?;
+        let settled = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(trial.destroy(&[])))?;
+        let left = runtime.block_on(Client::connect("token")?.list::<Value>(["vpcs", "office", "subnets"], []))?.len();
+        let names_it = matches!(settled.as_slice(), [Settlement::Kept(reason)] if reason.to_string().contains("do:droplet:99"));
+        assert_eq!((names_it, left), (is_occupied, usize::from(is_occupied)), "a machine of somebody else inside: {settled:?}");
+        Ok(())
+    })
 }
 
 #[rstest]

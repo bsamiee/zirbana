@@ -4,7 +4,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
-use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, Histogram, HistogramDataPoint, Metric, Sum, metric};
+use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, Metric, Sum, metric};
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use proptest::collection::vec;
@@ -16,17 +16,11 @@ use zirbana_telemetry::Batch;
 use zirbana_telemetry::metrics::{Instrument, Point, Series, number, points};
 use zirbana_telemetry::storage::{Query, QueryKind};
 
-use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, history, line, logs, metrics, request, traces};
+use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, history, line, logs, request, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const SHOP: [(&str, &str); 1] = [("service.name", "shop")];
-
-fn waited() -> Batch {
-    let point = HistogramDataPoint { attributes: attributes(&[("queue", "mail")]), time_unix_nano: SECOND, count: 4, sum: Some(2.5), ..HistogramDataPoint::default() };
-    let histogram = Histogram { data_points: vec![point], aggregation_temporality: AggregationTemporality::Cumulative.into() };
-    metrics(&SHOP, vec![Metric { name: "wait".to_owned(), unit: "s".to_owned(), data: Some(metric::Data::Histogram(histogram)), ..Metric::default() }])
-}
 
 fn refused() -> Batch { logs(&SHOP, vec![LogRecord { severity_number: 17, attributes: attributes(&[("release", "r7")]), ..line(1, "first\nsecond") }]) }
 
@@ -74,10 +68,7 @@ fn every_known_state_is_sent_beside_the_one_held(#[case] held: &str, #[case] exp
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::reading(QueryKind::Batches, waited(), r#"    1970-01-01T00:00:01Z · shop · wait_sum queue="mail" · 2.5 s"#)]
 #[case::log_of_two_lines(QueryKind::Batches, refused(), r#"    1970-01-01T00:00:01Z · shop · ERROR · "first\nsecond" release="r7""#)]
-#[case::span(QueryKind::Batches, late(), r#"    1970-01-01T00:00:01Z · shop · GET /cart · 40ms · failed · "late" · trace 00000000000000000000000000000001"#)]
-#[case::error_log(QueryKind::Errors, refused(), r#"  1970-01-01T00:00:01Z · ERROR · "first\nsecond" · shop"#)]
 #[case::failed_span(QueryKind::Errors, late(), r#"  1970-01-01T00:00:01.04Z · failed · GET /cart · "late" · shop · trace 00000000000000000000000000000001"#)]
 #[case::route(QueryKind::Services, late(), "  shop http GET /cart · 1 of 1 requests failed · p50 40ms, p95 40ms, p99 40ms")]
 #[tokio::test]

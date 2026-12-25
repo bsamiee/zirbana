@@ -27,15 +27,17 @@ pub struct Request<Address> {
     pub ended: Option<Timestamp>,
 }
 
+#[expect(unevaluated_default_field_value, reason = "the default is the same for every address")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "Address: Ord + Deserialize<'de>"))]
 pub struct Record<Address> {
     pub standing: Option<Request<Address>>,
+    pub left: Vec<Request<Address>> = Vec::new(),
     pub latest: Option<Request<Address>>,
 }
 
 impl<Address> Default for Record<Address> {
-    fn default() -> Self { Self { standing: None, latest: None } }
+    fn default() -> Self { Self { standing: None, latest: None, .. } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -44,9 +46,9 @@ impl<Address> Record<Address> {
     #[must_use]
     pub fn basis(&self) -> Option<Uuid> { self.standing.as_ref().map(|request| request.id) }
 
-    pub fn requests(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(&self.latest) }
+    pub fn requests(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(&self.left).chain(&self.latest) }
 
-    pub fn live(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(self.open()) }
+    pub fn live(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(&self.left).chain(self.open()) }
 
     #[must_use]
     pub fn open(&self) -> Option<&Request<Address>> { self.latest.as_ref().filter(|request| request.outcome.is_none()) }
@@ -64,7 +66,7 @@ impl<Address> Record<Address> {
     pub fn is_protected(&self) -> bool { self.standing.as_ref().is_some_and(|request| request.protected) }
 
     #[must_use]
-    pub fn redacted(self) -> Self { Self { standing: self.standing.map(Request::redacted), latest: self.latest.map(Request::redacted) } }
+    pub fn redacted(self) -> Self { Self { standing: self.standing.map(Request::redacted), left: self.left.into_iter().map(Request::redacted).collect(), latest: self.latest.map(Request::redacted) } }
 
     #[must_use]
     pub fn outputs(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }

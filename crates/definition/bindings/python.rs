@@ -79,8 +79,10 @@ fn listed(column: usize, open: &python::Tokens, items: &[python::Tokens], close:
 // --- [NAMES]
 
 fn made<'description>(site: Site<'_, 'description>, built: &Builder<'description>) -> String {
-    let name = built.qualified(&built.name.to_upper_camel_case());
-    let is_taken = site.read.shapes.get(name.as_str()).is_some_and(|node| node.shape.record().is_none());
+    let local = built.name.to_upper_camel_case();
+    let name = built.qualified(&local);
+    let is_reserved = ["False", "None", "True"].contains(&local.as_str()) || !local.starts_with(char::is_alphabetic);
+    let is_taken = is_reserved || site.read.shapes.get(name.as_str()).is_some_and(|node| node.shape.record().is_none());
     built.node.name.as_ref().filter(|_| is_taken).map_or(name, |variant| built.qualified(homed(variant).1))
 }
 

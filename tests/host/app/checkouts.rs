@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::time::Duration;
 use std::io;
 use std::process::Output;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio::process::Command;
+use tokio::time::sleep;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::record::Instance;
@@ -74,7 +76,7 @@ async fn pruned_by(trial: &Checkout, id: &str, volumes: Value) -> Result<Output,
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn prune_keeps_the_login_and_data_of_a_gone_checkout_until_its_own_engine_lists_no_volume_of_it() -> Result<(), Box<dyn Error>> {
+async fn prune_cleans_a_gone_checkout_on_its_own_engine_and_keeps_its_login_and_data_until_that_lists_no_volume_of_it() -> Result<(), Box<dyn Error>> {
     let (docker, aside) = (local_docker().await?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
     let trial = Checkout::new(&docker, "gone")?;
     trial.define(&sessions())?;
@@ -84,14 +86,11 @@ async fn prune_keeps_the_login_and_data_of_a_gone_checkout_until_its_own_engine_
 
     let away = aside.path().join("away");
     fs_err::rename(trial.root.path(), &away)?;
-    succeeded(pruning(&trial)?.output().await?)?;
-    assert_eq!(docker.project_containers(&trial.project).await?, [], "containers of the gone checkout");
-    let (own, other) = (docker.api().info().await?.id.ok_or("the engine has no ID")?, unique("engine"));
-    let (none, unlisted) = (json!({ "Volumes": [] }), json!({ "Volumes": [], "Warnings": ["volume driver unavailable"] }));
-    for (engine, volumes, refusal) in [(&other, &none, ExitCode::DataErr), (&own, &unlisted, ExitCode::Unavailable)] {
-        let Output { status, stderr, .. } = pruned_by(&trial, engine, volumes.clone()).await?;
-        assert_eq!(ExitCode::try_from(status).ok(), Some(refusal), "engine {engine} of {own} lists {volumes}: {}", String::from_utf8_lossy(&stderr));
-    }
+    let (own, none) = (docker.api().info().await?.id.ok_or("the engine has no ID")?, json!({ "Volumes": [] }));
+    succeeded(pruned_by(&trial, &unique("engine"), none.clone()).await?)?;
+    assert_eq!(docker.project_containers(&trial.project).await?, [], "containers of the gone checkout, while another engine is selected");
+    let Output { status, stderr, .. } = pruned_by(&trial, &own, json!({ "Volumes": [], "Warnings": ["volume driver unavailable"] })).await?;
+    assert_eq!(ExitCode::try_from(status).ok(), Some(ExitCode::Unavailable), "{}", String::from_utf8_lossy(&stderr));
     fs_err::rename(&away, trial.root.path())?;
     succeeded(trial.engine(&["apply"])?.output().await?)?;
     assert_eq!(connected(&trial, &original).await?.get(KEY).await?.as_deref(), Some(WORD), "the returned checkout answers its former login");
@@ -99,6 +98,18 @@ async fn prune_keeps_the_login_and_data_of_a_gone_checkout_until_its_own_engine_
     fs_err::remove_dir_all(trial.root.path())?;
     succeeded(pruned_by(&trial, &own, none).await?)?;
     assert_eq!(trial.state().await?.checkout, None, "its own engine accounts for every volume");
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_ends_an_expired_container_of_a_checkout_while_another_engine_is_selected() -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let trial = Checkout::new(&docker, "expired")?;
+    trial.define(&json!({ "local": { "containers": [{ "id": "container:web", "image": BUSYBOX, "command": ["sleep", "600"], "lifetime": { "expiring": { "time": "1s" } } }] } }))?;
+    succeeded(trial.engine(&["apply"])?.output().await?)?;
+    sleep(Duration::from_secs(2)).await;
+    succeeded(pruned_by(&trial, &unique("engine"), json!({ "Volumes": [] })).await?)?;
+    assert_eq!(docker.project_containers(&trial.project).await?, []);
     Ok(())
 }
 

@@ -83,7 +83,7 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
     let excluded = excluded.collect::<BTreeMap<_, _>>();
     let scope = Scope::write(excluded.keys()).reading([environment()]);
     let admitting = operator.claimed(run, scope, format!("apply {}", named.id.name()), async |claim| {
-        claim.require_basis(*basis).await?;
+        claim.require_basis(promotion.and_then(|promotion| promotion.expected).unwrap_or(*basis)).await?;
         let state = claim.state();
         let changes = excluded.keys().map(|address| change(&state, address.clone(), Action::Update, Value::Null));
         let graph = Graph::new(changes, &state.records)?;
@@ -95,7 +95,7 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
         Ok(claim.state().basis()?)
     });
     let current = admitting.await?;
-    Ok(promotion.map(|promotion| Promotion { expected: promotion.expected.map(|expected| if expected == *basis { current } else { expected }), ..promotion }))
+    Ok(promotion.map(|promotion| Promotion { expected: promotion.expected.and(Some(current)), ..promotion }))
 }
 
 // --- [APPLICATION]

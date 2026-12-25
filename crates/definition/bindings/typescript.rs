@@ -7,6 +7,7 @@ use genco::tokens::quoted;
 use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use itertools::{Either, Itertools};
 use serde_json::{Value, json};
+use zirbana::names::javascript_identifier;
 
 use crate::builders::{Builder, Language, Parameter, ParameterKind, Site, formatted, function_name, homed, is_identifier};
 use crate::schema::{Field, SchemaNode, SchemaType};
@@ -47,7 +48,7 @@ fn files(site: Site<'_, '_>) -> Vec<(PathBuf, String)> {
         $(for built in builders join ($['\n']) => $(function(site, built)))
         $(if let Some(provider) = site.module =>
             $['\n']
-            export const $provider = { $(for built in builders join (, ) => $(&built.name)) };
+            export const $provider = { $(for built in builders join (, ) => $(function_identifier(built))) };
         )
     };
     vec![(PathBuf::from(stem(site.module)).with_extension("ts"), formatted(&tokens))]
@@ -64,6 +65,12 @@ fn named(site: Site<'_, '_>, name: &str) -> js::Tokens {
     }
 }
 
+fn function_identifier(built: &Builder<'_>) -> String { javascript_identifier(built.name.clone()) }
+
+fn argument_identifier(parameter: &Parameter<'_>) -> String { javascript_identifier(parameter.argument().to_lower_camel_case()) }
+
+fn generic_identifier(key: &str) -> String { javascript_identifier(key.to_upper_camel_case()) }
+
 // --- [SHAPES]
 
 fn declared(site: Site<'_, '_>, shape: &str) -> Option<String> { site.builders().flat_map(Builder::declarations).any(|(_, listed, _)| listed == shape).then(|| function_name(shape)) }
@@ -75,11 +82,11 @@ fn kept<'description>(site: Site<'_, 'description>, name: &str) -> BTreeMap<&'de
 }
 
 fn bound(site: Site<'_, '_>, key: &str, kept: &SchemaNode<'_>) -> js::Tokens {
-    quote!($(key.to_upper_camel_case()) extends $(if let SchemaType::Named(_) = kept.shape { { readonly [key: string]: $(annotated(site, kept)) } } else { string }))
+    quote!($(generic_identifier(key)) extends $(if let SchemaType::Named(_) = kept.shape { { readonly [key: string]: $(annotated(site, kept)) } } else { string }))
 }
 
 fn keyed(key: &str, kept: &SchemaNode<'_>, row: &js::Tokens) -> js::Tokens {
-    if let SchemaType::Named(_) = kept.shape { quote!($(key.to_upper_camel_case())) } else { quote!({ readonly [Key in $(key.to_upper_camel_case())]: $row }) }
+    if let SchemaType::Named(_) = kept.shape { quote!($(generic_identifier(key))) } else { quote!({ readonly [Key in $(generic_identifier(key))]: $row }) }
 }
 
 fn shape(site: Site<'_, '_>, local: &str, name: &str, node: &SchemaNode<'_>, builder: Option<&str>) -> js::Tokens {
@@ -183,7 +190,7 @@ fn returned(site: Site<'_, '_>, built: &Builder<'_>, is_named: bool) -> js::Toke
 }
 
 fn documented(built: &Builder<'_>, arguments: &[&Parameter<'_>], is_composed: bool) -> js::Tokens {
-    let described = arguments.iter().filter_map(|parameter| parameter.node.doc.map(|text| format!("@param {} {text}", parameter.argument().to_lower_camel_case())));
+    let described = arguments.iter().filter_map(|parameter| parameter.node.doc.map(|text| format!("@param {} {text}", argument_identifier(parameter))));
     let described = described.chain(is_composed.then(|| "@param declarations What it holds, as the builders return it, and one object with its options.".to_owned())).join("\n");
     comment(&built.node.doc.into_iter().chain((!described.is_empty()).then_some(described.as_str())).join("\n\n"))
 }
@@ -193,7 +200,7 @@ fn call(site: Site<'_, '_>, built: &Builder<'_>) -> Value {
     let converted = built.parameters.iter().filter_map(|parameter| Some((parameter.key, site.read.conversion(&parameter.node)?)));
     let declarations = built.declarations().map(|(field, shape, single)| (function_name(shape), if single { json!(field) } else { json!([field]) }));
     let fields = [
-        ("builder", json!(built.qualified(&built.name))),
+        ("builder", json!(built.qualified(&function_identifier(built)))),
         ("kind", json!(if built.node.name.is_some() { built.shape } else { &built.name })),
         ("tag", json!(built.tag)),
         ("arguments", built.of(ParameterKind::Argument).map(|parameter| parameter.key).filter(|key| leading != Some(*key)).collect()),
@@ -208,7 +215,7 @@ fn call(site: Site<'_, '_>, built: &Builder<'_>) -> Value {
 }
 
 fn function<'description>(site: Site<'_, 'description>, built: &Builder<'description>) -> js::Tokens {
-    let (read, name, exported) = (site.read, &built.name, if site.module.is_none() { "export " } else { "" });
+    let (read, name, exported) = (site.read, &function_identifier(built), if site.module.is_none() { "export " } else { "" });
     let own = kept(site, &built.record);
     let arguments = built.of(ParameterKind::Argument).collect::<Vec<_>>();
     let given = &arguments.iter().filter_map(|argument| read.accepted(built, argument).shape.named().map(|shape| (argument.key, shape, kept(site, shape)))).find(|(.., kept)| !kept.is_empty());
@@ -223,7 +230,7 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
     });
     let generics = own.iter().map(|(key, row)| quote!($(bound(site, key, row)) = never)).chain(given.iter().map(|(_, shape, _)| quote!(Given extends $(named(site, shape))))).collect::<Vec<_>>();
     let composed = built.declarations().map(|(_, shape, _)| function_name(shape)).sorted().collect::<Vec<_>>();
-    let (is_composed, alias) = (!composed.is_empty(), &format!("{}Options", name.to_upper_camel_case()));
+    let (is_composed, alias) = (!composed.is_empty(), &format!("{}Options", generic_identifier(&built.name)));
     let rest = if is_composed {
         Some(quote!(...declarations: (Declared<$(words(&composed))>$(if stated.is_some() { $[' ']| $alias }))[]))
     } else {
@@ -235,14 +242,14 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
     };
     let signatures = forms.into_iter().map(|(taken, is_named)| {
         let parameters = taken.iter().map(|&argument| match given {
-            Some((key, ..)) if *key == argument.key => quote!($(key.to_lower_camel_case()): Given),
+            Some((key, ..)) if *key == argument.key => quote!($(argument_identifier(argument)): Given),
             _ => {
                 let accepted = read.copied(&argument.node).map_or_else(|| annotated(site, &read.accepted(built, argument)), |source| returned(site, source, true));
-                quote!($(argument.argument().to_lower_camel_case())$(if !argument.required && !is_named { ? }): $accepted)
+                quote!($(argument_identifier(argument))$(if !argument.required && !is_named { ? }): $accepted)
             }
         });
         let generics = (!generics.is_empty()).then(|| quote!(<$(for generic in &generics join (, ) => $generic)>));
-        let result = if own.is_empty() { returned(site, built, is_named) } else { quote!($(homed(built.shape).1)With<$(for key in own.keys() join (, ) => $(key.to_upper_camel_case()))>) };
+        let result = if own.is_empty() { returned(site, built, is_named) } else { quote!($(homed(built.shape).1)With<$(for key in own.keys() join (, ) => $(generic_identifier(key)))>) };
         quote! {
             $(documented(built, taken, is_composed))
             $(exported)function $name$generics($(for parameter in parameters.chain(rest.clone()) join (, ) => $parameter)): $result;
