@@ -1,29 +1,20 @@
 use core::assert_matches;
 use core::net::Ipv4Addr;
 use std::collections::BTreeSet;
-use std::path::Path;
 
-use bollard::models::HostConfig;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use zirbana_docker::containers::name_of;
-use zirbana_docker::containers::ports::published;
-use zirbana_docker::expiry::{Deadline, Lifetime, Sweep};
+use zirbana_docker::expiry::{Deadline, Lifetime};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Owner, Project};
 
-use crate::{BOUND, Outcome, echoing, engine, project, shown};
+use crate::{BOUND, Outcome, echoed, echoing, engine, port, project, refusal, remove_expired, shown, stated};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const HOUR: SignedDuration = SignedDuration::from_hours(1);
-
-async fn swept(engine: &Docker, project: &Project, deadlines: &Path, now: Timestamp) -> Result<(), Vec<DockerError>> {
-    let sweep = Sweep { namespace: &project.namespace, home: "ours", deadlines, now, helpers_before: Timestamp::UNIX_EPOCH, bound: BOUND };
-    engine.remove_expired(sweep).await.map_err(Vec::from)
-}
 
 fn expiring(project: &Project, name: &str, renews: bool, deadline: Timestamp) -> Outcome<ContainerSpec> {
     let mut spec = echoing(project, name);
@@ -43,43 +34,28 @@ async fn a_sweep_removes_what_is_past_its_deadline_and_reports_the_record_it_can
     let (engine, project, home) = (engine()?, project("expiry")?, TempDir::new()?);
     let now = Timestamp::now();
     let [before, after] = [now - HOUR, now + HOUR];
-    let stated = [
+    for (name, deadline, record) in [
         ("past", before, None),
         ("ahead", after, None),
         ("extended", before, Some(json!({ "at": after, "accepted": 4 }))),
         ("ended", after, Some(json!({ "at": before, "accepted": 4 }))),
         ("unread", before, Some(json!({ "at": "soon" }))),
-    ];
-    for (name, deadline, record) in stated {
+    ] {
         let id = engine.create(&expiring(&project, name, false, deadline)?).await?;
         record.map_or(Ok(()), |record| fs_err::write(home.path().join(id), record.to_string()))?;
     }
     engine.create(&echoing(&project, "stable")).await?;
     let theirs = project.clone().owned_by(Owner { home: "theirs".to_owned(), session: "session".to_owned(), engine: "engine".to_owned() });
     engine.create(&expiring(&theirs, "theirs", false, before)?).await?;
-    let refused = swept(&engine, &project, home.path(), now).await;
-    assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([DockerError::Decode { .. }]));
+    let [gone, away] = ["gone", "away"].map(|name| home.path().join(name));
+    for (record, held_by) in [(&gone, engine.api().info().await?.id), (&away, Some("another engine".to_owned()))] {
+        fs_err::write(record, json!({ "at": after, "accepted": 4, "engine": held_by }).to_string())?;
+    }
+    assert_matches!(refusal(remove_expired(&engine, &project, home.path(), now).await)?, DockerError::Decode { .. });
     assert_eq!(names(&engine, &project).await?, ["ahead", "extended", "stable", "theirs", "unread"].map(str::to_owned).into());
+    assert_eq!((fs_err::exists(&gone)?, fs_err::exists(&away)?), (false, true), "the record of a container that is gone, and one of a container elsewhere");
     let left = Deadline::read(&Lifetime::new(HOUR, false)?.record(&project, "ended", home.path())).await?;
     assert_eq!(left.map(|held| held.at), Some(before), "the next container of this lifetime reads when it ended");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_sweep_keeps_the_records_of_another_engine() -> Outcome<()> {
-    let (engine, project, home) = (engine()?, project("expiry")?, TempDir::new()?);
-    let now = Timestamp::now();
-    let web = expiring(&project, "web", true, now + HOUR)?;
-    let id = engine.converge(&web).await.map_err(shown)?;
-    swept(&engine, &project, home.path(), now).await.map_err(shown)?;
-    let file = home.path().join(&id);
-    let held = fs_err::read_to_string(&file)?;
-    let away = home.path().join("0".repeat(64));
-    let daemon = engine.api().info().await?.id.ok_or("Docker states no ID")?;
-    fs_err::write(&away, held.replace(&daemon, "another-engine"))?;
-    engine.remove(&id).await?;
-    swept(&engine, &project, home.path(), now).await.map_err(shown)?;
-    assert_eq!((fs_err::exists(&file)?, fs_err::exists(&away)?), (false, true));
     Ok(())
 }
 
@@ -88,22 +64,20 @@ async fn a_container_is_kept_while_clients_connect_whichever_home_sweeps_and_goe
     let (engine, project, [ours, theirs]) = (engine()?, project("expiry")?, [TempDir::new()?, TempDir::new()?]);
     let start = Timestamp::now();
     let at = |minutes: i64| start + SignedDuration::from_mins(minutes);
-    let mut spec = expiring(&project, "web", true, at(60))?;
-    spec.body.host_config = Some(HostConfig { port_bindings: serde_path_to_error::deserialize(json!({ "80/tcp": [{ "HostIp": Ipv4Addr::LOCALHOST }] }))?, ..HostConfig::default() });
+    let spec = stated(expiring(&project, "web", true, at(60))?, &json!({ "HostConfig": { "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1" }] } } }))?;
     let id = engine.converge(&spec).await.map_err(shown)?;
-    let port = published(engine.container(&id).await?.as_slice()).into_iter().next().ok_or("Docker published no port")?;
-    let deadline = async || Outcome::Ok(Deadline::read(&ours.path().join(&id)).await?.map(|held| held.at));
-    swept(&engine, &project, ours.path(), at(10)).await.map_err(shown)?;
-    swept(&engine, &project, ours.path(), at(20)).await.map_err(shown)?;
+    let daemon = engine.api().info().await?.id;
+    let deadline = async || Outcome::Ok(Deadline::read(&ours.path().join(&id)).await?.filter(|held| held.engine == daemon).map(|held| held.at));
+    remove_expired(&engine, &project, ours.path(), at(10)).await.map_err(shown)?;
+    remove_expired(&engine, &project, ours.path(), at(20)).await.map_err(shown)?;
     assert_eq!(deadline().await?, Some(at(60)), "no client connected");
-    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?;
-    client.write_all(b"!").await?;
-    client.read_exact(&mut [0]).await?;
-    swept(&engine, &project, ours.path(), at(30)).await.map_err(shown)?;
+    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port(&engine, &id).await?)).await?;
+    echoed(&mut client).await?;
+    remove_expired(&engine, &project, ours.path(), at(30)).await.map_err(shown)?;
     assert_eq!(deadline().await?, Some(at(90)), "a client connected since the last sweep");
-    swept(&engine, &project, theirs.path(), at(80)).await.map_err(shown)?;
+    remove_expired(&engine, &project, theirs.path(), at(80)).await.map_err(shown)?;
     assert_eq!(names(&engine, &project).await?, ["web".to_owned()].into(), "another home has no record of the client");
-    swept(&engine, &project, ours.path(), at(91)).await.map_err(shown)?;
+    remove_expired(&engine, &project, ours.path(), at(91)).await.map_err(shown)?;
     assert_eq!((names(&engine, &project).await?, deadline().await?), (BTreeSet::new(), None));
     Ok(())
 }
