@@ -214,11 +214,14 @@ impl Docker {
             let names = if held.names.is_empty() { vec![held.id.to_string()] } else { held.names.clone() };
             names.into_iter().partition::<Vec<_>, _>(|name| !keep(held, name))
         };
-        let unused = summaries.into_iter().filter(|summary| summary.containers == 0).map(Image::listed).filter_ok(|listed| !unneeded(listed).0.is_empty());
-        let unused = unused.collect::<Result<Vec<_>, _>>()?;
-        let removing = stream::iter(unused).map(async |listed| {
-            let Some(held) = self.image(listed.id.as_ref(), None).await? else { return Ok(Vec::new()) };
+        let listed = summaries.into_iter().map(|summary| Ok::<_, DockerError>((summary.containers == 0, Image::listed(summary)?)));
+        let unused = listed.filter_ok(|(_, image)| !unneeded(image).0.is_empty()).collect::<Result<Vec<_>, _>>()?;
+        let removing = stream::iter(unused).map(async |(is_free, image)| {
+            let Some(held) = self.image(image.id.as_ref(), None).await? else { return Ok(Vec::new()) };
             let (removed, kept) = unneeded(&held);
+            if kept.is_empty() && !is_free {
+                return Ok(Vec::new());
+            }
             let references = match (kept.as_slice(), held.digests.as_slice()) {
                 ([], []) => vec![format!("moby-dangling@{}", held.id)],
                 ([], digests) => digests.to_vec(),

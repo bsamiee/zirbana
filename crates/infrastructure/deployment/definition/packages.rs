@@ -14,13 +14,9 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) struct Installed {
-    pub(crate) path: OsString,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn install(root: &Path, host: &Host) -> Result<Installed, DeploymentError> {
+pub(crate) async fn install(root: &Path, host: &Host) -> Result<OsString, DeploymentError> {
     let present = |file: &str| fs_err::exists(root.join(file));
     let missing = || tracing::warn!("the commit holds no lockfile, so its definition runs with the packages of this machine");
     match Language::detect(root).await? {
@@ -43,7 +39,7 @@ pub(crate) async fn install(root: &Path, host: &Host) -> Result<Installed, Deplo
         Language::Python => missing(),
     }
     let path = env::join_paths(core::iter::once(root.join(".venv/bin")).chain(env::split_paths(&host.path)));
-    Ok(Installed { path: path.map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during("add the installed packages to PATH"))? })
+    path.map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during("add the installed packages to PATH"))
 }
 
 async fn run(root: &Path, host: &Host, program: &str, arguments: &[&str]) -> Result<(), DeploymentError> {

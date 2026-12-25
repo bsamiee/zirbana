@@ -76,7 +76,7 @@ pub struct PublishedService {
 pub struct Promotion {
     pub source: Option<Commit>,
     pub restores: Option<Uuid>,
-    pub expected: Option<Fingerprint>,
+    pub expected: Option<Fingerprint> = None,
 }
 
 impl fmt::Display for Applied {
