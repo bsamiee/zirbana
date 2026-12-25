@@ -224,7 +224,11 @@ fn emptied(retire_machines: Vec<Retirement>) -> Outcome<Document> {
 
 #[rstest]
 #[case::protected(Ledger { owner: None, origin: "adopt" }, "disk:restored", &[("disk:restored", ""), ("disk:ledger", "disk:ledger")])]
-#[case::needed_by_what_stays(Ledger { owner: None, origin: "adopt" }, "", &[("disk:data", ""), ("snapshot:daily", ""), ("disk:restored", "disk:restored"), ("disk:data snapshot:daily", "disk:data snapshot:daily")])]
+#[case::needed_by_what_stays(
+    Ledger { owner: None, origin: "adopt" },
+    "",
+    &[("disk:data", ""), ("snapshot:daily", ""), ("disk:restored", "disk:restored"), ("disk:data snapshot:daily", "disk:data snapshot:daily")]
+)]
 #[case::read_alone(Ledger { owner: None, origin: "existing" }, "", &[("disk:ledger", ""), ("disk:restored", "disk:restored")])]
 #[case::of_another_owner(Ledger { owner: Some(ELSEWHERE), origin: "adopt" }, "", &[("disk:ledger", ""), ("disk:restored", "disk:restored")])]
 #[tokio::test]
@@ -278,7 +282,7 @@ async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_
     let stated = ["disk:data", address].into_iter().filter(|address| address != &"machine:worker").collect::<Vec<_>>();
     account.apply(&account.document(&stated, "", ledger)?, None).await?;
     let owned = account.checkout.state().await?;
-    let (path, data) = (native(&owned, address)?, Some(address.to_owned()).filter(|_| !is_machine).into_iter().collect::<BTreeSet<_>>());
+    let (path, data) = (native(&owned, address)?, (!is_machine).then(|| address.to_owned()).into_iter().collect::<BTreeSet<_>>());
     let document = emptied(if is_machine { retired } else { Vec::new() })?;
     let (plain, hidden) = (BTreeMap::new(), BTreeMap::from([(path.clone(), unknown)]));
     account.peer().loss = Some((has_receipt, unknown));
