@@ -6,6 +6,7 @@ from functools import cache
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import pytest
@@ -41,8 +42,8 @@ match operation:
         sys.exit(asyncio.run(start()))
 try:
     result = engine.run(*arguments, timeout=1 if operation == "cancel" else None)
-except TimeoutExpired:
-    sys.exit("cancelled")
+except TimeoutExpired as late:
+    sys.exit(f"cancelled {late.stderr.decode()}")
 sys.stdout.buffer.write(result.stdout)
 sys.stderr.buffer.write(result.stderr)
 sys.exit(result.returncode)
@@ -58,9 +59,10 @@ if (operation === 'start') {
     [process.exitCode] = await once(engine.start(rest, { stdio: 'inherit' }), 'close');
 } else {
     try {
-        const { status, stdout, stderr } = await engine.run(rest, operation === 'cancel' ? { signal: AbortSignal.timeout(1000) } : {});
+        const limits = { cancel: { signal: AbortSignal.timeout(1000) }, expire: { timeout: 1000 } };
+        const { status, stdout, stderr, timedOut } = await engine.run(rest, limits[operation]);
         process.stdout.write(stdout);
-        process.stderr.write(stderr);
+        process.stderr.write(timedOut ? `cancelled ${stderr}\n` : stderr);
         process.exitCode = status;
     } catch (error) {
         if (error.name !== 'TimeoutError') throw error;
@@ -77,7 +79,7 @@ using Zirbana;
 Engine engine = new() { Directory = args[0], Environment = new Dictionary<string, string> { ["MODE"] = "production" } };
 if (args[1] == "start")
 {
-    using Process process = engine.Start(args[2..]);
+    using Process process = Process.Start(engine.Command(args[2..]))!;
     await process.WaitForExitAsync();
     return process.ExitCode;
 }
@@ -90,9 +92,9 @@ try
     Console.Error.Write(output.StandardError);
     return output.ExitStatus.ExitCode;
 }
-catch (OperationCanceledException)
+catch (OperationCanceledException late)
 {
-    Console.Error.WriteLine("cancelled");
+    Console.Error.WriteLine($"cancelled {late.Message}");
     return 1;
 }
 """
@@ -121,6 +123,14 @@ def reply(request: int, **answer: object) -> str:
     return f"echo '{json.dumps({'jsonrpc': '2.0', 'id': request, **answer})}'"
 
 
+def scripted(folder: Path, *lines: str) -> Engine:
+    """Write a shell script and return it as the engine of a folder."""
+    program = folder / "engine"
+    program.write_text("\n".join(("#!/bin/sh", *lines)), encoding="utf-8")
+    program.chmod(0o755)
+    return Engine(directory=folder, executable=program)
+
+
 # --- [FIXTURES] -------------------------------------------------------------------------
 
 
@@ -128,8 +138,10 @@ SETTINGS = {"HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "h
 HELD = reply(0, result="workbench")
 READABLE = reply(1, result={"handle": 19, "values": SETTINGS})
 UNREADABLE = reply(1, result={"handle": 19, "values": {**SETTINGS, "PORT": "0"}})
-REFUSAL = {"code": -32603, "message": "lease busy", "data": "server"}
+REFUSED = reply(1, error={"code": -32603, "message": "lease busy", "data": "server"})
+REFUSAL = pytest.raises(FixtureError, match="lease busy", check=lambda error: (error.code, error.data) == (-32603, "server"))
 LEASE = {"request": {"postgres": {}}, "instance": "shared"}
+RELEASE = {"handle": 19}
 
 
 @pytest.fixture(scope="module")
@@ -155,7 +167,7 @@ def call(tmp_path_factory: pytest.TempPathFactory) -> Callable[..., tuple[int, s
 
     def called(language: str, operation: str, folder: Path, *arguments: str, **environment: str) -> tuple[int, str, str]:
         command = (*PROGRAMS[language][0], str(folder), operation, *arguments)
-        result = subprocess.run(command, cwd=built(language), input="typed", capture_output=True, encoding="utf-8", env={**os.environ, **environment}, timeout=60, check=False)
+        result = subprocess.run(command, cwd=built(language), input="typed", capture_output=True, encoding="utf-8", env={**os.environ, **environment}, timeout=20, check=False)
         return result.returncode, result.stdout, result.stderr
 
     return called
@@ -184,16 +196,19 @@ def test_an_engine_runs_a_command_as_the_program_states_it(call: Callable[..., t
     assert answer == (37, f"<{tmp_path.resolve()}>\n<west>\n<production>\n<zwei Wörter>\n<>\n{received}", "reported\n")
 
 
-@pytest.mark.parametrize("language", PROGRAMS)
-def test_a_cancelled_command_ends_its_engine_and_waits_for_no_descendant(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str) -> None:
-    """Close the pipe an engine wrote to when it dies, while a process it started still holds its output."""
+@pytest.mark.parametrize(
+    ("language", "operation", "told"), [("python", "cancel", "cancelled stopping\n\n"), ("typescript", "cancel", "cancelled\n"), ("typescript", "expire", "cancelled stopping\n\n"), ("dotnet", "cancel", "cancelled stopping\n\n")]
+)
+def test_a_cancelled_command_lets_its_engine_finish_and_waits_for_no_descendant(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str, operation: str, told: str) -> None:
+    """Give an engine asked to stop the time to write its record, while a process it started still holds its output."""
+    command = "exec 3>held; echo >&3; cat release 3>&- & trap 'echo stopping >&2; echo applied >record; exit 1' TERM; while :; do sleep 0.1 3>&-; done"
     held, release = tmp_path / "held", tmp_path / "release"
     os.mkfifo(held)
     os.mkfifo(release)
     with os.fdopen(os.open(held, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as pipe:
         try:
-            assert call(language, "cancel", tmp_path, "-c", "exec 3>held; echo >&3; cat release 3>&- & exec sleep 90") == (1, "", "cancelled\n")
-            assert [pipe.read(1), pipe.read(1)] == [b"\n", b""]
+            assert call(language, operation, tmp_path, "-c", command) == (1, "", told)
+            assert [pipe.read(1), pipe.read(1), (tmp_path / "record").read_text(encoding="utf-8")] == [b"\n", b"", "applied\n"]
         finally:
             os.close(os.open(release, os.O_RDWR))
 
@@ -215,26 +230,49 @@ def test_an_engine_evaluates_a_definition_with_the_sdk_that_started_it(call: Cal
 
 
 @pytest.mark.parametrize(
-    ("turns", "outcome", "requests"),
+    ("turns", "divisor", "outcome", "requests"),
     [
-        pytest.param(
-            [HELD, reply(1, error=REFUSAL)],
-            pytest.raises(FixtureError, match="lease busy", check=lambda error: (error.code, error.data) == (-32603, "server")),
-            [LEASE, "closed"],
-            id="refused-fixture",
-        ),
-        pytest.param([HELD, UNREADABLE, reply(2, result=None)], pytest.raises(LookupError, match="PORT holds"), [LEASE, {"handle": 19}, "closed"], id="unreadable-settings"),
-        pytest.param([HELD, "exit 75"], pytest.raises(EOFError), [LEASE], id="engine-ending-before-its-reply"),
-        pytest.param([HELD, READABLE, f"{reply(2, result=None)}; exit 75"], pytest.raises(subprocess.CalledProcessError, match="75"), [LEASE, {"handle": 19}], id="engine-failing-after-the-release"),
+        pytest.param([HELD, REFUSED], 1, REFUSAL, [LEASE, "closed"], id="refused-fixture"),
+        pytest.param([HELD, UNREADABLE], 1, pytest.raises(LookupError, match="PORT holds"), [LEASE, "closed"], id="unreadable-settings"),
+        pytest.param([HELD, "exit 75"], 1, pytest.raises(subprocess.CalledProcessError, match="75"), [LEASE], id="engine-ending-before-its-reply"),
+        pytest.param([HELD, READABLE, REFUSED], 1, REFUSAL, [LEASE, RELEASE, "closed"], id="refused-release"),
+        pytest.param([HELD, READABLE, "exit 75"], 1, pytest.raises(subprocess.CalledProcessError, match="75"), [LEASE, RELEASE], id="engine-ending-before-its-release"),
+        pytest.param([HELD, READABLE], 0, pytest.raises(ZeroDivisionError), [LEASE, "closed"], id="failing-test"),
+        pytest.param([HELD, f"{READABLE}; exit 75"], 0, pytest.raises(ZeroDivisionError), [LEASE], id="failing-test-of-a-dead-engine"),
     ],
 )
-def test_a_failed_fixture_reports_its_cause_and_leaves_no_database_or_engine(tmp_path: Path, turns: list[str], outcome: AbstractContextManager[object], requests: list[object]) -> None:
+def test_a_failed_fixture_reports_its_cause_and_leaves_no_database_or_engine(tmp_path: Path, turns: list[str], divisor: int, outcome: AbstractContextManager[object], requests: list[object]) -> None:
     """Script the replies of an engine, which notes each request and then the end of its input."""
     note = """printf '%s\n' "$line" >>requests"""
-    engine = tmp_path / "engine"
-    engine.write_text("\n".join(("#!/bin/sh", f"\nread -r line && {note}\n".join(turns), "cat >>requests", """echo '{"params": "closed"}' >>requests""")), encoding="utf-8")
-    engine.chmod(0o755)
-    with outcome, fixture(postgres(), engine=Engine(directory=tmp_path, executable=engine)):
-        pass
+    engine = scripted(tmp_path, f"\nread -r line && {note}\n".join(turns), "cat >>requests", """echo '{"params": "closed"}' >>requests""")
+    with outcome, fixture(postgres(), engine=engine):
+        divmod(1, divisor)
 
     assert [json.loads(line)["params"] for line in (tmp_path / "requests").read_text(encoding="utf-8").splitlines()] == requests
+
+
+def test_fixtures_share_an_idle_engine_and_replace_one_that_died(tmp_path: Path) -> None:
+    """Start an engine for the first fixture, for one inside another, and after the idle ones were killed."""
+    engine = scripted(tmp_path, "echo $$ >>started", HELD, f'while read -r line; do case "$line" in *release*) {reply(1, result=None)} ;; *) {READABLE} ;; esac; done')
+    started = tmp_path / "started"
+    with fixture(postgres(), engine=engine):
+        pass
+    with fixture(postgres(), engine=engine), fixture(postgres(), engine=engine):
+        pass
+    pids = [int(pid) for pid in started.read_text(encoding="utf-8").split()]
+    for pid in pids:
+        os.kill(pid, signal.SIGKILL)
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+    with fixture(postgres(), engine=engine):
+        pass
+
+    assert (len(pids), len(started.read_text(encoding="utf-8").split())) == (2, 3)
+
+
+def test_a_missing_engine_is_reported_with_the_way_to_name_one(tmp_path: Path) -> None:
+    """Take no other `zirbana` that stands on the path."""
+    (tmp_path / "zirbana").touch(mode=0o755)
+    environment = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": str(ROOT / "sdks/python/zirbana/python")}
+    result = subprocess.run((sys.executable, "-S", "-c", "from zirbana.engine import Engine; Engine().run()"), capture_output=True, encoding="utf-8", env=environment, check=False)
+
+    assert (result.returncode, "FileNotFoundError" in result.stderr, "executable" in result.stderr) == (1, True, True)

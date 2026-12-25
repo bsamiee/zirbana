@@ -358,3 +358,27 @@ async fn a_file_is_replaced_when_the_engine_wrote_it(#[case] files: &[(&str, &st
     assert_eq!((is_new, refused), (is_written, !is_written), "{files:?}: {written:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_folder_above_a_linked_app_is_found_behind_the_link() -> Result<(), Failure> {
+    let (_temp, root) = project_tree(&[
+        ("services/api/pyproject.toml", "[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-root = \"../shared/src\""),
+        ("services/shared/src/api/__init__.py", ""),
+    ])?;
+    fs_err::os::unix::fs::symlink("../services/api", root.join("apps/api"))?;
+    let GeneratedFile { path, .. } = located(source_tree(&root), &app("python", "apps/api")?).await?;
+    assert_eq!(path, Path::new("services/shared/src/api/app_resources/__init__.py"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn runs_that_write_new_files_at_once_all_succeed_and_leave_each_whole() -> Result<(), Failure> {
+    let (_temp, root) = project_tree(&[])?;
+    let (app, text) = (app("node", ".")?, "whole ".repeat(2_000));
+    let (tree, files) = (source_tree(&root), (0..256).map(|folder| format!("{folder}/resources.ts")).collect::<Vec<_>>());
+    let runs = (0..4).flat_map(|_| &files).map(|file| tree.write([(app.id.name(), file, text.clone())]));
+    let refused = join_all(runs).await.into_iter().filter_map(Result::err).map(|(_, error)| error.to_string()).collect::<Vec<_>>();
+    let torn = files.iter().filter(|file| fs_err::read_to_string(root.join(file)).ok().as_ref() != Some(&text)).collect::<Vec<_>>();
+    assert_eq!((refused, torn), (Vec::new(), Vec::new()));
+    Ok(())
+}

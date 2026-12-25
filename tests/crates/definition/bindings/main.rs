@@ -115,6 +115,20 @@ fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Languag
 }
 
 #[test]
+fn what_a_definition_prints_and_writes_is_whole_when_its_evaluation_ends() -> Result<(), Failure> {
+    let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let program = "import { writeFile } from 'node:fs';
+writeFile('report', Buffer.alloc(2 ** 24), () => {});
+process.stderr.write('x'.repeat(2 ** 20));
+throw new Error('the last line');";
+    fs_err::write(project.path().join("backend.ts"), program)?;
+    let printed = Language::TypeScript.evaluated(project.path(), "backend").map_err(|error| error.to_string());
+    let is_whole = printed.is_err_and(|text| text.contains(&"x".repeat(1 << 20)) && text.contains("the last line"));
+    assert_eq!((is_whole, fs_err::metadata(project.path().join("report"))?.len()), (true, 1 << 24));
+    Ok(())
+}
+
+#[test]
 fn the_packages_ship_what_the_schema_renders() -> Result<(), Failure> {
     let schema = Document::schema();
     let bindings = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?;
@@ -188,6 +202,11 @@ project = backend('studio', app('api', node('api'), resources={'db': db, 'copy':
     "export default backend('studio', [app('api', node('api'))]);",
     "project = backend('studio', [app('api', node('api'))])"
 )]
+#[case::absent_declaration(
+    "backend() takes app, environment, local, or telemetry as its builder returns it",
+    "export default backend('studio', null);",
+    "project = backend('studio', None)"
+)]
 #[case::second_of_a_single_part("backend() takes one local", "export default backend('studio', local(), local());", "project = backend('studio', local(), local())")]
 #[case::record_holding_itself(
     "<file>:4: the value at `apps[0].settings.loop` holds itself",
@@ -198,22 +217,36 @@ export default backend('studio', app('api', node('api'), { settings }));",
 settings['loop'] = settings
 project = backend('studio', app('api', node('api'), settings=settings))"
 )]
-#[case::option_stated_as_undefined("<file>:2: the value at `apps[0].resources` holds undefined", "export default backend('studio', app('api', node('api'), { resources: undefined }));")]
-#[case::map_json_writes_as_nothing(
-    "<file>:2: the value at `apps[0].settings.regions` holds",
-    "export default backend('studio', app('api', node('api'), { settings: { regions: new Map([['eu', 1]]) } }));"
-)]
-#[case::promise_nobody_awaited("<file>:2: the value at `apps[0].settings.region` holds", "export default backend('studio', app('api', node('api'), { settings: { region: Promise.resolve('eu') } }));")]
 #[case::name_of_a_variable_that_is_not_set("app() takes its name as text, and was given undefined", "export default backend('studio', app(process.env.UNSET_NAME, node('api')));")]
 #[case::app_exported_in_place_of_the_backend("`backend.ts` declares no backend", "export default app('api', node('api'));")]
-#[case::whole_number_javascript_rounds(
-    "<file>:2: the value at `apps[0].settings.limit` holds 9007199254740992",
-    "export default backend('studio', app('api', node('api'), { settings: { limit: 9007199254740993 } }));"
+#[case::builder_exported_in_place_of_the_backend("`backend.ts` declares no backend", "export default backend;")]
+#[case::record_in_place_of_a_name("app() takes its name as text, and was given", "export default backend('studio', app({}, node('api')));")]
+#[case::request_in_place_of_a_key(
+    "<file>:2: the value at `apps[0].seed` holds postgres(...), which app:api declares under no key",
+    "export default backend('studio', app('api', node('api'), { seed: postgres() }));"
 )]
 fn what_no_document_can_say_is_refused_in_each_language_that_states_it(#[case] refusal: &str, #[case] typescript: &str, #[case(opt)] python: Option<&str>) {
     for (language, statements) in iter::chain([(Language::TypeScript, typescript)], python.map(|statements| (Language::Python, statements))) {
         let refusal = refusal.replace("<file>", &language.file("backend"));
         let printed = language.stated(statements).map_err(|error| error.to_string().replace('"', "'"));
-        assert!(printed.as_ref().is_err_and(|found| found.contains(&refusal)), "{language:?} printed {printed:?}");
+        assert!(printed.as_ref().is_err_and(|found| found.contains(&refusal) && !found.contains("/sdks/")), "{language:?} printed {printed:?}, and a trace ends at the line of the author");
     }
+}
+
+#[rstest]
+#[case::typescript(
+    Language::TypeScript,
+    &["undefined", "new Map([['eu', 1]])", "Promise.resolve('eu')", "9007199254740993", "NaN", "Symbol('eu')", "10n", "'\\ud800'", "node", "[new Set()]"]
+)]
+#[case::python(Language::Python, &["timedelta(1)", "{'eu'}", "b'eu'", "float('nan')", "'\\ud800'", "node", "[{1}]", "{1: 'eu'}"])]
+fn every_value_no_document_holds_is_reported_in_one_run_at_its_line(#[case] language: Language, #[case] values: &[&str]) {
+    let settings = values.iter().enumerate().map(|(index, value)| format!("'s{index}': {value},")).join("\n");
+    let (statements, first, rows) = match language {
+        Language::TypeScript => (format!("export default backend('studio', app('api', node('api'), {{ settings: {{\n{settings}\n}} }}));"), 2, 0),
+        Language::Python => (format!("from datetime import timedelta; project = backend('studio', app('api', node('api'), settings={{\n{settings}\n}}))"), 3, 1),
+    };
+    let printed = language.stated(&statements).map_err(|error| error.to_string());
+    let wanted = (0..values.len()).map(|index| format!("{}:{}: the value at `apps[0].settings.s{index}", language.file("backend"), first + rows * index));
+    let reported = printed.as_ref().map_err(|text| text.lines().map(ToOwned::to_owned).collect_vec());
+    assert!(reported.as_ref().is_err_and(|lines| lines.len() == values.len() && iter::zip(lines, wanted).all(|(found, wanted)| found.contains(&wanted))), "{reported:?}");
 }
