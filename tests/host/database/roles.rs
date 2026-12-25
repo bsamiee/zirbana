@@ -1,6 +1,7 @@
 use core::error::Error;
 use core::num::NonZero;
 use core::pin::pin;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -360,7 +361,7 @@ async fn rows_written_while_a_table_is_repacked_are_kept(#[values(None, Some("vi
     let pool = shared.connected(&declared.name);
     let mut gate = pool.acquire().await?;
     sqlx::raw_sql("SELECT pg_advisory_lock(1)").execute(&mut *gate).await?;
-    let mut repacking = pin!(declared.server.repack(&declared.name, "visit", index));
+    let mut repacking = pin!(declared.server.repack(&declared.name, "visit", index, Duration::from_mins(1)));
     let writing = async {
         until(&pool, "EXISTS (SELECT FROM pg_locks JOIN pg_database ON oid = database WHERE locktype = 'advisory' AND NOT granted AND datname = current_database())").await?;
         sqlx::raw_sql("INSERT INTO visit VALUES (4, 'bill'); UPDATE visit SET page = 'sale' WHERE id = 2; DELETE FROM visit WHERE id = 3").execute(&mut app).await?;

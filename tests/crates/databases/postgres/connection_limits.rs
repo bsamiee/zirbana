@@ -6,7 +6,7 @@ use std::io;
 
 use itertools::{Either, Itertools};
 use proptest::collection::vec;
-use proptest::prelude::{Just, Strategy, TestCaseError, any, prop_assert, prop_assert_eq, prop_oneof};
+use proptest::prelude::{Just, TestCaseError, any, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::property_test;
 use proptest::sample::Index;
 use zirbana_postgres::databases::{Claim, Database, DatabaseRefusal, SchemaState, ServerPlan};
@@ -50,7 +50,7 @@ fn limits(plan: &ServerPlan) -> (BTreeMap<&str, i32>, BTreeMap<&str, i32>) {
 // --- [LAWS] ----------------------------------------------------------------------------
 
 fn sessions_fit(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, administrators: u64) -> Result<(), TestCaseError> {
-    let ((seats, _), (direct, pooled)) = (limits(plan), demand(wanted));
+    let ((seats, _), (direct, through_pool)) = (limits(plan), demand(wanted));
     let pooler = plan.pooler_limits.as_ref().ok_or_else(|| io::Error::other("no limits for a new PgBouncer"))?;
     let through = |role: &str| pooler.users.get(role).map_or(0, |user| user.connections);
     let beside = seats.iter().map(|(&role, &total)| Ok((role, u64::try_from(total)?.saturating_sub(through(role))))).collect::<Result<BTreeMap<_, _>, TestCaseError>>()?;
@@ -62,7 +62,7 @@ fn sessions_fit(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState
     prop_assert_eq!(admitted, if files > AMPLE { ceiling } else { admitted.min(ceiling) }, "sessions admitted where the server holds {}", ceiling);
 
     let [servers, clients] = [|user: &UserLimits| user.connections, |user: &UserLimits| user.clients].map(|read| pooler.users.values().map(read).sum::<u64>());
-    prop_assert!(servers >= pooled && servers + pooler.clients < files && clients <= pooler.clients, "{servers} connections and {clients} clients on {files} descriptors: {pooler:?}");
+    prop_assert!(servers >= through_pool && servers + pooler.clients < files && clients <= pooler.clients, "{servers} connections and {clients} clients on {files} descriptors: {pooler:?}");
     prop_assert!(pooler.users.values().all(|user| user.connections <= user.clients), "a role has connections no client can use: {pooler:?}");
     for login in wanted.logins {
         let (asked, user) = (login.pooled_clients.values().sum::<u64>(), pooler.users.get(login.role).copied());

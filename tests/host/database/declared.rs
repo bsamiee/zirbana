@@ -199,9 +199,11 @@ async fn outlasts([first, second]: [&str; 2], holder: &'static str, refused: Opt
     let finishing = async { Ok::<_, Box<dyn Error>>(declared.reconcile(refused.map_or(&impatient, |_| &patient).spec(&declared)).await?) };
     let released = async {
         until(&pool, WAITING).await?;
-        Ok(transaction.commit().await?)
+        Ok::<_, Box<dyn Error>>(transaction.commit().await?)
     };
-    tokio::try_join!(finishing, released)?;
+    let (finished, freed) = tokio::join!(finishing, released);
+    finished?;
+    freed?;
     assert_eq!(declared.plan(patient.spec(&declared)).await?.changes, [], "a plan once {holder} has ended");
     Ok(declared.dropped().await?)
 }

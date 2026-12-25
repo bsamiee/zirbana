@@ -108,7 +108,7 @@ fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &
             || failed(StatusCode::NOT_FOUND),
             |removed| {
                 let copy = format!("projects/{project}/backups/{}", objects.number());
-                objects.hold(format!("v1/{copy}"), json!({ "name": copy, "instance": name, "databaseVersion": removed["databaseVersion"], "state": "SUCCESSFUL" }));
+                objects.hold(format!("v1/{copy}"), json!({ "name": copy, "instance": name, "databaseVersion": removed.get("databaseVersion"), "state": "SUCCESSFUL" }));
                 done(name)
             },
         ),

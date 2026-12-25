@@ -93,7 +93,7 @@ impl Client {
             Parting::Closed => self.requests = None,
             Parting::Garbled => self.say("work").await,
             Parting::Mistaken => self.say(completed(&json!({ "id": held.get("id"), "delivery": held.get("id") }))).await,
-            Parting::Oversized => self.say(" ".repeat(1 << 20) + r#""shutdown""#).await,
+            Parting::Oversized => self.say(format!("{}\"shutdown\"", " ".repeat(1 << 20))).await,
         }
         Ok(())
     }

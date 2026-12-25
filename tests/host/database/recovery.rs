@@ -6,7 +6,8 @@ use std::io::Cursor;
 use std::path::Path;
 use std::process::Stdio;
 
-use futures::future::try_join_all;
+use futures::TryStreamExt;
+use futures::future::join_all;
 use itertools::{EitherOrBoth, Itertools};
 use jiff::Timestamp;
 use rstest::rstest;
@@ -133,7 +134,7 @@ impl Stock {
             let text = self.server.output(&name, &["sh", "-c", HELD, STATISTICS]).await?.replace(&name, &self.source);
             Ok::<_, Box<dyn Error>>((name, text))
         });
-        Ok(try_join_all(held).await?.into_iter().chain([roles]).collect())
+        join_all(held).await.into_iter().chain([Ok(roles)]).collect::<Result<_, _>>()
     }
 
     async fn stands(&self, tag: &str, wanted: &Standing, when: &str) -> Result<(), Box<dyn Error>> {
@@ -347,7 +348,7 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
         let output = timeout(Duration::from_mins(2), engine.output()).await??;
         assert!(output.status.success(), "{} after {statement}", String::from_utf8_lossy(&output.stderr));
     }
-    let kept = storage.list_objects("archives", &format!("{}/{environment}/backups/", case.backend)).await?;
+    let kept = storage.list_objects("archives", &format!("{}/{environment}/backups/", case.backend)).try_collect::<Vec<_>>().await?;
     let [object] = kept.as_slice() else { return Err(format!("{kept:?} where the schedule keeps one archive").into()) };
     let archive = storage.s3().get_object().bucket("archives").set_key(object.key.clone()).send().await?.body.collect().await?.into_bytes();
     let container = Some(Container { docker: &case.docker, project: &case.project, name: name.as_ref() });

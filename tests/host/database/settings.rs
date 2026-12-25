@@ -7,6 +7,7 @@ use std::error::Report;
 use std::io;
 use std::net::TcpListener;
 
+use futures::future::join3;
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::Value;
@@ -216,7 +217,7 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Resul
         let queued = loop {
             let observed = server.endpoints.with_pooler(async |console| PoolerSample::observe(console).await).await?;
             let pools = serde_json::to_value(observed.ok_or("no pooler answered")?)?.get_mut("pools").map(Value::take).ok_or("a sample without pools")?;
-            let waiting = serde_json::from_value::<Vec<Pool>>(pools)?.into_iter().filter(|pool| pool.clients[1] > 0).map(|pool| (pool.database, pool.user, pool.clients[1])).collect::<Vec<_>>();
+            let waiting = Vec::<Pool>::deserialize(pools)?.into_iter().filter(|pool| pool.clients[1] > 0).map(|pool| (pool.database, pool.user, pool.clients[1])).collect::<Vec<_>>();
             if !waiting.is_empty() {
                 break waiting;
             }
@@ -226,8 +227,10 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Resul
         sqlx::raw_sql("ROLLBACK").execute(freed).await?;
         Ok::<_, Box<dyn Error>>((sampled, queued))
     };
-    let watched = timeout(PATIENCE, async { tokio::try_join!(reading, asking, watching) });
-    let (_, _, (sampled, queued)) = watched.await.map_err(|_elapsed| "no sample shows who waits, or a freed lock or connection reached nobody")??;
+    let watched = timeout(PATIENCE, join3(reading, asking, watching));
+    let (read, asked, watched) = watched.await.map_err(|_elapsed| "no sample shows who waits, or a freed lock or connection reached nobody")?;
+    let (sampled, queued) = watched?;
+    read.and(asked)?;
     assert_eq!(queued, [("shop".to_owned(), "shop".to_owned(), 1)], "clients that wait for PgBouncer");
     let locked = sampled.clients().filter(|backends| backends.wait_event_type == "Lock").map(|backends| (backends.database.as_str(), backends.role.as_deref(), backends.count));
     assert_eq!(locked.collect::<Vec<_>>(), [("shop", Some("shop"), 1)], "sessions that wait for a lock");

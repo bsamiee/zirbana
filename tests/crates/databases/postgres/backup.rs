@@ -1,4 +1,5 @@
 use rstest::rstest;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::backup::Inventory;
@@ -31,7 +32,7 @@ fn a_restore_is_refused_for_lost_data_and_reports_what_its_server_changed(#[case
     });
     let mut restored = source.clone();
     restored.as_object_mut().zip(changes.as_object()).into_iter().for_each(|(held, given)| held.extend(given.clone()));
-    let (refused, differences) = match serde_json::from_value::<Inventory>(source)?.verify(&serde_json::from_value(restored)?) {
+    let (refused, differences) = match Inventory::deserialize(source)?.verify(&Inventory::deserialize(restored)?) {
         Ok(verified) => (false, verified.changed),
         Err(PostgresError::Restore(lost)) => (true, lost.into_iter().collect()),
         Err(other) => return Err(other.into()),
