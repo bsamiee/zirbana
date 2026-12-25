@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::time::Duration;
 use std::io;
 use std::process::Output;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio::process::Command;
+use tokio::time::sleep;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::record::Instance;
@@ -96,6 +98,18 @@ async fn prune_cleans_a_gone_checkout_on_its_own_engine_and_keeps_its_login_and_
     fs_err::remove_dir_all(trial.root.path())?;
     succeeded(pruned_by(&trial, &own, none).await?)?;
     assert_eq!(trial.state().await?.checkout, None, "its own engine accounts for every volume");
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_ends_an_expired_container_of_a_checkout_while_another_engine_is_selected() -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let trial = Checkout::new(&docker, "expired")?;
+    trial.define(&json!({ "local": { "containers": [{ "id": "container:web", "image": BUSYBOX, "command": ["sleep", "600"], "lifetime": { "expiring": { "time": "1s" } } }] } }))?;
+    succeeded(trial.engine(&["apply"])?.output().await?)?;
+    sleep(Duration::from_secs(2)).await;
+    succeeded(pruned_by(&trial, &unique("engine"), json!({ "Volumes": [] })).await?)?;
+    assert_eq!(docker.project_containers(&trial.project).await?, []);
     Ok(())
 }
 

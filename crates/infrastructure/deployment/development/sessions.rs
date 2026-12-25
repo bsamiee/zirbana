@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::pin::pin;
+use core::slice;
 use core::time::Duration;
 use std::error::Report;
 use std::io::Write;
@@ -80,7 +81,7 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let listening = async {
         let claim = endpoint(home, &engine.version).claim().map_err(failed)?;
         let (identity, docker) = (home_identity(home)?, guest::connect(home).await?);
-        let (emptied, collected) = tokio::join!(docker.remove_scope(removable(&identity, engine, None), bound), cleanup::collect_sessions(Some(&docker), home, bound));
+        let (emptied, collected) = tokio::join!(docker.remove_scope(removable(&identity, engine, None), bound), cleanup::collect_sessions(slice::from_ref(&docker), home, bound));
         emptied?;
         collected.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "could not remove the objects of other engines' ended sessions"));
         Ok::<_, DeploymentError>((claim.bind().map_err(failed)?, docker, identity))

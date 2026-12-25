@@ -116,7 +116,7 @@ Each plan asks these probes, and a `port` alone, again for a running container. 
 |  [01]   | `Plan` of project, `remove_owned` | Containers and networks outside your list, or one        | Named volumes, containers with a session |
 |  [02]   | `stop_and_remove`                 | Any container you name                                   | Named volumes                            |
 |  [03]   | `remove_scope`, `reaper`          | Containers, networks and volumes of sessions, with data  | Objects without a session label          |
-|  [04]   | `remove_expired`                  | Containers past their deadline, and ended helpers        | Named volumes                            |
+|  [04]   | `Sweep::remove_expired`           | Containers past their deadline, and ended helpers        | Named volumes                            |
 |  [05]   | `prune_images`                    | Names of images that `keep` refuses, on the whole engine | Images of running or stopped containers  |
 
 Removing a container for good also deletes its anonymous volumes, unless another container uses them. Only a replacement keeps them. `Observation::storage` says which volumes of a container a removal keeps and which go. It sends the stop signal without a drain. Repeat a removal that was cut off. A plan with an empty list removes a whole project except its named volumes, which `remove_volume` deletes.
@@ -125,7 +125,7 @@ Removing a container for good also deletes its anonymous volumes, unless another
 
 `Project::owned_by` labels all objects of a project with a session, volumes included. `Docker::reaper` starts a container that removes such a `Scope` once your process ends, is killed or drops the `Reaper`. After a restart of Docker, or when `Reaper::lost` returns, call `remove_scope`.
 
-`Lifetime::labels` give a container a deadline, and `remove_expired` ends what is due when you call it. A lifetime that renews on activity keeps its record in the folder `Sweep::deadlines`. Without it, a container past its deadline gets its whole time again.
+`Lifetime::labels` give a container a deadline, and `Sweep::remove_expired` ends what is due when you call it. State every engine whose containers keep a record in the folder `Sweep::deadlines`, as it forgets the record of a container that none of them has. A lifetime that renews on activity needs its record. Without it, a container past its deadline gets its whole time again.
 
 ### [04.2]-[IMAGES]
 

@@ -232,8 +232,8 @@ fn a_preview_whose_machine_cannot_be_read_fails_with_its_plan() -> Result<(), Bo
         let Output { status, stdout, stderr } = timeout(WITHIN, staging.output()).await??;
         let told = String::from_utf8(stderr)?;
         let plan = serde_json::from_slice::<Value>(&stdout).map_err(|error| format!("{status} without a plan, {error}: {told}"))?;
-        let is_previewed = plan.pointer("/environment").and_then(Value::as_str).is_some_and(|environment| environment.starts_with("pr-7-"));
-        assert_eq!((ExitCode::try_from(status).ok(), is_previewed, delivery.served().await?), (Some(ExitCode::Unavailable), true, BTreeMap::new()), "{plan}: {told}");
+        let is_of_the_preview = plan.pointer("/environment").and_then(Value::as_str).is_some_and(|environment| environment.starts_with("pr-7-"));
+        assert_eq!((ExitCode::try_from(status).ok(), is_of_the_preview, delivery.served().await?), (Some(ExitCode::Unavailable), true, BTreeMap::new()), "{plan}: {told}");
         Ok(())
     })
 }

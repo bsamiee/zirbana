@@ -1,16 +1,19 @@
+use core::future::ready;
 use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::future::{OptionFuture, join_all};
+use futures::{StreamExt, TryFutureExt, stream};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
+use zirbana::app::process::Ready;
 use zirbana::literal;
 use zirbana::reference::LOCAL;
 use zirbana_docker::containers::labels;
@@ -45,13 +48,13 @@ pub struct Checkout {
 #[serde(deny_unknown_fields)]
 pub struct CheckoutDocker {
     pub daemon: String,
-    pub socket: String,
+    pub socket: PathBuf,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckoutError {
-    #[error("checkout `{}` uses Docker daemon `{expected}`, last reached at `{socket}`. Select its socket with DOCKER_HOST. The selected daemon is {observed}", .root.display())]
-    Daemon { root: PathBuf, expected: String, socket: String, observed: String },
+    #[error("checkout `{}` uses Docker daemon `{expected}`, last reached at `{}`. Start it, or select its socket with DOCKER_HOST. Found instead: {observed}", .root.display(), .socket.display())]
+    Daemon { root: PathBuf, expected: String, socket: PathBuf, observed: String },
     #[error("the Docker daemon for checkout `{}` did not report its native ID. Select a socket reporting an ID before changing Docker workloads", .root.display())]
     Identity { root: PathBuf },
     #[error("incomplete Docker volume list for `{}`. Records remain at `{}`. Restore the original daemon and rerun `zirbana prune`", .root.display(), .records.display())]
@@ -71,18 +74,17 @@ impl Checkout {
         let id = id.filter(|text| !text.is_empty());
         let foreign = self.docker.as_ref().filter(|held| id != Some(held.daemon.as_str()));
         foreign.map_or(Ok(()), |CheckoutDocker { daemon, socket }| {
-            Err(CheckoutError::Daemon { root: PathBuf::from(&self.folder), expected: daemon.clone(), socket: socket.clone(), observed: id.unwrap_or("unavailable or unidentified").to_owned() })
+            Err(CheckoutError::Daemon { root: PathBuf::from(&self.folder), expected: daemon.clone(), socket: socket.clone(), observed: id.unwrap_or("no daemon that states its ID").to_owned() })
         })
     }
 
     pub(crate) fn bound(self, docker: &Docker, id: Option<&str>) -> Result<Self, CheckoutError> {
         self.require(id)?;
-        let socket = match docker.host() {
-            Endpoint::Socket(path) | Endpoint::VirtualMachine(path) => format!("unix://{}", path.display()),
-            _ => "an unidentified socket".to_owned(),
-        };
-        let daemon = id.filter(|text| !text.is_empty()).ok_or_else(|| CheckoutError::Identity { root: PathBuf::from(&self.folder) })?.to_owned();
-        Ok(Self { docker: Some(CheckoutDocker { daemon, socket }), ..self })
+        match (docker.host(), id.filter(|text| !text.is_empty())) {
+            (Endpoint::Socket(socket) | Endpoint::VirtualMachine(socket), Some(daemon)) =>
+                Ok(Self { docker: Some(CheckoutDocker { daemon: daemon.to_owned(), socket: socket.to_path_buf() }), ..self }),
+            _ => Err(CheckoutError::Identity { root: self.folder.into() }),
+        }
     }
 
     async fn is_gone(&self) -> io::Result<bool> {
@@ -163,46 +165,50 @@ pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Chec
 
 // --- [REMOVAL]
 
-pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>, stop: &CancellationToken) -> Result<(Vec<PathBuf>, Vec<DeploymentError>), DeploymentError> {
-    let recorded = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;
-    let recorded = recorded.into_iter().filter(|(_, metadata)| metadata.is_dir()).map(|(records, _)| records);
-    let reached = OptionFuture::from(docker.cloned().map(identified)).await.transpose()?;
-    let removing = stream::iter(recorded).map(async |records| match records.file_name().and_then(OsStr::to_str) {
+async fn records(folder: &Path) -> Result<Vec<PathBuf>, DeploymentError> {
+    let held = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;
+    Ok(held.into_iter().filter(|(_, metadata)| metadata.is_dir()).map(|(records, _)| records).collect())
+}
+
+async fn identified(docker: Docker) -> Result<(String, Docker), DockerError> {
+    let native = docker.clone().with_request_timeout(Ready::within().into()).api().info().await?;
+    Ok((native.id.unwrap_or_default(), docker))
+}
+
+pub(super) async fn engines(folder: &Path, selected: Option<Docker>) -> Result<BTreeMap<String, Docker>, DeploymentError> {
+    let selected = OptionFuture::from(selected.map(identified)).await.transpose()?;
+    let names = records(folder).await?.into_iter().filter_map(|records| records.file_name()?.to_str().filter(|name| !name.starts_with('.')).map(str::to_owned));
+    let held = join_all(names.map(async |name| registered(folder, &name).await)).await.into_iter().filter_map(|read| read.ok()??.docker);
+    let elsewhere = held.filter(|held| selected.as_ref().is_none_or(|(daemon, _)| *daemon != held.daemon)).map(|held| held.socket).collect::<BTreeSet<_>>();
+    let reaching = elsewhere.iter().map(async |socket| {
+        let reached = ready(Docker::connect(Endpoint::socket(socket))).and_then(identified).await;
+        reached.inspect_err(|failure| tracing::debug!(error = %Report::new(failure), socket = %socket.display(), "the engine of a checkout does not answer")).ok()
+    });
+    Ok(join_all(reaching).await.into_iter().flatten().chain(selected).collect())
+}
+
+pub(super) async fn collect(engines: &BTreeMap<String, Docker>, folder: &Path, bound: NonZero<usize>, stop: &CancellationToken) -> Result<(Vec<PathBuf>, Vec<DeploymentError>), DeploymentError> {
+    let removing = stream::iter(records(folder).await?).map(async |records| match records.file_name().and_then(OsStr::to_str) {
         Some(unfinished) if unfinished.starts_with('.') => fs_err::tokio::remove_dir_all(&records).await.map(|()| None).map_err(DeploymentError::from),
-        Some(name) => remove(reached.as_ref(), folder, &Project::new(NAMESPACE, name), &records, bound).await,
+        Some(name) => remove(engines, folder, &Project::new(NAMESPACE, name), &records, bound).await,
         None => Ok(None),
     });
     let (removed, failures): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).take_until(stop.cancelled()).collect::<Vec<_>>().await.into_iter().partition_result();
     Ok((removed.into_iter().flatten().collect(), failures))
 }
 
-async fn identified(docker: Docker) -> Result<(Docker, Option<String>), DockerError> {
-    let native = docker.api().info().await?;
-    Ok((docker, native.id))
-}
-
-async fn remove(reached: Option<&(Docker, Option<String>)>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<Option<PathBuf>, DeploymentError> {
+async fn remove(engines: &BTreeMap<String, Docker>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<Option<PathBuf>, DeploymentError> {
     let Some(holding) = vacant(lock(folder, &project.name)).await? else { return Ok(None) };
     let Some(checkout) = registered(folder, &project.name).await? else { return Ok(None) };
-    let elsewhere = checkout.docker.as_ref().filter(|held| reached.and_then(|(_, daemon)| daemon.as_deref()) != Some(held.daemon.as_str())).and_then(|held| held.socket.strip_prefix("unix://"));
-    let recorded = OptionFuture::from(elsewhere.map(async |socket| identified(Endpoint::socket(Path::new(socket)).answer().await?).await)).await.transpose();
-    let recorded = recorded.unwrap_or_else(|failure| {
-        tracing::debug!(error = %Report::new(failure), folder = %Path::new(&checkout.folder).display(), "the recorded engine of a checkout does not answer");
-        None
-    });
-    let reached = recorded.as_ref().or(reached);
-    let required = checkout.require(reached.and_then(|(_, daemon)| daemon.as_deref()));
-    let reached = reached.filter(|_| checkout.docker.is_some());
+    let engine = checkout.docker.as_ref().and_then(|held| engines.get(&held.daemon));
     if !checkout.is_gone().await? {
-        let discarding = reached.filter(|_| required.is_ok()).map(|(docker, _)| discard_unneeded(docker, project, &[], &[], true, bound));
+        let discarding = engine.map(|docker| discard_unneeded(docker, project, &[], &[], true, bound));
         return OptionFuture::from(discarding).await.transpose().map(|_| None);
     }
     let root = PathBuf::from(&checkout.folder);
-    let incomplete =
-        |source: DeploymentError| source.during(format!("finish Docker cleanup for checkout `{}`. Rerun `zirbana prune` with the original Docker socket selected by DOCKER_HOST", root.display()));
+    let incomplete = |source: DeploymentError| source.during(format!("finish Docker cleanup for checkout `{}`. Rerun `zirbana prune`", root.display()));
     let observing = async {
-        required?;
-        let Some((docker, _)) = reached else { return Ok(None) };
+        let Some(docker) = engine else { return checkout.require(None).map(|()| None).map_err(DeploymentError::from) };
         let observed = docker.observe_project(project, bound).await.map_err(|failures| incomplete(failures.into()))?;
         Ok::<_, DeploymentError>(Some((docker, observed)))
     };
