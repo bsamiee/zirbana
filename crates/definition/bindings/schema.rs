@@ -21,7 +21,7 @@ pub(crate) struct Root<'description> {
 pub(crate) struct SchemaNode<'description> {
     pub(crate) doc: Option<&'description str>,
     pub(crate) role: Option<Annotation<'description>>,
-    pub(crate) name: Option<(&'description str, String)>,
+    pub(crate) name: Option<String>,
     pub(crate) shape: SchemaType<'description>,
 }
 
@@ -71,15 +71,16 @@ impl<'description> TryFrom<Keywords<'description>> for SchemaNode<'description> 
             r#enum.map(|words| SchemaType::Union(words.into_iter().map(SchemaType::Word).map(Self::bare).collect())),
         ];
         let maps = pattern_properties.into_values().chain(additional_properties).map(|item| SchemaType::Map(Box::new(item)));
-        let shape = match (all_of, stated.into_iter().flatten().chain(maps).at_most_one()) {
-            (None, Ok(shape)) => shape.or(r#type).ok_or("states no type. Give it a `type` other than `null`, a `$ref`, words, variants, items, fields or a map"),
-            _ => Err("states more than one type, as a flattened enum or map does. Give each a field of its own"),
-        }?;
-        let shape = match shape {
-            SchemaType::Union(mut members) if matches!(members.as_slice(), [Self { doc: None, role: None, .. }]) => members.swap_remove(0).shape,
-            shape => shape,
+        let plain = match r#type {
+            Some("string") => Some(SchemaType::String),
+            Some("integer") => Some(SchemaType::Integer),
+            Some("number") => Some(SchemaType::Number),
+            Some("boolean") => Some(SchemaType::Boolean),
+            Some("object") => Some(SchemaType::Record(BTreeMap::new())),
+            _ => None,
         };
-        Ok(Self { doc, role, name: None, shape })
+        let shape = stated.into_iter().flatten().chain(maps).at_most_one().ok().filter(|_| all_of.is_none()).and_then(|shape| shape.or(plain));
+        Ok(Self { doc, role, name: None, shape: shape.ok_or("states no type or more than one. A flattened enum or map needs a field of its own")? })
     }
 }
 
@@ -95,7 +96,7 @@ pub(crate) enum SchemaType<'description> {
     Record(BTreeMap<&'description str, Field<'description>>),
     Union(Vec<SchemaNode<'description>>),
     Named(&'description str),
-    Handle(&'description str),
+    Handle(String),
     Identifier(&'description str),
 }
 
@@ -117,8 +118,7 @@ struct Keywords<'description> {
     description: Option<&'description str>,
     #[serde(rename = "x-builder")]
     role: Option<Annotation<'description>>,
-    #[serde(deserialize_with = "plain")]
-    r#type: Option<SchemaType<'description>>,
+    r#type: Option<&'description str>,
     #[serde(rename = "$ref")]
     reference: Option<&'description str>,
     r#const: Option<&'description str>,
@@ -136,20 +136,6 @@ struct Keywords<'description> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn plain<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SchemaType<'de>>, D::Error> {
-    let word = UntaggedEnumVisitor::new().expecting("the name of one type, without `null`").string(|word| {
-        Ok(match word {
-            "string" => Some(SchemaType::String),
-            "integer" => Some(SchemaType::Integer),
-            "number" => Some(SchemaType::Number),
-            "boolean" => Some(SchemaType::Boolean),
-            "object" => Some(SchemaType::Record(BTreeMap::new())),
-            _ => None,
-        })
-    });
-    word.deserialize(deserializer)
-}
 
 fn additional<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SchemaNode<'de>>, D::Error> {
     UntaggedEnumVisitor::new()

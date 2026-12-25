@@ -97,6 +97,16 @@ async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it()
 }
 
 #[tokio::test]
+async fn a_folder_of_thousands_of_small_files_is_built() -> Result<(), Box<dyn Error>> {
+    let (docker, run) = (local_docker().await?, unique("page"));
+    let pages = (0..8_000).map(|page| (format!("apps/docs/public/pages/{page}.html"), format!("{run} {page}"))).collect::<Vec<_>>();
+    let pages = pages.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>();
+    let image = Box::pin(built(&docker, "files", Content::Files { folder: "./apps/docs/public".into(), from: None }, &pages)).await?;
+    assert!(docker.acquire(&image, None).await?.has_digest(&image.digest));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_build_returns_what_its_command_said_and_one_no_engine_can_run_is_refused_before_it_starts() -> Result<(), Box<dyn Error>> {
     let (docker, script) = (local_docker().await?, "printf 'fixture refused the build\\n' >&2; exit 17");
     let application = Application { command: Some(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]), ..application(Ecosystem::Node { folder: "./".into() }) };
