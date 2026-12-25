@@ -41,7 +41,11 @@ Editors complete the options of each builder, and in an `override` the keys of i
 
 `zirbana generate` writes the app's resource readers. Import `getDb` to read one connection. Install `postgres` (`^4.3.0`) for generated PostgreSQL queries. With `postgres({ queries: './queries' })`, generation needs Docker. Import `queries` from the same module, give duplicate result columns distinct aliases, and call `await queries.db.search(sql, term)` on a Postgres.js client or transaction for `search.sql`.
 
-Import `send` and `work` from `zirbana/jobs`. Call `await send(transaction, getReceipts(), payload)` inside the transaction that records the change. Use `bigint` for integers outside the safe `number` range. On the receiving side, `await work(getReceipts(), handler, { signal, slots: 10 })` runs up to ten handlers at once and drains when the caller aborts. Use the handler's own signal to stop work when a delivery expires.
+Import `send` and `work` from `zirbana/jobs`. Call `await send(transaction, getReceipts(), payload)` inside the transaction that records the change. Use `bigint` for integers outside the safe `number` range.
+
+Jobs run at least once. Write each handler so that it can run again for the same job, after a retry, a lost worker or an upgrade of the engine. `job.id` is the same on every attempt, so use it to name an outside effect. Record a result with `job.step`, and later attempts read it back. The [jobs library](../../../crates/messaging/jobs/README.md) lists what repeats a job.
+
+On the receiving side, `await work(getReceipts(), handler, { signal, slots: 10 })` runs up to ten handlers at once and drains when the caller aborts. Use the handler's own signal to stop work when a delivery expires.
 
 | [INDEX] | [CLIENT]                 | [TRANSACTION]                                                                                            |
 | :-----: | :----------------------- | :------------------------------------------------------------------------------------------------------- |

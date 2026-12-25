@@ -23,8 +23,11 @@ Run commands from the checkout's root in its shell. Select the packages you chan
 
 Commands that agents call as `cargo`, `pnpm`, `uv`, `docker`, `pytest`, `ty`, `tsc` or `oxlint` run in the checkout's Boat sandbox, and the files they change come back. `devSandbox` in [`flake.nix`](../../flake.nix) defines it.
 
-- Type each command as you would on this machine. `node`, `ruff` and `git` run here, and so do calls that need sources alone, such as `cargo fmt`, `cargo metadata` and `uv lock`
-- Run `flakenv reload` after you merge a change of `flake.nix` or `flake.lock`
+- Type each command as you would on this machine. `node`, `ruff` and `git` run here
+- Calls that need sources alone run here too, such as `cargo fmt`, `cargo metadata` and `uv lock`
+- Run a whole shell line in the sandbox with `boatparty run sh -c '<line>'`
+- In a plain `sh -c '<line>'` only the routed programs go there, and the rest of the line changes this machine
+- After you merge a change of `flake.nix` or `flake.lock`, the first command can still use the old sandbox file. The second uses the new one
 - Read the last line of a failed run. Above 30% CPU steal, repeat a case that failed on time before you look for a defect
 - Run `boatparty release` when a checkout's work is finished
 - Use `env -u BOATPARTY_ROUTE flakenv exec -- <command>` to run a command on this machine

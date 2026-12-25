@@ -1,4 +1,4 @@
-#![feature(default_field_values)]
+#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 use core::assert_matches;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};

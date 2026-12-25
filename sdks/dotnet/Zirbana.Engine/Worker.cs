@@ -23,11 +23,11 @@ public sealed record Outcome
 
     public static Outcome Completed { get; } = new("completed");
 
-    public static Outcome Failed { get; } = new("failed");
-
     internal string Json { get; }
 
-    public static Outcome Retry(TimeSpan? delay = null) => new(new JsonObject { ["retry"] = new JsonObject { ["delay"] = Duration(delay) } });
+    public static Outcome Retry(TimeSpan? delay = null, string? reason = null) => new(new JsonObject { ["retry"] = new JsonObject { ["delay"] = Duration(delay), ["reason"] = reason } });
+
+    public static Outcome Failed(string? reason = null) => new(new JsonObject { ["failed"] = new JsonObject { ["reason"] = reason } });
 
     internal static JsonNode? Duration(TimeSpan? stated, [CallerArgumentExpression(nameof(stated))] string? name = null)
     {
@@ -168,13 +168,14 @@ public sealed partial class Engine
         ActivityContext.TryParse(job.Headers.GetValueOrDefault("traceparent"), job.Headers.GetValueOrDefault("tracestate"), isRemote: true, out ActivityContext sender);
         using Activity? activity = Activities.StartActivity($"process {queue.Name}", ActivityKind.Consumer, sender);
         activity?.SetTag("messaging.operation.name", "process").SetTag("messaging.destination.name", queue.Name).SetTag("messaging.message.id", job.Id);
-        string outcome = Outcome.Retry().Json;
+        string outcome;
         try
         {
             outcome = (await handler(job, cancelled).ConfigureAwait(false)).Json;
         }
         catch (Exception error)
         {
+            outcome = Outcome.Retry(reason: $"{error.GetType()}: {error.Message}").Json;
             activity?.AddException(error).SetStatus(ActivityStatusCode.Error);
             try
             {

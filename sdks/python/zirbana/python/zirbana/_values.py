@@ -1,30 +1,12 @@
 """What the generated builders return, and the calls that make it."""
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import sys
 from types import CodeType, FunctionType
-from typing import Any, NamedTuple, override, Protocol, SupportsIndex
 lazy import re
+lazy from typing import Any
 
 # --- [TYPES] ----------------------------------------------------------------------------
-
-
-class ListOf[Item](Protocol):
-    """A sequence of items. Text is refused, as it is a sequence of its characters."""
-
-    def __contains__(self, item: object, /) -> bool: ...
-    def __getitem__(self, index: SupportsIndex, /) -> Item: ...
-    def __iter__(self) -> Iterator[Item]: ...
-    def __len__(self) -> int: ...
-
-
-class Call(NamedTuple):
-    """Instruction that called a builder, and the document's field for each of the builder's parameters."""
-
-    code: CodeType
-    instruction: int
-    builder: CodeType
-    fields: Sequence[str]
 
 
 class Declaration:
@@ -32,33 +14,49 @@ class Declaration:
 
     __slots__ = ("_call", "_children", "_record", "_reference", "_tag")
 
-    def __init__(self, record: object, reference: str | None, tag: str | None = None, call: Call | None = None, children: Mapping[str, Any] = frozendict(), /) -> None:
-        """Hold a record, the address others refer to it by, and the parts that have an address of their own."""
+    def __init__(
+        self, record: object, reference: str | None, tag: str | None = None, call: tuple[CodeType, int, CodeType, Sequence[str]] | None = None, children: Mapping[str, Any] = frozendict(), /
+    ) -> None:
+        """Hold a record, the address others refer to it by, and the parts that have an address of their own.
+
+        `call` is the code and instruction that called a builder, the builder's code, and the field of each of its parameters.
+        """
         self._record = record
         self._reference = reference
         self._tag = tag
         self._call = call
         self._children = children
 
-    @override
     def __repr__(self) -> str:
         """Address other records refer to it by, or the name of its builder."""
-        return self._reference or f"{_builder(type(self))}(...)"
+        match self:
+            case Declaration(_reference=None, _call=(_, _, builder, _)):
+                return f"{_spelled(type(self).__module__, builder.co_name)}(...)"
+            case _:
+                return str(self._reference)
 
 
-class Owned(NamedTuple):
+class Owned:
     """Rows declared where they stand. Everywhere else a declaration is written as a reference."""
 
-    rows: Mapping[str, object] | Sequence[object]
+    __slots__ = ("rows",)
+
+    def __init__(self, rows: Mapping[str, object] | Sequence[object], /) -> None:
+        """Hold the rows of one field."""
+        self.rows = rows
 
 
-class Children(NamedTuple):
+class Children:
     """Field whose rows get an address of their own, and the row an omitted field implies."""
 
-    field: str
-    kind: str
-    implied: str
-    made: type[Declaration]
+    __slots__ = ("field", "implied", "kind", "made")
+
+    def __init__(self, *, field: str, kind: str, implied: str, made: type[Declaration]) -> None:
+        """Hold the field, the kind and class of its rows, and the key of the implied one."""
+        self.field = field
+        self.kind = kind
+        self.implied = implied
+        self.made = made
 
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
@@ -159,7 +157,7 @@ def build[Made: Declaration](
     """
     builder = sys._getframe(1)
     caller = builder.f_back or builder
-    call = Call(caller.f_code, caller.f_lasti, builder.f_code, tuple(stated))
+    call = caller.f_code, caller.f_lasti, builder.f_code, tuple(stated)
     record = {field: value for field, value in stated.items() if value is not None} | _composed(made, declarations, one, many)
     address = reference or (record.get("id") if tag is None else None)
     match children, record.get(children.field) if children else None:

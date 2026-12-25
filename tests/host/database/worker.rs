@@ -116,12 +116,11 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
     time::timeout(Duration::from_secs(120), run(&server)).await?
 }
 
-pub(super) async fn leased(pool: &PgPool, queue: &str, lease: &str) -> Result<(String, String), sqlx::Error> {
-    let (id, delivery) = sqlx::query_as::<_, (Uuid, Uuid)>("SELECT id, delivery FROM jobs.lease($1, 5, 1, $2::interval, NULL)").bind(queue).bind(lease).fetch_one(pool).await?;
-    Ok((id.to_string(), delivery.to_string()))
+pub(super) async fn leased(pool: &PgPool, queue: &str, lease: &str) -> Result<(Uuid, Uuid), sqlx::Error> {
+    sqlx::query_as("SELECT id, delivery FROM jobs.lease($1, ARRAY[uuidv7()], 5, $2::interval, NULL)").bind(queue).bind(lease).fetch_one(pool).await
 }
 
-pub(super) fn lease(id: &str, delivery: &str) -> Lease { Lease { id: id.to_owned(), delivery: delivery.to_owned(), attempt: NonZero::<u32>::MIN } }
+pub(super) const fn lease(id: Uuid, delivery: Uuid) -> Lease { Lease { id, delivery, attempt: NonZero::<u32>::MIN } }
 
 pub(super) async fn relay(source: &PgPool, target: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     let receipts = accepted(source, target).await?;

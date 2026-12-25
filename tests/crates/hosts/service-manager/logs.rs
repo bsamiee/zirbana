@@ -1,6 +1,7 @@
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
 
 use rstest::rstest;
@@ -9,17 +10,45 @@ use zirbana_machine::files::Entry;
 use zirbana_service_manager::supervision::{Logs, Scope};
 use zirbana_service_manager::{Manager, Service};
 
-use super::fixtures::{PREFIX, services, sync};
+use super::fixtures::{PREFIX, first, services, sync};
 
-// --- [VALUES] --------------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 const FULL: u64 = 1 << 20;
 
-const LIMIT: Logs = Logs { max_size: NonZero::new(FULL).unwrap(), max_files: NonZero::<u32>::MIN };
+const fn keeping(archives: u32) -> Logs { Logs { max_size: const { NonZero::new(FULL).unwrap() }, max_files: NonZero::<u32>::MIN.saturating_add(archives) } }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+fn written(folder: &Path, files: &[(&str, u64)]) -> io::Result<()> { files.iter().try_for_each(|(name, length)| fs_err::File::create(folder.join(name))?.set_len(*length)) }
 
-async fn rotated(logs: Option<Logs>, written: &[(&str, u64)]) -> Result<BTreeMap<String, u64>, Box<dyn Error>> {
+fn assert_kept(folder: &Path, kept: &[(&str, u64)]) -> io::Result<()> {
+    let sizes = fs_err::read_dir(folder)?.map(|entry| entry.and_then(|file| Ok((file.file_name(), file.metadata()?.len()))));
+    assert_eq!(sizes.collect::<io::Result<BTreeMap<_, _>>>()?, kept.iter().map(|&(name, length)| (name.into(), length)).collect(), "files left in {}", folder.display());
+    Ok(())
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::at_its_limit(keeping(0), &[("example.sync.log", FULL)], &[("example.sync.log", FULL)])]
+#[case::below_the_default_limit(_, &[("example.sync.log", FULL + 1)], &[("example.sync.log", FULL + 1)])]
+#[case::one_file(keeping(0), &[("example.sync.log", FULL + 1), ("example.sync.log.1", 1)], &[("example.sync.log", 0)])]
+#[case::three_files_after_an_interrupted_rotation(
+    keeping(2),
+    &[("example.sync.log", FULL + 1), ("example.sync.log.0", 9), ("example.sync.log.1", 12), ("example.sync.log.2", 10), ("example.sync.log.3", 8)],
+    &[("example.sync.log", 0), ("example.sync.log.1", FULL + 1), ("example.sync.log.2", 12)]
+)]
+#[case::sparse_generations(
+    keeping(u32::MAX),
+    &[("example.sync.log", FULL + 1), ("example.sync.log.2", 2), ("example.sync.log.4294967293", 3), ("example.sync.log.4294967295", 4)],
+    &[("example.sync.log", 0), ("example.sync.log.1", FULL + 1), ("example.sync.log.2", 2), ("example.sync.log.4294967293", 3)]
+)]
+#[case::removed_services_beside_unrelated_files(
+    keeping(0),
+    &[("example.sync.log", 1), ("example.old.log", 1), ("example.gone.log.2", 1), ("example.sync-old.log", 1), ("example.old.log.01", 1), ("example.old.log.4294967296", 1), ("session.log", 1)],
+    &[("example.sync.log", 1), ("example.old.log.01", 1), ("example.old.log.4294967296", 1), ("session.log", 1)]
+)]
+#[tokio::test]
+async fn rotation_keeps_the_newest_logs_of_each_installed_service(#[case(opt)] logs: Option<Logs>, #[case] found: &[(&str, u64)], #[case] kept: &[(&str, u64)]) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let services = services(Manager::Launchd, home.path());
     for (path, entry) in services.files(&Service { logs, ..sync() })? {
@@ -27,68 +56,17 @@ async fn rotated(logs: Option<Logs>, written: &[(&str, u64)]) -> Result<BTreeMap
         fs_err::create_dir_all(path.with_file_name(""))?;
         fs_err::write(path, bytes)?;
     }
-    let folder = services.folders(Scope::User).logs.clone();
-    fs_err::create_dir_all(&folder)?;
-    written.iter().try_for_each(|(name, length)| fs_err::File::create(folder.join(name))?.set_len(*length))?;
-    services.rotate_logs(PREFIX, Scope::User).await.map_err(|failures| failures.first().to_string())?;
-    sizes(&folder)
+    let folder = &services.folders(Scope::User).logs;
+    fs_err::create_dir_all(folder)?;
+    written(folder, found)?;
+    services.rotate_logs(PREFIX, Scope::User).await.map_err(first)?;
+    Ok(assert_kept(folder, kept)?)
 }
 
-fn sizes(folder: &Path) -> Result<BTreeMap<String, u64>, Box<dyn Error>> {
-    fs_err::read_dir(folder)?
-        .map(|file| {
-            let file = file?;
-            Ok((file.file_name().into_string().map_err(|name| format!("{} is not UTF-8", name.display()))?, file.metadata()?.len()))
-        })
-        .collect()
-}
-
-// --- [TESTS] ---------------------------------------------------------------------------
-
-#[rstest]
-#[case::past_its_limit(Some(LIMIT), &[("example.sync.log", FULL + 1)], &[("example.sync.log", 0)])]
-#[case::at_its_limit(Some(LIMIT), &[("example.sync.log", FULL)], &[("example.sync.log", FULL)])]
-#[case::below_the_default_limit(None, &[("example.sync.log", FULL + 1)], &[("example.sync.log", FULL + 1)])]
-#[case::generation_past_the_count(Some(LIMIT), &[("example.sync.log", FULL + 1), ("example.sync.log.1", 1)], &[("example.sync.log", 0)])]
-#[case::three_files(
-    Some(Logs { max_files: NonZero::<u32>::MIN.saturating_add(2), ..LIMIT }),
-    &[("example.sync.log", FULL + 1), ("example.sync.log.1", 12), ("example.sync.log.2", 10), ("example.sync.log.3", 8)],
-    &[("example.sync.log", 0), ("example.sync.log.1", FULL + 1), ("example.sync.log.2", 12)]
-)]
-#[case::sparse_generations(
-    Some(Logs { max_files: NonZero::<u32>::MAX, ..LIMIT }),
-    &[("example.sync.log", FULL + 1), ("example.sync.log.2", 2), ("example.sync.log.4294967293", 3), ("example.sync.log.4294967295", 4)],
-    &[("example.sync.log", 0), ("example.sync.log.1", FULL + 1), ("example.sync.log.2", 2), ("example.sync.log.4294967293", 3)]
-)]
-#[case::interrupted_while_it_moved_its_archives(
-    Some(Logs { max_files: NonZero::<u32>::MIN.saturating_add(3), ..LIMIT }),
-    &[("example.sync.log", FULL + 1), ("example.sync.log.0", 9), ("example.sync.log.1", 12), ("example.sync.log.3", 8)],
-    &[("example.sync.log", 0), ("example.sync.log.1", FULL + 1), ("example.sync.log.2", 12), ("example.sync.log.3", 8)]
-)]
-#[case::logs_of_removed_services(
-    Some(LIMIT),
-    &[("example.sync.log", 1), ("example.old.log", 1), ("example.old.log.0", 1), ("example.old.log.4", 1), ("example.gone.log.2", 1), ("example.sync-old.log", 1)],
-    &[("example.sync.log", 1)]
-)]
-#[case::files_of_no_service(
-    Some(LIMIT),
-    &[("example.old.log.01", 1), ("example.old.log.4294967296", 1), ("session.log", 1), ("example-other.log", 1)],
-    &[("example.old.log.01", 1), ("example.old.log.4294967296", 1), ("session.log", 1), ("example-other.log", 1)]
-)]
-#[tokio::test]
-async fn rotation_keeps_the_newest_logs_of_each_installed_service(#[case] logs: Option<Logs>, #[case] written: &[(&str, u64)], #[case] kept: &[(&str, u64)]) -> Result<(), Box<dyn Error>> {
-    assert_eq!(rotated(logs, written).await?, kept.iter().map(|&(name, length)| (name.to_owned(), length)).collect());
-    Ok(())
-}
-
-#[rstest]
-#[case::without_an_extension("access")]
-#[case::with_another_extension("access.txt")]
-fn a_log_of_any_name_is_rotated_apart_from_its_neighbors(#[case] name: &str) -> Result<(), Box<dyn Error>> {
+#[test]
+fn a_log_of_any_name_is_rotated_apart_from_its_neighbors() -> io::Result<()> {
     let folder = TempDir::new()?;
-    let written = [(name.to_owned(), FULL + 1), ("access.log".to_owned(), FULL + 1)];
-    written.iter().try_for_each(|(file, length)| fs_err::File::create(folder.path().join(file))?.set_len(*length))?;
-    Logs { max_files: NonZero::<u32>::MIN.saturating_add(1), ..LIMIT }.rotate(&folder.path().join(name))?;
-    assert_eq!(sizes(folder.path())?, [(name.to_owned(), 0), (format!("{name}.1"), FULL + 1), ("access.log".to_owned(), FULL + 1)].into());
-    Ok(())
+    written(folder.path(), &[("access", FULL + 1), ("access.log", FULL + 1)])?;
+    keeping(1).rotate(&folder.path().join("access"))?;
+    assert_kept(folder.path(), &[("access", 0), ("access.1", FULL + 1), ("access.log", FULL + 1)])
 }

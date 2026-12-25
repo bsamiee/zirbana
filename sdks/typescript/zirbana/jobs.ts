@@ -80,7 +80,7 @@ export interface Job {
     /** What the sender stated, and `schedule` with the name of the schedule that sent the job. */
     readonly headers: Readonly<Record<string, string>>;
     readonly payload: unknown;
-    /** Run the effect once and record its result, which this and every later attempt gets back. A job cannot pass a step whose effect threw, so return a failure you expect. */
+    /** Run the effect and record its result, which every later attempt gets back without running it. An attempt lost before the record runs the effect again. A job cannot pass a step whose effect threw, so return a failure you expect. */
     step<Result>(name: string, effect: () => Result | PromiseLike<Result>): Promise<Recorded<Result>>;
     /** Suspend the job and free its slot. The handler runs again from its start after the duration and then passes this call. */
     sleep(duration: Duration): Promise<void>;
@@ -382,7 +382,7 @@ const run = async (
     if (failure !== undefined) throw new Error(`The worker of ${name} ${failure}`, typeof ended === 'object' ? ended : undefined);
 };
 
-/** Run the handler for each job of a queue until a drain, which starts no further job and waits for the running ones. */
+/** Run the handler for each job of a queue, at least once, until a drain, which starts no further job and waits for the running ones. */
 export const work = (queue: QueueReceiver, handler: Handler, options: WorkOptions = {}): Promise<void> => run(queue, handler, options);
 
 /** Run the handler for each record of a stream, as `work` does for a queue. Workers of one name share the records, and each name gets all of them. */

@@ -21,12 +21,13 @@ postgres = ["zirbana-jobs/postgres"]
 [dependencies]
 futures.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
-proptest.workspace = true
+proptest = { workspace = true, features = ["attr-macro"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["rt", "time"] }
+uuid.workspace = true
 zirbana-jobs.workspace = true
 
 [dev-dependencies]
