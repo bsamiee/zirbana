@@ -23,6 +23,14 @@ fn keeping(name: &str, stated: &Value) -> Value {
     with(with(app(name, &json!({}), &json!({ "serve": serve })), &image), stated)
 }
 
+fn storing(containers: &[(&str, Value)]) -> Value {
+    let stated = containers.iter().map(|(name, options)| {
+        let store = json!({ "id": format!("container:{name}"), "image": ServiceEngine::Seaweedfs.image().to_string(), "command": ["master"], "keep": { "stop": { "within": "1s" } } });
+        with(store, options)
+    });
+    json!({ "containers": stated.collect::<Vec<_>>() })
+}
+
 async fn marks(machine: &Machine, name: &str, replicas: usize) -> Result<Vec<String>, Box<dyn Error>> {
     let reading = (1..=replicas).map(async |replica| {
         let (unit, command) = (machine.project.container_name(format_args!("app.{name}.serve.{replica}")), ["cat", "/data/mark"].map(str::to_owned));
@@ -129,13 +137,7 @@ async fn a_copy_keeps_its_volume_when_its_machine_takes_the_name_of_a_former_one
 #[tokio::test]
 async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("container-volume").await?;
-    let declare = |containers: &[(&str, Value)]| {
-        let stated = containers.iter().map(|(name, options)| {
-            let store = json!({ "id": format!("container:{name}"), "image": ServiceEngine::Seaweedfs.image().to_string(), "command": ["master"], "keep": { "stop": { "within": "1s" } } });
-            with(store, options)
-        });
-        machine.define(&json!([]), &json!({ "containers": stated.collect::<Vec<_>>() }))
-    };
+    let declare = |containers: &[(&str, Value)]| machine.define(&json!([]), &storing(containers));
     let run = async |name: &str, script: &str| -> Result<String, Box<dyn Error>> {
         let command = ExecConfig { cmd: Some(["sh", "-c", script].map(str::to_owned).into()), ..ExecConfig::default() };
         Ok(String::from_utf8(machine.docker.output(&machine.project.container_name(name), command).await?)?)
@@ -157,5 +159,27 @@ async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Res
         ("kept", false),
         "another container under the former name has a volume of its own"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plan_names_the_volume_that_a_container_under_a_former_name_finds() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("container-return").await?;
+    let declare = |containers: &[(&str, Value)]| machine.define(&json!([]), &storing(containers));
+    declare(&[("store", json!({}))])?;
+    machine.converge().await?;
+    declare(&[("archive", json!({ "aliases": ["container:store"] }))])?;
+    machine.converge().await?;
+    let mounts = machine.docker.container(&machine.project.container_name("archive")).await?.and_then(|held| held.mounts).unwrap_or_default();
+    let volumes = mounts.into_iter().filter_map(|mount| mount.name).collect::<Vec<_>>();
+    assert_ne!(volumes, Vec::<String>::new(), "the image declares a volume");
+    declare(&[])?;
+    machine.converge().await?;
+
+    declare(&[("store", json!({}))])?;
+    let Output { stdout, stderr, .. } = machine.engine(&["plan", "production"]).output().await?;
+    let (printed, failed) = (String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+    let is_told = |volume: &String| printed.lines().any(|line| line.contains("container:store") && line.contains(volume.as_str()));
+    assert!(volumes.iter().all(is_told), "{volumes:?}: {printed}{failed}");
     Ok(())
 }
