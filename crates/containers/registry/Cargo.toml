@@ -42,7 +42,7 @@ hex.workspace = true
 hmac-sha256.workspace = true
 http-range-header = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["http1", "server"], optional = true }
-hyper-util = { workspace = true, features = ["service"], optional = true }
+hyper-util = { workspace = true, features = ["service", "tokio"], optional = true }
 itertools = { workspace = true, features = ["use_std"] }
 oci-client.workspace = true
 oci-spec = { workspace = true, features = ["distribution", "image"] }
