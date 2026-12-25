@@ -23,6 +23,7 @@ use zirbana_docker::{Daemon, Docker, DockerError, Label, Project};
 use zirbana_jobs::postgres::RelayGroup;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
+use zirbana_placement::catalog::memory_limit;
 use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
 use zirbana_service_manager::ServiceId;
@@ -238,7 +239,7 @@ impl<'run> LocalEnvironment<'run> {
     async fn schemas(&self) -> (SchemaInputs, Vec<(Address, DeploymentError)>) { SchemaInputs::capture(&self.host.root, &self.resources.instances, self.bound).await }
 
     fn resolved(&self, inputs: &SchemaInputs) -> (Services<'_>, Vec<(Address, DeploymentError)>) {
-        Services::resolve(&self.project, &self.resources.instances, &self.document.local.postgres, self.bound, inputs)
+        Services::resolve(&self.project, &self.resources.instances, &self.document.local.postgres, self.bound, inputs, |instance| memory_limit(instance.category))
     }
 
     fn keeps(&self, state: &Snapshot, address: &Address) -> bool { state.protection(address).is_some() && !self.resources.dependencies(self.document).declares(address) }

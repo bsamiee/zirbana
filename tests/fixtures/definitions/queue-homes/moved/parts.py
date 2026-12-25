@@ -17,7 +17,7 @@ store = app(
     node("./apps/shop", env={"MODE": "standard"}),
     processes={"fill": {"run": {"seed": main}}, "web": {"port": 3000}},
     settings={"beta": False, "retries": 3, "region": "eu"},
-    resources={"billing": accounts["processes"]["work"], "invoices": bills, "db": main},
+    resources={"billing": accounts.processes["work"], "invoices": bills, "db": main},
 )
 letters = queue("letters")
 post = app("mail", node("./apps/mail"), resources={"letters": receive(letters)})

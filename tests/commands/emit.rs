@@ -280,7 +280,7 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
         "project = backend(\"tools\", local(container(\"a\", image=\"busybox:1.37.0\", keep={\"attempts\": float(\"nan\")})))\n",
     ))],
     ExitCode::DataErr,
-    &["`backend.py` declares a backend JSON cannot hold: ", "Out of range float values", FAILED_PYTHON],
+    &["`backend.py` declares a backend JSON cannot hold: backend.py:3: ", "`local.containers[0].keep.attempts` holds nan", FAILED_PYTHON],
 )]
 fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(files)?;
