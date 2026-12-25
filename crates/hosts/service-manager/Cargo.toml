@@ -96,6 +96,7 @@ zirbana-terminal = { workspace = true, features = ["serde"], optional = true }
 
 [dev-dependencies]
 fs-err = { workspace = true, features = ["tokio"] }
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 tempfile.workspace = true
