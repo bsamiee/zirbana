@@ -65,8 +65,7 @@ fn team() -> Result<digitalocean::Team, ProviderError> { Ok(digitalocean::Team::
 
 fn held(failure: Option<&str>, state: Option<State>) -> Observation<Server> {
     let (capacity, sources) = (Some(capacity("large", Some(2), Some(100))), Some([Source::SecurityGroup("sg-1".to_owned())].into()));
-    let server =
-        Server { engine: Engine::Postgres, edition: None, version: None, capacity, state, role: Role::Primary, zone: None, network: None, sources, endpoints: Vec::new(), connection_name: None };
+    let server = Server { engine: Engine::Postgres, version: None, capacity, state, role: Role::Primary, zone: None, network: None, sources, endpoints: Vec::new(), connection_name: None };
     Observation { failure: failure.map(str::to_owned), ..Observation::new("orders", "orders", None, false, server) }
 }
 
