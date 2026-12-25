@@ -7,6 +7,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use rustls_pki_types::DnsName;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use super::configuration::{Router, Tls, host_name, host_rule};
@@ -88,7 +89,7 @@ impl<H: Host> Proxy<H> {
     async fn order(&self, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
         let started = Instant::now();
         let left = || within.saturating_sub(started.elapsed());
-        let file = format!("certificates-{}", hex::encode(hmac_sha256::Hash::hash(names.iter().join(",").as_bytes())));
+        let file = format!("certificates-{}", hex::encode(Sha256::digest(names.iter().join(",").as_bytes())));
         let orders = orders(&format!("{file}_{}", Timestamp::now().as_nanosecond()), resolver, names);
         let attempt = async || {
             let placed = self.install(&file, &orders, left()).await;

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use bollard::query_parameters::ListContainersOptions;
 use futures::future::OptionFuture;
-use hmac_sha256::Hash;
+use sha2::{Digest, Sha256};
 use zirbana::local::DockerStart;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
@@ -164,7 +164,7 @@ pub fn provision(installer: String) -> Vec<Provision> {
 
 async fn provisioned(settings: &zirbana::local::Docker, held: Option<&Instance>) -> Result<Configuration, LimaError> {
     let steps = held.and_then(|held| held.template.get("provision")?.as_array()).into_iter().flatten();
-    let kept = steps.filter_map(|step| step.get("content")?.as_str()).find(|content| Hash::hash(content.as_bytes()) == INSTALLER.sha256);
+    let kept = steps.filter_map(|step| step.get("content")?.as_str()).find(|content| Sha256::digest(content.as_bytes()).0 == INSTALLER.sha256);
     let installer = match kept {
         Some(content) => content.to_owned(),
         None => String::from_utf8_lossy_owned(INSTALLER.read().await?),
