@@ -210,7 +210,8 @@ impl<'run> Deploying<'run> {
         let connectivity = self.connectivity()?;
         let prepare = async |taken: &BTreeSet<_>, owners: Option<&BTreeSet<Address>>| {
             let (record, operations) = self.drawn(host, &services, &connectivity, taken, owners).await?;
-            Ok((record, operations.without_removals().of(|owner| self.includes(owner))))
+            let operations = Operations { plan: operations.plan.without_removals(), ..operations };
+            Ok((record, operations.of(|owner| self.includes(owner))?))
         };
         start(&host.ready()?.docker, &self.operator.project, self.bound, &services.reserved_ports(), prepare, self.claim, step).await
     }
@@ -354,7 +355,7 @@ impl<'run> Deploying<'run> {
             scope.completed((&runtime.docker, &self.operator.project), &runtime.docker.observe_project(&self.operator.project, self.bound).await?, &desired).await?;
             if self.has_undeclared(name) {
                 let (_, operations) = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;
-                runtime.docker.apply_plan(&self.operator.project, operations.removals(), self.bound).await?;
+                runtime.docker.apply_plan(&self.operator.project, operations.plan.removals(), self.bound).await?;
             }
             Ok(Outputs::default())
         };

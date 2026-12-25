@@ -1,18 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use bollard::query_parameters::InspectImageOptions;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::Connection;
 use sqlx::types::Json;
 use tokio::io::{AsyncRead, AsyncWrite};
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, DockerError};
 
+use super::Container;
 use super::containers::{SETTINGS_FILE, upload};
 use super::helpers::{Disposable, Helper, Session, WORKING_DIRECTORY, draw, with_disposable};
-use super::{Container, FILE_LIMIT};
 use crate::backup::{Inventory, Snapshot, VerifiedRestore};
 use crate::connection::{ADMINISTRATOR, execute, identifier};
 use crate::errors::PostgresError;
@@ -49,7 +49,7 @@ impl Server<'_> {
         }
         let Container { docker, .. } = self.container()?;
         let id = self.container()?.image().await?;
-        let digests = docker.api().inspect_image(&id, None::<InspectImageOptions>).await.map_err(DockerError::from)?.repo_digests;
+        let digests = docker.image(&id, None).await?.ok_or_else(|| DockerError::ImageMissing { image: id.clone() })?.digests;
         let options = self.endpoints.options(database)?.options([("event_triggers", "off"), ("idle_in_transaction_session_timeout", "0")]);
         let capturing = self.with_client(async |helper| {
             let session = helper.administrator("127.0.0.1", database, self.endpoints.password);
@@ -70,7 +70,7 @@ impl Server<'_> {
                 let jobs = format!("--jobs={}", self.concurrency);
                 session.run("pg_dump", &["--format=directory", &jobs, "--compress=zstd", "--statistics", "--snapshot", &identity, "--file", DATA], None).await?;
                 transaction.rollback().await?;
-                Ok(Snapshot { database: database.to_owned(), captured, system, image: digests.into_iter().flatten().next().unwrap_or(id), settings })
+                Ok(Snapshot { database: database.to_owned(), captured, system, image: digests.into_iter().next().unwrap_or(id), settings })
             });
             let snapshot = captured.await?;
             docker.download_archive(helper.id, &format!("{WORKING_DIRECTORY}/{DIRECTORY}"), archive).await?;
@@ -158,7 +158,7 @@ pub async fn rehearse(docker: &Docker, namespace: &Namespace, image: &str, snaps
 impl Helper<'_> {
     async fn receive(self, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<Manifest, PostgresError> {
         self.docker.upload_archive(self.id, WORKING_DIRECTORY, archive).await?;
-        let manifest = self.docker.read_file(self.id, MANIFEST, FILE_LIMIT).await?.ok_or_else(|| PostgresError::refused("archive", "holds no manifest"))?;
+        let manifest = self.docker.read_file(self.id, MANIFEST, Limits { .. }).await?.ok_or_else(|| PostgresError::refused("archive", "holds no manifest"))?;
         PostgresError::decode("archive manifest", &manifest)
     }
 }
