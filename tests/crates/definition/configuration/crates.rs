@@ -1,3 +1,4 @@
+use core::assert_matches;
 use std::path::Path;
 
 use rstest::rstest;
@@ -35,6 +36,8 @@ async fn located(manifest: &str, files: &[&str], bin: Option<&str>) -> Result<St
 #[case::only_binary("", &[MAIN], None, "src/resources/mod.rs")]
 #[case::default_binary("default-run = \"import\"\n", &[MAIN, IMPORT], None, "src/bin/resources/mod.rs")]
 #[case::library_before_binaries("[lib]\npath = \"src/core/lib.rs\"\n", &[MAIN, LIBRARY], None, "src/core/resources/mod.rs")]
+#[case::library_for_other_languages("[lib]\ncrate-type = [\"cdylib\"]\n", &["src/lib.rs"], None, "src/resources/mod.rs")]
+#[case::binary_beside_a_library_it_cannot_link("[lib]\ncrate-type = [\"cdylib\"]\n", &["src/lib.rs", IMPORT], None, "src/bin/resources/mod.rs")]
 #[case::named_binary_before_library("default-run = \"tiler\"\n[lib]\npath = \"src/core/lib.rs\"\n", &[MAIN, IMPORT, LIBRARY], Some("import"), "src/bin/resources/mod.rs")]
 #[tokio::test]
 async fn a_rust_app_finds_its_module_beside_the_crate_it_runs(#[case] manifest: &str, #[case] files: &[&str], #[case] bin: Option<&str>, #[case] want: &str) -> Result<(), Failure> {
@@ -59,4 +62,16 @@ async fn a_rust_app_that_uses_the_name_of_the_module_is_told_who_holds_it(#[case
 async fn a_rust_app_with_no_single_crate_to_run_is_refused(#[case] files: &[&str], #[case] bin: Option<&str>) {
     let refused = located("", files, bin).await;
     assert!(matches!(refused, Err(Failure::Placed(ProjectError::Refused { .. }))), "{refused:?}");
+}
+
+#[tokio::test]
+async fn binaries_that_share_a_folder_cannot_belong_to_two_apps() -> Result<(), Failure> {
+    let folder = TempDir::new()?;
+    fs_err::create_dir_all(folder.path().join("src/bin"))?;
+    [("Cargo.toml", PACKAGE), ("src/bin/first.rs", ""), ("src/bin/second.rs", "")].into_iter().try_for_each(|(file, text)| fs_err::write(folder.path().join(file), text))?;
+    let apps = ["first", "second"].map(|bin| serde_path_to_error::deserialize::<_, App>(json!({ "id": format!("app:{bin}"), "source": { "rust": { "path": ".", "bin": bin } } })));
+    let apps = apps.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let located = SourceTree { root: folder.path(), .. }.locate(&apps).await?;
+    assert_matches!(located.as_slice(), [(_, Ok(_)), (_, Err(ProjectError::Refused { reason, .. }))] if reason.contains("app `first`"));
+    Ok(())
 }
