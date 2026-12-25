@@ -271,6 +271,7 @@ impl Machine {
                 each above "$@" | persist -prune
             )
             status=$?
+            trap '' HUP INT TERM
             (set -e; each restore "$@"; each 'beside rm -rf --' "$@")
             test "$?" -eq 0 && exit "$status""#;
         let batch = format!(".{:016x}", RandomState::new().hash_one(()));
