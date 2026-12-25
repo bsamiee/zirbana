@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use genco::lang::python;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
-use heck::{AsSnakeCase, AsUpperCamelCase};
+use heck::AsUpperCamelCase;
 use itertools::{Either, Itertools};
-use zirbana::names::PYTHON_KEYWORDS;
+use zirbana::names::python_identifier;
 
 use crate::builders::{Bindings, Builder, Language, Parameter, ParameterKind, Site, formatted, homed, identifier, lines};
 use crate::schema::{Field, SchemaNode, SchemaType};
@@ -31,7 +31,7 @@ fn file(site: Site<'_, '_>) -> (PathBuf, String) {
         };
         (name, declared)
     });
-    let functions = site.builders().map(|built| (spelled(&built.name), function(site, built)));
+    let functions = site.builders().map(|built| (python_identifier(&built.name), function(site, built)));
     let declared = shapes.chain(handles).chain(functions).collect::<Vec<_>>();
     let providers = site.read.modules().into_iter().flatten().filter(|_| site.module.is_none()).map(|provider| (provider, quote!($(python::import(site.package, provider)))));
     let exported = declared.iter().map(|(name, _)| (name.as_str(), quote!($name))).chain(providers).collect::<BTreeMap<_, _>>();
@@ -50,14 +50,7 @@ fn file(site: Site<'_, '_>) -> (PathBuf, String) {
 
 // --- [NAMES]
 
-fn is_keyword(word: &str) -> bool { PYTHON_KEYWORDS.binary_search(&word).is_ok() }
-
-fn is_attribute(key: &str) -> bool { identifier(key) && !key.contains('$') && !is_keyword(key) }
-
-fn spelled(word: &str) -> String {
-    let snake = AsSnakeCase(word).to_string();
-    if is_keyword(&snake) { format!("{snake}_") } else { snake }
-}
+fn is_attribute(key: &str) -> bool { identifier(key) && !key.contains('$') && !python_identifier(key).ends_with('_') }
 
 fn handle(row: &str) -> String { format!("{row}Handle") }
 
@@ -122,7 +115,7 @@ where Line: AsRef<str> {
 }
 
 fn documented<'text>(built: &'text Builder<'_>, parameters: &[&'text Parameter<'_>]) -> Vec<Cow<'text, str>> {
-    let described = parameters.iter().filter_map(|parameter| Some(format!("    {}: {}", spelled(parameter.argument()), parameter.node.doc?.lines().join("\n        ")))).collect::<Vec<_>>();
+    let described = parameters.iter().filter_map(|parameter| Some(format!("    {}: {}", python_identifier(parameter.argument()), parameter.node.doc?.lines().join("\n        ")))).collect::<Vec<_>>();
     let listed = described.iter().flat_map(|text| text.lines()).map(|line| Cow::Owned(line.to_owned()));
     let listed = (!described.is_empty()).then(|| iter::chain([Cow::Borrowed(""), Cow::Borrowed("Args:")], listed));
     built.doc.into_iter().flat_map(|summary| iter::chain(summary.lines().map(Cow::Borrowed), listed.clone().into_iter().flatten())).collect()
@@ -175,8 +168,8 @@ fn class(site: Site<'_, '_>, name: &str, node: &SchemaNode<'_>) -> python::Token
 fn function<'description>(site: Site<'_, 'description>, built: &Builder<'description>) -> python::Tokens {
     let read = site.read;
     let stated = |parameter: &&Parameter<'description>| match parameter.kind {
-        ParameterKind::Name { .. } => quote!($(spelled(parameter.argument())): str),
-        _ => quote!($(spelled(parameter.argument())): $(annotated(site, &read.accepted(built, parameter)))$(if !parameter.required { $[' ']| None = None })),
+        ParameterKind::Name { .. } => quote!($(python_identifier(parameter.argument())): str),
+        _ => quote!($(python_identifier(parameter.argument())): $(annotated(site, &read.accepted(built, parameter)))$(if !parameter.required { $[' ']| None = None })),
     };
     let (positional, keywords) = (built.arguments().collect::<Vec<_>>(), built.options().collect::<Vec<_>>());
     let every = positional.iter().chain(&keywords).copied().collect::<Vec<_>>();
@@ -188,10 +181,10 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
     let slash = positional.first().map(|_| quote!(/));
     let parameters = positional.iter().map(stated).chain(slash).chain(rest).chain(keywords.iter().map(stated));
     let result = &annotated(site, &read.returned(built));
-    let given = quote!({$(for parameter in &every join (, ) => $(quoted(parameter.key)): $(spelled(parameter.argument())))});
+    let given = quote!({$(for parameter in &every join (, ) => $(quoted(parameter.key)): $(python_identifier(parameter.argument())))});
     let declarations = members.first().map(|_| quote!(, declarations));
     quote! {
-        def $(spelled(&built.name))($(for parameter in parameters join (, ) => $parameter)) -> $result:
+        def $(python_identifier(&built.name))($(for parameter in parameters join (, ) => $parameter)) -> $result:
             $(docstring(documented(built, &every)))
             return $(python::import("typing", "cast"))($result, $(value(site, "build"))($(Bindings::call(site, built)), $given$declarations))
     }
