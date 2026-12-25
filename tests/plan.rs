@@ -26,6 +26,7 @@ use zirbana::project::Document;
 use zirbana::provider::incus;
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_deployment::development::guest::Needed;
+use zirbana_deployment::disclosure::Kept;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::inventory::Inventory;
@@ -114,7 +115,7 @@ async fn planned(home: &Path, document: &Document, apps: &Apps) -> Result<Option
     let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
     let is_separated = |unplaced: &PlanError| matches!(unplaced, PlanError::Conflicts(conflicts) if conflicts.iter().all(is_apart));
     match proposal.report() {
-        Plan { changes: Some(changes), scope: report::Scope::Named { selection, .. }, .. } => Ok(Some((changes.clone(), selection.clone()))),
+        Plan { graph: Some(Kept(changes)), scope: report::Scope::Named { selection, .. }, .. } => Ok(Some((changes.clone(), selection.clone()))),
         Plan { scope: report::Scope::Named { inventory, .. }, .. } if matches!(&inventory.unscheduled, Some(DeploymentError::Foreign(unplaced)) if unplaced.downcast_ref().is_some_and(is_separated)) =>
             Ok(None),
         unplanned => Err(DeploymentError::Reported(unplanned.to_string())),
