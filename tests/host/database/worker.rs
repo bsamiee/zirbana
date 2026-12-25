@@ -99,7 +99,7 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
         ..ContainerCreateBody::default()
     };
     let command = ["pg_isready", "--host=127.0.0.1", "--username=postgres"].map(str::to_owned).into_nonempty_vec();
-    let probe = Probe { check: Some(Check::Command(command)), within: Duration::from_mins(1) };
+    let probe = Probe { check: Some(Check::Command(command)), within: Duration::from_mins(1), .. };
     let spec = Box::new(ContainerSpec { project: project.clone(), name: name.clone(), identity: format!("instance:{name}"), image: image.clone(), body, probe, .. });
     docker.converge(&spec).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
     let inspected = docker.api().inspect_container(&name, None).await?;

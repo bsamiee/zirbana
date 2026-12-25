@@ -101,7 +101,7 @@ pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), 
                 host_config: Some(host),
                 ..body
             },
-            probe: Probe { check: Some(Check::Command(readiness(port))), within: READY },
+            probe: Probe { check: Some(Check::Command(readiness(port))), within: READY, .. },
             uploads,
             ..
         }

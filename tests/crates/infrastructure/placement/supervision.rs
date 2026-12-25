@@ -84,7 +84,7 @@ fn a_container_is_kept_by_its_lifetime_and_port_where_it_states_nothing(#[case] 
 #[rstest]
 #[case::task(NODE, r#"{"migrate":{"run":"release"}}"#, None, kept(Start::Manual, Restart::Never, None))]
 #[case::continuous(NODE, r#"{"web":{"port":3000,"keep":{"ready":{"http":"/health"}}}}"#, NonZero::new(3000), kept(Start::Boot, Restart::Always, NonZero::new(3000).map(health)))]
-#[case::file_server(FILES, "{}", None, kept(Start::Boot, Restart::Always, NonZero::new(8787).map(Probe::Tcp)))]
+#[case::file_server(FILES, "{}", None, kept(Start::Boot, Restart::Always, None))]
 fn a_process_publishes_the_port_it_states_and_restarts_unless_it_is_a_task(
     #[case] source: &str,
     #[case] processes: &str,

@@ -48,10 +48,11 @@ Routes send requests to a new copy once it is ready.
 |  [01]   | `{ http: '/health' }`      | Request to `port` gets a status below 400     | Not asked after the release  |
 |  [02]   | `{ tcp: 8080 }`            | Port accepts a connection                     | Not asked after the release  |
 |  [03]   | `{ exec: ['./ready.sh'] }` | Command in the container exits with 0         | Docker repeats it            |
-|  [04]   | Nothing, for `files`       | Port accepts a connection                     | Not asked after the release  |
-|  [05]   | Nothing                    | Check of the image passes, or program started | Docker repeats image's check |
+|  [04]   | Nothing, image has a check | Check of the image passes                     | Docker repeats it            |
+|  [05]   | Nothing, with a `port`     | Port accepts a connection                     | Not asked after the release  |
+|  [06]   | Nothing, without a `port`  | Program started                               | Not asked after the release  |
 
-State `ready` for each process that serves. With a `port` alone, a copy gets requests as soon as its program has started. To ask on another port, write it before the path, as in `:9100/health`. HTTP and TCP checks reach the container through its network address, which a program that listens on `127.0.0.1` alone does not answer.
+State `ready` for each process that has to load something before it can answer. With a `port` alone, a copy gets requests as soon as that port accepts a connection. A worker without a port counts as ready once it runs, also when it ends right after. To ask on another port, write it before the path, as in `:9100/health`. Requests and connections reach the container through its network address, which a program that listens on `127.0.0.1` alone does not answer.
 
 Copies have 60 seconds to become ready, or what `ready` states as `within`. When a copy starts beside its predecessor, its first exit ends the attempt. Where no older copy runs beside it, Docker restarts the program until the time is over. `apply` reports the last answer of the check, or the exit status and the last lines the program printed.
 

@@ -4,7 +4,7 @@ use nonempty_collections::{NEBTreeMap, NEVec};
 use serde::Serialize;
 use validated::Validated;
 use zirbana::app::App;
-use zirbana::app::process::{Cpus, Probe, Process, Ready, Restart, Start, Supervision, Trigger};
+use zirbana::app::process::{Cpus, Process, Restart, Start, Supervision, Trigger};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
@@ -69,8 +69,6 @@ impl Run<()> {
     pub fn of(app: &App, reference: ProcessReference, process: &Process, start: Start) -> Self {
         let port = app.serving_port(process);
         let (start, restart) = if process.run.is_task() { (Start::Manual, Restart::Never) } else { (start, Restart::Always) };
-        let listening = || Some(Ready::Probe { probe: Probe::Tcp(app.source.default_port().and(port)?), .. });
-        let ready = process.keep.ready.clone().or_else(listening);
         Self {
             process: reference,
             entry: process.entry.clone(),
@@ -81,7 +79,7 @@ impl Run<()> {
             gpus: process.gpus,
             trigger: process.run.clone(),
             on: (),
-            keep: addressed(Supervision { start, restart, ready, stop: process.keep.stop, .. }, port),
+            keep: addressed(Supervision { start, restart, ready: process.keep.ready.clone(), stop: process.keep.stop, .. }, port),
         }
     }
 }

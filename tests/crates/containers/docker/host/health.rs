@@ -24,7 +24,7 @@ use crate::{BOUND, ENDING, Outcome, PORT, check, cut, echoing, engine, project, 
 async fn a_container_that_ends_at_each_start_is_reported_with_the_status_it_ended_with(#[case] check: Check) -> Outcome<()> {
     let (engine, project) = (engine()?, project("health")?);
     let ending = stated(echoing(&project, "web"), &json!({ "Entrypoint": ["sh", "-c", "exit 37"], "HostConfig": { "RestartPolicy": { "Name": "always" } } }))?;
-    let refused = refusal(engine.converge(&ContainerSpec { probe: Probe { check: Some(check), within: Duration::from_secs(4) }, ..ending }).await)?;
+    let refused = refusal(engine.converge(&ContainerSpec { probe: Probe { check: Some(check), within: Duration::from_secs(4), .. }, ..ending }).await)?;
     assert_matches!(refused, DockerError::NotReady { reason: NotReady::Failed { status: 37, .. }, .. });
     Ok(())
 }
@@ -32,7 +32,7 @@ async fn a_container_that_ends_at_each_start_is_reported_with_the_status_it_ende
 #[tokio::test]
 async fn a_container_is_ready_by_a_check_that_ran_during_the_wait_and_not_by_an_older_verdict() -> Outcome<()> {
     let (engine, project) = (engine()?, project("health")?);
-    let checked = |within| Probe { check: Some(check("head -c 1000000 /dev/zero; test ! -e /tmp/broken")), within };
+    let checked = |within| Probe { check: Some(check("head -c 1000000 /dev/zero; test ! -e /tmp/broken")), within, .. };
     let hourly = json!({ "Healthcheck": { "Interval": 3_600_000_000_000_i64 } });
     let spec = stated(ContainerSpec { probe: checked(ENDING), ..echoing(&project, "web") }, &hourly)?;
     let id = engine.converge(&spec).await.map_err(shown)?;
@@ -48,7 +48,7 @@ async fn a_container_its_caller_saw_ready_is_asked_again_only_after_it_restarted
     let (engine, home, project) = (engine()?, TempDir::new_in("/tmp")?, project("health")?);
     let script = format!("nc -lk -p {PORT} -e cat & until rm /tmp/end 2>/dev/null; do sleep 0.1; done");
     let restarting = stated(echoing(&project, "web"), &json!({ "Entrypoint": ["sh", "-c", script], "HostConfig": { "RestartPolicy": { "Name": "always" } } }))?;
-    let spec = ContainerSpec { probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING }, ..restarting };
+    let spec = ContainerSpec { probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. }, ..restarting };
     let id = engine.converge(&spec).await.map_err(shown)?;
     let again = async |ready: &[&String]| {
         let (refusing, _wire) = cut(home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;

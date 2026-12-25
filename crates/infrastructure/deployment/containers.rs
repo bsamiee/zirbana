@@ -81,12 +81,12 @@ pub(crate) fn spec<I>(
     image: &PinnedImage,
     networks: &NEVec<String>,
 ) -> Result<ContainerSpec, DeploymentError> {
-    let Container { id, image: _, command, env, lifetime, keep, port: _, logs, on: (), origin: _, options: _ } = container;
+    let Container { id, image: _, command, env, lifetime, keep, port, logs, on: (), origin: _, options: _ } = container;
     let Supervision { start, restart, attempts, ready, stop: Stop { signal, within: stop } } = keep;
     let name = project.container_name(id.name());
     let probe = match ready {
-        None => zirbana_docker::containers::health::Probe::default(),
-        Some(Ready::Probe { probe, within }) => zirbana_docker::containers::health::Probe { check: Some(check(probe)), within: (*within).into() },
+        None => zirbana_docker::containers::health::Probe { port: *port, .. },
+        Some(Ready::Probe { probe, within }) => zirbana_docker::containers::health::Probe { check: Some(check(probe)), within: (*within).into(), .. },
         Some(Ready::Notify) => return Err(DeploymentError::Unsupported { target: id.name().clone(), reason: "a container cannot announce readiness through `notify`".to_owned() }),
     };
     let env = base.env.into_iter().flatten().chain(env.iter().map(|(key, value)| format!("{key}={value}"))).collect::<Vec<_>>();

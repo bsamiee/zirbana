@@ -38,7 +38,7 @@ pub(super) static IMPLIED: LazyLock<(Name, Process)> = LazyLock::new(|| (literal
 pub struct Process {
     #[schemars(description = "Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command.", with = "Option<Vec<String>>", length(min = 1))]
     pub entry: Option<NEVec<String>> = None,
-    #[schemars(description = "Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port.")]
+    #[schemars(description = "Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port.")]
     pub port: Option<NonZero<u16>> = None,
     #[schemars(description = "Memory requested and limited per replica. Omit for no limit.")]
     pub memory: Option<Size> = None,
@@ -113,7 +113,7 @@ impl Trigger {
 #[record(Default)]
 #[schemars(description = "Readiness and shutdown settings for an application process.")]
 pub struct Lifecycle {
-    #[schemars(description = "Readiness probe. A running process is ready by default unless its source supplies a probe.")]
+    #[schemars(description = "Readiness probe. By default the health check of the image decides, then a connection to `port`. A process with neither is ready once it runs.")]
     pub ready: Option<Ready> = None,
     #[schemars(description = "Shutdown signal and grace period.")]
     pub stop: Stop = Stop { .. },
@@ -307,7 +307,7 @@ pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZer
     pub restart: R,
     #[schemars(description = "Maximum number of start attempts. Unlimited by default.")]
     pub attempts: Attempts = Attempts::Unlimited,
-    #[schemars(description = "Readiness probe. A daemon or container is ready at startup by default.")]
+    #[schemars(description = "Readiness probe. A daemon is ready at startup by default. For a container the health check of its image decides, then a connection to its `port`.")]
     pub ready: Option<Ready<P>> = None,
     #[schemars(description = "Shutdown signal and grace period.")]
     pub stop: Stop = Stop { .. },
@@ -319,7 +319,7 @@ where Ready<P>: fmt::Display
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { start, restart, attempts, ready, stop: Stop { signal, within } } = self;
         let limit = if let Attempts::Count(count) = attempts { Some(format!("{count} starts")) } else { None };
-        let ready = ready.as_ref().map_or(Either::Left("ready when started"), Either::Right);
+        let ready = ready.as_ref().map_or(Either::Left("ready by default"), Either::Right);
         write!(f, "start {start}, restart {restart}{}, {ready}{}, stop within {within}", led(" with at most ", limit), led(", stop with ", *signal))
     }
 }

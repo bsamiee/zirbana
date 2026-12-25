@@ -57,7 +57,7 @@ impl Trial {
                     "RestartPolicy": { "Name": "unless-stopped" }
                 }
             });
-            let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT}"))), within: ENDING };
+            let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT}"))), within: ENDING, .. };
             Outcome::Ok(ContainerSpec { probe, drain: self.drain, retention: self.retention, ..stated(echoing(&self.project, name), &body)? })
         };
         self.names.iter().map(|name| spec(name)).collect()
@@ -188,7 +188,7 @@ async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[v
     trial.converge(&trial.engine, "first").await?;
     let mut specs = trial.specs("second")?;
     let last = specs.last_mut().ok_or("a trial has a container")?;
-    last.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2) };
+    last.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2), .. };
     let unready = last.name.clone();
     let refused = refusal(trial.apply(&trial.engine, &specs, BTreeSet::new()).await)?;
     assert_matches!(refused, DockerError::NotReady { name, .. } if name == unready);

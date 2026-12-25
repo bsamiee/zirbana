@@ -36,6 +36,7 @@ use crate::projects::{Label, Project};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Probe {
     pub check: Option<Check> = None,
+    pub port: Option<NonZero<u16>> = None,
     pub within: Duration = Duration::from_mins(1),
 }
 
@@ -112,9 +113,9 @@ impl Docker {
     }
 
     pub(crate) async fn acquire_probe(&self, probe: &Probe) -> Result<(), DockerError> {
-        match probe.check {
-            Some(Check::Http { .. } | Check::Tcp(_)) => self.acquire(&IMAGES.curl, None).await.map(drop),
-            Some(Check::Command(_)) | None => Ok(()),
+        match (&probe.check, probe.port) {
+            (Some(Check::Http { .. } | Check::Tcp(_)), _) | (None, Some(_)) => self.acquire(&IMAGES.curl, None).await.map(drop),
+            (Some(Check::Command(_)), _) | (None, None) => Ok(()),
         }
     }
 
@@ -222,22 +223,22 @@ impl Waiting<'_> {
 
     async fn probed(&mut self, id: &str, held: &ContainerInspectResponse) -> Result<Readiness, DockerError> {
         let probe = self.probe;
-        match &probe.check {
-            None => self.checked(id, held, repeated_check(held)).await,
-            Some(Check::Command(words)) => self.checked(id, held, Some(words.iter().cloned().collect())).await,
-            Some(Check::Http { port, path }) => self.dialed(id, held, |address, limit| fetch(SocketAddr::new(address, port.get()), path, limit)).await,
-            Some(Check::Tcp(port)) => self.dialed(id, held, |address, limit| dial(address, port.get(), limit)).await,
+        match (probe.check.as_ref(), repeated_check(held), probe.port) {
+            (Some(Check::Command(words)), ..) => self.checked(id, held, words.iter().cloned().collect()).await,
+            (Some(Check::Http { port, path }), ..) => self.dialed(id, held, |address, limit| fetch(SocketAddr::new(address, port.get()), path, limit)).await,
+            (Some(&Check::Tcp(port)), ..) | (None, None, Some(port)) => self.dialed(id, held, |address, limit| dial(address, port.get(), limit)).await,
+            (None, Some(words), _) => self.checked(id, held, words).await,
+            (None, None, None) => Ok(Readiness::Ready),
         }
     }
 
-    async fn checked(&self, id: &str, held: &ContainerInspectResponse, check: Option<Vec<String>>) -> Result<Readiness, DockerError> {
+    async fn checked(&self, id: &str, held: &ContainerInspectResponse, words: Vec<String>) -> Result<Readiness, DockerError> {
         let status = held.state.as_ref().and_then(|state| state.health.as_ref()?.status);
         let has_passed = last_check(held).is_some_and(|last| last.exit_code == Some(0) && last.start != self.checked_before);
-        match (check, status) {
-            (None, _) => Ok(Readiness::Ready),
-            (Some(_), Some(HealthStatusEnum::STARTING)) => Ok(Readiness::Checking),
-            (Some(_), _) if has_passed => Ok(Readiness::Ready),
-            (Some(words), _) => self.docker.answer(id, words).await,
+        match status {
+            Some(HealthStatusEnum::STARTING) => Ok(Readiness::Checking),
+            _ if has_passed => Ok(Readiness::Ready),
+            _ => self.docker.answer(id, words).await,
         }
     }
 

@@ -37,7 +37,7 @@ pub struct Container<K = Supervision, O = (), I = ImageReference> {
     #[schemars(description = "Startup, restart, readiness, and shutdown settings.")]
     #[serde(default)]
     pub keep: K,
-    #[schemars(description = "Listening port used by routes and readiness probes that omit a port.")]
+    #[schemars(description = "Listening port used by routes and readiness.")]
     pub port: Option<NonZero<u16>> = None,
     #[schemars(description = "Rotation policy for Docker's `json-file` logging driver.")]
     #[serde(default)]

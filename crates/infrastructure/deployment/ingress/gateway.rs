@@ -189,7 +189,7 @@ impl<'deployment> Gateway<'deployment> {
             }),
             ..ContainerCreateBody::default()
         };
-        self.converge(observed, &self.name, ServiceEngine::Traefik, Probe { check: Some(Check::Command(startup.healthcheck())), within: LOADS_WITHIN }, body).await
+        self.converge(observed, &self.name, ServiceEngine::Traefik, Probe { check: Some(Check::Command(startup.healthcheck())), within: LOADS_WITHIN, .. }, body).await
     }
 
     pub(super) async fn converge(&self, observed: &Observation, name: &str, engine: ServiceEngine, probe: Probe, body: ContainerCreateBody) -> Result<String, DeploymentError> {
