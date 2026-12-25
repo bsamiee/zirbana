@@ -1,8 +1,11 @@
+use core::fmt;
 use core::net::IpAddr;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
+use serde::Serialize;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
@@ -56,7 +59,7 @@ pub struct Quota {
 impl Quota {
     pub(super) fn required<'machine>(&self, evidence: &'machine Evidence, used: impl IntoIterator<Item = &'machine Name>) -> u128 {
         let machines = used.into_iter().filter(|machine| !evidence.allocating.contains(*machine)).chain(&evidence.allocating);
-        machines.filter_map(|machine| self.by_machine.get(machine)).map(|&charge| u128::from(charge)).fold(0, u128::saturating_add)
+        machines.filter_map(|machine| self.by_machine.get(machine)).copied().map(u128::from).sum()
     }
 
     pub(super) fn conflict(&self, required: u128) -> Option<PlacementConflict> {
@@ -87,10 +90,18 @@ impl Limits {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Price {
     pub currency: String,
     pub per_second: Decimal,
+}
+
+impl fmt::Display for Price {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hourly = self.per_second.saturating_mul(Duration::from_hours(1).as_secs().into());
+        write!(f, "{} {} an hour", hourly.round_sf(3).unwrap_or(hourly).normalize(), self.currency)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -121,12 +132,7 @@ pub struct Compute {
 
 impl Compute {
     pub(super) fn reserve(self, other: Self) -> Self {
-        Self {
-            cpus: self.cpus.max(other.cpus),
-            memory: core::cmp::max_by_key(self.memory, other.memory, |size| size.map(|size| size.0)),
-            gpus: self.gpus.max(other.gpus),
-            disk_bytes: self.disk_bytes.max(other.disk_bytes),
-        }
+        Self { cpus: self.cpus.max(other.cpus), memory: self.memory.max(other.memory), gpus: self.gpus.max(other.gpus), disk_bytes: self.disk_bytes.max(other.disk_bytes) }
     }
 
     pub(super) fn amount(self, resource: Resource) -> u64 {
@@ -137,4 +143,12 @@ impl Compute {
             Resource::Disk => self.disk_bytes,
         }
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn incomparable<'prices, Machine>(prices: &'prices BTreeMap<Machine, Option<&'prices Price>>) -> Option<(&'prices Machine, Option<&'prices Price>)> {
+    let first = prices.values().find_map(|price| *price);
+    let differs = |price: &Price| price.per_second < Decimal::ZERO || first.is_some_and(|first| !first.currency.eq_ignore_ascii_case(&price.currency));
+    prices.iter().map(|(machine, price)| (machine, *price)).find(|(_, price)| price.is_none_or(differs))
 }

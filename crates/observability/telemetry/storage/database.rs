@@ -6,8 +6,8 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sqlx::AssertSqlSafe;
-use sqlx_sqlite::{SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::{AssertSqlSafe, Connection, Executor};
+use sqlx_sqlite::{Sqlite, SqliteAutoVacuum, SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use tokio::sync::OnceCell;
 
 use super::StoreError;
@@ -20,6 +20,14 @@ pub struct Database {
     schema: &'static str,
     reader: Arc<OnceCell<SqlitePool>>,
     writer: Arc<OnceCell<SqlitePool>>,
+}
+
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct Object {
+    kind: String,
+    name: String,
+    owner: String,
+    sql: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -55,7 +63,7 @@ impl Database {
     pub async fn reader(&self) -> Result<SqlitePool, StoreError> {
         let reader = match self.reader.get_or_try_init(async || self.stored().await.map_err(Some)?.ok_or(None)).await {
             Ok(stored) => Ok(stored.clone()),
-            Err(None) => self.connect(1, SqliteConnectOptions::new().in_memory(true)).await,
+            Err(None) => self.empty().await,
             Err(Some(source)) => Err(source),
         };
         reader.map_err(|source| StoreError::Open { path: self.path.clone(), source })
@@ -64,28 +72,54 @@ impl Database {
     pub async fn writer(&self) -> Result<&SqlitePool, StoreError> { self.writer.get_or_try_init(|| self.create()).await.map_err(|source| StoreError::Open { path: self.path.clone(), source }) }
 
     async fn stored(&self) -> sqlx::Result<Option<SqlitePool>> {
-        const READ_ONLY: &str = "8";
         let file = std::path::absolute(&self.path)?;
         if !fs_err::tokio::try_exists(&file).await? {
             return Ok(None);
         }
-        match self.connect(10, SqliteConnectOptions::new().filename(file).read_only(true)).await {
-            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(READ_ONLY) => Ok(None),
-            stored => stored.map(Some),
+        let pool = SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(file).read_only(true)).await?;
+        let (declared, stored) = (objects(&self.empty().await?).await?, objects(&pool).await?);
+        if !declared.iter().all(|object| stored.contains(object)) {
+            self.writer.get_or_try_init(|| self.create()).await?;
         }
+        Ok(Some(pool))
+    }
+
+    async fn empty(&self) -> sqlx::Result<SqlitePool> {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().in_memory(true)).await?;
+        pool.execute(self.schema()).await?;
+        Ok(pool)
     }
 
     async fn create(&self) -> sqlx::Result<SqlitePool> {
         let file = std::path::absolute(&self.path)?;
         fs_err::tokio::create_dir_all(file.parent().unwrap_or(&file)).await?;
-        self.connect(1, SqliteConnectOptions::new().filename(file).create_if_missing(true).auto_vacuum(SqliteAutoVacuum::Full).journal_mode(SqliteJournalMode::Wal)).await
+        let options = SqliteConnectOptions::new().filename(file).create_if_missing(true).auto_vacuum(SqliteAutoVacuum::Full).journal_mode(SqliteJournalMode::Wal);
+        self.declare(&options).await?;
+        SqlitePoolOptions::new().max_connections(1).connect_with(options).await
     }
 
-    async fn connect(&self, connections: u32, options: SqliteConnectOptions) -> sqlx::Result<SqlitePool> {
-        let pool = SqlitePoolOptions::new().max_connections(connections).connect_with(options).await?;
-        sqlx::raw_sql(AssertSqlSafe([include_str!("database.sql"), self.schema].concat())).execute(&pool).await?;
-        Ok(pool)
+    async fn declare(&self, options: &SqliteConnectOptions) -> sqlx::Result<()> {
+        let declared = objects(&self.empty().await?).await?;
+        let mut file = SqliteConnection::connect_with(&options.clone().foreign_keys(false).pragma("legacy_alter_table", "ON")).await?;
+        let mut transaction = file.begin_with("BEGIN IMMEDIATE").await?;
+        let stored = objects(&mut *transaction).await?;
+        let is_stale = |object: &Object| declared.iter().any(|wanted| wanted.owner == object.owner) && !declared.contains(object);
+        let (tables, others) = stored.iter().partition::<Vec<_>, _>(|object| object.kind == "table");
+        let tables = tables.into_iter().filter(|table| is_stale(table)).map(|table| &table.name).collect::<Vec<_>>();
+        let others = others.into_iter().filter(|object| is_stale(object) || tables.contains(&&object.owner)).map(|Object { kind, name, .. }| format!("DROP {kind} \"{name}\";"));
+        let renamed = tables.iter().map(|table| format!("ALTER TABLE \"{table}\" RENAME TO \"{table}_replaced\";"));
+        transaction.execute(AssertSqlSafe(others.chain(renamed).collect::<String>())).await?;
+        transaction.execute(self.schema()).await?;
+        for table in tables {
+            let shared = sqlx::query_scalar::<_, String>("SELECT group_concat(format('\"%w\"', name)) FROM pragma_table_xinfo(?1) JOIN pragma_table_xinfo(?1 || '_replaced') AS replaced USING (name) WHERE replaced.hidden = 0");
+            let shared = shared.bind(table).fetch_one(&mut *transaction).await?;
+            transaction.execute(AssertSqlSafe(format!("INSERT OR REPLACE INTO \"{table}\" ({shared}) SELECT {shared} FROM \"{table}_replaced\"; DROP TABLE \"{table}_replaced\";"))).await?;
+        }
+        transaction.commit().await?;
+        file.close().await
     }
+
+    fn schema(&self) -> AssertSqlSafe<String> { AssertSqlSafe([include_str!("database.sql"), self.schema].concat()) }
 
     pub async fn retention(&self) -> Result<BTreeMap<String, Duration>, StoreError> {
         let ages = sqlx::query_as::<_, (String, u64)>("SELECT subject, age FROM retention").fetch_all(&self.reader().await?).await?;
@@ -106,4 +140,15 @@ impl Database {
         sqlx::query("UPDATE delivery SET settled = TRUE WHERE sequence = ?").bind(sequence).execute(self.writer().await?).await?;
         Ok(())
     }
+}
+
+async fn objects(database: impl Executor<'_, Database = Sqlite>) -> sqlx::Result<Vec<Object>> {
+    sqlx::query_as(
+        "
+        SELECT type AS kind, name, tbl_name AS owner, sql FROM sqlite_schema
+        WHERE sql IS NOT NULL AND name <> 'sqlite_sequence' AND name NOT IN (SELECT name FROM pragma_table_list WHERE type = 'shadow')
+        ",
+    )
+    .fetch_all(database)
+    .await
 }

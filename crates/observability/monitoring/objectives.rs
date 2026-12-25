@@ -1,10 +1,11 @@
 use core::fmt;
-use core::ops::{Range, RangeInclusive};
+use core::ops::Range;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use jiff::fmt::friendly::SpanPrinter;
+use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::alerts::{BurnRateRule, BurnRateState};
@@ -15,23 +16,26 @@ use crate::probes::{CheckResult, ProbeIdentity};
 
 #[derive(Debug, Clone)]
 pub struct ServiceLevelObjective {
-    target: f64,
+    target: Decimal,
     window: Duration,
     interval: Interval,
     alerts: Vec<BurnRateRule>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObjectiveReport<'probe> {
     pub probe: ProbeIdentity<'probe>,
     pub through: Timestamp,
-    pub target: f64,
+    #[serde(with = "rust_decimal::serde::float")]
+    pub target: Decimal,
     pub window: Duration,
     pub interval: Duration,
     pub measured: Availability,
-    pub availability: Option<f64>,
+    #[serde(with = "rust_decimal::serde::float_option")]
+    pub availability: Option<Decimal>,
     pub met: Option<bool>,
-    pub budget_consumed: f64,
+    #[serde(with = "rust_decimal::serde::float")]
+    pub budget_consumed: Decimal,
     pub outages: Vec<Outage>,
     pub alerts: Vec<BurnRateState>,
 }
@@ -65,7 +69,7 @@ impl Interval {
 
     pub(crate) fn index(self, time: Timestamp) -> i128 { time.as_nanosecond().div_euclid(self.nanos()) }
 
-    pub(crate) fn remaining(self, time: Timestamp) -> Duration { Duration::from_nanos_u128((self.nanos() - time.as_nanosecond().rem_euclid(self.nanos())).unsigned_abs()) }
+    pub(crate) fn start(self, index: i128) -> Timestamp { Timestamp::from_nanosecond(index * self.nanos()).unwrap_or(Timestamp::MIN) }
 
     fn count(self, window: Duration) -> u32 { u32::try_from(window.as_nanos() / self.0.as_nanos()).unwrap_or(u32::MAX) }
 }
@@ -73,17 +77,16 @@ impl Interval {
 // --- [EVALUATION]
 
 impl ServiceLevelObjective {
-    pub fn new(target: f64, window: Duration, interval: Duration, alerts: impl IntoIterator<Item = BurnRateRule>) -> Result<Self, InvalidSetting> {
+    pub fn new(target: Decimal, window: Duration, interval: Duration, alerts: impl IntoIterator<Item = BurnRateRule>) -> Result<Self, InvalidSetting> {
         let objective = Self { target, window, interval: Interval::new(interval)?, alerts: alerts.into_iter().collect() };
-        (0.0 < target && target < 1.0).ok_or_else(|| InvalidSetting::new("target", format!("is {target}, outside zero to one")))?;
+        (Decimal::ZERO < target && target < Decimal::ONE).ok_or_else(|| InvalidSetting::new("target", format!("is {target}, outside zero to one")))?;
         (1..u32::MAX).contains(&objective.interval.count(window)).ok_or_else(|| InvalidSetting::new("window", format!("holds no check or more than {}", u32::MAX - 1)))?;
         objective.alerts.iter().try_for_each(|BurnRateRule { name, budget, short, long }| {
             [interval, *short, *long, window]
                 .is_sorted()
                 .ok_or_else(|| InvalidSetting::new("alert", format!("{name} has windows {} and {} out of order between {} and {}", shown(*short), shown(*long), shown(interval), shown(window))))?;
-            let maximum = f64::from(objective.interval.count(*long)) / (f64::from(objective.interval.count(window)) * objective.error_budget());
-            (0.0 < *budget && *budget <= 1.0 && *budget < maximum)
-                .ok_or_else(|| InvalidSetting::new("alert", format!("{name} spends {budget} of the budget, where {} spends less than {maximum}", shown(*long))))
+            (Decimal::ZERO < *budget && *budget <= Decimal::ONE && objective.errors(*budget) < objective.interval.count(*long).into())
+                .ok_or_else(|| InvalidSetting::new("alert", format!("{name} spends {budget} of the budget, more than {} can spend", shown(*long))))
         })?;
         let names = objective.alerts.iter().map(|rule| &rule.name).collect::<BTreeSet<_>>();
         (names.len() == objective.alerts.len()).ok_or_else(|| InvalidSetting::new("alert", "names more than one rule alike"))?;
@@ -94,11 +97,9 @@ impl ServiceLevelObjective {
     pub const fn window(&self) -> Duration { self.window }
 
     #[must_use]
-    pub fn range(&self, through: Timestamp) -> RangeInclusive<Timestamp> {
-        let end = self.interval.index(through) * self.interval.nanos();
-        let start = end - i128::from(self.interval.count(self.window)) * self.interval.nanos();
-        let time = |nanos| Timestamp::from_nanosecond(nanos).unwrap_or(Timestamp::MIN);
-        time(start)..=time(end - 1)
+    pub fn range(&self, through: Timestamp) -> Range<Timestamp> {
+        let end = self.interval.index(through);
+        self.interval.start(end - i128::from(self.interval.count(self.window)))..self.interval.start(end)
     }
 
     pub fn evaluate<'probe>(&self, probe: ProbeIdentity<'probe>, results: impl IntoIterator<Item = CheckResult>, through: Timestamp) -> ObjectiveReport<'probe> {
@@ -106,31 +107,30 @@ impl ServiceLevelObjective {
         let origin = self.interval.index(through) - i128::from(intervals);
         let mut results = results
             .into_iter()
-            .filter_map(|result| u32::try_from(self.interval.index(result.started) - origin).ok().filter(|index| *index < intervals).map(|index| (index, result)))
+            .filter_map(|CheckResult { started, failure, .. }| Some((u32::try_from(self.interval.index(started) - origin).ok().filter(|index| *index < intervals)?, started, failure)))
             .collect::<Vec<_>>();
-        results.sort_by_key(|(index, result)| (*index, result.failure.is_none(), result.started));
-        results.dedup_by_key(|(index, _)| *index);
-        let measure = |range: Range<u32>| {
-            let edge = |bound| results.partition_point(|(index, _)| *index < bound);
-            let within = results.get(edge(range.start)..edge(range.end)).unwrap_or_default();
-            let count = |available| within.iter().map(|(_, result)| u32::from(result.failure.is_none() == available)).sum();
-            Availability { expected: range.end - range.start, available: count(true), failed: count(false) }
+        results.sort_by_key(|(index, started, failure)| (*index, failure.is_none(), *started));
+        results.dedup_by_key(|(index, ..)| *index);
+        let count = |checks: &[(u32, Timestamp, Option<String>)], is_failed| checks.iter().map(|(.., failure)| u32::from(failure.is_some() == is_failed)).sum::<u32>();
+        let recent = |window| {
+            let expected = self.interval.count(window);
+            let (_, checks) = results.split_at(results.partition_point(|(index, ..)| *index < intervals - expected));
+            Availability { expected, available: count(checks, false), failed: count(checks, true) }
         };
-        let recent = |window| measure(intervals - self.interval.count(window)..intervals);
         let outages = results
-            .split_inclusive(|(_, result)| result.failure.is_none())
+            .split_inclusive(|(.., failure)| failure.is_none())
             .filter_map(|run| {
-                let (start, first) = run.first().filter(|(_, result)| result.failure.is_some())?;
-                let recovery = run.last().filter(|(_, result)| result.failure.is_none());
+                let (start, began, _) = run.first().filter(|(.., failure)| failure.is_some())?;
+                let recovery = run.last().filter(|(.., failure)| failure.is_none());
                 Some(Outage {
-                    began: first.started,
-                    recovered: recovery.map(|(_, result)| result.started),
-                    measured: measure(*start..recovery.map_or(intervals, |(index, _)| *index)),
-                    causes: run.iter().filter_map(|(_, result)| result.failure.clone()).collect(),
+                    began: *began,
+                    recovered: recovery.map(|(_, started, _)| *started),
+                    measured: Availability { expected: recovery.map_or(intervals, |(index, ..)| *index) - start, available: 0, failed: count(run, true) },
+                    causes: run.iter().filter_map(|(.., failure)| failure.clone()).collect(),
                 })
             })
             .collect();
-        let alerts = self.alerts.iter().map(|rule| rule.evaluate(self, intervals, recent)).collect();
+        let alerts = self.alerts.iter().map(|rule| rule.evaluate(self, recent)).collect();
         let measured = recent(self.window);
         ObjectiveReport {
             probe,
@@ -139,30 +139,27 @@ impl ServiceLevelObjective {
             window: self.window,
             interval: self.interval.0,
             measured,
-            availability: measured.ratio(),
-            met: measured.meets(self.target),
+            availability: Decimal::from(measured.available).checked_div(Decimal::from(measured.available + measured.failed)),
+            met: measured.within(self.errors(Decimal::ONE)),
             budget_consumed: self.burn_rate(measured),
             outages,
             alerts,
         }
     }
 
-    pub(crate) fn burn_rate(&self, measured: Availability) -> f64 { f64::from(measured.failed) / (f64::from(measured.expected) * self.error_budget()) }
+    pub(crate) fn burn_rate(&self, measured: Availability) -> Decimal { Decimal::from(measured.failed) / (Decimal::from(measured.expected) * self.error_budget()) }
 
-    pub(crate) fn error_budget(&self) -> f64 { 1.0 - self.target }
+    pub(crate) fn errors(&self, share: Decimal) -> Decimal { share * self.error_budget() * Decimal::from(self.interval.count(self.window)) }
+
+    pub(crate) fn error_budget(&self) -> Decimal { Decimal::ONE - self.target }
 }
 
 impl Availability {
     #[must_use]
     pub const fn unobserved(self) -> u32 { self.expected.saturating_sub(self.available.saturating_add(self.failed)) }
 
-    fn ratio(self) -> Option<f64> {
-        let observed = self.available + self.failed;
-        (observed != 0).then(|| f64::from(self.available) / f64::from(observed))
-    }
-
-    pub(crate) fn meets(self, floor: f64) -> Option<bool> {
-        let [proven, possible] = [self.available, self.expected - self.failed].map(|count| f64::from(count) / f64::from(self.expected) >= floor);
+    pub(crate) fn within(self, errors: Decimal) -> Option<bool> {
+        let [proven, possible] = [self.expected - self.available, self.failed].map(|failed| Decimal::from(failed) <= errors);
         (proven == possible).then_some(proven)
     }
 }
@@ -179,9 +176,9 @@ impl fmt::Display for ObjectiveReport<'_> {
             None => "undetermined",
         };
         let met = decided(self.met, "met", "missed");
-        writeln!(out, "{} through {} · objective {:.3}% {met} over {}", self.probe, self.through, 100.0 * self.target, shown(self.window))?;
+        writeln!(out, "{} through {} · objective {}% {met} over {}", self.probe, self.through, (Decimal::ONE_HUNDRED * self.target).normalize(), shown(self.window))?;
         writeln!(out, "{} available, {} failed, {} unobserved", self.measured.available, self.measured.failed, self.measured.unobserved())?;
-        self.availability.iter().try_for_each(|availability| writeln!(out, "Availability {:.3}%", 100.0 * availability))?;
+        self.availability.iter().try_for_each(|availability| writeln!(out, "Availability {:.3}%", Decimal::ONE_HUNDRED * availability))?;
         self.outages.iter().try_for_each(|outage| {
             write!(out, "Outage from {}", outage.began)?;
             outage.recovered.iter().try_for_each(|recovered| write!(out, " through {recovered}"))?;
