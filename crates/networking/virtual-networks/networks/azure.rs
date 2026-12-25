@@ -3,13 +3,14 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use azure_core::http::Method;
 use azure_core::http::poller::PollerStatus;
+use futures::future::{OptionFuture, join_all};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::IpNet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{NETWORK_API, Reference, Resource as Native, ResourceType, Revision, Subscription, is_pending};
+use zirbana_accounts::azure::{NETWORK_API, NETWORK_INTERFACES, Reference, Resource as Native, ResourceType, Revision, Subscription, is_pending};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
 
@@ -64,6 +65,10 @@ struct NativeSubnet {
     #[serde(default)]
     address_prefixes: BTreeSet<IpNet>,
     network_security_group: Option<Reference>,
+    #[serde(default)]
+    ip_configurations: Vec<Reference>,
+    #[serde(default)]
+    private_endpoints: Vec<Reference>,
 }
 
 impl NativeSubnet {
@@ -97,6 +102,7 @@ impl NativePeering {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[async_trait]
 impl Networks for Subscription {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
         let is_ranged = spec.source != Source::Create || spec.prefixes.iter().any(|range| range.addr().is_ipv4());
@@ -109,6 +115,19 @@ impl Networks for Subscription {
             unfiltered.map(|rule| PROVIDER.refuse(rule, Refusal::Unsupported("a network security group filters no ICMPv6"))),
         ];
         faults.into_iter().flatten().next().map_or(Ok(()), Err)
+    }
+
+    async fn occupants(&self, _: &str, subnet: &str) -> Result<BTreeSet<String>, ProviderError> {
+        let Some(found) = self.fetch(SUBNETS, subnet).await? else { return Ok(BTreeSet::new()) };
+        let NativeSubnet { ip_configurations, private_endpoints, .. } = found.decode()?;
+        let owners = ip_configurations.into_iter().filter_map(|held| Some(held.id?.split("/ipConfigurations/").next()?.to_owned()));
+        let served = join_all(owners.chain(private_endpoints.into_iter().filter_map(|held| held.id)).map(async |owner| {
+            let is_interface = owner.to_ascii_lowercase().contains("/networkinterfaces/");
+            let interface = OptionFuture::from(is_interface.then(|| self.fetch(NETWORK_INTERFACES, &owner))).await.transpose()?.flatten();
+            let machine = interface.and_then(|native| Some(native.properties?.pointer("/virtualMachine/id")?.as_str()?.to_owned()));
+            Ok(machine.unwrap_or(owner))
+        }));
+        served.await.into_iter().collect()
     }
 }
 
@@ -254,7 +273,7 @@ async fn refer(account: &Subscription, kind: ResourceType, holder: &str, subnet:
 // --- [OBSERVATIONS]
 
 fn observed<T>(native: Native<Value>, observed: T) -> Result<Observation<T>, ProviderError> {
-    let Provisioned { provisioning_state, resource_guid } = native.decode()?;
+    let Provisioned { provisioning_state, resource_guid } = found.decode()?;
     let id = native.path()?.to_ascii_lowercase();
     let guid = resource_guid.or_else(|| Some(id.clone()));
     let found = Native { id: Some(id), ..native }.observe(guid, provisioning_state.as_ref(), observed)?;

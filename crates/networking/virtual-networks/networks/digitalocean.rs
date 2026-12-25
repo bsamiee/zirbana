@@ -30,6 +30,7 @@ const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[async_trait]
 impl Networks for Team {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
         let is_placed = made(spec).all(|range| is_private(&range)) && (spec.source != Source::Create || default_range(spec).is_some());
@@ -46,6 +47,16 @@ impl Networks for Team {
     fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { Some(self) }
 
     fn admits(&self) -> Reach { Reach::Nothing }
+
+    async fn occupants(&self, network: &str, subnet: &str) -> Result<BTreeSet<String>, ProviderError> {
+        #[derive(Deserialize)]
+        struct Member {
+            urn: String,
+        }
+
+        let members = present(self.client.list::<Member>(["vpcs", network, "subnets", subnet, "members"], []).await)?;
+        Ok(members.into_iter().flatten().map(|member| member.urn).collect())
+    }
 }
 
 // --- [NETWORKS]
