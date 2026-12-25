@@ -1,4 +1,5 @@
 use core::fmt;
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
@@ -30,8 +31,12 @@ pub struct Generate {}
 
 #[derive(Debug, Serialize, derive_more::Display)]
 #[serde(transparent)]
-#[display("{_0}\n")]
-struct Json(Value);
+#[display("{text}")]
+struct Evaluated<'text> {
+    value: Value,
+    #[serde(skip)]
+    text: Cow<'text, str>,
+}
 
 #[derive(Debug, Serialize)]
 struct GeneratedFiles {
@@ -56,7 +61,11 @@ pub(super) async fn up(_: Up, lifetime: &Run, host: &Host, reply: &mut dyn Reply
 }
 
 pub(super) async fn config(Config { schema }: Config, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    if schema { reply.send(&Json(Document::schema().to_value())) } else { defined(lifetime, host, async |_, definition| reply.send(&Json(definition.value()?))).await }
+    if schema {
+        let value = Document::schema().to_value();
+        return reply.send(&Evaluated { text: format!("{value}\n").into(), value });
+    }
+    defined(lifetime, host, async |_, definition| reply.send(&Evaluated { value: definition.value()?, text: String::from_utf8_lossy(definition.bytes()) })).await
 }
 
 pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
