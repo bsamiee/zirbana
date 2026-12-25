@@ -108,7 +108,7 @@ Within reach: `BlockDevice::observe` in `hosts/machine/facts/storage.rs` finds a
 Missing:
 - A declared disk that is formatted, mounted at boot and grown together with its filesystem
 - Declared volumes on a disk, mounted in processes, containers and service instances, with placement that keeps them together
-- Memory, processors, settings and volume per service instance, and sizes that differ by environment
+- Memory, processors, settings and volume per service instance
 - Limits for containers, counted by placement
 - A report that names the volumes a removal deletes. `destroy` lists anonymous volumes of a container as kept and deletes them
 
@@ -1011,4 +1011,4 @@ No company of the brief needs these. Each waits for the event that brings it in.
 |  [11]   | Provider load balancers, private endpoints, Envoy   | Traffic that several entrances cannot take            |
 |  [12]   | RustFS, Garage, Neon, Supabase                      | Guarantee that a supported supplier lacks             |
 
-Kubernetes has one trace in the code, the refused value `cluster` of `scheduling`. The brief names clusters as a target, so the first of these events decides whether it stays there.
+Kubernetes has no trace in the code. The brief names clusters as a target, so the first of these events decides whether it stays there.

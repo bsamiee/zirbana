@@ -116,7 +116,7 @@ impl Interface {
     #[must_use]
     pub const fn describe(self, property: Property) -> Option<&'static str> {
         match property {
-            Property::Url if matches!(self.kind().server(), ServiceKind::RelationalDatabase) => Some("Direct connection, for session state, `LISTEN` and advisory locks."),
+            Property::Url if matches!(self.kind().server(), ServiceKind::Resource(ResourceKind::Postgres)) => Some("Direct connection, for session state, `LISTEN` and advisory locks."),
             Property::PoolUrl => Some("Connection through the transaction pool, for request handlers and workers."),
             Property::ReadUrl => Some("Connection of a role that only reads, to the reader endpoint or the primary."),
             Property::Prefix => Some("Start of every key and channel this app can use."),
