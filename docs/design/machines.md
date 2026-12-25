@@ -54,7 +54,8 @@ If somebody stops or suspends a server at its supplier, the next `apply` starts 
 
 Disks arrive in the server as raw block devices. Zirbana does not format or mount them, and no service stores its data there. After a disk grew, extend its partition and filesystem yourself.
 
-- Disks leave a server only while it is stopped. Stop it at its supplier first, as the engine does not take it down for you
+- Disks leave a server only while it is stopped. Stop it at its supplier first, and `apply` starts it after the disk has left
+- When servers exchange disks, move one disk with each `apply`
 - `machineImage` copies the boot disk of a stopped server. Stop it first, and `apply` starts it after the copy
 - On Azure, `machineImage` needs a server that you generalized, which never starts again, and refuses one with Trusted Launch
 - Azure chooses Trusted Launch for new servers where image and size allow it, and the definition has no option against it

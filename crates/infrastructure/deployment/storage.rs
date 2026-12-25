@@ -1,6 +1,5 @@
 use core::num::NonZero;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 
 use futures::future::OptionFuture;
 use serde::{Deserialize, Serialize};
@@ -59,6 +58,24 @@ struct Attached {
     interface: Option<String>,
 }
 
+pub(crate) struct Place<'definition> {
+    pub on: Option<&'definition Name>,
+    pub from: Option<Name>,
+}
+
+impl<'definition> Place<'definition> {
+    pub(crate) fn of(asset: Asset<'definition>, state: &state::Snapshot) -> Result<Self, DeploymentError> {
+        Ok(Self { on: target(asset).map(Id::name), from: attached(&asset.address(), state)?.map(|held| held.machine.name().clone()) })
+    }
+
+    pub(crate) fn left(&self) -> Option<&Name> { self.from.as_ref().filter(|from| self.on != Some(*from)) }
+
+    pub(crate) fn meets(&self, other: &Self) -> bool {
+        let machines = [other.on, other.from.as_ref()];
+        self.on.into_iter().chain(&self.from).any(|machine| machines.contains(&Some(machine)))
+    }
+}
+
 pub(crate) struct AssetWork<'definition> {
     asset: Asset<'definition>,
     scope: &'definition Machine,
@@ -93,11 +110,7 @@ impl<'definition> AssetWork<'definition> {
         let accounts = accounts.scope(location.credential_scope().or_else(|| scope.capacity.credential_scope()));
         let source = asset.dependency().map(|origin| identities.held(&origin)).transpose()?.flatten();
         let provider = accounts.placed(&scope.capacity, scope.origin.id(), placement).await?;
-        let holder = match asset {
-            Asset::Image(_) => Some(&scope.id),
-            _ => asset.attachment(),
-        };
-        let holder = holder.map(|machine| identities.held(&machine.into())).transpose()?.flatten();
+        let holder = target(asset).map(|machine| identities.held(&machine.into())).transpose()?.flatten();
         let held = identities.acquired(address, asset.origin())?;
         let previous = attached(address, identities.state)?;
         Ok(Self { asset, scope, accounts, provider, source, holder, held, previous, environment })
@@ -305,10 +318,7 @@ const ATTACHMENT: &str = "attachment";
 
 fn attached(address: &reference::Address, state: &state::Snapshot) -> Result<Option<Attached>, DeploymentError> { state.output(&address.child(Segment::Attachment), ATTACHMENT) }
 
-pub(crate) fn touched(asset: Asset<'_>, state: &state::Snapshot) -> Result<BTreeSet<Name>, DeploymentError> {
-    let left = attached(&asset.address(), state)?.map(|held| held.machine);
-    Ok(asset.attachment().into_iter().chain(&left).map(|machine| machine.name().clone()).collect())
-}
+const fn target(asset: Asset<'_>) -> Option<&Id<{ Kind::Machine }>> { if let Asset::Image(_) = asset { asset.machine() } else { asset.attachment() } }
 
 pub(crate) fn work(asset: Asset<'_>, environment: &Environment) -> Result<Value, serde_json::Error> {
     let location = asset.machine().and_then(|id| environment.machines.iter().find(|machine| machine.id == *id)).and_then(|machine| machine.capacity.provider_scope());
