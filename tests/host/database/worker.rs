@@ -17,7 +17,7 @@ use zirbana_docker_tests::Object;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{JobsError, Lease, ScheduleError};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::postgres::PORT;
+use zirbana_postgres::server::PORT;
 use zirbana_registry::PinnedImage;
 
 use super::queue::{local, remote};

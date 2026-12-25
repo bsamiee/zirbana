@@ -23,7 +23,7 @@ use secrecy::ExposeSecret;
 use uuid::Uuid;
 use zirbana_accounts::cloud_sql::submit;
 use zirbana_accounts::google::{Project, items, optional};
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
+use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
 
 use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Source, State, check_engine, has_standby, networks, reachable};
 
@@ -137,7 +137,6 @@ impl Supplier<Server> for Project {
         present(submit(self, "delete the Cloud SQL instance", call).await)
     }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 #[async_trait]

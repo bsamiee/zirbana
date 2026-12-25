@@ -163,7 +163,7 @@ fn container(engine: ServiceEngine, category: ServiceKind, memory: Option<Size>,
     match engine {
         ServiceEngine::Redis => Some(valkey::container(Engine::Redis, category, memory, secrets)),
         ServiceEngine::Valkey => Some(valkey::container(Engine::Valkey, category, memory, secrets)),
-        ServiceEngine::Seaweedfs => Some(seaweedfs::container(secrets)),
+        ServiceEngine::Seaweedfs => Some(seaweedfs::container(memory, secrets)),
         ServiceEngine::Traefik => Some(traefik::container()),
         ServiceEngine::Cloudflared | ServiceEngine::Postgres | ServiceEngine::Rustfs | ServiceEngine::Zitadel => None,
     }
