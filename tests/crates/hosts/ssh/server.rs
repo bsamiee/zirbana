@@ -60,7 +60,7 @@ pub async fn with_host<T>(reply: impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'st
     let peer = Peer { login: login.public_key().clone(), reply: Box::new(reply) };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = NonZero::try_from(listener.local_addr()?.port())?;
-    let options = ClientConfig::new("127.0.0.1".into(), port, "fixture".into(), authentication::Auth::Key(login), HostKeyPolicy::Known(vec![presented]));
+    let options = ClientConfig::new("127.0.0.1".into(), port, "fixture".into(), authentication::Auth::Key(login), HostKeyPolicy { keys: vec![presented], ..HostKeyPolicy::default() });
     let mut config = Config::default();
     config.keys = vec![host];
     let serve = async {

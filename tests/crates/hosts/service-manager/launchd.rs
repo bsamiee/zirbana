@@ -5,10 +5,14 @@ use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_service_manager::supervision::{Limits, Scope, Start, Stop};
-use zirbana_service_manager::{Manager, Schedule, Service};
+use zirbana_service_manager::supervision::{Limits, Period, Scope, Start, Stop};
+use zirbana_service_manager::{Manager, Schedule, Service, Timing};
 
 use super::fixtures::{property_list, service, services};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const WEEKLY: Period = Period::from_mins(7 * 24 * 60).unwrap();
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -33,7 +37,7 @@ use super::fixtures::{property_list, service, services};
 )]
 #[case::system_job_on_a_schedule_loaded_by_hand(
     Service {
-        schedule: Some(Schedule::Interval(Duration::from_secs(23))),
+        schedule: Some(Schedule { timing: Timing::Interval(WEEKLY), within: Duration::from_millis(1_500) }),
         user: Some("backup".to_owned()),
         start: Start::Manual,
         stop: Stop { signal: None, within: Duration::ZERO },
@@ -41,7 +45,8 @@ use super::fixtures::{property_list, service, services};
     },
     "/var/lib/example/services/example.sync.plist",
     json!({
-        "Label": "example.sync", "ProgramArguments": ["/opt/sync/sync"], "UserName": "backup", "RunAtLoad": false, "StartInterval": 23,
+        "Label": "example.sync", "UserName": "backup", "RunAtLoad": false, "StartCalendarInterval": [{ "Weekday": 6, "Hour": 19, "Minute": 41 }],
+        "ProgramArguments": ["/usr/bin/perl", "-e", "alarm shift; exec { $ARGV[0] } @ARGV or die $!", "2", "/opt/sync/sync"],
         "KeepAlive": {"SuccessfulExit": false, "AfterInitialDemand": true}, "ExitTimeOut": 1, "LimitLoadToSessionType": ["System"],
         "StandardOutPath": "/var/lib/example/logs/example.sync.log", "StandardErrorPath": "/var/lib/example/logs/example.sync.log",
     })

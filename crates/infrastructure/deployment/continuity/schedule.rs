@@ -23,7 +23,7 @@ use zirbana_placement::services::Instance;
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::server::PORT;
 use zirbana_service_manager::supervision::{Scope, Stop};
-use zirbana_service_manager::{Schedule, Service, ServiceId};
+use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
 
 use super::{Backups, Coverage, Database, capture, repository, saved};
 use crate::DeploymentError;
@@ -35,6 +35,7 @@ use crate::machines::bootstrap::engine_path;
 use crate::machines::daemons::{manager, service_name};
 use crate::ownership::project;
 use crate::record::{self, Record};
+use crate::requests::Reply;
 use crate::services::ServiceTarget;
 use crate::worker::{Duty, VARIABLE};
 
@@ -93,7 +94,7 @@ pub(crate) fn service(
             program: engine_path(EngineHome::System).display().to_string(),
             arguments: Duty::command(),
             environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
-            schedule: Some(Schedule::Interval(schedule.every.into())),
+            schedule: Some(Schedule { timing: Timing::Interval(schedule.every.0), within: schedule.limit().into() }),
             stop: Stop { signal: None, within: Duration::from_secs(90) },
             ..
         })
@@ -119,7 +120,8 @@ async fn arrange(machine: &Machine, home: &Path, project: &Project, wanted: Opti
     Ok(manager(machine.clone(), home).reconcile(&name(project), wanted.as_slice(), NonZero::<usize>::MIN).await?)
 }
 
-pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
+pub(crate) async fn run(lifetime: &Run, scheduled: Scheduled, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let Scheduled { backend, environment, store, schedule, databases, record, credentials } = scheduled;
     (!databases.is_empty()).ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: "the backup schedule names no database".to_owned() })?;
     let id = Builder::from_unix_timestamp_millis(Timestamp::now().as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
     let archiving = async || {
@@ -133,5 +135,6 @@ pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store,
         };
         Box::pin(saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), NonZero::<usize>::MIN, save)).await
     };
-    lifetime.within(Some(schedule.every)).bounded(archiving).await
+    let answered = lifetime.bounded(archiving).await.and_then(|backups| reply.send_partial(backups, Backups::failures));
+    answered.map_err(|error| error.within(Some(environment)))
 }

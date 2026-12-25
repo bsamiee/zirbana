@@ -64,6 +64,8 @@ fn unusable<P: ServicePlacement>(instance: &Instance<P>, share: &Share) -> impl 
     let own = if matches!(share.kind, ShareKind::Bucket(_)) { share.object() } else { share.native_name.as_str() };
     let reserved = match (instance.placed.provider(), &share.kind) {
         (Some(HostedService::AwsObjectStorage(_)), _) if share.origin == Origin::Create && aws::reserves_bucket_name(own) => Some(format!("Amazon S3 reserves the bucket name `{own}`")),
+        (_, ShareKind::Database { .. }) if [".", ".."].contains(&share.object()) || share.object().contains(['/', '?', '#', '\t', '\n', '\r']) =>
+            Some(format!("connection URLs cannot name the database {:?}, because clients read `/`, `?`, `#`, line breaks and lone dots there in different ways", share.object())),
         (_, ShareKind::Database { .. }) if own == ADMINISTRATOR || own.starts_with("pg_") =>
             Some(format!("PostgreSQL reserves the login `{own}`, which `adopt` takes over with the database. `existing` gives the app a login of its own")),
         _ => None,
@@ -94,8 +96,7 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
             Some(offering) if instance.category == ServiceKind::ObjectStorage => offering.to_string(),
             Some(_) | None => format!("`{server}`"),
         };
-        let is_exclusive = !share.is_read() || matches!(share.kind, ShareKind::Database { .. });
-        let object = is_exclusive.then(|| (Claim::Object { within: scope, name: share.object() }, &share.owner));
+        let object = (!share.is_read()).then(|| (Claim::Object { within: scope, name: share.object() }, &share.owner));
         let logins = share.logins().map(move |(holder, login)| (Claim::Login { server, login }, holder));
         let messages = share.kind.received().map(|(message, _)| (Claim::Message(&message.native_name), &message.name));
         iter::chain(object, logins).chain(messages).map(|(claim, owner)| (claim, Site::from(owner.clone())))

@@ -187,7 +187,6 @@ pub enum DeploymentError {
 pub enum Recovery {
     Unlock,
     Replan,
-    ResumeRetirement,
     VerifyBackup,
     InspectState,
     RepairState,
@@ -221,10 +220,9 @@ impl DeploymentError {
             Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
             Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) => Some((Recovery::SettleRequest, None)),
             Self::Retirement(error) => match error.as_ref() {
-                RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
                 RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
                 RemovalError::Deploying(_) => Some((Recovery::InspectState, None)),
-                _ => None,
+                RemovalError::Refused(_) => None,
             },
             Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(Self::recovery),
             Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })

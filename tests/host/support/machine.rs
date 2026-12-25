@@ -1,37 +1,45 @@
 use core::error::Error;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 use std::{env, io};
 
-use bollard::models::ContainerSummaryStateEnum::RUNNING;
 use bollard::models::ExecConfig;
 use hyper::{Method, Uri};
-use jiff::Timestamp;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, PrivateKey};
-use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 use tempfile::TempDir;
-use tokio::net::TcpStream;
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use zirbana::literal;
 use zirbana::names::Name;
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, project};
+use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::{Docker, DockerError, Host, Label, Project};
 use zirbana_docker_tests::{Object, docker as native};
 use zirbana_faults::{Line, wire};
+use zirbana_placement::catalog::Generated;
+use zirbana_postgres::server::PORT;
+use zirbana_state::Files;
 
+use crate::database::server::login;
 use crate::support::endpoint::local_docker;
-use crate::support::{BUSYBOX, ENGINE, home, own, unique};
+use crate::support::services::{recorded_port, secret};
+use crate::support::{BUSYBOX, ENGINE, Report, changes, home, own, running, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -52,18 +60,13 @@ pub(crate) struct Machine {
     pub(crate) docker: Docker,
     pub(crate) project: Project,
     container: String,
-    author: TempDir,
+    pub(crate) author: TempDir,
+    pub(crate) runner: TempDir,
     folder: TempDir,
     backend: Name,
     connection: Value,
     key: String,
     relay: Mutex<Option<Relay>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct Report {
-    pub(crate) withheld: BTreeMap<String, BTreeSet<String>>,
-    pub(crate) failures: Vec<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -73,7 +76,7 @@ impl Machine {
         const SSH: u16 = 2222;
         let (docker, folder, backend) = (local_docker().await?, home()?, Name::try_new(unique(purpose))?);
         let (project, container) = (project(&backend, &literal!(Name, "production")), unique("release-machine"));
-        own(&docker, &[Object::Named(&container), Object::Image(&container), Object::Labelled(&NAMESPACE.key(Label::Project), &project.name)])?;
+        own(&docker, &[Object::Named(&container), Object::Image(&container), Object::Image(&format!("{NAMESPACE}/{backend}/web")), Object::Labelled(&NAMESPACE.key(Label::Project), &project.name)])?;
         let [user, sshd, relay] = ["home", "sshd", "relay"].map(|part| folder.path().join(part));
         [&user, &sshd, &relay].into_iter().try_for_each(fs_err::create_dir)?;
         let [host, login] = [PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?, PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?];
@@ -93,21 +96,36 @@ impl Machine {
         })
         .await?;
         let connection = json!({ "capacity": { "ssh": { "host": address, "port": SSH } }, "connection": { "host": { "hostKey": host.public_key().to_openssh()? } } });
-        let author = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-        let machine = Self { docker, project, container, author, folder, backend, connection, key: login.to_openssh(LineEnding::LF)?.to_string(), relay: Mutex::default() };
-        machine.through(&Arc::new(Line::intact()), |_, _| false)?;
+        let [author, runner] = [TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?];
+        let machine = Self { docker, project, container, author, runner, folder, backend, connection, key: login.to_openssh(LineEnding::LF)?.to_string(), relay: Mutex::default() };
+        machine.reconnect()?;
         Ok(machine)
     }
 
-    pub(crate) fn through(&self, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> Result<(), Box<dyn Error>> {
-        let Host::Socket(engine) = self.docker.host() else { return Err("the machine needs a local Docker socket".into()) };
-        let socket = self.folder.path().join("relay/docker.sock");
-        let mut relay = self.relay.lock();
-        if relay.take().is_some() {
+    fn relayed(&self, relay: impl FnOnce(&Path, &Path) -> io::Result<Relay>) -> io::Result<()> {
+        let Host::Socket(engine) = self.docker.host() else { return Err(io::Error::other("the machine needs a local Docker socket")) };
+        let mut held = self.relay.lock();
+        let socket = self.path("relay/docker.sock");
+        if held.take().is_some() {
             fs_err::remove_file(&socket)?;
         }
-        *relay = Some(wire::http(&socket, engine, line, is_effect)?);
+        *held = Some(relay(&socket, engine)?);
         Ok(())
+    }
+
+    pub(crate) fn through(&self, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> io::Result<()> { self.relayed(|socket, engine| wire::http(socket, engine, line, is_effect)) }
+
+    pub(crate) fn reconnect(&self) -> io::Result<()> {
+        self.relayed(|socket, engine| {
+            let (listener, engine) = (UnixListener::bind(socket)?, engine.to_owned());
+            Ok(AbortOnDropHandle::new(tokio::spawn(async move {
+                let mut serving = JoinSet::new();
+                loop {
+                    let ((mut caller, _), engine) = (listener.accept().await?, engine.clone());
+                    serving.spawn(async move { copy_bidirectional(&mut caller, &mut UnixStream::connect(engine).await?).await });
+                }
+            })))
+        })
     }
 
     pub(crate) fn named(&self, id: &str) -> Value { with(self.connection.clone(), &json!({ "id": id })) }
@@ -115,10 +133,19 @@ impl Machine {
     pub(crate) fn define(&self, apps: &Value, environment: &Value) -> io::Result<()> {
         let production = with(json!({ "id": "environment:production", "machines": [self.named("machine:web")] }), environment);
         let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "apps": apps, "environments": [production] });
-        fs_err::write(self.author.path().join("backend.ts"), format!("export default {document};\n"))
+        [&self.author, &self.runner].into_iter().try_for_each(|checkout| fs_err::write(checkout.path().join("backend.ts"), format!("export default {document};\n")))
     }
 
-    pub(crate) fn engine(&self, arguments: &[&str]) -> Command {
+    pub(crate) fn disconnect(&self) -> io::Result<()> {
+        drop(self.relay.lock().take());
+        fs_err::remove_file(self.path("relay/docker.sock"))
+    }
+
+    pub(crate) fn engine(&self, arguments: &[&str]) -> Command { self.command(&self.author, arguments) }
+
+    pub(crate) fn elsewhere(&self, arguments: &[&str]) -> Command { self.command(&self.runner, arguments) }
+
+    fn command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
         let mut command = Command::new(ENGINE);
         command
             .env_clear()
@@ -126,7 +153,7 @@ impl Machine {
             .env("HOME", self.folder.path().join("home"))
             .env("DOCKER_HOST", format!("unix://{}", self.path("absent.sock").display()))
             .envs(["ZIRBANA_MACHINE_WEB_KEY", "ZIRBANA_MACHINE_EDGE_KEY"].map(|variable| (variable, &self.key)))
-            .current_dir(&self.author)
+            .current_dir(checkout)
             .args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -137,21 +164,29 @@ impl Machine {
 
     pub(crate) fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
 
-    pub(crate) async fn apply(&self) -> Result<Report, Box<dyn Error>> {
-        let Output { stdout, stderr, .. } = timeout(WITHIN, self.engine(&["apply", "--json", "production"]).output()).await??;
-        Ok(zirbana::decoding::read(&stdout).map_err(|error| format!("{error}: {}{}", String::from_utf8_lossy(&stderr), String::from_utf8_lossy(&stdout)))?)
+    pub(crate) async fn apply(&self) -> Result<Report, Box<dyn Error>> { Report::read(&timeout(WITHIN, self.engine(&["apply", "--json", "production"]).output()).await??) }
+
+    pub(crate) async fn converge(&self) -> Result<(), Box<dyn Error>> { self.apply().await?.whole() }
+
+    pub(crate) async fn saved(&self, arguments: &[&str]) -> Result<String, Box<dyn Error>> { succeeded(self.engine(arguments).arg("--out").arg(self.path("plan.json")).output().await?) }
+
+    pub(crate) async fn replayed(&self) -> Result<Output, Box<dyn Error>> { Ok(timeout(WITHIN, self.elsewhere(&["apply", "--json", "--plan"]).arg(self.path("plan.json")).output()).await??) }
+
+    pub(crate) fn store(&self) -> ClaimStore { ClaimStore::new(Files::new(EngineHome::User(&self.path("home")).path(Location::Directory(Directory::Store))), &self.backend, None) }
+
+    pub(crate) async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store().read(&literal!(Name, "production")).await?) }
+
+    pub(crate) async fn running(&self) -> Result<BTreeMap<String, String>, Box<dyn Error>> { running(&self.docker, &self.project).await }
+
+    pub(crate) async fn volumes(&self) -> Result<BTreeSet<String>, Box<dyn Error>> {
+        let observed = self.docker.observe_project(&self.project, NonZero::<usize>::MIN).await.map_err(|failed| format!("{failed:?}"))?;
+        Ok(observed.volumes.into_iter().map(|volume| volume.name).collect())
     }
 
-    pub(crate) async fn converge(&self) -> Result<(), Box<dyn Error>> {
-        let Report { withheld, failures } = self.apply().await?;
-        (failures.is_empty() && withheld.is_empty()).ok_or_else(|| format!("{failures:?} hold back {withheld:?}").into())
-    }
-
-    pub(crate) async fn running(&self) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
-        let listed = self.docker.project_containers(&self.project).await?.into_iter().filter(|held| held.state == Some(RUNNING));
-        let prefix = self.project.container_name("");
-        let named = listed.map(|held| Some((held.names?.into_iter().next()?.trim_start_matches('/').trim_start_matches(&prefix).to_owned(), held.id?)));
-        Ok(named.collect::<Option<_>>().ok_or("Docker omitted a container's name or ID")?)
+    pub(crate) async fn postgres(&self, database: &str) -> Result<PgConnection, Box<dyn Error>> {
+        let state = self.state().await?;
+        let server = state.services.instances.values().find(|held| held.ports.contains_key(&PORT)).ok_or("no PostgreSQL server is recorded")?;
+        Ok(login(recorded_port(server, PORT)?, "postgres", secret(server, Generated::Password)?, database).await?)
     }
 
     pub(crate) async fn served(&self, host: &str) -> Result<String, DockerError> {
@@ -160,12 +195,7 @@ impl Machine {
         Ok(String::from_utf8_lossy_owned(answer))
     }
 
-    pub(crate) fn changes(&self, since: Timestamp) -> io::Result<Vec<String>> {
-        let ([since, until], label) = ([since, Timestamp::now()].map(|at| at.to_string()), format!("label={}={}", NAMESPACE.key(Label::Project), self.project.name));
-        let printed =
-            native(&["events", "--since", &since, "--until", &until, "--filter", "type=container", "--filter", &label, "--format", "{{.Action}} {{.Actor.ID}} {{.Actor.Attributes.name}}"], "")?;
-        Ok(printed.lines().filter(|event| !event.starts_with("exec_") && !event.starts_with("health_status")).map(str::to_owned).collect())
-    }
+    pub(crate) async fn changes<T>(&self, work: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<(T, Vec<String>), Box<dyn Error>> { changes(&self.docker, &self.project, work).await }
 
     pub(crate) fn exec(&self, command: &[&str]) -> io::Result<String> { native(&[&["exec", self.container.as_str()], command].concat(), "") }
 }
@@ -179,9 +209,11 @@ pub(crate) fn app(name: &str, resources: &Value, processes: &Value) -> Value {
     json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources, "processes": processes })
 }
 
-pub(crate) fn answering(word: &str) -> Value {
-    json!({ "entry": ["sh", "-c", format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")], "port": 8080, "keep": { "ready": { "http": "/" } } })
+pub(crate) fn unrouted(word: &str) -> Value {
+    json!({ "entry": ["sh", "-c", format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")], "keep": { "ready": { "tcp": 8080 }, "stop": { "within": "1s" } } })
 }
+
+pub(crate) fn answering(word: &str) -> Value { with(unrouted(word), &json!({ "port": 8080 })) }
 
 pub(crate) fn routed(process: &str) -> Value {
     json!({

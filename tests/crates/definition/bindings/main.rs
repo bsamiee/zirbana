@@ -3,12 +3,12 @@ mod programs;
 use core::iter;
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::project::{Document, Version};
 use zirbana_bindings::Bindings;
@@ -249,4 +249,61 @@ fn every_value_no_document_holds_is_reported_in_one_run_at_its_line(#[case] lang
     let wanted = (0..values.len()).map(|index| format!("{}:{}: the value at `apps[0].settings.s{index}", language.file("backend"), first + rows * index));
     let reported = printed.as_ref().map_err(|text| text.lines().map(ToOwned::to_owned).collect_vec());
     assert!(reported.as_ref().is_err_and(|lines| lines.len() == values.len() && iter::zip(lines, wanted).all(|(found, wanted)| found.contains(&wanted))), "{reported:?}");
+}
+
+#[rstest]
+#[case::names_nothing_declares_and_two_builders_share(
+    json!({
+        "title": "Backend",
+        "properties": { "owner": { "type": "string", "x-builder": { "reference": ["proces"] } }, "region": { "$ref": "#/$defs/Region" } },
+        "$defs": {
+            "App": { "x-builder": { "builder": ["nmae"] }, "properties": { "name": { "type": "string" } } },
+            "Cache": { "x-builder": { "builder": [] }, "properties": {} },
+            "cache": { "x-builder": { "builder": [] }, "properties": {} },
+        },
+    }),
+    &["`App` takes `nmae` by position", "`cache` makes a second builder", "`Backend` refers to `proces`", "`Backend` refers to `Region`"]
+)]
+#[case::fields_beside_flattened_variants(
+    json!({ "title": "Backend", "properties": {}, "$defs": { "App": { "properties": { "name": { "type": "string" } }, "anyOf": [{ "type": "string" }] } } }),
+    &["`$defs.App` states no type or more than one"]
+)]
+#[case::text_or_null(json!({ "title": "Backend", "properties": { "region": { "type": ["string", "null"] } } }), &["`properties.region.type` "])]
+fn a_schema_whose_builders_would_lose_a_field_is_refused_at_each_place(#[case] schema: Value, #[case] wanted: &[&str]) -> Result<(), Failure> {
+    let schema = schemars::Schema::try_from(schema)?;
+    let faults = Bindings::compile(&schema).map(|_| ()).map_err(|errors| errors.iter().map(ToString::to_string).collect_vec());
+    assert!(faults.as_ref().is_err_and(|found| found.len() == wanted.len() && iter::zip(found, wanted).all(|(found, start)| found.starts_with(start))), "{faults:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::typescript(zirbana_bindings::Language::TYPESCRIPT, "sdks/typescript/zirbana", &["values.ts", "package.json"], &[
+    "node", "--input-type=module", "-e",
+    "import { backend } from './definition.ts'; console.log(JSON.stringify(backend(5, { 'read-only': true, window: { from: 'a', 'max-age': 1 }, rest: {} })));",
+])]
+#[case::python(zirbana_bindings::Language::PYTHON, "sdks/python/zirbana", &["python/zirbana/_values.py", "python/zirbana/_lists.py"], &[
+    "python3", "-B", "-c",
+    "import json; from zirbana import Rest, Window, backend; print(json.dumps(backend(5, read_only=True, window=Window({'from': 'a', 'max-age': 1}), rest=Rest())._record))",
+])]
+fn a_field_reaches_the_record_under_any_name(#[case] language: zirbana_bindings::Language, #[case] sdk: &str, #[case] runtime: &[&str], #[case] program: &[&str]) -> Result<(), Failure> {
+    let schema = schemars::Schema::try_from(json!({
+        "title": "Backend",
+        "x-builder": { "builder": ["max-size"] },
+        "properties": { "max-size": { "type": "integer" }, "read-only": { "type": "boolean" }, "rest": { "$ref": "#/$defs/Rest" }, "window": { "$ref": "#/$defs/Window" } },
+        "required": ["max-size"],
+        "$defs": { "Rest": { "type": "object" }, "Window": { "properties": { "from": { "enum": ["a", "b"] }, "max-age": { "type": "integer" } }, "required": ["from"] } }
+    }))?;
+    let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let rendered = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?.render(language, "zirbana", "1.0.0").into_iter().map(|file| (file.path, file.source));
+    let shipped = runtime.iter().map(|file| Ok((file.into(), fs_err::read_to_string(Path::new(ROOT).join(sdk).join(file))?)));
+    rendered.map(Ok).chain(shipped).try_for_each(|file: io::Result<(PathBuf, String)>| {
+        let (path, text) = file?;
+        let path = project.path().join(path);
+        fs_err::create_dir_all(path.with_file_name(""))?;
+        fs_err::write(path, text)
+    })?;
+    let output = Command::new(program.first().ok_or("a program has a runtime")?).args(program.iter().skip(1)).env("PYTHONPATH", "python").current_dir(project.path()).output()?;
+    let record = zirbana::decoding::read::<Value>(&output.stdout).ok();
+    assert_eq!(record, Some(json!({ "max-size": 5, "read-only": true, "window": { "from": "a", "max-age": 1 }, "rest": {} })), "{}", printed(&output));
+    Ok(())
 }

@@ -5,8 +5,10 @@ use std::process::{Child, Stdio};
 
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
+use serde_json::Value;
+use zirbana::reference::LOCAL;
 
-use super::{Answer, Lifeline, Project, released};
+use super::{Answer, Lifeline, Project, parsed, released};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -28,7 +30,7 @@ fn a_command_waiting_on_docker_ends_as_a_temporary_failure_and_hangs_up(
         &["exec", "app:web", "--", "true"],
         &["connect", "app:web/database:db"],
         &["logs", "app:web"],
-        &["metrics"]
+        &["metrics"], &["prune"]
     )]
     command: &[&str],
     #[values(Signal::INT, Signal::TERM)] signal: Signal,
@@ -44,7 +46,7 @@ fn a_command_waiting_on_docker_ends_as_a_temporary_failure_and_hangs_up(
 }
 
 #[rstest]
-fn a_command_past_its_time_stops_waiting_on_docker(#[values(&["up"], &["plan"], &["exec", "app:web", "--", "true"])] command: &[&str]) -> io::Result<()> {
+fn a_command_past_its_time_stops_waiting_on_docker(#[values(&["up"], &["plan"], &["exec", "app:web", "--", "true"], &["prune"])] command: &[&str]) -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
     let _docker = UnixListener::bind(project.docker())?;
     let answer = Answer::of(project.engine(&["--timeout", "2s"]).args(command))?;
@@ -82,8 +84,31 @@ fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str,
     Ok(())
 }
 
+#[test]
+fn a_run_that_died_holds_back_no_later_run_of_its_checkout() -> Result<(), Box<dyn Error>> {
+    let project = Project::declaring("")?;
+    project.claim(LOCAL)?;
+    let next = Answer::of(&mut project.engine(&["apply"]))?;
+    assert_eq!(next.status, Some(0), "{}", next.stderr);
+    Ok(())
+}
+
+#[test]
+fn the_claim_of_a_checkout_is_named_and_ended_as_local() -> Result<(), Box<dyn Error>> {
+    let project = Project::declaring("")?;
+    project.claim(LOCAL)?;
+    let holders = || {
+        let inspected = parsed(&Answer::of(&mut project.engine(&["state", "inspect", LOCAL, "--json"]))?.stdout)?;
+        Ok::<_, io::Error>(inspected.get("holders").and_then(Value::as_array).map(Vec::len))
+    };
+    let before = holders()?;
+    let ended = Answer::of(&mut project.engine(&["state", "unlock", LOCAL]))?;
+    assert_eq!((before, ended.status, holders()?), (Some(1), Some(0), Some(0)), "{ended:?}");
+    Ok(())
+}
+
 #[rstest]
-fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM)] signal: Signal) -> io::Result<()> {
+fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM, Signal::HUP)] signal: Signal) -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
     let lifeline = Lifeline::new(project.folder.path())?;
     let engine = project.engine(&["exec", "app:site", "--", "sh", "-c", "exec 3>alive; echo holding >&3; exec sleep 600"]).spawn()?;
@@ -91,4 +116,12 @@ fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM)] signal: 
     send(&engine, signal)?;
     engine.wait_with_output()?;
     released(holders)
+}
+
+#[test]
+fn an_open_exec_outlives_the_time_its_preparation_may_take() -> io::Result<()> {
+    let project = Project::declaring(HOLDING)?;
+    let answer = Answer::of(&mut project.engine(&["--timeout", "3s", "exec", "app:site", "--", "sh", "-c", "sleep 4; echo done"]))?;
+    assert_eq!(answer, Answer { status: Some(0), stdout: "done\n".to_owned(), stderr: String::new() });
+    Ok(())
 }

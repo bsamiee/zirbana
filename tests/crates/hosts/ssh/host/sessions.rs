@@ -21,7 +21,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, empty, repeat};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use zirbana_faults::abandoned;
 use zirbana_ssh::authentication::Auth;
 use zirbana_ssh::{Client, ClientConfig, SshError};
@@ -59,11 +59,10 @@ async fn each_kind_of_identity_signs_in_through_a_jump_host() -> Result<(), Box<
     assert!(announced.next_line().await?.is_some(), "the agent listens once it names its socket");
     AgentClient::connect_uds(&socket).await?.add_identity(login, &[]).await?;
 
-    let identities = [
-        Auth::Key(Arc::clone(login)),
-        Auth::Certificate { key: signed, certificate: Arc::new(issue.sign(&authority)?) },
-        Auth::Agent { socket: Some(socket), identity: Arc::new(AgentIdentity::PublicKey { key: login.public_key().clone(), comment: String::new() }) },
-    ];
+    let identities = [Auth::Key(Arc::clone(login)), Auth::Certificate { key: signed, certificate: Arc::new(issue.sign(&authority)?) }, Auth::Agent {
+        socket: Some(socket),
+        identity: Arc::new(AgentIdentity::PublicKey { key: login.public_key().clone(), comment: String::new() }),
+    }];
     let inner = ClientConfig { port: const { NonZero::new(22).unwrap() }, jump: Some(jump), ..container.options.clone() };
     let signed_in = join_all(identities.map(async |auth| Client::open(ClientConfig { auth, ..inner.clone() }).await?.exec(["id", "-un"], empty()).await))
         .await
@@ -130,8 +129,25 @@ async fn a_command_keeps_its_words_its_streams_and_its_end(#[case] ending: &str,
         timeout(DEADLINE, async { tokio::join!(async { tokio::join!(client.run(command, &input[..]), client.exec(command, &input[..])) }, client.attach(Some(&words), console, "dumb")) }).await?;
     assert_eq!(run?, want);
     assert_eq!(CommandOutput { status: attached?, stdout, stderr }, want, "attached to a console");
-    let Err(SshError::Command { host, source: CommandError { status: ended, stderr: diagnostic, .. } }) = checked else { return Err(format!("the command passed: {checked:?}").into()) };
+    let Err(SshError::Command { host, source: CommandError { status: ended, diagnostic, .. } }) = checked else { return Err(format!("the command passed: {checked:?}").into()) };
     assert_eq!((host.as_str(), ended, diagnostic.as_str()), (client.host(), status, "diagnostic"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_cut_off_before_its_output_ended_is_no_success() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let cutting = async {
+        while container.exec(&["pgrep", "--exact", "--full", "sleep 60"]).is_err() {
+            sleep(Duration::from_millis(100)).await;
+        }
+        sleep(Duration::from_secs(1)).await;
+        container.exec(&["pkill", "--oldest", "--full", "^sshd-session: trial"])
+    };
+    let command = client.exec(["sh", "-c", "echo part; sleep 60 & exit 0"], empty());
+    let (ended, cut) = timeout(DEADLINE, async { tokio::join!(command, cutting) }).await?;
+    cut?;
+    assert_matches!(ended, Err(SshError::NoExitStatus { .. }));
     Ok(())
 }
 
@@ -140,7 +156,7 @@ async fn a_closed_or_dropped_remote_forward_ends_its_relays_and_frees_its_port()
     let (_container, client) = Container::start().await?;
     let work = async {
         let listener = TcpListener::bind(ANY).await?;
-        let mut forward = client.forward_remote(ANY, Some(listener.local_addr()?)).await?;
+        let mut forward = client.forward_remote(ANY, Some(listener.local_addr()?.into())).await?;
         let address = forward.address();
         for is_closed in [true, false] {
             let mut there = client.direct(address.into()).await?;
@@ -151,7 +167,7 @@ async fn a_closed_or_dropped_remote_forward_ends_its_relays_and_frees_its_port()
             assert_eq!(&read(&mut there).await?, b"answer");
             if is_closed {
                 forward.close().await?;
-                forward = client.forward_remote(address, Some(listener.local_addr()?)).await?;
+                forward = client.forward_remote(address, Some(listener.local_addr()?.into())).await?;
             } else {
                 drop(forward);
                 forward = client.forward_remote(ANY, None).await?;
@@ -185,7 +201,7 @@ async fn a_far_end_that_hangs_up_ends_a_forward_that_still_has_data_to_send() ->
     let (_container, client) = Container::start().await?;
     let work = async {
         let listener = TcpListener::bind(ANY).await?;
-        let there = client.forward_remote(ANY, Some(listener.local_addr()?)).await?;
+        let there = client.forward_remote(ANY, Some(listener.local_addr()?.into())).await?;
         let here = client.forward_local(ANY, there.address().into()).await?;
         let mut sender = TcpStream::connect(here.address()).await?;
         drop(listener.accept().await?);

@@ -85,7 +85,6 @@ aws-config               = { version = "1.15.0", default-features = false, featu
 aws-credential-types     = { version = "1.4.0", default-features = false }
 aws-runtime              = { version = "1.12.0", default-features = false }
 aws-s3-transfer          = { version = "1.0.0", default-features = false, features = ["sdk-v1"] }
-aws-sdk-cloudwatch       = { version = "1.150.0", default-features = false }
 aws-sdk-costexplorer     = { version = "1.148.0", default-features = false }
 aws-sdk-ec2              = { version = "1.293.0", default-features = false }
 aws-sdk-iam              = { version = "1.146.0", default-features = false }
@@ -150,6 +149,7 @@ base64           = { version = "0.23.1", default-features = false, features = ["
 hex              = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hex-literal      = { version = "1.1.0", default-features = false }
 percent-encoding = { version = "2.3.2", default-features = false }
+stringprep       = { version = "0.1.5", default-features = false }
 
 # --- [ERRORS]
 
@@ -188,6 +188,7 @@ hmac        = { version = "0.13.0", default-features = false }
 hmac-sha256 = { version = "1.1.17", default-features = false }
 sha2        = { version = "0.11.3", default-features = false }
 md-5        = { version = "0.11.0", default-features = false }
+pbkdf2      = { version = "0.13.0", default-features = false, features = ["hmac"] }
 sha1        = { version = "0.11.0", default-features = false }
 
 # --- [HTTP]
@@ -296,7 +297,6 @@ zbus_systemd = { version = "0.26201.0", default-features = false }
 proptest  = { version = "1.12.0", default-features = false, features = ["std"] }
 rstest    = { version = "0.29.1", default-features = false }
 temp-env  = { version = "0.3.6", default-features = false }
-tiny_http = { version = "0.12.0", default-features = false }
 
 # --- [TEXT]
 
@@ -304,7 +304,6 @@ email_address = { version = "0.3.1", default-features = false }
 genco         = { version = "0.20.2", default-features = false, features = ["alloc"] }
 heck          = { version = "0.5.0", default-features = false }
 regex         = { version = "1.13.2", default-features = false, features = ["std"] }
-regex-syntax  = { version = "0.8.12", default-features = false }
 syn           = { version = "3.0.10", default-features = false, features = ["parsing"] }
 
 # --- [TIME]

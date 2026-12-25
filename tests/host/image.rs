@@ -8,7 +8,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
 use zirbana_build::{Application, Build, BuildError, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
-use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel};
+use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::{Docker, Label, Namespace, Project};
 use zirbana_docker_tests::Object;
 use zirbana_filesystem::Cache;
@@ -17,19 +17,15 @@ use zirbana_registry::{AuthConfig, Client, PinnedImage};
 use crate::support::{own, unique};
 
 mod applications;
-mod evaluation;
 mod registry;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn evaluator(docker: &Docker, readings: &Path, checkout: &Path) -> io::Result<Evaluator> {
+fn evaluating(docker: &Docker, platform: &Platform) -> io::Result<impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, BuildError>> {
     let namespace = Namespace::from(unique("host-evaluation"));
     own(docker, &[Object::Labelled(&namespace.key(Label::Project), &Project::helper(namespace.clone()).to_string())])?;
-    Ok(Evaluator::new(Cache::new(readings.to_owned(), checkout.to_owned()), namespace, Client::new(AuthConfig::default())))
-}
-
-fn evaluating(docker: &Docker, platform: &Platform) -> io::Result<impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, BuildError>> {
-    let evaluator = evaluator(docker, &Path::new(env!("CARGO_TARGET_TMPDIR")).join("readings"), Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let readings = Cache::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("readings"), env!("CARGO_MANIFEST_DIR").into());
+    let evaluator = Evaluator::new(readings, namespace, Client::new(AuthConfig::default()));
     Ok(async move |evaluation: Evaluation<'_>| evaluator.run(docker, platform, evaluation).await)
 }
 
@@ -46,7 +42,7 @@ async fn captured(docker: &Docker, case: &str, content: Content, generated: &[(&
         content,
         platforms: NEVec::new(platform.clone()),
         generated: generated.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect(),
-        labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), label.to_owned())]),
+        labels: BTreeMap::from([(NAMESPACE.key("build"), label.to_owned())]),
     };
     Ok(working(case).await?.capture(&image, evaluating(docker, &platform)?).await?)
 }

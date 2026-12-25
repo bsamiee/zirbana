@@ -9,14 +9,12 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
-use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Stop};
-use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
@@ -38,8 +36,6 @@ use crate::host::Run;
 use crate::ingress::{Ingress, dns};
 use crate::inventory::{Stays, ssh};
 use crate::machines::connections::Connections;
-use crate::machines::servers;
-use crate::operator::Operator;
 use crate::plan::works::{owned, service_image};
 use crate::plan::{Deployment, Opening, Planner};
 use crate::release::{Contents, is_resumed, is_switched, without_apps};
@@ -72,18 +68,6 @@ struct Deploying<'run> {
 
 // --- [ACCESS]
 
-pub(crate) async fn access(
-    operator: &Operator<'_>,
-    named: &Environment,
-    state: Result<Snapshot, DeploymentError>,
-    bound: NonZero<usize>,
-) -> Result<(BTreeMap<Name, Result<servers::Access, DeploymentError>>, Snapshot), DeploymentError> {
-    let (state, connections) = (state?, operator.connections(named));
-    let hosts = named.machines.iter().filter(|machine| machine.uses_ssh());
-    let reached = stream::iter(hosts).map(async |machine| (machine.id.name().clone(), servers::observe(&connections, machine, &state).await)).buffer_unordered(bound.get()).collect().await;
-    Ok((reached, state))
-}
-
 pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
     let Opening { planner: Planner { operator, named, .. }, basis } = opening;
     let topology = operator.topology(named);
@@ -99,7 +83,7 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
         let graph = Graph::new(changes, &state.records)?;
         let (admitted, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| {
             let access = excluded.get(&step.change.address).ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?;
-            Box::pin(topology.converge(|_| access.desired.clone(), step, &claim.state())).await
+            Box::pin(topology.converge(|_| access.desired.clone(), step, &state)).await
         })
         .await;
         ended.map_or_else(|| failed(admitted), Err)?;
@@ -111,11 +95,10 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
 
 // --- [APPLICATION]
 
-pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
+pub(crate) async fn apply(run: &Run, plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
     let Planner { operator, named, apps, .. } = &deployment.assignment.planner;
     let target = named.id.name();
     let command = format_args!("apply {target}{}", apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
-    let is_reviewed = plan.executable.take().is_some();
     let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
     let applying = operator.claimed(run, deployment.scope.clone(), command, async |claim| {
         if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
@@ -123,7 +106,7 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
         }
         claim.require_parts(&deployment.basis).await?;
         let state = claim.state();
-        if is_reviewed && state.pending().is_none() && graph.changes().next().is_none() {
+        if deployment.reviewed.is_some() && state.pending().is_none() && graph.changes().next().is_none() {
             return Ok(Outcome { release: state.applied().cloned(), ..Outcome::default() });
         }
         Box::pin(deploy(run, &deployment, &plan, graph, promotion.and_then(|promotion| promotion.source), claim)).await
@@ -153,7 +136,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
         host: &host,
         release,
         claim,
-        connections: operator.connections(named),
+        connections: operator.connections(named).resuming(|name| Some(hosts.get(name)?.standing()?.connection.clone())),
         routed_containers: placement.routes.iter().filter_map(|route| if let Target::Declared(address) = &route.route.target { address.try_into().ok() } else { None }).collect(),
         units: workloads.values().flatten().cloned().collect(),
         hosts: &hosts,
@@ -227,12 +210,12 @@ impl Deploying<'_> {
             [container @ Segment::Container(_), Segment::Ingress] => return Box::pin(self.publish_container(&container.clone().into(), step)).await,
             [Segment::Machine(name), Segment::Ingress, Segment::Release] => return Box::pin(self.leave_gateway(name, step)).await,
             [Segment::Machine(name), Segment::Release] => return Box::pin(self.finish_containers(name, step)).await,
-            [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name))).await?,
+            [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name, step))).await?,
             [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
             [Segment::Machine(name), Segment::Daemons] => step.bounded(Box::pin(self.supervise(name))).await?,
             [Segment::Machine(name), Segment::Artifacts] => step.bounded(Box::pin(self.discard(name))).await?,
             [Segment::Machine(name), Segment::Ingress] => step.bounded(Box::pin(self.open_gateway(name))).await?,
-            [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address, step.remaining()?)).await?,
+            [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address, step)).await?,
             [Segment::Instance(_)] => step.bounded(self.database(address, step)).await?,
             [Segment::Instance(_), Segment::Release] => step.bounded(Box::pin(self.release_shares(address))).await?,
             [Segment::App(name), Segment::Artifacts] => step.bounded(self.acquire(name)).await?,
@@ -251,8 +234,8 @@ impl Deploying<'_> {
             [Segment::Machine(name), Segment::Forwarding] if self.topology.gateways().any(|gateway| gateway == name) => Some(self.host(name)?),
             _ => None,
         };
-        let login = OptionFuture::from(gateway.map(|host| self.login(host))).await.transpose()?;
-        let suppliers = Suppliers { backend: self.topology.backend, connections: &self.connections, claim: self.claim, ingress: self.named.public_ingress(&self.placement.routes), .. };
+        let login = OptionFuture::from(gateway.map(|host| self.login(host, step))).await.transpose()?;
+        let suppliers = Suppliers { ingress: self.named.public_ingress(&self.placement.routes), ..self.operator.suppliers(&self.connections, self.claim, self.state) };
         Box::pin(suppliers.perform(step, login)).await
     }
 
@@ -365,8 +348,11 @@ async fn begin(
         }
         let stated = (declared, services, &placement.ingress, &schemas, &images);
         let fingerprint = state.fingerprint(&(stated, identities, artifacts.builds.repository.map(ToString::to_string)))?;
-        let held = state.resumed(covered).filter(|held| held.fingerprint == fingerprint && source.is_none_or(|source| held.source == Some(source)));
-        let identity = held.cloned().unwrap_or(DeploymentIdentity { revision, fingerprint, source });
+        let held = match deployment.reviewed {
+            Some(reviewed) => state.release(reviewed),
+            None => state.resumed(covered).filter(|held| held.fingerprint == fingerprint && source.is_none_or(|source| held.source == Some(source))),
+        };
+        let identity = held.cloned().unwrap_or(DeploymentIdentity { revision: deployment.reviewed.unwrap_or(revision), fingerprint, source });
         for (address, record) in state.records.iter_mut().filter(|(address, _)| covers(covered, address) && claim.writes(address)) {
             let [Segment::App(app), Segment::Release] = address.segments() else { continue };
             if !is_resumed(record, contents.get(app))? && !is_switched(record)? {

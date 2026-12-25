@@ -1,10 +1,11 @@
 use core::error::Error;
 use core::future::poll_fn;
-use core::iter;
 use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
+use core::{assert_matches, iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use futures::future::join_all;
 use proptest::prelude::*;
@@ -18,10 +19,11 @@ use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Check, Restart, Scope, Start};
-use zirbana_service_manager::{ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::{ProcessState, Readiness, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_ssh::{Client, ClientConfig};
 use zirbana_ssh_tests::Container;
 
-use super::fixtures::{PARALLEL, PREFIX, actions, first, manager, sleeper};
+use super::fixtures::{HOURLY, PARALLEL, PREFIX, actions, first, manager, sleeper};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -45,7 +47,7 @@ fn service() -> impl Strategy<Value = Service> {
         start,
         restart: if scheduled { Restart::Never } else { restart },
         after: after.map(str::to_owned).into_iter().collect(),
-        schedule: scheduled.then_some(Schedule::Interval(Duration::from_hours(1))),
+        schedule: scheduled.then_some(HOURLY),
         environment: environment.then(|| ("REGION".to_owned(), "west 1".to_owned())).into_iter().collect(),
         program: program.to_owned(),
         arguments: (!argument.is_empty()).then(|| argument.to_owned()).into_iter().collect(),
@@ -57,7 +59,8 @@ fn service() -> impl Strategy<Value = Service> {
 
 #[tokio::test]
 async fn whatever_was_applied_leaves_nothing_to_change() -> Result<(), Box<dyn Error>> {
-    let (container, client) = Container::start().await?;
+    let (container, _) = Container::start().await?;
+    let client = Client::open(ClientConfig { max_sessions: Some(NonZero::<usize>::MIN), ..container.options.clone() }).await?;
     let services = manager(Machine::from(client)).await?;
     let mut runner = TestRunner::deterministic();
     let drawn = proptest::collection::vec(service(), 40).new_tree(&mut runner).map_err(|reason| reason.to_string())?.current();
@@ -84,6 +87,18 @@ async fn whatever_was_applied_leaves_nothing_to_change() -> Result<(), Box<dyn E
     let files = left.files.into_keys().filter(|path| path.extension().is_none_or(|kind| kind != "lock")).collect::<Vec<_>>();
     assert_eq!((files, left.services), (Vec::new(), BTreeMap::new()), "withdrawn services leave nothing but the lock of their owner");
     assert_eq!(container.exec(&["ls", "/var/lib/systemd/linger"])?, "", "no login setting changed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_that_fails_in_both_scopes_is_reverted_over_a_client_of_three_sessions() -> Result<(), Box<dyn Error>> {
+    let (container, _) = Container::start().await?;
+    let client = Client::open(ClientConfig { max_sessions: NonZero::new(3), ..container.options.clone() }).await?;
+    let services = manager(Machine::from(client)).await?;
+    let absent = Scope::ALL.map(|scope| Service { program: "/usr/bin/absent".to_owned(), restart: Restart::Never, ..sleeper(&scope.to_string(), scope, "600") });
+    assert_matches!(timeout(DEADLINE, services.reconcile(PREFIX, &absent, PARALLEL)).await?.map_err(first), Err(ServiceError::Job { .. }));
+    let left = services.observe(PREFIX, &[]).await.map_err(first)?;
+    assert_eq!(left.files.into_keys().filter(|path| path.extension().is_none_or(|kind| kind != "lock")).collect::<Vec<_>>(), Vec::<PathBuf>::new());
     Ok(())
 }
 
@@ -130,6 +145,48 @@ async fn a_failed_service_holds_back_its_dependents_and_nobody_else(#[case] faul
     assert_eq!(held.collect::<Vec<_>>(), [("example.api", vec!["example.db"])], "{failures:?}");
     assert_eq!((running("api").await?, words(running("db").await?).await?.as_str()), (api, returned), "a dependent keeps its process, the failed service returns to what it was");
     assert_eq!(words(running("web").await?).await?, "/usr/bin/sleep 700\n", "the independent service runs its new unit");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_dropped_while_its_program_is_sent_leaves_nothing_to_recover() -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let folder = tempfile::TempDir::new()?;
+    let source = folder.path().join("program");
+    let held = sleeper("web", Scope::System, "600");
+    let web = Service { program: "sleep".to_owned(), upload: Some(source.clone()), ..held.clone() };
+    let running = async || services.status(Scope::System, &web.id.name).await.map(|status| status.unwrap_or_default().process);
+    services.reconcile(PREFIX, slice::from_ref(&held), PARALLEL).await.map_err(first)?;
+    let before = running().await?;
+
+    fs_err::write(&source, "#!/bin/sh\nexec sleep 600\n")?;
+    let wanted = slice::from_ref(&web);
+    let plan = services.plan(PREFIX, wanted, &services.observe(PREFIX, wanted).await.map_err(first)?).map_err(first)?;
+    fs_err::remove_file(&source)?;
+    rustix::fs::mkfifoat(rustix::fs::CWD, &source, rustix::fs::Mode::RWXU)?;
+    let sending = fs_err::OpenOptions::new().read(true).write(true).open(&source)?;
+    assert!(timeout(Duration::from_secs(3), services.apply(&plan, PARALLEL)).await.is_err(), "the program never ends");
+    drop(sending);
+
+    let observed = services.observe(PREFIX, slice::from_ref(&held)).await.map_err(first)?;
+    let left = services.plan(PREFIX, slice::from_ref(&held), &observed).map_err(first)?;
+    assert_eq!((left.interrupted().count(), actions(&left), running().await?), (0, vec![Action::Unchanged], before));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_unit_masked_after_the_plan_was_made_stays_masked() -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let wanted = [sleeper("web", Scope::System, "600"), sleeper("api", Scope::System, "600")];
+    let plan = services.plan(PREFIX, &wanted, &services.observe(PREFIX, &wanted).await.map_err(first)?).map_err(first)?;
+    services.machine.exec(["systemctl", "mask", "example.web.service"], &[], Privilege::Root).await?;
+    let refused = services.apply(&plan, PARALLEL).await.map_err(Vec::from);
+    assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([ServiceError::Overridden { service, .. }]) if *service == wanted[0].id);
+    let [web, api] = [&wanted[0].id, &wanted[1].id].map(async |id| services.status(id.scope, &id.name).await.map(Option::unwrap_or_default));
+    let (web, api) = (web.await?, api.await?);
+    assert!(web.masked && api.is_active(), "{web:?} beside {api:?}");
     Ok(())
 }
 

@@ -9,7 +9,6 @@ use zirbana_deployment::development::{cleanup, sessions};
 use zirbana_deployment::host::Run;
 use zirbana_deployment::host::paths::EngineHome;
 use zirbana_deployment::machines::daemons::wait_ready;
-use zirbana_deployment::requests::Reply;
 use zirbana_deployment::{DeploymentError, Exchange, worker};
 use zirbana_jobs::bindings::serve;
 use zirbana_leases::LeaseKey;
@@ -55,9 +54,7 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
         Internal::Ready { name, ready } => blocked(async { Ok(wait_ready(&name, &ready).await?) }),
         Internal::Maintain { encoded } => blocked(async {
             let run = Run::new("maintain", Timestamp::now()).with_signals()?.within(project.within);
-            let Some(backups) = worker::maintain(&run, &encoded).await? else { return Ok(()) };
-            Output::Text.send(&backups)?;
-            Ok(DeploymentError::all(backups.failures())?)
+            Ok(worker::maintain(&run, &encoded, &mut Output::default()).await?)
         }),
     }
     .map(|()| ExitCode::SUCCESS)
@@ -66,7 +63,11 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
 pub(super) fn prune(project: Project, system: bool) -> Result<ExitCode, CliError> {
     let home = (!system).then(|| project.home.ok_or(CliError::MissingHome)).transpose()?;
     let home = home.as_ref().map_or(EngineHome::System, |home: &PathBuf| EngineHome::User(home));
-    blocked(async { Ok(cleanup::collect(home).await?) }).map(|()| ExitCode::SUCCESS)
+    blocked(async {
+        let run = Run::new("prune", project.started.unwrap_or_else(Timestamp::now)).with_signals()?.within(project.within);
+        Ok(run.bounded(async || cleanup::collect(home).await).await?)
+    })
+    .map(|()| ExitCode::SUCCESS)
 }
 
 fn unready(error: &CliError) { report_ready(io::stdout(), Err(error)).unwrap_or_else(|source| tracing::warn!(error = %source, "could not report the session startup failure")); }

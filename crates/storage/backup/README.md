@@ -1,10 +1,21 @@
 # [ARCHIVE_REPOSITORY]
 
-`zirbana-backup` keeps dated archives with a description of their data in an S3-compatible bucket, Google Cloud Storage or Azure Blob Storage.
+`zirbana-backup` keeps dated copies of a file, such as database dumps, in an S3-compatible bucket, Google Cloud Storage or Azure Blob Storage. It finds the newest one, compares its content with the saved digest and deletes old ones. You make the file yourself, for example with [`Server::dump`](../../databases/postgres/README.md#02-recovery) for PostgreSQL. Backups of a Zirbana deployment are in the [design](../../../docs/design/backup-and-movement.md).
 
 ## [01]-[USE]
 
+```toml
+[dependencies]
+jiff = "1"
+uuid = "1"
+zirbana-backup = "0.0.0"
+zirbana-object-storage = "0.0.0"
+```
+
+Archive a dump, read it back, and then keep the newest 14.
+
 ```rust
+use std::fs::File;
 use std::num::NonZero;
 use std::path::Path;
 use std::sync::Arc;
@@ -14,49 +25,85 @@ use uuid::Uuid;
 use zirbana_backup::{ArchiveFormat, Capture, Repository, RepositoryError, S3, Subject};
 use zirbana_object_storage::ObjectStorage;
 
-async fn save_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, file: &Path) -> Result<(), RepositoryError> {
+async fn archive_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, dump: &Path, copy: &Path) -> Result<(), RepositoryError> {
     let format = ArchiveFormat { content_type: "application/x-tar", metadata_name: "source" };
     let repository = Repository::new(Arc::new(S3 { storage, bucket: "backups".into() }), "production/".into(), format);
     let orders = Subject { service: "postgres".into(), name: "orders".into() };
-    repository.save(Capture { subject: &orders, id, captured, description: "primary", file, retain_until: None }).await?;
-    repository.retain(&orders, NonZero::new(14).unwrap(), NonZero::new(8).unwrap()).await.map(drop)
+    let parallel = NonZero::new(8).unwrap();
+
+    repository.discard_unfinished(&orders, |unfinished, _| unfinished == id, parallel).await?;
+    let saved = repository.save(Capture { subject: &orders, id, captured, description: "primary", file: dump, retain_until: None }).await?;
+    repository.open(&saved, File::options().read(true).write(true).create(true).truncate(true).open(copy)?).await?;
+    repository.retain(&orders, NonZero::new(14).unwrap(), parallel).await?;
+    Ok(())
 }
 ```
 
-Keep the source file unchanged until `save` returns. An archive holds the SHA-256 of its file, the moment its data was captured and a description of any serializable type.
+Choose a new `id` for each capture and store it before the first call. After an interruption, run the function again with the same values.
 
-- `save` creates an archive when its key is free, with a login that may only create
-- B2 needs the right to read as well, and so do Google and Azure for files over 16 MiB
-- When the key is held or the reply was lost, the stored size, digest, capture time and description decide
-- Repeating the same request returns the existing archive, and another content returns `Conflict`
-- `retain_until` asks the store to keep the archive until then. A repeated `save` extends an earlier end and never shortens one
-- `list` returns archives with the newest capture first and reads each one. A backup that started earlier and finished later does not count as newest
-- Beside them it returns `Unread`, the archives it cannot read, each with its ID, size, lock and the field that is missing or in another form
-- `latest` answers the first archive of `list` and stops reading once every archive left was saved before that capture
-- `latest` fails with `Unread` while an archive it cannot read can be newer than its answer. Choose one from `list`, or save another first
-- When the clock of a database ran ahead of the store, `latest` can differ from `list`. Its answer is never older than the archive saved last
-- `open` replaces the contents of a file open for reading and writing. `Damaged` says that they differ from the saved digest, so open the next archive
-- `read_description` decodes the description into a type of the caller and names the archive and field that differ
-- No other operation decodes it, so an archive whose description has the shape of another program version is still listed, counted and removed
-- `retain` removes all but the newest archives of a subject. A held archive stays until a later run after its hold ends
-- It neither counts nor removes an unread archive, and returns each one beside those it removed
-- `Unremoved` holds what went, each archive that is left with its cause, and the unread ones
-- `remove` deletes one archive by its ID, in the version that was listed, also one that cannot be read. `Refusal::State` says that a lock keeps it
-- `discard_unfinished` clears the parts of interrupted uploads, selected by archive ID and the moment the last part arrived
-- `ArchiveFormat::metadata_name` holds letters, digits and underscores, as Azure accepts no other name
+## [02]-[ARCHIVES]
 
-## [02]-[STORES]
+Each archive is one object under `<prefix><service>/<name in hexadecimal>/<id>`. Its content is your file. Its metadata holds the SHA-256 of the file, the moment you state in `captured`, and a description of any serializable type. The store writes content and metadata together, so an archive is complete as soon as it is listed, and an interrupted `save` leaves none.
 
-`Repository` works over any `Store`. `S3` and `Objects` implement it.
+- `save` never replaces an archive. If the ID is taken, it compares size, digest, capture time and description with the stored ones
+- Equal ones mean that an earlier attempt arrived, and `save` returns that archive. Others give `Conflict`
+- After any other error, repeat `save` with the same values. A new ID could store the same capture twice
+- Keep the file unchanged until `save` returns. Its digest is computed before the upload
+- Descriptions are stored as ASCII JSON in object metadata. Amazon S3 allows 2 KB for it
+- `retain_until` asks the store to hold the archive. Repeating `save` with a later time extends the hold, and an earlier time changes nothing
+- `metadata_name` holds letters, digits and underscores, as Azure accepts no other name
 
-| [INDEX] | [GUARANTEE]                 | [S3]                                | [OBJECTS]                                   |
-| :-----: | :-------------------------- | :---------------------------------- | :------------------------------------------ |
-|  [01]   | Stores                      | Buckets of `zirbana-object-storage` | Any `object_store`, such as Google or Azure |
-|  [02]   | Concurrent saves of one ID  | One is stored, except on B2         | One is stored, except large files on Google |
-|  [03]   | Lock on a single archive    | Object Lock                         | Refused, set a retention policy instead     |
-|  [04]   | Parts of interrupted upload | Removed by `discard_unfinished`     | Removed by expiry rules of the store        |
+Keep one `ArchiveFormat` for the life of a prefix. With another content type or metadata name, every former archive becomes unreadable to the package.
 
-- Give each archive an ID of its own. B2 judges no conditional write, and Google Cloud Storage none for files over 16 MiB
-- Saves of one ID that end at the same moment can both be stored there
-- `retain` leaves an archive that a retention policy of a Google or Azure bucket keeps. `Objects` tells it by the text of the refusal
-- Azure drops unfinished parts after a week. Google Cloud Storage keeps them until a lifecycle rule with `AbortIncompleteMultipartUpload` removes them
+## [03]-[READING]
+
+`list` returns readable archives, newest capture first, and beside them the unreadable ones as `Unread`. If the store cannot answer for one of them, the whole call fails.
+
+Archives are `Unread` when their content type, digest, capture time or description is missing or has another form, for example after a copy without metadata. `Unread` names the ID, the size, the hold and the field. Objects under other keys are ignored.
+
+- `latest` returns the newest archive of a subject and reads only as many as it needs
+- `latest` fails with `Unread` while an unreadable archive can be newer than its answer. Choose one from `list`, or save a new one
+- If the clock behind `captured` ran ahead of the store, `latest` can differ from the first one of `list`. It is never older than the last one saved
+- `open` replaces the content of a file and compares its digest. Use the file only after `Ok`, as it can hold partial or wrong content after an error
+- `read_description` returns the description as a type of yours. A description of another shape fails there, and nowhere else
+
+## [04]-[REMOVAL]
+
+`retain` deletes the readable archives of one subject, except its newest by capture time. Run it after a `save` that succeeded, as in the example. It never deletes:
+- Archives under a hold. Later runs delete them once the hold has ended
+- Unreadable archives, which do not count as one of the newest either
+- Archives of another subject, or anything if listing failed
+
+`retain` counts archives without reading their content. If your dumps are broken for longer than you keep them, the last good one is deleted.
+
+- `retain` returns what it removed, and beside it the unreadable archives of the subject
+- It goes on after a failure. `Unremoved` then holds both of these, and what is left with its cause
+- `remove` deletes one archive by its ID, readable or not. Pass the `version` you read, so that no newer object goes in its place
+- `Refusal::State` means that a hold keeps it
+- `discard_unfinished` deletes the parts that a killed `save` left on S3. Select by ID or age, as it would end a `save` that still runs
+
+## [05]-[TRUST]
+
+`save` returns when the store confirms the upload, and reads nothing back. `open` proves that the content is the file you saved. The digest is stored beside the content, so it finds damage and not a person who may write to the bucket. Whether the file can be restored is for you to test, with `rehearse` of [`zirbana-postgres`](../../databases/postgres/README.md#02-recovery) for a PostgreSQL dump.
+
+Whoever has a login that deletes archives can delete them all. Use `retain_until` or a retention policy on the bucket against that. Archives under it then stay longer than `retain` would keep them.
+
+## [06]-[STORES]
+
+`S3` takes a bucket of [`zirbana-object-storage`](../object-storage/README.md). `Objects` takes any `object_store` client, and its `provider` appears in errors.
+
+| [INDEX] | [SUBJECT]                             | [S3]                                        | [OBJECTS]                                     |
+| :-----: | :------------------------------------ | :------------------------------------------ | :-------------------------------------------- |
+|  [01]   | One ID saved twice at one moment      | One is stored, except on B2                 | One is stored, except over 16 MiB on Google   |
+|  [02]   | `retain_until`                        | Needs Object Lock, which R2 and Spaces lack | Refused, set a retention policy on the bucket |
+|  [03]   | Parts of a killed `save`              | Deleted by `discard_unfinished`             | Azure deletes them after a week, Google never |
+|  [04]   | Deleted archive in a versioned bucket | Deleted for good                            | Kept as an old version by rules of the bucket |
+
+- In the exceptions of the first row, both calls succeed and the later archive hides or replaces the other. An ID for each capture avoids it
+- On Google, a lifecycle rule with `AbortIncompleteMultipartUpload` deletes the parts
+- `Archive::hold` is empty with `Objects`. `retain` learns of a hold there when the store refuses the deletion
+- `object_store` ends a request after 30 seconds by default. Raise it with `ClientOptions::with_timeout` for large archives on a slow line
+
+On S3, `save` works with a login that can only create. So it does on Google and Azure up to 16 MiB. B2 and larger files need the right to read as well. Without that right, `save` cannot compare a taken ID and returns the error of the store.
+
+Reading on S3 takes `s3:ListBucket` and `s3:GetObject`. Deleting takes `s3:DeleteObject`, or `s3:DeleteObjectVersion` with versions, and holds are visible only with `s3:GetObjectRetention` and `s3:GetObjectLegalHold`. `discard_unfinished` takes `s3:ListBucketMultipartUploads`, `s3:ListMultipartUploadParts` and `s3:AbortMultipartUpload`.

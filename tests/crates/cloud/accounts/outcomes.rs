@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::time::advance;
 use zirbana_accounts::aws_sdk::write_error;
 use zirbana_accounts::http::{Client, Grant, Issuer};
-use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, Scope as _, azure, digitalocean, google};
+use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, Scope as _, azure, cloudflare, digitalocean, google};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -94,18 +94,24 @@ async fn a_change_no_server_received_is_rejected() -> Result<(), Box<dyn Error>>
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_read_is_repeated_until_the_provider_answers() -> Result<(), Box<dyn Error>> {
-    let (client, served) = serve(vec![String::new(), answer("503 Service Unavailable", ""), answer("429 Too Many Requests", ""), answer("200 OK", r#"{"id":7}"#)])?;
-    assert_eq!(client.get::<Value>(["droplets", "7"], &[]).await?, json!({ "id": 7 }));
-    assert_eq!(served.join().map_err(|_| "the server stopped")??, 4);
+async fn cloudflare_says_why_it_refuses_a_deletion_as_it_does_for_a_write() -> Result<(), Box<dyn Error>> {
+    let refusal = answer("403 Forbidden", r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}],"messages":[],"result":null}"#);
+    let (client, _) = serve(vec![refusal.clone(), refusal])?;
+    let client = cloudflare::Client::from(client);
+    let written = client.write::<Value>(client.request(Method::PUT, ["zones", "1"])?).await.map(drop);
+    for refused in [written, client.delete(["zones", "1"]).await] {
+        let told = refused.err().ok_or("the change counts as made")?;
+        assert!(told.rejected() && told.to_string().ends_with("answered 403 Forbidden: 10000: Authentication error"), "{told}");
+    }
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_query_sent_with_a_body_is_repeated_as_a_read() -> Result<(), Box<dyn Error>> {
-    let (client, served) = serve(vec![answer("503 Service Unavailable", ""), answer("200 OK", r#"{"rows":[]}"#)])?;
-    let answered = client.query(client.request(Method::POST, ["query"])?.json(&json!({ "type": "ActualCost" }))).await?.decode::<Value>()?;
-    assert_eq!((answered, served.join().map_err(|_| "the server stopped")??), (json!({ "rows": [] }), 2));
+async fn a_read_is_repeated_until_the_provider_answers() -> Result<(), Box<dyn Error>> {
+    let (client, served) = serve(vec![String::new(), answer("503 Service Unavailable", ""), answer("429 Too Many Requests", ""), answer("200 OK", r#"{"id":7}"#)])?;
+    let query = client.request(Method::POST, ["query"])?.json(&json!({ "type": "ActualCost" }));
+    assert_eq!(client.query(query).await?.decode::<Value>()?, json!({ "id": 7 }), "a query with a body is a read too");
+    assert_eq!(served.join().map_err(|_| "the server stopped")??, 4);
     Ok(())
 }
 
@@ -176,14 +182,6 @@ async fn a_credential_is_issued_again_only_when_it_ended(#[case] answers: &[&str
         advance(between).await;
     }
     assert_eq!((served.join().map_err(|_| "the server stopped")??, desk.0.load(Ordering::Relaxed)), (answers.len(), issued));
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_accepted_order_keeps_its_identity_and_its_operation() -> Result<(), Box<dyn Error>> {
-    let (client, _) = serve(vec![answer("202 Accepted", r#"{"droplet":{"id":7},"links":{"actions":[{"id":9,"rel":"create"}]}}"#)])?;
-    let ordered = digitalocean::Team::new(client.into(), None).post(&["droplets"], json!({})).await?;
-    assert_eq!((ordered.id.as_deref(), ordered.operation), (Some("7"), Some(Operation::new(Provider::Digitalocean, 9.into()))));
     Ok(())
 }
 

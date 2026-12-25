@@ -1,12 +1,10 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::ContainerSummary;
 use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::app::App;
-use zirbana::app::process::Trigger;
 use zirbana::errors::grouped;
 use zirbana::machine::Capacity;
 use zirbana::machine::assets::Asset;
@@ -25,7 +23,7 @@ use zirbana_state::Scope;
 
 use crate::application::application;
 use crate::application::container::process_name;
-use crate::application::task::{Attempt, Purpose};
+use crate::application::task::{data, is_due};
 use crate::changes::{Decisions, Evidence, Goal, Order, Wanted, above, acquisition, apps, contents, daemons, machine, nature, protected, services, stated};
 use crate::ingress::{Publication, ROUTES, dns, edge, publications, retained_backends, routed};
 use crate::inventory::{Inventory, Provision, Reached};
@@ -103,7 +101,7 @@ impl<'plan> Planning<'plan> {
         let graph = decisions.graph(self.named.id.name(), wanted, |of, on| relations.order(of, on), stays, priced)?;
         let running = relations.running.iter().filter(|(name, _)| self.includes(&Segment::App((*name).clone()).into())).flat_map(|(_, on)| on);
         let placed = self.placement.processes.iter().filter(|run| self.includes(&(&run.process.app).into())).flat_map(|run| run.on.keys()).map(Id::name);
-        let serving = running.chain(placed).collect::<BTreeSet<_>>();
+        let serving = running.chain(placed).chain(&relations.restoring).collect::<BTreeSet<_>>();
         let (graph, _) = graph.select(|change| match change.address.segments() {
             _ if self.is_whole() => true,
             [Segment::Machine(name), Segment::Runtime | Segment::Artifacts] => serving.contains(name),
@@ -210,8 +208,12 @@ impl<'plan> Planning<'plan> {
 
     pub(crate) fn leaving(&self) -> Result<BTreeSet<Name>, DeploymentError> {
         let published = publications(self.state)?.into_iter().map(|(_, held)| held.gateway).collect::<BTreeSet<_>>();
-        let is_entrance = |held: &ContainerSummary| self.operator.project.owns(held.labels.as_ref()) && labelled(held.labels.as_ref(), WorkloadLabel::Ingress).is_some();
-        let serves = |name: &Name| self.machines.get(name).and_then(|reached| reached.engine.as_ref()).is_some_and(|(_, _, observed)| observed.listed.iter().any(is_entrance));
+        let is_entrance = |labels: Option<&HashMap<String, String>>| self.operator.project.owns(labels) && labelled(labels, WorkloadLabel::Ingress).is_some();
+        let serves = |name: &Name| {
+            let observed = self.machines.get(name).and_then(|reached| reached.engine.as_ref()).map(|(_, _, observed)| observed);
+            let mut held = observed.into_iter().flat_map(|observed| observed.listed.iter().map(|held| held.labels.as_ref()).chain(observed.volumes.iter().map(|held| Some(&held.labels))));
+            held.any(is_entrance)
+        };
         let is_entered = |name: &Name| !self.placement.routes.is_empty() && self.gateway.as_ref().is_some_and(|gateway| gateway.name() == name);
         Ok(self.hosts().filter(|name| !is_entered(name) && (published.contains(*name) || serves(name))).cloned().collect())
     }
@@ -280,7 +282,6 @@ impl<'plan> Planning<'plan> {
     fn machines(&self) -> Result<Vec<Wanted>, DeploymentError> {
         let machines = self.named.machines.iter().flat_map(|host| {
             let (name, observed) = (host.id.name(), self.inventory.machines.get(host.id.name()));
-            let jump = host.connection.jump.as_ref().map(Address::from);
             let held = match host.capacity {
                 Capacity::Ssh(_) => {
                     let host_key = self.machines.get(name).and_then(|reached| reached.connection.host_key().to_openssh().ok());
@@ -293,7 +294,7 @@ impl<'plan> Planning<'plan> {
                 Some(facts) => (Action::Check, json!({ "engine": facts.engine() })),
                 None => (Action::Create, json!({ "docker": zirbana_machine::docker::RELEASE.to_string() })),
             };
-            [held, Ok(Wanted::new(machine(name, Some(Segment::Runtime)), Goal::Step(action), work).needing(jump.into_iter().chain([machine(name, None)])))]
+            [held, Ok(Wanted::new(machine(name, Some(Segment::Runtime)), Goal::Step(action), work))]
         });
         Ok(machines.collect::<Result<_, serde_json::Error>>()?)
     }
@@ -321,17 +322,9 @@ impl<'plan> Planning<'plan> {
             };
             Ok([contents(instance, &[], recorded, &includes), vec![held]].concat())
         });
-        let is_due = |run: &zirbana_placement::resources::Run| match &run.trigger {
-            Trigger::Continuous => Ok(false),
-            Trigger::Seed(database) => {
-                let database = Address::from(&run.process.app).child(Segment::Database(database.clone()));
-                Ok(self.state.record(&database).is_none_or(|record| record.standing.is_none()))
-            }
-            Trigger::Release => {
-                let finished = self.state.record(&(&run.process).into()).and_then(|record| record.standing.as_ref()).map(Attempt::of).transpose()?.flatten();
-                let due = self.contents.get(run.process.app.name()).map(|contents| Purpose::Release(contents.identity));
-                Ok(due.is_some_and(|due| finished.is_none_or(|finished| finished.purpose != due)))
-            }
+        let is_due = |run: &zirbana_placement::resources::Run| {
+            let data = data(&self.placement.dependencies, &resources.instances, &run.process.app).into_iter().map(|(_, share)| &share.owner);
+            is_due(self.state, &run.process, &run.trigger, data, self.contents.get(run.process.app.name()).map(|contents| contents.identity))
         };
         let deployed = apps(&self.placement.dependencies, self.deployed(), &self.placement.processes, is_due);
         hosted.chain(managed).chain([deployed]).collect::<Result<Vec<_>, DeploymentError>>().map(|wanted| wanted.concat())
@@ -436,6 +429,11 @@ impl<'plan> Relations<'plan> {
         self.planning.named.assets().any(|held| held.address() == address && held.attachment().is_some_and(|target| target.name() == host))
     }
 
+    fn way<'host>(&'host self, host: &'host Name) -> impl Iterator<Item = &'host Name> {
+        let machines = &self.planning.named.machines;
+        iter::successors(Some(host), move |host| machines.iter().find(|machine| machine.id.name() == *host)?.connection.jump.as_ref().map(Id::name))
+    }
+
     fn moves_to(&self, asset: &Segment, host: &Name) -> bool { self.moving.contains(&asset.clone().into()) && self.is_attached(asset, host) }
 
     fn runs_on(&self, app: &Name, process: Option<&Name>, host: &Name) -> bool {
@@ -448,14 +446,12 @@ impl<'plan> Relations<'plan> {
         let (topology, gateway, named) = (&planning.topology, &planning.gateway, planning.named);
         let (needs, after) = (|holds: bool| holds.then_some(Order::Needs), |holds: bool| holds.then_some(Order::After));
         let (is_same, is_leaving) = (of.address.segments().first() == on.address.segments().first(), of.is_leaving());
-        let jump = |host: &Name| named.machines.iter().find(|machine| machine.id.name() == host).and_then(|machine| machine.connection.jump.as_ref()).map(Id::name);
         let enters_at = |asset: &Segment| gateway.as_ref().is_some_and(|gateway| self.moves_to(asset, gateway.name()));
         let captures = |image: &Segment, host: &Name| named.assets().any(|asset| asset.address() == image.clone().into() && asset.machine().is_some_and(|machine| machine.name() == host));
         match (of.address.segments(), on.address.segments()) {
             ([Segment::Network(_), Segment::Subnet(_) | Segment::Ingress], [Segment::Network(_)])
             | ([Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
             | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime], [Segment::Zone(_), Segment::Tunnel])
-            | ([Segment::Machine(_), Segment::Forwarding], [Segment::Machine(_)])
             | ([Segment::Machine(_), Segment::Artifacts] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Runtime])
             | ([Segment::Machine(_), Segment::Daemons | Segment::Release], [Segment::Machine(_), Segment::Services])
             | ([Segment::Instance(_), Segment::Release], [Segment::Instance(_)])
@@ -466,19 +462,21 @@ impl<'plan> Relations<'plan> {
             ([Segment::Network(_), Segment::Peering(peer)], [Segment::Network(network)]) => needs(!is_leaving && (is_same || peer == network)),
             ([Segment::Network(network), Segment::Subnet(_), Segment::RouteTable], [Segment::Network(_), Segment::Peering(peer)]) => needs(!on.is_leaving() && (is_same || network == peer)),
             ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Machine(hop), Segment::Forwarding]) => needs(topology.routes_through(network, cidr, hop)),
-            ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Machine(host)]) => after(topology.is_member(network, cidr, host)),
+            ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Machine(host)]) =>
+                needs(topology.routes_through(network, cidr, host)).or_else(|| after(topology.is_member(network, cidr, host))),
             ([Segment::Network(_), Segment::Peering(_)] | [Segment::Machine(_), Segment::Forwarding], [.., Segment::RouteTable]) => needs(is_leaving),
             ([Segment::Machine(host), Segment::Forwarding], [Segment::Network(network), Segment::Ingress]) => needs(!is_leaving && topology.joins(network, host)),
-            ([Segment::Machine(host), Segment::Ingress], [Segment::Network(network), Segment::Ingress]) => needs(topology.joins(network, host)),
+            ([Segment::Machine(host)], [Segment::Network(network)]) | ([Segment::Machine(host), Segment::Ingress], [Segment::Network(network), Segment::Ingress]) =>
+                needs(topology.joins(network, host)),
 
             ([Segment::Machine(host)], [Segment::Network(network), Segment::Subnet(cidr)]) => needs(topology.is_member(network, cidr, host)),
+            ([Segment::Machine(host), Segment::Runtime | Segment::Forwarding], [Segment::Machine(other)]) => needs(is_same || !is_leaving && self.way(host).any(|step| step == other)),
             ([Segment::Machine(host)], [image @ Segment::Image(_)]) => after(captures(image, host)),
-            ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Ingress]) =>
-                needs([Some(host), jump(host)].into_iter().flatten().any(|host| topology.joins(network, host))),
+            ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Ingress]) => needs(self.way(host).any(|step| topology.joins(network, step))),
             ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable]) =>
                 needs(topology.is_member(network, cidr, host) && !topology.routes_through(network, cidr, host)),
             ([Segment::Machine(host), Segment::Runtime], [asset, Segment::Attachment]) => needs(self.is_attached(asset, host) && !self.moves_to(asset, host)),
-            ([Segment::Machine(_), Segment::Runtime], [Segment::Machine(earlier), Segment::Runtime]) => after(restoring.contains(earlier)),
+            ([Segment::Machine(host), Segment::Runtime], [Segment::Machine(earlier), Segment::Runtime]) => after(restoring.contains(earlier) && !restoring.contains(host)),
             ([Segment::Machine(host), Segment::Services], [Segment::Machine(caller), Segment::Runtime]) =>
                 after(!is_same && !self.planning.is_known(caller) && callers.get(host).is_some_and(|callers| callers.contains(caller))),
             ([Segment::App(app), Segment::Artifacts], [Segment::Machine(host), Segment::Runtime]) => needs(self.runs_on(app, None, host)),
@@ -499,8 +497,12 @@ impl<'plan> Relations<'plan> {
             | ([Segment::Machine(_), Segment::Artifacts], [Segment::App(_), Segment::Release]) => Some(Order::After),
             ([Segment::Instance(_) | Segment::Machine(_), Segment::Release], [Segment::App(_), Segment::Release])
             | ([Segment::Machine(_), Segment::Release], [Segment::Container(_), Segment::Ingress])
-            | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime] | [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Ingress])
-            | ([Segment::Network(_) | Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]) => Some(Order::Needs),
+            | (
+                [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] | [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release],
+                [Segment::Machine(_), Segment::Ingress],
+            )
+            | ([Segment::Network(_) | Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]) =>
+                Some(Order::Needs),
             _ => None,
         }
     }
