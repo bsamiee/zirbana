@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use sqlx::PgConnection;
 use sqlx::postgres::PgConnectOptions;
-use zirbana::app::process::{Attempts, Restart, Start, Supervision};
-use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY, Scope};
+use zirbana::app::process::Supervision;
+use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY};
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::Id;
@@ -27,8 +27,9 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, Instance, Share};
 use zirbana_postgres::Endpoints;
-use zirbana_postgres::server::PORT;
+use zirbana_postgres::installation::PORT;
 use zirbana_provisioning::execution::Exposed;
+use zirbana_service_manager::supervision::{Restart, Scope, Start, Stop};
 
 use crate::DeploymentError;
 use crate::continuity::schedule::{self, Scheduled};
@@ -346,7 +347,7 @@ impl Routes {
             command: CommandLine { program, arguments: Duty::command() },
             scope: Scope::System,
             env: values,
-            keep: Supervision { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, .. },
+            keep: Supervision { start: Start::Boot, restart: Restart::Always, stop: Stop::default(), .. },
             on: (),
             ..
         };

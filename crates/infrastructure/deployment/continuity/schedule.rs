@@ -17,8 +17,8 @@ use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::services::Instance;
+use zirbana_postgres::installation::PORT;
 use zirbana_postgres::pgbouncer;
-use zirbana_postgres::server::PORT;
 use zirbana_service_manager::supervision::{Scope, Stop};
 use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
 

@@ -11,6 +11,7 @@ use tokio::sync::OnceCell;
 use zirbana::names::VariableName;
 use zirbana::provider;
 use zirbana::provider::incus::Endpoint;
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{ProviderError, aws, azure, cloudflare, digitalocean, google, hostinger, incus};
 use zirbana_dns::DnsError;
 use zirbana_mesh_networks::tailscale;
@@ -138,7 +139,7 @@ impl Accounts {
             let key = self.values([credentials::AWS_ACCESS_KEY_ID, credentials::AWS_SECRET_ACCESS_KEY]);
             let role = self.values([credentials::AWS_ROLE_ARN, credentials::AWS_WEB_IDENTITY_TOKEN_FILE]);
             let credential = key
-                .map(|[id, secret]| aws::Credential::Key { id, secret, session_token: self.value(credentials::AWS_SESSION_TOKEN) })
+                .map(|[id, secret]| aws::Credential::Key(AccessKey { id, secret, session_token: self.value(credentials::AWS_SESSION_TOKEN) }))
                 .or_else(|| role.map(|[role, token_file]| aws::Credential::WebIdentity { role, token_file: Path::new(token_file) }))
                 .or_else(|| self.ambient(credentials::AWS, aws::Credential::Environment))
                 .ok_or_else(|| self.missing(credentials::AWS, target))?;

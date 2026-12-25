@@ -32,7 +32,7 @@ use crate::services::postgres::{self, DatabaseRequest, InstalledServer, Review, 
 use crate::state::Snapshot;
 use crate::{DeploymentError, RecordError};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[skip_serializing_none]
 #[derive(Debug, Serialize)]
@@ -78,7 +78,7 @@ impl fmt::Display for Service {
     }
 }
 
-// --- [SERVICES] ------------------------------------------------------------------------
+// --- [SERVICES]
 
 struct Machine<'host> {
     project: &'host Project,

@@ -1,32 +1,31 @@
 use core::num::NonZero;
 
-use derive_more::{Deref, From};
+use async_trait::async_trait;
+use derive_more::{Deref, Display, From};
 use futures::{TryStreamExt, stream};
 use itertools::Itertools;
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
-use uuid::Uuid;
 
 use crate::errors::{ProviderError, present};
 use crate::http::{self, Response};
 use crate::provider::Provider;
+use crate::supplier::Scope;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const PROVIDER: Provider = Provider::Cloudflare;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [CLIENTS]
 
 #[derive(Debug, Clone, Deref, From)]
 pub struct Client(http::Client);
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct Account {
-    pub id: Uuid,
-    pub name: String,
-}
-
 impl Client {
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(Provider::Cloudflare, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self) }
-
-    pub async fn accounts(&self) -> Result<Vec<Account>, ProviderError> { self.list(|| self.request(Method::GET, ["accounts"])).await }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self) }
 
     pub async fn read<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>
     where T: DeserializeOwned {
@@ -50,7 +49,7 @@ impl Client {
 
     pub async fn list<T>(&self, request: impl Fn() -> Result<RequestBuilder, ProviderError>) -> Result<Vec<T>, ProviderError>
     where T: DeserializeOwned {
-        http::pages(Provider::Cloudflare, 1_u64, async |page| {
+        http::pages(PROVIDER, 1_u64, async |page| {
             let (response, Envelope { result, result_info, .. }) = self.answered::<Vec<T>>(request()?.query(&[("page", page)])).await?;
             let rows = result.ok_or_else(|| response.refused())?;
             let next = result_info.and_then(|info| info.next(page, rows.len()));
@@ -76,6 +75,8 @@ impl Client {
         }
     }
 }
+
+// --- [ANSWERS]
 
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -104,4 +105,49 @@ impl Pagination {
 struct Problem {
     code: Option<u64>,
     message: String,
+}
+
+// --- [ACCOUNTS]
+
+#[derive(Debug, Clone)]
+pub struct Account {
+    pub client: Client,
+    pub id: Option<String>,
+}
+
+#[derive(Deserialize, Display)]
+#[display("{name} ({id})")]
+struct Reached {
+    id: String,
+    name: String,
+}
+
+impl Account {
+    pub async fn id(&self) -> Result<String, ProviderError> {
+        match &self.id {
+            Some(id) => Ok(id.clone()),
+            None => {
+                let reached = self.reached().await?.into_iter().exactly_one();
+                reached.map(|account| account.id).map_err(|listed| PROVIDER.refuse(format_args!("the accounts [{}] of the token", listed.format(", ")), "the request needs one. State its ID"))
+            }
+        }
+    }
+
+    pub async fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Client, ProviderError> { self.client.at(["accounts", &self.id().await?])?.at(path).map(Client) }
+
+    async fn reached(&self) -> Result<Vec<Reached>, ProviderError> { self.client.list(|| self.client.request(Method::GET, ["accounts"])).await }
+}
+
+#[async_trait]
+impl Scope for Account {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> {
+        match &self.id {
+            Some(id) => Ok(Some(id.clone())),
+            None => Ok(self.reached().await?.into_iter().exactly_one().ok().map(|account| account.id)),
+        }
+    }
+
+    async fn reaches(&self, account: &str) -> Result<bool, ProviderError> { Ok(self.reached().await?.iter().any(|reached| reached.id == account)) }
 }

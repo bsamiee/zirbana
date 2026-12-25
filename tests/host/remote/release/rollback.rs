@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::time::timeout;
-use zirbana_postgres::server::PORT;
+use zirbana_postgres::installation::PORT;
 
 use super::{Trial, WITHIN, creates_application, prepared, source, succeeded};
 

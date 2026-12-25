@@ -50,11 +50,12 @@ Each provider is a feature, and no feature is on by default.
 |  [04]   | `digitalocean` | `digitalocean::Client`, `Team`         | API token                                                             |
 |  [05]   | `incus`        | `incus::Client`, `incus::Project`      | Unix socket, or client certificate with its key in PEM                |
 |  [06]   | `hostinger`    | `hostinger::Client`                    | API token, which has every right of its user                          |
-|  [07]   | `cloudflare`   | `cloudflare::Client`                   | API token                                                             |
+|  [07]   | `cloudflare`   | `cloudflare::Client`, `Account`        | API token                                                             |
 
 Each package lists the rights its kinds need. Connecting asks the provider nothing, so a wrong token shows at the first request.
 
 - `Location` limits an account to a region and zone. Without a region, reads cover the whole account
+- `cloudflare::Account` can leave its ID out while the token lists exactly one account
 - Access tokens of Azure and session tokens of AWS end after a while, and are not renewed
 - On an Azure machine with a managed identity, set `AZURE_TOKEN_CREDENTIALS=prod`, or `Environment` passes the identity over
 

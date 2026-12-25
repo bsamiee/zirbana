@@ -67,7 +67,7 @@ struct Holder {
     expanded_devices: Option<BTreeMap<String, Properties>>,
 }
 
-// --- [DISKS] ---------------------------------------------------------------------------
+// --- [DISKS]
 
 #[async_trait]
 impl Kind<Project> for Disk {
@@ -270,7 +270,7 @@ async fn configure(project: &Project, disk: &Observation<Disk>, key: String, val
     project.client.submit(Method::PUT, &<Disk as Kind<Project>>::ENDPOINT.at(id)?, Some(etag), Some(json!({ "description": held.description, "config": config }))).await
 }
 
-// --- [SNAPSHOTS] -----------------------------------------------------------------------
+// --- [SNAPSHOTS]
 
 #[async_trait]
 impl Kind<Project> for Snapshot {

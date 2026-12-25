@@ -60,7 +60,7 @@ async fn adopted_from_an_owner_who_can_leave(objects: &str) -> Result<(), Box<dy
     Ok(declared.dropped().await?)
 }
 
-// --- [ACQUISITION] ---------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn an_adopted_database_leaves_its_former_owner_no_relation_routine_or_type() -> Result<(), Box<dyn Error>> {
@@ -119,7 +119,7 @@ async fn a_database_cut_off_at_any_answer_is_finished_by_its_repeat_and_gone_aft
     Ok(())
 }
 
-// --- [PRIVILEGES] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 const OBJECTS: &str = "
 CREATE TABLE note (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text);
@@ -224,7 +224,7 @@ async fn a_table_the_app_creates_itself_is_open_to_its_reader_at_once() -> Resul
     Ok(declared.dropped().await?)
 }
 
-// --- [LOGINS] --------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_login_is_repaired_when_it_was_changed_left_alone_when_it_is_full_and_ended_when_it_retires() -> Result<(), Box<dyn Error>> {
@@ -308,7 +308,7 @@ async fn a_retired_app_loses_its_sessions_and_keeps_its_rows_while_its_neighbor_
     Ok(())
 }
 
-// --- [MAINTENANCE] ---------------------------------------------------------------------
+// --- [MAINTENANCE]
 
 #[tokio::test]
 async fn text_sorted_by_an_older_locale_is_found_again_after_a_refresh_that_was_cut_and_repeated() -> Result<(), Box<dyn Error>> {
@@ -358,7 +358,7 @@ async fn text_sorted_by_an_older_locale_is_found_again_after_a_refresh_that_was_
     Ok(declared.dropped().await?)
 }
 
-// --- [OWNERSHIP] -----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operation {

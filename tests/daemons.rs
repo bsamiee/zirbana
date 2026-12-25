@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use nonempty_collections::NEVec;
-use zirbana::app::process::{Restart, Start, Supervision};
-use zirbana::daemon::{CommandLine, Daemon, Program, Scope};
+use zirbana::app::process::Supervision;
+use zirbana::daemon::{CommandLine, Daemon, Program};
 use zirbana::errors::{InvalidValue, Refusal};
 use zirbana_deployment::machines::daemons::resolve_programs;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::decode;
+use zirbana_service_manager::supervision::{Restart, Scope, Start};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

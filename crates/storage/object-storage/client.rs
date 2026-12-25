@@ -4,29 +4,19 @@ use core::fmt;
 use std::sync::Arc;
 
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::{BehaviorVersion, Builder, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
+use aws_sdk_s3::config::{BehaviorVersion, Builder, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
 use aws_sdk_s3::error::{ErrorMetadata, ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::DateTime;
 use aws_types::SdkConfig;
 use http::StatusCode;
-use zirbana_accounts::{Location, Provider, ProviderError, Refusal, aws_sdk};
+use zirbana_accounts::aws_sdk::{self, AccessKey};
+use zirbana_accounts::{Location, Provider, ProviderError, Refusal};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const AUTOMATIC: &str = "auto";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AccessKey<'credential> {
-    pub id: &'credential str,
-    pub secret: &'credential str,
-    pub session_token: Option<&'credential str>,
-}
-
-impl AccessKey<'_> {
-    pub(crate) fn credentials(self) -> Credentials { Credentials::new(self.id, self.secret, self.session_token.map(str::to_owned), None, env!("CARGO_PKG_NAME")) }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressingStyle {

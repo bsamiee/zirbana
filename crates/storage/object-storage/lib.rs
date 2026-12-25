@@ -10,4 +10,4 @@ pub mod seaweedfs;
 #[cfg(feature = "transfers")]
 pub mod transfers;
 
-pub use client::{AccessKey, AddressingStyle, ObjectStorage};
+pub use client::{AddressingStyle, ObjectStorage};

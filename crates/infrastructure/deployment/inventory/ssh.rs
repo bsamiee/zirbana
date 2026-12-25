@@ -32,7 +32,7 @@ use crate::application::container::process_name;
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::report::Outcome;
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
 #[skip_serializing_none]

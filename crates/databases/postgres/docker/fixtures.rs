@@ -26,14 +26,15 @@ use zirbana_filesystem::locks::{Access, Lock};
 use super::containers::{self, PASSWORD};
 use super::helpers::draw;
 use super::{Configuration, Container, Ports};
-use crate::connection::{Endpoints, LOCK_TIMEOUT, execute, execute_formatted, identifier, literal, milliseconds};
+use crate::connection::{Endpoints, execute, execute_formatted, identifier, literal, milliseconds};
 use crate::databases::{DatabaseSpec, ServerSpec};
 use crate::errors::PostgresError;
+use crate::installation::{LOCK_TIMEOUT, MAX_IDENTIFIER_LENGTH, PORT, RoleNames};
 use crate::pgbouncer;
 use crate::roles::privileges::Reach;
-use crate::roles::{RoleNames, login};
+use crate::roles::login;
 use crate::schema::{Declaration, digest};
-use crate::server::{self, MAX_IDENTIFIER_LENGTH, Server};
+use crate::server::Server;
 use crate::statements::{Description, describe_all};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -252,7 +253,7 @@ async fn serving(docker: &Docker, project: &Project, is_ready: impl Fn(&Containe
     let ready = |held: Option<ContainerInspectResponse>| held.filter(|held| project.owns(labels(held)) && is_ready(held));
     let published = |held: &ContainerInspectResponse, inside: NonZero<u16>| NonZero::new(endpoint(held, inside, |_| true)?.port());
     Ok(ready(server?).zip(ready(pooler?)).and_then(|(server, pooler)| {
-        let ports = Ports { server: published(&server, server::PORT)?, pooler: published(&pooler, pgbouncer::PORT)? };
+        let ports = Ports { server: published(&server, PORT)?, pooler: published(&pooler, pgbouncer::PORT)? };
         Some(Serving { ports, password: administrator(&server)?, id: server.id? })
     }))
 }

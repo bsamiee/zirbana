@@ -129,7 +129,7 @@ Some settings leave a rule silent or an alert without end:
 - State a `fresh_for` longer than the time between measurements
 - Set `Query::limit` above the number of series, since the others are not judged, and `Bound::Absent` fires for them
 - `Bound::Absent` knows only series that `record_alerts` stored before, so one that never reported raises nothing
-- `Bound::Absent` with a release ID among the attributes fires for each release you replaced, and does not end
+- Attributes identify a series, except `deployment.id`, `service.version` and `container.id`, so a new release continues its alert
 
 ### [03.2]-[DELIVERY]
 

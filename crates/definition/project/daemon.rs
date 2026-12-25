@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -6,15 +5,15 @@ use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::SetPreventDuplicates;
+use zirbana_service_manager::supervision::{Limits, Logs, Restart, Scope, Start};
 
-use crate::app::process::{Http, Probe, Ready, Restart, Start, Supervision};
-use crate::container::Logs;
+use crate::app::process::{Http, Probe, Ready, Supervision};
 use crate::decoding::variables;
 use crate::errors::{InvalidValue, Refusal, Site, Subject};
 use crate::names::{UserName, VariableName, text};
 use crate::quantities::Size;
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
-use crate::schema::{builder, record, words};
+use crate::schema::{builder, record};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -49,13 +48,13 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     pub user: Option<UserName> = None,
     #[schemars(description = "Resource limits for the daemon.")]
     #[serde(default)]
-    pub limits: Limits = Limits { .. },
+    pub limits: Limits<Size> = Limits { .. },
     #[schemars(description = "Daemons that must start before this one.")]
     #[serde_as(as = "SetPreventDuplicates<_>")]
     #[serde(default)]
     pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
     #[schemars(description = "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.")]
-    pub logs: Option<Logs> = None,
+    pub logs: Option<Logs<Size>> = None,
     #[schemars(description = "Startup, restart, readiness, and shutdown settings.")]
     #[serde(default)]
     pub keep: K,
@@ -114,15 +113,6 @@ impl Daemon {
     }
 }
 
-#[words]
-#[schemars(description = "User or system service manager scope.")]
-pub enum Scope {
-    #[schemars(description = "Run under the current user's service manager.")]
-    User,
-    #[schemars(description = "Run under the system service manager.")]
-    System,
-}
-
 #[record(Default)]
 #[schemars(description = "Source of the daemon executable.")]
 pub enum Binary {
@@ -131,17 +121,6 @@ pub enum Binary {
     Present,
     #[schemars(description = "Upload an executable from a path relative to the project. It gets the name the daemon's command starts with.", transform = builder(&["file"]))]
     File(PathBuf),
-}
-
-#[record(Copy, Default)]
-#[schemars(description = "Resource limits for a native service.")]
-pub struct Limits {
-    #[schemars(description = "Maximum memory usage.")]
-    pub memory: Option<Size> = None,
-    #[schemars(description = "Maximum CPU allocation.")]
-    pub cpus: Option<NonZero<u16>> = None,
-    #[schemars(description = "Maximum open file descriptors.")]
-    pub files: Option<NonZero<u32>> = None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

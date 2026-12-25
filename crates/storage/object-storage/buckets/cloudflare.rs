@@ -10,14 +10,15 @@ use serde::de::{DeserializeOwned, IgnoredAny, IntoDeserializer, value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::Client;
+use zirbana_accounts::aws_sdk::AccessKey;
+use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::http::pages;
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, present};
 
 use super::access::Access;
 use super::retention::enabled;
 use super::{Bucket, BucketChange, BucketSpec, CONCURRENT_READS, Retained, in_turn};
-use crate::client::{AccessKey, ObjectStorage, settled};
+use crate::client::{ObjectStorage, settled};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -50,29 +51,30 @@ impl fmt::Display for Jurisdiction {
 #[derive(Debug, Clone)]
 pub struct Buckets {
     pub storage: ObjectStorage,
-    client: Client,
-    account: String,
+    api: Client,
+    account: Account,
     jurisdiction: Jurisdiction,
 }
 
 impl Buckets {
-    #[must_use]
-    pub fn new(client: Client, account: String, jurisdiction: Jurisdiction, key: AccessKey<'_>) -> Self {
+    pub async fn open(account: Account, jurisdiction: Jurisdiction, key: AccessKey<'_>) -> Result<Self, ProviderError> {
+        let id = account.id().await?;
         let host = match jurisdiction {
-            Jurisdiction::Default => account.clone(),
-            restricted => format!("{account}.{restricted}"),
+            Jurisdiction::Default => id.clone(),
+            restricted => format!("{id}.{restricted}"),
         };
-        Self { storage: ObjectStorage::cloudflare(&format!("https://{host}{HOST}"), key), client, account, jurisdiction }
+        let (storage, account) = (ObjectStorage::cloudflare(&format!("https://{host}{HOST}"), key), Account { id: Some(id), ..account });
+        Ok(Self { storage, api: account.at(["r2", "buckets"]).await?, account, jurisdiction })
     }
 
-    pub fn at(client: Client, endpoint: &str, key: AccessKey<'_>) -> Result<Self, ProviderError> {
+    pub async fn at(client: Client, endpoint: &str, key: AccessKey<'_>) -> Result<Self, ProviderError> {
         let host = Url::parse(endpoint).ok().and_then(|url| url.host_str()?.strip_suffix(HOST).map(str::to_owned));
         let named = host.and_then(|host| match host.split_once('.') {
             None => Some((host, Jurisdiction::Default)),
             Some((account, restricted)) => Some((account.to_owned(), Jurisdiction::deserialize(IntoDeserializer::<value::Error>::into_deserializer(restricted)).ok()?)),
         });
         let (account, jurisdiction) = named.ok_or_else(|| PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
-        Ok(Self::new(client, account, jurisdiction, key))
+        Self::open(Account { client, id: Some(account) }, jurisdiction, key).await
     }
 }
 
@@ -182,17 +184,16 @@ impl Buckets {
     }
 
     fn request<'name>(&'name self, method: Method, names: impl IntoIterator<Item = &'name str>) -> Result<RequestBuilder, ProviderError> {
-        let path = ["accounts", &self.account, "r2", "buckets"].into_iter().chain(names);
-        Ok(self.client.request(method, path)?.header("cf-r2-jurisdiction", self.jurisdiction.to_string()))
+        Ok(self.api.request(method, names)?.header("cf-r2-jurisdiction", self.jurisdiction.to_string()))
     }
 
     async fn read<'name, T>(&'name self, names: impl IntoIterator<Item = &'name str>) -> Result<T, ProviderError>
     where T: DeserializeOwned {
-        self.client.read(self.request(Method::GET, names)?).await
+        self.api.read(self.request(Method::GET, names)?).await
     }
 
     async fn put<'name>(&'name self, names: impl IntoIterator<Item = &'name str>, body: &(impl Serialize + Sync)) -> Result<(), ProviderError> {
-        self.client.write::<IgnoredAny>(self.request(Method::PUT, names)?.json(body)).await.map(drop)
+        self.api.write::<IgnoredAny>(self.request(Method::PUT, names)?.json(body)).await.map(drop)
     }
 }
 
@@ -200,9 +201,7 @@ impl Buckets {
 impl Scope for Buckets {
     fn provider(&self) -> Provider { PROVIDER }
 
-    fn location(&self) -> &Location { self.storage.location() }
-
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.account.account().await }
 }
 
 #[async_trait]
@@ -223,7 +222,7 @@ impl Supplier<Bucket> for Buckets {
         }
         let listed = pages(PROVIDER, None::<String>, async |cursor| {
             let request = self.request(Method::GET, [])?.query(&[("per_page", Some("1000")), ("cursor", cursor.as_deref())]);
-            let Page { result, result_info } = self.client.send(request).await?.decode()?;
+            let Page { result, result_info } = self.api.send(request).await?.decode()?;
             Ok((result.buckets, Ok(result_info.cursor.filter(|next| !next.is_empty()).map(Some))))
         });
         let observed = listed.map_ok(|buckets| stream::iter(buckets).map(async |native: Native| self.observe(&native.name.clone(), ready(Ok(native))).await).buffered(CONCURRENT_READS));
@@ -240,7 +239,7 @@ impl Supplier<Bucket> for Buckets {
     async fn recover(&self, (name, _): &(&str, BucketSpec), _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
 
     async fn create(&self, (name, _): (&str, BucketSpec), _: Uuid) -> Result<Submission, ProviderError> {
-        self.client.write::<IgnoredAny>(self.request(Method::POST, [])?.json(&json!({ "name": name }))).await.map(|_| Submission::new(name, None))
+        self.api.write::<IgnoredAny>(self.request(Method::POST, [])?.json(&json!({ "name": name }))).await.map(|_| Submission::new(name, None))
     }
 
     fn marks(&self) -> bool { false }
@@ -251,6 +250,6 @@ impl Supplier<Bucket> for Buckets {
     }
 
     async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        present(self.client.write::<IgnoredAny>(self.request(Method::DELETE, [found.identity.id.as_str()])?).await).map(|_| None)
+        present(self.api.write::<IgnoredAny>(self.request(Method::DELETE, [found.identity.id.as_str()])?).await).map(|_| None)
     }
 }

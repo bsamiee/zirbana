@@ -7,7 +7,7 @@ use nonempty_collections::{NEBTreeSet, NEVec};
 use validated::Validated;
 use zirbana::app::App;
 use zirbana::container::Container;
-use zirbana::daemon::{Daemon, Scope};
+use zirbana::daemon::Daemon;
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::{Place, Replicas, Workload};
@@ -15,6 +15,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
+use zirbana_service_manager::supervision::Scope;
 pub use zirbana::route::Addressed;
 
 use crate::catalog::{ServiceEngine, service_memory};

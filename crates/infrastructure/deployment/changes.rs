@@ -8,9 +8,9 @@ use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zirbana::app::App;
-use zirbana::app::process::{Lifecycle, Restart, Start, Supervision, Trigger};
+use zirbana::app::process::{Lifecycle, Supervision, Trigger};
 use zirbana::container::Container;
-use zirbana::daemon::{Daemon, Scope};
+use zirbana::daemon::Daemon;
 use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
@@ -26,6 +26,7 @@ use zirbana_placement::resources::Run;
 use zirbana_placement::services::{DeliveryMode, Instance, ShareKind};
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Input, Interruption, Output, Reason};
 use zirbana_provisioning::record::{Record, Request};
+use zirbana_service_manager::supervision::{Restart, Scope, Start};
 
 use crate::DeploymentError;
 use crate::ingress::edge::tunnels;
@@ -245,7 +246,7 @@ fn charges(prices: &[Price]) -> Option<Vec<Charge>> {
     Some(vec![Charge { amount: price.amount.normalize(), currency: price.currency.clone(), per }])
 }
 
-// --- [DECISIONS] -----------------------------------------------------------------------
+// --- [DECISIONS]
 
 pub(crate) struct Decisions<'run> {
     pub state: &'run Snapshot,
@@ -430,7 +431,7 @@ pub(crate) fn joined(left: Value, right: Value) -> Value {
     }
 }
 
-// --- [WORKLOADS] -----------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn services<'held, P: 'held, On: Serialize + 'held>(
     on: &Name,
@@ -511,7 +512,7 @@ pub(crate) fn apps<'app, On: Serialize>(
     wanted.collect()
 }
 
-// --- [ADDRESSES] -----------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Protections(BTreeMap<Address, bool>);
 

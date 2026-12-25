@@ -402,7 +402,7 @@ impl<'plan> Planning<'plan> {
     }
 }
 
-// --- [ORDER] ---------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Relations<'plan> {
     planning: &'plan Planning<'plan>,
@@ -513,10 +513,6 @@ impl<'plan> Relations<'plan> {
     fn leaves(&self, asset: &Segment, host: &Name) -> bool { self.place(asset).is_some_and(|place| place.left() == Some(host)) }
 
     fn shares(&self, asset: &Segment, other: &Segment) -> bool { self.place(asset).zip(self.place(other)).is_some_and(|(place, other)| place.meets(other)) }
-
-    pub(crate) fn way<'host>(&'host self, host: &'host Name) -> impl Iterator<Item = &'host Name> {
-        iter::successors(Some(host), move |host| self.named.machines.iter().find(|machine| machine.id.name() == *host)?.connection.jump.as_ref().map(Id::name))
-    }
 
     fn moves_to(&self, asset: &Segment, host: &Name) -> bool { self.moving.contains(&asset.clone().into()) && self.is_on(asset, host) }
 

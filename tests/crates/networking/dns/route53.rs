@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::Location;
 use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts_tests::{Answers, Bytes, Internet, Outcome, Request, census, online};
 use zirbana_dns::{Publication, ZoneClient};
 use zirbana_dns::records::{RecordSet, Ttl};
@@ -34,7 +35,7 @@ fn answer(request: &Request<Bytes>) -> Option<Value> {
 }
 
 async fn account(internet: &Internet) -> Account {
-    let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
+    let config = connect(Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("us-east-1")).await;
     Account::new(&config.into_builder().endpoint_url(&internet.address).build(), Location::default())
 }
 

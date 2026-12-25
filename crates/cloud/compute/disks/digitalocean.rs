@@ -49,7 +49,7 @@ impl Taken {
     }
 }
 
-// --- [DISKS] ---------------------------------------------------------------------------
+// --- [DISKS]
 
 #[async_trait]
 impl Kind<Team> for Disk {
@@ -102,7 +102,7 @@ impl Kind<Team> for Disk {
     }
 }
 
-// --- [SNAPSHOTS] -----------------------------------------------------------------------
+// --- [SNAPSHOTS]
 
 #[async_trait]
 impl Kind<Team> for Snapshot {

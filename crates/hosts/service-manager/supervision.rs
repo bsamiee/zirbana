@@ -106,7 +106,7 @@ impl From<Period> for Duration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "When a daemon or container starts."))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "When a daemon starts."))]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Start {
@@ -119,7 +119,7 @@ pub enum Start {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Restart policy after a daemon or container exits."))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Restart policy after a daemon exits."))]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Restart {
@@ -183,20 +183,21 @@ impl<Time: TryFrom<Duration, Error: Debug>> Default for Stop<Time> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "Limits", description = "Resource limits for a native service."))]
 #[serde(default, deny_unknown_fields)]
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Limits<Size = NonZero<u64>> {
     #[cfg_attr(feature = "schema", schemars(description = "Maximum memory usage."))]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory: Option<Size>,
+    pub memory: Option<Size> = None,
     #[cfg_attr(feature = "schema", schemars(description = "Maximum CPU allocation."))]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cpus: Option<NonZero<u16>>,
+    pub cpus: Option<NonZero<u16>> = None,
     #[cfg_attr(feature = "schema", schemars(description = "Maximum open file descriptors."))]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub files: Option<NonZero<u32>>,
+    pub files: Option<NonZero<u32>> = None,
 }
 
 impl<Size> Default for Limits<Size> {
-    fn default() -> Self { Self { memory: None, cpus: None, files: None } }
+    fn default() -> Self { Self { .. } }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

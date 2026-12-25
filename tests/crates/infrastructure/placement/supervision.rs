@@ -4,13 +4,13 @@ use core::num::NonZero;
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use http::uri::PathAndQuery;
-use zirbana::app::process::{Http, Lifecycle, Probe, Ready, Restart, Start, Supervision};
-use zirbana::daemon::Scope;
+use zirbana::app::process::{Http, Lifecycle, Probe, Ready, Supervision};
 use zirbana::errors::Refusal;
 use zirbana_placement::PlanError;
 use zirbana_placement::resources::{Os, Resources, resolved, runs};
 use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::{assert_refused, checked, decode};
+use zirbana_service_manager::supervision::{Restart, Scope, Start, Stop};
 
 use crate::{Failure, production, realized};
 
@@ -29,7 +29,7 @@ fn computer(stated: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>
     Ok(document.and_then(|document| resolved(&document, system, &NativeNames::default())))
 }
 
-fn asked(probe: Option<Probe<NonZero<u16>>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), .. } }
+fn asked(probe: Option<Probe<NonZero<u16>>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), stop: Stop::default(), .. } }
 
 const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { port, path: PathAndQuery::from_static("/health") }) }
 
@@ -61,7 +61,7 @@ fn a_daemon_is_its_users_on_this_computer_and_the_systems_on_a_machine(#[case] f
     let here = computer(&format!(r#""local":{{{daemons}}}"#), Os::Linux)?.map_err(PlanError::Refused)?.daemons;
     let there = realized(&production(&[], &format!(",{daemons}")))?.resources.daemons;
     let got = iter::chain(here.into_iter().map(|daemon| (daemon.scope, daemon.keep)), there.into_iter().map(|daemon| (daemon.scope, daemon.keep)));
-    assert_eq!(got.collect::<Vec<_>>(), want.map(|(scope, start)| (scope, Supervision { start, restart: Restart::OnFailure, .. })), "{fields}");
+    assert_eq!(got.collect::<Vec<_>>(), want.map(|(scope, start)| (scope, Supervision { start, restart: Restart::OnFailure, stop: Stop::default(), .. })), "{fields}");
     Ok(())
 }
 

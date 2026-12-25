@@ -46,7 +46,7 @@ zirbana-monitoring        = { path = "crates/observability/monitoring", version 
 zirbana-object-storage    = { path = "crates/storage/object-storage", version = "=0.0.0" }
 zirbana-placement         = { path = "crates/infrastructure/placement", version = "=0.0.0" }
 zirbana-placement-tests   = { path = "tests/crates/infrastructure/placement" }
-zirbana-postgres          = { path = "crates/databases/postgres", version = "=0.0.0" }
+zirbana-postgres          = { path = "crates/databases/postgres", version = "=0.0.0", default-features = false }
 zirbana-project-tests     = { path = "tests/crates/definition/project" }
 zirbana-provisioning      = { path = "crates/infrastructure/provisioning", version = "=0.0.0" }
 zirbana-registry          = { path = "crates/containers/registry", version = "=0.0.0", default-features = false }
@@ -263,6 +263,7 @@ secrecy          = { version = "0.10.3", default-features = false }
 
 # --- [SERIALIZATION]
 
+ciborium            = "0.2.2"
 erased-serde        = { version = "0.4.12", default-features = false, features = ["std"] }
 jsonc-parser        = { version = "0.34.2", default-features = false }
 plist               = { version = "1.11.0", default-features = false, features = ["serde"] }

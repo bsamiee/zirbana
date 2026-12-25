@@ -12,7 +12,7 @@ use zirbana_docker_tests::Object;
 
 use super::{own, unique};
 
-// --- [EXECUTION] -----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(crate) async fn run_image(docker: &Docker, image: &str, command: &[&str]) -> Result<(String, u32, Vec<u8>, Vec<u8>), Box<dyn core::error::Error>> {
     let name = unique("host-image-run");

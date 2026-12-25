@@ -16,12 +16,12 @@ use futures::{StreamExt, TryStreamExt, future, stream};
 use nonempty_collections::{NEVec, NonEmptyArrayExt};
 use serde_json::{Value, json};
 use url::form_urlencoded::Serializer;
-use zirbana_accounts::aws_sdk::ThrottledAlone;
+use zirbana_accounts::aws_sdk::{AccessKey, ThrottledAlone};
 use zirbana_accounts::http::parse;
 use zirbana_accounts::{Provider, ProviderError, present};
 
 use crate::buckets::{Bucket, BucketChange, BucketSpec};
-use crate::client::{AccessKey, ObjectStorage, compatible};
+use crate::client::{ObjectStorage, compatible};
 
 // --- [VALUES] --------------------------------------------------------------------------
 

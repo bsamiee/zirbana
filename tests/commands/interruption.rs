@@ -71,7 +71,7 @@ fn a_command_past_its_time_stops_waiting_for_the_readers_of_its_file() -> io::Re
 fn a_command_past_its_time_stops_waiting_to_claim_an_address() -> io::Result<()> {
     let project = Project::declaring(MACHINE)?;
     let _writing = Lock::acquire(&EngineHome::User(project.home.path()).path(Location::Directory(Directory::Store)).join("~lock"), Access::Exclusive)?;
-    let answer = Answer::of(&mut project.engine(&["--timeout", "2s", "state", "adopt", "production", "machine:web"]))?;
+    let answer = Answer::of(project.engine(&["--timeout", "2s", "state", "adopt", "production", "machine:web"]).env("ZIRBANA_MACHINE_WEB_KEY", "trial"))?;
     assert_eq!((answer.status, answer.stdout.as_str(), answer.stderr.contains("`state adopt`")), (Some(75), "", true), "{}", answer.stderr);
     Ok(())
 }

@@ -37,7 +37,7 @@ After a failed write, a kill or a power loss, the path of `replace` holds the ol
 
 `replacement::place` takes a batch of files, links, copies and removals. It prepares all of them before it changes the first path, so a full disk or a missing right changes nothing.
 
-Renames follow in the order of the batch, and they are not one step. After a kill, a power loss or a failed rename, the first paths can be new and the others old, with hidden `.<random>.<number>` entries beside them. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
+Renames follow in the order of the batch, and they are not one step. After a kill, a power loss or a failed rename, the first paths can be new and the others old. Hidden `.<random>.<number>` entries beside them keep what the batch had prepared or moved. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
 
 - Copies share their content with the source through hard links where they can. Change such a file with `replace`, as writing into it changes both
 - Folders are exchanged in one step. Where a filesystem cannot, the old one is deleted first, and a kill then leaves the new one under its hidden name
@@ -52,7 +52,7 @@ Renames follow in the order of the batch, and they are not one step. After a kil
 
 ## [04]-[DOWNLOADS]
 
-`Download` names a URL and a SHA-256, and `install` puts it in place as an `Artifact`. It checks the digest before it changes the destination, so an earlier version keeps working until the new one has arrived whole. A current installation causes no request. After a kill, call `install` again.
+`Download` names a URL and a SHA-256, and `install` puts it in place as an `Artifact`. It checks the digest before it changes the destination, so an earlier version keeps working until the new one has arrived whole. A current installation causes no request. After a kill, call `install` again, which uses a download that had finished.
 
 - `Artifact::Executable` is one file with mode 755
 - `Artifact::Archive` owns its folder. Another release deletes everything else in it, so keep settings and data elsewhere

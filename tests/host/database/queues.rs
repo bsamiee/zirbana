@@ -9,7 +9,7 @@ use itertools::iproduct;
 use rstest::rstest;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, Schedule, WorkerConfig};
 use zirbana_jobs_tests::versions::an_older_version_finishes_its_runs_and_takes_no_new_job;
@@ -308,26 +308,60 @@ async fn a_stream_past_its_size_drops_its_oldest_records_and_tells_the_reader_ho
     Ok(server.dropped(&pool).await?)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Planned {
+    NewGroup,
+    GroupAtTheEnd,
+    Retention,
+}
+
+#[rstest]
 #[tokio::test]
-async fn a_group_opened_while_its_stream_stores_its_first_records_misses_none() -> Result<(), Box<dyn Error>> {
-    const OPEN: &str = "SELECT count(*) FROM jobs.lease($1, ARRAY[uuidv7()], 5, '1 minute', NULL, 'mail', true, NULL)";
+async fn records_stored_between_the_plan_and_the_snapshot_of_a_statement_are_neither_passed_over_nor_deleted(
+    #[values(Planned::NewGroup, Planned::GroupAtTheEnd, Planned::Retention)] planned: Planned,
+) -> Result<(), Box<dyn Error>> {
+    const READING: &str = "CREATE OR REPLACE FUNCTION jobs.now() RETURNS timestamptz LANGUAGE plpgsql IMMUTABLE AS
+        $$ BEGIN PERFORM pg_advisory_xact_lock_shared(1); RETURN clock_timestamp(); END $$";
+    const DELETING: &str = "CREATE FUNCTION jobs.planned_at() RETURNS timestamptz LANGUAGE plpgsql IMMUTABLE AS
+        $$ BEGIN PERFORM pg_advisory_xact_lock_shared(1); RETURN clock_timestamp(); END $$;
+        DO $$ BEGIN EXECUTE replace(replace(pg_get_functiondef('jobs.maintain'::regproc), 'statement_timestamp()', 'jobs.planned_at()'), '100ms', '30s'); END $$";
+    const FEED: &str = "SELECT jobs.feed_group('events', 'mail', 1, true, NULL)";
+    const STORE: &str = "SELECT jobs.append_records('events')";
     let (server, schema) = (shared::postgres().await?, Schema::default());
-    let names = (0..150).map(|number| format!("events-{number}")).collect::<Vec<_>>();
-    let pool =
-        installed(&server, "opening", &names.iter().map(|name| stream(name, StreamStorage { partition_size: const { NonZero::new(10).unwrap() }, max_bytes: None })).collect::<Vec<_>>()).await?;
+    let pool = installed(&server, "planned", &[stream("events", StreamStorage { partition_size: const { NonZero::new(10).unwrap() }, max_bytes: None })]).await?;
     let job = NewJob::new(&1)?;
-    schema.send_batch(&pool, names.iter().map(|name| (name.as_str(), &job))).await?;
-    for (name, delay) in names.iter().zip((0..8).map(|step| Duration::from_micros(250 * step)).cycle()) {
-        let opening = async {
-            sleep(delay).await;
-            sqlx::query(OPEN).bind(name).execute(&pool).await
-        };
-        let (stored, opened) = tokio::join!(sqlx::query("SELECT jobs.append_records($1)").bind(name).execute(&pool), opening);
-        stored.and(opened)?;
-        sqlx::query(OPEN).bind(name).execute(&pool).await?;
+    let (held, statement, first) = match planned {
+        Planned::NewGroup => (READING, FEED, 0),
+        Planned::GroupAtTheEnd => (READING, FEED, 10),
+        Planned::Retention => (DELETING, "SELECT jobs.maintain()", 0),
+    };
+    if first > 0 {
+        schema.send_batch(&pool, core::iter::repeat_n(("events", &job), 10)).await?;
+        sqlx::raw_sql("SELECT jobs.append_records('events'), jobs.feed_group('events', 'mail', 1, false, 10)").execute(&pool).await?;
     }
-    let missed = "SELECT count(*) FROM jobs.queue q WHERE NOT EXISTS (SELECT FROM jobs.job j WHERE j.queue = q.name AND j.stream_position = 0)";
-    assert_eq!(sqlx::query_scalar::<_, i64>(missed).fetch_one(&pool).await?, 0, "groups that began behind the first record of {} streams", names.len());
+    schema.send_batch(&pool, core::iter::repeat_n(("events", &job), 10)).await?;
+    sqlx::raw_sql(held).execute(&pool).await?;
+    let (mut storing, mut planning) = (pool.begin().await?, pool.acquire().await?);
+    let (storer, planner) = (pid(&mut storing).await?, pid(&mut planning).await?);
+    sqlx::query("SELECT pg_advisory_xact_lock(1)").execute(&mut *storing).await?;
+    sqlx::query(STORE).execute(&mut *storing).await?;
+    {
+        let mut running = pin!(sqlx::query(statement).execute(&mut *planning));
+        tokio::select! {
+            early = &mut running => return Err(format!("{early:?} before the records were stored").into()),
+            waiting = until(&pool, format!("{storer} = ANY(pg_blocking_pids({planner}))")) => waiting?,
+        }
+        storing.commit().await?;
+        running.await?
+    };
+    let read = if matches!(planned, Planned::Retention) {
+        Vec::new()
+    } else {
+        sqlx::query(FEED).execute(&pool).await?;
+        (first..first + 10).collect::<Vec<_>>()
+    };
+    let left = "SELECT ARRAY(SELECT stream_position FROM jobs.job ORDER BY 1), (SELECT count(*) FROM jobs.stream_record), (SELECT coalesce(sum(dropped_records), 0)::bigint FROM jobs.consumer_group)";
+    assert_eq!(sqlx::query_as::<_, (Vec<i64>, i64, i64)>(left).fetch_one(&pool).await?, (read, first + 10, 0), "positions read, records kept and records counted as dropped");
     Ok(server.dropped(&pool).await?)
 }
 

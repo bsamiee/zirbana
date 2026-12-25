@@ -45,7 +45,7 @@ use crate::state::Snapshot;
 use crate::suppliers::unsupported_by;
 use crate::{DeploymentError, hosted, storage};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
 #[derive(Debug, Default, Serialize)]
@@ -279,7 +279,7 @@ impl fmt::Display for Inventory {
     }
 }
 
-// --- [READINGS] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn each<Subject, Found>(subjects: impl IntoIterator<Item = Subject>, bound: NonZero<usize>, read: impl AsyncFn(Subject) -> Found) -> Vec<Found> {
     stream::iter(subjects).map(|subject| read(subject)).buffered(bound.get()).collect().await

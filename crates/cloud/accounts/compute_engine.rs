@@ -102,7 +102,7 @@ impl Project {
     }
 }
 
-// --- [CALLS] ---------------------------------------------------------------------------
+// --- [CALLS]
 
 macro_rules! mutation {
     ($client:ident $module:ident ($place:ident $($field:ident)?) $call:ident $request:ident) => {

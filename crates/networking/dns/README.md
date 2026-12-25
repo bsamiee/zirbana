@@ -64,11 +64,11 @@ Each provider is a feature, and none is on by default.
 | :-----: | :------------- | :-------------------- | :---------------------------- | :-------------------------- | :--------------------- |
 |  [01]   | `aws`          | `aws::Account`        | Hosted zone ID                | Route 53 actions below      |                        |
 |  [02]   | `azure`        | `azure::Subscription` | Resource ID, or name in group | Role `DNS Zone Contributor` | `HTTPS`, `SVCB`        |
-|  [03]   | `cloudflare`   | `cloudflare::Zones`   | Zone ID                       | `Zone Read`, `DNS Edit`     |                        |
+|  [03]   | `cloudflare`   | `cloudflare::Account` | Zone ID                       | `Zone Read`, `DNS Edit`     |                        |
 |  [04]   | `digitalocean` | `digitalocean::Team`  | Domain                        | Scopes `domain:*`           | `HTTPS`, `SVCB`, `PTR` |
 |  [05]   | `google`       | `google::Project`     | Name of the managed zone      | Role `roles/dns.admin`      |                        |
 
-`cloudflare::Zones` is in `zones` of this package, the other accounts are in [`zirbana-accounts`](../../cloud/accounts/README.md). Records at Route 53 need `ListHostedZonesByName`, `GetHostedZone`, `ListTagsForResources`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange`.
+The accounts are in [`zirbana-accounts`](../../cloud/accounts/README.md). Without an ID, `cloudflare::Account` covers every zone the token reads. With one, it refuses a zone of another account. Records at Route 53 need `ListHostedZonesByName`, `GetHostedZone`, `ListTagsForResources`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange`.
 
 `ZoneClient::open` takes the domain of the zone, not a hostname in it, and the ID if the account has more than one.
 
@@ -108,7 +108,7 @@ If you want other records before a stored change is finished, plan it with `resu
 ## [06]-[ZONES]
 
 To create a zone:
-1. Call `create` of the account with the domain and your owner. Cloudflare needs `account` in `Zones` and the permission `Zone Edit`
+1. Call `create` of the account with the domain and your owner. Cloudflare needs `Zone Edit`, and the ID in `Account` unless the token lists one alone
 2. Open the zone with the returned ID, and read its name servers with `Zone::delegation`
 3. Enter them at your registrar, or publish them in the parent zone if it is yours
 4. Wait until `Zone::is_delegated` returns true. Before that, `settle` cannot confirm a record

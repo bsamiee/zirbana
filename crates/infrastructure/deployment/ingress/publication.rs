@@ -6,13 +6,13 @@ use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_with::{TryFromInto, serde_as};
 use uuid::Uuid;
-use zirbana::app::process::Stop;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::{Docker, Project};
 use zirbana_reverse_proxy::traefik::proxy::{Drain, HandOverError, Switch};
 use zirbana_reverse_proxy::traefik::{Proxy, Routes};
+use zirbana_service_manager::supervision::Stop;
 
 use super::LOADS_WITHIN;
 use super::gateway::{ProxyContainer, running_proxy};
@@ -72,7 +72,7 @@ pub(crate) async fn detach(project: &Project, docker: &Docker, machine: &Id<{ Ki
     let Some(proxy) = running_proxy(docker, project).await? else { return Ok(()) };
     let (loaded, emptied) = (proxy.loaded().await?, Routes::default());
     let files = publications(state)?.into_iter().filter(|(_, held)| held.gateway == *machine && !held.is_empty()).map(|(_, held)| held.change.file).collect::<BTreeSet<_>>();
-    let emptying = stream::iter(files).map(async |file| handed_over(&proxy, &proxy.prepare(&file, &emptied, &loaded, None).await?, &emptied, Stop::within().into()).await);
+    let emptying = stream::iter(files).map(async |file| handed_over(&proxy, &proxy.prepare(&file, &emptied, &loaded, None).await?, &emptied, <Stop>::GRACE).await);
     DeploymentError::all(emptying.buffer_unordered(processors().get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await)
 }
 

@@ -61,7 +61,7 @@ async fn publish(config: &SdkConfig, owner: Uuid, report: &Path) -> Result<(), B
 |  [04]   | B2        | `buckets::backblaze::Buckets`  | Always            | Object Lock       |
 |  [05]   | Others    | `ObjectStorage::compatible`    | If the server can | If the server can |
 
-Uploads to R2 and B2 go through the field `storage`. `cloudflare::Buckets::at` reads account and jurisdiction from an R2 endpoint. `ObjectStorage::cloudflare` moves objects alone.
+Every store but Amazon S3 opens with an `aws_sdk::AccessKey` of `zirbana-accounts`. Uploads to R2 and B2 go through the field `storage`. `cloudflare::Buckets::at` reads account and jurisdiction from an R2 endpoint. `ObjectStorage::cloudflare` moves objects alone.
 
 Only Amazon S3 and B2 record your `owner` on the bucket. If the reply to `create` is lost elsewhere, a repeated `create` is refused. Read the bucket with `Lookup::Id`, decide whether it is yours, and call `change` with its identity.
 
