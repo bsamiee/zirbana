@@ -1,14 +1,16 @@
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
+use futures::future::join_all;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, Supplier};
+use uuid::Uuid;
+use zirbana_accounts::{Observation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Supplier};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,18 +25,21 @@ pub struct Routes {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Peer {
     pub addresses: BTreeSet<IpAddr>,
+    pub groups: BTreeSet<String>,
     pub connected: Option<bool>,
+    pub approved: bool,
+    pub expires: Option<Timestamp>,
     pub routes: Option<Routes>,
 }
 
 impl Resource for Peer {
-    type Change<'input> = BTreeSet<IpNet>;
+    type Change<'input> = BTreeMap<IpNet, bool>;
     type Request<'input> = ();
 
-    fn compare(found: &Observation<Self>, enabled: &BTreeSet<IpNet>, _: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, change: &BTreeMap<IpNet, bool>, _: Provider) -> Standing {
         match &found.observed.routes {
             None => Standing::Refused(Refusal::Unsupported("the control plane enables no routes on a peer")),
-            Some(routes) if enabled.iter().map(IpNet::trunc).collect::<BTreeSet<_>>() == routes.enabled => Standing::Settled,
+            Some(routes) if change.iter().all(|(route, enabled)| routes.enabled.contains(&route.trunc()) == *enabled) => Standing::Settled,
             Some(_) => Standing::Differs,
         }
     }
@@ -42,21 +47,9 @@ impl Resource for Peer {
 
 // --- [ENROLLMENT]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct EnrollmentId {
-    pub network: String,
-    pub id: String,
-}
-
-#[derive(Debug)]
-pub struct EnrollmentKey {
-    pub identity: EnrollmentId,
-    pub expires: Timestamp,
-    pub secret: SecretString,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct EnrollmentKeySpec<'key> {
+    pub request: Uuid,
     pub description: &'key str,
     pub groups: &'key BTreeSet<String>,
     pub lifetime: Duration,
@@ -64,37 +57,47 @@ pub struct EnrollmentKeySpec<'key> {
 }
 
 impl EnrollmentKeySpec<'_> {
+    #[must_use]
+    pub fn name(&self) -> String { Owner::name(self.description, self.request) }
+
     pub fn seconds(&self, provider: Provider) -> Result<NonZero<u64>, ProviderError> {
-        let seconds = self.lifetime.as_secs().saturating_add(u64::from(self.lifetime.subsec_nanos() != 0));
-        NonZero::new(seconds).ok_or_else(|| provider.refuse(self.description, "an enrollment key needs a lifetime"))
+        NonZero::new(self.lifetime.as_secs()).ok_or_else(|| provider.refuse(self.name(), "an enrollment key needs a lifetime of a second or more"))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EnrollmentKey {
+    pub id: String,
+    pub name: String,
+    pub expires: Option<Timestamp>,
+    pub usable: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IssuedKey {
+    pub id: String,
+    pub expires: Timestamp,
+    #[serde(rename = "key")]
+    pub secret: SecretString,
 }
 
 #[async_trait]
 pub trait Peers: Supplier<Peer> {
-    async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError>;
+    async fn enrollment_keys(&self) -> Result<Vec<EnrollmentKey>, ProviderError>;
 
-    async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError>;
-}
+    async fn issue_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<IssuedKey, ProviderError>;
 
-// --- [ANSWERS]
+    async fn revoke_key(&self, id: &str) -> Result<(), ProviderError>;
 
-#[cfg(any(feature = "netbird", feature = "tailscale"))]
-#[derive(Deserialize)]
-pub(crate) struct IssuedKey {
-    id: String,
-    expires: Timestamp,
-    key: SecretString,
-}
+    async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<IssuedKey, ProviderError> {
+        spec.seconds(self.provider())?;
+        self.delete_enrollment_keys(spec.request).await?;
+        self.issue_key(spec).await
+    }
 
-#[cfg(any(feature = "netbird", feature = "tailscale"))]
-impl IssuedKey {
-    pub(crate) fn issued(self, network: &str) -> EnrollmentKey { EnrollmentKey { identity: EnrollmentId { network: network.to_owned(), id: self.id }, expires: self.expires, secret: self.key } }
-}
-
-#[cfg(any(feature = "netbird", feature = "tailscale"))]
-impl EnrollmentId {
-    pub(crate) fn within(&self, provider: Provider, network: &str) -> Result<&str, ProviderError> {
-        (self.network == network).then_some(&*self.id).ok_or_else(|| provider.refuse(&self.id, "the enrollment key belongs to another mesh network"))
+    async fn delete_enrollment_keys(&self, request: Uuid) -> Result<Vec<EnrollmentKey>, ProviderError> {
+        let mark = request.simple().to_string();
+        let held = self.enrollment_keys().await?.into_iter().filter(|key| key.name.ends_with(&mark)).collect::<Vec<_>>();
+        join_all(held.iter().map(|key| self.revoke_key(&key.id))).await.into_iter().collect::<Result<(), _>>().map(|()| held)
     }
 }

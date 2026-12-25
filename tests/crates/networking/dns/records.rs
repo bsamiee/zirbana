@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::runtime::Builder;
 use uuid::Uuid;
 use zirbana_accounts::{Discovery, Observation, Operation, Owner, Provider, ProviderError, Scope, Supplier};
-use zirbana_dns::DnsError;
+use zirbana_dns::{DnsError, Publication};
 use zirbana_dns::changes::{Capabilities, Record, RecordChange, RecordPlan};
 use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient, ZoneProvider};
@@ -254,14 +254,15 @@ fn a_plan_replaces_our_sets_alone_or_refuses_a_key_another_holds(
     let is_taken = |&key: &&RecordKey| foreign.iter().any(|held| held.key() == key || is_wanted(key) && is_beside(held.key(), key));
     let taken = previous.iter().chain(&desired).map(RecordSet::key).filter(is_taken).map(ToString::to_string).collect::<BTreeSet<_>>();
 
-    match left(capabilities, &before, &[], async |zone| zone.plan(SHOP, &previous, &desired, false).await) {
+    let publication = |zone: &ZoneClient| Publication { previous: previous.clone(), ..Publication::new(zone.zone().clone(), SHOP, desired.clone()) };
+    match left(capabilities, &before, &[], async |zone| zone.plan(&publication(zone), false).await) {
         Err(DnsError::Refused { subject, .. }) => prop_assert!(taken.iter().any(|key| subject.starts_with(key)), "{subject} is refused, others hold {taken:?}"),
         whole => {
             prop_assert_eq!(taken, BTreeSet::new());
             let want = values(rows(capabilities, foreign.into_iter().chain(&desired), None)?);
             prop_assert_eq!(&values(whole?), &want);
-            let cut = left(capabilities, &before, &written, async |zone| zone.plan(SHOP, &previous, &desired, false).await)?;
-            let resumed = left(capabilities, &cut, &[], async |zone| zone.plan(SHOP, &previous, &desired, true).await)?;
+            let cut = left(capabilities, &before, &written, async |zone| zone.plan(&publication(zone), false).await)?;
+            let resumed = left(capabilities, &cut, &[], async |zone| zone.plan(&publication(zone), true).await)?;
             prop_assert_eq!(values(resumed), want, "taken up from {:?}", cut);
         }
     }
