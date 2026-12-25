@@ -71,7 +71,8 @@ impl Docker {
         let retention = *members.nonempty_iter().map(|member| &member.spec.retention).max();
         let resolved =
             future::join_all(members.iter().map(async |member| Ok::<_, DockerError>((&member.spec, self.predecessor(member, retention).await?)))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        match Box::pin(self.install(&Transaction::identify(name, retention), retention, &resolved)).await {
+        let predecessors = resolved.iter().filter(|(_, held)| held.as_ref().is_some_and(|held| !auto_removes(held.host_config.as_ref()))).count();
+        match Box::pin(self.install(&Transaction::identify(name, predecessors, retention), retention, &resolved)).await {
             Ok(installed) if retention == Retention::Remove => self.settle(project, name, Handover::Complete).await.map(|()| installed),
             Ok(installed) => Ok(installed),
             Err(mut failures) => {
@@ -188,6 +189,7 @@ impl Docker {
     async fn settled(&self, project: &Project, transaction: &Transaction, handover: Handover) -> Result<(), NEVec<DockerError>> {
         match handover {
             Handover::Resume if transaction.is_kept() => Ok(()),
+            Handover::Resume if transaction.has_lost_predecessors() => self.finish(project, transaction, handover).await,
             Handover::Resume if transaction.is_installed() => match self.confirm(project, transaction).await {
                 Ok(()) => self.finish(project, transaction, handover).await,
                 Err(failures) if failures.iter().all(|failure| matches!(failure, DockerError::NotReady { .. } | DockerError::Missing { .. })) => {
@@ -198,6 +200,7 @@ impl Docker {
             },
             Handover::Complete | Handover::Archive if transaction.is_installed() => self.finish(project, transaction, handover).await,
             Handover::Complete | Handover::Archive => Err(transaction.conflict(ConflictOwner::Replacement).into()),
+            Handover::RollBack if transaction.has_lost_predecessors() => Err(transaction.conflict(ConflictOwner::Replacement).into()),
             Handover::Resume | Handover::RollBack => self.restore(project, transaction).await,
         }
     }
@@ -216,12 +219,14 @@ impl Docker {
         for record in transaction.candidates().filter(|record| record.stage.is_some()) {
             self.rename(&record.id, &record.name).await?;
         }
+        let successors = future::join_all(transaction.candidates().map(|record| self.container(&record.id))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let carried = successors.into_iter().flatten().flat_map(|held| held.mounts.into_iter().flatten()).filter_map(|mount| mount.name).collect::<BTreeSet<_>>();
         let leaving = transaction.predecessors().rev().filter(|_| handover != Handover::Resume || !transaction.keeps_predecessors());
         for Record { id, .. } in leaving {
             self.drain_and_stop(project, id).await?;
             match handover {
                 Handover::Archive => self.retain(project, id).await?,
-                _ => self.stop_and_remove(id).await?,
+                _ => self.stop_and_retire(id, &carried).await?,
             }
         }
         Ok(())
