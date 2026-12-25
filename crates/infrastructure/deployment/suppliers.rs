@@ -8,7 +8,7 @@ use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
 use zirbana_accounts::{Lookup, Observation, Recorded, Standing, Supplier, is_same};
 use zirbana_docker::Docker;
-use zirbana_provisioning::execution::{ChangeError, Execution, Failure, Fault, Outputs, Step};
+use zirbana_provisioning::execution::{ChangeError, Execution, Fault, Outputs, Step};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::supplier::Native;
 
@@ -76,9 +76,8 @@ impl Suppliers<'_> {
         let Connections { project, environment, accounts, .. } = *self.connections;
         let topology = Topology { backend: self.backend, environment, accounts };
         let (address, action, state) = (&step.change.address.clone(), step.change.action, &*self.claim.state());
-        let is_borrowed = state.is_borrowed(address);
-        let performed = match (address.segments(), action) {
-            (_, Action::Remove) if is_borrowed => Ok(Outputs::default()),
+        match (address.segments(), action) {
+            (_, Action::Remove) if state.is_borrowed(address) => Ok(Outputs::default()),
             ([Segment::Network(network), Segment::Ingress, Segment::Release], _) => Box::pin(topology.close(network, self.ingress, step, state)).await,
             ([Segment::Network(_), ..], Action::Remove) => Box::pin(topology.retire(step, state)).await,
             ([Segment::Network(_), ..], _) => Box::pin(topology.converge(|network| rules(environment, network, self.ingress), step, state)).await,
@@ -117,37 +116,16 @@ impl Suppliers<'_> {
             }
             ([.., Segment::Queue(_) | Segment::Stream(_)], _) => Ok(Outputs::default()),
             _ => Err(refused(address, "names nothing a supplier holds")),
-        };
-        match performed {
-            Ok(outputs) if action == Action::Remove && !is_borrowed => self.forget(address).await.map(|()| outputs),
-            performed => performed,
         }
     }
 
     pub(crate) async fn settle(&self, run: &Run, change: Change<Address, Value>) -> Result<(), DeploymentError> {
-        let graph = Graph::new([change], []).map_err(|invalid| DeploymentError::Reported(invalid.to_string()))?;
+        let graph = Graph::new([change], [])?;
         let (executed, ended) = execute(run, graph, BTreeMap::new(), self.claim, false, pending(), async |step| Box::pin(self.perform(step, None)).await).await;
         ended.map_or_else(|| failed(executed), Err)
-    }
-
-    pub(crate) async fn forget(&self, address: &Address) -> Result<(), DeploymentError> {
-        self.claim
-            .update(|state| {
-                state.records.retain(|held, _| held == address || !address.contains(held) || held.kind() == Kind::Tunnel);
-                match address.segments() {
-                    [Segment::Machine(machine)] => drop(state.hosts.remove(machine)),
-                    [Segment::Instance(_), Segment::Runtime] => state.services.instances.retain(|name, held| address.parent() != Some(held.address(name))),
-                    _ => (),
-                }
-                Ok(())
-            })
-            .await
     }
 }
 
 pub(crate) fn failed(Execution { failed, .. }: Execution<Address, DeploymentError>) -> Result<(), DeploymentError> {
-    DeploymentError::owned(failed.into_iter().map(|(address, failure)| match failure {
-        Failure::Change(error) => (None, error.into()),
-        Failure::Effect(error) => (Some(address), error),
-    }))
+    DeploymentError::all(failed.into_iter().map(|(address, error)| error.at(address)))
 }

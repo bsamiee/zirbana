@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::time::sleep;
@@ -24,7 +24,7 @@ use zirbana::route::Target;
 use zirbana_code_hosts::Commit;
 use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::services::{Hosting, ServicePlacement};
-use zirbana_provisioning::execution::{ChangeError, Event, Execution, Failure, Fault, Outputs, Run as Execute, Step};
+use zirbana_provisioning::execution::{Event, Execution, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Graph};
 use zirbana_state::records::Revision;
 use zirbana_state::{Scope, StateFailure};
@@ -96,7 +96,7 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
         claim.require_basis(*basis).await?;
         let state = claim.state();
         let changes = excluded.keys().map(|address| change(&state, address.clone(), Action::Update, Value::Null));
-        let graph = Graph::new(changes, &state.records).map_err(|invalid| DeploymentError::Reported(invalid.to_string()))?;
+        let graph = Graph::new(changes, &state.records)?;
         let (admitted, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| {
             let access = excluded.get(&step.change.address).ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?;
             Box::pin(topology.converge(|_| access.desired.clone(), step, &claim.state())).await
@@ -169,8 +169,10 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
         deploying.recover(&mut applied).await;
     }
     let is_finished = applied.failed.is_empty() && applied.withheld.is_empty() && ended.is_none();
-    deploying.conclude(is_finished.then_some(&covered), &workloads).await?;
-    Ok(deploying.report(applied, ended).await)
+    let concluded = deploying.conclude(is_finished.then_some(&covered), &workloads).await;
+    let mut outcome = deploying.report(applied, ended).await;
+    outcome.failures.extend(concluded.err());
+    Ok(outcome)
 }
 
 pub(crate) async fn execute(
@@ -211,10 +213,6 @@ pub(crate) fn reported(address: &Address, event: &Event<'_, Address, DeploymentE
         Event::Failed(failure) => tracing::warn!(%address, error = %std::error::Report::new(failure), "failed"),
         Event::Withheld { needs } => tracing::info!(%address, needs = %needs.iter().format(", "), "withheld"),
     }
-}
-
-pub(crate) const fn is_unfinished(failure: &Failure<Address, DeploymentError>) -> bool {
-    matches!(failure, Failure::Change(ChangeError { fault: Fault::Unfinished(_), .. }) | Failure::Effect(DeploymentError::Change(ChangeError { fault: Fault::Unfinished(_), .. })))
 }
 
 // --- [CHANGES]
@@ -268,7 +266,7 @@ impl Deploying<'_> {
         });
         join_all(recovering).await;
         let state = self.claim.state();
-        let interrupted = self.apps.values().filter(|held| held.app.is_some() && (execution.withheld.contains_key(&held.address) || execution.failed.get(&held.address).is_some_and(is_unfinished)));
+        let interrupted = self.apps.values().filter(|held| held.app.is_some() && (execution.withheld.contains_key(&held.address) || execution.failed.get(&held.address).is_some_and(DeploymentError::is_unfinished)));
         let releasing = interrupted.filter_map(|held| {
             let concerns = |address: &&Address| **address != held.address && held.concerns(address);
             let needs = execution.withheld.keys().chain(execution.failed.keys()).filter(concerns).cloned().collect::<BTreeSet<_>>();
@@ -279,17 +277,21 @@ impl Deploying<'_> {
             drop((execution.withheld.remove(&address), execution.failed.remove(&address)));
             match settled {
                 Ok(outputs) => drop(execution.completed.insert(address, outputs)),
-                Err(error) => drop(execution.failed.insert(address, Failure::Effect(error))),
+                Err(error) => drop(execution.failed.insert(address, error)),
             }
         }
     }
 
     async fn conclude(&self, finished: Option<&BTreeSet<Address>>, workloads: &BTreeMap<Address, BTreeSet<String>>) -> Result<(), DeploymentError> {
-        let listed = join_all(self.hosts.values().filter_map(|host| host.runtime.get()).map(async |runtime| runtime.docker.project_containers(&self.operator.project).await));
-        let listed = listed.await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let listing = self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?))).map(async |(name, runtime)| match runtime.docker.project_containers(&self.operator.project).await {
+            Ok(listed) => Either::Left(listed),
+            Err(error) => Either::Right(DeploymentError::from(error).at(Segment::Machine(name.clone()))),
+        });
+        let (listed, unanswered): (Vec<_>, Vec<_>) = join_all(listing).await.into_iter().partition_map(|answer| answer);
         let running =
             listed.iter().flat_map(|containers| ssh::current(&self.operator.project, containers)).filter_map(|(name, held)| Some((name.into_owned(), held.id.clone()?))).collect::<BTreeMap<_, _>>();
-        let held = workloads.iter().filter(|(address, _)| self.claim.writes(address));
+        let is_answered = |units: &BTreeSet<String>| unanswered.is_empty() || units.iter().all(|unit| running.contains_key(unit));
+        let held = workloads.iter().filter(|(address, units)| self.claim.writes(address) && is_answered(units));
         let held = held.map(|(address, units)| Ok((address, serde_json::to_value(units.iter().filter_map(|unit| running.get_key_value(unit)).collect::<BTreeMap<_, _>>())?)));
         let held = held.collect::<Result<Vec<_>, serde_json::Error>>()?;
         let concluding = self.claim.update(|state| {
@@ -306,7 +308,8 @@ impl Deploying<'_> {
             state.prune(|address| covers(covered, address) && self.claim.writes(address));
             state.commit_release(covered).map(drop)
         });
-        Ok(concluding.await.map_err(|error: StateFailure| error)?)
+        let concluded = concluding.await.map_err(|error: StateFailure| error.into());
+        DeploymentError::all(unanswered.into_iter().chain(concluded.err()))
     }
 
     async fn report(&self, Execution { completed, failed, withheld }: Execution<Address, DeploymentError>, ended: Option<DeploymentError>) -> Outcome {

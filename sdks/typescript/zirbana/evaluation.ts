@@ -1,107 +1,109 @@
-import { writeFileSync, writeSync } from 'node:fs';
-import { constants } from 'node:os';
+import { writeFileSync } from 'node:fs';
+import { setSourceMapsSupport } from 'node:module';
 import { join, relative, resolve } from 'node:path';
+import { setInterval } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { format, inspect } from 'node:util';
-import { type Declaration, declared, held } from '#/values';
+import { format } from 'node:util';
+import { authored, type Declaration, declared, isRecord, mapped, shown } from '#/values';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-type Path = ReadonlyArray<string | number>;
+interface Note {
+    readonly path: ReadonlyArray<string | number>;
+    readonly site: Declaration['site'];
+    readonly holds?: string;
+}
+
+interface Place extends Omit<Note, 'holds'> {
+    readonly above: ReadonlyArray<unknown>;
+    readonly collections: ReadonlyArray<unknown>;
+}
+
+interface Written {
+    readonly value: unknown;
+    readonly notes: ReadonlyArray<Note>;
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const printed = (
-    value: { readonly [key: string]: unknown },
-    { kind, reference }: Declaration,
-    above: ReadonlyArray<readonly [object, Path]>,
-): readonly [printed: unknown, refusal?: string] => {
-    const [holder, field] = [above.at(-2)?.[0], above.at(-1)?.[1].at(-1)];
-    if (declared(holder)?.collections?.some((name) => name === field)) return [value];
-    if (reference !== undefined) return [reference];
-    const collected = above.toReversed().values().flatMap(([node]) => (declared(node)?.collections ?? []).map((name) => Object.entries((node as { readonly [key: string]: object })[name] ?? {})));
-    const keys = collected.find((rows) => rows.some(([, row]) => declared(row)?.kind === kind))?.filter(([, row]) => row === value).map(([key]) => key);
+// --- [DOCUMENT]
+
+const references = (value: unknown, { above, collections }: Place): ReadonlyArray<string> | undefined => {
+    const declaration = declared(value);
+    const tables = collections.values().map((rows) => Object.entries(rows as object));
     return (
-        keys === undefined ? [value]
-        : keys.length === 1 ? [keys[0]]
-        : [value, keys.length === 0 ? 'a request its app declares under no key' : `a request its app declares as ${keys.join(' and ')}. State one of these keys`]
+        declaration === undefined || collections.includes(above.at(-1)) ? undefined
+        : declaration.reference !== undefined ? [declaration.reference]
+        : tables.find((rows) => rows.some(([, row]) => declared(row)?.kind === declaration.kind))?.filter(([, row]) => row === value).map(([key]) => key)
     );
 };
 
-const serialize = (backend: unknown, root: string) => {
-    const ancestors: Array<readonly [object, Path]> = [];
-    const active = new Set<object>();
-    const sites: Array<readonly [Path, string, number]> = [];
-    const refused: string[] = [];
-    const replace = function (this: object, key: string, given: unknown): unknown {
-        while (ancestors.length > 0 && ancestors.at(-1)?.[0] !== this) {
-            const departed = ancestors.pop();
-            if (departed !== undefined) active.delete(departed[0]);
-        }
-        const above = ancestors.at(-1);
-        const path: Path = above === undefined ? [] : [...above[1], Array.isArray(this) ? Number(key) : key];
-        const declaration = declared(given);
-        const [value, refusal] = held(given) && declaration !== undefined ? printed(given, declaration, ancestors) : [given];
-        const unheld =
-            refusal !== undefined ? refusal
-            : typeof value === 'function' ? `the uncalled \`${value.name}\``
-            : value === undefined || typeof value === 'symbol' || typeof value === 'bigint' || (typeof value === 'number' && (!Number.isFinite(value) || Number.isInteger(value) && !Number.isSafeInteger(value))) ? inspect(value)
-            : held(value) && active.has(value) ? 'itself'
-            : undefined;
-        if (unheld !== undefined) {
-            refused.push(`the value at \`${path.map((step) => `[${JSON.stringify(step)}]`).join('')}\` holds ${unheld}`);
-            return undefined;
-        }
-        if (!held(value)) return value;
-        active.add(value);
-        ancestors.push([value, path]);
-        if (declaration?.site !== undefined) sites.push([path, relative(root, declaration.site[0]), declaration.site[1]]);
-        return value;
+const isScalar = (value: unknown): boolean =>
+    value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Math.abs(value) <= Number.MAX_SAFE_INTEGER);
+
+const write = (given: unknown, place: Place): Written => {
+    const { path, above, collections, site } = place;
+    const keys = references(given, place);
+    const encoded = given as { readonly toJSON?: unknown } | null | undefined;
+    const value: unknown = keys?.length === 1 ? keys[0] : typeof encoded?.toJSON === 'function' ? encoded.toJSON() ?? given : given;
+    const holds =
+        keys?.length === 0 ? 'a request its app declares under no key'
+        : keys !== undefined && keys.length > 1 ? `a request its app declares as ${keys.join(' and ')} (state one of these keys)`
+        : above.includes(value) ? 'itself'
+        : isScalar(value) || Array.isArray(value) || isRecord(value) ? undefined
+        : shown(value);
+    if (holds !== undefined || isScalar(value)) return { value, notes: holds === undefined ? [] : [{ path, site, holds }] };
+    const declaration = declared(value);
+    const owned = (declaration?.collections ?? []).map((field) => (value as { readonly [field: string]: unknown })[field]).filter((rows) => rows !== undefined);
+    const within = { above: [...above, value], collections: [...owned, ...collections], site: declaration?.site ?? site };
+    const rows = mapped(value, (row, step) => write(row, { ...within, path: [...path, step] })) as { readonly [step: string]: Written };
+    return {
+        value: mapped(rows, (row) => (row as Written).value),
+        notes: [...(declaration?.site === undefined ? [] : [{ path, site: declaration.site }]), ...Object.values(rows).flatMap((row) => row.notes)],
     };
-    return { document: JSON.stringify(backend, replace), sites, refused };
 };
 
-const run = async (folder?: string, definition?: string): Promise<ReadonlyArray<string>> => {
-    if (folder === undefined || definition === undefined) return ['the evaluator takes the folder it writes to and the definition it runs'];
+// --- [PROCESS]
+
+const evaluate = async (folder: string, definition: string): Promise<ReadonlyArray<string>> => {
     const root = process.cwd();
-    const loaded: unknown = await import(pathToFileURL(resolve(definition)).href);
-    const exported: { readonly [key: string]: unknown } = held(loaded) ? loaded : {};
-    const backend = Object.is(exported['module.exports'], exported['default']) ? undefined : exported['default'];
-    if (!held(backend)) return [`\`${definition}\` declares no backend: it has no default export, or one JSON cannot hold`];
-    const { document, sites, refused } = serialize(backend, root);
-    if (refused.length > 0) return refused.map((refusal) => `\`${definition}\` declares a backend JSON cannot hold: ${refusal}`);
-    writeFileSync(join(folder, 'document.json'), document, { flag: 'wx' });
-    writeFileSync(join(folder, 'positions.json'), JSON.stringify(sites), { flag: 'wx' });
-    return [];
+    const exported = await import(pathToFileURL(resolve(definition)).href) as { readonly [name: string]: unknown };
+    const backend = 'module.exports' in exported ? undefined : exported['default'];
+    const { kind, site } = declared(backend) ?? { kind: 'backend' };
+    const position = ([file, line]: NonNullable<Note['site']>) => [relative(root, file), line] as const;
+    const written = (site: Note['site']) => (site === undefined ? '' : `, written at ${position(site).join(':')}`);
+    const { value, notes } = write(backend, { path: [], above: [], collections: [], site: undefined });
+    const refusals =
+        !isRecord(backend) ? ['no backend: it has no default export, or one JSON cannot hold']
+        : kind !== 'backend' ? [`no backend: its default export is ${shown(backend)}${written(site)}`]
+        : notes.filter(({ holds }) => holds !== undefined).map(({ path, site, holds }) =>
+            `a backend JSON cannot hold: the value at \`${path.map((step) => JSON.stringify([step])).join('')}\` holds ${holds}${written(site)}`);
+    if (refusals.length === 0) {
+        writeFileSync(join(folder, 'document.json'), JSON.stringify(value), { flag: 'wx' });
+        writeFileSync(join(folder, 'positions.json'), JSON.stringify(notes.flatMap(({ path, site }) => (site ? [[path, ...position(site)]] : []))), { flag: 'wx' });
+    }
+    return refusals.map((refusal) => `\`${definition}\` declares ${refusal}`);
+};
+
+const drained = async (): Promise<void> => {
+    for await (const _ of setInterval(1)) if (new Set(process.getActiveResourcesInfo()).isDisjointFrom(new Set(['SimpleWriteWrap', 'FSReqCallback']))) return;
 };
 
 // --- [ENTRY_POINTS] --------------------------------------------------------------------
 
-let report = Buffer.alloc(0);
-
-const append = (value: unknown): void => {
-    report = Buffer.concat([report, Buffer.from(`${format(value)}\n`)]);
-};
-
-const flush = (): void => {
-    const pending = process.getActiveResourcesInfo().includes('SimpleWriteWrap');
-    try {
-        report = pending ? report : report.subarray(writeSync(2, report));
-    } catch (error) {
-        report = error instanceof Error && 'errno' in error && error.errno === -constants.errno.EAGAIN ? report : Buffer.alloc(0);
-    }
-    if (pending || report.length > 0) setTimeout(flush);
-    else process.exit();
-};
-
-const { promise: thrown, reject } = Promise.withResolvers<never>();
-process.on('uncaughtException', reject);
-process.on('unhandledRejection', (reason) => {
-    append(reason);
-    process.exitCode = 1;
+const [folder, definition] = process.argv.slice(-2) as [string, string];
+const faults: unknown[] = [];
+const { promise: stopped, resolve: stop } = Promise.withResolvers<ReadonlyArray<unknown>>();
+process.on('uncaughtException', (fault, origin) => {
+    faults.push(fault);
+    if (origin === 'unhandledRejection') process.exitCode = 1;
+    stop([]);
 });
-const reports = await Promise.race([run(...process.argv.slice(-2)), thrown]).catch((error: unknown) => [error]);
-for (const line of reports) append(line);
-if (reports.length > 0) process.exitCode = 1;
-process.off('uncaughtException', reject).on('uncaughtException', append);
-setImmediate(flush);
+process.once('beforeExit', () => { stop([`\`${definition}\` awaits a promise that nothing settles`]); });
+setSourceMapsSupport(true);
+faults.push(...await Promise.race([evaluate(folder, definition).catch((fault: unknown) => [fault]), stopped]));
+if (faults.length > 0) process.exitCode = 1;
+await drained();
+process.stderr.write(faults.map((fault) => `${authored(format(fault))}\n`).join(''));
+await drained();
+process.exit();

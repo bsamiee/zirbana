@@ -22,7 +22,7 @@ use zirbana_provisioning::record::{Record, Request};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::application::task::Attempt;
-use crate::apply::{execute, is_unfinished};
+use crate::apply::execute;
 use crate::changes::change;
 use crate::host::{Host, Run};
 use crate::machines::connections::{Connections, enrolled};
@@ -224,14 +224,11 @@ async fn settle(run: &Run, operator: &Operator<'_>, named: &Environment, claim: 
         _ => Box::pin(suppliers.perform(step, None)).await,
     });
     let (Execution { completed, mut failed, .. }, _) = settling.await;
-    for address in open.iter().filter(|(address, request)| request.action == Action::Remove && completed.contains_key(**address)).map(|(address, _)| *address) {
-        suppliers.forget(address).await?;
-    }
     let mut outcome = |address: &Address| match failed.remove(address) {
         None if completed.contains_key(address) => Ok(()),
         None if is_released(address) => Err("its containers and routes are between two releases. Run `apply` to continue it".to_owned()),
         None => Err("the request is recorded and was never sent. Resume the deployment to submit it".to_owned()),
-        Some(failure) if is_unfinished(&failure) => {
+        Some(failure) if failure.is_unfinished() => {
             let request = open.get(address).map_or_default(|request| request.id.to_string());
             Err(format!("its supplier shows no finished result for request {request}. Run `apply` to continue it"))
         }

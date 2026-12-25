@@ -173,7 +173,6 @@ impl Retirement {
         let (Execution { completed, failed, withheld }, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| removing.perform(step).await).await;
         claim.require_current().await?;
         for address in completed.keys().filter(|address| self.actions.iter().any(|(target, _)| *target == Target::Resource((*address).clone()))) {
-            removing.suppliers.forget(address).await?;
             if let Some(stored) = removing.stored(&state, address) {
                 let forgetting = claim.update(|next| {
                     stored.forget(next);
