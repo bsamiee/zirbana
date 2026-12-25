@@ -17,10 +17,12 @@ bench = false
 [dependencies]
 derive_more = { workspace = true, features = ["debug", "display"] }
 fs-err.workspace = true
+hmac.workspace = true
 nix = { workspace = true, features = ["signal"] }
 russh.workspace = true
 rustix = { workspace = true, features = ["net", "termios"] }
 secrecy.workspace = true
+sha1.workspace = true
 shlex.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

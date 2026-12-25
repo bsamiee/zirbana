@@ -104,7 +104,6 @@ impl<'model> Program<'model> {
         let evidence = model.evidence;
         let hosts = grouped::<_, _, Vec<_>>(slots.iter().map(|slot| (slot.machine, [slot])));
         let hosts = hosts.into_iter().filter_map(|(machine, held)| Some((machine, evidence.machines.get(machine.name())?, held))).collect_vec();
-        let rates = relative_rates(hosts.iter().map(|(machine, limits, _)| (machine.name(), *limits)));
         let mut occupied = BTreeMap::new();
         for (machine, limits, held) in &hosts {
             let used = problem.add_binary_var(0.0);
@@ -121,8 +120,8 @@ impl<'model> Program<'model> {
             let remaining = u128::from(quota.remaining).saturating_sub(quota.required(evidence, []));
             capacity(problem, charged.filter_map(|(machine, &charge)| Some((*occupied.get(machine)?, charge))), remaining);
         }
-        let vacant = hosts.iter().filter(|(machine, ..)| model.neighbors(machine).next().is_none()).map(|(machine, ..)| machine.name());
-        vacant.filter_map(|machine| Some((*occupied.get(machine)?, *rates.get(machine)?))).collect()
+        let vacant = hosts.iter().filter(|(machine, ..)| model.neighbors(machine).next().is_none()).map(|(machine, limits, _)| (machine.name(), *limits));
+        relative_rates(vacant).into_iter().filter_map(|(machine, rate)| Some((*occupied.get(machine)?, rate))).collect()
     }
 
     fn retention(&mut self) -> Vec<(Variable, f64)> {

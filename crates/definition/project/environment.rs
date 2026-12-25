@@ -4,14 +4,14 @@ use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use serde::Serialize;
 
-use crate::app::process::{Process, Restart};
+use crate::app::process::Process;
 use crate::app::source::ImageRepository;
 use crate::app::{App, Setting};
-use crate::container::{Container, Lifetime, Volume};
+use crate::container::{Container, Volume};
 use crate::daemon::{Binary, Daemon, OUTBOX_RELAY};
 use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, led, listed, repeated};
 use crate::hosting::{HostedService, Instance, Place, SelfHostedService};
@@ -22,6 +22,7 @@ use crate::project::{Declaration, Document, cycles};
 use crate::provider::{DnsZone, Store};
 use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
+use crate::resource::queue::Role;
 use crate::resource::{Request, postgres};
 use crate::route::{Edge, Hostname, Ingress, Route, Target, Visibility};
 use crate::schema::{builder, record, words};
@@ -203,24 +204,29 @@ impl Environment {
 
     #[must_use]
     pub fn addressed_routes(&self, apps: &[App]) -> (Vec<(Site, AddressedRoute)>, Vec<Refusal>) {
-        let stated = Site::from(&self.id).rows("routes", self.routes.iter().cloned());
+        let root = Site::from(&self.id);
+        let stated = root
+            .rows("routes", self.routes.iter().cloned())
+            .map(|(at, route)| self.addressed(route).map_err(|invalid| at.key("subdomain").refuse(invalid.to_string())).map(|found| Some((at, found?))));
         let derived = apps.iter().filter(|app| self.runs(&app.id)).filter_map(|app| {
             let (process, _) = app.processes().filter(|(_, process)| app.serving_port(process).is_some()).exactly_one().ok()?;
             let reference = Address::from(&app.id).child(Segment::Process(process.clone()));
-            Some((Site::from(reference.clone()), Route { target: Target::Declared(reference), .. }))
+            let route = self.addressed(Route { target: Target::Declared(reference), .. });
+            Some(route.map_err(|invalid| root.key("label").refuse(invalid.to_string())).map(|found| Some((Site::from(&app.id), found?))))
         });
-        let resolve = |(at, route): (Site, Route)| match self.route_address(&route) {
-            Ok(address) => Ok(address.map(|address| (at, AddressedRoute { address, route }))),
-            Err(invalid) => Err(at.refuse(invalid.to_string())),
-        };
-        let (stated, unnamed): (Vec<_>, Vec<_>) = stated.map(resolve).partition_result();
-        let (derived, unaddressed): (Vec<_>, Vec<_>) = derived.map(resolve).partition_result();
+        let (stated, unnamed): (Vec<_>, Vec<_>) = stated.partition_result();
+        let (derived, unaddressed): (Vec<_>, Vec<_>) = derived.partition_result();
         let stated = stated.into_iter().flatten().collect_vec();
         let hosts = stated.iter().map(|(_, route)| &route.address.fqdn).collect::<BTreeSet<_>>();
         let derived = derived.into_iter().flatten().filter(|(_, route)| !hosts.contains(&route.address.fqdn)).collect_vec();
-        let same = repeated(derived.iter().map(|(at, route)| (&route.address.fqdn, at.clone())), |host| format!("`{host}` is the derived address of more than one app. State a route for each"));
-        (iter::chain(stated, derived).collect(), iter::chain(unnamed, unaddressed).chain(same).collect())
+        let same = repeated(derived.iter().map(|(at, route)| (&route.address.fqdn, at.clone())), |host| {
+            format!("more than one app of `{}` would answer at `{host}`, where an app with no route of its own does. State a route for each", self.id)
+        });
+        let derived = derived.into_iter().map(|(_, route)| (root.key("zone"), route));
+        (iter::chain(stated, derived).collect(), iter::chain(unnamed, unaddressed.into_iter().take(1)).chain(same).collect())
     }
+
+    fn addressed(&self, route: Route) -> Result<Option<AddressedRoute>, InvalidValue> { Ok(self.route_address(&route)?.map(|address| AddressedRoute { address, route })) }
 
     #[must_use]
     pub fn served_zones(&self, apps: &[App]) -> BTreeSet<&DnsZone> {
@@ -322,20 +328,27 @@ pub struct BackupSchedule {
 
 pub(crate) fn check(document: &Document, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
     let environments = || document.environments.iter().map(|environment| (Site::from(&environment.id), environment));
-    let hosts = repeated(environments().flat_map(|(root, environment)| route::hosts(&root, environment)), |(_, host)| format!("`{host}` answers in more than one environment"));
-    hosts.into_iter().chain(environments().flat_map(|(root, environment)| check_environment(document, environment, declared, &root))).collect()
+    route::hosts(&document.environments, &document.apps).into_iter().chain(environments().flat_map(|(root, environment)| check_environment(document, environment, declared, &root))).collect()
 }
 
 fn check_environment(document: &Document, environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>, root: &Site) -> Vec<Refusal> {
     let apps = root.rows("apps", environment.apps.iter().flatten()).filter_map(|(at, app)| Some(at.refuse(environment.app(declared, app).err()?)));
+    let running = || document.apps.iter().filter(|app| environment.runs(&app.id));
+    let (here, elsewhere): (BTreeSet<_>, BTreeSet<_>) = document
+        .apps
+        .iter()
+        .flat_map(|app| app.queues().filter(|&(_, role, _)| role == Role::Receiver).map(move |(.., queue)| (app, queue)))
+        .partition_map(|(app, queue)| if environment.runs(&app.id) { Either::Left(queue) } else { Either::Right(queue) });
+    let unreceived = running().flat_map(|app| {
+        let requests = app.queues().filter(|(.., queue)| elsewhere.contains(queue) && !here.contains(queue));
+        requests.map(|(key, _, queue)| app.request_site(key).refuse(format!("`{}` runs no app that receives `{queue}`", environment.id))).collect_vec()
+    });
     let scraped = |field: &'static str, read: fn(&Scrape) -> String| {
         repeated(root.rows("prometheus", &environment.prometheus).map(|(at, scrape)| (read(scrape), at.key(field))), |value| format!("`{value}` is stated more than once"))
     };
     let ingress = environment.ingress.iter().map(|ingress| (root.keys(&["ingress", "machine"]), &ingress.machine));
     let volumes = root.rows("volumes", &environment.volumes).filter_map(|(at, volume)| Some((at.key("on"), volume.on.as_ref()?)));
     let unlocated = ingress.chain(volumes).filter_map(|(at, machine)| Some(at.refuse(environment.absent(machine)?)));
-    let directory = environment.ingress.as_ref().and_then(|stated| stated.certificates.as_ref()?.directory.as_ref()).filter(|directory| directory.as_ref().scheme() != "https");
-    let directory = directory.map(|directory| root.keys(&["ingress", "certificates", "directory"]).refuse(format!("`{directory}` answers over `http`, where ACME takes `https` alone")));
     let retirements = root.rows("retireMachines", &environment.retire_machines).filter_map(|(at, retired)| match (environment.machine(&retired.machine), &retired.capacity) {
         (Some(live), _) => Some(Refusal { related: Box::new([Site::from(&live.id)]), ..at.key("machine").refuse("a machine to retire is still declared") }),
         (None, Capacity::Ssh(_)) => Some(at.key("capacity").refuse("a machine reached over SSH alone has no provider to retire it")),
@@ -346,11 +359,11 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
     let reserved = reserved.map(|(at, _)| at.key("id").refuse(format!("named environments reserve `{OUTBOX_RELAY}` for PostgreSQL message delivery")));
     check_workloads(root, &environment.containers, &environment.daemons)
         .chain(reserved)
+        .chain(unreceived)
         .chain(apps)
         .chain(listed(&root.key("apps"), environment.apps.iter().flatten()))
         .chain(scraped("service", |scrape| scrape.service.to_string()))
         .chain(scraped("endpoint", |scrape| scrape.endpoint.to_string()))
-        .chain(directory)
         .chain(listed(&root.key("retireMachines"), environment.retire_machines.iter().map(|retired| &retired.machine)))
         .chain(retirements)
         .chain(machines)
@@ -362,8 +375,19 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
         .chain(hosting::check(root, environment, &document.apps, declared))
         .chain(listed(&root.key("overrides"), environment.overrides.iter().map(|row| &row.app)))
         .chain(root.rows("overrides", &environment.overrides).flat_map(|(at, row)| check_override(environment, declared, &at, row)))
+        .chain(check_shared_origins(environment, declared, root))
+        .chain(hosting::check_services(root, &environment.hosted, &environment.self_hosted))
         .chain(route::check(root, environment, declared))
         .collect()
+}
+
+fn check_shared_origins(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>, root: &Site) -> Vec<Refusal> {
+    let stated = root.rows("overrides", &environment.overrides).flat_map(|(at, row)| {
+        let app = environment.app(declared, &row.app).ok().flatten();
+        row.resources.iter().filter_map(move |(key, origin)| Some((app?.address(key)?, [(origin, at.keys(&["resources", key.as_ref()]))])))
+    });
+    let divided = grouped::<_, _, Vec<_>>(stated).into_iter().filter(|(_, rows)| !rows.iter().map(|(origin, _)| origin).all_equal());
+    divided.flat_map(|(address, rows)| repeated(rows.into_iter().map(|(_, at)| ((), at)), |()| format!("`{address}` is one object, and another override names a different one"))).collect()
 }
 
 fn check_override(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>, at: &Site, Override { app, settings, resources }: &Override) -> Vec<Refusal> {
@@ -383,6 +407,10 @@ fn check_override(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App
     });
     let resources = resources.iter().filter_map(|(key, origin)| {
         let reason = match (found.resources.get(key), origin) {
+            (Some(Request::Postgres(_)), Origin::Existing(_)) => {
+                let publishing = found.resources.keys().find(|&held| matches!(found.publishing_database(held), Ok(Some(database)) if database == key))?;
+                format!("`{publishing}` keeps its messages in tables of `{key}`, and `existing` never changes a database. `adopt` takes it over")
+            }
             (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Existing(_) | Origin::Adopt(_)) => return None,
             (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Create) => format!("state the native ID of `{key}` as `existing` or `adopt`"),
             (Some(_), _) => format!("`{key}` is neither a database nor a bucket"),
@@ -394,8 +422,6 @@ fn check_override(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App
 }
 
 pub(crate) fn check_workloads(root: &Site, containers: &[Container], daemons: &[Daemon]) -> impl Iterator<Item = Refusal> {
-    let restarts = root.rows("containers", containers).filter(|(_, held)| held.lifetime == Lifetime::Ephemeral && held.keep.restart.is_some_and(|restart| restart != Restart::Never));
-    let restarts = restarts.map(|(at, container)| at.keys(&["keep", "restart"]).refuse(format!("`{}` is ephemeral and restarts `never`", container.id)));
     let after = grouped::<_, _, BTreeSet<_>>(daemons.iter().map(|daemon| (&daemon.id, &daemon.after)));
     let looped = cycles(after.iter().flat_map(|(&daemon, ids)| ids.iter().map(move |&id| (daemon, id))));
     let supervised = root.rows("daemons", daemons).flat_map(move |(at, Daemon { id, binary, command, after: before, .. })| {
@@ -409,5 +435,5 @@ pub(crate) fn check_workloads(root: &Site, containers: &[Container], daemons: &[
         let ordered = absent.chain(looped.contains(id).then(|| format!("`{id}` starts after itself"))).map(|reason| at.key("after").refuse(reason));
         ordered.chain(renamed.map(|reason| at.key("command").index(0).refuse(reason))).collect_vec()
     });
-    restarts.chain(supervised)
+    root.rows("containers", containers).flat_map(|(at, container)| container.check(&at)).chain(supervised)
 }
