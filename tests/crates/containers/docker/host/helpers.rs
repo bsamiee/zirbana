@@ -1,4 +1,3 @@
-use core::convert::Infallible;
 use core::error::Error;
 use core::time::Duration;
 use std::sync::Arc;
@@ -83,7 +82,7 @@ async fn a_project_is_planned_at_every_moment_of_a_helper_in_its_network_and_ref
     let planning = async {
         loop {
             if let Err(refused) = planned().await? {
-                break Outcome::<Infallible>::Err(refused.into());
+                break Outcome::<!>::Err(refused.into());
             }
         }
     };

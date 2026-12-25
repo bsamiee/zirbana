@@ -5,14 +5,17 @@ use std::sync::Arc;
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
+use serde_json::{Value, json};
 use zirbana::names::Name;
 use zirbana::reference::Address;
 use zirbana::resource::postgres::{SchemaRisk, Structure};
 use zirbana_placement::services::{Instance, ShareKind};
 use zirbana_postgres::schema::changes::HazardKind;
 use zirbana_postgres::schema::{Declaration, Desired, read};
+use zirbana_provisioning::graph::{DataEffect, Interruption};
 
 use crate::DeploymentError;
+use crate::changes::{Live, Standing};
 use crate::report::Schema;
 use crate::state::Snapshot;
 
@@ -55,6 +58,15 @@ impl SchemaInput {
             Self::Applied(digest) => Desired::Applied(digest),
         }
     }
+
+    pub(crate) fn first(&self) -> Value {
+        match self {
+            Self::Captured(captured) => json!({ "schema": { "first": captured.declared().ordered().filter_map(Result::ok).map(|(path, _)| path).collect::<Vec<_>>() } }),
+            Self::Applied(_) => Value::Null,
+        }
+    }
+
+    pub(crate) fn may_lose(&self) -> bool { if let Self::Captured(captured) = self { !captured.allowed_hazards.is_empty() } else { false } }
 
     fn digest(&self) -> String {
         match self {
@@ -107,6 +119,11 @@ impl SchemaInputs {
     pub(crate) fn applied<'placement, P: 'placement>(instances: impl IntoIterator<Item = &'placement Instance<P>>, state: &Snapshot) -> Self {
         let held = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance.name(), &share.owner)));
         Self(zirbana::errors::grouped(held.filter_map(|(instance, owner)| Some((instance.clone(), [(owner.clone(), SchemaInput::Applied(applied(state, owner)?.into()))])))))
+    }
+
+    pub(crate) fn first(&self) -> impl Iterator<Item = (&Address, Live)> {
+        let effects = (Interruption::None, DataEffect::None);
+        self.0.values().flatten().map(move |(owner, input)| (owner, Live { standing: Standing::Absent, effects, shown: input.first() }))
     }
 
     pub(crate) fn digests(&self) -> impl Iterator<Item = Schema> {

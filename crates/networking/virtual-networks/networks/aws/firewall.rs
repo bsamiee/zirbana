@@ -7,8 +7,8 @@ use ipnet::IpNet;
 use itertools::{Either, Itertools};
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
-use zirbana_accounts::ec2::{Kind, filter, owner, owner_tags, selection};
-use zirbana_accounts::{Discovery, Lookup, Observation, Owner, ProviderError};
+use zirbana_accounts::ec2::{Native as _, filter, owner, owner_tags, selection};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, ProviderError, Supplier};
 
 use super::routes::{INTERNET, main_table, route_at, write};
 use super::{PROVIDER, missing};
@@ -45,23 +45,25 @@ impl Native {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Kind for Firewall {
-    const FILTER: &'static str = "vpc-id";
-    const MARKS: bool = false;
-
-    fn list(_: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self> {
-        stream::once(async move { natives(&client, filters).await }).map_ok(|natives| stream::iter(natives).map(|native| native.observe(None))).try_flatten().boxed()
+impl Supplier<Firewall> for Account {
+    fn list(&self) -> Discovery<'_, Firewall> {
+        self.discover(|config| {
+            stream::once(async move { natives(&Client::new(&config), None).await }).map_ok(|natives| stream::iter(natives).map(|native| native.observe(None))).try_flatten().boxed()
+        })
     }
 
-    async fn recover(account: &Account, wanted: &Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        natives(&Client::new(account.config()), Some(vec![filter("vpc-id", wanted.network)])).await?.first().map(|native| native.observe(Some(owner))).transpose()
+    async fn recover(&self, wanted: &Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
+        natives(&Client::new(self.config()), Some(vec![filter("vpc-id", wanted.network)])).await?.first().map(|native| native.observe(Some(owner))).transpose()
     }
 
-    async fn apply(account: &Account, client: &Client, found: &Observation<Self>, wanted: &Perimeter<'_>) -> Result<(), ProviderError> {
+    fn marks(&self) -> bool { false }
+
+    async fn apply(&self, found: &Observation<Firewall>, wanted: &Perimeter<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let client = &self.writer(&found.location);
         let (network, group) = (&found.identity.id, &found.identity.immutable);
         let owner = found.owning_request().ok_or_else(|| PROVIDER.refuse(network, "its rules need an owner"))?;
         if !found.observed.covers(&wanted.subnets) {
-            let natives = natives(&Client::new(account.config()), Some(vec![filter("vpc-id", network)])).await?;
+            let natives = natives(&Client::new(self.config()), Some(vec![filter("vpc-id", network)])).await?;
             cover(client, natives.first().ok_or_else(|| missing(network))?, wanted, owner).await?;
         }
         let opened = wanted.open.iter().filter(|rule| !found.observed.admits(rule)).map(|rule| permission(*rule, Some(owner))).collect_vec();
@@ -69,12 +71,13 @@ impl Kind for Firewall {
             let request = client.authorize_security_group_ingress().group_id(group).set_ip_permissions(Some(opened));
             request.send().await.map_err(write_error("authorize the ingress rules"))?;
         }
-        close(client, group, wanted.close.intersection(&found.observed.ingress)).await
+        close(client, group, wanted.close.intersection(&found.observed.ingress)).await.map(|()| None)
     }
 
-    async fn delete(_: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {
+    async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let client = &self.writer(&found.location);
         if let Some(owner) = found.owning_request() {
-            for gateway in super::internet_gateways(client, Some(vec![selection("internet-gateway-id", Lookup::Owner(owner))])).try_collect::<Vec<_>>().await? {
+            for gateway in InternetGateway::list(client, Some(vec![selection("internet-gateway-id", Lookup::Owner(owner))])).try_collect::<Vec<_>>().await? {
                 for attachment in gateway.attachments() {
                     let detachment = client.detach_internet_gateway().set_internet_gateway_id(gateway.internet_gateway_id.clone()).set_vpc_id(attachment.vpc_id.clone());
                     detachment.send().await.map_err(write_error("detach the internet gateway"))?;
@@ -82,14 +85,14 @@ impl Kind for Firewall {
                 client.delete_internet_gateway().set_internet_gateway_id(gateway.internet_gateway_id).send().await.map_err(write_error("delete the internet gateway"))?;
             }
         }
-        close(client, &found.identity.immutable, &found.observed.ingress).await
+        close(client, &found.identity.immutable, &found.observed.ingress).await.map(|()| None)
     }
 }
 
 async fn natives(client: &Client, filters: Option<Vec<Filter>>) -> Result<Vec<Native>, ProviderError> {
     let named = filters.iter().flatten().cloned().chain([filter("group-name", "default")]).collect();
-    let (groups, tables) = (super::security_groups(client, Some(named)).try_collect::<Vec<_>>(), super::route_tables(client, filters.clone()).try_collect::<Vec<_>>());
-    let (subnets, gateways) = (super::subnets(client, filters).try_collect::<Vec<_>>(), super::internet_gateways(client, None).try_collect::<Vec<_>>());
+    let (groups, tables) = (SecurityGroup::list(client, Some(named)).try_collect::<Vec<_>>(), RouteTable::list(client, filters.clone()).try_collect::<Vec<_>>());
+    let (subnets, gateways) = (Subnet::list(client, filters).try_collect::<Vec<_>>(), InternetGateway::list(client, None).try_collect::<Vec<_>>());
     let (groups, tables, subnets, gateways) = future::join4(groups, tables, subnets, gateways).await;
     let (tables, subnets, gateways) = (tables?, subnets?, gateways?);
     let native = |group: SecurityGroup| {
@@ -137,7 +140,7 @@ async fn cover(client: &Client, held: &Native, wanted: &Perimeter<'_>, owner: Uu
 
 async fn attach_internet_gateway(client: &Client, network: &str, owner: Uuid) -> Result<String, ProviderError> {
     let lookup = Lookup::Owner(owner);
-    let detached = super::internet_gateways(client, Some(vec![selection("internet-gateway-id", lookup)])).try_collect::<Vec<_>>().await?.into_iter().filter(|gateway| gateway.attachments().is_empty());
+    let detached = InternetGateway::list(client, Some(vec![selection("internet-gateway-id", lookup)])).try_collect::<Vec<_>>().await?.into_iter().filter(|gateway| gateway.attachments().is_empty());
     let gateway = match PROVIDER.unique(lookup, detached)? {
         Some(gateway) => Some(gateway),
         None => {

@@ -9,8 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Revision, Subscription};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
+use zirbana_accounts::{Kind, Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
 
 use super::{Address, AddressFamily, Change, Request, selected};
 use crate::disks::Attachment;
@@ -36,6 +35,8 @@ pub(crate) struct PublicIp {
 
 #[async_trait]
 impl Kind<Subscription> for Address {
+    type Native = Resource<Value>;
+
     const ENDPOINT: ResourceType = PUBLIC_ADDRESSES;
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
