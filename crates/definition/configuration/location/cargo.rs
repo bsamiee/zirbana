@@ -23,13 +23,15 @@ pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, bin: Option
     let package = package.ok_or_else(|| refused(&manifest, format_args!("declares a workspace and no package. Its packages are: {}", packages.iter().map(|member| &member.name).format(", "))))?;
 
     let binaries = package.targets.iter().filter(|target| target.is_bin()).collect::<Vec<_>>();
-    let linked = |target: &cargo_metadata::Target| target.is_lib() || target.is_rlib() || target.is_dylib();
-    let library = package.targets.iter().find(|target| linked(target) || target.is_cdylib() || target.is_staticlib());
+    let library = package.targets.iter().find(|target| target.is_lib() || target.is_rlib() || target.is_dylib());
     let target = match (bin.or(package.default_run.as_deref()), library, binaries.as_slice()) {
         (Some(name), ..) => binaries.iter().copied().find(|target| target.name == name).ok_or_else(|| format!("has no binary `{name}`")),
-        (None, Some(library), binaries) if binaries.is_empty() || linked(library) => Ok(library),
-        (None, _, [only]) => Ok(*only),
-        (None, ..) => Err("has no library and no unique binary, so `bin` names one".to_owned()),
+        (None, Some(library), _) => Ok(library),
+        (None, None, [only]) => Ok(*only),
+        (None, None, binaries) => {
+            let foreign = package.targets.iter().find(|target| binaries.is_empty() && (target.is_cdylib() || target.is_staticlib()));
+            foreign.ok_or_else(|| "has no library and no unique binary, so `bin` names one".to_owned())
+        }
     };
     let target = target.map_err(|reason| refused(&manifest, format_args!("{reason}. Its binaries are: {}", binaries.iter().map(|binary| &binary.name).format(", "))))?;
 

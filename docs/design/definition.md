@@ -131,7 +131,7 @@ Read variables directly or import generated readers. A database under `resources
 
 Node projects with `jsconfig.json` alone and static `files(...)` apps emit `zirbana/resources.js`. Generation follows inherited projects and workspaces and leaves app-owned files alone. Where a Node app holds more than one project, `tsconfig.json` decides, then the order of its `references`. Reading a single resource reports the missing or malformed fields of that resource. Loading all resources collects every such fault.
 
-- TypeScript uses `getDb()` and Python uses `get_db()`. Both expose `resources()` to load the full set. `resources.js` gives an editor the same types
+- TypeScript uses `getDb()` and Python uses `get_db()`. Both expose `resources()` to load the full set
 - Rust uses `resources::DB.read()?` or `resources::RESOURCES.read()?`. Use `read_from` to supply another source
 - C# uses `Resources.Db.Read()` or `Resources.Load()`. Pass a lookup to read values from application configuration
 

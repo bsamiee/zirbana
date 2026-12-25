@@ -47,11 +47,11 @@ Python then calls `server("web", ports=[80])`, and TypeScript `server('web', { p
 
 ## [02]-[SCHEMAS]
 
-`Bindings::compile` reads draft 2020-12 with a `title` at its root. It stops at the first keyword it cannot read, and reports all faults of builders and definitions together, then all of annotations. Each refusal names its place in the schema.
+`Bindings::compile` reads draft 2020-12 with a `title` at its root. It stops at the first keyword it cannot read, and reports all other faults together, each with its place in the schema.
 
 - Types come from `type`, `$ref`, `const`, `enum`, `anyOf`, `oneOf`, `items`, `properties`, `patternProperties` and `additionalProperties`
 - Limits such as `pattern`, `minimum` and `uniqueItems` leave a type as it is. Whoever reads the document enforces them
-- Refused are `null`, words that are no text, `allOf`, open maps, and fields beside variants or a map, which `#[serde(flatten)]` makes
-- Refused as well are an undefined `$ref`, a position that names no field, builders that share a name and an annotation whose target has no builder
+- Refused are `null`, open maps, and fields beside variants or a map, as `#[serde(flatten)]` can make them
+- Refused as well are positions that name no field, names that nothing declares, and names builders share
 
-Generated functions call `build` of a runtime module, `#/values` in TypeScript and `_values` in Python. This package leaves it out. Take it from the SDKs, [`values.ts`](../../../sdks/typescript/zirbana/values.ts) and [`_values.py`](../../../sdks/python/zirbana/python/zirbana/_values.py).
+Generated functions call `build` of a runtime module, `#values` in TypeScript and `_values` in Python. This package leaves it out. Take it from the SDKs, [`values.ts`](../../../sdks/typescript/zirbana/values.ts) and [`_values.py`](../../../sdks/python/zirbana/python/zirbana/_values.py).

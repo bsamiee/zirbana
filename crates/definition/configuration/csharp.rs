@@ -1,5 +1,3 @@
-use core::iter;
-
 use genco::lang::csharp;
 use genco::quote;
 use genco::tokens::quoted;
@@ -10,22 +8,16 @@ use zirbana::resource::connection::{Encoding, Interface, Property};
 use crate::location::Library;
 use crate::variables::{LIBRARY, Record, Typed, Variables, WHOLE, formatted, passage};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const READING: &str = include_str!("csharp/Reading.cs");
-const INDENT: &str = "    ";
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn namespace(root: &str) -> String {
-    const RESERVED: &str = "abstract as base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float \
-        for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly ref return \
-        sbyte sealed short sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using virtual void volatile while";
     let segments = root.trim().split('.').map(|segment| {
         let named = segment.trim_start_matches('@').replace(|character: char| character != '_' && !character.is_alphanumeric(), "_");
-        let leading = match named.chars().next() {
-            Some(first) if !first.is_numeric() => RESERVED.split(' ').find(|&word| word == named).map_or("", |_| "@"),
-            _ => "_",
+        let leading = match named.as_bytes() {
+            [] => "_",
+            _ if named.starts_with(char::is_numeric) => "_",
+            word if word.iter().all(u8::is_ascii_lowercase) => "@",
+            _ => "",
         };
         format!("{leading}{named}")
     });
@@ -42,47 +34,39 @@ const fn scalar(encoding: Encoding) -> &'static str {
     }
 }
 
-fn name(interface: Interface) -> String { format!("{interface}Connection") }
-
-fn marked(text: &str) -> String {
-    let tags = iter::chain([""], ["<c>", "</c>"].into_iter().cycle());
-    iter::zip(tags, text.split('`')).flat_map(<[&str; 2]>::from).collect()
-}
-
-fn summary(text: &str) -> csharp::Tokens { quote!($(csharp::block_comment([format!("<summary>{}</summary>", marked(text))]))) }
-
 fn declaration(record: Record) -> csharp::Tokens {
     let Record { interface, is_public } = record;
-    let name = &name(interface);
-    let roles = match (interface, is_public) {
-        (Interface::Queue, false) => " : IJobSender, IJobReceiver",
-        (Interface::QueueSender | Interface::Stream, false) => " : IJobSender",
-        (Interface::QueueReceiver, false) => " : IJobReceiver",
+    let name = &format!("{interface}Connection");
+    let roles = match interface {
+        _ if is_public => "",
+        Interface::Queue => " : IJobSender, IJobReceiver",
+        Interface::QueueSender | Interface::Stream => " : IJobSender",
+        Interface::QueueReceiver => " : IJobReceiver",
         _ => "",
     };
-    let fields = record.fields().map(|field| (AsUpperCamelCase(field.property.to_string()).to_string(), field)).collect_vec();
+    let fields = &record.fields().map(|field| (AsUpperCamelCase(field.property.to_string()).to_string(), field)).collect_vec();
     let is_postgres = interface.properties().contains(&Property::PoolUrl);
     let urls = fields.iter().filter(|_| is_postgres).filter_map(|(property, field)| Some((property, property.strip_suffix("Url")?, field.property == Property::PoolUrl)));
-    let described = fields.iter().filter_map(|(property, field)| Some(format!(r#"<param name="{property}">{}</param>"#, marked(field.doc?))));
     quote! {
-        $(csharp::block_comment(iter::chain([format!("<summary>{}</summary>", marked(interface.description()))], described)))
+        $(format!("/// <summary>{}</summary>", interface.description()))
+        $(for (property, field) in fields => $(field.doc.map(|doc| format!(r#"/// <param name="{property}">{doc}</param>"#)))$['\r'])
         public sealed record $name(
-            $(for (property, field) in &fields join (,$['\r']) => $(scalar(field.encoding)) $property))$roles
+            $(for (property, field) in fields join (,$['\r']) => $(scalar(field.encoding)) $property))$roles
         {
             $(for (property, route, is_pooled) in urls =>
-                $(summary(&format!(r#"<see cref="{property}"/> as a connection string for Npgsql."#)))
                 public Secret $(route)ConnectionString => PostgresKeywords.$(if is_pooled { Pooled } else { Direct })($property, Tls);
                 $['\n']
             )
             public static $name Read(Variables variables, string name) => new(
-                $(for (_, field) in &fields join (,$['\r']) => variables.$(field.encoding.to_string())($$$(quoted(format!("{{name}}_{}", field.property))))));
+                $(for (_, field) in fields join (,$['\r']) => variables.$(field.encoding.to_string())($$$(quoted(format!("{{name}}_{}", field.property))))));
         }
     }
 }
 
-fn file(heading: String, body: csharp::Tokens) -> String {
+fn file(heading: &str, body: csharp::Tokens) -> String {
     let tokens: csharp::Tokens = quote! {
-        $(csharp::comment(["<auto-generated/>".to_owned(), heading]))
+        $("// <auto-generated/>")
+        $(format!("// {heading}"))
         $("#nullable enable")
         $("#pragma warning disable CS1573, CS1591")
         $['\n']
@@ -93,48 +77,49 @@ fn file(heading: String, body: csharp::Tokens) -> String {
 
 #[must_use]
 pub fn library() -> String {
-    let body: csharp::Tokens = quote! {
+    let body = quote! {
         namespace Zirbana;
         $['\n']
         $(for record in Record::shared() join ($['\n']) => $(declaration(record)))
     };
-    file(LIBRARY.to_owned(), body)
+    file(LIBRARY, body)
 }
 
 pub(crate) fn render(variables: &Variables<'_>, root: &str, library: Library) -> String {
-    let (root, app) = (&namespace(root), variables.app.as_ref());
+    let (root, app) = (&namespace(root), &quote!($(quoted(variables.app.as_ref()))));
     let (_, records) = variables.shared_and_own(library);
     let entries = variables.entries.iter().map(|entry| {
         let (typed, read) = match entry.typed {
             Typed::Value(encoding) => (scalar(encoding).to_owned(), format!("static (variables, name) => variables.{encoding}(name)")),
-            Typed::Record(record) => (name(record.interface), format!("{}.Read", name(record.interface))),
+            Typed::Record(Record { interface, .. }) => (format!("{interface}Connection"), format!("{interface}Connection.Read")),
         };
-        let fixture = entry.fixture.as_ref().filter(|_| library == Library::Referenced).map(|request| format!("\"\"\"\n{request:#}\n\"\"\""));
+        let fixture = entry.fixture.as_ref().filter(|_| library == Library::Referenced).map(|request| format!("\"\"\"\n{request}\n\"\"\""));
         (AsUpperCamelCase(entry.key.as_ref()).to_string(), typed, entry.variable.as_ref(), read, fixture)
     });
-    let entries = entries.collect_vec();
+    let entries = &entries.collect_vec();
     let resources: csharp::Tokens = quote! {
-        $(summary(&variables.description()))
-        public sealed record ResourceValues($(for (key, typed, ..) in &entries join (,) => $['\r']$(INDENT)$typed $key));
+        $(format!("/// <summary>{}</summary>", variables.description()))
+        public sealed record ResourceValues(
+            $(for (key, typed, ..) in entries join (,$['\r']) => $typed $key));
         $['\n']
-        $(summary(&format!("Reads the resources and settings of app `{app}`.")))
         public static class Resources
         {
-            $(for (key, typed, variable, read, fixture) in &entries =>
+            $(for (key, typed, variable, read, fixture) in entries =>
                 public static readonly Resource<$typed> $key =
-                    new($(quoted(app)), $(quoted(*variable)), $read$(if let Some(request) = fixture => ,$(for line in request.lines() => $['\r']$(INDENT)$line)));
+                    new($app, $(quoted(*variable)), $read$(if let Some(request) = fixture => ,
+                        $(for line in request.lines() join ($['\r']) => $line)));
                 $['\n']
             )
-            $(summary(WHOLE))
+            $(format!("/// <summary>{WHOLE}</summary>"))
             public static ResourceValues Load(Func<string, string?>? source = null)
             {
-                Resource<ResourceValues> values = new($(quoted(app)), "ZIRBANA", static (variables, _) => new($(for (key, ..) in &entries join (,) => $['\r']$(INDENT)$key.Find(variables))));
+                Resource<ResourceValues> values = new($app, "ZIRBANA", static (variables, _) => new(
+                    $(for (key, ..) in entries join (,$['\r']) => $key.Find(variables))));
                 return source is null ? values.Read() : values.Read(source);
             }
         }
     };
-    let (imports, reading): (Vec<_>, Vec<_>) = READING.lines().filter(|line| !line.starts_with("namespace ")).partition(|line| line.starts_with("using "));
-    let body: csharp::Tokens = match library {
+    let body = match library {
         Library::Referenced => quote! {
             using System;
             using Zirbana;
@@ -145,8 +130,6 @@ pub(crate) fn render(variables: &Variables<'_>, root: &str, library: Library) ->
             $resources
         },
         Library::Embedded => quote! {
-            $(passage(imports))
-            $['\n']
             $(if !records.is_empty() {
                 namespace $root.Connections
                 {
@@ -156,6 +139,7 @@ pub(crate) fn render(variables: &Variables<'_>, root: &str, library: Library) ->
             })
             namespace $root
             {
+                using System;
                 using Connections;
                 $['\n']
                 $resources
@@ -163,11 +147,9 @@ pub(crate) fn render(variables: &Variables<'_>, root: &str, library: Library) ->
             $['\n']
             namespace $root.Connections
             {
-                using System;
-                $['\n']
-                $(passage(reading))
+                $(passage(include_str!("csharp/Reading.cs").lines().filter(|line| !line.starts_with("namespace "))))
             }
         },
     };
-    file(variables.heading(), body)
+    file(&variables.heading(), body)
 }

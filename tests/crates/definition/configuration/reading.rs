@@ -1,6 +1,8 @@
 use core::iter;
 use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -14,6 +16,7 @@ use zirbana::names::{Key, VariableName};
 use zirbana::resource::Request;
 use zirbana::resource::connection::Encoding;
 use zirbana_configuration::{Library, Target};
+use zirbana_resources::{Fault, Reason, Resource, Secret};
 
 use crate::{Failure, ROOT, SHARED_CSHARP, dotnet, extension, passed, write_apps, write_csproj};
 
@@ -133,7 +136,7 @@ fn built(folder: &Path, target: &Target, apps: &[App], variables: &[Variable<'_>
         }
         Target::CSharp { library, .. } => {
             let (shared, reference) = match library {
-                Library::Embedded => ("Studio.server.Connections", ""),
+                Library::Embedded => ("_3d.my_api.@event.server.Connections", ""),
                 Library::Referenced => {
                     fs_err::create_dir(folder.join("library"))?;
                     write_csproj(&folder.join("library/Zirbana.csproj"), "Library", SHARED_CSHARP)?;
@@ -254,4 +257,10 @@ fn an_app_reads_what_the_engine_supplies_names_what_it_does_not_and_prints_no_se
         assert_eq!(differing, [Vec::<&Row>::new(), Vec::new()], "rows read and not wanted, then wanted and not read, in round {round:?}");
         Ok(())
     })
+}
+
+#[test]
+fn a_variable_that_is_no_text_is_a_fault_apart_from_a_missing_one() {
+    let read = Resource::<Secret>::new("shop", "TOKEN").read_from(|_| Some(OsStr::from_bytes(b"\xFF"))).map_err(|unset| unset.faults);
+    assert_eq!(read, Err(vec![Fault { variable: "TOKEN".to_owned(), reason: Reason::NotUnicode }]));
 }

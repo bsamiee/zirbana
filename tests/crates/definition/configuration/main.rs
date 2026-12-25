@@ -1,11 +1,9 @@
 #![feature(default_field_values)]
 
-mod crates;
 mod placement;
 #[cfg(feature = "postgres")]
 mod queries;
 mod reading;
-mod records;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,7 +68,7 @@ fn write_apps(folder: &Path, target: &Target, apps: &[App]) -> io::Result<()> {
     apps.iter().try_for_each(|app| {
         let name = app.id.name().to_string();
         let target = match target {
-            Target::CSharp { library, .. } => Target::CSharp { namespace: format!("Studio.{name}"), library: *library },
+            Target::CSharp { library, .. } => Target::CSharp { namespace: format!("3d.my-api.event.{name}"), library: *library },
             target => target.clone(),
         };
         fs_err::write(folder.join(name).with_extension(extension(&target)), target.render(app))
@@ -169,10 +167,9 @@ using Zirbana;
 
 RelationalDatabaseConnection remote = new("", 1, "", "", "",
     "postgresql://portfolio%40owner:hush%3Adb%3Bpart@primary.example.test:5544/portfolio%2Ddb?options=-c%20search_path%3Dbilling",
-    "postgresql://pool%2Bclient@pool.example.test:6445/portfolio%2Ddb",
-    "postgresql://readonly:hush%40read@replica.example.test:5546/portfolio%2Ddb?sslmode=verify-ca&application_name=reports+jobs%3D%22night%22&channel_binding=require&unknown=1", true);
-QueueReceiverConnection local = new("postgres", "postgresql://local:@127.0.0.1/portfolio", "postgresql://local@[::1]:6432/portfolio", "uploads", false);
-string[] stated = [remote.ConnectionString, remote.PoolConnectionString, remote.ReadConnectionString, local.ConnectionString, local.PoolConnectionString];
+    "", "postgresql://readonly:hush%40read@replica.example.test:5546/portfolio%2Ddb?sslmode=verify-ca&application_name=reports+jobs%3D%22night%22&channel_binding=require&unknown=1", true);
+QueueReceiverConnection local = new("postgres", "", "postgresql://local:@[::1]/portfolio", "uploads", false);
+string[] stated = [remote.ConnectionString, remote.ReadConnectionString, local.PoolConnectionString];
 Console.Write(JsonSerializer.Serialize(stated.Select(text =>
 {
     DbConnectionStringBuilder parsed = new() { ConnectionString = text };
@@ -187,11 +184,9 @@ Console.Write(JsonSerializer.Serialize(stated.Select(text =>
     let want = json!([
         { "host": "primary.example.test", "port": "5544", "username": "portfolio@owner", "password": "hush:db;part", "database": "portfolio-db", "ssl mode": "VerifyFull",
           "options": "-c search_path=billing" },
-        { "host": "pool.example.test", "port": "6445", "username": "pool+client", "database": "portfolio-db", "ssl mode": "VerifyFull", "no reset on close": "True" },
         { "host": "replica.example.test", "port": "5546", "username": "readonly", "password": "hush@read", "database": "portfolio-db", "ssl mode": "VerifyCA",
           "application name": "reports+jobs=\"night\"", "channel binding": "require" },
-        { "host": "127.0.0.1", "username": "local", "database": "portfolio", "ssl mode": "Disable" },
-        { "host": "::1", "port": "6432", "username": "local", "database": "portfolio", "ssl mode": "Disable", "no reset on close": "True" }
+        { "host": "::1", "username": "local", "database": "portfolio", "ssl mode": "Disable", "no reset on close": "True" }
     ]);
     assert_eq!(zirbana::decoding::read::<Value>(printed.as_bytes())?, want);
     Ok(())

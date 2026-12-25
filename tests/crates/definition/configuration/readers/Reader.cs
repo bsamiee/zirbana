@@ -4,7 +4,7 @@ using System.Text.Json;
 
 foreach (string app in args)
 {
-    Type resources = Assembly.GetExecutingAssembly().GetType($"Studio.{app}.Resources", throwOnError: true)!;
+    Type resources = Assembly.GetExecutingAssembly().GetType($"_3d.my_api.event.{app}.Resources", throwOnError: true)!;
     Func<string, string?>? source = app == "server" ? null : name => Environment.GetEnvironmentVariable($"{app}/{name}");
     Report(app, "whole", "", () => resources.GetMethod("Load")!.Invoke(null, [source])!);
     foreach (FieldInfo entry in resources.GetFields())
@@ -42,7 +42,7 @@ static void Report(string app, string form, string entry, Func<object> read)
 
 static void Print(params string[] cells) => Console.Write(string.Join('\x1F', cells) + '\x1E');
 
-namespace Studio.server
+namespace _3d.my_api.@event.server
 {
     enum Environment;
 
