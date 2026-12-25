@@ -312,8 +312,9 @@ impl<'run> LocalEnvironment<'run> {
             let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
             Ok(resolved.clone()?)
         };
-        let operations =
-            services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
+        let operations = services
+            .changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, kept: BTreeMap::new(), lifetime }, &record, unusable, observed, image)
+            .await?;
         let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
         Ok((record, replaced, Operations { plan, ..operations }))
     }

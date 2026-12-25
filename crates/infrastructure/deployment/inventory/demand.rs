@@ -1,4 +1,3 @@
-use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,7 +8,6 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use tokio::time::Instant;
 use zirbana::app::process::Cpus;
-use zirbana::container::Lifetime;
 use zirbana::errors::grouped;
 use zirbana::machine::Reach;
 use zirbana::names::Name;
@@ -19,8 +17,7 @@ use zirbana::route::Visibility;
 use zirbana_accounts::Observation;
 use zirbana_compute::offers::{self, Availability, LocationKind, Storage};
 use zirbana_compute::quotas::{Charge, charges};
-use zirbana_docker::Project;
-use zirbana_docker::containers::{is_running, labels, name_of};
+use zirbana_docker::containers::{is_running, labels};
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_placement::PlanError;
 use zirbana_placement::placement::{Intent, Placement};
@@ -226,7 +223,7 @@ impl Inventory {
         self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().chain(uncertified).map(|(subject, error)| error.at(subject)));
         self.failures.extend(state.into_iter().flat_map(|state| works::unusable(&placement, state, &operator.topology(named))));
         self.notes.extend(unrouted_buckets(&placement));
-        self.notes.extend(returning(&operator.project, &placement, reached));
+        self.notes.extend(state.into_iter().flat_map(|state| left(&placement, state)));
         self.enter(planner, &placement, state, reached);
         (!planner.is_whole()).then(|| self.narrow(|subject| works::concerns(&placement.selection, true, named, subject)));
         Some(placement)
@@ -276,17 +273,9 @@ impl Inventory {
     }
 }
 
-fn returning(project: &Project, placement: &Placement, reached: &BTreeMap<Name, Reached>) -> Vec<String> {
-    let lasting = placement.resources.containers.iter().filter(|container| matches!(container.lifetime, Lifetime::Stable));
-    let found = lasting.filter_map(|container| {
-        let (_, _, observed) = reached.get(container.on.name())?.engine.as_ref()?;
-        let former = container.options.aliases.iter().filter_map(|former| if let [Segment::Container(former)] = former.segments() { Some(former) } else { None });
-        let names = iter::once(container.id.name()).chain(former).map(|name| project.container_name(name)).collect::<BTreeSet<_>>();
-        let is_new = observed.containers.iter().filter_map(name_of).all(|name| !names.contains(name));
-        let left = is_new.then(|| observed.returning(project, &container.id.to_string()))?.into_iter();
-        Some(left.map(move |(path, volume)| format!("{} finds volume {} at {}, with what a container of that name left on {}", container.id, volume.name, path.display(), container.on)))
-    });
-    found.flatten().collect()
+fn left(placement: &Placement, state: &Snapshot) -> impl Iterator<Item = String> {
+    let undeclared = state.kept.iter().filter(|(owner, _)| placement.resources.containers.iter().all(|container| Address::from(&container.id) != **owner));
+    undeclared.map(|(owner, held)| format!("{owner} is not declared, and keeps {held}"))
 }
 
 fn unrouted_buckets(placement: &Placement) -> impl Iterator<Item = String> {

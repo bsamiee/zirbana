@@ -100,6 +100,7 @@ pub struct Snapshot {
     pub volumes: BTreeMap<Name, Name>,
     #[serde(skip_serializing_if = "record::Record::is_empty")]
     pub services: record::Record,
+    pub(crate) kept: BTreeMap<Address, record::Volumes>,
     pub declared: Option<Box<Environment>>,
     pub checkout: Option<Checkout>,
     pending: BTreeMap<Address, DeploymentIdentity>,
@@ -448,7 +449,8 @@ impl Snapshot {
         let hosts = differing(&base.hosts, &self.hosts, PartialEq::eq).map(|name| Address::from(Segment::Machine(name.clone())));
         let releases = differing(&base.pending, &self.pending, PartialEq::eq).chain(differing(&base.releases, &self.releases, PartialEq::eq));
         let [held, next] = [base, self].map(|held| (&held.declared, &held.checkout, held.release_key.as_ref().map(ExposeSecret::expose_secret)));
-        let records = differing(&base.records, &self.records, PartialEq::eq).chain(differing(&base.last_runs, &self.last_runs, PartialEq::eq)).chain(releases).cloned();
+        let records = differing(&base.records, &self.records, PartialEq::eq).chain(differing(&base.last_runs, &self.last_runs, PartialEq::eq)).chain(differing(&base.kept, &self.kept, PartialEq::eq));
+        let records = records.chain(releases).cloned();
         records.chain(hosts).chain(services).chain((held != next).then(environment)).collect()
     }
 
@@ -458,7 +460,8 @@ impl Snapshot {
         let volumes = entries(&self.volumes, &is_included, |name, _| self.services.address(name), |volumes| Self { volumes, ..Self::default() });
         let services = entries(&self.services.instances, &is_included, |name, held| held.address(name), |instances| Self { services: record::Record { instances }, ..Self::default() });
         let last_runs = entries(&self.last_runs, &is_included, |task, _| task.clone(), |last_runs| Self { last_runs, ..Self::default() });
-        records.chain(hosts).chain(volumes).chain(services).chain(last_runs).fold(BTreeMap::new(), placed)
+        let kept = entries(&self.kept, &is_included, |container, _| container.clone(), |kept| Self { kept, ..Self::default() });
+        records.chain(hosts).chain(volumes).chain(services).chain(last_runs).chain(kept).fold(BTreeMap::new(), placed)
     }
 
     fn split(&self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
@@ -469,10 +472,11 @@ impl Snapshot {
         pending.chain(releases).chain(own.filter(|(address, _)| is_included(address))).fold(self.objects(&is_included), placed)
     }
 
-    fn join(&mut self, Self { records, hosts, volumes, services, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ }: Self) {
+    fn join(&mut self, Self { records, hosts, volumes, services, kept, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ }: Self) {
         self.records.extend(records);
         self.hosts.extend(hosts);
         self.volumes.extend(volumes);
+        self.kept.extend(kept);
         self.services.instances.extend(services.instances);
         self.declared = declared.or_else(|| self.declared.take());
         self.checkout = checkout.or_else(|| self.checkout.take());
