@@ -32,7 +32,7 @@ const POINTER: &str = r"echo '*.bin filter=lfs' > .gitattributes
 printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 123\n' 0 > apps/web/model.bin; git add .gitattributes";
 
 const POINTER_IN_THE_INDEX: &str = "git add -A; git commit -qm large; cp apps/web/model.bin .git/pointer
-git config filter.lfs.clean 'cat > /dev/null; cat .git/pointer'; echo content > apps/web/model.bin; git add -A";
+git config filter.lfs.clean 'cat > /dev/null; cat .git/pointer'; echo content > apps/web/model.bin; touch -d '1 hour ago' apps/web/model.bin; git add -A";
 
 const SUBMODULE: &str = "for name in leaf origin; do git init -qb main ../$name; echo first > ../$name/file.txt; git -C ../$name add -A; git -C ../$name commit -qm first; done
 git -C ../origin submodule --quiet add ../leaf leaf; git -C ../origin commit -qm leaf
