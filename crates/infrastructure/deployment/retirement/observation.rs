@@ -48,7 +48,6 @@ struct Identified<'run> {
     owner: Option<Address>,
     stage: Stage,
     instance: Option<&'run Name>,
-    is_declared: bool,
     is_replacement: bool,
 }
 
@@ -96,14 +95,15 @@ impl<'run> Observing<'run> {
 
     fn identified(&self, held: &ContainerInspectResponse, name: &str) -> Result<Identified<'run>, Reason> {
         let (labels, is_partial) = (labels(held), !self.is_whole);
-        let workload = Identified { owner: None, stage: Stage::Workload, instance: None, is_declared: false, is_replacement: false };
+        let workload = Identified { owner: None, stage: Stage::Workload, instance: None, is_replacement: false };
         match (labelled(labels, WorkloadLabel::Application), labelled(labels, Label::Name)) {
             _ if labelled(labels, Label::Session).is_some() => Err(Reason::Session),
             _ if labelled(labels, WorkloadLabel::Ingress).is_some() => self.is_whole.then_some(workload).ok_or(Reason::IngressOwner),
             (Some(process), Some(original)) => {
                 let process = ProcessReference::from_hostname(process).map_err(|_| Reason::Transition)?;
                 let is_declared = is_partial && self.inputs.placed.iter().flat_map(|placed| &placed.processes).any(|run| run.process == process);
-                Ok(Identified { owner: Some((&process).into()), is_declared, is_replacement: is_partial && original != name, ..workload })
+                let is_replacement = is_partial && original != name;
+                (is_replacement || !is_declared).then_some(Identified { owner: Some((&process).into()), is_replacement, ..workload }).ok_or(Reason::Declared)
             }
             (None, Some(original)) => {
                 let slot = original.parse::<Id<{ Kind::Container }>>().map_err(|_| Reason::Transition)?;
@@ -122,7 +122,8 @@ impl<'run> Observing<'run> {
                     |instance| self.instances.contains(instance),
                 );
                 let owner = instance.map_or_else(|| Address::from(&slot), |instance| self.state.services.address(instance));
-                Ok(Identified { owner: Some(owner), stage, instance, is_declared: is_partial && is_desired, is_replacement: is_partial && canonical != name })
+                let is_replacement = is_partial && canonical != name;
+                (!is_partial || is_replacement || !is_desired).then_some(Identified { owner: Some(owner), stage, instance, is_replacement }).ok_or(Reason::Declared)
             }
             (_, None) => Err(Reason::Transition),
         }
@@ -132,7 +133,6 @@ impl<'run> Observing<'run> {
         let is_partial = !self.is_whole;
         let has_status = held.state.as_ref().and_then(|state| state.status).is_some();
         match &identified {
-            Identified { is_declared: true, is_replacement: false, .. } => Err(Reason::Declared),
             Identified { owner: Some(owner), .. } if self.state.protection(owner).is_some() => Err(Reason::Protected),
             _ if is_partial && self.needed.contains(id) => Err(Reason::Recovery),
             _ if self.is_routed(held, id) => Err(Reason::Ingress),
