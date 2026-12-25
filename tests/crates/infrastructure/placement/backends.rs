@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nev};
 use proptest::array::uniform3;
+use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::option;
-use proptest::prelude::{Strategy, any};
-use proptest::sample::subsequence;
+use proptest::prelude::{Just, Strategy, any};
+use proptest::sample::{select, subsequence};
 use zirbana::app::App;
 use zirbana::app::process::{Process, Supervision, Trigger};
 use zirbana::app::source::{Base, Package, Source};
@@ -29,6 +30,9 @@ use zirbana::resource::queue::{Queue, Receive};
 use zirbana::resource::stream::Stream;
 use zirbana::resource::{KeySpace, Request};
 use zirbana::route::{Ingress, Route, Target};
+use zirbana_placement::scheduling::{Evidence, FailureDomain, Limits, Price};
+
+use crate::solutions::observed;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -94,6 +98,32 @@ pub fn backends() -> impl Strategy<Value = Backend> {
         surroundings.prop_map(move |(machines, receiver, servers, parts)| {
             #[expect(clippy::expect_used, reason = "Each draw names what the same draw declares")]
             backend(&members, &Surroundings { machines, receiver, servers, parts }).expect("a drawn backend compiles")
+        })
+    })
+}
+
+pub fn partly_read() -> impl Strategy<Value = (Backend, Evidence)> {
+    backends().prop_flat_map(|backend| {
+        let price = (0_i64..=5).prop_map(|rate| Price { currency: "EUR".to_owned(), per_second: rate.into() });
+        let domain = select(vec!["fra1", "nyc3"]).prop_map(|location| FailureDomain { provider: "aws".to_owned(), location: location.to_owned() });
+        let observed_facts = (vec(weighted(0.7), 5), option::of(price), option::of(domain));
+        let machines = vec(observed_facts, backend.environment.machines.len());
+        (Just(backend), machines).prop_map(|(backend, machines)| {
+            let mut evidence = observed(&backend.environment);
+            for ((name, limits), (read, cost, failure_domain)) in evidence.machines.iter_mut().zip(machines) {
+                let is_read = |fact: usize| read.get(fact) == Some(&true);
+                *limits = Limits {
+                    cpus: limits.cpus.filter(|_| is_read(0)),
+                    memory_bytes: limits.memory_bytes.filter(|_| is_read(1)),
+                    gpus: limits.gpus.filter(|_| is_read(2)),
+                    disk_bytes: limits.disk_bytes.filter(|_| is_read(3)),
+                    failure_domain,
+                    cost,
+                    ..limits.clone()
+                };
+                evidence.addresses.retain(|machine, _| machine != name || is_read(4));
+            }
+            (backend, evidence)
         })
     })
 }
