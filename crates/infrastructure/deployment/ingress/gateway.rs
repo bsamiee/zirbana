@@ -76,7 +76,7 @@ impl ProxyContainer<'_> {
 impl Host for ProxyContainer<'_> {
     type Error = DeploymentError;
 
-    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DeploymentError> { Ok(self.docker.read_file(&self.container, path, Limits { .. }).await?) }
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DeploymentError> { Ok(self.docker.read_file(&NAMESPACE, &self.container, path, Limits { .. }).await?) }
 
     async fn write(&self, path: &str, contents: Option<&[u8]>) -> Result<(), DeploymentError> {
         match contents {
@@ -242,7 +242,7 @@ pub(crate) async fn account(docker: &Docker, project: &Project) -> Result<Option
 }
 
 async fn read_account(docker: &Docker, proxy: &str) -> Result<Option<Vec<u8>>, DeploymentError> {
-    Ok(docker.read_file(proxy, &account_file(), Limits { .. }).await?.filter(|account| !account.trim_ascii().is_empty()))
+    Ok(docker.read_file(&NAMESPACE, proxy, &account_file(), Limits { .. }).await?.filter(|account| !account.trim_ascii().is_empty()))
 }
 
 pub(crate) async fn close(docker: &Docker, project: &Project, bound: NonZero<usize>) -> Result<(), DeploymentError> {

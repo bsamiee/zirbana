@@ -69,7 +69,7 @@ async fn equal_inputs_name_one_build_in_every_checkout_and_parent_folder() -> Re
 
 #[tokio::test]
 async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<(), Box<dyn Error>> {
-    let changes: [(&str, Change); 9] = [
+    let changes: [(&str, Change); 10] = [
         ("nothing", image),
         ("generated file", |application| Image { generated: one("zirbana/resources.js", "1"), ..image(application) }),
         ("label", |application| Image { labels: one("team", "maps"), ..image(application) }),
@@ -79,6 +79,7 @@ async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<
         ("value of an argument", |application| image(Application { arguments: one("URL", "two"), ..application })),
         ("secret", |application| image(Application { secrets: "TOKEN".parse().into_iter().collect(), ..application })),
         ("cache", |application| image(Application { cache: vec!["dist".into()], ..application })),
+        ("project of a cache", |application| image(Application { project: "other".to_owned(), cache: vec!["dist".into()], ..application })),
     ];
     let home = TempDir::new()?;
     source(home.path(), "").await?;

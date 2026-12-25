@@ -119,6 +119,8 @@ Daemons have no second copy during a change. A new unit, variable or uploaded pr
 
 When files of others override a unit, as `systemctl edit` writes them, the plan names those files and `apply` leaves that daemon alone. After you update a program that the host itself supplies, run [`daemon restart`](../../cli/README.md), as no plan notices the update.
 
+Named environments reserve the names `outbox-relay` and `backup` for the outbox relay and the backup timer of a machine. `daemon status` takes them too.
+
 When nothing declares a daemon any more, `apply` removes it with its uploaded program. Files it wrote stay.
 
 ## [06]-[RESTARTS_AND_REBOOTS]

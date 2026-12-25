@@ -60,9 +60,9 @@ Container output is not in the history. [`logs`](../../cli/README.md) reads it f
 
 ### [02.1]-[RELEASES]
 
-`telemetry releases production` writes each release as a trace, with a log record for each change and a span for each finished one. Trace ID and `deployment.id` are the release ID, which joins them to the signals of the apps. `apply` does not write them.
+`telemetry releases production` writes each release as a trace, with a log record when a change began or ended and a span for each finished one. Trace ID and `deployment.id` are the release ID, which joins them to the signals of the apps. `apply` does not write them.
 
-For most addresses, state holds the last request alone. Run the command after each deployment, as a release it has not seen shows only the changes that no later one replaced. What the history holds of a finished release stays.
+For most addresses, state holds the last request alone. Run the command after each deployment, as a release it has not seen shows only the changes that no later one replaced. Later runs add to a release and take nothing away.
 
 ## [03]-[COLLECTOR]
 
@@ -101,6 +101,8 @@ Processes and tasks receive endpoint and protocol in the standard `OTEL_EXPORTER
 `metrics` gives the samples of an app container the first six and adds `container.id`, so both join in your collector. Releases that leave a container unchanged also leave its `service.version`.
 
 - `zirbana up` states `local` as environment, and neither machine nor release. Tasks state no machine and no release anywhere
+- Without a declared collector, processes receive no `OTEL_EXPORTER_OTLP_*` variable
+- Start the exporter of an SDK only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
 - App settings arrive as `ZIRBANA_<KEY>`, so they cannot replace an `OTEL_*` variable or add one
 - For a collector with a login, declare a `secret()` setting and pass it to the exporter in app code
 
@@ -123,7 +125,7 @@ Definitions hold no alerts. You need a probe that keeps running and an evaluatio
 ```sh
 zirbana telemetry probe https://shop.example.com --watch \
     --namespace shop --environment production --name storefront --location office
-zirbana telemetry slo --namespace shop --environment production --name storefront --location office \
+zirbana telemetry slo pages --namespace shop --environment production --name storefront --location office \
     --target 0.999 --window 30d --alert page=0.02:5m:1h --webhook https://alerts.example.com/zirbana
 ```
 
@@ -136,7 +138,9 @@ Probes check from the computer they run on, so a private route needs one inside 
 Webhooks receive a JSON `POST` when an alert starts to fire and when it ends, with `delivery`, `alert`, `firing`, `since`, `through` and `evidence`. Chat and paging services expect a body of their own and need a receiver in between.
 
 - Alerts start and end only while `slo` runs. If you stop its schedule during an incident, the receiver never learns of the end
-- State all rules of a probe in one `slo` command, as each run ends the alerts of rules it does not state
+- State all rules of an objective in one `slo` command, as each run ends the alerts of rules it does not state
+- Give each receiver of a probe an objective of its own, such as `pages` and `tickets`. Their alerts stay apart
+- Before you rename or drop an objective, run its `slo` once with `--webhook` and without `--alert`, as its alerts otherwise never end
 - Without `--webhook`, `slo` prints the state of each rule and records nothing
 - Receivers that were away get their notifications from the next `slo`. Answers 400, 413 and 422 refuse a notification for good
 - `slo` exits with status 0 for a missed objective and a firing alert, and fails when it cannot deliver a notification

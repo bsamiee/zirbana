@@ -52,9 +52,8 @@ async fn act(role: &str) -> Result<(), Box<dyn Error>> {
     let listener = endpoint.claim()?.bind()?;
     report_ready(io::stderr(), Ok(()))?;
     let clean = async |key: &LeaseKey| UnixDatagram::unbound()?.send_to(key.as_ref().as_bytes(), EVENTS).await.map(drop);
-    let (outcome, locks) = listener.serve(POLICY, clean, pending()).await;
+    let (outcome, _claim) = listener.serve(POLICY, clean, pending()).await;
     outcome.stop?;
-    drop(locks?);
     Ok(())
 }
 
@@ -133,15 +132,13 @@ async fn a_server_stays_until_its_last_key_is_cleaned_and_the_next_waits_until_i
         sleep(DEADLINE).await;
         Ok::<_, Box<dyn Error>>(client.ping().await?)
     };
-    let ((outcome, locks), called) = timeout(DEADLINE * 5, async { tokio::join!(serving, calling) }).await?;
+    let ((outcome, claim), called) = timeout(DEADLINE * 5, async { tokio::join!(serving, calling) }).await?;
     called?;
     assert_eq!((outcome.stop?, cleaned.get()), (Stop::Idle, true));
 
-    let [socket, stopping] = locks?;
-    drop(socket);
     let start = async |_: OwnedFd| Err(io::Error::from(ErrorKind::QuotaExceeded));
     assert_matches!(endpoint.hold_or_start(&key, DEADLINE, start).await, Err(LeaseError::Timeout { limit, .. }) if limit == DEADLINE);
-    let ending = sleep(DEADLINE / 2).map(|()| drop(stopping));
+    let ending = sleep(DEADLINE / 2).map(|()| drop(claim));
     let (started, ()) = tokio::join!(endpoint.hold_or_start(&key, DEADLINE, start), ending);
     assert_matches!(started, Err(LeaseError::Start(source)) if source.kind() == ErrorKind::QuotaExceeded);
     Ok(())

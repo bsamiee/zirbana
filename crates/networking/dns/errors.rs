@@ -1,7 +1,6 @@
 use core::time::Duration;
 use core::{error, fmt};
 
-use itertools::Itertools;
 use reqwest::StatusCode;
 use zirbana_accounts::{Operation, ProviderError};
 
@@ -22,10 +21,7 @@ pub enum DnsError {
     Stale(String),
     #[error("the name servers of {zone} do not answer as published yet{}", fmt::from_fn(|lines| unproven.iter().try_for_each(|seen| write!(lines, "\n{seen}"))))]
     Unconfirmed { zone: String, after: Option<Duration>, unproven: Vec<Propagation> },
-    #[error("{}, and another change failed: {source}", fmt::from_fn(|line| match standing.as_slice() {
-        [] => line.write_str("the provider made a part of the plan"),
-        keys => write!(line, "the provider made {} as planned", keys.iter().format(", ")),
-    }))]
+    #[error("the provider made a part of the plan, and another change failed: {source}{}", fmt::from_fn(|lines| standing.iter().try_for_each(|key| write!(lines, "\n{key} is as planned"))))]
     Partial { standing: Vec<RecordKey>, operations: Vec<Operation>, source: Box<Self> },
 }
 

@@ -214,13 +214,29 @@ snapshots:
 			},
 		},
 
+		"sdks/typescript/cli-darwin-arm64": {
+			"name": "@zirbana/cli-darwin-arm64",
+		},
+
+		"sdks/typescript/cli-linux-arm64": {
+			"name": "@zirbana/cli-linux-arm64",
+		},
+
+		"sdks/typescript/cli-linux-x64": {
+			"name": "@zirbana/cli-linux-x64",
+		},
+
 		"sdks/typescript/zirbana": {
 			"name": "zirbana",
 			"devDependencies": {
 				"@opentelemetry/api": "catalog:",
 				"@types/node": "catalog:",
-				"postgres": "catalog:",
 				"typescript": "catalog:",
+			},
+			"optionalDependencies": {
+				"@zirbana/cli-darwin-arm64": "workspace:*",
+				"@zirbana/cli-linux-arm64": "workspace:*",
+				"@zirbana/cli-linux-x64": "workspace:*",
 			},
 		},
 	},

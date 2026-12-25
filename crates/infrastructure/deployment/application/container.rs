@@ -105,7 +105,7 @@ impl Workload<'_> {
             Provenance { labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Release), revision)]), variables: released }
         });
         let served = site.iter().flat_map(|_| iter::once("SERVER_ROOT=/public".to_owned()).chain(port.map(|port| format!("SERVER_PORT={port}"))));
-        let stated_env = variables.iter().map(|(key, value)| format!("{key}={value}")).chain(port.map(|target| format!("PORT={target}"))).chain(served);
+        let stated_env = variables.iter().map(|(key, value)| format!("{key}={value}")).chain(port.map(listening).map(|(variable, value)| format!("{variable}={value}"))).chain(served);
         let restart_policy = stated.run.is_task().then(|| RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() });
         let base = ContainerCreateBody {
             entrypoint,
@@ -129,6 +129,8 @@ impl Workload<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn listening(port: NonZero<u16>) -> (&'static str, String) { ("PORT", port.to_string()) }
 
 pub(crate) fn process_name(project: &Project, app: &Name, process: &Name, replica: Option<NonZero<usize>>) -> String {
     match replica {

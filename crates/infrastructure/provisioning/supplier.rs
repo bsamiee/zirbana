@@ -18,13 +18,20 @@ use crate::record::Record;
 pub struct Receipt {
     pub call: usize,
     pub sent: Timestamp,
+    pub account: Option<String>,
     pub submission: Option<Submission>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Calls {
     made: usize,
-    has_acquired: bool,
+    taken: Option<Taken>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Taken {
+    Adopted,
+    Created,
 }
 
 pub trait Native = PartialEq + Resource + Serialize where for<'input> <Self as Resource>::Request<'input>: Clone;
@@ -32,6 +39,7 @@ pub trait Native = PartialEq + Resource + Serialize where for<'input> <Self as R
 enum Wanted<'input, T: Resource> {
     Created(T::Request<'input>),
     Adopted(&'input Identity),
+    Released(&'input Recorded),
     Changed { held: &'input Recorded, change: T::Change<'input>, forced: Option<T::Change<'input>> },
     Removed(&'input Recorded),
 }
@@ -57,28 +65,39 @@ impl<T: Native> Wanted<'_, T> {
                 let is_owned = found.as_ref().is_some_and(|found| found.is(supplier.provider(), identity) && supplier.owns(found, Some(request)));
                 (found, if is_owned { Standing::Settled } else { Standing::Differs })
             }
+            Self::Released(held) => {
+                let found = supplier.read(Lookup::Id(&held.identity.id)).await?;
+                let is_marked = found.as_ref().is_some_and(|found| supplier.is_marked(found, held));
+                (found, if is_marked { Standing::Differs } else { Standing::Settled })
+            }
             Self::Changed { held, change, .. } => {
                 let found = supplier.require(held).await?;
                 let standing = T::compare(&found, change, supplier.provider());
                 (Some(found), standing)
             }
-            Self::Removed(held) => match supplier.require(held).await {
-                Err(error) if error.refusal() == Some(Refusal::Absent) => (None, Standing::Settled),
-                found => {
-                    let found = found?;
-                    let standing = T::removal(&found);
-                    (Some(found), standing)
-                }
-            },
+            Self::Removed(held) => {
+                let found = supplier.recorded(held).await?;
+                let standing = found.as_ref().map_or(Standing::Settled, T::removal);
+                (found, standing)
+            }
         })
     }
 
     async fn submit(&self, supplier: &dyn Supplier<T>, request: Uuid) -> Result<Submission, ProviderError> {
         match self {
             Self::Created(input) => supplier.create(input.clone(), request).await,
-            Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request) }).await,
+            Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request), account: None }).await,
+            Self::Released(held) => supplier.release(held).await,
             Self::Changed { held, change, .. } => supplier.change(held, change, request).await,
             Self::Removed(held) => supplier.remove(held, request).await,
+        }
+    }
+
+    fn taken(&self, supplier: &dyn Supplier<T>) -> Option<Taken> {
+        match self {
+            Self::Created(_) => Some(Taken::Created),
+            Self::Adopted(_) => supplier.marks().then_some(Taken::Adopted),
+            Self::Released(_) | Self::Changed { .. } | Self::Removed(_) => None,
         }
     }
 
@@ -124,7 +143,7 @@ impl<T: Native> Order<T> {
             }
             recorded => {
                 let stage = if recorded.is_some_and(|receipt| receipt.call > call) { Stage::Passed } else { Stage::Unsent };
-                (stage, Receipt { call, sent: wall, submission: None })
+                (stage, Receipt { call, sent: wall, account: None, submission: None })
             }
         };
         let heard = now.checked_sub(Duration::try_from(wall.duration_since(receipt.sent)).unwrap_or_default());
@@ -181,6 +200,10 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         self.found(supplier, Wanted::Adopted(identity)).await
     }
 
+    pub async fn release<T: Native>(&mut self, supplier: &dyn Supplier<T>, held: &Recorded) -> Result<(), Failure<Address, ProviderError>> {
+        self.converge(supplier, Wanted::Released(held)).await.map(drop)
+    }
+
     pub async fn change<'input, T: Native>(
         &mut self,
         supplier: &dyn Supplier<T>,
@@ -193,6 +216,16 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub async fn remove<T: Native>(&mut self, supplier: &dyn Supplier<T>, held: &Recorded) -> Result<(), Failure<Address, ProviderError>> {
         self.converge(supplier, Wanted::Removed(held)).await.map(drop)
+    }
+
+    pub async fn abandoned<T: Native>(&self, supplier: &dyn Supplier<T>) -> Result<Option<(Uuid, Observation<T>)>, Failure<Address, ProviderError>> {
+        let Some(earlier) = self.standing.as_ref().filter(|request| matches!(request.outcome, Some(Err(_)))) else { return Ok(None) };
+        let found = supplier.read(Lookup::Owner(earlier.id)).await.map_err(Failure::Effect)?;
+        if found.is_none() {
+            let account = self.decoded::<Receipt>("receipt", earlier.receipt.as_ref())?.and_then(|receipt| receipt.account);
+            supplier.verify_account(&format!("the order {}", earlier.id), account.as_deref()).await.map_err(Failure::Effect)?;
+        }
+        Ok(found.map(|found| (earlier.id, found)))
     }
 
     async fn found<T: Native>(&mut self, supplier: &dyn Supplier<T>, wanted: Wanted<'_, T>) -> Result<Observation<T>, Failure<Address, ProviderError>> {
@@ -238,7 +271,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
             };
             match order.next(standing, replay, now, Timestamp::now()) {
                 Next::Done => {
-                    self.calls.has_acquired |= matches!(wanted, Wanted::Created(_) | Wanted::Adopted(_));
+                    self.calls.taken = wanted.taken(supplier).or(self.calls.taken);
                     return Ok(order.seen);
                 }
                 Next::Wait =>
@@ -277,6 +310,17 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
             is_reviewed.ok_or_else(|| self.refused(Fault::Stale))?;
             order.receipt.sent = Timestamp::now();
         }
+        let checking = async {
+            match order.stage {
+                Stage::Unsent if matches!(wanted, Wanted::Created(_)) => supplier.account().await,
+                Stage::Unanswered => supplier.verify_account(&format!("the order {}", self.request.id), order.receipt.account.as_deref()).await.map(|()| order.receipt.account.clone()),
+                _ => Ok(order.receipt.account.clone()),
+            }
+        };
+        match checking.await {
+            Ok(account) => order.receipt.account = account,
+            Err(error) => return Ok(Err(error)),
+        }
         self.submit(&order.receipt).await?;
         let submission = match wanted.submit(supplier, self.request.id).await {
             Ok(submission) => submission,
@@ -311,10 +355,11 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     }
 
     async fn reject(&mut self, reason: String, is_left: bool) -> Result<(), ChangeError<Address>> {
-        let stands = is_left || self.calls.has_acquired;
-        if stands && self.standing().is_some() {
+        let taken = self.calls.taken.or_else(|| is_left.then_some(Taken::Created));
+        if matches!(taken, Some(Taken::Created)) && self.standing().is_some() {
             return Ok(());
         }
+        let stands = taken.is_some();
         self.settle(Err(reason), stands).await?;
         if stands {
             self.standing = Some(self.request.clone());
@@ -336,10 +381,10 @@ impl<Address> Record<Address> {
         let sent = open.receipt.as_ref().map(serde_path_to_error::deserialize::<_, Receipt>).transpose().map_err(|source| Fault::unusable("receipt", source));
         let next = match (object, sent) {
             (Some(object), sent) => {
-                let (call, sent) = sent?.map_or((0, open.at), |receipt| (receipt.call, receipt.sent));
-                Some(Receipt { call, sent, submission: Some(Submission::new(object, None)) })
+                let receipt = sent?.unwrap_or(Receipt { call: 0, sent: open.at, account: None, submission: None });
+                Some(Receipt { submission: Some(Submission::new(object, None)), ..receipt })
             }
-            (None, Ok(Some(Receipt { call, .. }))) => call.checked_sub(1).map(|earlier| Receipt { call: earlier, sent: open.at, submission: None }),
+            (None, Ok(Some(receipt))) => receipt.call.checked_sub(1).map(|call| Receipt { call, sent: open.at, submission: None, ..receipt }),
             (None, Ok(None) | Err(_)) => None,
         };
         match next {

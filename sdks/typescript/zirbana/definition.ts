@@ -255,7 +255,7 @@ declare class Disk extends Declared<"disk"> {
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
-    /** Credential variable prefix for the disk. Omit to use the account selected by `on`. */
+    /** Credential variable prefix for a detached disk. Omit to use the account selected by `on`, which an attached disk always does. */
     readonly credential?: string;
     /** Keep the disk in the machine's location without attaching it. */
     readonly detached?: boolean;
@@ -870,7 +870,7 @@ declare class ReservedAddress extends Declared<"reservedAddress"> {
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
-    /** Credential variable prefix for the address. Omit to use the account selected by `on`. */
+    /** Credential variable prefix for a detached address. Omit to use the account selected by `on`, which an attached address always does. */
     readonly credential?: string;
     /** Reserve the address in the machine's location without assigning it. */
     readonly detached?: boolean;

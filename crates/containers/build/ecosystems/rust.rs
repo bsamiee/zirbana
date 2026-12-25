@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use cargo_lock::Lockfile;
+use itertools::Itertools;
 use url::Url;
 
 use crate::definition::{Steps, copy, exec_form, packaged};
@@ -83,7 +84,7 @@ cp /tmp/sources "$built""#;
         outputs: &[TARGET],
         build: exec_form(["sh", "-ec", INCREMENTAL, "sh"].into_iter().chain(words)),
         output: folder.to_owned(),
-        runtime: format!("COPY --from=build [\"/etc/ss[l]/certs/ca-certificates.crt\",\"/etc/ssl/certs/\"]\n{runtime}"),
+        runtime: iter::chain(application.trusted("/etc/ssl/certs/ca-certificates.crt"), [runtime]).join("\n"),
         ..
     }
 }

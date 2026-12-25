@@ -29,7 +29,7 @@ fn named_pipe() -> Result<[OwnedFd; 2], Box<dyn Error>> {
     Ok([near, open(&path, OFlags::WRONLY, Mode::empty())?])
 }
 
-fn terminal() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(Pty::open(None).map(|(pty, peer)| pty.as_fd().try_clone_to_owned().map(|near| [near, peer]))??) }
+fn terminal() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(Pty::open().map(|(pty, peer)| pty.as_fd().try_clone_to_owned().map(|near| [near, peer]))??) }
 
 fn controller() -> Result<[OwnedFd; 2], Box<dyn Error>> {
     let [controller, peer] = terminal()?;
@@ -40,27 +40,19 @@ fn controller() -> Result<[OwnedFd; 2], Box<dyn Error>> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::socket(socket, cfg!(target_os = "macos"))]
-#[case::pipe(pipe, cfg!(target_os = "macos"))]
-#[case::terminal(terminal, false)]
-#[case::controller(controller, true)]
+#[case::socket(socket)]
+#[case::pipe(pipe)]
+#[case::terminal(terminal)]
+#[case::controller(controller)]
 #[tokio::test]
-async fn a_descriptor_blocks_its_other_holders_again_once_the_last_stream_over_it_is_gone(
-    #[case] ends: fn() -> Result<[OwnedFd; 2], Box<dyn Error>>,
-    #[case] changes: bool,
-) -> Result<(), Box<dyn Error>> {
-    let ([near, shared], [_far, other]) = (ends()?, socket()?);
-    let _long_lived = Writer::from_fd(other.as_fd())?;
-    let is_blocking = || fcntl_getfl(&shared).map(|flags| !flags.contains(OFlags::NONBLOCK));
-    let [mut first, mut last] = [Writer::from_fd(shared.as_fd())?, Writer::from_fd(shared.as_fd())?];
-    first.write_all(b"first ").await?;
-    drop(first);
-    let meanwhile = is_blocking()?;
-    last.write_all(b"last").await?;
-    drop(last);
-    let mut written = [0; 10];
+async fn a_descriptor_keeps_blocking_its_other_holders_while_a_stream_writes_to_it(#[case] ends: fn() -> Result<[OwnedFd; 2], Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    let [near, shared] = ends()?;
+    let mut stream = Writer::from_fd(shared.as_fd())?;
+    stream.write_all(b"written").await?;
+    let is_blocking = !fcntl_getfl(&shared)?.contains(OFlags::NONBLOCK);
+    let mut written = [0; 7];
     File::from(near).read_exact(&mut written)?;
-    assert_eq!((meanwhile, is_blocking()?, &written), (!changes, true, b"first last"));
+    assert_eq!((is_blocking, &written), (true, b"written"));
     Ok(())
 }
 

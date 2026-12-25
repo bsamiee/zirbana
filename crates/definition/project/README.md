@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `compile` checks names, references, circles and conflicting options, and returns every fault at once. [Definition](../../../docs/design/definition.md) explains these rules. A `Project` has passed them all, but can still ask for something no deployment supplies. [SHAPE](../../../docs/SHAPE.md#02-unsupported_choices) lists those choices.
 
 - Fields are public. Start from `new`, or let `#![feature(default_field_values)]` fill what you leave out, as in `Queue { name, .. }`
-- Names hold lowercase letters, digits and single hyphens, 63 characters at most. No app can be called `pg` and no environment `local`
+- Names hold lowercase letters, digits and single hyphens, 63 characters at most. No environment can be called `local`
 - `App::connections` lists the variables that each resource gives an app, for a program that sets or reads them
 
 Each declaration has a `reference::Address`, such as `app:shop/database:db`. `Document::declarations` lists them with their source position, aliases, protection and native ID, and `Document::renames` maps a recorded address to its current one.

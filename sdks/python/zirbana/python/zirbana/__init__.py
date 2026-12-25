@@ -812,7 +812,7 @@ def disk(
         on: Machine to attach the disk to. It also selects the provider account and location.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-        credential: Credential variable prefix for the disk. Omit to use the account selected by `on`.
+        credential: Credential variable prefix for a detached disk. Omit to use the account selected by `on`, which an attached disk always does.
         detached: Keep the disk in the machine's location without attaching it.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
@@ -1491,7 +1491,7 @@ def reserved_address(
         on: Machine to assign the address to. It also selects the provider account and location.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-        credential: Credential variable prefix for the address. Omit to use the account selected by `on`.
+        credential: Credential variable prefix for a detached address. Omit to use the account selected by `on`, which an attached address always does.
         detached: Reserve the address in the machine's location without assigning it.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         family: Address family of a new address. Defaults to IPv4.

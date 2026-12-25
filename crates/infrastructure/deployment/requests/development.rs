@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use zirbana::project::Document;
 
 use super::{Reply, declared, defined};
@@ -87,5 +88,15 @@ pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host, reply: &m
 
 pub(super) async fn prune(Prune { system }: Prune, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let home = if system { EngineHome::System } else { EngineHome::User(&host.home) };
-    reply.send_partial(run.bounded(async || cleanup::collect(home).await).await?, |removed| removed.failures)
+    let stop = CancellationToken::new();
+    let mut collecting = Box::pin(cleanup::collect(home, &stop));
+    let (removed, ended) = tokio::select! {
+        biased;
+        cancel = run.interrupted() => {
+            stop.cancel();
+            (collecting.await, Some(run.ended(cancel)))
+        }
+        removed = &mut collecting => (removed, None),
+    };
+    reply.send_partial(removed?, |removed| removed.failures.into_iter().chain(ended))
 }

@@ -67,9 +67,10 @@ Each record names the Docker engine that holds the data, and commands refuse ano
 zirbana exec app:api -- pnpm test
 ```
 
-`exec` runs a program of this computer in the project folder. The program finds the connections, settings and secrets of the app under the names the app reads, with addresses that work outside the containers.
+`exec` runs a program of this computer in the folder of the app, or in the project folder for an app made from an image. The program finds the connections, settings and secrets of the app under the names the app reads, with addresses that work outside the containers.
 
 - `exec` starts the servers the app needs, brings its databases to the declared schema and holds them until the command ends
+- When one process of the app serves, the program gets its port as `PORT`, so the server of the app runs under `exec` while no `up` holds that port
 - It starts no app. A command that calls another app needs `up` beside it, and a declared `port` on the called process
 - `OTEL_EXPORTER_OTLP_` variables come from the definition and not from your shell
 
