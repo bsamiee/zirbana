@@ -77,11 +77,7 @@ pub struct Host {
 impl Host {
     pub(crate) fn registries(&self, stated: Option<&SecretString>) -> AuthConfig { AuthConfig { document: stated.or(self.auth_config.as_ref()).cloned(), ..AuthConfig::user(&self.home) } }
 
-    pub(crate) async fn digest(file: PathBuf) -> io::Result<[u8; 32]> {
-    task::spawn_blocking(move || zirbana_filesystem::downloads::digest(&file)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, file.display().to_string()))).await?
-}
-
-pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
+    pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +182,10 @@ impl Run {
 
 #[must_use]
 pub fn processors() -> NonZero<usize> { thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN) }
+
+pub(crate) async fn digest(file: PathBuf) -> io::Result<[u8; 32]> {
+    task::spawn_blocking(move || zirbana_filesystem::downloads::digest(&file)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, file.display().to_string()))).await?
+}
 
 pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
     Holder {
