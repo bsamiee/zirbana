@@ -55,7 +55,7 @@ Nothing locks a project. Another process, or a second run of yours beside one th
 
 ## [02]-[REPLACEMENT]
 
-New versions start beside a running old one, unless both need the same fixed host port, writable volume or folder, stated address or device. Volumes that an image declares count as well. `AutoRemove`, `volumes_from`, the network of the host or of another container, and a set with more than one changed member also rule it out. Then the versions run in turn:
+New versions start beside a running old one, unless both need the same fixed host port, writable volume or folder, stated address or device. Volumes that an image declares count as well. `volumes_from`, the network of the host or of another container, and a set with more than one changed member also rule it out. Then the versions run in turn:
 
 | [INDEX] | [STEP]        | [BESIDE]                                            | [IN_TURN]                                    |
 | :-----: | :------------ | :-------------------------------------------------- | :------------------------------------------- |
@@ -74,7 +74,7 @@ From the moment the new one is ready until the old one gives them up, aliases re
 - Volumes an image declares move to the new version if it declares the same path. Otherwise they stay, and a warning names them
 - Containers that stay get a named volume for each path that their image or request declares and nothing is mounted on. It belongs to the `identity` in the project, and serves the container again when it returns, also under another name
 - Containers of a session, with a deadline or with `AutoRemove` get anonymous volumes, and so does each container of `Docker::create`
-- Old containers with `AutoRemove` are deleted when they stop. If the new one fails, neither is left
+- Old containers with `AutoRemove` go when they stop, with their unnamed volumes. If one has to stop first, a copy takes its place in case the new version fails: its settings, its volumes, and the uploads that the new version has too. If Docker refuses the copy, a warning says so and there is no way back
 - First versions that fail their probe are stopped and stay for their logs, or are removed if they have `uploads`
 
 What an interruption leaves:
@@ -82,8 +82,9 @@ What an interruption leaves:
 - Process killed before the name moved -> Next plan goes back. Nothing serves until then if the old one had to stop
 - Process killed after the name moved -> Next plan completes if the new one is still ready, or goes back
 - Process killed with an old one removed -> Next plan removes the others
+- Process killed while an old one with `AutoRemove` stops -> Next plan goes back to its copy, without the files outside volumes
 
-A dropped replacement goes on in the runtime, so await `Docker::finished` before your process ends. `Docker::release_later` starts a release of your own once such work has ended, and `finished` waits for it too. Within the process, observing, applying and settling the project wait for it, through any `Docker`. A task you abort counts as dropped once you have joined it.
+Dropped replacements go on in the runtime, so await `Docker::finished` before your process ends. `Docker::release_later` starts a release of your own once such work has ended, and `finished` waits for it too. Within the process, observing, applying and settling the project wait for them, through any `Docker`. A task you abort counts as dropped once you have joined it.
 
 ### [02.2]-[KEEP_THE_OLD_VERSION]
 
@@ -104,7 +105,7 @@ Settle before you plan the next version. A plan that finds both goes by `Observa
 
 HTTP and TCP probes dial the container's network address, so its program has to listen on more than `127.0.0.1`. `Probe::within` bounds the wait, one minute by default.
 
-Each plan asks these probes again for a running container. State the IDs of containers you saw ready in `Observation::ready` to spare that. Plans then ask only after a restart within the last `Probe::within`, and do not notice a container that stopped answering. A running container that fails its probe is reported and left as it is.
+Each plan asks these probes again for a running container. State the IDs of containers you saw ready in `Observation::ready` to spare that. Plans then ask only after a restart within the last `Probe::within`, and do not notice a container that stopped answering. A command runs again while Docker does not call its container healthy. A running container that fails its probe is reported and left as it is.
 
 ## [04]-[REMOVAL]
 
