@@ -95,14 +95,17 @@ fn a_reader_that_left_ends_a_command_as_a_success_and_a_full_disk_does_not() -> 
 
 #[cfg(target_os = "linux")]
 #[rstest]
-fn local_work_stays_on_this_computer(#[values("tcp://engine.example:2375", "ssh://engine.example")] elsewhere: &str
-) -> io::Result<()> {
+fn local_work_asks_this_computer_and_never_the_engine_docker_host_names(#[values("tcp", "ssh")] scheme: &str) -> io::Result<()> {
     let project = Project::declaring(r#"local: { containers: [{ id: "container:web", image: "busybox:1.37.0" }] }"#)?;
-    let docker = UnixListener::bind(project.docker())?;
-    let mut engine = project.engine(&["plan"]).env("DOCKER_HOST", elsewhere).env("XDG_RUNTIME_DIR", project.home.path()).spawn()?;
-    drop(docker.accept()?);
-    engine.kill()?;
-    engine.wait().map(drop)
+    let (here, elsewhere) = (UnixListener::bind(project.docker())?, TcpListener::bind(("127.0.0.1", 0))?);
+    elsewhere.set_nonblocking(true)?;
+    let named = format!("{scheme}://{}", elsewhere.local_addr()?);
+    let engine = project.engine(&["--timeout", "2s", "plan"]).env("DOCKER_HOST", named).env("XDG_RUNTIME_DIR", project.home.path()).stderr(Stdio::piped()).spawn()?;
+    let _asking = here.accept()?;
+    let ended = Answer::from(engine.wait_with_output()?);
+    let asked = elsewhere.accept().map(drop).map_err(|error| error.kind());
+    assert_eq!((ended.status, asked), (Some(75), Err(io::ErrorKind::WouldBlock)), "{}", ended.stderr);
+    Ok(())
 }
 
 #[test]
