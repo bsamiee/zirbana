@@ -52,11 +52,12 @@ async fn run_carts(image: &str, administrator: &SecretString, former: &SecretStr
 
 | [INDEX] | [STORAGE] | [FULL_AT_MAX_MEMORY]             | [KEPT_ON_DISK]                             |
 | :-----: | :-------- | :------------------------------- | :----------------------------------------- |
-|  [01]   | `Cache`   | Evicts least recently used keys  | Nothing. `container` mounts no volume      |
+|  [01]   | `Cache`   | Evicts least recently used keys  | Users, until the container is removed      |
 |  [02]   | `Durable` | Refuses writes, reads still work | Users and every write, flushed each second |
 
 - Without `max_memory`, nothing limits the server
-- Reconcile the users of a cache again when its container was replaced, as they go with it
+- `PORT` and `key_prefix` are there without the default feature `client`, which brings everything else and the connection to a server
+- `container` mounts a volume for either. The one of a cache has no name, so it goes with its container. Reconcile the users again when you replaced that container yourself
 - `Server::connect` opens a port of this computer without TLS. Its timeout bounds the connection and each answer
 - For another host or TLS, open a `MultiplexedConnection` of the `redis` crate as the user `default` and pass it to `Server::from`
 

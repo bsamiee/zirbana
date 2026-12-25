@@ -4,7 +4,7 @@ use itertools::Itertools;
 use serde::Serialize;
 use zirbana::app::App;
 use zirbana::errors::grouped;
-use zirbana::hosting::{ResourceKind, ServiceKind};
+use zirbana::hosting::ServiceKind;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana::resource::Request;
 use zirbana::resource::queue::Role;
@@ -82,7 +82,7 @@ impl Dependencies {
         let proxies = instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy);
         let routed = fronted.cartesian_product(proxies).map(|(instance, proxy)| Link::new(instance.address(), Relation::Configures, proxy.address()));
 
-        let stored = instances.iter().filter(|instance| instance.category != ServiceKind::Resource(ResourceKind::Cache)).flat_map(|instance| {
+        let stored = instances.iter().filter(|instance| interface(instance.category).keeps_data).flat_map(|instance| {
             let shares = instance.shares.iter().flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner]));
             shares.cloned().chain(instance.declared.as_ref().map(Address::from))
         });

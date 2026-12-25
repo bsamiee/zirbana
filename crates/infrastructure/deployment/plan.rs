@@ -232,7 +232,9 @@ async fn observe<'project>(
     if let Some(state) = &state {
         inventory.renamed.clone_from(&state.moving);
         let undeclared = crate::retirement::resources::undeclared(state, named, |address| crate::ingress::declares(&candidates, address));
-        inventory.undeclared = undeclared.into_iter().map(|address| (address.clone(), Stays::of(state, &address))).chain(state.departed(named).map(|machine| (machine, Stays::Read))).collect();
+        let awaited = inventory.awaited.iter().map(|name| (state.services.address(name), Stays::Awaited));
+        let departed = state.departed(named).map(|machine| (machine, Stays::Read));
+        inventory.undeclared = undeclared.into_iter().map(|address| (address.clone(), Stays::of(state, &address))).chain(departed).chain(awaited).collect();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.blocked()) {

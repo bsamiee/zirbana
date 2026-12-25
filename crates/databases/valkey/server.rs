@@ -11,12 +11,12 @@ use futures::stream::TryChunksError;
 use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncCommands, AsyncConnectionConfig, Client, Cmd, ErrorKind, FromRedisValue, IntoConnectionInfo, ParsingError, RedisConnectionInfo, RedisError, RedisResult, ScanOptions, Value};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
+use crate::key_prefix;
 use crate::statistics::ServerSample;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -122,12 +122,6 @@ impl FromRedisValue for Exceptions {
 }
 
 fn request(command: &str) -> Cmd { Cmd::new().arg(command.split(' ').collect::<Vec<_>>()).take() }
-
-#[must_use]
-pub fn key_prefix(user: &str) -> String {
-    const RESERVED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
-    format!("{}:", utf8_percent_encode(user, RESERVED))
-}
 
 fn rules(user: &str, passwords: &[&SecretString], exceptions: &str) -> String {
     let hashes = passwords.iter().map(|password| format!(" #{}", password_hash(password))).collect::<BTreeSet<_>>().into_iter().collect::<String>();

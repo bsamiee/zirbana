@@ -145,5 +145,5 @@ pub(crate) async fn cache(engine: container::Engine) -> Result<Shared, Box<dyn E
     let config = ServerConfig { engine, storage: Storage::Cache, max_memory: None, administrator: &SecretString::from(PASSWORD) };
     let environment = vec![format!("{}={PASSWORD}", container::Engine::PASSWORD_VARIABLE)];
     let body = ContainerCreateBody { cmd: Some(config.command().into()), env: Some(environment), ..ContainerCreateBody::default() };
-    Shared::start(&engine.to_string(), cache_image(engine), container::PORT, body, Check::Command(engine.ready()), vec![config.users()]).await
+    Shared::start(&engine.to_string(), cache_image(engine), zirbana_valkey::PORT, body, Check::Command(engine.ready()), vec![config.users()]).await
 }

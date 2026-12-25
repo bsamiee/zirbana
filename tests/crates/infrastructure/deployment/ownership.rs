@@ -126,6 +126,18 @@ async fn a_zone_the_environment_uses_is_never_offered_for_deletion(#[case] origi
 }
 
 #[tokio::test]
+async fn a_public_route_left_out_stays_recorded_and_each_plan_names_it() -> Result<(), Box<dyn Error>> {
+    const ROUTE: &str = "route:shop.example.com";
+    let studio = Studio::holding(|state| record(state, ROUTE, false, (json!({ "zone": ZONE }), &[]))).await?;
+    let project = declaring(&json!([]), json!({}))?;
+    for attempt in ["first", "second"] {
+        let planned = studio.apply(&project).await?;
+        assert!(studio.state().await?.record(&ROUTE.parse()?).is_some() && planned.contains(&format!("undeclared: {ROUTE}")), "the {attempt} apply: {planned}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds_data_or_was_made_here() -> Result<(), Box<dyn Error>> {
     let studio = Studio::holding(|state| {
         data_on(state, "store", (DATABASE, false))?;

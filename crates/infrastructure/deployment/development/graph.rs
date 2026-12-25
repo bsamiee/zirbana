@@ -120,7 +120,7 @@ impl LocalEnvironment<'_> {
             Ok::<_, DeploymentError>((runtime, engine.zip(observed), missing))
         };
         let (planned, reached, inputs) = tokio::join!(self.supervision(state), Box::pin(observing), self.schemas());
-        let ((install, Supervised { live: daemons, leaving, failures: overridden }), (runtime, engine, missing)) = both(planned, reached)?;
+        let ((install, Supervised { live: daemons, leaving, failures: overridden, .. }), (runtime, engine, missing)) = both(planned, reached)?;
         let is_docker_used = self.needs_docker() || !runtime.is_empty() || engine.as_ref().is_some_and(|(_, observed)| self.owns_objects(observed));
         let is_unseen = withholds && engine.is_none() && runtime.is_empty() && self.has_started(state);
         let unseen = is_unseen.then(|| (here(Some(Segment::Runtime)), DeploymentError::Unresolved("Docker containers")));

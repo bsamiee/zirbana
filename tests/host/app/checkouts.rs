@@ -22,7 +22,7 @@ use zirbana_docker::Host;
 use zirbana_docker_tests::Object;
 use zirbana_faults::{Fault, Line, wire};
 use zirbana_placement::catalog::Generated;
-use zirbana_valkey::container::PORT;
+use zirbana_valkey::PORT;
 
 use super::up::site;
 use crate::support::checkout::Checkout;

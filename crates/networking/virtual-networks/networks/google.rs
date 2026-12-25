@@ -1,3 +1,4 @@
+use core::future::ready;
 use std::collections::BTreeSet;
 use std::error::Report;
 
@@ -7,7 +8,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use google_cloud_compute_v1::model::network_peering::State as PeeringState;
 use google_cloud_compute_v1::model::networks::{AddPeeringRequest, RemovePeeringRequest};
 use google_cloud_compute_v1::model::subnetwork::State as SubnetworkState;
-use google_cloud_compute_v1::model::{self, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork};
+use google_cloud_compute_v1::model::{self, Instance, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork};
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, Path, described, last, region_of, resource_path};
@@ -29,6 +30,7 @@ const PROVIDER: Provider = Provider::Google;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[async_trait]
 impl Networks for Project {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
         let made = || spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create);
@@ -42,6 +44,13 @@ impl Networks for Project {
     }
 
     fn admits(&self) -> Reach { Reach::Nothing }
+
+    async fn occupants(&self, _: &str, subnet: &str) -> Result<BTreeSet<String>, ProviderError> {
+        let is_inside = |link: &Option<String>| link.as_deref().is_some_and(|link| resource_path(link) == subnet);
+        let machines = Instance::list(self, None).try_filter(|native: &Instance| ready(native.network_interfaces.iter().any(|held| is_inside(&held.subnetwork))));
+        let named = machines.map_ok(|native| linked(native.self_link.as_deref()));
+        named.try_collect().await
+    }
 }
 
 fn linked(link: Option<&str>) -> String { link.map_or_default(resource_path).to_owned() }

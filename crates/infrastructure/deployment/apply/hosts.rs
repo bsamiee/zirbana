@@ -42,6 +42,7 @@ use crate::machines::connections::enrolled;
 use crate::machines::daemons::{located, manager, service, service_prefix, supervise};
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
+use crate::ownership::units;
 use crate::record::assign_ports;
 use crate::release::{Running, kept};
 use crate::services::Services;
@@ -50,6 +51,7 @@ use crate::services::ports::{Operations, settle, start};
 use crate::services::postgres::Reconciled;
 use crate::storage::{acquired_ip, refused, reserved};
 use crate::suppliers::Identities;
+use crate::worker::Routes;
 use crate::{DeploymentError, continuity, worker};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -61,6 +63,7 @@ pub(super) struct Host<'run> {
     pub standing: Option<&'run Reached>,
     facts: Option<&'run ssh::Observation>,
     login: OnceCell<zirbana_ssh::Client>,
+    relays: OnceCell<(Routes, BTreeSet<Name>)>,
     proxies: Mutex<()>,
 }
 
@@ -88,8 +91,8 @@ impl<'run> Host<'run> {
         let target = Target { instances: instances.collect(), containers: containers.map(|container| Container { on: (), ..container.clone() }).collect() };
         let (name, observed) = (machine.id.name(), &planning.inventory.machines);
         let is_reconnecting = planning.way(name).filter_map(|step| observed.get(step)?.provision).any(Provision::is_reconnecting);
-        let (runtime, login, proxies) = Default::default();
-        Self { machine, target, runtime, standing: assignment.machines.get(name).filter(|_| !is_reconnecting), facts: observed.get(name).and_then(|held| held.host.as_ref()), login, proxies }
+        let (runtime, login, relays, proxies) = Default::default();
+        Self { machine, target, runtime, standing: assignment.machines.get(name).filter(|_| !is_reconnecting), facts: observed.get(name).and_then(|held| held.host.as_ref()), login, relays, proxies }
     }
 
     fn facts(&self) -> Option<&ssh::Observation> { self.runtime.get().and_then(|runtime| runtime.facts.as_ref()).or(self.facts) }
@@ -254,7 +257,8 @@ impl<'run> Deploying<'run> {
             None => observed.clone(),
             Some(_) => docker.observe_project(project, self.bound).await?,
         };
-        let kept = self.kept_units();
+        let awaited = host.relays.get().into_iter().flat_map(|(_, awaited)| awaited).flat_map(|name| units(project, name)).collect::<BTreeSet<_>>();
+        let kept = self.kept_units() | &awaited;
         observed.serving.extend(observed.containers.iter().filter(|held| name_of(held).is_some_and(|name| kept.contains(name))).filter_map(|held| held.id.clone()));
         observed.retain_others = !self.is_complete();
         let state = self.claim.state();
@@ -339,8 +343,7 @@ impl<'run> Deploying<'run> {
             }
         };
         let relaying = async {
-            let mut relays = worker::routes(&host.target.instances, name)?;
-            relays.retain((&runtime.docker, project), &state.services, self.bound).await?;
+            let (relays, _) = self.relays(host).await?;
             Ok(runtime.installed.as_ref().map(|(_, version)| relays.daemon(&state.services, version)).transpose()?.flatten())
         };
         let (destination, relay) = tokio::join!(locating, Box::pin(relaying));
@@ -359,6 +362,15 @@ impl<'run> Deploying<'run> {
         DeploymentError::all([unrelayed, unlocated, supervised.err(), unscheduled].into_iter().flatten())
     }
 
+    async fn relays(&self, host: &'run Host<'run>) -> Result<&'run (Routes, BTreeSet<Name>), DeploymentError> {
+        let reading = async || {
+            let mut routes = worker::routes(&host.target.instances, host.machine.id.name())?;
+            let awaited = routes.retain((&host.ready()?.docker, &self.operator.project), &self.claim.state().services, self.bound).await?;
+            Ok((routes, awaited))
+        };
+        host.relays.get_or_try_init(reading).await
+    }
+
     // --- [CONTAINERS]
 
     pub(super) async fn finish_containers(&self, name: &Name, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
@@ -372,6 +384,7 @@ impl<'run> Deploying<'run> {
             let settled = join_all(replaced.filter_map(|held| held.id.as_deref()).map(async |id| docker.settle(project, id, Handover::Complete).await)).await;
             DeploymentError::all(settled.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
             if !self.unclaimed(name).is_empty() {
+                self.relays(host).await?;
                 let operations = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;
                 docker.apply_plan(project, operations.plan.removals(), self.bound).await?;
             }

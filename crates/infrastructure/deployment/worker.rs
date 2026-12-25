@@ -156,6 +156,13 @@ async fn observed<'record>(
     read.partition_map(identity)
 }
 
+async fn running<'record>((docker, project): (&Docker, &Project), left: Vec<(InstanceRecord<'record>, String)>) -> Result<Vec<(InstanceRecord<'record>, String)>, DeploymentError> {
+    let listed = OptionFuture::from((!left.is_empty()).then(|| docker.project_containers(project))).await.transpose()?.unwrap_or_default();
+    let running = listed.iter().filter(|held| held.state == Some(ContainerSummaryStateEnum::RUNNING)).flat_map(|held| held.names.iter().flatten());
+    let running = running.map(|name| name.trim_start_matches('/')).collect::<BTreeSet<_>>();
+    Ok(left.into_iter().filter(|(stored, _)| running.contains(project.container_name(stored.name).as_str())).collect())
+}
+
 async fn held_work(connection: &mut PgConnection, owner: &str) -> Result<Option<RelayWork>, JobsError> {
     let schema = Schema::default();
     match schema.installed(&mut *connection).await? {
@@ -179,7 +186,7 @@ fn receiver<'held>(observed: &'held BTreeMap<Database, RelayWork>, queue: &str, 
 }
 
 pub(crate) async fn transfers<'run>(
-    runtime @ (docker, project): (&Docker, &Project),
+    runtime: (&Docker, &Project),
     own: impl Iterator<Item = &'run Name>,
     instances: &'run [Instance],
     record: &'run Record,
@@ -218,10 +225,7 @@ pub(crate) async fn transfers<'run>(
 
     let named = instances.iter().map(Instance::name).collect::<BTreeSet<_>>();
     let (beside, left): (Vec<_>, Vec<_>) = historical(record.instances.keys().filter(|name| !own.contains(name)), record).partition(|(stored, _)| named.contains(stored.name));
-    let listed = OptionFuture::from((!left.is_empty()).then(|| docker.project_containers(project))).await.transpose()?.unwrap_or_default();
-    let running = listed.iter().filter(|held| held.state == Some(ContainerSummaryStateEnum::RUNNING)).flat_map(|held| held.names.iter().flatten());
-    let running = running.map(|name| name.trim_start_matches('/')).collect::<BTreeSet<_>>();
-    let left = left.into_iter().filter(|(stored, _)| running.contains(project.container_name(stored.name).as_str()));
+    let left = running(runtime, left).await?;
     let (others, unread) = observed(runtime, beside.into_iter().chain(left), bound).await;
     let observed = &known.into_iter().chain(others).collect::<BTreeMap<_, _>>();
     let unread = silent.into_iter().chain(unread).filter(|(_, failure)| !is_gone(failure)).collect::<BTreeMap<_, _>>();
@@ -239,7 +243,7 @@ pub(crate) async fn transfers<'run>(
         return DeploymentError::all(unread.into_values()).map(|()| Transfers::default());
     }
     let is_forgotten = |home: Database| record.instances.get(&home.instance).is_none_or(|held| !held.shares.contains_key(&home.name));
-    let remains = |held: &QueueWork| held.retained && (held.publishing || !held.destination.as_ref().and_then(home).is_some_and(is_forgotten));
+    let remains = |held: &QueueWork| held.retained && (held.is_publishing() || !held.destination.as_ref().and_then(home).is_some_and(is_forgotten));
     let holders = moved.iter().flat_map(|&(queue, declared, is_active)| {
         let holds = move |holder: &Database, held: &QueueWork| match &held.destination {
             None => holder != declared && (!is_active || is_declared(holder, queue)),
@@ -250,7 +254,7 @@ pub(crate) async fn transfers<'run>(
     let holders = holders.collect::<BTreeSet<_>>();
     match holders.first() {
         None => {
-            let publishing = observed.values().flat_map(|work| &work.queues).filter(|(_, held)| held.publishing);
+            let publishing = observed.values().flat_map(|work| &work.queues).filter(|(_, held)| held.is_publishing());
             let draining = publishing.filter_map(|(queue, held)| receiver(observed, queue, held.destination.as_ref()?));
             let uncertain = observed.iter().filter(|(_, work)| !unread.is_empty() && work.queues.values().any(|held| held.destination.is_none())).map(|(home, _)| home);
             let draining = draining.chain(uncertain).filter(|home| own.contains(&home.instance)).map(|home| home.name.clone()).collect();
@@ -284,36 +288,41 @@ pub(crate) fn routes(instances: &[Instance], target: &Name) -> Result<Routes, De
 }
 
 impl Routes {
-    pub(crate) async fn retain(&mut self, runtime: (&Docker, &Project), record: &Record, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-        let (observed, unread) = observed(runtime, historical(&self.instances, record), bound).await;
-        let (gone, unread): (Vec<_>, Vec<_>) = unread.into_iter().partition(|(_, failure)| is_gone(failure));
+    pub(crate) async fn retain(&mut self, runtime: (&Docker, &Project), record: &Record, bound: NonZero<usize>) -> Result<BTreeSet<Name>, DeploymentError> {
+        let left = running(runtime, historical(record.instances.keys().filter(|name| !self.instances.contains(*name)), record).collect()).await?;
+        let leaving = left.iter().map(|(stored, _)| stored.name).collect::<BTreeSet<_>>();
+        let (observed, unread) = observed(runtime, historical(&self.instances, record).chain(left), bound).await;
+        let (gone, unread): (Vec<_>, Vec<_>) = unread.into_iter().filter(|(database, _)| !leaving.contains(&database.instance)).partition(|(_, failure)| is_gone(failure));
         DeploymentError::all(unread.into_iter().map(|(_, failure)| failure))?;
         for (database, _) in gone.iter().filter(|(database, _)| !self.bindings.contains_key(database)) {
             tracing::warn!(%database, "A recorded database that exchanged messages is gone from its server, and what it still had to send went with it");
         }
-        for (source, work) in &observed {
-            let outbound = work.queues.iter().filter(|(_, held)| held.retained).filter_map(|(queue, held)| Some((queue, held.publishing, held.destination.as_ref()?))).collect::<Vec<_>>();
-            if work.local || !outbound.is_empty() {
-                let homes = self.bindings.entry(source.clone()).or_default();
-                for (queue, is_publishing, destination) in outbound {
-                    match (homes.entry(queue.clone()), receiver(&observed, queue, destination)) {
-                        (Entry::Occupied(route), _) if home(destination).as_ref() == Some(route.get()) => {}
-                        (Entry::Occupied(_), _) =>
-                            return Err(DeploymentError::Unsupported {
-                                target: source.instance.clone(),
-                                reason: format!("PostgreSQL work {queue} in {} cannot use the declared destination while its earlier delivery remains unresolved", source.name),
-                            }),
-                        (Entry::Vacant(route), Some(home)) => drop(route.insert(home.clone())),
-                        (Entry::Vacant(_), None) if is_publishing =>
-                            tracing::warn!(queue, application = %destination.app, database = %source, "Messages stay in the outbox because no database here receives their queue"),
-                        (Entry::Vacant(_), None) => {}
-                    }
+        let staying = observed.iter().filter(|(source, _)| !leaving.contains(&source.instance));
+        let sent = staying.clone().flat_map(|(_, work)| work.queues.values()).filter(|held| held.undelivered);
+        let awaited = sent.filter_map(|held| Some(home(held.destination.as_ref()?)?.instance)).filter(|name| leaving.contains(name)).collect();
+        for (source, work) in staying {
+        let outbound = work.queues.iter().filter(|(_, held)| held.retained).filter_map(|(queue, held)| Some((queue, held.is_publishing(), held.destination.as_ref()?))).collect::<Vec<_>>();
+        if work.local || !outbound.is_empty() {
+            let homes = self.bindings.entry(source.clone()).or_default();
+            for (queue, is_publishing, destination) in outbound {
+                match (homes.entry(queue.clone()), receiver(&observed, queue, destination)) {
+                    (Entry::Occupied(route), _) if home(destination).as_ref() == Some(route.get()) => {}
+                    (Entry::Occupied(_), _) =>
+                        return Err(DeploymentError::Unsupported {
+                            target: source.instance.clone(),
+                            reason: format!("PostgreSQL work {queue} in {} cannot use the declared destination while its earlier delivery remains unresolved", source.name),
+                        }),
+                    (Entry::Vacant(route), Some(home)) => drop(route.insert(home.clone())),
+                    (Entry::Vacant(_), None) if is_publishing =>
+                        tracing::warn!(queue, application = %destination.app, database = %source, "Messages stay in the outbox because no database here receives their queue"),
+                    (Entry::Vacant(_), None) => {}
                 }
             }
         }
+    }
         let destinations = self.bindings.values().flat_map(|routes| routes.values().cloned()).collect::<BTreeSet<_>>();
         destinations.into_iter().for_each(|home| _ = self.bindings.entry(home).or_default());
-        Ok(())
+        Ok(awaited)
     }
 
     fn bound(&self, record: &Record) -> Result<Vec<Binding>, DeploymentError> {
