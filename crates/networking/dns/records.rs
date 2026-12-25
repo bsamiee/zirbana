@@ -4,14 +4,15 @@ use core::str::FromStr;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
-use hickory_resolver::proto::rr::rdata::svcb::{Mandatory, SvcParamKey, SvcParamValue};
-use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NS, PTR, SRV, SVCB};
+use hickory_resolver::proto::rr::rdata::svcb::{Alpn, EchConfigList, IpHint, Mandatory, SvcParamValue};
+use hickory_resolver::proto::rr::rdata::{HTTPS, SVCB, TXT};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::proto::serialize::binary::{BinEncodable, BinEncoder};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use self::presentation::{TextForm, parse_value, presentation};
+use self::presentation::{TextForm, from_wire, parse_value, presentation};
 use crate::errors::DnsError;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -59,7 +60,7 @@ impl RecordKey {
     pub(crate) fn within(apex: &Name, name: &str, kind: &str, form: TextForm) -> Result<Self, DnsError> {
         let name = match name {
             "@" => apex.clone(),
-            name => resolved(name, apex, form)?,
+            name => rooted(form.parse_name(name)?, apex)?,
         };
         Ok(Self { name, kind: record_type(kind).unwrap_or(RecordType::ZERO) })
     }
@@ -67,7 +68,7 @@ impl RecordKey {
 
 impl fmt::Display for RecordKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (name, kind) = (TextForm::Zone.name(&self.name), <&str>::from(self.kind));
+        let (name, kind) = (TextForm::ZONE.name(&self.name), <&str>::from(self.kind));
         match record_type(kind) {
             Ok(_) => write!(f, "{name} {kind}"),
             Err(_) => write!(f, "{name} TYPE{}", u16::from(self.kind)),
@@ -111,8 +112,8 @@ impl From<RecordSet> for Stored {
             Ttl::Automatic => None,
             Ttl::Seconds(seconds) => Some(seconds),
         };
-        let values = values.iter().map(|value| presentation(value, TextForm::Zone)).collect();
-        Self { name: TextForm::Zone.name(&key.name), kind: key.kind.to_string(), ttl, proxied, values }
+        let values = values.iter().map(|value| presentation(value, TextForm::ZONE)).collect();
+        Self { name: TextForm::ZONE.name(&key.name), kind: key.kind.to_string(), ttl, proxied, values }
     }
 }
 
@@ -135,22 +136,22 @@ impl RecordSet {
 
     pub fn parse<'text>(name: &str, kind: &str, ttl: Ttl, values: impl IntoIterator<Item = &'text str>) -> Result<Self, DnsError> {
         let key = RecordKey { name: absolute(name)?, kind: record_type(kind)? };
-        let values = values.into_iter().map(|value| parse_value(&key, value, TextForm::Zone)).collect::<Result<Vec<_>, _>>()?;
+        let values = values.into_iter().map(|value| parse_value(&key, value, TextForm::ZONE)).collect::<Result<Vec<_>, _>>()?;
         Self::new(key.name, ttl, values)
     }
 
     pub fn new(name: Name, ttl: Ttl, values: impl IntoIterator<Item = RData>) -> Result<Self, DnsError> {
-        let name = rooted(name)?;
+        let name = rooted(name, &Name::root())?;
         let mut values = values.into_iter().peekable();
-        let kind = values.peek().ok_or_else(|| DnsError::refused(TextForm::Zone.name(&name), "a record set needs a value"))?.record_type();
+        let kind = values.peek().ok_or_else(|| DnsError::refused(TextForm::ZONE.name(&name), "a record set needs a value"))?.record_type();
         let key = RecordKey { name, kind };
         is_supported(kind).ok_or_else(|| DnsError::unsupported(&key))?;
         let conflict = || DnsError::refused(&key, "its values conflict");
-        let member = |value: RData| match value {
-            value if value.record_type() != kind => Err(conflict()),
+        let member = |value: RData| match &value {
+            _ if value.record_type() != kind => Err(conflict()),
             RData::Unknown { .. } | RData::Update0(_) => Err(DnsError::unsupported(&key)),
             RData::TXT(text) if text.txt_data.is_empty() => Err(DnsError::refused(&key, "a TXT value needs a character string")),
-            value => absolute_data(value).and_then(|value| storable(&key, value)),
+            _ => canonical(value),
         };
         let values = values.map(member).collect::<Result<BTreeSet<_>, _>>()?;
         (kind != RecordType::CNAME || values.len() == 1).ok_or_else(conflict)?;
@@ -190,13 +191,9 @@ impl RecordSet {
 
 // --- [NAMES]
 
-pub(crate) fn absolute(name: &str) -> Result<Name, DnsError> { resolved(name, &Name::root(), TextForm::Zone) }
+pub(crate) fn absolute(name: &str) -> Result<Name, DnsError> { rooted(TextForm::ZONE.parse_name(name)?, &Name::root()) }
 
-fn resolved(text: &str, origin: &Name, form: TextForm) -> Result<Name, DnsError> { form.parse_name(text).and_then(|read| within(read, origin)) }
-
-fn rooted(name: Name) -> Result<Name, DnsError> { within(name, &Name::root()) }
-
-fn within(name: Name, origin: &Name) -> Result<Name, DnsError> {
+fn rooted(name: Name, origin: &Name) -> Result<Name, DnsError> {
     let absolute = if name.is_fqdn() { Ok(name) } else { name.append_domain(origin) };
     absolute.map(|held| held.to_lowercase()).map_err(DnsError::protocol("make a DNS name absolute"))
 }
@@ -205,7 +202,7 @@ fn within(name: Name, origin: &Name) -> Result<Name, DnsError> {
 pub(crate) fn relative(name: &Name, apex: &Name) -> Result<String, DnsError> {
     match name.iter().len().saturating_sub(apex.iter().len()) {
         0 => Ok("@".to_owned()),
-        prefix => name.iter().take(prefix).try_fold(Name::new(), Name::append_label).map(|name| TextForm::Bare.name(&name)).map_err(DnsError::protocol("form a record name relative to its zone")),
+        prefix => name.iter().take(prefix).try_fold(Name::new(), Name::append_label).map(|name| TextForm::BARE.name(&name)).map_err(DnsError::protocol("form a record name relative to its zone")),
     }
 }
 
@@ -242,38 +239,43 @@ fn record_type(text: &str) -> Result<RecordType, DnsError> {
 
 // --- [VALUES]
 
-pub(crate) fn absolute_data(value: RData) -> Result<RData, DnsError> {
-    match value {
-        RData::CNAME(CNAME(target)) => rooted(target).map(|target| RData::CNAME(CNAME(target))),
-        RData::NS(NS(target)) => rooted(target).map(|target| RData::NS(NS(target))),
-        RData::PTR(PTR(target)) => rooted(target).map(|target| RData::PTR(PTR(target))),
-        RData::MX(value) => rooted(value.exchange).map(|exchange| RData::MX(MX::new(value.preference, exchange))),
-        RData::SRV(value) => rooted(value.target).map(|target| RData::SRV(SRV::new(value.priority, value.weight, value.port, target))),
-        RData::SVCB(value) => binding(value).map(RData::SVCB),
-        RData::HTTPS(HTTPS(value)) => binding(value).map(|value| RData::HTTPS(HTTPS(value))),
-        RData::CAA(mut value) => {
-            value.tag.make_ascii_lowercase();
-            Ok(RData::CAA(value))
+pub(crate) fn canonical(value: RData) -> Result<RData, DnsError> {
+    let kind = value.record_type();
+    let normal = match value {
+        RData::TXT(text) => RData::TXT(TXT::try_new(text.txt_data.into_iter()).map_err(DnsError::protocol("encode a TXT record"))?),
+        RData::CAA(mut issuer) => {
+            issuer.tag.make_ascii_lowercase();
+            RData::CAA(issuer)
         }
-        value => Ok(value),
+        RData::SVCB(binding) => RData::SVCB(ordered(binding)),
+        RData::HTTPS(HTTPS(binding)) => RData::HTTPS(HTTPS(ordered(binding))),
+        value => value,
+    };
+    let mut octets = Vec::new();
+    let mut encoder = BinEncoder::new(&mut octets);
+    encoder.set_canonical_form(true);
+    normal.emit(&mut encoder).map_err(DnsError::protocol("encode the DNS record"))?;
+    match from_wire(kind, &octets)? {
+        RData::SVCB(binding) | RData::HTTPS(HTTPS(binding)) if binding.svc_params.iter().any(|(_, parameter)| lacks_value(parameter)) => {
+            Err(DnsError::protocol("read a service binding")("a parameter lacks its value"))
+        }
+        read => Ok(read),
     }
 }
 
-fn binding(value: SVCB) -> Result<SVCB, DnsError> {
-    let named = |key: SvcParamKey| match SvcParamKey::from(u16::from(key)) {
-        SvcParamKey::Unknown(code) => SvcParamKey::Key(code),
-        key => key,
-    };
-    let parameters = value.svc_params.into_iter().map(|(key, parameter)| match parameter {
-        SvcParamValue::Mandatory(Mandatory(keys)) => (named(key), SvcParamValue::Mandatory(Mandatory(keys.into_iter().map(named).sorted_unstable().collect()))),
-        parameter => (named(key), parameter),
-    });
-    let parameters = parameters.sorted_by_key(|(key, _)| *key).collect();
-    rooted(value.target_name).map(|target| SVCB::new(value.svc_priority, target, parameters))
+fn ordered(mut binding: SVCB) -> SVCB {
+    let mandatory = binding.svc_params.iter_mut().filter_map(|(_, parameter)| if let SvcParamValue::Mandatory(Mandatory(keys)) = parameter { Some(keys) } else { None });
+    mandatory.for_each(|keys| keys.sort_unstable());
+    binding.svc_params.sort_by_key(|(key, _)| *key);
+    SVCB::new(binding.svc_priority, binding.target_name.to_lowercase(), binding.svc_params)
 }
 
-fn storable(key: &RecordKey, value: RData) -> Result<RData, DnsError> {
-    let read = parse_value(key, &presentation(&value, TextForm::Zone), TextForm::Zone)?;
-    (read == value).ok_or_else(|| DnsError::refused(key, "the text of a value reads as another value"))?;
-    Ok(value)
+fn lacks_value(parameter: &SvcParamValue) -> bool {
+    match parameter {
+        SvcParamValue::Alpn(Alpn(protocols)) => protocols.iter().any(String::is_empty),
+        SvcParamValue::Ipv4Hint(IpHint(addresses)) => addresses.is_empty(),
+        SvcParamValue::Ipv6Hint(IpHint(addresses)) => addresses.is_empty(),
+        SvcParamValue::EchConfigList(EchConfigList(configurations)) => configurations.is_empty(),
+        SvcParamValue::Mandatory(_) | SvcParamValue::NoDefaultAlpn | SvcParamValue::Port(_) | SvcParamValue::Unknown(_) => false,
+    }
 }

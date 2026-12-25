@@ -41,11 +41,11 @@ use crate::machines::connections::enrolled;
 use crate::machines::daemons::{located, manager, supervise};
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
-use crate::record::{self, Record};
+use crate::record::Record;
 use crate::release::{Running, kept};
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
-use crate::services::{Services, record_unrecorded};
+use crate::services::Services;
 use crate::storage::refused;
 use crate::{DeploymentError, continuity, worker};
 
@@ -89,6 +89,8 @@ impl<'run> Host<'run> {
         Self { machine, target, runtime, planned: assignment.machines.get(name), provision: known.and_then(|held| held.provision), facts: known.and_then(|held| held.host.as_ref()), login, proxies }
     }
 
+    fn standing(&self) -> Option<&'run Reached> { self.planned.filter(|_| !self.provision.is_some_and(Provision::is_reconnecting)) }
+
     fn facts(&self) -> Option<&ssh::Observation> { self.runtime.get().and_then(|runtime| runtime.facts.as_ref()).or(self.facts) }
 
     pub(super) fn ready(&self) -> Result<&Runtime, DeploymentError> { self.runtime.get().ok_or_else(|| servers::unsupported(self.machine, "the host is not prepared")) }
@@ -106,8 +108,7 @@ impl<'run> Deploying<'run> {
     // --- [CONNECTIONS]
 
     pub(super) async fn login(&self, host: &'run Host<'run>) -> Result<&'run zirbana_ssh::Client, DeploymentError> {
-        let is_changing = matches!(host.provision, Some(Provision::Allocate | Provision::Initialize | Provision::Resize));
-        let opened = host.login.get_or_try_init(async || match (host.planned.filter(|_| !is_changing), &host.machine.capacity) {
+        let opened = host.login.get_or_try_init(async || match (host.standing(), &host.machine.capacity) {
             (Some(planned), _) => Ok(planned.connection.clone()),
             (None, Capacity::Ssh(_)) => Err(servers::unsupported(host.machine, "the SSH connection was not resolved")),
             (None, _) => Box::pin(servers::first_login(&self.connections, host.machine, &self.claim.state())).await,
@@ -140,7 +141,7 @@ impl<'run> Deploying<'run> {
             servers::record_host(self.claim, name, trusted).await?;
         }
         let workloads = GpuWorkloads::from_runs(project, self.placement.runs_on(id).filter(|(placed, _)| placed.gpus.is_some()));
-        let standing = host.planned.filter(|planned| planned.connection.host() == connection.host()).and_then(|planned| planned.engine.as_ref());
+        let standing = host.standing().filter(|planned| planned.connection.host() == connection.host()).and_then(|planned| planned.engine.as_ref());
         let (connection, (docker, daemon, observed), facts) = match standing {
             Some(engine) => (connection, engine.clone(), None),
             None => {
@@ -265,7 +266,7 @@ impl<'run> Deploying<'run> {
                 next.volumes.extend(services.volumes().filter(|volume| is_drawn(volume)).map(|volume| (volume.clone(), id.name().clone())));
                 next.services
                     .instances
-                    .extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record::Instance { unrecorded: None, ..record.instances.get(part)?.clone() }))));
+                    .extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
                 Ok::<_, DeploymentError>(())
             });
             keeping.await?;
@@ -357,21 +358,11 @@ impl<'run> Deploying<'run> {
             scope.completed((&runtime.docker, &self.operator.project), &runtime.docker.observe_project(&self.operator.project, self.bound).await?, &desired).await?;
             if self.has_undeclared(name) {
                 let (_, operations) = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;
-                self.question_leaving(name, runtime).await?;
                 runtime.docker.apply_plan(&self.operator.project, operations.removals(), self.bound).await?;
             }
             Ok(Outputs::default())
         };
         step.bounded(Box::pin(finishing)).await?
-    }
-
-    async fn question_leaving(&self, on: &Name, runtime: &Runtime) -> Result<(), DeploymentError> {
-        let (state, project) = (self.claim.state(), &self.operator.project);
-        let is_leaving = |instance: &Address| self.is_complete() && !self.placement.dependencies.declares(instance) && state.protection(instance).is_none();
-        for (instance, _) in state.volumes.iter().filter(|(instance, held)| *held == on && is_leaving(&state.services.address(instance))) {
-            record_unrecorded(&runtime.docker, project, instance, self.claim, self.bound).await?;
-        }
-        Ok(())
     }
 
     pub(super) async fn discard(&self, name: &Name) -> Result<(), DeploymentError> {

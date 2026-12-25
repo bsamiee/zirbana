@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use futures::future::{OptionFuture, join_all};
-use itertools::Itertools;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -20,6 +19,7 @@ use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::{Role, Selection};
 use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement};
 use zirbana_postgres::installation::Installation;
+use zirbana_registry::platforms;
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
@@ -29,7 +29,7 @@ use crate::containers::pinned;
 use crate::host::digest;
 use crate::inventory::Inventory;
 use crate::network::Topology;
-use crate::plan::{Artifacts, Planner};
+use crate::plan::{Artifacts, Planner, platform};
 use crate::state::Snapshot;
 use crate::worker::Duty;
 
@@ -46,7 +46,7 @@ pub(super) async fn read(
     let host = operator.host;
     let sealed = |value: Value| Fingerprint::of(&(key.expose_secret(), value)).map(|digest| digest.to_string());
     let image = |reference: &Reference| images.get(reference).map(|image| image.reference.clone());
-    let platform = |machine: &Name| inventory.machines.get(machine).and_then(|held| held.architectures().iter().exactly_one().ok()).map(|architecture| format!("linux/{architecture}"));
+    let platform = |machine: &Name| platform(inventory, machine).map(|platform| platforms::display(&platform).to_string());
     let resources = &placement.resources;
     let apps = operator.document.apps.iter().map(|app| {
         let name = app.id.name();
