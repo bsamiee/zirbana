@@ -178,16 +178,16 @@ fn wanted(target: &Target, apps: &[App], held: &[(&Variable<'_>, Given)]) -> BTr
     });
     let alone = held.iter().into_group_map_by(|(variable, _)| (variable.app, "alone", variable.entry));
     let whole = held.iter().into_group_map_by(|(variable, _)| (variable.app, "whole", ""));
-    let read = iter::chain(alone, whole).flat_map(|((app, form, entry), held)| {
-        let faults = held.iter().filter_map(|(variable, given)| match given {
+    let read = iter::chain(alone, whole).flat_map(|((app, form, entry), rows)| {
+        let faults = rows.iter().filter_map(|(variable, given)| match given {
             Ok(_) => None,
             Err(None) => Some(format!("{} is not set", variable.name)),
             Err(Some(text)) => Some(format!("{} holds {text:?}", variable.name)),
         });
         let faults = faults.sorted_unstable().collect_vec();
         if faults.is_empty() {
-            let is_printed = has_secret_type || held.iter().any(|(variable, _)| entry.is_empty() || !variable.property.is_empty());
-            let values = held.iter().filter_map(|(variable, given)| Some(row(app, form, &format!("{}{}", variable.entry, variable.property), given.clone().ok()?)));
+            let is_printed = has_secret_type || rows.iter().any(|(variable, _)| entry.is_empty() || !variable.property.is_empty());
+            let values = rows.iter().filter_map(|(variable, given)| Some(row(app, form, &format!("{}{}", variable.entry, variable.property), given.clone().ok()?)));
             values.chain(is_printed.then(|| row(app, "printed", entry, String::new()))).collect()
         } else {
             let advice = (app == "server" && !matches!(target, Target::CSharp { .. })).then(|| "start it with `zirbana exec app".to_owned());
@@ -250,8 +250,8 @@ fn an_app_reads_what_the_engine_supplies_names_what_it_does_not_and_prints_no_se
     [None, Some(0), Some(8)].into_iter().try_for_each(|round| {
         let held = variables.iter().enumerate().map(|(index, variable)| (variable, given(variable.encoding, index, round, &whole))).collect_vec();
         let (read, wanted) = (read(&mut program, &held)?, wanted(&target, &apps, &held));
-        let [unwanted, unread] = [read.difference(&wanted), wanted.difference(&read)].map(|rows| rows.take(8).collect_vec());
-        assert_eq!((unwanted, unread), (Vec::new(), Vec::new()), "rows read and not wanted, then wanted and not read, in round {round:?}");
+        let differing = [read.difference(&wanted), wanted.difference(&read)].map(|rows| rows.take(8).collect_vec());
+        assert_eq!(differing, [Vec::<&Row>::new(), Vec::new()], "rows read and not wanted, then wanted and not read, in round {round:?}");
         Ok(())
     })
 }

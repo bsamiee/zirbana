@@ -29,7 +29,7 @@ print(*[name for name, held in types(queries.db).items() if held and held in pla
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn query(resource: &'static str, name: &str, statement: &str, types: &[&str]) -> Query<'static> {
-    let types = types.iter().map(|name| Type { schema: "pg_catalog".to_owned(), name: (*name).to_owned() });
+    let types = types.iter().map(|held| Type { schema: "pg_catalog".to_owned(), name: (*held).to_owned() });
     let columns = types.clone().map(|data_type| Column { name: data_type.name.clone(), data_type, is_nullable: true });
     Query { resource, statement: statement.to_owned(), description: Description { name: name.to_owned(), parameters: types.collect(), columns: columns.collect() } }
 }
