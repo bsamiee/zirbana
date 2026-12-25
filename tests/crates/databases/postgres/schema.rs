@@ -10,10 +10,9 @@ use proptest::prelude::prop_assert_eq;
 use proptest::property_test;
 use proptest::sample::select;
 use proptest::strategy::Strategy;
-use zirbana_postgres::databases::{Database, DatabaseRefusal, SchemaState};
+use zirbana_postgres::databases::{Database, DatabaseRefusal, LiveState, Refusal, SchemaState};
 use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::schema::{Declaration, Desired, read};
-use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseSpec, PostgresError};
 
 use super::fixtures::{files, requested, roles, server, spec};
@@ -66,10 +65,13 @@ fn a_schema_that_would_be_read_in_part_or_taken_over_is_refused() {
     let held = [("gaining", SchemaState::Unmanaged), ("losing", SchemaState::Applied(String::new())), ("newer", SchemaState::Applied("later".to_owned()))];
     let databases = held.map(|(name, schema)| (name.to_owned(), Database { owner: name.to_owned(), schema, ..Database::default() })).into();
     let (_, refusals) = spec(&wanted).plan(&LiveState { databases, ..server(100) }, NonZero::<usize>::MIN);
-    let managed = |database: &str| DatabaseRefusal::SchemaManagement { database: database.to_owned() };
-    let misplaced = |database: &str, path: &str| DatabaseRefusal::SchemaFile { database: database.to_owned(), path: path.into() };
-    let changed = DatabaseRefusal::SchemaChanged { database: "newer".to_owned(), expected: "earlier".to_owned(), found: Some("later".to_owned()) };
-    assert_eq!(refusals, [managed("gaining"), managed("losing"), misplaced("nested", "archive/init.sql"), misplaced("cased", "init.SQL"), changed, DatabaseRefusal::Absent {
-        database: "gone".to_owned()
-    }]);
+    let refused = [
+        ("gaining", Refusal::SchemaManagement),
+        ("losing", Refusal::SchemaManagement),
+        ("nested", Refusal::SchemaFile { path: "archive/init.sql".into() }),
+        ("cased", Refusal::SchemaFile { path: "init.SQL".into() }),
+        ("newer", Refusal::SchemaChanged { expected: "earlier".to_owned(), found: Some("later".to_owned()) }),
+        ("gone", Refusal::Absent),
+    ];
+    assert_eq!(refusals, refused.map(|(database, reason)| DatabaseRefusal { database: database.to_owned(), reason }));
 }

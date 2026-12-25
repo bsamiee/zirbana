@@ -54,7 +54,7 @@ Create `owner` once and keep it. `Publication` holds the records you published l
 
 If the program dies or a call fails, call `point` again. It finishes the stored change, and the call after that takes a new address. Call `next` on a finished publication alone, or you lose track of records. An empty `desired` deletes them.
 
-The program needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml), a Tokio runtime and outgoing port 53 over UDP and TCP.
+Programs need the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml), a Tokio runtime and outgoing port 53 over UDP and TCP.
 
 ## [02]-[PROVIDERS]
 
@@ -68,7 +68,7 @@ Each provider is a feature, and none is on by default.
 |  [04]   | `digitalocean` | `digitalocean::Team`  | Domain                        | Scopes `domain:*`           | `HTTPS`, `SVCB`, `PTR` |
 |  [05]   | `google`       | `google::Project`     | Name of the managed zone      | Role `roles/dns.admin`      |                        |
 
-The accounts are in [`zirbana-accounts`](../../cloud/accounts/README.md). Without an ID, `cloudflare::Account` covers every zone the token reads. With one, it refuses a zone of another account. Records at Route 53 need `ListHostedZonesByName`, `GetHostedZone`, `ListTagsForResources`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange`.
+Account types are in [`zirbana-accounts`](../../cloud/accounts/README.md). Without an ID, `cloudflare::Account` covers every zone the token reads. With one, it refuses a zone of another account. Records at Route 53 need `ListHostedZonesByName`, `GetHostedZone`, `ListTagsForResources`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange`.
 
 `ZoneClient::open` takes the domain of the zone, not a hostname in it, and the ID if the account has more than one.
 
@@ -86,7 +86,9 @@ Pass `resumed` as `true` only if a request for this publication may have been se
 
 ## [04]-[OLD_ANSWERS]
 
-Cloudflare can answer a `CNAME` with addresses. `settle` then takes any address as proof, also the one of an earlier record.
+Cloudflare can answer a `CNAME` with addresses. `settle` then resolves the target and accepts only addresses found there. Targets that answer by location, as a CDN does, can give Cloudflare others than your program, and `settle` ends with `Unconfirmed`. The record stands, and the error names both answers.
+
+Behind its proxy, Cloudflare answers with addresses of its own. `settle` accepts any that `previous` and `desired` do not hold.
 
 After `settle`, every name server is right, but resolvers can keep the old answer until its TTL has passed. Keep the old address serving until `cached_until` of the returned publication, or visitors get no response. For a record that leaves Cloudflare's proxy this is five minutes, in which your server has to stay reachable through the proxy.
 
@@ -102,6 +104,8 @@ If `rejected()` is true, nothing was written. After any other error, some record
 Changing a name between `CNAME` and another type leaves it empty for a moment at Azure and DigitalOcean. If the program dies then, the name stays empty until you call again.
 
 Call `settle` right after `plan`, as it overwrites edits made in between at Cloudflare and DigitalOcean. When a person approves the plan first, store it as JSON and send it with `apply`, which fails with `Stale` if a record changed. Then repeat `confirm` until it succeeds.
+
+To delete a stored change that is unfinished, plan its `withdrawn()` with `resumed`. It takes away the earlier and the new records, whichever stand.
 
 If you want other records before a stored change is finished, plan it with `resumed` and ask the plan for `is_begun`. While that is `false`, put the new values in `desired` of the stored publication. Otherwise `settle` first, and call `next` on what it returns.
 

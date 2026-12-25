@@ -117,7 +117,7 @@ impl From<&HostedService> for Secret {
             HostedService::CloudflareR2 {} => R2_BUCKETS,
             HostedService::DopplerProject {} => DOPPLER,
         };
-        Self::credential(offering.credential_scope(), sets)
+        Self::credential(offering.terms().credential, sets)
     }
 }
 

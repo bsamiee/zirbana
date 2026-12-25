@@ -36,8 +36,8 @@ mod subscription;
 
 use resources::Page;
 pub use resources::{
-    COMPUTE_API, DISK_API, DeleteOption, InterfaceAddress, InterfaceSettings, NETWORK_API, NETWORK_INTERFACES, NetworkInterface, NetworkProfile, Reference, Resource, ResourceId, Revision, Sku,
-    VIRTUAL_MACHINES,
+    COMPUTE_API, DISK_API, DeleteOption, InterfaceAddress, InterfaceSettings, NETWORK_API, NETWORK_INTERFACES, NetworkInterface, NetworkProfile, PUBLIC_ADDRESSES, Reference, Resource, ResourceId,
+    Revision, Sku, VIRTUAL_MACHINES,
 };
 pub use subscription::{ResourceType, Subscription, failure};
 

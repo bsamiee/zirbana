@@ -1,4 +1,6 @@
 use core::assert_matches;
+use core::future::ready;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -7,6 +9,7 @@ use tokio::time::timeout;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::helpers::IMAGES;
+use zirbana_docker::containers::is_running;
 use zirbana_docker::{ContainerSpec, DockerError};
 use zirbana_registry::PinnedImage;
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
@@ -44,6 +47,24 @@ async fn a_file_is_replaced_whole_and_keeps_the_mode_it_had(#[case] image: Pinne
     assert_matches!(engine.read_file(&project.namespace, &id, folder, Limits { .. }).await, Err(DockerError::NotRegularFile { .. }));
     assert_matches!(engine.read_file(&project.namespace, &id, &path, Limits { bytes: 4, .. }).await, Err(DockerError::OutputLimit { limit: 4, .. }));
     assert_eq!(engine.read_file(&project.namespace, &id, &format!("{folder}/absent"), Limits { .. }).await?, None);
+    Ok(())
+}
+
+#[rstest]
+#[case::before_it_stops(0, None)]
+#[case::before_the_file_is_written(1, None)]
+#[case::after_the_file_is_written(2, Some(b"second".as_slice()))]
+#[tokio::test]
+async fn a_restart_leaves_a_running_container_whenever_its_fence_closes(#[case] admitted: usize, #[case] written: Option<&[u8]>) -> Outcome<()> {
+    let (engine, project, asked) = (engine()?, project("files")?, AtomicUsize::new(0));
+    let id = engine.converge(&echoing(&project, "web")).await.map_err(shown)?;
+    let fenced = engine.clone().fenced(move || Box::pin(ready((asked.fetch_add(1, Ordering::Relaxed) < admitted).then_some(()).ok_or_else(|| "the claim ended".into()))));
+    let path = "/etc/account";
+    let restarted = fenced.restart_with(&id, vec![Upload { path: path.to_owned(), bytes: b"second".to_vec().into(), .. }]).await;
+    let is_refused = matches!(restarted, Err(DockerError::Fenced(_)));
+    let runs = engine.container(&id).await?.as_ref().is_some_and(is_running);
+    let held = engine.read_file(&project.namespace, &id, path, Limits { .. }).await?;
+    assert_eq!((is_refused, runs, held.as_deref()), (written.is_none(), true, written), "{restarted:?}");
     Ok(())
 }
 

@@ -111,7 +111,7 @@ impl Host<'_> {
 
     async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance], awaited: &BTreeSet<Name>) -> Result<Option<Service>, DeploymentError> {
         let Self { planner: Planner { operator, bound, .. }, state, id, reached, checksums, .. } = self;
-        let (mut relays, record) = (worker::routes(instances, id.name())?, &state.services);
+        let (mut relays, record) = (worker::Relays::new(instances), &state.services);
         let Some((docker, ..)) = reached.engine.as_ref().filter(|_| instances.iter().any(|instance| worker::exchanges(instance, record))) else { return Ok(None) };
         relays.retain((docker, &operator.project), record, awaited.clone(), *bound).await?;
         let version = Release::remote(&services.machine, id.name(), architecture, &operator.host.engine, checksums).await?.version;

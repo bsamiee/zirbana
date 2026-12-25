@@ -75,10 +75,21 @@ pub struct RemoteQueue {
     pub database: Option<RemoteDatabase>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[display("{instance}/{name}")]
 pub struct RemoteDatabase {
     pub instance: String,
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Destination {
+    App(String),
+    Database(RemoteDatabase),
+}
+
+impl From<RemoteQueue> for Destination {
+    fn from(RemoteQueue { app, database }: RemoteQueue) -> Self { database.map_or(Self::App(app), Self::Database) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -141,7 +152,7 @@ impl Schema {
     }
 
     pub async fn reconcile_owned(&self, connection: &mut PgConnection, owner: &str) -> Result<SchemaChange, JobsError> {
-        installation::reconcile_owned(connection, owner, &self.definition().schema_objects()).await.map_err(self.failed())
+        installation::reconcile(connection, &SchemaObjects { owner: Some(owner), ..self.definition().schema_objects() }).await.map_err(self.failed())
     }
 
     pub async fn installed(&self, connection: &mut PgConnection) -> Result<Installed, JobsError> {

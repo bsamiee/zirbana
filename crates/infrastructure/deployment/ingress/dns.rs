@@ -70,7 +70,8 @@ impl Names<'_> {
     pub(super) async fn publish(&self, desired: Vec<RecordSet>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Published, DeploymentError> {
         let Self { zone, owner, .. } = *self;
         let address = &step.change.address;
-        let (standing, sent) = (state.output::<Published>(address, PUBLISHED)?, step.receipt::<Published>()?);
+        let standing = state.output::<Published>(address, PUBLISHED)?;
+        let sent = step.receipt::<Published>()?.or_else(|| standing.clone().filter(|held| held.publication.previous != held.publication.desired));
         let elsewhere = standing.iter().chain(&sent).map(|held| &held.publication.zone).find(|held| !zone.is(held));
         let moved = |held: &Zone| format!("has records in {held}, where {} serves it now. Leave the route out, withdraw it with `destroy` and declare it again", zone.zone().observed);
         elsewhere.map_or(Ok(()), |held| Err(refused(address, moved(&held.observed))))?;
@@ -112,19 +113,10 @@ pub(crate) async fn confirm(accounts: &Accounts, step: &Step<'_, Address, Deploy
     Ok(Published { publication: confirmed, ..sent }.outputs()?)
 }
 
-pub(crate) async fn close(accounts: &Accounts, claim: &Claim, address: &Address, order: &Request<Address>) -> Result<(), DeploymentError> {
+pub(crate) async fn close(claim: &Claim, address: &Address, order: &Request<Address>) -> Result<(), DeploymentError> {
     let sent = order.receipt.as_ref().map(serde_path_to_error::deserialize::<_, Published>).transpose()?;
-    let finishing = sent.map(async |begun| {
-        let Some(zone) = opened(accounts, &begun.declared, begun.account.as_deref()).await? else { return Ok(None) };
-        let plan = zone.plan(&begun.publication, true).await?;
-        if !plan.is_begun() {
-            return Ok(None);
-        }
-        zone.apply(&plan).await?;
-        Ok::<_, DeploymentError>(Some(Published { publication: begun.publication.settled(Timestamp::now()), ..begun }.outputs()?))
-    });
-    let finished = OptionFuture::from(finishing).await.transpose()?.flatten();
-    let closing = claim.record(address, |record| match finished {
+    let begun = sent.map(|begun| begun.outputs()).transpose()?;
+    let closing = claim.record(address, |record| match begun {
         Some(outputs) => record.complete(outputs),
         None => record.reject("the publication was never sent".to_owned()),
     });
@@ -212,6 +204,7 @@ pub(crate) async fn withdraw<'docker>(
     project: &Project,
     accounts: &Accounts,
     docker: impl Fn(&Id<{ Kind::Machine }>) -> Option<&'docker Docker>,
+    claim: &Claim,
     step: &mut Step<'_, Address, DeploymentError>,
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
@@ -219,7 +212,7 @@ pub(crate) async fn withdraw<'docker>(
     let Some(leaving) = withdrawal(address, state)? else { return Ok(Outputs::default()) };
     let Some(zone) = opened(accounts, &leaving.declared, leaving.account.as_deref()).await? else { return Ok(Outputs::default()) };
     let is_sent = step.receipt::<Published>()?.is_some();
-    let (plan, delegated) = tokio::join!(zone.plan(&leaving.publication, is_sent), zone.zone().observed.is_delegated());
+    let (plan, delegated) = tokio::join!(zone.plan(&leaving.publication, true), zone.zone().observed.is_delegated());
     let (plan, is_delegated) = (plan?, delegated?);
     if !is_sent || !plan.changes().is_empty() {
         step.remaining()?;
@@ -235,6 +228,7 @@ pub(crate) async fn withdraw<'docker>(
         }
     };
     if leaving.is_moving || leaving.publication.previous.iter().any(RecordSet::is_proxied) {
+        claim.admit().await?;
         leave_edge((project, accounts), &zone, &leaving.declared, host_of(address)?, state).await?;
     }
     let cached = publication.cached.iter().filter(|held| !held.records.is_proxied()).cloned().collect();
@@ -245,7 +239,7 @@ fn withdrawal(address: &Address, state: &Snapshot) -> Result<Option<Published>, 
     let is_publishing = state.record(address).and_then(Record::open).is_some_and(|open| open.action != Action::Remove && open.receipt.is_some());
     (!is_publishing).ok_or_else(|| refused(address, "has an unfinished publication. Finish it with `state repair`, or declare the route again and run `apply`"))?;
     let managed = state.output::<Published>(address, PUBLISHED)?.filter(|held| held.publication.zone.observed.provider.is_some());
-    Ok(managed.map(|held| Published { publication: held.publication.next(Vec::new()), ..held }))
+    Ok(managed.map(|held| Published { publication: held.publication.withdrawn(), ..held }))
 }
 
 async fn unrouted(project: &Project, docker: Option<&Docker>, address: &Address) -> Result<(), DeploymentError> {

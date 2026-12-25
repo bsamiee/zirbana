@@ -155,7 +155,7 @@ impl Accounts {
         })
     }
 
-    fn cloudflare(&self, target: impl fmt::Display) -> Result<cloudflare::Client, AccountError> {
+    pub(crate) fn cloudflare(&self, target: impl fmt::Display) -> Result<cloudflare::Client, AccountError> {
         self.client(&self.clients.cloudflare, CLOUDFLARE, target, |row| values(row).map(|[token]| cloudflare::Client::connect(token)))
     }
 

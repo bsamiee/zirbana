@@ -100,7 +100,7 @@ async fn recover(docker: &Docker, namespace: &Namespace, image: &str, captured: 
 - `recover` receives the file while the server answers, then restarts it with the copy in place of its data. Clients reconnect
 - Users and passwords of the server stay. What it held before is in `/data/replaced` until the next `recover`
 - `rehearse` needs `image` on the Docker host. State the image of the server that wrote the copy
-- For a server that does not exist yet, pass the copy as an `Upload` to `SNAPSHOT` in the `uploads` of its container. Uploads hold the whole copy in memory
+- New servers take the copy as an `Upload` to `SNAPSHOT` in the `uploads` of their container, which holds it whole in memory
 - Use `Storage::Durable`. A cache never reads the file, and neither does a server that starts with data in its volume
 - Restore with the same engine, in the same or a later version. Only the same version is tested
 - Servers of this package have database 0 alone, and do not start from a copy with keys in another one

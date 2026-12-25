@@ -39,7 +39,7 @@ use crate::services::Services;
 use crate::services::ports::{settle, start};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, sealed};
-use crate::worker::{awaited, routes};
+use crate::worker::{Relays, awaited};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -146,7 +146,7 @@ impl<'run> Starting<'run> {
             Some(Launch::completed(reference, name, acquired.get()?.image.reference.digest.clone()))
         });
         let launched = session.processes.into_iter().sorted_by(|left, right| left.reference.cmp(&right.reference));
-        Session { processes: released.chain(launched).collect(), ports, record: Kept(record), outcome: Outcome::unfinished(failed, withheld, ended), ..session }
+        Session { processes: released.chain(launched).collect(), ports, schemas: Kept(self.inputs.folders()), record: Kept(record), outcome: Outcome::unfinished(failed, withheld, ended), ..session }
     }
 
     fn app(&self, name: &Name) -> Result<&LocalApp<'run>, DeploymentError> { self.apps.get(name).ok_or_else(|| missing(name)) }
@@ -245,8 +245,8 @@ impl<'run> Starting<'run> {
     }
 
     async fn relay(&self) -> Result<(), DeploymentError> {
-        let LocalEnvironment { document, resources, project, bound, .. } = self.environment;
-        let (state, mut relay) = (self.claim.state(), routes(&resources.instances, &document.backend)?);
+        let LocalEnvironment { resources, project, bound, .. } = self.environment;
+        let (state, mut relay) = (self.claim.state(), Relays::new(&resources.instances));
         let runtime = (&self.engine()?.docker, project);
         let expecting = awaited(runtime, resources.instances.iter().map(Instance::name), &state.services, *bound).await?;
         relay.retain(runtime, &state.services, expecting, *bound).await?;

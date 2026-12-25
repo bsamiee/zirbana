@@ -27,7 +27,7 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
-use zirbana_postgres::pgbouncer;
+use zirbana_postgres::installation::POOLER;
 use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Interruption, Reason};
 use zirbana_state::Scope;
 
@@ -215,7 +215,7 @@ impl<'plan> Planning<'plan> {
             [Segment::Instance(_), Segment::Runtime] => {
                 let held = self.placement.instance(address).and_then(|held| Some((held, held.placed.machine()?.name())));
                 let units = held.into_iter().flat_map(|(held, on)| {
-                    let pooler = matches!(held.placed.hosting, Hosting::Machine { engine: ServiceEngine::Postgres, .. }).then_some(Some(pgbouncer::NAME));
+                    let pooler = matches!(held.placed.hosting, Hosting::Machine { engine: ServiceEngine::Postgres, .. }).then_some(Some(POOLER));
                     iter::once(None).chain(pooler).filter_map(move |role| Some((on, unit(project, held.name(), role).ok()?)))
                 });
                 units.collect()
@@ -349,7 +349,8 @@ impl<'plan> Planning<'plan> {
             };
             iter::once(held).chain(attached)
         });
-        let left = self.topology.obsolete(self.state).into_iter().map(|address| Ok(Wanted::new(address, Goal::Withdrawn, Value::Null)));
+        let is_reviewed = |address: &Address| !matches!(address.segments(), [Segment::Network(name), Segment::Subnet(_), ..] if !self.inventory.connectivity.contains_key(name));
+        let left = self.topology.obsolete(self.state).into_iter().filter(is_reviewed).map(|address| Ok(Wanted::new(address, Goal::Withdrawn, Value::Null)));
         Ok(zones.chain(networks).chain(assets).chain(left).collect::<Result<_, serde_json::Error>>()?)
     }
 
@@ -553,17 +554,20 @@ impl<'plan> Relations<'plan> {
         let enters_at = |asset: &Segment| gateway.as_ref().is_some_and(|gateway| self.moves_to(asset, gateway.name()));
         let takes_over = |host: &Name| self.places.values().any(|place| place.on == Some(host) && place.left().is_some());
         match (of.address.segments(), on.address.segments()) {
-            ([Segment::Network(_), Segment::Subnet(_)], [Segment::Network(_)])
-            | ([Segment::Network(_), Segment::Ingress], [Segment::Network(_)] | [Segment::Network(_), Segment::Subnet(_)])
-            | ([Segment::Network(_), Segment::Subnet(_), Segment::RouteTable] | [Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
+            ([Segment::Network(_), Segment::Subnet(_) | Segment::Ingress], [Segment::Network(_)])
+            | ([Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
             | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime], [Segment::Zone(_), Segment::Tunnel])
             | ([Segment::Machine(_), Segment::Artifacts] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Runtime])
             | ([Segment::Machine(_), Segment::Daemons | Segment::Release], [Segment::Machine(_), Segment::Services])
             | ([Segment::Instance(_), Segment::Release], [Segment::Instance(_)])
             | ([Segment::App(_) | Segment::Container(_), Segment::Ingress], [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)]) => needs(is_same),
 
-            ([Segment::Network(_), Segment::Subnet(cidr), Segment::Gateway | Segment::RouteTable], [Segment::Network(_), Segment::Subnet(held)])
-            | ([Segment::Network(_), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Network(_), Segment::Subnet(held), Segment::Gateway]) => needs(is_same && cidr == held),
+            ([Segment::Network(_), Segment::Subnet(_)], [Segment::Network(_), Segment::Subnet(_)]) => after(is_same && !is_leaving && on.is_leaving()),
+            ([Segment::Network(_), Segment::Ingress], [Segment::Network(_), Segment::Subnet(_)])
+            | ([Segment::Network(_), Segment::Subnet(_), Segment::Gateway | Segment::RouteTable], [Segment::Network(_), Segment::Ingress]) => needs(is_same && !is_leaving && !on.is_leaving()),
+            ([Segment::Network(network), Segment::Subnet(cidr), Segment::Gateway | Segment::RouteTable], [Segment::Network(_), Segment::Subnet(held)])
+            | ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Network(_), Segment::Subnet(held), Segment::Gateway]) =>
+                needs(is_same && !is_leaving && (cidr == held || topology.uplink(network, cidr).as_ref() == Some(held))),
             ([Segment::Network(_), Segment::Peering(peer)], [Segment::Network(network)]) => needs(!is_leaving && (is_same || peer == network)),
             ([Segment::Network(network), Segment::Subnet(_), Segment::RouteTable], [Segment::Network(_), Segment::Peering(peer)]) => needs(!on.is_leaving() && (is_same || network == peer)),
             ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Machine(hop), Segment::Forwarding]) => needs(topology.routes_through(network, cidr, hop)),

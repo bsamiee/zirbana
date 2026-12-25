@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::config::Builder;
 use aws_sdk_ec2::types::{
-    Address, Filter, Image, ImageState, Instance, InstanceStateName, InternetGateway, NetworkInterface, ResourceType, RouteTable, SecurityGroup, Snapshot, Subnet, Tag, TagSpecification, Volume,
-    VolumeState, Vpc, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode as PeeringCode,
+    Address, Filter, Image, ImageState, Instance, InstanceStateName, InternetGateway, NatGateway, NetworkAcl, NetworkInterface, ResourceType, RouteTable, SecurityGroup, Snapshot, Subnet, Tag,
+    TagSpecification, Volume, VolumeState, Vpc, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode as PeeringCode,
 };
 use aws_types::SdkConfig;
 use futures::future::BoxFuture;
@@ -47,11 +47,14 @@ pub struct Regional<Native> {
 
 impl<N: Native> Regional<N> {
     pub fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
-        let (id, tags) = (self.native.id().ok_or_else(|| ProviderError::incomplete(PROVIDER, "an EC2 resource"))?, self.native.marks());
-        let name = marks(tags).find(|(key, name)| *key == "Name" && !name.is_empty()).map(|(_, name)| name.to_owned());
-        let location = Location { region: Some(self.region.clone()), zone: None };
-        Ok(Observation { name, location, ..Observation::new(id, id, owner(tags), ready, observed) })
+        Ok(Observation { location: Location { region: Some(self.region.clone()), zone: None }, ..observation(&self.native, ready, observed)? })
     }
+}
+
+pub fn observation<T>(native: &impl Native, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
+    let (id, tags) = (native.id().ok_or_else(|| ProviderError::incomplete(PROVIDER, "an EC2 resource"))?, native.marks());
+    let name = marks(tags).find(|(key, name)| *key == "Name" && !name.is_empty()).map(|(_, name)| name.to_owned());
+    Ok(Observation { name, ..Observation::new(id, id, owner(tags), ready, observed) })
 }
 
 macro_rules! paged {
@@ -93,6 +96,10 @@ natives! {
         paged!(describe_instances)(client, filters).map_ok(|reservation| stream::iter(reservation.instances.into_iter().flatten().map(Ok))).try_flatten()
     }) [terminate_instances instance_ids] except is_ended;
     InternetGateway internet_gateway_id tags (paged!(describe_internet_gateways));
+    NatGateway nat_gateway_id tags (|client: &Client, filters| {
+        items(client.describe_nat_gateways().set_filter(filters).into_paginator().items().send(), "call ec2.describe_nat_gateways")
+    }) [delete_nat_gateway nat_gateway_id];
+    NetworkAcl network_acl_id tags (paged!(describe_network_acls));
     NetworkInterface network_interface_id tag_set (paged!(describe_network_interfaces));
     RouteTable route_table_id tags (paged!(describe_route_tables)) [delete_route_table route_table_id];
     SecurityGroup group_id tags (paged!(describe_security_groups));
@@ -101,7 +108,7 @@ natives! {
     Volume volume_id tags (paged!(describe_volumes)) [delete_volume volume_id] except |held: &Self| matches!(held.state(), Some(VolumeState::Deleted | VolumeState::Deleting));
     Vpc vpc_id tags (paged!(describe_vpcs)) [delete_vpc vpc_id];
     VpcPeeringConnection vpc_peering_connection_id tags (paged!(describe_vpc_peering_connections)) [delete_vpc_peering_connection vpc_peering_connection_id]
-        except |held: &Self| matches!(held.status().and_then(|status| status.code()), Some(PeeringCode::Deleted | PeeringCode::Rejected | PeeringCode::Expired | PeeringCode::Failed));
+        except |held: &Self| matches!(held.status().and_then(|status| status.code()), Some(PeeringCode::Deleted | PeeringCode::Rejected | PeeringCode::Expired));
 }
 
 fn own(filters: Option<&Vec<Filter>>) -> Option<Vec<String>> { filters.is_none().then(|| vec!["self".to_owned()]) }

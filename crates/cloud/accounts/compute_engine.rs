@@ -228,11 +228,12 @@ resources! {
         Location::Zone(zone) => Instances instances (Zone zone) (InstancesSetLabelsRequest on instance) [
             add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest, resume ResumeRequest,
             set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest,
-            update UpdateRequest
+            update UpdateRequest, update_network_interface UpdateNetworkInterfaceRequest
         ];
     }
     Network description network of Networks networks () { Location::Global => Networks networks (Global) () [add_peering AddPeeringRequest, remove_peering RemovePeeringRequest]; }
     Route description route of Routes routes () { Location::Global => Routes routes (Global) () []; }
+    Router description router of Routers routers (Region region) { Location::Region(region) => Routers routers (Region region) () [patch PatchRequest]; }
     Snapshot labels snapshot of Snapshots snapshots () { Location::Global => Snapshots snapshots (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest]; }
     Subnetwork description subnetwork of Subnetworks subnetworks (Region region) { Location::Region(region) => Subnetworks subnetworks (Region region) () []; }
 }

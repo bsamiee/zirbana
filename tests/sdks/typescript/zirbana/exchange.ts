@@ -49,7 +49,7 @@ export const exchanged = async (context: TestContext, exchange: Exchange, handle
 export const delivered = (payload: string, attempt = 1, headers = '{}') =>
     Buffer.from(`{"work":{"id":"a","delivery":"a${attempt}","attempt":${attempt},"enqueued":"2026-12-24T08:00:01Z","headers":${headers},"payload":${payload}}}\n`);
 
-export const asked = (kind: 'step' | 'sleep' | 'wait' | 'recorded', line: object) => ({ [kind]: { delivery: 'a1', ...line } });
+export const asked = (kind: 'step' | 'sleep' | 'wait' | 'recorded', line: object) => ({ [kind]: { delivery: 'a1', request: 1, ...line } });
 
 export const played = (first: Exchange['turns'][number], ...rest: Exchange['turns']): Exchange =>
     ({ turns: [{ ...first, raw: delivered('null').toString('latin1') }, ...rest, quiet] });

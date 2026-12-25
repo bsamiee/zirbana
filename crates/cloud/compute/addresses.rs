@@ -28,16 +28,27 @@ pub struct Address {
     pub assigned: Vec<Attachment>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AddressFamily {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressFamily<'input> {
     Ipv4,
-    Ipv6,
+    Ipv6(Option<SubnetRange<'input>>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubnetRange<'input> {
+    pub subnet: &'input str,
+    pub endpoint: Endpoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endpoint {
+    Machine,
+    LoadBalancer,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'input> {
-    pub family: AddressFamily,
+    pub family: AddressFamily<'input>,
     pub machine: Option<&'input Observation<Machine>>,
 }
 

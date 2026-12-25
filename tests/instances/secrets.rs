@@ -13,7 +13,10 @@ const SHARED: &str = r#"{
     "network": { "tailscale.tailnet": { "tailnet": "example.org" } },
     "state": { "cloudflare.r2": { "bucket": "company-state" } },
     "hosted": [{ "digitalocean.spaces": { "region": "sfo3" } }],
-    "apps": [{ "id": "app:portfolio", "source": { "node": { "path": "./portfolio", "secrets": ["NPM_TOKEN"] } }, "settings": { "logLevel": "info", "stripeKey": { "secret": {} } }, "processes": { "web": {} } }],
+    "apps": [{
+        "id": "app:portfolio", "source": { "node": { "path": "./portfolio", "secrets": ["NPM_TOKEN"] } },
+        "settings": { "logLevel": "info", "stripeKey": { "secret": {} } }, "processes": { "web": {} }
+    }],
     "environments": [{ "id": "environment:production", "machines": [
         { "id": "machine:web-1", "capacity": { "ssh": { "host": "203.0.113.7" } } },
         { "id": "machine:web-2", "capacity": { "ssh": { "host": "203.0.113.8" } }, "connection": { "identity": { "sshAgent": {} } } }

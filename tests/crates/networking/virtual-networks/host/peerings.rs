@@ -1,15 +1,19 @@
 use core::error::Error;
+use core::iter;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use futures::TryStreamExt;
 use uuid::Uuid;
+use zirbana_accounts_tests::{Bytes, Cloud, Moto, Outcome, Reply, Request, online};
+use zirbana_docker_tests::cloud;
 use zirbana_virtual_networks::resources::{IngressRule, NextHop, Resource, State};
 use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::cloud::started;
+use crate::cloud::{connected, started};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -21,10 +25,28 @@ fn network(range: &str, subnet: &str, peers: &[&str]) -> Result<NetworkSpec, ipn
         owner: Uuid::new_v5(&Uuid::NAMESPACE_URL, range.as_bytes()),
         source: Source::Create,
         prefixes: BTreeSet::from([range.parse()?]),
+        ipv6: false,
         subnets: BTreeMap::from([(subnet.parse()?, held)]),
         peers: peers.iter().map(|peer| (*peer).to_owned()).collect(),
         ingress: None,
     })
+}
+
+#[derive(Debug)]
+struct Refusing(Moto);
+
+#[async_trait]
+impl Cloud for Refusing {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let is_told = request.body().starts_with(b"Action=DescribeVpcPeeringConnections");
+        let (head, body) = self.0.answer(request).await.into_parts();
+        let told = if is_told { String::from_utf8_lossy(&body).replace("pending-acceptance", "failed").into() } else { body };
+        Reply::from_parts(head, told)
+    }
+
+    async fn reset(&self) -> Outcome { self.0.reset().await }
+
+    fn is_near(&self) -> bool { self.0.is_near() }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -63,4 +85,20 @@ async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> R
     assert!(left.iter().all(|held| matches!(held, Resource::Network(_) | Resource::Subnet(_) | Resource::Firewall(_))), "the peering leaves with its routes: {left:?}");
     assert_eq!(left.len(), 5, "both networks, their subnets and the firewall stay");
     Ok(())
+}
+
+#[test]
+fn a_peering_that_fails_tells_its_reason_and_stands_in_no_removal() -> Outcome {
+    online(Refusing(Moto::ec2(cloud()?)), async |internet| {
+        let networks = Arc::new(connected(&internet.address).await) as Arc<dyn Networks>;
+        let specs = [("shop", network("10.20.0.0/16", "10.20.1.0/24", &["warehouse"])?), ("warehouse", network("10.30.0.0/16", "10.30.1.0/24", &[])?)];
+        let peered = Topology::new(specs.map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), spec)), BTreeMap::new())?;
+        let refused = peered.reconcile(None, SETTLES).await.err().ok_or("a failed peering settles")?;
+        let causes = iter::successors(Some(&refused as &(dyn Error + 'static)), |&cause| cause.source()).map(ToString::to_string).collect::<Vec<_>>();
+        assert!(causes.iter().any(|cause| cause.contains("peering with shop of warehouse: Pending Acceptance by")), "the refusal holds the status message of the provider: {causes:?}");
+        Topology::new([], BTreeMap::new())?.reconcile(Some(&peered), SETTLES).await?;
+        let left = networks.discover().try_filter(|found| core::future::ready(found.owner.is_some())).try_collect::<Vec<_>>().await?;
+        assert_eq!(left, [], "both networks leave while the failed peering is still listed");
+        Ok(())
+    })
 }

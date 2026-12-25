@@ -190,22 +190,22 @@ text! {
         r"[a-z0-9-]+-cert(?:-v01@openssh\.com)? AAAA[A-Za-z0-9+/]+={0,2}(?: [^\n]*)?\s*"
     );
     KeyExchange(
-        named "an SSH key exchange such as `mlkem768x25519-sha256`, `curve25519-sha256`, `ecdh-sha2-nistp256` or `diffie-hellman-group16-sha512`",
+        verbatim "an SSH key exchange such as `mlkem768x25519-sha256`, `curve25519-sha256`, `ecdh-sha2-nistp256` or `diffie-hellman-group16-sha512`",
         concat!(
             r"mlkem768(?:x25519|nistp256)-sha256|mlkem1024nistp384-sha384|curve25519-sha256(?:@libssh\.org)?|ecdh-sha2-nistp(?:256|384|521)",
             "|diffie-hellman-group(?:-exchange-sha(?:1|256)|1-sha1|14-sha(?:1|256)|1[5-8]-sha512)"
         )
     );
     HostKeyAlgorithm(
-        named "an SSH host key algorithm such as `ssh-ed25519`, `ecdsa-sha2-nistp256` or `rsa-sha2-512`",
+        verbatim "an SSH host key algorithm such as `ssh-ed25519`, `ecdsa-sha2-nistp256` or `rsa-sha2-512`",
         "ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|rsa-sha2-(?:256|512)|ssh-rsa|ssh-mldsa(?:44-ed25519|87-p384)"
     );
     Cipher(
-        named "an SSH cipher such as `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` or `aes256-ctr`",
+        verbatim "an SSH cipher such as `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` or `aes256-ctr`",
         r"chacha20-poly1305@openssh\.com|aes(?:128|256)-gcm@openssh\.com|aes(?:128|192|256)-(?:ctr|cbc)"
     );
-    Mac(named "an SSH message authentication code such as `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512`", r"hmac-sha(?:1|2-256|2-512)(?:-etm@openssh\.com)?");
-    Compression(named "an SSH compression: `none`, `zlib` or `zlib@openssh.com`", r"none|zlib(?:@openssh\.com)?");
+    Mac(verbatim "an SSH message authentication code such as `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512`", r"hmac-sha(?:1|2-256|2-512)(?:-etm@openssh\.com)?");
+    Compression(verbatim "an SSH compression: `none`, `zlib` or `zlib@openssh.com`", r"none|zlib(?:@openssh\.com)?");
 }
 
 // --- [CAPACITY]
@@ -261,6 +261,8 @@ impl Capacity {
     #[must_use]
     pub fn security_groups(&self) -> &[ProviderName] { if let Self::Aws(aws::Ec2 { launch: Some(launch), .. }) = self { &launch.security_groups } else { &[] } }
 
+    pub(crate) fn launch_subnet(&self) -> Option<&str> { self.offering()?.subnet }
+
     #[must_use]
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
 }
@@ -272,6 +274,7 @@ pub(crate) struct Offering<'machine> {
     pub(crate) lacks: Option<&'static str> = None,
     pub(crate) login: Login = Login::Any,
     pub(crate) unattached: bool = false,
+    pub(crate) subnet: Option<&'machine str> = None,
     pub(crate) private: bool = false,
     pub(crate) assets: &'static [Kind] = &[Kind::Disk, Kind::Snapshot, Kind::Address, Kind::Image],
     pub(crate) options: &'static [AssetOption] = &[],

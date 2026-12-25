@@ -13,6 +13,7 @@ pub const NETWORK_API: &str = "2026-03-01";
 
 pub const VIRTUAL_MACHINES: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "virtualMachines", version: COMPUTE_API };
 pub const NETWORK_INTERFACES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "networkInterfaces", version: NETWORK_API };
+pub const PUBLIC_ADDRESSES: ResourceType = ResourceType { name: "publicIPAddresses", ..NETWORK_INTERFACES };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

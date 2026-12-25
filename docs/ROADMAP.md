@@ -33,7 +33,7 @@ Works: `.github/workflows/release.yml` builds the engine for Linux and Apple sil
 Within reach: fixtures find their project from any folder below it (`source_root` in `deployment/development/fixtures.rs`). Commands look in the current folder alone.
 
 Missing:
-- First version on npm, PyPI, NuGet and GitHub. npm accepts the login of the workflow only for packages that exist, so its owner publishes each once by hand
+- First version on npm, PyPI, NuGet and GitHub. npm accepts the workflow only for packages that exist, so their owner publishes each once by hand
 - Libraries on crates.io, for which the workflow has no step, each without clients that its user does not call
 - `init`, which finds the apps of a repository by the files that builds read, and writes a definition for this computer and one machine
 - Version range between engine and SDK. They refuse each other unless equal (`Version` in `definition/project/project.rs`)
@@ -128,11 +128,12 @@ Works: timers on the machine archive PostgreSQL and `kv()` without a client, and
 Within reach: `Server::recover` restores an archive beside the live database, and `Server::switch` exchanges both names in one transaction (`databases/postgres/docker/backup.rs`). `Engine::recover` puts an archive back into a `kv()` server and keeps its former data (`databases/valkey/container.rs`). `Capture::retain_until` in `storage/backup` locks an archive.
 
 Missing:
-- `backup restore` for databases and `kv()`, which shows what differs, pauses writers and relay, exchanges the data and keeps the former one until a stated end
+- `backup restore` for databases and `kv()`, which shows what differs and pauses writers and relay for the exchange
+- Former data that a restore keeps until a stated end
 - Restores onto a new machine after the old one is gone
 - Archives of declared volumes and buckets, and a warning for durable data without any
 - Lock on archives, and a credential for deletion that writers do not hold
-- Receipts of relayed messages kept as long as the oldest archive. They last one day, and an older restore can repeat or lose messages
+- Refusal of an archive older than the receipts of relayed messages, as restoring it can repeat or lose messages
 - Volumes of an environment whose state is lost, opened without the passwords it held. `mark` takes back only the machines and disks under them
 
 Done when the only machine is deleted at its supplier, and one `apply` and one restore bring back every app with the data of the last archive.
@@ -262,7 +263,7 @@ Done when an operator finds a failed payout by its order, reads the cause and re
 
 Shop, marketplace and ledger may charge a card once, whatever crashes in between.
 
-Works: every SDK sends a job inside the app's transaction. In TypeScript, Python and Rust recorded steps are read back after a crash (`messaging/jobs/workflow.rs`). Keys prevent a second job only while the first one is unfinished.
+Works: every SDK sends a job inside the app's transaction. Recorded steps are read back by name after a crash, also side by side and inside one another (`messaging/jobs/workflow.rs`). Steps, signals, schedules and streams are the same in TypeScript, Python, .NET and Rust. Keys prevent a second job only while the first one is unfinished.
 
 Within reach: `Delivery::complete_in_transaction`, `step_in_transaction` and `idempotency_key` commit app data with a job and name an outside effect alike on every attempt. Rust alone offers them, over SQL that workers of every language may call.
 
@@ -270,7 +271,7 @@ Missing:
 - Those operations in TypeScript, Python and .NET
 - Keys that stay taken for a stated time after their job ended
 - Unknown outcome for a step whose reply was lost, with the supplier's receipt and a lookup before any repeat
-- Steps, signals, schedules and streams in .NET, and steps that run side by side
+- Records that name the enclosing step, so that an inner step can share its name with a later one
 
 Done when a worker is killed at each point between a charge and its record, and the supplier's test account shows one charge per order.
 
@@ -331,14 +332,13 @@ All ten companies work this way every day. This phase completes none of them and
 
 ### [03.1]-[EDITING]
 
-Works: `up` runs each app against its real services and keeps their data. It watches nothing. Each edit is another `up`, with a new image, a stopped and started container and every `release` task again (`deployment/development/start.rs`).
+Works: `up` runs each app against its real services and keeps their data. It follows edits of the source, definition and schema folders, and the old processes serve on when one fails. Each edit still takes a new image, a stopped and started container and, for a changed app, its `release` tasks again (`deployment/development/edits.rs`).
 
 Within reach: `Docker::upload_archive` in `containers/docker` puts files into a running container. Build recipes already separate dependencies from source (`Steps` in `containers/build/definition.rs`).
 
 Missing:
 - Images with the dependencies alone, into which changed files go, and processes that reload or restart
-- New images when a dependency or build input changes, while the running one stays until its successor is built
-- Changes of schema, settings and definition in a running session
+- New values of settings from the shell in a running session
 - `release` tasks that run when their own input changed
 - One process outside its container under a debugger, reached by the others
 
@@ -346,7 +346,7 @@ Done when an edit in a Node, Python, .NET and Rust app answers without a new ima
 
 ### [03.2]-[SESSIONS]
 
-Works: `up` prints the addresses once everything has ended, and nothing before. It reports no later crash and no logs.
+Works: `up` prints the addresses once everything runs, and what differs after each edit. Before that, it shows its steps with `-v` alone. It reports no later crash and no logs.
 
 Within reach: `Dependencies::needed` selects what one app uses, as `exec` does. `Build.observer` reports each build step. `OtlpReceiver`, its store and its viewer in `observability/telemetry` form a local dashboard that `up` never starts. `Client::status` in `hosts/leases` lists every session and its holders.
 
@@ -392,7 +392,7 @@ Done when the suite of an app with a queue, a bucket and a cache runs in paralle
 
 TypeScript, Python, C# and Rust are the target languages of the brief. No company depends on one of them, so this entry waits for the others.
 
-Works: definitions in TypeScript and Python, app readers in five targets, named SQL queries in Node and Python. Payloads arrive without a type outside Rust.
+Works: definitions in TypeScript and Python, app readers in five targets, named SQL queries in Node and Python. `message` on a queue or stream states its type as a JSON Schema, and the readers of TypeScript, Python and C# apps give it to `send` and `job.payload` (`definition/configuration/messages.rs`).
 
 Within reach: `Project::from_json` compiles a document from any program, and no command accepts one. `statements::describe` in `databases/postgres` returns the types of a query without a language. `zirbana-resources` and the .NET package read a connection in a library that has no definition.
 
@@ -400,7 +400,8 @@ Missing:
 - Definitions in C# and Rust, and a document as input for programs that create tenants or cells
 - Named queries in Rust and .NET
 - Every query of an app with a repeated column or a clashing row type, named by one run of `generate`
-- Message types on a queue, checked by sender and receiver
+- Messages checked against their declared type as they are sent and received, beyond what the type checker of an app sees
+- Message schemas with `$ref` and `additionalProperties`, and typed connections for Rust, JavaScript and browser apps
 - Shared connection types for TypeScript and Python libraries
 
 Done when a C# team declares, deploys and tests a backend with a typed queue without a file in another language.
@@ -423,7 +424,6 @@ Missing:
 - Process references that work across machines
 - Encryption between any machines of an environment: enrollment, removal, and a network that needs no account
 - Names and certificates for private routes, which answer plain HTTP to callers that resolve the name themselves
-- Outbound traffic from a stated address at AWS, Google Cloud and Azure as at DigitalOcean, for partners that admit addresses
 - Plans that name each path that carries data unencrypted
 
 Done when a web app at one supplier calls a worker and a database at another, a capture between them shows no plain text, and a removed machine reaches neither.
@@ -452,7 +452,6 @@ Missing:
 - Drain, replacement and resize of one machine after another, with capacity ready first
 - Replacement under the same name, with its disks
 - Returning machines that serve nothing before they match the last release
-- Servers that a team keeps and takes out of an environment, left without engine, units and containers
 
 Needs the [controller](#022-controller), [storage](#015-storage) and [entrances](#042-entrances).
 
@@ -464,11 +463,11 @@ Shop and developer platform learn from customers that a release is broken. Marke
 
 Works: releases start all copies beside the old ones and switch each app once. Open connections get `keep.stop.within`, then they are cut. After the switch nothing is measured. Deploying one checkout to a second environment reuses the image in a shared `registry`.
 
-Within reach: `Proxy::restore` returns the earlier routes. `observability/telemetry` compares latency and errors between deployments.
+Within reach: `Proxy::restore` returns the earlier routes. `observability/telemetry` compares latency and errors between deployments. `ServerSpec::unserved_copies` in `databases/postgres` counts the copies for which a server has no direct connection, which is the size of a batch. `deployment/apply/releases.rs` starts all copies at once.
 
 Missing:
 - Observation after the switch, in which errors, latency or restarts return the app to its predecessor
-- Batches, for apps that cannot run twice at once because of memory, a GPU, a volume or database connections. Plans count the copies without a direct connection (`ServerSpec::unserved_copies`), and `deployment/apply/releases.rs` still starts all at once. It has to start as many as are served, and stop as many old ones before the next
+- Batches, for apps that cannot run twice at once because of memory, a GPU, a volume or database connections
 - Time to drain connections apart from the time to stop
 - Release of one environment as the input of another, with that environment's settings, routes and approval
 
@@ -513,11 +512,10 @@ Done when a table dropped at 14:03 is back as of 14:02, and a killed primary is 
 
 ### [04.7]-[QUEUES_ACROSS_MACHINES]
 
-Works: the relay moves committed messages between databases of one machine. `OutboxRelay::with_destination` in `messaging/jobs` accepts any PostgreSQL server with TLS, and `Binding` in `deployment/worker.rs` gives it a port without a host.
+Works: the relay moves committed messages between databases of one machine. It reads its routes from the queues of its source and follows a changed destination without a restart. `OutboxRelay::with_destination` in `messaging/jobs` accepts the login of any PostgreSQL server with TLS, and `Login` in `deployment/worker.rs` gives it a port without a host. A plan that parts a queue from a sender that stays is refused (`Schedule::parted` in `infrastructure/placement`).
 
 Missing:
 - Delivery between machines and to a hosted database
-- Routes that a relay reads from the queues of its databases, which already state them
 - Queues moved to another database with their receipts, steps, delays and positions
 
 Needs [private paths](#041-private_paths).
@@ -725,8 +723,9 @@ Missing:
 - Password of the administrator for `existing` and `adopt` at Cloud SQL and Azure
 - Schema, queues and streams on a hosted server. Queues need PostgreSQL 19
 - Comparison of a declared schema in a scratch database on the hosted server, as [decided](design/postgresql.md#08-not_built)
-- Former server of a `backup restore` (`deployment/continuity/restoration.rs`), removed with `destroy --delete`. State keeps its ID and nothing reads it. The plan also lacks the price of the new server and how far back its supplier's log reaches
-- Return of a server that is already deleted, from the final backup of Cloud SQL or RDS or within the five days of Azure
+- Removal of the server that a `backup restore` replaced, with `destroy --delete`. State keeps its ID (`deployment/continuity/restoration.rs`)
+- Price of the new server in the plan of a `backup restore`, and how far back the log of its supplier reaches
+- Restore of a deleted server, from the final backup of Cloud SQL or RDS or within the five days of Azure
 - Databases that the team runs elsewhere, by address and secret
 - One trial of each operation on a real account
 
@@ -777,7 +776,8 @@ Missing:
 - Accounts by name, each with its kind of login. Another account cannot use the login of the computer
 - Resources that Zirbana has no model for, with plan, drift and removal
 - Orders into a targeted capacity reservation at AWS
-- Quotas of a new machine's boot disk and public address, of a growing disk, of an image, and of provisioned IOPS and throughput
+- Quotas that the boot disk and public address of a new machine take
+- Quotas of growing disks, images, IOPS and throughput
 
 Done when an account with ten servers, a network and a zone becomes a definition whose first plan changes nothing.
 
@@ -1014,21 +1014,21 @@ Done when a faulty update stops at its first stage, and the rest of the fleet ne
 
 No company of the brief needs these capabilities. Each waits for the event that brings it in.
 
-| [INDEX] | [CAPABILITY]                                         | [EVENT]                                              |
-| :-----: | :--------------------------------------------------- | :--------------------------------------------------- |
-|  [01]   | Kubernetes, K3s and hosted compute                   | Team that must run in a cluster it does not own      |
-|  [02]   | OVHcloud, Scaleway, Vultr, Linode                    | Team that orders there, as `ssh` runs their servers  |
-|  [03]   | SQS, Pub/Sub, Service Bus, Cloudflare Queues         | Consumer that already reads from one                 |
-|  [04]   | GitLab and Forgejo                                   | Team whose code is there                             |
-|  [05]   | SMS and feature flags                                | Company that names them                              |
-|  [06]   | Signed images, scans and their policy                | Audit that asks for evidence beyond a digest         |
-|  [07]   | Relationship authorization, child workflows          | Rights or runs that an app cannot keep in its tables |
-|  [08]   | Google Cloud Storage and Azure Blob for app buckets  | App that needs one, as both serve state and backups  |
-|  [09]   | ElastiCache, Memorystore, Upstash, cluster mode      | Cache larger than one server                         |
-|  [10]   | RFC 2136, zone transfer, DNSSEC                      | Domain that stays on a company's own name servers    |
-|  [11]   | IPv6 inside networks, NetBird routes, peering owners | Network that a team cannot address otherwise         |
-|  [12]   | Provider load balancers, private endpoints, Envoy    | Traffic beyond what entrances take                   |
-|  [13]   | RustFS, Garage, Neon, Supabase                       | Guarantee that a supported supplier lacks            |
-|  [14]   | Public status page                                   | Customer that asks for one                           |
+| [INDEX] | [CAPABILITY]                                        | [EVENT]                                              |
+| :-----: | :-------------------------------------------------- | :--------------------------------------------------- |
+|  [01]   | Kubernetes, K3s and hosted compute                  | Team that must run in a cluster it does not own      |
+|  [02]   | OVHcloud, Scaleway, Vultr, Linode                   | Team that orders there, as `ssh` runs their servers  |
+|  [03]   | SQS, Pub/Sub, Service Bus, Cloudflare Queues        | Consumer that already reads from one                 |
+|  [04]   | GitLab and Forgejo                                  | Team whose code is there                             |
+|  [05]   | SMS and feature flags                               | Company that names them                              |
+|  [06]   | Signed images, scans and their policy               | Audit that asks for evidence beyond a digest         |
+|  [07]   | Relationship authorization, child workflows         | Rights or runs that an app cannot keep in its tables |
+|  [08]   | Google Cloud Storage and Azure Blob for app buckets | App that needs one, as both serve state and backups  |
+|  [09]   | ElastiCache, Memorystore, Upstash, cluster mode     | Cache larger than one server                         |
+|  [10]   | RFC 2136, zone transfer, DNSSEC                     | Domain that stays on a company's own name servers    |
+|  [11]   | IPv6 in new subnets outside AWS, peering owners     | Network that a team cannot address otherwise         |
+|  [12]   | Provider load balancers, private endpoints, Envoy   | Traffic beyond what entrances take                   |
+|  [13]   | RustFS, Garage, Neon, Supabase                      | Guarantee that a supported supplier lacks            |
+|  [14]   | Public status page                                  | Customer that asks for one                           |
 
 Clusters are a target in the scope of the brief, and the code has no trace of them.

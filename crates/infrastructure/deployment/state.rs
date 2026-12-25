@@ -11,6 +11,7 @@ use serde_with::{DisplayFromStr, TryFromInto, serde_as, skip_serializing_none};
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::assets::Asset;
+use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::network::{INTERNET, Subnet, Vpc};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
@@ -100,6 +101,7 @@ pub struct Snapshot {
     pub volumes: BTreeMap<Name, Name>,
     #[serde(skip_serializing_if = "record::Record::is_empty")]
     pub services: record::Record,
+    pub(crate) kept: BTreeMap<Address, record::Volumes>,
     pub declared: Option<Box<Environment>>,
     pub checkout: Option<Checkout>,
     pending: BTreeMap<Address, DeploymentIdentity>,
@@ -192,7 +194,7 @@ impl Snapshot {
             let segment = |cidr| Address::from(&network.id).child(Segment::Subnet(cidr));
             let earlier = prior.networks.iter().filter(|before| before.id == network.id).flat_map(|before| &before.subnets).collect::<Vec<_>>();
             let kept = network.subnets.iter().map(|subnet| {
-                let is_free = subnet.routes.iter().all(|route| !INTERNET.contains(&route.to)) && live(&segment(subnet.cidr).child(Segment::Gateway));
+                let is_free = subnet.routes.iter().all(|route| route.to != INTERNET[0]) && live(&segment(subnet.cidr).child(Segment::Gateway));
                 let gateway = earlier.iter().find(|before| is_free && before.cidr == subnet.cidr).and_then(|before| before.nat.clone());
                 Subnet { nat: subnet.nat.clone().or(gateway), ..subnet.clone() }
             });
@@ -280,9 +282,14 @@ impl Snapshot {
         self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.stored_in(address).is_some());
     }
 
+    pub(crate) fn former<'state>(&'state self, named: &'state Environment) -> impl Iterator<Item = &'state Machine> {
+        let recorded = self.declared.iter().flat_map(|declared| &declared.machines);
+        recorded.filter(|held| matches!(held.capacity, Capacity::Ssh(_)) && self.hosts.contains_key(held.id.name()) && named.machines.iter().all(|stated| stated.id != held.id))
+    }
+
     pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {
         let stated = named.machines.iter().map(|machine| &machine.id).chain(named.retire_machines.iter().map(|request| &request.machine)).map(Address::from);
-        let needed = stated.chain(self.volumes.values().map(|on| machine(on, None))).collect::<BTreeSet<_>>();
+        let needed = stated.chain(self.former(named).map(|held| Address::from(&held.id))).chain(self.volumes.values().map(|on| machine(on, None))).collect::<BTreeSet<_>>();
         let recorded = self.records.keys().filter(|address| address.kind() == Kind::Machine && self.is_borrowed(address)).cloned();
         let known = self.hosts.keys().map(|name| machine(name, None)).chain(recorded).unique();
         known.filter(move |address| !needed.contains(address) && (self.is_borrowed(address) || self.record(address).is_none_or(Record::is_vacant)))
@@ -448,7 +455,8 @@ impl Snapshot {
         let hosts = differing(&base.hosts, &self.hosts, PartialEq::eq).map(|name| Address::from(Segment::Machine(name.clone())));
         let releases = differing(&base.pending, &self.pending, PartialEq::eq).chain(differing(&base.releases, &self.releases, PartialEq::eq));
         let [held, next] = [base, self].map(|held| (&held.declared, &held.checkout, held.release_key.as_ref().map(ExposeSecret::expose_secret)));
-        let records = differing(&base.records, &self.records, PartialEq::eq).chain(differing(&base.last_runs, &self.last_runs, PartialEq::eq)).chain(releases).cloned();
+        let records = differing(&base.records, &self.records, PartialEq::eq).chain(differing(&base.last_runs, &self.last_runs, PartialEq::eq)).chain(differing(&base.kept, &self.kept, PartialEq::eq));
+        let records = records.chain(releases).cloned();
         records.chain(hosts).chain(services).chain((held != next).then(environment)).collect()
     }
 
@@ -458,7 +466,8 @@ impl Snapshot {
         let volumes = entries(&self.volumes, &is_included, |name, _| self.services.address(name), |volumes| Self { volumes, ..Self::default() });
         let services = entries(&self.services.instances, &is_included, |name, held| held.address(name), |instances| Self { services: record::Record { instances }, ..Self::default() });
         let last_runs = entries(&self.last_runs, &is_included, |task, _| task.clone(), |last_runs| Self { last_runs, ..Self::default() });
-        records.chain(hosts).chain(volumes).chain(services).chain(last_runs).fold(BTreeMap::new(), placed)
+        let kept = entries(&self.kept, &is_included, |container, _| container.clone(), |kept| Self { kept, ..Self::default() });
+        records.chain(hosts).chain(volumes).chain(services).chain(last_runs).chain(kept).fold(BTreeMap::new(), placed)
     }
 
     fn split(&self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
@@ -469,10 +478,11 @@ impl Snapshot {
         pending.chain(releases).chain(own.filter(|(address, _)| is_included(address))).fold(self.objects(&is_included), placed)
     }
 
-    fn join(&mut self, Self { records, hosts, volumes, services, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ }: Self) {
+    fn join(&mut self, Self { records, hosts, volumes, services, kept, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ }: Self) {
         self.records.extend(records);
         self.hosts.extend(hosts);
         self.volumes.extend(volumes);
+        self.kept.extend(kept);
         self.services.instances.extend(services.instances);
         self.declared = declared.or_else(|| self.declared.take());
         self.checkout = checkout.or_else(|| self.checkout.take());

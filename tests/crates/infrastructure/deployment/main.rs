@@ -40,7 +40,9 @@ use zirbana_state::StateFailure;
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod accounts;
+mod edits;
 mod environments;
+mod guest;
 mod ownership;
 mod peering;
 mod provisioning;

@@ -319,7 +319,7 @@ fn a_plan_changes_our_rows_alone_or_refuses_a_key_another_holds(#[case] provider
 #[rstest]
 #[case::a_ttl_of_two_addresses(300, "A", &["192.0.2.1", "192.0.2.2"])]
 #[case::another_address_family(600, "AAAA", &["2001:db8::1"])]
-fn a_failed_write_tells_what_stands_and_leaves_no_name_empty(#[case] seconds: u32, #[case] kind: &str, #[case] values: &[&str]) -> Outcome {
+fn a_failed_write_tells_what_stands_and_is_finished_or_withdrawn(#[case] seconds: u32, #[case] kind: &str, #[case] values: &[&str], #[values(false, true)] is_withdrawn: bool) -> Outcome {
     let previous = RecordSet::parse("www.example.com", "A", Ttl::Seconds(seconds), ["192.0.2.1", "192.0.2.2"])?;
     let desired = RecordSet::parse("www.example.com", kind, TTL, values.iter().copied())?;
     supplied(Provider::Digitalocean, |internet, runtime, zones| {
@@ -347,8 +347,9 @@ fn a_failed_write_tells_what_stands_and_leaves_no_name_empty(#[case] seconds: u3
                     let replaced = stored(plan.changes().iter().flat_map(|change| &change.previous));
                     assert!(replaced.iter().all(|held| now.contains(held)), "{line} {loss} leaves {now:?}, and the plan replaces {replaced:?}");
                     assert_eq!(plan.is_begun(), now != before, "{line} {loss} leaves {now:?}");
-                    zone.publish(&publication, true).await?;
-                    assert_eq!(served(&zone).await?, after, "{line} {loss}, and a resumed run finishes it");
+                    let (next, left) = if is_withdrawn { (publication.withdrawn(), Vec::new()) } else { (publication, after.clone()) };
+                    zone.publish(&next, true).await?;
+                    assert_eq!(served(&zone).await?, left, "{line} {loss}, and the next run ends it, withdrawn: {is_withdrawn}");
                     Ok(())
                 };
                 swept(fault, cut).await?;

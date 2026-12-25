@@ -90,6 +90,7 @@ fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>, wan
         denies: !native.denied.is_empty(),
         traffic: traffic(native),
         text: summary(native),
+        ..
     });
     let firewall = Firewall::new(owner, None, rules, wanted.iter().map(|rule| (*rule, PRIORITY)));
     Observation { failure: firewall.obstacle(wanted), ..Observation::new(network, network, owner.map(Owner::Request), true, firewall) }

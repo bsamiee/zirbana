@@ -15,7 +15,7 @@ use zirbana::reference::Address;
 use zirbana_accounts_tests::{Outcome, Shelf};
 use zirbana_state::{Holder, Scope, StateFailure};
 
-use super::reach::{interruptions, supplied};
+use super::reach::{interruptions, supplied, texts};
 use crate::support::Report;
 use crate::support::machine::{Machine, WITHIN, answering, app, internet, with};
 use crate::support::names::{Names, is_proxied, text};
@@ -58,9 +58,18 @@ impl Entrances<'_> {
 
     async fn applied(&self) -> Result<(), Box<dyn Error>> { Report::read(&timeout(WITHIN, self.engine(&["apply", "--json", "production"])?.output()).await??)?.whole() }
 
-    async fn planned(&self) -> Result<Value, Box<dyn Error>> {
-        let Output { stdout, stderr, .. } = timeout(WITHIN, self.engine(&["plan", "--json", "production"])?.output()).await??;
+    async fn answered(&self, arguments: &[&str]) -> Result<Value, Box<dyn Error>> {
+        let Output { stdout, stderr, .. } = timeout(WITHIN, self.engine(arguments)?.output()).await??;
         Ok(zirbana::decoding::read(&stdout).map_err(|error| format!("{error}: {}", String::from_utf8_lossy(&stderr)))?)
+    }
+
+    async fn planned(&self) -> Result<Value, Box<dyn Error>> { self.answered(&["plan", "--json", "production"]).await }
+
+    async fn unlocked(&self) -> Result<(), Box<dyn Error>> {
+        while self.answered(&["state", "unlock", "--json", "production"]).await?.pointer("/removed").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+            sleep(Duration::from_millis(250)).await;
+        }
+        Ok(())
     }
 }
 
@@ -131,15 +140,22 @@ async fn switched(entrances: &Entrances<'_>, edge: &Value, is_tunnelled: bool) -
 
     let until = Timestamp::now() + Duration::from_secs(20);
     expire(entrances.machine, until).await?;
+    let mut superseded = entrances.applying()?;
     let visited = async {
         while Timestamp::now() + Duration::from_secs(2) < until {
             assert_eq!(entrances.serving().await, [page(), page()], "the next apply waits for the rest of the time");
             sleep(Duration::from_millis(250)).await;
         }
     };
-    let (applied, ()) = join(entrances.applied(), visited).await;
-    applied?;
-    assert!(Timestamp::now() >= until, "the former entrance closed before its answer expired");
+    let unlocking = async {
+        sleep(Duration::from_secs(10)).await;
+        timeout(WITHIN, entrances.unlocked()).await?
+    };
+    let (unlocked, ()) = join(unlocking, visited).await;
+    unlocked?;
+    let ended = timeout(WITHIN, superseded.wait()).await??;
+    assert_eq!((ended.success(), entrances.serving().await), (false, [page(), page()]), "an apply that lost its claim while it waited closes no entrance");
+    entrances.applied().await?;
     assert_eq!(entrances.serving().await, if is_tunnelled { [page(), None] } else { [None, page()] }, "the former entrance is closed");
     let settled = entrances.planned().await?;
     assert_eq!(interruptions(&settled), BTreeMap::new(), "nothing is left to change: {settled}");
@@ -149,8 +165,12 @@ async fn switched(entrances: &Entrances<'_>, edge: &Value, is_tunnelled: bool) -
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
-fn a_name_that_changes_its_entrance_is_served_at_both_until_the_former_answer_has_expired() -> Outcome {
-    let names = Names::new(HOST, Shelf::cloudflare(|objects| objects.stock("zones", "zones/shop", &json!({ "id": "shop", "name": HOST, "name_servers": ["ns.test"] }))))?;
+fn a_covered_name_that_changes_its_entrance_is_served_at_both_until_the_former_answer_has_expired() -> Outcome {
+    let shelf = Shelf::cloudflare(|objects| {
+        objects.stock("zones", "zones/shop", &json!({ "id": "shop", "name": HOST, "name_servers": ["ns.test"] }));
+        objects.stock("certificate_packs", "zones/shop/ssl/certificate_packs", &json!([{ "hosts": [HOST, "*.example.test"] }]));
+    });
+    let names = Names::new(HOST, shelf)?;
     let cloud = names.clone();
     supplied(
         "entrances",
@@ -159,6 +179,10 @@ fn a_name_that_changes_its_entrance_is_served_at_both_until_the_former_answer_ha
         async |machine| {
             let entrances = Entrances { names: &names, machine };
             names.start(&machine.docker).await?;
+            define(machine, &json!({ "subdomain": "v1.api", "edge": { "cloudflare.tunnel": {} } }))?;
+            let failures = texts(&entrances.planned().await?, "failures");
+            let refusals = failures.iter().map(|failure| ["v1.api.example.test", "*.example.test"].map(|name| failure.contains(name))).collect::<Vec<_>>();
+            assert_eq!(refusals, [[true; 2]], "a tunnel hostname that no certificate of its zone covers is refused: {failures:?}");
             define(machine, &json!({}))?;
             entrances.applied().await?;
             assert_eq!(entrances.serving().await, [None, Some("page".to_owned())], "a direct route has one entrance");

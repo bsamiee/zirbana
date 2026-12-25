@@ -20,8 +20,9 @@ struct Mesh(String);
 
 #[async_trait::async_trait]
 impl Cloud for Mesh {
-    async fn answer(&self, _: Request<Bytes>) -> Reply {
-        reply(http::StatusCode::OK, json!([{ "id": "p1", "name": "web", "ip": self.0, "connected": true, "approval_required": false, "groups": null }]).to_string())
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let peers = request.uri().path().ends_with("/peers").then(|| json!({ "id": "p1", "name": "web", "ip": self.0, "connected": true, "approval_required": false, "groups": null }));
+        reply(http::StatusCode::OK, Value::from_iter(peers).to_string())
     }
 
     fn is_near(&self) -> bool { false }
@@ -58,7 +59,7 @@ fn answering(word: &str, port: u16) -> Value {
     json!({ "entry": ["sh", "-c", script], "port": port, "keep": { "ready": { "http": "/" } } })
 }
 
-fn texts(plan: &Value, field: &str) -> Vec<String> { plan.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() }
+pub(super) fn texts(plan: &Value, field: &str) -> Vec<String> { plan.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() }
 
 pub(super) fn interruptions(plan: &Value) -> BTreeMap<&str, &str> {
     let changes = plan.get("changes").and_then(Value::as_array).into_iter().flatten();

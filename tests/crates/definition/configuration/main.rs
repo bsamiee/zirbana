@@ -13,7 +13,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::app::App;
-use zirbana_configuration::{ProjectError, Target};
+use zirbana_configuration::{Library, ProjectError, Target};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -24,7 +24,9 @@ const SHARED_CSHARP: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     r#"/csharp/Reading.cs" /><Compile Include=""#,
     env!("CARGO_MANIFEST_DIR"),
-    r#"/../../../sdks/dotnet/Zirbana/Connections.g.cs" /></ItemGroup>"#
+    r#"/../../../sdks/dotnet/Zirbana/Connections.g.cs" /><Compile Include=""#,
+    env!("CARGO_MANIFEST_DIR"),
+    r#"/../../../sdks/dotnet/Zirbana/Jobs.cs" /></ItemGroup>"#
 );
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -149,6 +151,108 @@ fn app_code_is_checked_against_the_types_of_what_it_reads(#[case] target: Target
     fs_err::write(project.path().join("tsconfig.json"), config.to_string())?;
     fs_err::write(project.path().join("package.json"), r#"{ "type": "module" }"#)?;
     passed(Command::new(root.join("node_modules/.bin/tsc")).arg("-p").arg(project.path())).map(drop)
+}
+
+#[rstest]
+#[case::typescript(
+    Target::TypeScript,
+    r#"import { send, work, type Transaction } from "zirbana/jobs";
+import { getInbox, getReceipts, type Receipts } from "./orders.ts";
+
+declare const transaction: Transaction;
+const receipt: Receipts = { id: 7, lines: [{ name: "pen" }], state: "open" };
+await send(transaction, getReceipts(), receipt);
+await work(getInbox(), (job) => {
+    const first: string | undefined = job.payload.lines[0]?.name;
+    if (first === undefined) return "failed";
+});
+// @ts-expect-error
+await send(transaction, getReceipts(), { id: "7", lines: [], state: "open" });
+// @ts-expect-error
+await work(getInbox(), (job) => void job.payload.total);
+"#
+)]
+#[case::python(
+    Target::Python,
+    r#"from orders import Receipts, get_inbox, get_receipts, resources
+from psycopg import AsyncConnection
+from zirbana.jobs import Job, send, work
+
+
+async def handle(job: Job[Receipts]) -> None:
+    first: str = job.payload["lines"][0]["name"]
+    job.payload["total"]  # ty: ignore[invalid-typed-dict-key]
+
+
+async def main(connection: AsyncConnection) -> None:
+    receipt: Receipts = {"id": 7, "lines": [{"name": "pen"}], "state": "open"}
+    await send(connection, get_receipts(), receipt)
+    await send(connection, get_receipts(), "pen")  # ty: ignore[no-matching-overload]
+    await work(get_inbox(), handle)
+
+
+properties = ("STORE", "URL", "POOL_URL", "NAME", "APP", "TLS")
+found = resources({f"ZIRBANA_{key}_{name}": "false" if name == "TLS" else key for key in ("EVENTS", "INBOX", "NOTES", "RECEIPTS") for name in properties})
+print(found.inbox.name, found.receipts.name)
+"#
+)]
+#[case::csharp(
+    Target::CSharp { library: Library::Referenced },
+    r#"using System.Text.Json;
+using Zirbana;
+using Zirbana.OrdersApp;
+
+Receipts receipt = new() { Id = 7, Lines = [new() { Name = "pen" }], State = "open" };
+ResourceValues found = Resources.Load(static name => name.EndsWith("_TLS", StringComparison.Ordinal) ? "false" : name.Split('_')[1]);
+QueueReceiverConnection<Receipts> inbox = found.Inbox;
+QueueConnection<string?> notes = found.Notes;
+if (JsonSerializer.Serialize(receipt) is not """{"id":7,"lines":[{"name":"pen"}],"state":"open"}""") throw new InvalidOperationException(notes.Name);
+Console.WriteLine($"{inbox.Name} {found.Receipts.Name}");
+"#
+)]
+fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case] target: Target, #[case] consumer: &str) -> Result<(), Failure> {
+    let line = json!({ "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] });
+    let receipt = json!({
+        "type": "object",
+        "description": "Receipt of one \"order\", */ & <all>",
+        "properties": { "id": { "type": "integer" }, "lines": { "type": "array", "items": line }, "note": { "type": "string" }, "state": { "enum": ["open", "paid"] } },
+        "required": ["id", "lines", "state"]
+    });
+    let event = json!({ "anyOf": [{ "const": 1 }, { "type": "object", "properties": { "read-at": { "type": "number" }, "to string": { "type": "boolean" } } }] });
+    let orders = serde_path_to_error::deserialize::<_, App>(json!({
+        "id": "app:orders",
+        "source": { "node": { "path": "orders" } },
+        "resources": {
+            "events": { "stream": { "message": event } },
+            "inbox": { "receive": { "queue": { "name": "receipts", "message": receipt } } },
+            "notes": { "queue": { "message": { "oneOf": [{ "type": "string" }, { "type": "null" }] } } },
+            "receipts": { "queue": { "name": "receipts", "message": receipt } }
+        }
+    }))?;
+    let (project, root) = (TempDir::new()?, Path::new(ROOT));
+    write_apps(project.path(), &target, &[orders])?;
+    let program = project.path().join("consumer").with_extension(extension(&target));
+    fs_err::write(&program, consumer)?;
+    let printed = match target {
+        Target::Python => {
+            let packages = root.join("sdks/python/zirbana/python");
+            passed(Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(&packages).arg("--extra-search-path").arg(project.path()).arg(project.path()))?;
+            passed(Command::new("python3").arg("-B").arg(program).env("PYTHONPATH", packages))?
+        }
+        Target::CSharp { .. } => {
+            let file = project.path().join("Orders.csproj");
+            write_csproj(&file, "Exe", SHARED_CSHARP)?;
+            passed(&mut dotnet(&file)?)?
+        }
+        _ => {
+            let options = json!({ "types": ["node"], "typeRoots": [root.join("node_modules/@types")], "paths": { "zirbana/jobs": [root.join("sdks/typescript/zirbana/jobs.ts")] } });
+            fs_err::write(project.path().join("tsconfig.json"), json!({ "extends": root.join("tests/fixtures/tsconfig.json"), "compilerOptions": options }).to_string())?;
+            fs_err::write(project.path().join("package.json"), r#"{ "type": "module" }"#)?;
+            passed(Command::new(root.join("node_modules/.bin/tsc")).arg("-p").arg(project.path())).map(|_| "INBOX RECEIPTS".to_owned())?
+        }
+    };
+    assert_eq!(printed.trim(), "INBOX RECEIPTS");
+    Ok(())
 }
 
 #[test]

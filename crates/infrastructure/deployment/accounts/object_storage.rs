@@ -105,7 +105,7 @@ fn unissued(source: ProviderError) -> object_store::Error { object_store::Error:
 
 impl Accounts {
     pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<Box<dyn Supplier<Bucket>>>, DeploymentError> {
-        let accounts = self.scope(offering.credential_scope());
+        let accounts = self.scope(offering.terms().credential);
         Ok(match offering {
             HostedService::AwsObjectStorage(spec) =>
                 Some(Box::new(ObjectStorage::aws(&accounts.aws(Some(&spec.region), offering).await?, Location { region: Some(spec.region.to_string()), zone: None }))),

@@ -1,7 +1,6 @@
 use core::convert::identity;
 use core::future::pending;
 use core::num::NonZero;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::ContainerSummaryStateEnum;
@@ -20,7 +19,7 @@ use zirbana::names::Name;
 use zirbana::reference::Id;
 use zirbana_docker::{Docker, Project};
 use zirbana_jobs::JobsError;
-use zirbana_jobs::postgres::schema::{Installed, QueueWork, RelayWork, RemoteQueue, Schema};
+use zirbana_jobs::postgres::schema::{Destination, Installed, QueueWork, RelayWork, RemoteDatabase, RemoteQueue, Schema};
 use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
@@ -39,7 +38,7 @@ use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
 use crate::requests::Reply;
 use crate::services::ServiceTarget;
-use crate::services::postgres::queues::unblocked;
+use crate::services::postgres::queues::session;
 use crate::services::postgres::recorded_roles;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -51,7 +50,7 @@ pub const VARIABLE: &str = "ZIRBANA_MAINTENANCE";
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Duty {
-    Relay(Vec<Binding>),
+    Relay(Vec<Login>),
     Archive(Box<Scheduled>),
 }
 
@@ -66,36 +65,24 @@ pub(crate) struct Transfers {
 }
 
 #[derive(Debug)]
-pub(crate) struct Routes {
-    bindings: BTreeMap<Database, BTreeMap<String, Database>>,
+pub(crate) struct Relays {
+    databases: BTreeSet<Database>,
     instances: BTreeSet<Name>,
-}
-
-#[derive(Deserialize, Serialize)]
-pub(crate) struct Binding {
-    source: Login,
-    homes: Vec<Home>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Home {
-    login: Login,
-    queues: BTreeSet<String>,
 }
 
 #[serde_as]
 #[derive(Deserialize, Serialize)]
-struct Login {
+pub(crate) struct Login {
+    database: RemoteDatabase,
     port: NonZero<u16>,
-    database: String,
     #[serde_as(serialize_as = "Exposed")]
     password: SecretString,
 }
 
 impl Login {
     fn options(&self) -> Result<PgConnectOptions, DeploymentError> {
-        let role = engine_role(&self.database, EngineRole::Mover);
-        Ok(Endpoints { server: self.port, administrator: &role, superuser: false, password: &self.password, .. }.options(&self.database)?)
+        let role = engine_role(&self.database.name, EngineRole::Mover);
+        Ok(Endpoints { server: self.port, administrator: &role, superuser: false, password: &self.password, .. }.options(&self.database.name)?)
     }
 }
 
@@ -140,11 +127,8 @@ async fn observed<'record>(
     let reading = stream::iter(databases).map(async |(stored, name)| {
         let work = async {
             let endpoints = ServiceTarget { docker, project, stored, bound }.postgres()?.endpoints;
-            let read = async || {
-                let asked = endpoints.with_session(&name, async |connection| Ok(held_work(connection, &engine_role(&name, EngineRole::Mover)).await)).await?;
-                asked.map_err(|source| DeploymentError::Queues { database: name.clone(), source })
-            };
-            Box::pin(unblocked(read)).await
+            let mover = engine_role(&name, EngineRole::Mover);
+            Box::pin(session(endpoints, &name, async |connection| held_work(connection, &mover).await)).await
         };
         let work = work.await;
         (Database { instance: stored.name.clone(), name }, work)
@@ -280,81 +264,49 @@ pub(crate) async fn transfers<'run>(
     }
 }
 
-// --- [ROUTES]
+// --- [RELAYS]
 
-pub(crate) fn routes(instances: &[Instance], target: &Name) -> Result<Routes, DeploymentError> {
-    let homes = homes(instances);
-    let bindings = databases(instances).map(|(source, share)| {
-        let forwarded = share.kind.messages().filter(|message| matches!(message.delivery, DeliveryMode::Forwarded(_))).map(|message| {
-            let queue = &message.native_name;
-            let home = homes
-                .get(queue.as_str())
-                .ok_or_else(|| DeploymentError::Unsupported { target: target.clone(), reason: format!("PostgreSQL work {queue} needs its home database on the same machine as {}", share.owner) })?;
-            Ok::<_, DeploymentError>((queue.clone(), home.clone()))
-        });
-        Ok::<_, DeploymentError>((source, forwarded.collect::<Result<_, _>>()?))
-    });
-    Ok(Routes { bindings: bindings.collect::<Result<_, _>>()?, instances: instances.iter().map(|instance| instance.name().clone()).collect() })
-}
+impl Relays {
+    pub(crate) fn new(instances: &[Instance]) -> Self {
+        Self { databases: databases(instances).map(|(database, _)| database).collect(), instances: instances.iter().map(|instance| instance.name().clone()).collect() }
+    }
 
-impl Routes {
     pub(crate) async fn retain(&mut self, runtime: (&Docker, &Project), record: &Record, awaited: BTreeSet<Name>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
         self.instances.extend(awaited);
         let (observed, unread) = observed(runtime, historical(&self.instances, record), bound).await;
         let (gone, unread): (Vec<_>, Vec<_>) = unread.into_iter().partition(|(_, failure)| is_gone(failure));
         DeploymentError::all(unread.into_iter().map(|(_, failure)| failure))?;
-        for (database, _) in gone.iter().filter(|(database, _)| !self.bindings.contains_key(database)) {
+        for (database, _) in gone.iter().filter(|(database, _)| !self.databases.contains(database)) {
             tracing::warn!(%database, "A recorded database that exchanged messages is gone from its server, and what it still had to send went with it");
         }
-        for (source, work) in &observed {
-            let outbound = work.queues.iter().filter(|(_, held)| held.retained).filter_map(|(queue, held)| Some((queue, held.is_publishing(), held.destination.as_ref()?))).collect::<Vec<_>>();
-            if work.local || !outbound.is_empty() {
-                let homes = self.bindings.entry(source.clone()).or_default();
-                for (queue, is_publishing, destination) in outbound {
-                    match (homes.entry(queue.clone()), receiver(&observed, queue, destination)) {
-                        (Entry::Occupied(route), _) if home(destination).as_ref() == Some(route.get()) => {}
-                        (Entry::Occupied(_), _) =>
-                            return Err(DeploymentError::Unsupported {
-                                target: source.instance.clone(),
-                                reason: format!("PostgreSQL work {queue} in {} cannot use the declared destination while its earlier delivery remains unresolved", source.name),
-                            }),
-                        (Entry::Vacant(route), Some(home)) => drop(route.insert(home.clone())),
-                        (Entry::Vacant(_), None) if is_publishing =>
-                            tracing::warn!(queue, application = %destination.app, database = %source, "Messages stay in the outbox because no database here receives their queue"),
-                        (Entry::Vacant(_), None) => {}
-                    }
-                }
-            }
-        }
-        let destinations = self.bindings.values().flat_map(|routes| routes.values().cloned()).collect::<BTreeSet<_>>();
-        destinations.into_iter().for_each(|home| _ = self.bindings.entry(home).or_default());
+        let joined = observed.iter().flat_map(|(source, work)| {
+            let sent = work.queues.values().filter(|held| held.retained).filter_map(|held| held.destination.as_ref()).collect::<Vec<_>>();
+            let is_relayed = work.local || !sent.is_empty();
+            is_relayed.then(|| source.clone()).into_iter().chain(sent.into_iter().filter_map(home).filter(|home| observed.contains_key(home)))
+        });
+        self.databases.extend(joined);
         Ok(())
     }
 
-    fn bound(&self, record: &Record) -> Result<Vec<Binding>, DeploymentError> {
-        let login = |Database { instance, name }: &Database| {
+    fn logins(&self, record: &Record) -> Result<Vec<Login>, DeploymentError> {
+        let logins = self.databases.iter().map(|Database { instance, name }| {
             let stored = record.stored(instance)?;
             let password = stored.credential(&engine_role(name, EngineRole::Mover), Generated::Password)?.clone();
-            Ok::<_, DeploymentError>(Login { port: stored.port(PORT)?, database: name.clone(), password })
-        };
-        let bindings = self.bindings.iter().map(|(source, routes)| {
-            let homes = grouped::<_, _, BTreeSet<_>>(routes.iter().map(|(queue, home)| (home, [queue.clone()])));
-            let homes = homes.into_iter().map(|(home, queues)| Ok(Home { login: login(home)?, queues })).collect::<Result<_, DeploymentError>>()?;
-            Ok::<_, DeploymentError>(Binding { source: login(source)?, homes })
+            Ok::<_, DeploymentError>(Login { database: RemoteDatabase { instance: instance.to_string(), name: name.clone() }, port: stored.port(PORT)?, password })
         });
-        bindings.collect()
+        logins.collect()
     }
 
-    pub(crate) async fn start(&self, record: &Record) -> Result<RelayGroup<String>, DeploymentError> { relays(&self.bound(record)?).await }
+    pub(crate) async fn start(&self, record: &Record) -> Result<RelayGroup<String>, DeploymentError> { relays(&self.logins(record)?).await }
 
     pub(crate) fn daemon(&self, record: &Record, version: &str) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> {
-        let encoded = self.bound(record)?;
-        if encoded.is_empty() {
+        let logins = self.logins(record)?;
+        if logins.is_empty() {
             return Ok(None);
         }
         let executable = EngineHome::System.path(Location::Engine { version });
         let program = executable.display().to_string().parse()?;
-        let work = serde_json::to_string(&Duty::Relay(encoded))?;
+        let work = serde_json::to_string(&Duty::Relay(logins))?;
         let values =
             [(VARIABLE, work), ("ZIRBANA_LOG", "warn".to_owned())].into_iter().map(|(name, value)| name.parse().map(|name| (name, value)).map_err(PlanError::from)).collect::<Result<_, _>>()?;
         let daemon = Daemon {
@@ -370,22 +322,21 @@ impl Routes {
     }
 }
 
-// --- [RELAYS]
-
-async fn relays(bindings: &[Binding]) -> Result<RelayGroup<String>, DeploymentError> {
+async fn relays(logins: &[Login]) -> Result<RelayGroup<String>, DeploymentError> {
+    let reached = logins.iter().map(|login| Ok((&login.database, login.options()?))).collect::<Result<Vec<_>, DeploymentError>>()?;
     let mut group = RelayGroup::default();
-    for Binding { source, homes } in bindings {
-        let relay = homes.iter().try_fold(OutboxRelay::new(source.options()?, Schema::default()), |relay, Home { login, queues }| {
-            let refused = |failure| DeploymentError::Queues { database: source.database.clone(), source: failure };
-            relay.with_destination(login.options()?, Schema::default(), queues.iter().map(String::as_str)).map_err(refused)
-        })?;
-        group.start(format!("{} on port {}", source.database, source.port), relay).await;
+    for (source, options) in &reached {
+        let relay = reached.iter().fold(OutboxRelay::new(options.clone(), Schema::default()), |relay, (database, options)| {
+            relay.with_destination(Destination::Database((*database).clone()), options.clone(), Schema::default())
+        });
+        group.start(source.to_string(), relay).await;
     }
     Ok(group)
 }
 
 pub(crate) async fn finish<T>(relays: RelayGroup<String>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    let failures = relays.close().await.into_iter().map(|((_, database), source)| DeploymentError::Queues { database, source });
+    let failures = relays.close().await.into_iter().filter(|(_, source)| !matches!(source, JobsError::UnknownDestination { .. }));
+    let failures = failures.map(|((_, database), source)| DeploymentError::Queues { database, source });
     DeploymentError::cleaned(result, DeploymentError::all(failures))
 }
 
@@ -393,8 +344,8 @@ pub(crate) async fn finish<T>(relays: RelayGroup<String>, result: Result<T, Depl
 
 pub async fn maintain(run: &Run, encoded: &str, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     match zirbana::decoding::read(encoded.as_bytes())? {
-        Duty::Relay(bindings) => {
-            let relays = relays(&bindings).await?;
+        Duty::Relay(logins) => {
+            let relays = relays(&logins).await?;
             let result = run.held(async || pending().await).await;
             finish(relays, result).await
         }

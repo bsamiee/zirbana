@@ -374,7 +374,7 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
         let output = timeout(Duration::from_mins(2), engine.output()).await??;
         Ok::<_, Box<dyn Error>>((output.status.code(), String::from_utf8(output.stderr)?))
     };
-    let unread = format!("{}/{environment}/backups/{name}/{}/{}", case.backend, hex::encode("docs_db"), Uuid::nil());
+    let unread = format!("{}/{environment}/backups/{name}/docs_db/{}", case.backend, Uuid::nil());
     storage.s3().put_object().bucket("archives").key(&unread).send().await?;
     for (statement, expected) in [("INSERT INTO note VALUES (38)", 69), ("INSERT INTO note VALUES (39)", 0)] {
         sqlx::raw_sql(statement).execute(&mut app).await?;

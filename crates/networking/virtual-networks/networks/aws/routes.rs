@@ -139,7 +139,7 @@ pub(super) async fn write(client: &Client, table: &types::RouteTable, destinatio
         ($call:ident, $operation:literal $(, $hop:ident)?) => {{
             let request = client.$call().set_route_table_id(table.route_table_id.clone()).set_destination_cidr_block(ipv4).set_destination_ipv6_cidr_block(ipv6);
             $(let request = request.set_network_interface_id($hop.try_as_interface_ref().cloned()).set_vpc_peering_connection_id($hop.try_as_peering_ref().cloned());
-            let request = request.set_gateway_id($hop.try_as_internet_gateway_ref().cloned());)?
+            let request = request.set_gateway_id($hop.try_as_internet_gateway_ref().cloned()).set_nat_gateway_id($hop.try_as_nat_gateway_ref().cloned());)?
             request.send().await.map(drop).map_err(write_error($operation))
         }};
     }

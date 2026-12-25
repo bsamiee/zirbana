@@ -21,11 +21,11 @@ use self::solver::Search;
 use self::workloads::Demand;
 use crate::PlanError;
 use crate::catalog::{Routing, ServiceEngine, interface, service_memory};
+use crate::connection::Bindings;
 use crate::dependencies::{Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
 use crate::placement::{Candidates, Intent, Placement};
-use crate::postgres::parameters;
 use crate::resources::{Resources, Run};
 use crate::selection::{Change, Role};
 use crate::services::{DeliveryMode, Hosting, Instance, InstancePlacement, ServicePlacement, collisions, reverse_proxy};
@@ -164,7 +164,32 @@ impl Schedule {
         });
         let held = held.chain(gateway.map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
         let requested = covered.into_iter().filter(|_| !change.removed).map(|(workload, demand)| (workload, demand.observed(evidence))).collect();
-        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites(kept, brings) }.yielding(evidence, &running), instances))
+        let workloads = Workloads { requested, held, prerequisites: candidates.prerequisites(kept, brings) };
+        none(self.parted(&instances, &workloads, brings)).map_err(PlanError::Conflicts)?;
+        Ok((workloads.yielding(evidence, &running), instances))
+    }
+
+    fn parted(&self, instances: &[Instance<InstancePlacement<Candidates>>], workloads: &Workloads, brings: impl Fn(&Address) -> bool) -> Vec<PlacementConflict> {
+        let homes = Bindings::new(instances);
+        let sent = instances.iter().flat_map(|instance| {
+            let sending = instance.shares.iter().filter(|share| !brings(&share.owner)).flat_map(|share| share.kind.messages().map(move |message| (share, message)));
+            sending.filter(|(_, message)| matches!(message.delivery, DeliveryMode::Forwarded(_)) && brings(&message.name)).map(move |(share, message)| (instance, &share.owner, message))
+        });
+        let sent = sent.collect_vec();
+        let parted = sent.iter().filter_map(|&(instance, sender, message)| {
+            let (machine, (server, home)) = (workloads.machine(&instance.address())?, homes.work_database(&message.name)?);
+            let is_beside = workloads.get(&server.address()).is_some_and(|demand| demand.machines.contains_key(&machine));
+            let is_sender = |owner: &Address| sent.iter().any(|(_, other, sent)| *other == owner && sent.name == message.name);
+            let holder = self.evidence.messages.iter().find(|(owner, held)| **owner != home.owner && held.contains(&message.native_name) && !is_sender(owner));
+            (!is_beside).then(|| PlacementConflict::Parted {
+                queue: message.name.clone(),
+                sender: sender.clone(),
+                machine: machine.name().clone(),
+                before: holder.map(|(owner, _)| owner.clone()),
+                after: home.owner.clone(),
+            })
+        });
+        parted.collect()
     }
 
     fn faults(&self, instance: &Instance<InstancePlacement<Candidates>>) -> Vec<PlacementConflict> {
@@ -174,7 +199,7 @@ impl Schedule {
             None => Ok(requested),
         };
         let requested = instance.postgres_installation();
-        let set = requested.and_then(|requested| requested.map(|requested| settled(requested).and_then(|installation| parameters(&installation, &self.settings))).transpose());
+        let set = requested.and_then(|requested| requested.map(|requested| settled(requested).and_then(|installation| installation.parameters(&self.settings))).transpose());
         let invalid = set.err().into_iter().flat_map(|invalid| invalid.0).map(|invalid| {
             let site = if self.settings.contains_key(&invalid.name) { Site::from(self.within.clone()).keys(&["postgres", &invalid.name]) } else { instance.site(&self.within) };
             PlacementConflict::Invalid(site.refuse(invalid.to_string()))

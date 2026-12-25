@@ -55,7 +55,7 @@ async fn demands(client: &Client, order: Order<'_>) -> Result<Vec<(&'static str,
         Order::Machine(size) if size.name(PROVIDER)?.starts_with("gpu-") => ("droplet_gpu_count", "droplets", Some("gpus")),
         Order::Machine(_) => ("droplet_count", "droplets", Some("droplets")),
         Order::Address(AddressFamily::Ipv4) => ("floating_ip_count", "reserved_ips", None),
-        Order::Address(AddressFamily::Ipv6) => ("floating_ip_reserved_ipv6_count", "reserved_ipv6", None),
+        Order::Address(AddressFamily::Ipv6(_)) => ("floating_ip_reserved_ipv6_count", "reserved_ipv6", None),
         Order::Disk(disk) => {
             let volumes = client.list::<Volume>(["volumes"], []).await?;
             let gibibytes = volumes.iter().map(|volume| volume.size_gigabytes).sum::<u64>();

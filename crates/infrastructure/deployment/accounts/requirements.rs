@@ -87,7 +87,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
         Scope::Backup => environment.backup.iter().map(copies).collect(),
         Scope::Repair => {
             let relational = ServiceKind::Resource(ResourceKind::Postgres);
-            let stated = environment.instances.iter().filter_map(|instance| instance.hosted.as_ref()).filter(|offering| offering.serves() == relational);
+            let stated = environment.instances.iter().filter_map(|instance| instance.hosted.as_ref()).filter(|offering| offering.terms().serves == relational);
             let offerings = hosted_service(document, environment, relational).into_iter().chain(stated);
             offerings.map(|offering| (Secret::from(offering), Subject::from(&environment.id))).chain(networks).chain(environment.backup.iter().map(copies)).collect()
         }

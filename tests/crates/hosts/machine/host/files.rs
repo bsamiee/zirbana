@@ -67,10 +67,12 @@ async fn listed(machine: &Machine, roots: &[PathBuf], privilege: Privilege) -> R
 async fn a_batch_over_ssh_ends_and_reads_back_as_it_does_here_and_a_hidden_file_is_refused() -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
     let (there, home) = (Machine::from(client), TempDir::new_in("/tmp")?);
+    let crowd = (0..500).map(|index| format!("{index:0>248}\n\u{1}\u{7f}Á\"'")).collect::<Vec<_>>();
+    let crowded = crowd.iter().map(|name| (name.as_str(), file(name.clone().into_bytes(), 0o755))).collect::<Vec<_>>();
     let drawn = vec(batches(), 32).new_tree(&mut TestRunner::deterministic()).map_err(|reason| reason.to_string())?.current();
     let through = |content| vec![("way", Content::Link("kept".into())), ("way/file", content)];
     let own = [("unit", "unit"), ("kept/deep/in", "kept")].map(|(path, source)| vec![(path, Content::Copy(source.into()))]);
-    let drawn = drawn.into_iter().chain(own).chain([through(file(b"leak".into(), 0o600)), through(Content::Absent)]).collect::<Vec<_>>();
+    let drawn = drawn.into_iter().chain(own).chain([through(file(b"leak".into(), 0o600)), through(Content::Absent), crowded]).collect::<Vec<_>>();
     for privilege in [Privilege::User, Privilege::Root] {
         let roots = (0..drawn.len()).map(|case| home.path().join(format!("{privilege:?} {case}"))).collect::<Vec<_>>();
         let held = async |machine: &Machine, login| {

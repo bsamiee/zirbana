@@ -133,7 +133,7 @@ Senders get a success once their batch is stored. By the rules of OTLP, a refusa
 - Records that cannot be read are left out, and the answer tells the sender how many and why
 - They drop a malformed batch, one over 64 MiB and one in another format. `Limits` changes the size
 - They send it again after HTTP 503, when it took over 10 seconds or the write failed, as on a full disk
-- The store holds both copies when a sender repeats a batch after a lost answer
+- Senders that repeat a batch after a lost answer leave both copies in the store
 - Causes of failed writes go to `tracing`, and `/metrics` counts refused batches by reason
 - After `shutdown`, `serve` stores each batch that arrived whole and returns
 

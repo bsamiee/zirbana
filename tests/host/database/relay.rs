@@ -1,3 +1,4 @@
+use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
@@ -7,7 +8,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
 use zirbana_faults::{Fault, sweep, wire};
-use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema};
+use zirbana_jobs::postgres::schema::{Destination, QueueDefinition, QueueLocation, RemoteQueue, Schema};
 use zirbana_jobs::postgres::{ConflictResolution, OutboxRelay, RelayGroup};
 use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, WorkerConfig};
 
@@ -23,13 +24,18 @@ const DELIVERED: &str = "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_
 
 fn reached(pool: &PgPool) -> PgConnectOptions { PgConnectOptions::clone(&pool.connect_options()) }
 
-fn relay(source: &PgPool, target: &PgPool, port: u16) -> Result<OutboxRelay, JobsError> {
-    OutboxRelay::new(reached(source).port(port), Schema::default()).with_destination(reached(target).port(port), Schema::default(), [MAIL])
+fn relay(source: &PgPool, target: &PgPool, port: u16) -> OutboxRelay {
+    let relay = OutboxRelay::new(reached(source).port(port), Schema::default());
+    ["mail", "post"].into_iter().fold(relay, |relay, app| relay.with_destination(Destination::App(app.to_owned()), reached(target).port(port), Schema::default()))
+}
+
+fn received_by(app: &str, queue: &str) -> QueueDefinition {
+    QueueDefinition { location: QueueLocation::Remote { destination: RemoteQueue { app: app.to_owned(), database: None }, is_stream: false }, ..remote(queue) }
 }
 
 async fn relayed(source: &PgPool, target: &PgPool) -> Result<(), Box<dyn Error>> {
     let mut relays = RelayGroup::default();
-    relays.start("source", relay(source, target, source.connect_options().get_port())?).await;
+    relays.start("source", relay(source, target, source.connect_options().get_port())).await;
     let delivered = until(source, DELIVERED).await;
     drop(relays.close().await);
     delivered
@@ -74,7 +80,7 @@ async fn a_committed_send_arrives_once_whichever_answer_its_relay_loses(#[values
         Schema::default().signal(&source, MAIL, "paid", &1).await?;
         let (port, proxy) = wire::postgres(upstream.clone(), line).await?;
         let mut relays = RelayGroup::default();
-        relays.start("source", relay(&source, &target, port)?).await;
+        relays.start("source", relay(&source, &target, port)).await;
         let ended = line.until_killed(until(&source, DELIVERED)).await.transpose()?;
         drop((relays.close().await, proxy));
         if ended.is_none() {
@@ -94,15 +100,14 @@ async fn a_committed_send_arrives_once_whichever_answer_its_relay_loses(#[values
 async fn a_queue_keeps_its_destination_while_a_message_may_have_reached_it_and_takes_another_once_it_is_forgotten() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
     let upstream = format!("127.0.0.1:{}", server.port);
-    let destination = RemoteQueue { app: "post".to_owned(), database: None };
-    let moved = QueueDefinition { location: QueueLocation::Remote { destination, is_stream: false }, ..remote(MAIL) };
+    let moved = received_by("post", MAIL);
     let swept = sweep(Fault::KilledAfter, 8, async |line| {
         let (source, former) = pair(&server).await?;
         let next = installed(&server, "next", &[local(MAIL)]).await?;
         send(&source, MAIL, "receipt").await?;
         let (port, proxy) = wire::postgres(upstream.clone(), line).await?;
         let mut relays = RelayGroup::default();
-        relays.start("source", relay(&source, &former, port)?).await;
+        relays.start("source", relay(&source, &former, port)).await;
         line.until_killed(until(&source, DELIVERED)).await.transpose()?;
         drop((relays.close().await, proxy));
         let refused = schema.define(&source, &moved).await;
@@ -126,26 +131,23 @@ async fn a_queue_keeps_its_destination_while_a_message_may_have_reached_it_and_t
 async fn a_refused_destination_holds_back_its_own_messages_and_a_second_relay_takes_over() -> Result<(), Box<dyn Error>> {
     const TEXTS: &str = "texts";
     let server = shared::postgres().await?;
-    let source = installed(&server, "source", &[remote(MAIL), remote(TEXTS)]).await?;
+    let source = installed(&server, "source", &[remote(MAIL), received_by(TEXTS, TEXTS)]).await?;
     let (mail, texts) = (installed(&server, "mail", &[local(MAIL)]).await?, installed(&server, "texts", &[local(TEXTS)]).await?);
     let relay = |password: &str| {
-        OutboxRelay::new(reached(&source).application_name("relay"), Schema::default()).with_destination(reached(&mail), Schema::default(), [MAIL])?.with_destination(
-            reached(&texts).password(password),
-            Schema::default(),
-            [TEXTS],
-        )
+        let relay = OutboxRelay::new(reached(&source).application_name("relay"), Schema::default());
+        let relay = relay.with_destination(Destination::App(MAIL.to_owned()), reached(&mail), Schema::default());
+        relay.with_destination(Destination::App(TEXTS.to_owned()), reached(&texts).password(password), Schema::default())
     };
     let (mut first, mut second) = (RelayGroup::default(), RelayGroup::default());
-    first.start("source", relay("refused")?).await;
+    first.start("source", relay("refused")).await;
     let mut failures = first.failures();
     send(&source, TEXTS, "held back").await?;
     let failed = failures.wait_for(|held| !held.is_empty()).await?.keys().map(|(_, database)| database.clone()).collect::<Vec<_>>();
-    let refused = texts.connect_options().get_database().unwrap_or_default().to_owned();
-    assert!(matches!(failed.as_slice(), [database] if database.ends_with(&refused)), "{failed:?} failed, where {refused} refuses its login");
+    assert_eq!(failed, [TEXTS], "destinations that failed, where one refuses its login");
     send(&source, MAIL, "beside it").await?;
     until(&mail, "EXISTS (SELECT FROM jobs.job)").await?;
 
-    second.start("source", relay(shared::PASSWORD)?).await;
+    second.start("source", relay(shared::PASSWORD)).await;
     until(&source, "(SELECT count(*) = 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE a.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted)").await?;
     let left = first.close().await;
     assert_eq!(left.len(), 1, "a closed relay returns what it could not deliver: {left:?}");
@@ -156,6 +158,28 @@ async fn a_refused_destination_holds_back_its_own_messages_and_a_second_relay_ta
         server.dropped(pool).await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn a_running_relay_reports_a_queue_without_a_login_and_follows_it_to_its_next_destination() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let (source, target) = (installed(&server, "source", &[received_by("texts", MAIL)]).await?, installed(&server, "target", &[local(MAIL)]).await?);
+    let mut relays = RelayGroup::default();
+    relays.start("source", relay(&source, &target, server.port.get())).await;
+    let mut failures = relays.failures();
+    let waiting = failures.wait_for(|held| !held.is_empty()).await?.iter().map(|((_, destination), failure)| (destination.clone(), failure.clone())).collect::<Vec<_>>();
+    assert_matches!(waiting.as_slice(), [(destination, JobsError::UnknownDestination { queues, .. })] if destination == "texts" && *queues == [MAIL]);
+    for app in ["mail", "post"] {
+        schema.define(&source, &received_by(app, MAIL)).await?;
+        send(&source, MAIL, app).await?;
+        until(&source, DELIVERED).await?;
+        schema.forget_destination(&source, MAIL).await?;
+    }
+    assert_eq!(received(&target).await?, ["mail", "post"]);
+    failures.wait_for(BTreeMap::is_empty).await?;
+    drop(relays.close().await);
+    server.dropped(&source).await?;
+    Ok(server.dropped(&target).await?)
 }
 
 // --- [RESTORES]
@@ -221,6 +245,8 @@ async fn a_message_changed_after_its_receipt_waits_for_its_resolution_and_blocks
     let ((source, target), schema) = (pair(&server).await?, Schema::default());
     let id = send(&source, MAIL, "sent").await?;
     relayed(&source, &target).await?;
+    let kept = sqlx::query_scalar::<_, bool>("SELECT retention = interval '7 days' FROM jobs.outbox").fetch_all(&source).await?;
+    assert_eq!(kept, [true], "a delivered message stays as long as its queue keeps the job");
     sqlx::query(r#"UPDATE jobs.outbox SET acknowledged_at = NULL, accepted_position = NULL, message = '"changed"', digest = jobs.digest(queue, id, signal, key, delay, '"changed"', headers)"#)
         .execute(&source)
         .await?;
@@ -230,6 +256,8 @@ async fn a_message_changed_after_its_receipt_waits_for_its_resolution_and_blocks
     let conflicts = schema.conflicts(&source, MAIL, NonZero::<u16>::MAX).await?;
     let held = conflicts.iter().map(|held| (held.id, held.payload.get().to_owned())).collect::<BTreeMap<_, _>>();
     assert_eq!(held, BTreeMap::from([(id, r#""changed""#.to_owned())]), "messages whose content differs from their receipt");
+    let unknown = schema.resolve_conflict(&source, "unknown", id, resolution).await;
+    assert_eq!(unknown.err().and_then(|error| error.code()), Some(ErrorCode::UnknownQueue), "a conflict of a queue this database lacks");
     let resolved = [schema.resolve_conflict(&source, MAIL, id, resolution).await?, schema.resolve_conflict(&source, MAIL, id, resolution).await?];
     assert_eq!(resolved, [true, false], "a conflict is resolved once");
     relayed(&source, &target).await?;
@@ -243,7 +271,7 @@ async fn a_queue_defined_after_its_messages_receives_them() -> Result<(), Box<dy
     let server = shared::postgres().await?;
     let (source, target) = (installed(&server, "source", &[remote(MAIL)]).await?, installed(&server, "target", &[]).await?);
     let mut relays = RelayGroup::default();
-    relays.start("source", relay(&source, &target, server.port.get())?).await;
+    relays.start("source", relay(&source, &target, server.port.get())).await;
     send(&source, MAIL, "early").await?;
     until(&target, "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND query LIKE '%delete_receipts%')").await?;
     Schema::default().define(&target, &local(MAIL)).await?;

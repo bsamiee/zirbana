@@ -2,7 +2,6 @@
 
 pub mod hazards;
 pub mod installation;
-pub mod pgbouncer;
 
 cfg_select! {
     feature = "client" => {
@@ -19,18 +18,15 @@ cfg_select! {
         #[cfg(feature = "opentelemetry")]
         mod metrics;
         mod ownership;
-        #[cfg(feature = "docker")]
-        mod replica;
+        pub mod pgbouncer;
         pub mod roles;
         pub mod schema;
-        pub mod server;
         pub mod statements;
         pub mod statistics;
 
-        pub use connection::Endpoints;
+        pub use connection::{Endpoints, Server};
         pub use databases::{DatabaseChange, DatabaseSpec, ServerSpec};
         pub use errors::PostgresError;
-        pub use server::Server;
     }
     _ => {}
 }

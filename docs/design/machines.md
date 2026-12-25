@@ -4,7 +4,7 @@ Machines are Linux servers that the engine reaches over SSH. You name a server y
 
 ## [01]-[DECLARATION]
 
-Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Its login needs `sudo` without a password.
+Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Its login needs `sudo` without a password. When a host name has more than one address, the engine tries the next after 250 ms and keeps the first that connects.
 
 Builders such as `digitalocean.droplet` order a server once you state what it starts with, as in `launch: { image: 'debian-13-x64' }`. AWS takes `launch.ami`, and Hostinger `order`. Without that option, `plan` prints the price of the size and `apply` creates nothing. New servers accept the key you supply for the [machine](../../cli/README.md#02-options). Their boot disk has the size of the image or plan, and the definition has no option for it.
 
@@ -14,25 +14,33 @@ When you state another port than 22 in `connection.port`, a new server listens f
 
 `connection.host` pins the host key. Without it, the first key a server presents is recorded and trusted from then on. For a server you own, a key or an `@cert-authority` line in `known_hosts` decides that first connection.
 
+Every connection reads `known_hosts` again and refuses the keys of its `@revoked` lines, also one that `connection.host` states. Once the recorded key is revoked, only another key or an `@cert-authority` line for this host replaces it, and `apply` records the key it presents. Without that line, the engine refuses each new key. While the recorded key is not revoked, other keys in `known_hosts` change nothing, as a new key can mean that the server was [reinstalled](#07-loss).
+
 ## [02]-[ORDER]
 
 On AWS, Azure and Google Cloud, the boot disk, public address and traffic are billed beside the price that `plan` prints. Changes show `cost: unknown` when the catalog lists more than one price for a size, such as each prepaid term of Hostinger, or none. `apply` orders them all the same. Addresses, snapshots, images and NAT gateways always show it, and so do [disks](#05-disks_and_addresses) whose price is more than one rate.
 
 `apply` waits up to 15 minutes until a new server runs, and up to 15 more until it accepts the key, finishes cloud-init and has Docker. When a step fails or runs out of time, the server stays, and it costs money. Your next `apply` continues with it and orders no second one, as it does after a [lost reply](providers.md#04-lost_replies).
 
-- Orders wait while the catalog does not answer or no location offers the size
-- New servers, disks, snapshots and addresses count together against the quotas of their account. `plan` names one they pass, and `apply` orders none
-- New servers take free slots of a matching reservation at AWS or Google Cloud before they count. At AWS, it must be open to every matching server
-- When an AWS server states no zone, a free slot in any zone of its region counts, and AWS can still place the server elsewhere
+Orders wait while the catalog does not answer or no location offers the size. Hostinger can also hold one until you pay it, or until you finish a failed setup in hPanel. Do that, then run `apply` again. Hostinger orders that are refunded or cancelled bring nothing, and the next `apply` buys again.
+
+### [02.1]-[QUOTAS]
+
+New servers, disks, snapshots and addresses count together against the quotas of their account. When they pass one, `plan` names it and `apply` orders nothing.
+
+- Free slots of a matching reservation at AWS or Google Cloud are used up first. At AWS, it has to be open to every matching server
+- AWS servers without a zone count the free slots of their whole region, and AWS can still place them where none is free
 - Boot disks and public addresses of new servers, growing disks, IOPS, throughput and images are not compared with a quota
-- Quotas and reservations that the supplier does not report become notes, so the supplier can still refuse the order
-- Hostinger can hold an order until you pay it, or until you finish a failed setup in hPanel. Do that, then run `apply` again
-- Hostinger orders that are refunded or cancelled bring nothing, and the next `apply` buys again
-- Google Cloud projects with `enable-oslogin` in their metadata, which organizations can enforce, admit no key from the metadata of a server
-- There, `apply` adds the key to the OS Login profile of its account, and the engine logs in as the user of that profile, not as `connection.user`
-- That account needs the OS Login API and `roles/compute.osAdminLogin`. External accounts must impersonate a service account, or the order is refused
-- After a project turns `enable-oslogin` on, its servers refuse the engine until you add the key with `gcloud compute os-login ssh-keys add`
-- Keys stay in that profile after a retirement, as other servers can use them. Remove one with `gcloud compute os-login ssh-keys remove`
+- Quotas and reservations that a supplier does not report appear as a note, and it can still refuse the order
+
+### [02.2]-[OS_LOGIN]
+
+Google Cloud projects with `enable-oslogin` in their metadata, which organizations can enforce, admit no key from the metadata of a server. There, `apply` adds the key to the OS Login profile of the account it signs in with. The engine logs in as the user of that profile, in place of `connection.user`.
+
+- Grant that account `roles/compute.osAdminLogin`, and enable the OS Login API
+- External accounts have to impersonate a service account, or the order is refused
+- When a project enables it later, add the key with `gcloud compute os-login ssh-keys add`, or its running servers refuse the engine
+- Retired servers leave the key, as others can use it. Remove it with `gcloud compute os-login ssh-keys remove`
 
 ## [03]-[HOST_CHANGES]
 
@@ -50,7 +58,7 @@ On every server, also one you own, the engine changes this beside the containers
 
 Docker has to reach `quay.io` for the helper of HTTP and TCP checks and of draining, beside the registries of your images.
 
-No command removes Docker or the engine from a host. Once no daemon, relay or backup runs there, delete both paths of the fourth row.
+`destroy` undoes the first, third and fourth row on a server you own once it [left the definition](#09-servers_you_keep). On an ordered server they go with it. Its login stays in the group `docker`.
 
 ## [04]-[CHANGES]
 
@@ -77,10 +85,10 @@ Disks arrive in the server as raw block devices. Zirbana does not format or moun
 - At AWS, an image that `destroy` deletes takes its snapshots along, except one that another image uses
 - On Azure, `machineImage` needs a server that you generalized, which never starts again, and was ordered with `security: 'standard'`
 - Azure chooses Trusted Launch for new servers where image and size allow it, unless `launch.security` states `'standard'` or `'trusted-launch'`
-- `'trusted-launch'` turns on Secure Boot and a virtual TPM, so unsigned drivers such as CUDA need `'standard'`. An ordered server keeps its choice
+- Trusted Launch turns on Secure Boot and a virtual TPM, so unsigned drivers such as CUDA need `'standard'`. An ordered server keeps its choice
 - Regional disks and global addresses of Google Cloud have their resource path as ID, such as `projects/shop/regions/europe-west1/disks/data`
-- Both are adopted and removed like others, and such a disk grows and moves too
-- Global addresses belong to a load balancer, so no server takes one
+- Regional disks and global addresses of Google Cloud have their resource path as ID, such as `projects/shop/regions/europe-west1/disks/data`
+- Regional disks work like others. Global addresses are adopted and removed alone, as they belong to a load balancer and no server takes one
 - Reserved addresses replace the public address a server was launched with. AWS, Azure and Google Cloud give that one up, and connections to it end
 - AWS and DigitalOcean move an address in one step. Azure and Google Cloud release it first, and it answers nowhere for that moment
 - When public traffic enters at the address, it moves last, after apps, services and routes run on the new machine
@@ -89,7 +97,7 @@ Disks arrive in the server as raw block devices. Zirbana does not format or moun
 
 `plan` chooses a machine for each workload and prints what ruled the others out. `place` limits the choice. These rules apply in order:
 1. Machine runs the platform of the image, reaches what the workload calls, and holds the service's data if there is any
-2. Processors, memory, GPUs, disk and ports suffice for everything on it, beside what other projects and programs hold, and quotas and free reservations for everything that is ordered
+2. Processors, memory, GPUs, disk and ports suffice for everything on it, beside what others hold, and [quotas](#021-quotas) for what is ordered
 3. Copies that run stay where they are
 4. Copies spread over zones or regions, then over machines
 5. Cheapest machines win. Unknown prices or mixed currencies turn this rule off
@@ -113,7 +121,7 @@ When a supplier no longer holds a server, `plan` says that it does not exist. Cr
 2. Run `destroy production --apply` with `--delete app:shop/database:db` for each lost database, bucket and key-value store, which forgets them
 3. Run `apply`. The apps start on the new machine, and their databases are empty until you [load an archive](backup-and-movement.md#05-recovery)
 
-Servers you own only have to leave the definition. `destroy` deletes nothing on a machine that left it, so a volume stays there if the machine still exists.
+Take a server you own out of the definition and add `--delete machine:web` to the second step. `destroy` then forgets the server and its named data without a connection, so a volume stays there if the machine still exists.
 
 Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data or of its `instance`, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
 
@@ -157,7 +165,26 @@ After `destroy`, suppliers still bill these objects. Find them in the supplier's
 
 `detached: true` takes a disk or address off its server and keeps it. Stop the server first for a disk.
 
-## [09]-[NOT_BUILT]
+## [09]-[SERVERS_YOU_KEEP]
+
+Take a server you own out of the definition to end its use, and run `apply`, which moves the apps. `plan` lists it as `undeclared:` from then on. `destroy production` shows what goes, and `destroy production --apply` empties the server, which runs on:
+1. Containers and networks of the environment and the images of its releases, once cached DNS answers that led there have expired
+2. Units of the environment, such as daemons, the message relay and the backup schedule
+3. Engine, its timer and its folders, unless a unit or expiring container of another environment needs them
+4. Docker, if the engine installed it and no container, volume or unit is left on the server
+
+- Volumes stay until `--delete` names their data, and Docker stays with them
+- Until then the server stays recorded, so that a later `destroy --delete` reaches the data
+- What daemons wrote to `/var/lib/zirbana` stays, and so do images in `/var/lib/docker` and `/var/lib/containerd`
+- Nothing on the server goes while a declared app, service or route still uses it, or while something protected runs there
+- After a failure, repeat the command. It removes what is left
+- While a machine of the definition does not answer, the server waits, as both names can lead to the same one
+- Servers that are declared under another name are only forgotten under the old one
+- `--delete machine:web` forgets the server and changes nothing on it, for one that is gone or that you empty yourself
+
+`destroy` reaches the server with the address and login of the last complete `apply`, so keep its key set until then. A server that no complete `apply` recorded, and one under `existing`, are not emptied. Declare it again and run `destroy production --workloads --apply`, which removes its containers and units.
+
+## [10]-[NOT_BUILT]
 
 - K3s runs without its own ingress and registry, as routes and images must work the same on Docker and on a cluster
 - Daemons stay units of a declared machine and never become pods, as they need its host

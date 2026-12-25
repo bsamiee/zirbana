@@ -9,7 +9,7 @@ use zirbana_docker::DockerError;
 use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::checkout::Checkout;
+use crate::support::checkout::{Checkout, served};
 use crate::support::endpoint::local_docker;
 use crate::support::{BUSYBOX, own, succeeded};
 
@@ -60,6 +60,32 @@ async fn up_serves_a_built_app_exec_reuses_its_database_and_an_interrupt_release
     let networks = left.networks.iter().filter(|network| trial.project.owns(network.labels.as_ref())).count();
     assert_eq!((left.containers.len(), networks, left.volumes.len()), (0, 0, 1), "containers, networks and the database's volume");
     Ok(())
+}
+
+#[tokio::test]
+async fn up_follows_each_edit_and_serves_the_last_version_that_starts() -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let trial = Checkout::new(&docker, "edits")?;
+    own(&docker, &[Object::Image(&format!("zirbana/{}*/*", trial.backend))])?;
+    let apps = json!({ "apps": [site(&trial, "first")?] });
+    trial.define(&apps)?;
+    let page = async |address| reqwest::get(format!("http://{address}/")).await?.error_for_status()?.text().await;
+    let write = |text: &str| fs_err::write(trial.root.path().join("public/index.html"), text);
+    let mut up = trial.up().await?;
+
+    write("second")?;
+    let second = up.printed(served).await?;
+    assert_eq!(page(second).await?, "second");
+
+    fs_err::write(trial.root.path().join("backend.ts"), "export default {")?;
+    let refused = up.printed(|line| line.starts_with("failed ").then(|| line.to_owned())).await?;
+    assert_eq!(page(second).await?, "second", "beside `{refused}`");
+
+    write("third")?;
+    trial.define(&apps)?;
+    let third = up.printed(served).await?;
+    assert_eq!(page(third).await?, "third");
+    up.interrupted().await
 }
 
 #[tokio::test]

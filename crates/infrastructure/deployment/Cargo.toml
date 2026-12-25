@@ -30,11 +30,13 @@ futures = { workspace = true, features = ["alloc"] }
 heck.workspace = true
 hex.workspace = true
 http.workspace = true
+ignore.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 ipnet = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 microlp.workspace = true
 nonempty-collections.workspace = true
+notify = { workspace = true, features = ["macos_fsevent", "tokio"] }
 aws-credential-types.workspace = true
 object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
