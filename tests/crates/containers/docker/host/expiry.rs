@@ -3,7 +3,7 @@ use core::net::Ipv4Addr;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use bollard::models::HostConfig;
+use bollard::models::{ExecConfig, HostConfig};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use tempfile::TempDir;
@@ -101,6 +101,16 @@ async fn a_container_is_kept_while_clients_connect_whichever_home_sweeps_and_goe
     client.read_exact(&mut [0]).await?;
     swept(&engine, &project, ours.path(), at(30)).await.map_err(shown)?;
     assert_eq!(deadline().await?, Some(at(90)), "a client connected since the last sweep");
+    client.write_all(b"!").await?;
+    client.read_exact(&mut [0]).await?;
+    let neighbor = engine.converge(&echoing(&project, "neighbor")).await.map_err(shown)?;
+    let address = engine.container(&id).await?.and_then(|held| held.network_settings?.networks?.into_values().next()?.ip_address).ok_or("the container has no address")?;
+    for (caller, target) in [(&id, "127.0.0.1"), (&neighbor, address.as_str())] {
+        engine.output(caller, ExecConfig { cmd: Some(["nc", "-z", target, "80"].map(str::to_owned).into()), ..ExecConfig::default() }).await?;
+    }
+    swept(&engine, &project, ours.path(), at(40)).await.map_err(shown)?;
+    assert_eq!(deadline().await?, Some(at(90)), "an open connection, the container itself and its neighbor keep nothing alive");
+    engine.remove(&neighbor).await?;
     swept(&engine, &project, theirs.path(), at(80)).await.map_err(shown)?;
     assert_eq!(names(&engine, &project).await?, ["web".to_owned()].into(), "another home has no record of the client");
     swept(&engine, &project, ours.path(), at(91)).await.map_err(shown)?;

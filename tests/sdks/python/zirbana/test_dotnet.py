@@ -39,12 +39,23 @@ try
     {
         QueueReceiverConnection queue = new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false);
         using CancellationTokenSource stop = new();
-        WorkerOptions options = new() { Slots = 4, Timeout = TimeSpan.FromMinutes(2), Failed = (job, error) => { lock (seen) seen.Add($"{job.Id} {error.GetType().Name}"); } };
+        TaskCompletionSource stopped = new();
+        WorkerOptions options = new()
+        {
+            Slots = (ushort)(args[1] == "work" ? 4 : 1),
+            Timeout = TimeSpan.FromMinutes(2),
+            Failed = (job, error) =>
+            {
+                lock (seen) seen.Add($"{job.Id} {error.GetType().Name}");
+                if (args[1] == "unreported") throw new ObjectDisposedException("logger");
+            },
+        };
         await engine.WorkAsync(queue, async (job, cancelled) =>
         {
-            switch (job.Payload.GetString())
+            switch (job.Payload.ValueKind is JsonValueKind.Array ? "stop" : job.Payload.GetString())
             {
-                case "stop": stop.Cancel(); return Outcome.Completed;
+                case "stop": stop.Cancel(); stopped.SetResult(); return Outcome.Completed;
+                case "ignore": await stopped.Task; return Outcome.Completed;
                 case "throw": throw new InvalidDataException();
                 case "reject": return Outcome.Failed;
                 case "delay": return Outcome.Retry(TimeSpan.FromMilliseconds(1.5));
@@ -95,8 +106,8 @@ def exchange(client: Path, tmp_path: Path) -> Callable[[str, str], tuple[list[st
             def emit(event):
                 print(json.dumps(event), flush=True)
 
-            def deliver(token):
-                emit({{"work": {{"id": token, "delivery": token, "attempt": 1, "enqueued": "2026-12-23T08:00:00.123456789Z", "headers": {{}}, "payload": token}}}})
+            def deliver(token, payload=None):
+                emit({{"work": {{"id": token, "delivery": token, "attempt": 1, "enqueued": "2026-12-23T08:00:00.123456789Z", "headers": {{}}, "payload": payload or token}}}})
 
             signal.alarm(20)
             """)
@@ -172,3 +183,52 @@ def test_an_engine_that_dies_ends_its_handlers_and_reports_its_status(exchange: 
 
     assert seen[0] == "wait TaskCanceledException"
     assert "status 75" in seen[1]
+
+
+def test_an_error_nobody_can_report_ends_the_worker(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
+    """Throw from a handler and from the report of it, and leave the delivery to the engine."""
+    seen, received = exchange("unreported", 'read()\ndeliver("throw")\nread()\n')
+
+    assert seen[0] == "throw InvalidDataException"
+    assert seen[1].startswith("AggregateException")
+    assert "logger" in seen[1]
+    assert received[1:] == ["closed"]
+
+
+def test_the_engine_is_read_while_handlers_outlast_their_slot(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
+    """Give one slot to a third job while two handlers that ignored their cancellation still run and wait for it."""
+    seen, received = exchange(
+        "narrow",
+        """\
+        read()
+        for token in ("first", "second"):
+            deliver(token, "ignore")
+            emit({"cancel": {"id": token, "delivery": token, "attempt": 1, "reason": "timeout"}})
+        deliver("stop")
+        for _ in range(4):
+            read()
+        emit("shutdown")
+        read()
+        """,
+    )
+
+    assert seen == []
+    assert sorted(line["complete"]["delivery"] for line in received[1:-1] if line != "shutdown") == ["first", "second", "stop"]
+
+
+def test_a_payload_reaches_its_handler_however_deep_it_nests(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
+    """Nest past the depth a JSON reader accepts unless told otherwise."""
+    seen, received = exchange(
+        "work",
+        """\
+        read()
+        deliver("deep", json.loads("[" * 200 + "]" * 200))
+        read()
+        read()
+        emit("shutdown")
+        read()
+        """,
+    )
+
+    assert seen == []
+    assert {"complete": {"id": "deep", "delivery": "deep", "outcome": "completed"}} in received
