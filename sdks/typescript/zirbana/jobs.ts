@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { EventEmitter, addAbortListener, once } from 'node:events';
 import { format, inspect } from 'node:util';
-import type { Duration } from '#/definition';
-import { Engine } from '#/engine';
-import { exchange } from '#/exchange';
+import type { Duration } from '#definition';
+import { Engine } from '#engine';
+import { exchange } from '#exchange';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

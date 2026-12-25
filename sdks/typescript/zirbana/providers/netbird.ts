@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#/values";
+import { build } from "#values";
 
 /** @param endpoint Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract. */
 function network(endpoint: string, options?: {

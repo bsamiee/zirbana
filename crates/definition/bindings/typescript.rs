@@ -25,7 +25,7 @@ pub(crate) const LANGUAGE: Language = Language {
     file,
 };
 
-const RUNTIME: &str = "#/values";
+const RUNTIME: &str = "#values";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -87,7 +87,7 @@ fn stem(module: Option<&str>) -> String { module.map_or_else(|| "definition".to_
 fn named(site: Site<'_, '_>, name: &str) -> js::Tokens {
     match homed(name) {
         (module, local) if module == site.module => quote!($local),
-        (module, local) => quote!(import($(quoted(format!("#/{}", stem(module))))).$local),
+        (module, local) => quote!(import($(quoted(format!("#{}", stem(module))))).$local),
     }
 }
 
