@@ -113,6 +113,12 @@ impl Key {
         let is_record = name.strip_suffix("Connection").is_some_and(|stem| ServiceKind::VARIANTS.iter().any(|category| stem.starts_with(&AsUpperCamelCase(category.to_string()).to_string())));
         is_record || MEMBERS.binary_search(&name.as_str()).is_ok()
     }
+
+    #[must_use]
+    pub fn is_javascript_member(&self) -> bool {
+        const MEMBERS: &[&str] = &["constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toJSON", "toLocaleString", "toString", "valueOf"];
+        MEMBERS.binary_search(&self.as_ref()).is_ok()
+    }
 }
 
 impl From<&Name> for Label {
