@@ -33,7 +33,7 @@ pub(super) fn read(application: &Application, workspace: &Workspace<'_>, lockfil
         install: Some(format!("{WITHOUT_SCRIPTS} && npm ci {selected}")),
         prepare: Some(format!("npm install {selected}")),
         stores: &["/root/.npm"],
-        build: application.custom().or(Some(build)),
+        build: application.custom().unwrap_or(build),
         package: Some(format!("mkdir -p node_modules && npm prune --omit=dev --ignore-scripts {selected}")),
         output: in_repository(&workspace.folder),
         runtime: project.in_place()?,

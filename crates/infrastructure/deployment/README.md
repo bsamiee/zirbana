@@ -62,8 +62,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 |  [06]   | `retirement::plan`, then `Retirement::apply` | Removes apps, data or an environment                             |
 |  [07]   | `development::Session::start`, then `hold`   | Runs the backend on this computer                                |
 |  [08]   | `continuity::backup`                         | Archives PostgreSQL on your machines, drops archives past `keep` |
-|  [09]   | `continuity::verify`, `continuity::recover`  | Restores a copy into a temporary server, to test it              |
-|  [10]   | `inspection::repair`                         | Completes or undoes what a killed run left                       |
+|  [09]   | `continuity::removal::plan`, then `apply`    | Removes one archive                                              |
+|  [10]   | `continuity::verify`, `continuity::recover`  | Restores a copy into a temporary server, to test it              |
+|  [11]   | `inspection::repair`                         | Completes or undoes what a killed run left                       |
 
 No call puts an archive back into service, which you do [with the PostgreSQL package](../../../docs/design/backup-and-movement.md#05-recovery).
 
@@ -94,7 +95,7 @@ After `with_signals`, `SIGINT` and `SIGTERM` stop the run and not your program.
 
 - Keep the `Session`. Its containers go 10 seconds after the last holder ended, and `hold` keeps it until the run is stopped
 - Print `Session::outcome` before `hold`. `start` succeeds when one app serves, even if others failed
-- On Linux, Docker is installed if there is none, and your user joins the group `docker`
+- On Linux, Docker is installed if there is none, and your user joins the group `docker`. A plan names both and does neither
 - When `DeploymentError::needs_group` is true, start your program again with `zirbana_machine::docker::with_group`
 
 Sessions run a `release` task again when it failed, was cut off, or one of these differs from its last successful run:
@@ -114,7 +115,7 @@ Sessions run a `release` task again when it failed, was cut off, or one of these
 |  [04]   | `Forbidden`   | Correct the credential or the host key                          |
 |  [05]   | `Defect`      | Report it, as the engine is at fault                            |
 
-`recovery` returns the operation that helps. For `InspectState`, another run holds an address. Release its claim only when [that run has stopped](../../../cli/README.md#042-another_run_holds_an_address). For `SettleRequest`, an order got no reply. [Look at the supplier](../../../cli/README.md#043-order_without_answer) before you send another, or you can pay twice.
+`advice` returns the request that helps, and prints as its command. When another run holds an address, it is `state inspect`, which ends nothing. Release that claim only when [the run has stopped](../../../cli/README.md#042-another_run_holds_an_address). The advice is the same when an order got no reply. [Look at the supplier](../../../cli/README.md#043-order_without_answer) before you send another, or you can pay twice.
 
 ## [04]-[OWN_INTERFACE]
 

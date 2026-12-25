@@ -44,7 +44,7 @@ where Self: AsyncRead + AsyncWrite + Send + Unpin
     }
 }
 
-#[derive(Clone, Default, derive_more::Debug)]
+#[derive(Default, derive_more::Debug)]
 pub(super) struct Terms {
     pub(super) limit: Option<Duration>,
     #[debug(skip)]
@@ -118,7 +118,7 @@ pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
         Box::pin(async move { dialer.dial().await.map(TokioIo::new) })
     }));
     let send = move |request: BollardRequest| {
-        let Terms { limit, fence } = request.extensions().get::<Terms>().cloned().unwrap_or_default();
+        let (limit, fence) = request.extensions().get::<Arc<Terms>>().map_or_default(|terms| (terms.limit, terms.fence.clone()));
         let (writes, path) = (!matches!(*request.method(), Method::GET | Method::HEAD), request.uri().path().to_owned());
         let sent = client.request(request).map_err(|error| Error::from(io::Error::other(error)));
         async move {

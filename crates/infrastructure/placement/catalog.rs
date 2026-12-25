@@ -49,6 +49,9 @@ impl ServiceEngine {
     #[expect(clippy::expect_used, reason = "The bundled TOML inventory pins one OCI image per engine")]
     pub fn image(self) -> &'static ImageDigest { IMAGES.engines.get(&self).expect("a pinned OCI image") }
 
+    #[must_use]
+    pub const fn is_runnable(self) -> bool { self.offering().requirements.is_some() }
+
     const fn offering(self) -> Offering {
         match self {
             Self::Postgres => Offering {

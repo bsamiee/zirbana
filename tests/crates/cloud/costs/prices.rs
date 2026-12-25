@@ -90,6 +90,7 @@ fn digitalocean(request: &Request<Bytes>) -> Option<Value> {
         "droplet-v5" => page(large(), ""),
         "volume-volumes" => page(json!([sku("1-SP-BLOCK-VOLUM", "", json!([price("GIB_PER_HOUR", "0.00015", "0.10")]))]), ""),
         "droplet-snapshots" => page(json!([sku("1-DR-DROPL-0SNAP", "", json!([price("GB_PER_HOUR", "0.00009", "0.06")]))]), ""),
+        "container-registry" => page(json!([sku("1-CN-0DOCR-PSTRT", "", json!([price("ITEM_PER_HOUR", "0", "0.00")]))]), ""),
         "droplet-backups" => page(json!([sku("1-DR-DROPL-0BKUP", "", json!([price("PERCENTAGE_PER_ITEM", "5", "0.00")]))]), ""),
         "secrets-manager" => {
             let tier = |limit: &str, count: &str, rate: &str| json!({ "currency": "USD", "unit": "ITEM_PER_SECOND", "rate": rate, "monthly_cap": "0.40", "price_attributes": [{ "name": limit, "value": count, "unit": "ITEM" }] });
@@ -155,6 +156,7 @@ fn azure_charges_what_its_retail_prices_state(#[case] service: &str, #[case] siz
 #[case::sku_of_two_groups_once(&["droplets", "droplet-v5"], "c5-2vcpu", &[("0.000021188023", "USD", Usage, Item, Second), ("56.75", "USD", Cap, Item, Month)])]
 #[case::volume_in_gibibytes(&["volume-volumes"], "", &[("0.00015", "USD", Usage, Gibibyte, Hour), ("0.1", "USD", Cap, Gibibyte, Month)])]
 #[case::snapshot_in_gigabytes(&["droplet-snapshots"], "", &[("0.00009", "USD", Usage, Gigabyte, Hour), ("0.06", "USD", Cap, Gigabyte, Month)])]
+#[case::free_plan_without_a_cap(&["container-registry"], "", &[("0", "USD", Usage, Item, Hour)])]
 #[case::percentage(&["droplet-backups"], "", &[])]
 #[case::tiers(&["secrets-manager"], "", &[])]
 #[case::unlisted(&["droplets"], "s-64vcpu-1gb", &[])]

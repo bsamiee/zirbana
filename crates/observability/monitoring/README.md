@@ -31,7 +31,7 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
     let (minute, limit) = (Duration::from_secs(60), Duration::from_secs(10));
     let identity = ProbeIdentity { namespace: "shop", environment: "production", name: "storefront", location: "frankfurt" };
     let probe = Probe::new(identity, Target::try_from(endpoint)?, &[], minute)?.timeout(limit);
-    let objective = ServiceLevelObjective::new("0.999".parse()?, 30 * 24 * 60 * minute, minute, ["page=0.02:5m:1h".parse()?])?;
+    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.999".parse()?, 30 * 24 * 60 * minute, minute, ["page=0.02:5m:1h".parse()?])?;
     let store = MonitoringStore::new(Path::new("observations.sqlite3"));
     let webhook = Webhook::new(receiver, limit)?;
 
@@ -40,8 +40,8 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
         store.record_check(&check).await?;
         let now = Timestamp::now();
         let report = store.evaluate(identity, &objective, now, now).await?;
-        let rules = report.rules().collect::<Vec<_>>();
-        let stated = Definition { name: "storefront", rules: &rules, destinations: &["oncall"] };
+        let (definition, rules) = (report.definition(), report.rules().collect::<Vec<_>>());
+        let stated = Definition { name: &definition, rules: &rules, destinations: &["oncall"] };
         store.record_alerts(&stated, report.alerts(), report.through).await?;
         let deliveries = store.deliver("oncall", &webhook).await?;
         for (alert, error) in deliveries.refused.iter().chain(&deliveries.failures) {
@@ -73,7 +73,7 @@ Each check is one attempt over a new connection, without a retry. It passes when
 |  [02]   | `tcp://host:port`     | Connection                                                                       |
 |  [03]   | `tls://host`          | Handshake with a trusted certificate, on port 443 unless you name another        |
 
-- Redirects are not followed and fail
+- Redirects are not followed and fail. Event streams pass on their status alone
 - Requests go through the proxy in `HTTP_PROXY` or `HTTPS_PROXY`, so the check fails when the proxy does. Loopback addresses skip it
 - No alert warns of a certificate that expires soon. `Check` holds the date
 - Stored checks keep the kind of a failure and not its message. Log the `Check` if you need it
@@ -90,7 +90,8 @@ Alerts start and end only when you call `record_alerts`. When checks or measurem
 
 `Definition` names a group of rules, and must list all of them each time:
 - `record_alerts` ends the alerts of rules you left out
-- Separate programs need different names for their definitions and rules, or they end each other's alerts
+- Objectives with different names, such as `pages` and `tickets`, give one probe separate rules and receivers
+- Programs that share one definition name and state different rules end each other's alerts
 - When you stop evaluating a probe, its alert keeps firing. Call `record_alerts` once without its rule to end it
 
 ### [03.1]-[THRESHOLDS]
@@ -134,12 +135,12 @@ Some settings leave a rule silent or an alert without end:
 
 `deliver` posts notifications as JSON in order. They are stored with the alert, so a program that stops in between sends them with its next `deliver`. Chat services expect a body of their own and need a receiver in between.
 
-| [INDEX] | [ANSWER]                                                           | [NOTIFICATION]                           |
-| :-----: | :----------------------------------------------------------------- | :--------------------------------------- |
-|  [01]   | 2xx                                                                | Done                                     |
-|  [02]   | 400, 413, 422                                                      | In `refused`, never sent again           |
-|  [03]   | No answer, a redirect, 401, 403, 404, 405, 410, 429, 502, 503, 504 | Waits with all others of the destination |
-|  [04]   | Any other, such as 500                                             | Waits with the later ones of its alert   |
+| [INDEX] | [ANSWER]                       | [NOTIFICATION]                           |
+| :-----: | :----------------------------- | :--------------------------------------- |
+|  [01]   | 2xx                            | Done                                     |
+|  [02]   | 400, 413, 422                  | In `refused`, never sent again           |
+|  [03]   | No answer, or any other status | Waits with all others of the destination |
+|  [04]   | 409, 500                       | Waits with the later ones of its alert   |
 
 - Receivers can get a notification again, for example after a lost answer. Its header `Idempotency-Key` stays the same
 - Notifications wait without an age limit. After a week away, a receiver gets all of that week

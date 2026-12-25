@@ -48,7 +48,7 @@ State `timeout` and `keepalive`, as here. Both are off by default, and a call to
 
 `with_known_hosts` adds what files of OpenSSH hold for the host, and never writes them. Missing files count as empty.
 
-With `accepts_new`, nothing protects the first connection, and the package stores no key. Save `Client::host_key` and state it in `keys` for the next run, or a changed key goes unnoticed. On a port other than 22, `accepts_new` ignores a key that `known_hosts` records without the port.
+With `accepts_new`, nothing protects the first connection, and the package stores no key. Save `Client::host_key` and state it in `keys` for the next run, or a changed key goes unnoticed. On a port other than 22, a key in `known_hosts` counts only when it is recorded as `[host]:port`. Authorities and revocations count without the port too.
 
 After `SshError::HostKey`, compare the presented fingerprint with the host over another way before you list the new key.
 

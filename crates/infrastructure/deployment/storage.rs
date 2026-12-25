@@ -1,3 +1,4 @@
+use core::net::IpAddr;
 use core::num::NonZero;
 
 use futures::future::OptionFuture;
@@ -6,6 +7,7 @@ use serde_json::{Value, json};
 use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::machine::assets::{AddressFamily, Asset, DiskPlacement, DiskSlot, DiskSnapshot, SnapshotSource};
+use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{self, Id, Kind, Origin, Segment};
 use zirbana_accounts::{Lookup, Observation, Recorded, is_same};
@@ -45,6 +47,24 @@ struct Attached {
     interface: Option<String>,
 }
 
+pub(crate) struct Place<'definition> {
+    pub on: Option<&'definition Name>,
+    pub from: Option<Name>,
+}
+
+impl<'definition> Place<'definition> {
+    pub(crate) fn of(asset: Asset<'definition>, state: &state::Snapshot) -> Result<Self, DeploymentError> {
+        Ok(Self { on: target(asset).map(Id::name), from: attached(&asset.address(), state)?.map(|held| held.machine.name().clone()) })
+    }
+
+    pub(crate) fn left(&self) -> Option<&Name> { self.from.as_ref().filter(|from| self.on != Some(*from)) }
+
+    pub(crate) fn meets(&self, other: &Self) -> bool {
+        let machines = [other.on, other.from.as_ref()];
+        self.on.into_iter().chain(&self.from).any(|machine| machines.contains(&Some(machine)))
+    }
+}
+
 pub(crate) struct AssetWork<'definition> {
     asset: Asset<'definition>,
     scope: &'definition Machine,
@@ -79,13 +99,9 @@ impl<'definition> AssetWork<'definition> {
         let accounts = accounts.scope(location.credential_scope().or_else(|| scope.capacity.credential_scope()));
         let source = asset.dependency().map(|origin| identities.held(&origin)).transpose()?.flatten();
         let provider = accounts.placed(&scope.capacity, scope.origin.id(), placement).await?;
-        let holder = match asset {
-            Asset::Image(_) => Some(&scope.id),
-            _ => asset.attachment(),
-        };
-        let holder = holder.map(|machine| identities.held(&machine.into())).transpose()?.flatten();
+        let holder = target(asset).map(|machine| identities.held(&machine.into())).transpose()?.flatten();
         let held = identities.acquired(address, asset.origin())?;
-        let previous = identities.state.output(&address.child(Segment::Attachment), ATTACHMENT)?;
+        let previous = attached(address, identities.state)?;
         Ok(Self { asset, scope, accounts, provider, source, holder, held, previous, environment })
     }
 
@@ -96,12 +112,11 @@ impl<'definition> AssetWork<'definition> {
     // --- [OBSERVATION]
 
     pub(crate) async fn look(&self) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
-        let lookup = self.held.as_ref().map(|held| held.identity.id.as_str()).or(self.asset.origin().id());
-        let Some(id) = lookup else { return Ok(None) };
-        let found = supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| {
-            let is_recorded = self.held.as_ref().is_none_or(|held| found.is(supplier.provider(), &held.identity) && supplier.owns(&found, held.owner));
-            is_recorded.then(|| found.map(AssetDetails::from)).ok_or_else(|| self.refuse("has another native identity or owner than the recorded one"))
-        }).transpose()?);
+        let found = match (&self.held, self.asset.origin().id()) {
+            (Some(held), _) => supplied!(self, supplier => supplier.recorded(held).await?.map(|found| found.map(AssetDetails::from))),
+            (None, Some(id)) => supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| found.map(AssetDetails::from))),
+            (None, None) => None,
+        };
         match (found, self.asset.origin()) {
             (Some(found), Origin::Existing(_)) => self.usable(found).map(Some),
             (found, _) => Ok(found),
@@ -175,7 +190,7 @@ impl<'definition> AssetWork<'definition> {
             (_, Some(Size(bytes))) => step.change(self.provider.storage::<Disk>()?, &held, disks::Change::Grow(bytes), None).await?.map(AssetDetails::from),
             (_, None) => found,
         };
-        Ok(state::object(&held, origin)?.with("observed", &found.observed)?)
+        Ok(state::object(step, &held, origin)?.with(OBSERVED, &found.observed)?)
     }
 
     async fn obtained<T: Native + Stocked>(
@@ -186,13 +201,12 @@ impl<'definition> AssetWork<'definition> {
     where
         AssetDetails: From<T>,
     {
-        let (held, found) = obtain(self.provider.storage::<T>()?, &self.asset.address(), self.asset.origin(), self.held.clone(), step, create).await?;
+        let (held, found) = obtain(self.provider.storage::<T>()?, self.asset.origin(), self.held.clone(), step, create).await?;
         Ok((held, found.map(AssetDetails::from)))
     }
 
     pub(crate) async fn attach(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let (held, location) = (self.object()?, self.target_machine());
-        (self.accounts.prefix() == location.capacity.credential_scope()).ok_or_else(|| self.refuse("the asset and its attachment target belong to different accounts"))?;
         let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the attachment target has no verified provider allocation"))?;
         let machine = self.machine(location, holder).await?;
         let slot = interface(self.asset);
@@ -240,11 +254,8 @@ impl<'definition> AssetWork<'definition> {
     }
 
     pub(crate) async fn remove(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let (held, is_adopted) = (self.object()?, self.asset.origin().id().is_some());
-        supplied!(self, supplier => {
-            (!is_adopted || supplier.marks()).ok_or_else(|| self.refuse("the provider records no owner on it, so it stays with the account it was borrowed from"))?;
-            step.remove(supplier, held).await?;
-        });
+        let held = self.object()?;
+        supplied!(self, supplier => step.remove(supplier, held).await?);
         Ok(Outputs::default())
     }
 
@@ -267,6 +278,18 @@ impl<'definition> AssetWork<'definition> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 const ATTACHMENT: &str = "attachment";
+
+fn attached(address: &reference::Address, state: &state::Snapshot) -> Result<Option<Attached>, DeploymentError> { state.output(&address.child(Segment::Attachment), ATTACHMENT) }
+
+fn target(asset: Asset<'_>) -> Option<&Id<{ Kind::Machine }>> { if let Asset::Image(_) = asset { asset.machine() } else { asset.attachment() } }
+
+const OBSERVED: &str = "observed";
+
+pub(crate) fn reserved<'stated>(environment: &'stated Environment, machine: &'stated Id<{ Kind::Machine }>) -> impl Iterator<Item = reference::Address> + 'stated {
+    environment.assets().filter(move |asset| matches!(asset, Asset::Address(_)) && asset.attachment() == Some(machine)).map(Asset::address)
+}
+
+pub(crate) fn acquired_ip(state: &state::Snapshot, address: &reference::Address) -> Result<Option<IpAddr>, DeploymentError> { Ok(state.output::<AssetDetails>(address, OBSERVED)?.and_then(|held| held.ip())) }
 
 pub(crate) fn work(asset: Asset<'_>, environment: &Environment) -> Result<Value, serde_json::Error> {
     let location = asset.machine().and_then(|id| environment.machines.iter().find(|machine| machine.id == *id)).and_then(|machine| machine.capacity.provider_scope());

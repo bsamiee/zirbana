@@ -20,6 +20,8 @@ use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_postgres::server::PORT;
 
 use crate::database::server::{login, sqlstate};
+use crate::support::checkout::Checkout;
+use crate::support::endpoint::local_docker;
 use crate::support::machine::{Machine, app, with};
 use crate::support::services::recorded_port;
 use crate::support::succeeded;
@@ -139,6 +141,68 @@ async fn a_protected_database_outlasts_its_app_and_a_backup_until_an_apply_lifts
         _ => sqlx::query_scalar(DATABASES).fetch_all(&mut machine.postgres("postgres").await?).await?,
     };
     assert_eq!(left, neighbors.iter().map(|name| format!("{name}_db")).collect::<Vec<_>>(), "it goes, and nothing of a neighbor");
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_data_of_a_lost_machine_is_given_up_by_name_and_its_app_starts_on_the_next_one() -> Result<(), Box<dyn Error>> {
+    const DATA: [&str; 1] = ["app:web/database:db"];
+    let machine = Machine::start("lost").await?;
+    let declare = |id: &str, protect: bool| machine.define(&json!([holding("web", &json!({ "db": { "postgres": { "protect": protect } } }))]), &json!({ "machines": [machine.named(id)] }));
+    declare("machine:web", true)?;
+    machine.converge().await?;
+    for id in machine.docker.project_containers(&machine.project).await?.into_iter().filter_map(|held| held.id) {
+        machine.docker.remove(&id).await?;
+    }
+    for volume in &machine.volumes().await? {
+        native(&["volume", "rm", volume], "")?;
+    }
+
+    declare("machine:edge", true)?;
+    let refused = removal(&machine, &DATA).output().await?;
+    assert_eq!((refused.status.success(), machine.state().await?.volumes.len()), (false, 1), "{}", printed(&refused));
+    declare("machine:edge", false)?;
+    let given_up = removal(&machine, &DATA).output().await?;
+    assert!(given_up.status.success() && printed(&given_up).contains("forgot app:web/database:db"), "{}", printed(&given_up));
+    machine.converge().await?;
+    let state = machine.state().await?;
+    let on = [state.hosts.keys().collect::<Vec<_>>(), state.volumes.values().collect()].map(|names| names.into_iter().map(ToString::to_string).collect::<Vec<_>>());
+    assert_eq!((on, machine.volumes().await?.len()), ([vec!["edge".to_owned()], vec!["edge".to_owned()]], 1), "the app has an empty database on the next machine, and the lost one is forgotten");
+    succeeded(removal(&machine, &[]).output().await?)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn archives_of_a_protected_database_stay_also_where_an_app_only_reads_it() -> Result<(), Box<dyn Error>> {
+    const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
+    let (machine, endpoint) = (Machine::start("archived").await?, store(Store::Seaweedfs, KEY.id, KEY.secret)?);
+    let run = async |arguments: &[&str]| machine.engine(arguments).envs([("S3_ACCESS_KEY_ID", KEY.id), ("S3_SECRET_ACCESS_KEY", KEY.secret)]).output().await;
+    let declare = |names: &[&str], overrides: &Value| {
+        let apps = names.iter().map(|name| holding(name, &json!({ "db": { "postgres": { "protect": true } } }))).collect::<Vec<_>>();
+        let backup = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": "us-east-1" } } });
+        machine.define(&json!(apps), &json!({ "instances": [sharing("postgres", "instance:rows", &apps)], "backup": backup, "overrides": overrides }))
+    };
+    let storage = ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path);
+    storage.s3().create_bucket().bucket("archives").send().await?;
+
+    declare(&["blog"], &json!([]))?;
+    machine.converge().await?;
+    sqlx::query("CREATE DATABASE ledger").execute(&mut machine.postgres("postgres").await?).await?;
+    declare(&["blog", "web"], &json!([{ "app": "app:web", "resources": { "db": { "existing": "ledger" } } }]))?;
+    machine.converge().await?;
+    let saved = succeeded(run(&["backup", "create", "--json", "production"]).await?)?.parse::<Value>()?;
+    let archives = saved.pointer("/archives").and_then(Value::as_array).ok_or("a backup lists its archives")?;
+
+    let mut refused = BTreeSet::new();
+    for archive in archives {
+        let part = |path: &str| archive.pointer(path).and_then(Value::as_str).ok_or("an archive names its database and ID");
+        let (service, database) = (part("/subject/service")?, part("/subject/name")?);
+        let removal = run(&["backup", "remove", "production", service, database, part("/id")?, "--apply"]).await?;
+        let owner = ["app:blog/database:db is protected", "app:web/database:db is protected"].into_iter().find(|owner| String::from_utf8_lossy(&removal.stderr).contains(owner));
+        refused.insert((database.to_owned(), removal.status.code(), owner));
+    }
+    assert_eq!(refused, BTreeSet::from([("blog_db".to_owned(), Some(65), Some("app:blog/database:db is protected")), ("ledger".to_owned(), Some(65), Some("app:web/database:db is protected"))]));
+    assert_eq!(storage.s3().list_objects_v2().bucket("archives").send().await?.contents().len(), archives.len());
     Ok(())
 }
 
@@ -347,5 +411,65 @@ async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_th
     machine.disconnect()?;
     let report = applying.await?;
     assert_eq!((&report.released, report.failures.is_empty()), (&BTreeSet::from(["web".to_owned()]), false), "{report:?}");
+    Ok(())
+}
+
+// --- [CONTAINERS]
+
+#[tokio::test]
+async fn what_a_dropped_container_stored_stays_and_each_plan_names_it() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("dropped").await?;
+    let store = |name: &&str| json!({ "id": format!("container:{name}"), "image": ServiceEngine::Seaweedfs.image().to_string(), "command": ["master"] });
+    let declare = |names: &[&str]| machine.define(&json!([]), &json!({ "containers": names.iter().map(store).collect::<Vec<_>>() }));
+    declare(&["first", "second"])?;
+    machine.converge().await?;
+    let whole = machine.volumes().await?;
+    assert_eq!(whole.len(), 2, "each container stores in a volume of its own: {whole:?}");
+    let cases = [("first", &["second"][..], ["destroy", "production"].as_slice(), ["destroy", "production", "--apply"].as_slice()), ("second", &[], &["plan", "production"], &["apply", "production"])];
+    for (name, left, planning, removing) in cases {
+        let unit = machine.project.container_name(name);
+        let held = machine.docker.container(&unit).await?.ok_or("the container does not stand")?;
+        let volume = held.mounts.into_iter().flatten().find_map(|mount| mount.name).ok_or("the container stores in no volume")?;
+        declare(left)?;
+        let plan = printed(&machine.engine(planning).output().await?);
+        let removed = printed(&machine.engine(removing).output().await?);
+        assert_eq!((machine.docker.container(&unit).await?.is_some(), machine.volumes().await?), (false, whole.clone()), "{name} goes and both volumes stay: {removed}");
+        assert!(plan.contains(&volume), "{planning:?} names volume {volume}: {plan}");
+    }
+    declare(&["first"])?;
+    machine.converge().await?;
+    assert_eq!(machine.volumes().await?, whole, "a container that returns stores where it did");
+    Ok(())
+}
+
+// --- [EXPIRY]
+
+#[tokio::test]
+async fn a_plan_says_when_another_policy_deletes_what_a_bucket_or_stream_holds() -> Result<(), Box<dyn Error>> {
+    let checkout = Checkout::new(&local_docker().await?, "expiring")?;
+    let declare = |media: &Value, events: &Value| checkout.define(&json!({ "apps": [holding("web", &json!({ "media": { "bucket": media }, "events": { "stream": events } }))] }));
+    let policies = [
+        ("bucket:media", json!({ "expire": "30d" }), true),
+        ("bucket:media", json!({ "expire": "7d" }), true),
+        ("bucket:media", json!({ "expire": "30d" }), false),
+        ("bucket:media", json!({}), false),
+        ("bucket:media", json!({ "lock": true }), false),
+        ("bucket:media", json!({}), true),
+        ("stream:events", json!({ "retention": "3d" }), true),
+        ("stream:events", json!({ "retention": "9d" }), false),
+        ("stream:events", json!({ "retention": "9d", "size": "2GB" }), true),
+        ("stream:events", json!({ "retention": "9d", "size": "1GB" }), true),
+        ("stream:events", json!({}), true),
+    ];
+    let unlimited = json!({});
+    declare(&unlimited, &unlimited)?;
+    checkout.converge().await?;
+    for (resource, policy, deletes) in policies {
+        if resource == "bucket:media" { declare(&policy, &unlimited) } else { declare(&unlimited, &policy) }?;
+        let plan = succeeded(checkout.engine(&["plan"])?.output().await?)?;
+        let effect = plan.lines().skip_while(|line| !line.contains(&format!("app:web/{resource},"))).find(|line| line.contains("data: ")).ok_or_else(|| format!("no change of {resource}: {plan}"))?;
+        assert_eq!(effect.contains("data: deleted"), deletes, "the policy of {resource} becomes {policy}: {plan}");
+        checkout.converge().await?;
+    }
     Ok(())
 }

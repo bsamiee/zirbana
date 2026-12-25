@@ -14,11 +14,11 @@ use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
-use zirbana::container;
 use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, LOCAL, Segment};
+use zirbana::{container, literal};
 use zirbana_docker::containers::ports::{self, published};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
@@ -35,7 +35,7 @@ use self::graph::{Reading, here};
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
-use crate::changes::protected;
+use crate::changes::Protections;
 use crate::containers::{ContainerHost, resolve_images};
 use crate::disclosure::Kept;
 use crate::errors::both;
@@ -53,7 +53,7 @@ use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::Operations;
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::state::{Claim, ClaimStore, Snapshot, local};
+use crate::state::{Claim, ClaimStore, Snapshot};
 use crate::worker::finish;
 use crate::{DeploymentError, Exchange};
 
@@ -182,7 +182,7 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     pub(crate) async fn declared(document: &'run Document, host: &'run Host, lifetime: Lifetime, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
-        let recorded = local(host, &checkout(&document.backend, &host.root), document).await?;
+        let recorded = ClaimStore::local(document, host).read(&literal!(Name, LOCAL)).await?;
         let resources = local_resources(document, &recorded.native())?;
         let daemons = located(&Machine::Local, &host.path, resources.daemons, None, bound).await?;
         Ok(Self::new(document, host, recorded, Resources { daemons, ..resources }, lifetime, bound))
@@ -196,7 +196,7 @@ impl<'run> LocalEnvironment<'run> {
             let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplanned { name: plan.environment.clone() })?;
             let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
             let forgetting = claim.update(|state| {
-                state.guard(&protected(self.document, None), |_| true);
+                state.guard(&Protections::stated(self.document, None), |_| true);
                 state.forget(|address| declared.iter().any(|held| held.contains(address)));
                 Ok::<_, DeploymentError>(())
             });
@@ -226,16 +226,8 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let (_holding, claim) = run.bounded(async || checkouts::claimed(self.host, &self.project, ClaimStore::checkout(&self.host.home, &self.project.name).renaming(self.document)).await).await?;
-        let worked = async {
-            let keeping = claim.update(|state| {
-                state.keep_key(&Snapshot::fresh_key());
-                Ok::<_, DeploymentError>(())
-            });
-            keeping.await?;
-            Box::pin(work(&claim)).await
-        };
-        let worked = worked.await;
+        let (_holding, claim) = run.bounded(async || checkouts::claimed(self.host, &self.project, ClaimStore::local(self.document, self.host)).await).await?;
+        let worked = Box::pin(work(&claim)).await;
         released(claim, worked).await
     }
 
@@ -308,8 +300,7 @@ impl<'run> LocalEnvironment<'run> {
             None => ports::unused(&BTreeSet::new()).next().transpose(),
         };
         let (record, replaced, _) = assign_ports(drawn, services.ports(), &published(&observed.containers), refused, reserve).await?;
-        let durable = observed.containers.iter().filter(|container| labelled(labels(container), WorkloadLabel::ServiceEngine).is_some() && labelled(labels(container), Label::Session).is_none());
-        let durable = durable.filter_map(name_of).map(str::to_owned).collect();
+        let durable = durable(&observed).map(str::to_owned).collect();
         let (retain_others, lifetime) = match lifetime {
             Lifetime::Kept => (false, ServiceLifetime::Durable),
             Lifetime::Session | Lifetime::Command => (true, ServiceLifetime::Session { owner: &owner, durable: &durable }),
@@ -324,4 +315,9 @@ impl<'run> LocalEnvironment<'run> {
         let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
         Ok((record, replaced, Operations { plan, ..operations }))
     }
+}
+
+fn durable(observed: &Observation) -> impl Iterator<Item = &str> {
+    let outlasts = |labels: Option<&_>| labelled(labels, WorkloadLabel::ServiceEngine).is_some() && labelled(labels, Label::Session).is_none();
+    observed.containers.iter().filter(move |held| outlasts(labels(held))).filter_map(name_of)
 }

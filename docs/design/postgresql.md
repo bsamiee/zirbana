@@ -153,7 +153,7 @@ This [image](../../images/postgres/image.nix) shows the extensions a server on a
 
 `hosted: digitalocean.postgres({ region, size })` on an environment or an instance orders a Managed PostgreSQL cluster. It has one node and the newest major version offered, unless the instance states `major`. Logins, grants, extensions and database settings work as above, and each database gets a DigitalOcean pool in transaction mode.
 
-`operators: ['203.0.113.0/24']` names the IPv4 ranges that can connect. Include the machines of the apps and the computer that applies. Without it, a new cluster is open to every address, and passwords and TLS alone protect it. Rules you set at DigitalOcean stay as long as you state none here. On a cluster under `existing`, the plan refuses ranges that differ from its rules.
+`operators: ['203.0.113.0/24']` names the IPv4 ranges that can connect. Include the machines of the apps and the computer that applies. Without it, a new cluster is open to every address, and passwords and TLS alone protect it. `plan` says so. Rules you set at DigitalOcean stay as long as you state none here. On a cluster under `existing`, the plan refuses ranges that differ from its rules.
 
 Apps connect through the public address. Their containers hold the cluster's certificate authority as `/etc/ssl/<instance>.pem`, and each URL ends in `sslmode=verify-full&sslrootcert=` with that path. Drivers that ignore both, such as `tokio-postgres`, need the file in their own TLS settings.
 
@@ -180,6 +180,8 @@ Plans do not read databases on a cluster, so a change to one has the interruptio
 
 Nothing runs a standby, fails over, streams changes or moves a server to another major version. These decisions hold for whoever builds them and the missing parts of schema changes:
 - Renames are stated as a mapping from the former name. Guesses from similar columns can put values under the wrong name
+- Schemas on hosted servers are compared on a server the engine starts elsewhere, or in a scratch database on the same server. This is open
+- Versions, extensions and collations must match there, which speaks for the same server
 - Standbys are promoted only after the former primary can no longer write. Neither an expired claim nor a lost connection proves that
 - Read URLs move to a replica only where the definition accepts its lag. Readers of their own writes wait for them or use the primary
 - Change streams acknowledge a commit after the consumer stored it. After a lost slot they start again from a snapshot

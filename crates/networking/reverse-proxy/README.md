@@ -181,5 +181,6 @@ Mount the folder of `Proxy::directory` at `routes`, here `/srv/traefik` at `/rou
 HTTPS routes order no certificate, and without one Traefik serves a self-signed one. Point DNS at the proxy, open port 80 to the internet, and call `Proxy::certify` with the name of the resolver, the hostnames and a time limit, for example 15 minutes. Traefik renews the certificates itself.
 
 - If the time ends, `RouteError::Uncertified` holds what the certificate authority said
+- When your program is killed during an order, its file stays until the next `certify` for the same names
 - Orders go over HTTP, so there are no wildcard certificates
 - `Resolver` redirects every request on its `http` entry point to HTTPS. Give plain HTTP routes another entry point

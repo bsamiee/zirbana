@@ -16,7 +16,7 @@ use zirbana::resource::queue::Role;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::errors::PlacementConflict;
-use zirbana_placement::services::{DeliveryMode, Hosting, Instance};
+use zirbana_placement::services::{DeliveryMode, Hosting, Instance, ServicePlacement};
 use zirbana_placement_tests::{Backend, backends, deployed, observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
 
@@ -148,15 +148,24 @@ fn the_nearest_statement_chooses_who_serves_a_request(#[case] text: String, #[ca
 
 #[rstest]
 #[case::a_major_version_the_catalog_lacks(production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}]"#), &["`instance:main` major"])]
-#[case::an_engine_no_machine_can_run(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`app:shop/bucket:files`"])]
 #[case::an_engine_whose_category_a_supplier_serves(backend(R2, &["web"], &[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`environment:production` selfHosted[0]"])]
 #[case::workloads_without_a_machine(backend("", &[], &[app("shop", DB)], ""), &["`environment:production` machines", "`environment:production` machines"])]
 #[case::every_fault_of_one_environment(
-    production(&[app("shop", FILES)], r#","selfHosted":["rustfs"],"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":1}}]"#),
-    &["`app:shop/bucket:files`", "`daemon:sync` logs"]
+    production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}],"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":1}}]"#),
+    &["`daemon:sync` logs", "`instance:main` major"]
 )]
 fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String, #[case] want: &[&str]) -> Result<(), Failure> {
     assert_refused(planned(&text)?, want, &text);
+    Ok(())
+}
+
+#[rstest]
+#[case::identity_provider(production(&[app("desk", r#""login":{"identity":{}}"#)], ""), ServiceEngine::Zitadel)]
+#[case::object_storage_that_was_selected(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), ServiceEngine::Rustfs)]
+fn a_server_no_machine_can_run_gets_neither_a_machine_nor_a_proxy(#[case] text: String, #[case] engine: ServiceEngine) -> Result<(), Failure> {
+    let placement = realized(&text)?;
+    let servers = placement.resources.instances.iter().map(|instance| (instance.placed.engine(), instance.placed.machine())).collect::<Vec<_>>();
+    assert_eq!((servers, placement.processes.len()), (vec![(Some(engine), None)], 1), "{text}");
     Ok(())
 }
 
@@ -181,15 +190,29 @@ fn an_app_answers_at_its_zone_until_a_route_takes_the_host(#[case] processes: &s
 }
 
 #[rstest]
-#[case::alone(DB, "", &[32])]
-#[case::beside_a_large_app(DB, r#""memory":"28GiB""#, &[4])]
-#[case::two_servers_beside_a_large_app(r#""db":{"postgres":{}},"ledger":{"postgres":{}}"#, r#""memory":"28GiB""#, &[2, 2])]
-fn a_database_server_takes_what_its_machine_has_left(#[case] resources: &str, #[case] process: &str, #[case] want: &[u64]) -> Result<(), Failure> {
+#[case::alone(DB, "", None, &[32])]
+#[case::beside_a_large_app(DB, r#""memory":"28GiB""#, None, &[4])]
+#[case::two_servers_beside_a_large_app(r#""db":{"postgres":{}},"ledger":{"postgres":{}}"#, r#""memory":"28GiB""#, None, &[2, 2])]
+#[case::beside_a_store_whose_app_left_the_definition(DB, r#""memory":"28GiB""#, Some((ResourceKind::Kv, ServiceEngine::Valkey, true)), &[3])]
+#[case::beside_a_database_whose_app_left_the_definition(DB, r#""memory":"28GiB""#, Some((ResourceKind::Postgres, ServiceEngine::Postgres, true)), &[3])]
+#[case::beside_a_volume_whose_server_was_removed(DB, r#""memory":"28GiB""#, Some((ResourceKind::Postgres, ServiceEngine::Postgres, false)), &[4])]
+fn a_database_server_takes_what_its_machine_has_left(
+    #[case] resources: &str,
+    #[case] process: &str,
+    #[case] left: Option<(ResourceKind, ServiceEngine, bool)>,
+    #[case] want: &[u64],
+) -> Result<(), Failure> {
     let stated = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"resources":{{{resources}}},"processes":{{"web":{{{process}}}}}}}"#);
     let document = decode(&production(&[stated], ""))?;
     let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
     let mut evidence = observed(environment);
     evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(32 << 30));
+    if let Some((kind, engine, runs)) = left {
+        let server = "instance:blog".parse::<Address>()?;
+        evidence.retained.extend(evidence.machines.keys().map(|machine| (server.clone(), machine.clone())));
+        evidence.running.extend(runs.then(|| (server.clone(), evidence.machines.keys().map(|machine| (machine.clone(), 1)).collect())));
+        evidence.servers.insert(server, (kind.into(), engine));
+    }
     let placement = solved(&document, environment, evidence)?;
     let capacity = Some("32GiB".parse()?);
     let got = placement.resources.instances.iter().filter_map(|instance| Some(placement.service_memory(&instance.address(), capacity)?.0.get() >> 30)).collect::<Vec<_>>();

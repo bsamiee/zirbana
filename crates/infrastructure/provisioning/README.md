@@ -150,7 +150,7 @@ State `basis` in each case. `Create` for something that stands orders a second o
 Connect changes through `outputs` and `inputs`, as the disk and the inventory above. When one fails, those that need it are withheld, all others go on, and nothing is undone. `Execution` returns all three groups.
 
 The closure of `execute` does the work, and runs from its beginning after an interruption:
-- `create`, `adopt`, `change` and `remove` of `Step` work with any `Supplier` of [`zirbana-accounts`](../../cloud/accounts/README.md). Calls that are done return at once, so make the same calls in the same order each time
+- `create`, `adopt`, `release`, `change` and `remove` of `Step` work with any `Supplier` of [`zirbana-accounts`](../../cloud/accounts/README.md). Calls that are done return at once, so make the same calls in the same order each time
 - Other work has to bear a repetition. Where it cannot, call `step.submit(&receipt)` before the effect. The next run gets that value from `step.receipt()` and can look at what was done
 - Put the owner into the outputs of an object, as the example does. Later changes prove with it that the object is yours
 

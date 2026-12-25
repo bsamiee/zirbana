@@ -8,7 +8,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::machine::{Machine, answering, app, routed, with};
+use crate::support::machine::{Machine, answering, app, with};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -45,8 +45,8 @@ async fn a_rename_keeps_the_data_the_containers_the_route_and_the_history_of_an_
         let database = json!({ key: { "postgres": with(json!({}), &request.map_or_default(from)) } });
         let shop = with(app("shop", &database, &json!({ "serve": answering("second") })), &from("app:web"));
         let servers = serving("instance:main", "app:shop").into_iter().map(|server| with(server, &from("instance:shared"))).collect::<Vec<_>>();
-        let edge = json!({ "machines": [with(machine.named("machine:edge"), &from("machine:web"))], "ingress": { "machine": "machine:edge" }, "instances": servers });
-        machine.define(&json!([shop]), &with(with(routed("app:shop/process:serve"), &placed("shop", "machine:edge")), &edge))
+        let edge = json!({ "machines": [with(machine.named("machine:edge"), &from("machine:web"))], "ingress": { "machine": "machine:edge" }, "networks": machine.network("machine:edge"), "instances": servers });
+        machine.define(&json!([shop]), &with(with(machine.routed("app:shop/process:serve"), &placed("shop", "machine:edge")), &edge))
     };
     let services = async || -> Result<BTreeSet<String>, Box<dyn Error>> { Ok(machine.running().await?.into_iter().filter(|(unit, _)| !unit.starts_with("app.")).map(|(_, id)| id).collect()) };
     let stored = async || -> Result<(String, Vec<String>), Box<dyn Error>> {
@@ -55,7 +55,7 @@ async fn a_rename_keeps_the_data_the_containers_the_route_and_the_history_of_an_
     };
 
     let web = app("web", &json!({ "db": { "postgres": {} } }), &json!({ "serve": answering("first") }));
-    machine.define(&json!([web]), &with(routed("app:web/process:serve"), &json!({ "instances": serving("instance:shared", "app:web") })))?;
+    machine.define(&json!([web]), &with(machine.routed("app:web/process:serve"), &json!({ "instances": serving("instance:shared", "app:web") })))?;
     machine.converge().await?;
     sqlx::query("CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut machine.postgres("web_db").await?).await?;
     let held = (services().await?, stored().await?);
@@ -101,5 +101,56 @@ async fn what_an_app_keeps_in_a_volume_follows_its_rename_and_holds_it_to_its_ma
     let Output { status, stdout, stderr } = machine.engine(&["plan", "production"]).output().await?;
     let printed = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
     assert!(!status.success() && printed.lines().any(|line| line.contains("app:shop") && line.contains("volume")), "a move leaves the volume behind: {printed}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_keeps_its_volume_when_its_machine_takes_the_name_of_a_former_one() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("volume-machine").await?;
+    let on = |name: &str, aliases: Value| json!({ "machines": [with(machine.named(name), &aliases)], "place": [copies("shop", name, 1)] });
+    machine.define(&json!([keeping("web", &json!({}))]), &json!({ "place": [copies("web", "machine:web", 1)] }))?;
+    machine.converge().await?;
+    let former = marks(&machine, "web", 1).await?;
+    machine.define(&json!([]), &json!({}))?;
+    machine.converge().await?;
+
+    let shop = json!([keeping("shop", &json!({ "aliases": ["app:web"] }))]);
+    machine.define(&shop, &on("machine:edge", json!({})))?;
+    machine.converge().await?;
+    let kept = marks(&machine, "shop", 1).await?;
+    assert_ne!(kept, former, "a copy on another machine starts with a volume of its own");
+    machine.define(&shop, &on("machine:web", json!({ "aliases": ["machine:edge"] })))?;
+    machine.converge().await?;
+    assert_eq!(marks(&machine, "shop", 1).await?, kept, "the copy stays on its volume");
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("container-volume").await?;
+    let declare = |containers: &[(&str, Value)]| {
+        let stated = containers.iter().map(|(name, options)| {
+            let store = json!({ "id": format!("container:{name}"), "image": ServiceEngine::Seaweedfs.image().to_string(), "command": ["master"], "keep": { "stop": { "within": "1s" } } });
+            with(store, options)
+        });
+        machine.define(&json!([]), &json!({ "containers": stated.collect::<Vec<_>>() }))
+    };
+    let run = async |name: &str, script: &str| -> Result<String, Box<dyn Error>> {
+        let command = ExecConfig { cmd: Some(["sh", "-c", script].map(str::to_owned).into()), ..ExecConfig::default() };
+        Ok(String::from_utf8(machine.docker.output(&machine.project.container_name(name), command).await?)?)
+    };
+    declare(&[("store", json!({}))])?;
+    machine.converge().await?;
+    run("store", "printf kept > /data/mark").await?;
+
+    for aliases in [json!({ "aliases": ["container:store"] }), json!({})] {
+        declare(&[("archive", aliases.clone())])?;
+        machine.converge().await?;
+        assert_eq!(run("archive", "cat /data/mark").await?, "kept", "the renamed container finds what it wrote, with {aliases}");
+        assert_eq!(machine.running().await?.into_keys().collect::<Vec<_>>(), ["archive"], "the former container is gone");
+    }
+    declare(&[("archive", json!({})), ("store", json!({}))])?;
+    machine.converge().await?;
+    assert_eq!((run("archive", "cat /data/mark").await?.as_str(), run("store", "ls /data").await?.contains("mark")), ("kept", false), "another container under the former name has a volume of its own");
     Ok(())
 }

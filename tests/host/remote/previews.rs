@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::process::Output;
 
 use bollard::models::ContainerSummaryStateEnum;
-use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions};
+use bollard::query_parameters::{ListContainersOptions, ListImagesOptions, ListNetworksOptions};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use sysexits::ExitCode;
@@ -86,6 +86,12 @@ impl Delivery<'_> {
 
     async fn pages(&self, environment: &str) -> Result<Vec<String>, Box<dyn Error>> { Ok(self.served().await?.into_iter().filter(|(unit, _)| unit.starts_with(environment)).filter_map(|(_, (_, page))| page).collect()) }
 
+    async fn images(&self, environment: &str) -> Result<Vec<String>, Box<dyn Error>> {
+        let named = format!("zirbana/{}.{environment}*/*", self.backend);
+        let chosen = ListImagesOptions { filters: Some([("reference".to_owned(), vec![named])].into()), ..ListImagesOptions::default() };
+        Ok(self.trial.docker.api().list_images(Some(chosen)).await?.into_iter().map(|image| image.id).collect())
+    }
+
     async fn served(&self) -> Result<Served, Box<dyn Error>> {
         let (key, prefix, mut served) = (NAMESPACE.key(Label::Project), format!("{}.", self.backend), BTreeMap::new());
         for held in self.trial.docker.api().list_containers(Some(ListContainersOptions { all: true, ..ListContainersOptions::default() })).await? {
@@ -153,6 +159,9 @@ fn a_preview_follows_its_pull_request_beside_production_until_it_closes() -> Res
         delivery.delivered(PULL, Some(7)).await?;
         let moved = delivery.served().await?;
         assert_eq!((delivery.pages("pr-7-").await?, others(moved.clone(), 7)), (vec!["seven again".to_owned(); 2], others(before, 7)), "the preview at the new head, and everything beside it");
+        let (built, kept) = (delivery.images("pr-7-").await?.into_iter().next().ok_or("a preview has an image")?, format!("{}:kept", delivery.backend));
+        own(&delivery.trial.docker, &[Object::Image(&kept)])?;
+        delivery.trial.docker.tag_image(&built, &kept).await?;
         delivery.trial.machine.written();
         delivery.delivered(PULL, Some(7)).await?;
         let written = delivery.trial.machine.written().into_iter().filter(|write| !(write.starts_with("DELETE ") && write.contains("-build "))).collect::<Vec<_>>();
@@ -165,6 +174,8 @@ fn a_preview_follows_its_pull_request_beside_production_until_it_closes() -> Res
         delivery.states(8, [(&merge, None, json!({ "state": "closed" }))]);
         delivery.delivered(PULL, Some(7)).await?;
         assert_eq!(pages(delivery).await?, [vec!["seven again".to_owned(); 2], Vec::new(), vec!["eight".to_owned(); 2]], "a merge that also takes the template out of the definition");
+        let left = (delivery.images("pr-7-").await?, delivery.images("pr-8-").await?.len(), delivery.trial.docker.image(&kept, None).await?.is_some());
+        assert_eq!(left, (Vec::new(), 1, true), "the images of the closed preview, of the open one and under the name somebody gave");
         delivery.delivered("schedule", None).await?;
         assert_eq!(delivery.pages("pr-8-").await?, Vec::<String>::new(), "the schedule retires a preview whose close was never delivered");
         Ok(())

@@ -91,7 +91,7 @@ After you update a program without `upload`, call `control` with `Control::Resta
 
 Other services are changed all the same, and `apply` returns every error. It does not wait until a restored service is ready.
 
-After an interruption, `apply` refuses to change services in that scope until `recover` ran. `recover` returns each unfinished service to its former version. You can repeat it.
+After an interruption, `apply` refuses to change services in that scope until `recover` ran. `recover` keeps an unfinished service whose new version started and passes its readiness check once. It returns every other one to its former version. You can repeat it.
 
 Let one caller at a time work on a prefix. A second `apply` waits for the first without a limit, and then carries out a plan that is older than the changes of the first.
 

@@ -33,6 +33,13 @@ pub(crate) struct Demand {
 impl Demand {
     pub(super) fn pinned(workload: Address, machine: &Id<{ Kind::Machine }>) -> Self { Self { workload, copies: 1, machines: BTreeMap::from([(machine.clone(), 1..=1)]), .. } }
 
+    pub(super) fn server(workload: Address, category: ServiceKind, engine: ServiceEngine) -> Self {
+        let front = service_memory(ServiceKind::ReverseProxy, ServiceEngine::Traefik).filter(|_| interface(category).routing == Routing::Proxied);
+        let memory = service_memory(category, engine).into_iter().chain(front).map(|Size(bytes)| bytes).reduce(|own, front| own.saturating_add(front.get())).map(Size);
+        let compute = Compute { memory, disk_bytes: ports(engine).iter().map(|_| written(Logs { .. })).sum(), .. };
+        Self { workload, compute, elastic: !matches!(engine, ServiceEngine::Valkey | ServiceEngine::Redis), .. }
+    }
+
     pub(super) fn assigned(self, hosts: impl IntoIterator<Item = (Id<{ Kind::Machine }>, usize)>) -> Self {
         let machines = hosts.into_iter().map(|(machine, copies)| (machine, copies..=copies)).collect::<BTreeMap<_, _>>();
         Self { copies: machines.values().map(RangeInclusive::end).sum(), machines, ..self }
@@ -120,10 +127,9 @@ impl Intent {
             };
             Demand { workload, copies: on.count(), machines: on.machines.iter().map(|machine| (machine.clone(), bounds.clone())).collect(), compute, .. }
         };
-        let entered = self.routes.iter().filter_map(|routed| routed.route.target.declared().cloned()).collect::<BTreeSet<_>>();
         let processes = self.processes.iter().map(move |run| {
             let workload = Address::from(&run.process);
-            let ports = run.published.filter(|_| !entered.contains(&workload)).into_iter().collect();
+            let ports = run.published.into_iter().collect();
             let stated = Compute { cpus: run.cpus, memory: run.memory, gpus: run.gpus, .. };
             Demand { stated, ports, ..spread(workload, &run.on, Compute { disk_bytes: written(Logs { .. }), ..stated }) }
         });
@@ -134,10 +140,8 @@ impl Intent {
         });
         let instances = self.resources.instances.iter().filter_map(move |instance| match &instance.placed.hosting {
             Hosting::Machine { engine, on } => {
-                let disk_bytes = ports(*engine).iter().map(|_| written(Logs { .. })).sum();
-                let front = service_memory(ServiceKind::ReverseProxy, ServiceEngine::Traefik).filter(|_| interface(instance.category).routing == Routing::Proxied);
-                let memory = service_memory(instance.category, *engine).into_iter().chain(front).map(|Size(bytes)| bytes).reduce(|own, front| own.saturating_add(front.get())).map(Size);
-                Some(Demand { elastic: !matches!(engine, ServiceEngine::Valkey | ServiceEngine::Redis), ..spread(instance.address(), on, Compute { memory, disk_bytes, .. }) })
+                let Demand { workload, compute, elastic, .. } = Demand::server(instance.address(), instance.category, *engine);
+                Some(Demand { elastic, ..spread(workload, on, compute) })
             }
             Hosting::Provider(_) => None,
         });

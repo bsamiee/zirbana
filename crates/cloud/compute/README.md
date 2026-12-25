@@ -28,7 +28,7 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Optio
     let machines: &dyn Supplier<Machine> = &team;
     let size = Size::Named("s-1vcpu-1gb".to_owned());
     let launch = digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() }.into();
-    let request = Request { name: "builder", size: &size, boot: BootDisk::default(), network: None, public_key, launch: &launch };
+    let request = Request { name: "builder", size: &size, boot: BootDisk::default(), network: None, public_key, port: None, launch: &launch };
     if let Err(error) = machines.create(request, owner).await
         && error.rejected()
     {
@@ -46,7 +46,7 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Optio
 
 Save `owner` before the call, and use a new one for each server. The Droplet has the tag `owning-request:<owner>`, so after a crash `made` finds it. Do not order again while it finds nothing: DigitalOcean would sell a second server. After `None`, look for the tag in the console. [Lost replies](../accounts/README.md#04-lost_replies) has the rule for each supplier.
 
-Log in with `public_key` as the `user` of the launch settings, who has `sudo` without a password. On Hostinger the key is for `root`. SSH answers some time after the machine runs.
+Log in with `public_key` as the `user` of the launch settings, who has `sudo` without a password. On Hostinger the key is for `root`. `port` moves SSH to another port at the first boot, which on Hostinger takes a `Launch::post_install_script` of yours. SSH answers some time after the machine runs.
 
 No order was ever sent to a real account by the tests, so try yours with the smallest size first.
 
@@ -96,7 +96,7 @@ pub async fn can_order(account: &dyn Catalog, size: &Size) -> Result<bool, Provi
 }
 ```
 
-`Offer::prices` are public prices on demand for Linux. Boot disk, public address, traffic and discounts of your account are not in them. `warnings` name what the provider left out, so an offer without a price is not free of charge. Hostinger sells prepaid terms and reports no quotas.
+`Offer::prices` are public prices on demand for Linux. Boot disk, public address, traffic and discounts of your account are not in them. `is_unavailable` says that an order would fail. `notes` and `price_warnings` name what the provider left out, so an offer without a price is not free of charge. Hostinger sells prepaid terms and reports no quotas.
 
 ## [04]-[CHANGES]
 
@@ -110,6 +110,10 @@ pub async fn can_order(account: &dyn Catalog, size: &Size) -> Result<bool, Provi
 On Azure, a stopped machine can still be billed as `PowerState::Halted`. A second `Power::Off` releases it. DigitalOcean bills a stopped Droplet until you remove it.
 
 To retire a machine, send `Power::Off` until it is `Stopped`, choose what happens to its disks with `Change::Retain`, and call `remove`. Without `Retain`, the boot disk stays on AWS, Azure and Google Cloud and costs money. On DigitalOcean, Hostinger and Incus it is deleted with the machine. Disks you attached stay everywhere.
+
+- Machines with `Machine::is_removed_running`, such as EC2 Spot machines, are removed while they run
+- Removing a machine of a persistent Spot request also cancels the request, which needs `ec2:CancelSpotInstanceRequests`
+- Fleets and Auto Scaling groups replace a machine you remove. End the fleet or detach the machine first
 
 ## [05]-[EXISTING_MACHINES]
 

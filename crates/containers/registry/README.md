@@ -51,7 +51,7 @@ Some registries have no referrers API. Writers that `attach` to one image there 
 
 ## [03]-[SIGN_IN]
 
-`AuthConfig::user` uses the sign-in of `docker login`, or the content of a `config.json` in the variable `DOCKER_AUTH_CONFIG`. To state credentials yourself, fill `AuthConfig::hosts`. Reading needs the right to pull, writing to push and pull.
+`AuthConfig::user` uses the sign-in of `docker login`, or the content of a `config.json` in the variable `DOCKER_AUTH_CONFIG`. A login stored for the registry itself counts before the general credential helper, also after it expired. To state credentials yourself, fill `AuthConfig::hosts`. Reading needs the right to pull, writing to push and pull.
 
 `RegistryError::Unauthorized` means that no credential was found. A refused one gives an error with the `status` 401 or 403. Registries also answer 404 for a repository they hide, so `None` from `find` does not prove that a private image is absent.
 

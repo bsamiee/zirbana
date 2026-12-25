@@ -51,8 +51,7 @@ async fn serve(folder: &Path) -> Result<(), Box<dyn Error>> {
         removed => removed,
     };
     let policy = Policy { grace: Duration::from_secs(10), idle: Some(Duration::from_mins(1)), .. };
-    let (outcome, locks) = listener.serve(policy, clean, pending()).await;
-    drop(locks?);
+    let (outcome, _claim) = listener.serve(policy, clean, pending()).await;
     outcome.stop?;
     Ok(())
 }
@@ -76,7 +75,7 @@ One key can have many holders, and its resource goes after the last one. Create 
 
 `renew` lengthens a timed hold before it ends. During the grace, a new holder can take over the resource. `ReleaseMode::Immediate` skips it.
 
-One cleanup runs at a time unless you raise `Policy::cleanup_concurrency`. If it hangs, it holds back all others, so give your function a time limit. The server ends after `Policy::idle` without a lease. Without that setting, it runs until its `shutdown` future completes.
+One cleanup runs at a time unless you raise `Policy::cleanup_concurrency`. If it hangs, it holds back all others, so give your function a time limit. The server ends after `Policy::idle` without a lease. State a `connection_timeout` too, or a silent connection keeps it running. Without that setting, it runs until its `shutdown` future completes.
 
 ## [03]-[WHAT_CAN_STAY_BEHIND]
 
@@ -91,7 +90,7 @@ Between `Endpoint::claim` and `report_ready`, remove what a killed server left. 
 `server::Exclusive` gives each request a resource of its own, such as a database for one test. It serves one connection, for instance the standard streams of a process. Your function `acquire` creates a resource and returns the values its user needs. Your function `release` removes it when the user returns it, when its time is over, or when the connection ends. In Rust, the user calls `Client::attach`, `acquire` and `return_lease`.
 
 - When the user cancels or disconnects, `acquire` is dropped and has to undo what it began. Wait for that work before the process ends
-- `ExclusiveOutcome::unreleased` holds each resource that could not be released
+- `serve` returns each resource that could not be released
 - If this process is killed, nothing is released. Let it hold a shared lease whose cleanup removes all its resources
 
 Pass `Client::closed` of that shared lease as `lost`, and `serve` releases everything when the other server goes.

@@ -35,7 +35,7 @@ async fn deploy(image: PinnedImage) -> Result<Option<SocketAddr>, NEVec<DockerEr
     let project = Project::new(Namespace::new("example"), "shop");
 
     let service = ContainerSpec::service(&project, "web", image, &[(PORT, None)], ContainerCreateBody::default());
-    let probe = Probe { check: Some(Check::Http { port: PORT, path: "/health".to_owned() }), within: Duration::from_secs(30) };
+    let probe = Probe { check: Some(Check::Http { port: PORT, path: "/health".to_owned() }), within: Duration::from_secs(30), .. };
     let web = ContainerSpec { probe, drain: Duration::from_secs(20), ..service };
 
     let observed = docker.observe_project(&project, BOUND).await?;
@@ -65,7 +65,7 @@ Containers are replaced when their image or settings change. New resource limits
 |  [02]   | Both versions need the same thing | Old one stops first, and nothing serves until the new one is ready |
 |  [03]   | New version does not become ready | Old one goes on, or starts again if it had to stop                 |
 
-Such things are fixed host ports, writable volumes or folders, stated addresses and devices. Volumes that the image declares count as well. The old one also stops first with `AutoRemove`, `volumes_from`, the network of the host or of another container, and when more than one member of a set changes.
+Such things are fixed host ports, writable volumes or folders, stated addresses and devices. Volumes that the image declares count as well. The old one also stops first with `volumes_from`, the network of the host or of another container, and when more than one member of a set changes.
 
 - `drain` is the time that open connections of the old container get to end, by default 10 seconds. A container that has to stop first gets none
 - Aliases reach both versions for a moment
@@ -78,7 +78,7 @@ With `Retention::Keep`, the old container stays until you call `Docker::settle` 
 
 ## [03]-[READINESS]
 
-`Probe::check` decides when a new version is ready, within one minute by default. HTTP passes with a status below 400. HTTP and TCP probes dial the network address of the container, so its program has to listen on more than `127.0.0.1`. Without a check, a container is ready when it runs, or when the check of its image passes.
+`Probe::check` decides when a new version is ready, within one minute by default. HTTP passes with a status below 400. HTTP and TCP probes dial the network address of the container, so its program has to listen on more than `127.0.0.1`. Without a check of yours, the one of the request or image counts, and then a connection to `Probe::port`, which `ContainerSpec::service` sets to its first port. Without any of them, a container is ready once it runs, also when its program ends right after.
 
 When a running container fails its probe later, the next plan reports it and leaves it as it is.
 
@@ -86,8 +86,10 @@ When a running container fails its probe later, the next plan reports it and lea
 
 - Files outside volumes go with the old container
 - Named volumes stay until you call `remove_volume` or remove their session
-- Volumes that an image declares move to the next version if it declares the same path. Removing the container for good deletes them
-- Old containers with `AutoRemove` are deleted when they stop. If the new one fails, neither is left
+- Paths that an image declares as volumes get named volumes, which the next version finds again
+- In containers of a session, with a deadline or with `AutoRemove`, these volumes are anonymous and go with the container
+- `Observation::storage` says which volumes a removal keeps
+- Old containers with `AutoRemove` go when they stop. A copy takes their place if the new version fails, unless a warning says that Docker refused it
 - `prune_images` covers the whole engine. It asks `keep` about each unused image, so return `true` for names that are not yours
 - Removals send the stop signal without a drain, so open connections are cut
 - `stop_and_remove` takes any container you name, also one of somebody else

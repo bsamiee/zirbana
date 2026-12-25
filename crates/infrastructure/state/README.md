@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-While it runs, a second copy stops at `claim` with `StateFailure::Held`, which names the address and the holder. If it is killed inside the script, `Deploying` stays, and the next run knows that the script may have run. Write what you are about to do before you do it.
+While it runs, a second copy stops at `claim` with `StateFailure::Held`, which names the holder and the address. `address` is `None` when both claim the whole environment. If it is killed inside the script, `Deploying` stays, and the next run knows that the script may have run. Write what you are about to do before you do it.
 
 Addresses can be any ordered type that prints and serializes, and values any type that serializes. A claim on `web` covers `web/port` and not `website`. Every claim reads the whole environment, so keep files and logs elsewhere. A stored value that no longer fits your type stops every claim, so give new fields `#[serde(default)]`.
 
@@ -74,6 +74,8 @@ Addresses can be any ordered type that prints and serializes, and values any typ
 `take_over` ends the claims in a scope at once. Use it when you know that the holder has stopped. Nothing tells a holder that it lost its claim: it learns so from `StateFailure::Ended` at its next write.
 
 Claims protect the values and nothing outside the store. Call `require_current` right before an effect you cannot repeat, which makes a late effect unlikely and not impossible.
+
+An `update` that changes nothing succeeds even after the claim ended. When you act on what you read inside it, call `require_current` on the draft.
 
 After `StateFailure::Store`, the value may be stored or not. Repeat the call until it succeeds.
 
@@ -123,6 +125,7 @@ pub fn production() -> Result<Environment, Box<dyn Error>> {
 `age-keygen -pq` of [age](https://age-encryption.org) 1.3 or later prints such a key, and `StateKey::generate` returns one.
 
 - `share` replaces the list of public keys that open the state. Removed readers open nothing written from then on, but they know what they read before, so change the passwords in it
+- State that began without a key is encrypted by the first `claim` with one. Backups and old versions keep the plain text, so change the passwords in it
 - If every key is lost, nothing opens the state. Keep a second one elsewhere
 - Readers of the store still see `root`, sizes and times of records, and user, host, command and addresses of each claim
 - Writers to the store can delete records or put an older version back

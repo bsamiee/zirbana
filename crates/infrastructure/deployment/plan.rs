@@ -71,11 +71,14 @@ impl Target {
 }
 
 #[derive(Clone, Copy)]
-enum Review<'plan> {
+pub(crate) enum Review<'plan> {
     Direct,
-    Capture { saves: bool },
+    Capture,
     Execute(&'plan Executable),
-    Restore(&'plan BTreeMap<Name, (Contents, Running)>),
+}
+
+impl<'plan> Review<'plan> {
+    const fn saved(self) -> Option<&'plan Executable> { if let Self::Execute(saved) = self { Some(saved) } else { None } }
 }
 
 pub type Apps = BTreeSet<Id<{ Kind::App }>>;
@@ -86,13 +89,12 @@ pub struct Proposal<'project> {
     plan: Plan,
     deployment: Option<Deployment<'project>>,
     opening: Option<Opening<'project>>,
-    restored: Option<&'project BTreeMap<Name, (Contents, Running)>>,
 }
 
 impl<'project> Proposal<'project> {
     pub async fn prepare(run: &Run, document: &'project Document, name: &Name, apps: &Apps, host: &'project Host) -> Result<Self, DeploymentError> {
         let named = environment(document, name)?;
-        run.bounded(async || Box::pin(observe(run, document, named, apps, host, Review::Direct)).await).await
+        run.observing(async || Box::pin(observe(run, document, named, (apps, None), host, Review::Direct)).await).await
     }
 
     #[must_use]
@@ -105,13 +107,11 @@ impl<'project> Proposal<'project> {
         host: &'project Host,
         restored: &'project BTreeMap<Name, (Contents, Running)>,
         apps: &Apps,
+        review: Review<'_>,
     ) -> Result<Self, DeploymentError> {
         let named = environment(document, name)?;
-        let proposal = run.bounded(async || Box::pin(observe(run, document, named, apps, host, Review::Restore(restored))).await).await?;
-        Ok(Self { restored: Some(restored), ..proposal })
+        run.observing(async || Box::pin(observe(run, document, named, (apps, Some(restored)), host, review)).await).await
     }
-
-    pub(crate) fn basis(&self) -> Option<&BTreeMap<Address, Fingerprint>> { self.deployment.as_ref().map(|deployment| &deployment.basis) }
 
     pub(crate) fn into_report(self) -> Plan { self.plan }
 
@@ -119,9 +119,8 @@ impl<'project> Proposal<'project> {
         let (Self { plan, deployment, .. }, promotion) = match self.opening {
             Some(opening) => {
                 let promotion = crate::apply::admit_operators(run, &self.plan, &opening, promotion).await?;
-                let Planner { operator: Operator { document, host, .. }, named, apps, .. } = opening.planner;
-                let review = || self.restored.map_or(Review::Direct, Review::Restore);
-                (run.bounded(async || Box::pin(observe(run, document, named, &apps, host, review())).await).await?, promotion)
+                let Planner { operator: Operator { document, host, .. }, named, apps, restored, .. } = opening.planner;
+                (run.observing(async || Box::pin(observe(run, document, named, (&apps, restored), host, Review::Direct)).await).await?, promotion)
             }
             None => (self, promotion),
         };
@@ -136,6 +135,7 @@ pub(crate) struct Planner<'project> {
     pub operator: Operator<'project>,
     pub named: &'project Environment,
     pub apps: Apps,
+    pub restored: Option<&'project BTreeMap<Name, (Contents, Running)>>,
     pub bound: NonZero<usize>,
 }
 
@@ -189,7 +189,6 @@ pub(crate) fn local_resources(document: &Document, native: &NativeNames) -> Resu
 fn unavailable(declaration: &Declaration<'_>, hosted: &BTreeSet<Address>) -> Option<Refusal> {
     let Declaration { address, at, origin, .. } = declaration;
     let reason = match (address.kind(), origin) {
-        (Kind::Volume, _) => "this engine creates a volume for each service. A declared volume is unavailable",
         (Kind::Tunnel, Origin::Existing(_)) => "a tunnel serves the routes the engine writes to it, which changes it. `adopt` takes it over",
         (Kind::Container, Origin::Existing(_) | Origin::Adopt(_)) => "Docker fixes the labels and settings of a container when it creates it, so nothing can take over one made elsewhere",
         (Kind::Daemon, Origin::Existing(_) | Origin::Adopt(_)) => "a service manager records no owner of a unit, so nothing can tell one made elsewhere from another tool's",
@@ -208,17 +207,20 @@ async fn observe<'project>(
     run: &Run,
     document: &'project Document,
     named: &'project Environment,
-    chosen: &Apps,
+    (chosen, restored): (&Apps, Option<&'project BTreeMap<Name, (Contents, Running)>>),
     host: &'project Host,
     review: Review<'_>,
 ) -> Result<Proposal<'project>, DeploymentError> {
     let mut operator = Operator::open(run, document, Some(named), host, Scope::deploy(&placement(document, named, &NativeNames::default())?.resources.instances)).await?;
     let (stored, missing) = (operator.state().await, core::mem::take(&mut operator.missing));
+    if let Some((saved, state)) = review.saved().zip(stored.as_ref().ok()) {
+        saved.admit(document, host, state).await?;
+    }
     let mut candidates = placement(document, named, &stored.as_ref().ok().map_or_default(Snapshot::native))?;
-    let planner = Planner { operator, named, apps: chosen.clone(), bound: run.parallel };
+    let planner = Planner { operator, named, apps: chosen.clone(), restored, bound: run.parallel };
     let selected = candidates.dependencies.select(&planner.selecting(), &Evidence::default())?;
     let concerns = |subject: &Subject| planner.is_whole() || works::concerns(&selected, false, named, subject);
-    let (mut inventory, mut artifacts, Observed { machines, state, majors }) =  planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect(), review).await?;
+    let (mut inventory, mut artifacts, Observed { machines, state, majors }) =   planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect()).await?;
     iter::zip(&mut candidates.resources.instances, majors).for_each(|(instance, major)| instance.placed.major = major);
     let assigned = inventory.assign(&planner, &candidates, state.as_ref(), &machines, run.deadline()).await;
     if let Some((accepted, state)) = assigned.as_ref().zip(state.as_ref()) {
@@ -229,8 +231,8 @@ async fn observe<'project>(
     }
     if let Some(state) = &state {
         inventory.renamed.clone_from(&state.moving);
-        let undeclared = crate::retirement::resources::undeclared(state, named, |address| candidates.dependencies.declares(address));
-        inventory.undeclared = undeclared.into_iter().map(|address| (address.clone(), Stays::of(state, &address))).collect();
+        let undeclared = crate::retirement::resources::undeclared(state, named, |address| crate::ingress::declares(&candidates, address));
+        inventory.undeclared = undeclared.into_iter().map(|address| (address.clone(), Stays::of(state, &address))).chain(state.departed(named).map(|machine| (machine, Stays::Read))).collect();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.blocked()) {
@@ -243,7 +245,7 @@ async fn observe<'project>(
         None => Plan::unplaced(document, named, &candidates, artifacts.images.values(), inventory),
     };
     plan.record_inputs(basis, &artifacts.builds, &artifacts.schemas);
-    let nothing = |report, opening| Ok(Proposal { plan: report, deployment: None, opening, restored: None });
+    let nothing = |report, opening| Ok(Proposal { plan: report, deployment: None, opening });
     let Some((state, basis)) = state.zip(basis) else { return nothing(plan, None) };
     if !plan.backup_unavailable() && plan.inventory().is_some_and(Inventory::excludes_operators) {
         return nothing(plan, Some(Opening { planner, basis }));
@@ -271,14 +273,15 @@ impl<'project> Planner<'project> {
     }
 
     fn unavailable(&self, candidates: &Intent) -> Vec<Refusal> {
-        let (root, instances) = (&Site::from(&self.named.id), &candidates.resources.instances);
+        let instances = &candidates.resources.instances;
         let hosted = instances.iter().filter(|instance| instance.placed.provider().is_some()).map(Instance::address).collect();
-        let declared = self.operator.document.declarations(Some(self.named)).into_iter().filter_map(|declaration| unavailable(&declaration, &hosted));
-        let volumes = self.named.instances.iter().enumerate().filter(|(_, instance)| instance.volume.is_some());
-        let volumes = volumes.map(|(index, _)| root.key("instances").index(index).key("volume").refuse("selecting a volume is unavailable"));
+        let declared = self.operator.document.declarations(Some(self.named)).into_iter().filter_map(|declaration| {
+            let refused = unavailable(&declaration, &hosted)?;
+            Some(if declaration.address.kind() == Kind::Container { Refusal { at: declaration.address.into(), ..refused } } else { refused })
+        });
         let unstated = self.named.machines.iter().filter(|machine| machine.reach() == Reach::Priced);
         let unstated = unstated.map(|machine| Site::from(&machine.id).refuse("states neither the image a new server launches from nor the ID of an existing one"));
-        unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).chain(volumes).collect()
+        unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).collect()
     }
 
     async fn survey(
@@ -286,11 +289,10 @@ impl<'project> Planner<'project> {
         candidates: &Intent,
         stored: Result<Snapshot, DeploymentError>,
         missing: Vec<Refusal>,
-        review: Review<'_>,
     ) -> Result<(Inventory, Artifacts<'project>, Observed), DeploymentError> {
         let (operator, document, users) = (&self.operator, self.operator.document, self.images(candidates));
         let registry = Client::new(operator.registries());
-        let applied = if let (Review::Restore(_), Ok(state)) = (review, &stored) { Some(SchemaInputs::applied(&candidates.resources.instances, state)) } else { None };
+        let applied = self.restored.and(stored.as_ref().ok()).map(|state| SchemaInputs::applied(&candidates.resources.instances, state));
         let schemas = async {
             match applied {
                 Some(applied) => (applied, Vec::new()),
@@ -326,18 +328,19 @@ impl<'project> Planner<'project> {
             let on = accepted.processes.iter().filter(|placed| placed.process.app == app.id).flat_map(|placed| placed.on.keys()).map(Id::name).unique();
             on.map(|name| (name, engine(name))).collect::<Vec<_>>()
         };
-        let recorded = if let Review::Restore(recorded) = review { recorded } else { &BTreeMap::new() };
-        let (restored, built): (Vec<_>, Vec<_>) = apps.into_iter().partition_map(|app| recorded.get(app.id.name()).map_or(Either::Right(app), |held| Either::Left((app, held))));
+        let recorded = |app: &App| self.restored?.get(app.id.name());
+        let (restored, built): (Vec<_>, Vec<_>) = apps.into_iter().partition_map(|app| recorded(app).map_or(Either::Right(app), |held| Either::Left((app, held))));
         let restored = restored.into_iter().map(|(app, held)| (app.id.name(), held, if is_image(app) { Vec::new() } else { hosts(app) }));
         let unrestored = Box::pin(builds.restore(restored, |machine| platform(inventory, machine))).await;
+        let captured = |app: &Name| review.saved()?.capture_of(app);
+        let is_captured = |app: &App| review.saved().is_none() || captured(app.id.name()).is_some();
         let built = built.into_iter().filter(|app| !is_image(app)).map(|app| {
             let on = hosts(app);
             let platforms = on.iter().map(|&(name, held)| held.map_or_else(|| platform(inventory, name), |(_, platform)| Some(platform.clone()))).collect::<Option<Vec<_>>>();
-            (app, platforms.and_then(NEVec::try_from_vec), on.iter().find_map(|&(_, held)| held).or_else(|| machines.keys().find_map(engine)))
+            (app, platforms.filter(|_| is_captured(app)).and_then(NEVec::try_from_vec), on.iter().find_map(|&(_, held)| held).or_else(|| machines.keys().find_map(engine)))
         });
         let host = Host { auth_config: operator.held.docker_auth_config.clone().or_else(|| operator.host.auth_config.clone()), ..operator.host.clone() };
-        let reviewed = |app: &Name| if let Review::Execute(saved) = review { saved.capture_of(app) } else { None };
-        let failed = Box::pin(builds.plan(&host, built.collect(), (reviewed, matches!(review, Review::Capture { saves: true })), self.bound)).await;
+        let failed = Box::pin(builds.plan(&host, built.collect(), (captured, matches!(review, Review::Capture)), self.bound)).await;
         unrestored.into_iter().chain(failed).map(|(app, error)| error.at(Segment::App(app))).collect()
     }
 
@@ -362,20 +365,20 @@ impl<'project> Planner<'project> {
         review: Review<'_>,
     ) -> Result<Proposal<'project>, DeploymentError> {
         let evidence = plan.inventory().ok_or_else(|| DeploymentError::Unplanned { name: self.named.id.name().clone() })?;
-        let reviewed = if let Review::Execute(saved) = review { Some(saved) } else { None };
-        let key = state.key().or_else(|| reviewed?.key.clone()).unwrap_or_else(Snapshot::fresh_key);
+        let key = state.key().or_else(|| review.saved()?.key.clone()).unwrap_or_else(Snapshot::fresh_key);
         let works = works::read(&self, &placement, evidence, &artifacts, state, &key).await?;
         let (contents, selection) = (self.contents(&placement, &artifacts, state, &key)?, placement.selection.clone());
         let assignment = Assignment { planner: self, placement, machines, works, contents };
         let Proposed { graph, scope, refusals } = Planning::new(&assignment, evidence, state)?.proposed()?;
-        let scope = if assignment.is_whole() && matches!(review, Review::Restore(_)) { crate::rollback::scope(&graph) } else { scope };
+        let scope = if assignment.is_whole() && assignment.restored.is_some() { crate::rollback::scope(&graph) } else { scope };
         let basis = state.parts(&scope)?;
-        reviewed.map_or(Ok(()), |saved| saved.compare(&graph, &basis, state))?;
-        if matches!(review, Review::Capture { saves: true }) && !plan.partial() {
-            plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, &basis, state.key().is_none().then(|| key.clone())).await?)));
+        match review {
+            Review::Execute(saved) if !plan.partial() => saved.compare(&graph, &basis, state)?,
+            Review::Capture if !plan.partial() => plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, &basis, state, key.clone()).await?))),
+            Review::Direct | Review::Capture | Review::Execute(_) => (),
         }
         plan.propose(selection, graph);
-        Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, reviewed: reviewed.map(|saved| saved.revision), scope, basis, key, refusals }), opening: None, restored: None })
+        Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, reviewed: review.saved().map(|saved| saved.revision), scope, basis, key, refusals }), opening: None })
     }
 }
 
@@ -384,8 +387,8 @@ pub async fn inspect(run: &Run, document: &Document, environment: &Target, apps:
         Target::Local if !apps.is_empty() => Err(unselectable()),
         Target::Local => run.bounded(async || Box::pin(LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?.inspect()).await).await,
         Target::Named(name) => {
-            let named = self::environment(document, name)?;
-            Ok(run.bounded(async || Box::pin(observe(run, document, named, apps, host, Review::Capture { saves })).await).await?.plan)
+            let (named, review) = (self::environment(document, name)?, if saves { Review::Capture } else { Review::Direct });
+            Ok(run.observing(async || Box::pin(observe(run, document, named, (apps, None), host, review)).await).await?.plan)
         }
     }
 }

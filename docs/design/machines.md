@@ -10,6 +10,8 @@ Builders such as `digitalocean.droplet` order a server once you state what it st
 
 State a server that already exists by its native ID, as [`existing` or `adopt`](definition.md#03-existing_objects). With `existing`, the engine never resizes, starts or deletes the server. It still installs Docker there and runs workloads.
 
+When you state another port than 22 in `connection.port`, a new server listens for SSH on that port alone from its first boot. In a network you made yourself, open the port too: the `default` network of Google Cloud lets in 22 alone. To change the port or the login after the order, change it on the server first. On Hostinger, any port but 22 and any login but `root` needs a `postInstallScript` that sets it.
+
 `connection.host` pins the host key. Without it, the first key a server presents is recorded and trusted from then on. For a server you own, a key or an `@cert-authority` line in `known_hosts` decides that first connection.
 
 ## [02]-[ORDER]
@@ -18,6 +20,8 @@ On AWS, Azure and Google Cloud, the boot disk, public address and traffic are bi
 
 `apply` waits up to 15 minutes until a new server runs, and up to 15 more until it accepts the key, finishes cloud-init and has Docker. When a step fails or runs out of time, the server stays, and it costs money. Your next `apply` continues with it and orders no second one, as it does after a [lost reply](providers.md#04-lost_replies).
 
+- Orders wait while the catalog does not answer or no location offers the size
+- A quota or reservation that the supplier does not report is a note, so the supplier can still refuse the order
 - Hostinger can hold an order until you pay it, or until you finish a failed setup in hPanel. Do that, then run `apply` again
 - Hostinger orders that are refunded or cancelled bring nothing, and the next `apply` buys again
 - Google Cloud organizations that enforce OS Login refuse the server, as the engine logs in with a key in its metadata
@@ -52,7 +56,8 @@ If somebody stops or suspends a server at its supplier, the next `apply` starts 
 
 Disks arrive in the server as raw block devices. Zirbana does not format or mount them, and no service stores its data there. After a disk grew, extend its partition and filesystem yourself.
 
-- Disks leave a server only while it is stopped. Stop it at its supplier first, as the engine does not take it down for you
+- Disks leave a server only while it is stopped. Stop it at its supplier first, and `apply` starts it after the disk has left
+- When servers exchange disks, move one disk with each `apply`
 - `machineImage` copies the boot disk of a stopped server. Stop it first, and `apply` starts it after the copy
 - On Azure, `machineImage` needs a server that you generalized, which never starts again, and refuses one with Trusted Launch
 - Azure chooses Trusted Launch for new servers where image and size allow it, and the definition has no option against it
@@ -73,13 +78,16 @@ Processes and daemons reserve the memory and processors they state, and each ser
 
 ## [07]-[LOSS]
 
-When a supplier no longer holds a server, `plan` says that it does not exist. Credentials of another account give the same answer, so check them first. On AWS, Azure and Google Cloud, look for the boot disk too, as it can outlive its server with every volume on it. No single command replaces the server:
-1. State [`retireMachine`](#08-retirement) in place of the machine and run `destroy production --apply`, which forgets the server
-2. Declare the machine again under the same name, without the apps and instances that had data on it, and apply
-3. Run `destroy production --delete app:shop/database:db --apply` for each database, bucket and key-value store that is lost
-4. Declare the apps and instances again and apply. Their databases are empty until you [load an archive](backup-and-movement.md#05-recovery)
+When a supplier no longer holds a server, `plan` says that it does not exist. Credentials of another account give the same answer, so check them first. On AWS, Azure and Google Cloud, look for the boot disk too, as it can outlive its server with every volume on it. To replace the server:
+1. Declare the new machine under another name. State [`retireMachine`](#08-retirement) for a lost server that `apply` had ordered
+2. Run `destroy production --apply` with `--delete app:shop/database:db` for each lost database, bucket and key-value store, which forgets them
+3. Run `apply`. The apps start on the new machine, and their databases are empty until you [load an archive](backup-and-movement.md#05-recovery)
 
-After you reinstall a server you own, it presents a new host key. State it in `connection.host` and start at step 2.
+A server you own only has to leave the definition. `destroy` deletes nothing on a machine that left it, so a volume stays there if the machine still exists.
+
+Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
+
+After you reinstall a server you own, it presents a new host key, and its volumes are gone. Give it another name in the definition and follow the same steps.
 
 ## [08]-[RETIREMENT]
 
@@ -98,18 +106,24 @@ export const production = environment('production', web, retireMachine(former, d
 
 Run `apply` first, which moves the apps. `destroy production` then shows the removal, and `destroy production --apply` runs it.
 
-- Boot disks stay unless you state `storage: 'delete'`. DigitalOcean and Incus cannot keep one, so they need it
+- Boot disks stay unless you state `storage: 'delete'`. DigitalOcean, Incus and servers with an ephemeral boot disk cannot keep one, so they need it
+- Other disks stay, except those local to the host. `destroy` names the disks it erases and the ones it leaves
+- EC2 servers on Spot or instance store, and Azure servers with an ephemeral boot disk, are deleted without a stop
+- Their supplier refuses that stop for most of them. It asks the guest to shut down before it deletes the server
+- End an EC2 fleet or Auto Scaling group before you retire a server of it. Otherwise it orders another one
 - Retirement is refused while an app, container, daemon or the proxy runs on the server, and with `delete` also while a service has data there
 - Hostinger servers cannot be retired. Turn off their renewal at Hostinger. They run until their term ends
 
 After `destroy`, suppliers still bill these objects. Find them in the supplier's console by their [mark](providers.md#03-ownership).
 
-| [INDEX] | [OBJECT]                             | [TO_END_IT]                                                          |
-| :-----: | :----------------------------------- | :------------------------------------------------------------------- |
-|  [01]   | Boot disk of a retired server        | Delete it at the supplier, as state holds no record of it            |
-|  [02]   | Disk, snapshot or image              | Name it, as in `--delete disk:data`                                  |
-|  [03]   | Snapshots behind a deleted EC2 image | Delete them at AWS                                                   |
-|  [04]   | Address on a server that stays       | State `detached: true` and apply, then take it out and run `destroy` |
+| [INDEX] | [OBJECT]                             | [TO_END_IT]                                                     |
+| :-----: | :----------------------------------- | :-------------------------------------------------------------- |
+|  [01]   | Boot disk of a retired server        | Delete it at the supplier, as state holds no record of it       |
+|  [02]   | Disk, snapshot or image              | Name it, as in `--delete disk:data`                             |
+|  [03]   | Snapshots behind a deleted EC2 image | Delete them at AWS                                              |
+|  [04]   | Address on a server that stays       | Unassign it at the supplier, then take it out and run `destroy` |
+
+`detached: true` keeps a new disk or address from being attached. It takes none off a server that has it.
 
 ## [09]-[NOT_BUILT]
 

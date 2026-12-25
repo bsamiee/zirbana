@@ -1,13 +1,8 @@
-#[cfg(feature = "export")]
-use core::net::IpAddr;
-
 #[cfg(any(feature = "export", feature = "prometheus"))]
 use http_body_util::{BodyExt, Collected, Limited};
 use prost::bytes::Bytes;
 #[cfg(any(feature = "export", feature = "receive"))]
 use prost::bytes::{Buf, BufMut};
-#[cfg(feature = "export")]
-use reqwest::Url;
 #[cfg(any(feature = "export", feature = "prometheus"))]
 use reqwest::{Body, Response};
 #[cfg(any(feature = "export", feature = "receive"))]
@@ -40,9 +35,6 @@ impl Decoder for EncodedMessage {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[cfg(feature = "export")]
-pub(crate) fn is_local(url: &Url) -> bool { url.host_str().is_some_and(|host| host == "localhost" || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|address| address.is_loopback())) }
 
 #[cfg(any(feature = "export", feature = "prometheus"))]
 pub(crate) async fn read_body(response: Response, limit: usize) -> reqwest::Result<Option<Collected<Bytes>>> {

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use hickory_resolver::proto::rr::rdata::{CNAME, MX, NS, PTR, SRV, TXT};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
+use jiff::Timestamp;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any};
 use proptest::sample::{select, subsequence};
@@ -145,7 +146,8 @@ fn stated(zone: &ZoneClient, previous: &[RecordSet], desired: &[RecordSet]) -> P
 
 async fn place(zone: &ZoneClient, sets: &[RecordSet], owner: Option<Uuid>) -> Outcome {
     let provider = zone.managed()?;
-    provider.change(zone.zone(), &sets.iter().cloned().map(RecordChange::Create).collect_vec(), &[], owner.unwrap_or_default()).await?;
+    let created = sets.iter().map(|set| RecordChange { key: set.key().clone(), previous: Vec::new(), desired: Some(set.clone()) }).collect_vec();
+    provider.change(zone.zone(), &created, &[], owner.unwrap_or_default()).await?;
     if provider.provider() == Provider::Cloudflare {
         let client = cloudflare::Client::connect("token")?;
         let comment = owner.map_or_else(|| NOTE.to_owned(), |owner| Owner::inscribe(Some(NOTE), owner));
@@ -329,6 +331,10 @@ fn a_failed_write_tells_what_stands_and_leaves_no_name_empty(#[case] seconds: u3
                         Err(error) => now == before && !matches!(error, DnsError::Stale(_)),
                     };
                     assert!(is_told && !now.is_empty(), "{line} {loss} is told as {answer:?} and leaves {now:?}");
+                    let plan = zone.plan(&publication, true).await?;
+                    let replaced = stored(plan.changes().iter().flat_map(|change| &change.previous));
+                    assert!(replaced.iter().all(|held| now.contains(held)), "{line} {loss} leaves {now:?}, and the plan replaces {replaced:?}");
+                    assert_eq!(plan.is_begun(), now != before, "{line} {loss} leaves {now:?}");
                     zone.publish(&publication, true).await?;
                     assert_eq!(served(&zone).await?, after, "{line} {loss}, and a resumed run finishes it");
                     Ok(())
@@ -336,6 +342,36 @@ fn a_failed_write_tells_what_stands_and_leaves_no_name_empty(#[case] seconds: u3
                 swept(fault, cut).await?;
             }
             Ok(())
+        })
+    })
+}
+
+#[rstest]
+fn addresses_of_two_lifetimes_are_taken_over_as_one_set(#[values(Provider::Cloudflare, Provider::Digitalocean)] provider: Provider) -> Outcome {
+    let set = |seconds, values: &[&str]| RecordSet::parse("www.example.com", "A", Ttl::Seconds(seconds), values.iter().copied());
+    let (held, desired) = ([set(300, &["192.0.2.1"])?, set(600, &["192.0.2.2"])?], set(600, &["192.0.2.1", "192.0.2.2"])?);
+    supplied(provider, |internet, runtime, zones| {
+        let stage = async |zone: &ZoneClient| place(zone, &held, None).await;
+        let plan = async |zone: &ZoneClient, resumed| zone.plan(&stated(zone, &held, from_ref(&desired)), resumed).await;
+        runtime.block_on(leaves(internet, zones, stage, plan, stored([&desired])))
+    })
+}
+
+#[rstest]
+fn a_proof_of_two_lifetimes_is_taken_back_whole(#[values(Provider::Cloudflare, Provider::Digitalocean)] provider: Provider) -> Outcome {
+    let set = |seconds, values: &[&str]| RecordSet::parse("_acme-challenge.example.com", "TXT", Ttl::Seconds(seconds), values.iter().copied());
+    let (proof, held, other) = (set(120, &["abc", "def"])?, [set(120, &["abc"])?, set(300, &["def"])?], set(300, &["other"])?);
+    supplied(provider, |internet, runtime, zones| {
+        let stage = async |zone: &ZoneClient| {
+            place(zone, from_ref(&other), Some(STRANGER)).await?;
+            place(zone, &held, Some(SHOP)).await
+        };
+        runtime.block_on(async {
+            let staged = opened(zones).await?;
+            stage(&staged).await?;
+            let taken = staged.clean_up_challenge(SHOP, &proof).await?.publication().clone().settled(Timestamp::UNIX_EPOCH);
+            assert_eq!(taken.cached_until(), Some(Timestamp::UNIX_EPOCH + held[1].ttl().lifetime()), "resolvers keep each value as long as its own TTL");
+            leaves(internet, zones, stage, async |client, _| client.clean_up_challenge(SHOP, &proof).await, stored([&other])).await
         })
     })
 }

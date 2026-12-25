@@ -34,7 +34,7 @@ pub(super) fn read(application: &Application, workspace: &Workspace<'_>, lockfil
         install: Some("yarn install --immutable --mode=skip-build".to_owned()),
         prepare: Some(format!("yarn workspaces focus {} {member}", shlex::try_quote(name(".")?)?)),
         stores: &["/root/.yarn/berry"],
-        build: application.custom().or_else(|| Some(format!("yarn workspaces foreach --recursive --parallel --topological-dev --from {member} run build"))),
+        build: application.custom().unwrap_or_else(|| format!("yarn workspaces foreach --recursive --parallel --topological-dev --from {member} run build")),
         package: Some(format!("mkdir -p node_modules && yarn workspaces focus --production {member}")),
         output: in_repository(&workspace.folder),
         runtime: project.in_place()?,

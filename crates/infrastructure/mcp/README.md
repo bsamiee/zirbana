@@ -39,14 +39,14 @@ Tools are named after commands, with hyphens for spaces, as in `state-repair`. O
 
 Each tool carries a hint, by which a client can decide whether to ask you:
 
-| [INDEX] | [HINT]      | [TOOLS]                                                                                                   |
-| :-----: | :---------- | :-------------------------------------------------------------------------------------------------------- |
-|  [01]   | Read-only   | `config`, `logs`, `cost`, `daemon-status`, and those that list, inspect or query, such as `backup-list`   |
-|  [02]   | Destructive | `apply`, `delivery`, `exec`, `connect`, `prune`, `backup-create`, `daemon-restart`, `telemetry-retention` |
-|  [03]   | Destructive | `state-unlock`, `state-move`, `state-share`                                                               |
-|  [04]   | Neither     | All others, such as `plan`, `rollback`, `destroy`, `up`, `down`, `generate` and `state-repair`            |
+| [INDEX] | [HINT]      | [TOOLS]                                                                                                         |
+| :-----: | :---------- | :-------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Read-only   | `config`, `logs`, `cost`, `daemon-status`, and those that list, inspect or query, such as `backup-list`         |
+|  [02]   | Destructive | `apply`, `delivery`, `exec`, `connect`, `prune`, `backup-create`, `daemon-restart`, `telemetry-retention`       |
+|  [03]   | Destructive | `state-unlock`, `state-move`, `state-share`                                                                     |
+|  [04]   | Neither     | All others, such as `plan`, `rollback`, `destroy`, `backup-remove`, `up`, `down`, `generate` and `state-repair` |
 
-`rollback` and `destroy` only plan here. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`. Your client can ask you at that call.
+`rollback`, `destroy` and `backup-remove` only plan here. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`. Your client can ask you at that call.
 
 Hints confine nobody:
 - `exec` and `connect` run any command, so an agent that may call them without a question can do everything else as well
@@ -59,12 +59,14 @@ Operations end with their client. When the agent cancels a call or closes the co
 
 `up` answers once the apps run, and the server holds the [session](../../../docs/design/development.md#01-sessions) until `down`, the next `up` for the folder or its own end. Read `failures` in the answer, as the call succeeds when one app serves. Call `down` before a local `apply`.
 
+When a local operation has added your user to the group `docker`, the call fails with a message that names the group. Log in again and start the client from there.
+
 Clients that support tasks can do other work while a tool runs. The server keeps a result until it stops, or for the time limit of the call. When a result is lost, `state-inspect` shows what happened.
 
 ## [03]-[FAILURES]
 
 Failures are results with `isError`, or failed tasks. `class` says what a repetition would do, and `partial` holds what was done before the failure.
 
-`next` is a call that can help, with its arguments, and agents tend to follow it. It names `state-unlock` also while another run is healthy, so [look at that run first](../../../cli/README.md#042-another_run_holds_an_address).
+`next` is a call that can help, with its arguments, and agents tend to follow it. For an address that another run holds it is `state-inspect`, which ends nothing. Before `state-unlock`, [look at that run](../../../cli/README.md#042-another_run_holds_an_address).
 
 `exec`, `connect` and `logs` keep the first and last 256 KiB of a longer stream, and `omittedBytes` counts the rest.

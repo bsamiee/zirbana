@@ -63,9 +63,11 @@ instance:main on machine:web (1)
 |  [03]   | `present`                        | Databases, buckets and hosted servers     | They are new, unless a process of the app runs |
 |  [04]   | `retained`                       | Machine that stores the data of a server  | Server can go to any machine                   |
 |  [05]   | `compute`                        | Limits of a running container             | What the definition states counts              |
-|  [06]   | `installed`                      | PostgreSQL extensions of a running server | No restart is predicted                        |
-|  [07]   | `addresses`, `overlay_addresses` | Private addresses of each machine         | Servers serve their own machine alone          |
-|  [08]   | `allocating`, `quotas`           | Machines to order, limits of the account  | Machine exists, order has no limit             |
+|  [06]   | `servers`                        | Category and engine of a running server   | Server outside the definition holds no memory  |
+|  [07]   | `messages`                       | Queues and streams each database holds    | They are as the definition states them         |
+|  [08]   | `installed`                      | PostgreSQL extensions of a running server | No restart is predicted                        |
+|  [09]   | `addresses`, `overlay_addresses` | Private addresses of each machine         | Servers serve their own machine alone          |
+|  [10]   | `allocating`, `quotas`           | Machines to order, limits of the account  | Machine exists, order has no limit             |
 
 `placed` lists the machines that the definition allows for each workload, so you know which ones to observe. Leave an amount of `Limits` at `None` when you could not read it. Workloads that need a stated amount are then refused there.
 

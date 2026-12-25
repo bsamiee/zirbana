@@ -22,7 +22,7 @@ export type Ec2 = {
 export type Launch = {
     /** The Amazon Machine Image to launch. */
     readonly ami: string;
-    /** Assign a public IPv4 address. Omit to inherit the subnet setting. */
+    /** Assign a public IPv4 address. Defaults to `true`. With `private: true` on the machine, the subnet decides. */
     readonly publicIp?: boolean;
     /** IDs of existing security groups. Omit to use the default group of the network. */
     readonly securityGroups?: ReadonlyArray<string>;

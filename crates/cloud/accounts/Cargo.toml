@@ -20,11 +20,11 @@ path = "../../../tests/crates/cloud/accounts/main.rs"
 required-features = ["aws-sdk", "azure", "cloudflare", "digitalocean", "google", "object-store"]
 
 [features]
-aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-http-client", "dep:aws-smithy-types-convert", "dep:aws-types"]
+aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
 aws-compute = ["aws", "derive_more/deref", "dep:aws-sdk-ec2"]
 aws-dns = ["aws", "dep:aws-sdk-route53"]
-aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
+aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity"]
 cloudflare = ["derive_more/deref"]
 digitalocean = ["derive_more/deref"]
@@ -74,7 +74,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]

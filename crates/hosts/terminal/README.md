@@ -8,7 +8,7 @@ Programs that use it need nightly Rust and a Tokio runtime with I/O and time ena
 
 | [INDEX] | [CALL]                    | [PROGRAM_GETS]                           | [WHEN_STOPPED]                                    |
 | :-----: | :------------------------ | :--------------------------------------- | :------------------------------------------------ |
-|  [01]   | `pty::run`                | Caller's streams, terminals as terminals | Killed at once with all processes below it        |
+|  [01]   | `process::run`            | Caller's streams                         | Killed at once with all processes below it        |
 |  [02]   | `process::Process`        | Pipes, which the caller reads and writes | Killed at once with its process group             |
 |  [03]   | `process::Group::capture` | Pipes, copied to writers of the caller   | `TERM` to its process group, `KILL` after `grace` |
 |  [04]   | `console::Console`        | User's terminal, for a remote program    | Decided by the transport                          |
@@ -24,8 +24,7 @@ use core::time::Duration;
 
 use tokio::process::Command;
 use tokio::time::sleep;
-use zirbana_terminal::process::ExitStatus;
-use zirbana_terminal::pty::run;
+use zirbana_terminal::process::{ExitStatus, run};
 
 async fn test() -> Result<ExitStatus, Box<dyn std::error::Error>> {
     let mut command = Command::new("cargo");
@@ -37,13 +36,13 @@ async fn test() -> Result<ExitStatus, Box<dyn std::error::Error>> {
 }
 ```
 
-`run` returns the status of the program, or the value of the future if that completes first. Each output that is a terminal becomes a pseudoterminal of its own, and a file or a pipe gets its bytes unchanged. `run` replaces what the `Command` says about both outputs.
+`run` returns the status of the program, or the value of the future if that completes first. The program gets your standard streams, or those the `Command` states. In a terminal it runs in the foreground beside your own process, so keys, sizes and job control reach it as from a shell.
 
 - Ctrl+C reaches the program and its children. `TERM` and `HUP` sent to your process reach the program alone
 - After the first `run`, these signals no longer end your own process. Wait for them with `process::wait_for_signal`
 - Processes whose parent ended survive the kill, and so do those of another user, such as what `sudo` starts
 
-`pty::Pty::open` returns both ends of a pseudoterminal for a session you drive yourself.
+`pty::Pty::open` returns both ends of a pseudoterminal for a session you drive yourself. Write its input through `standard_streams::Writer::from_fd`.
 
 ## [03]-[RUN_WITH_PIPES]
 
@@ -69,13 +68,13 @@ async fn revision() -> io::Result<Vec<u8>> {
 
 `Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own.
 
-While a session runs, the terminal is in raw mode. It gets its settings back when the session ends, fails, panics or is dropped. After `SIGKILL` it stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console.
+While a session runs, the terminal is in raw mode. It gets its settings back when the session ends, fails, panics or is dropped. After `SIGKILL` it stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console. End two of its guards in reverse order.
 
 ## [05]-[STREAMS]
 
-`standard_streams::Reader` and `Writer` make standard streams cancellable: a dropped read of a terminal, pipe or socket takes no input. Reads of a file run to their end, and on macOS so do those of a named pipe.
+`standard_streams::Reader` and `Writer` make standard streams cancellable: a dropped read of a terminal, pipe or socket takes no input. Reads of a file run to their end, and on macOS so do those of a named pipe or of `/dev/tty`.
 
-On macOS, other programs that share a pipe, or a socket you write, find it non-blocking until the last adapter drops. `SIGKILL` leaves it so.
+Other programs that share a stream keep its blocking mode. If one of them takes the bytes of a shared pipe between the check and the read, that read blocks its thread until more arrive.
 
 ## [06]-[TOOLS_AND_DAEMONS]
 

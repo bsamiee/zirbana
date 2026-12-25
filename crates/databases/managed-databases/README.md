@@ -75,7 +75,7 @@ Each supplier is a feature, and none is on by default.
 - Azure takes no `sources` in the order. Send `Change::Admit` once the server is ready
 - `Request::network` puts a server on a private network. At Azure, such a server has no firewall
 
-`offers::Catalog::offer` returns price, versions and storage of a size before you order it. What the supplier leaves out is in `warnings`. Cloud SQL states no price.
+`offers::Catalog::offer` returns price, versions and storage of a size before you order it. What the supplier leaves out is in `notes`, and `doubts` says why it can refuse the order. Cloud SQL states no price.
 
 ## [03]-[CHANGES]
 

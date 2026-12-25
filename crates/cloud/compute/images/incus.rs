@@ -70,7 +70,7 @@ pub async fn capture_snapshot(project: &Project, snapshot: &Observation<Instance
 
 async fn current<T: Kind<Project, Native = Row>>(project: &Project, source: &Observation<T>) -> Result<Observation<T>, ProviderError> {
     let sources: &dyn Supplier<T> = project;
-    sources.require(&Recorded { identity: source.identity.clone(), owner: None }).await
+    sources.require(&Recorded { identity: source.identity.clone(), owner: None, account: None }).await
 }
 
 async fn publish(project: &Project, kind: &str, name: &str, owner: Uuid) -> Result<Submission, ProviderError> {

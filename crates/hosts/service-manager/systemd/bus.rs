@@ -103,6 +103,7 @@ struct Unit {
     fragment_path: String,
     drop_in_paths: Vec<PathBuf>,
     need_daemon_reload: bool,
+    inactive_exit_timestamp: u64,
     active_exit_timestamp_monotonic: u64,
     inactive_exit_timestamp_monotonic: u64,
     result: Option<String>,
@@ -154,6 +155,7 @@ impl From<Unit> for ServiceStatus {
         Self {
             process: unit.process(),
             active: Some(unit.active()),
+            since: instant(unit.inactive_exit_timestamp),
             enabled: unit.enabled(),
             restarts: unit.restarts,
             finished: unit.finished(),

@@ -90,7 +90,7 @@ You can lock yourself out or open too much:
 - `0.0.0.0/0` admits IPv4 alone. Add `::/0` for IPv6
 - On AWS, any `ingress`, even an empty set, attaches an internet gateway and gives new instances in the declared subnets a public IPv4 address. Its route also applies to subnets you did not declare
 
-Rules of others are never changed. `Firewall`, which `observe` returns, holds them in `unmanaged` and `undecoded`. `reconcile` refuses a rule of yours that a denial shuts out as a whole. Denials of a part, or of single machines, are in `undecoded` alone. Some are never read: network ACLs at AWS, firewall policies at Google Cloud, and security groups of network interfaces at Azure.
+Rules of others are never changed. `Firewall`, which `observe` returns, holds them in `unmanaged` and `undecoded`. `reconcile` refuses a rule of yours that a denial shuts out as a whole. At Azure, a denial from the service tag `Internet` counts for every address, so it also refuses a stated private range. Denials of a part, or of single machines, are in `undecoded` alone. Some are never read: network ACLs at AWS, firewall policies at Google Cloud, and security groups of network interfaces at Azure.
 
 ## [05]-[REMOVAL]
 

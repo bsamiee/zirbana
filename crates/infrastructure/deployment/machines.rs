@@ -3,7 +3,7 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use semver::Version;
-use zirbana::app::process::{Ready, Restart, Start, Supervision};
+use zirbana::app::process::{Lifecycle, Ready, Restart, Start, Supervision};
 use zirbana::container::{Container, Lifetime};
 use zirbana::daemon::Scope;
 use zirbana::reference::{Id, Kind};
@@ -27,7 +27,7 @@ pub(crate) mod servers;
 
 pub(crate) struct Target {
     pub instances: Vec<Instance>,
-    pub containers: Vec<Container<Supervision<Start, Restart, NonZero<u16>>>>,
+    pub containers: Vec<Container<Lifecycle<NonZero<u16>>>>,
 }
 
 impl Target {

@@ -30,13 +30,13 @@ pub async fn adopt(token: &str, name: &str, owner: Uuid) -> Result<Option<Record
     let disks: &dyn Supplier<Disk> = &team;
     let named = disks.discover().try_filter(|disk| ready(disk.name.as_deref() == Some(name))).try_next().await?;
     let Some(disk) = named else { return Ok(None) };
-    let held = Recorded { identity: disk.identity, owner: Some(owner) };
+    let held = disks.record(disk.identity, Some(owner)).await?;
     disks.adopt(&held).await?;
     Ok(Some(held))
 }
 ```
 
-Store the `Recorded` it returns. Later changes and removals take it, and refuse when the ID belongs to another object by then.
+Store the `Recorded` it returns. Later changes and removals take it, and refuse when the ID belongs to another object by then. It also names the account, so a login of another account gives an error and not the answer that the object is gone. Hostinger names no account, and there it counts as gone.
 
 ## [02]-[CREDENTIALS]
 
@@ -62,9 +62,9 @@ Each package lists the rights its kinds need. Connecting asks the provider nothi
 
 `discover` streams everything at the location. `read` finds one object by ID or UUID, and returns `None` only when the provider says that it does not exist. `survey` lists every object with its holder and what you would change.
 
-`create` sends one order, marked with the UUID you pass. `adopt` marks an object that has no mark. `change` sends only what differs. `remove` deletes the object you recorded.
+`create` sends one order, marked with the UUID you pass. `adopt` marks an object that has no mark. `change` sends only what differs. `remove` deletes the object you recorded. `release` marks an object of yours as nobody's, so that any owner can adopt it.
 
-These four do not wait for the provider. They return a `Submission`, which you can store as JSON. When it holds an operation, ask `status` until that is `Finished`. Then `read` until the object is `ready`, or until `failure` says why it never will be.
+None of these calls waits for the provider. They return a `Submission`, which you can store as JSON. When it holds an operation, ask `status` until that is `Finished`. Then `read` until the object is `ready`, or until `failure` says why it never will be.
 
 - While the provider works on the object, `change` and `remove` can return without sending anything. Repeat them until `read` shows the result
 - `Progress::Awaiting` needs a person, as for an unpaid order
@@ -89,7 +89,7 @@ When `made` finds the object, continue with it. When it finds nothing, `Supplier
 |  [03]   | `Mark`   | Buys a second object. `made` finds the first once it is listed | Call `made` later, or look at the console |
 |  [04]   | `Never`  | Buys a second object, and nothing finds the first              | Look at the console                       |
 
-`adopt`, `change` and `remove` can always be repeated. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists what applies to each object.
+`adopt`, `release`, `change` and `remove` can always be repeated. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists what applies to each object.
 
 ## [05]-[ADD_A_KIND]
 
@@ -168,4 +168,7 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 - This package keeps no records and waits for nothing. [`zirbana-provisioning`](../../infrastructure/provisioning/README.md) does both
 - No order to a real account has tested this package. What `replay` promises comes from the documentation of the providers
 - `Provider` is a closed list. Another company needs a new variant in this package
+- One login can reach more than one account. For an account type of your own, write `Scope::reaches` then
+- Run work that looks once in `look_once`. A host that never answered then fails each later request at once
+- Build an AWS or S3 client of your own on `aws_sdk::http_client`, which keeps your session token out of errors and logs
 - For a request that no kind covers, `http::Client` sends JSON to any endpoint of these providers

@@ -11,7 +11,7 @@ use zirbana::names::Domain;
 use zirbana::provider::{DnsZone, cloudflare};
 use zirbana::reference::{Address, Segment};
 use zirbana::route::Edge;
-use zirbana_accounts::{Lookup, Recorded, Refusal};
+use zirbana_accounts::{Recorded, Refusal};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_docker::containers::health::Probe;
 use zirbana_docker::{Docker, Project, projects};
@@ -57,12 +57,12 @@ pub(crate) fn tunnels(named: &Environment) -> BTreeMap<Address, (&DnsZone, &clou
 }
 
 pub(crate) async fn create(named: &Environment, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let (zone, tunnel) = declared(named, address)?;
     let (tunnels, _) = accounts.edge(zone, tunnel).await?;
     let origin = &tunnel.origin;
-    let (held, _) = obtain(&*tunnels, address, origin, state.acquired(address, origin)?, step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
-    Ok(object(&held, origin)?)
+    let (held, _) = obtain(&*tunnels, origin, state.acquired(address, origin)?, step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
+    object(step, &held, origin)
 }
 
 pub(super) async fn connected(
@@ -82,7 +82,8 @@ pub(super) async fn connected(
             env: Some(connector.environment.iter().map(|(name, value)| format!("{name}={}", value.expose_secret())).collect()),
             ..ContainerCreateBody::default()
         };
-        gateway.converge(observed, &connector_name(&gateway.name, &held.identity.id), ServiceEngine::Cloudflared, Probe::default(), body).await.map(drop)
+        let spec = gateway.service(&connector_name(&gateway.name, &held.identity.id), ServiceEngine::Cloudflared, Probe::default(), body);
+        gateway.docker.converge_from(&spec, observed).await.map(drop).map_err(DeploymentError::from)
     };
     let Some(&(_, zone, Edge::Tunnel(tunnel))) = declared.first() else { return Ok(Vec::new()) };
     let (tunnels, cache_rules) = accounts.edge(zone, tunnel).await?;
@@ -93,7 +94,7 @@ pub(super) async fn connected(
 
 pub(crate) async fn find(named: &Environment, accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<Option<String>, DeploymentError> {
     let Some(held) = state.held(address)? else { return Ok(None) };
-    Ok(client(named, accounts, address).await?.read(Lookup::Id(&held.identity.id)).await?.map(|found| found.identity.id))
+    Ok(client(named, accounts, address).await?.recorded(&held).await?.map(|found| found.identity.id))
 }
 
 pub(crate) async fn remove<'docker>(
@@ -103,7 +104,7 @@ pub(crate) async fn remove<'docker>(
     step: &mut Step<'_, Address, DeploymentError>,
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let held = state.held(address)?.ok_or_else(|| refused(address, "has no recorded native identity"))?;
     let connector = connector_name(&proxy_name(project), &held.identity.id);
     let stopped = join_all(dockers.into_iter().map(|docker| docker.stop_and_remove(&connector))).await;

@@ -53,11 +53,7 @@ zirbana daemon restart daemon:outbox-relay production
 
 ### [02.1]-[MESSAGES_SET_ASIDE]
 
-Relays set a message aside when the receiving database can never store it, and deliver those behind it. It stays in the outbox until you resolve it, and until then its queue cannot [change its database](#08-retention_and_removal). These are the causes:
-- Database of the queue refuses a value that the outbox took, such as a `key` too long for its index. No job was stored, and `refusal` holds the reason
-- Restored sending database ran a job again, and its handler built other content under the same ID, such as a new timestamp. `refusal` is empty
-
-The second one concerns Rust handlers that send in `complete_in_transaction` or `step_in_transaction` alone. The receiver keeps the first version.
+Relays set a message aside when the receiving database can never store it, and deliver those behind it. It stays in the outbox until you resolve it, and until then its queue cannot [change its database](#08-retention_and_removal). One example is a `key` too long for its index. No job was stored, and `refusal` holds the reason.
 
 No command shows these messages. The relay writes `Outbox messages conflict with earlier receipts or were refused` once to the journal of its machine. Open the sending database as administrator, as the login of a sending app cannot read this table:
 
@@ -69,14 +65,14 @@ zirbana connect instance:main-app-shop-db production -- psql -U postgres -d shop
 SELECT id, queue, key, signal, refusal, conflicted_at, message FROM jobs.outbox WHERE conflicted_at IS NOT NULL;
 ```
 
-Send a corrected message from the app in place of a refused one. Then discard the old one, as you do when the first version is enough.
+Send a corrected message from the app in place of the refused one. Then discard the old one:
 
 ```sql
 UPDATE jobs.outbox SET conflicted_at = NULL, accepted_position = NULL, refusal = NULL, acknowledged_at = clock_timestamp()
 WHERE id = '019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77' AND conflicted_at IS NOT NULL;
 ```
 
-To deliver a second version as well, give it a new ID. The relay sends it within 30 seconds, and the receiver handles both.
+If you removed the cause in the receiving database, send the message again under a new ID. The relay delivers it within 30 seconds.
 
 ```sql
 UPDATE jobs.outbox o SET conflicted_at = NULL, accepted_position = NULL, refusal = NULL, id = n.id,
@@ -164,10 +160,12 @@ After each retry, sleep and wait, the handler starts again from its first line. 
 Deployments with other steps meet jobs that started with the old ones. Workers compare each step, sleep and wait with the record by position, kind and name. A job that meets another operation, or completes before it read all of them, becomes a dead letter without a retry.
 
 - Code inside steps can change, and so can everything after the last recorded operation of the open jobs
-- Before you rename, remove, insert or reorder steps, send new jobs to a new queue. Keep the old handler until the old queue is empty
+- Before you rename, remove, insert or reorder steps, give `work` a new `version`. Keep a worker of the old version running until its jobs ended
 - After an accident, deploy the former order and replay the dead letters. They continue after their recorded steps
 
-`version` in the options of `work` helps only while old and new replicas run side by side: a started job stays with its version. About 30 seconds after the last old worker stopped, the newest version takes the job and compares its steps.
+New jobs go to the newest `version` that has a worker, and a started job stays with its own. An old worker therefore runs empty beside the new one. About 30 seconds after the last old worker stopped, the newest version takes its jobs and compares their steps.
+
+In a rolling release, the first replica of a new version takes all new jobs until the others follow.
 
 ## [06]-[SCHEDULES]
 
@@ -232,6 +230,8 @@ Its reader goes on at once. Cancelled records cannot be replayed, so read the `m
 |  [06]   | Message in the outbox | Until delivered, and 1 day after                                           |
 |  [07]   | Message set aside     | Until you [resolve it](#021-messages_set_aside)                            |
 
+Shorter `retention`, and a `size` that is new or smaller, also delete what is stored already. The plan then says `data: deleted`.
+
 Restoring one database takes it back in time alone, and the other keeps what came later:
 - Receiving database: jobs that ended after the backup run again. The relay sends again what it delivered within the last day
 - Jobs delivered earlier than that and missing in the backup are lost, so back this database up more than once a day
@@ -247,7 +247,7 @@ Queues change their database only when they are empty. If you change the receivi
 
 TypeScript and Python have the calls of this page. C# has no steps, signals, schedules or streams. Rust alone commits rows together with the completion, and its `Schema` can also pause a queue, list dead letters, resolve messages set aside and move the position of a reader.
 
-Each package describes its calls: [Rust](../../crates/messaging/jobs/README.md), also for programs outside a Zirbana project, [TypeScript](../../sdks/typescript/zirbana/README.md), [Python](../../sdks/python/zirbana/README.md), and for C# [sending](../../sdks/dotnet/Zirbana/README.md) and [handling](../../sdks/dotnet/Zirbana.Engine/README.md). Where a call is missing, any PostgreSQL client can run `SELECT jobs.send('receipts', '{"order":"A-1"}')` or `SELECT jobs.signal('receipts', 'approved ch_1', 'true')`. Handlers in other languages use the [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
+Each package describes its calls: [Rust](../../crates/messaging/jobs/README.md), [TypeScript](../../sdks/typescript/zirbana/README.md), [Python](../../sdks/python/zirbana/README.md), and for C# [sending](../../sdks/dotnet/Zirbana/README.md) and [handling](../../sdks/dotnet/Zirbana.Engine/README.md). Where a call is missing, any PostgreSQL client can run `SELECT jobs.send('receipts', '{"order":"A-1"}')` or `SELECT jobs.signal('receipts', 'approved ch_1', 'true')`. Handlers in other languages use the [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
 
 ## [10]-[NOT_BUILT]
 

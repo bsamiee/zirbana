@@ -76,13 +76,17 @@ Each provider is a feature, and none is on by default.
 
 ## [03]-[OTHER_RECORDS]
 
-Records at other names or of other types are never changed. If your name and type hold a value that `previous` does not state, `plan` refuses, even when it is the value you want. The same happens when somebody edited your record.
+Records at other names or of other types are never changed. At Cloudflare and DigitalOcean, values of one name and type can have different TTLs, so state a set for each TTL in `previous`.
+
+If your name and type hold a value that `previous` does not state, `plan` refuses, even when it is the value you want. The same happens when somebody edited your record.
 
 Delete such a record at the provider, or state its value and TTL in `previous` to take it over. At Cloudflare and Azure, a record that names another `owner` cannot be taken over.
 
 Pass `resumed` as `true` only if a request for this publication may have been sent. `plan` then takes a record with the value you want as your own. Except at Cloudflare, that can be an equal record of somebody else, which you would later delete.
 
 ## [04]-[OLD_ANSWERS]
+
+Cloudflare can answer a `CNAME` with addresses. `settle` then takes any address as proof, also the one of an earlier record.
 
 After `settle`, every name server is right, but resolvers can keep the old answer until its TTL has passed. Keep the old address serving until `cached_until` of the returned publication, or visitors get no response.
 
@@ -98,6 +102,8 @@ If `rejected()` is true, nothing was written. After any other error, some record
 Changing a name between `CNAME` and another type leaves it empty for a moment at Azure and DigitalOcean. If the program dies then, the name stays empty until you call again.
 
 Call `settle` right after `plan`, as it overwrites edits made in between at Cloudflare and DigitalOcean. When a person approves the plan first, store it as JSON and send it with `apply`, which fails with `Stale` if a record changed. Then repeat `confirm` until it succeeds.
+
+If you want other records before a stored change is finished, plan it with `resumed` and ask the plan for `is_begun`. While that is `false`, put the new values in `desired` of the stored publication. Otherwise `settle` first, and call `next` on what it returns.
 
 ## [06]-[ZONES]
 

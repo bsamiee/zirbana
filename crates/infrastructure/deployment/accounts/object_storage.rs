@@ -9,15 +9,16 @@ use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvid
 use jiff::{SignedDuration, Timestamp};
 use object_store::aws::{AmazonS3Builder, AwsCredential, AwsCredentialProvider, resolve_bucket_region};
 use object_store::azure::{AzureCredential, MicrosoftAzureBuilder};
+use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector};
 use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
 use object_store::{BackoffConfig, ClientOptions, CredentialProvider, ObjectStore, RetryConfig, StaticCredentialProvider};
 use sqlx::postgres::PgConnectOptions;
 use tokio::sync::Mutex;
 use zirbana::hosting::HostedService;
 use zirbana::provider::Store;
-use zirbana_accounts::{Location, Provider, ProviderError, aws, azure, google};
+use zirbana_accounts::{Location, Provider, ProviderError, Supplier, aws, azure, google};
 use zirbana_backup::{Objects, S3};
-use zirbana_object_storage::buckets::backblaze::Buckets;
+use zirbana_object_storage::buckets::{Bucket, backblaze, cloudflare};
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_state::{Postgres, StateFailure};
 
@@ -35,7 +36,8 @@ pub(crate) struct Opened {
 
 impl Opened {
     fn bucket(name: &str, storage: ObjectStorage, endpoint: &str, region: &str, credentials: AwsCredentialProvider) -> Result<Self, StateFailure> {
-        let state = AmazonS3Builder::new().with_bucket_name(name).with_endpoint(endpoint).with_region(region).with_allow_http(true).with_credentials(credentials).build()?;
+        let state = AmazonS3Builder::new().with_bucket_name(name).with_endpoint(endpoint).with_region(region).with_allow_http(true).with_credentials(credentials);
+        let state = state.with_http_connector(Unechoed).build()?;
         Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(S3 { storage, bucket: name.to_owned() })) })
     }
 
@@ -44,6 +46,28 @@ impl Opened {
         let resumed = RetryConfig { retry_timeout: Duration::MAX, backoff: BackoffConfig { init_backoff: Duration::from_secs(1), ..BackoffConfig::default() }, ..RetryConfig::default() };
         let (state, archives) = (build(ClientOptions::new(), RetryConfig::default())?, build(transfers, resumed)?);
         Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(Objects { store: Arc::new(archives), provider })) })
+    }
+}
+
+#[derive(Debug)]
+struct Unechoed;
+
+impl HttpConnector for Unechoed {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> { ReqwestConnector::default().connect(options).map(|client| HttpClient::new(UnechoedClient(client))) }
+}
+
+#[derive(Debug)]
+struct UnechoedClient(HttpClient);
+
+#[async_trait]
+impl HttpService for UnechoedClient {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let token = request.headers().get("x-amz-security-token").and_then(|token| token.to_str().ok()).map(str::to_owned);
+        let answer = self.0.execute(request).await?;
+        let Some(token) = token.filter(|_| !answer.status().is_success()) else { return Ok(answer) };
+        let (head, body) = answer.into_parts();
+        let body = String::from_utf8_lossy(&body.bytes().await?).replace(&token, "…");
+        Ok(HttpResponse::from_parts(head, body.into()))
     }
 }
 
@@ -100,17 +124,17 @@ fn fixed(AccessKey { id, secret, session_token }: AccessKey<'_>) -> AwsCredentia
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<ObjectStorage>, DeploymentError> {
+    pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<Box<dyn Supplier<Bucket>>>, DeploymentError> {
         let accounts = self.scope(offering.credential_scope());
         Ok(match offering {
-            HostedService::AwsObjectStorage(spec) => Some(ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?, Location { region: Some(spec.region.to_string()), zone: None })),
+            HostedService::AwsObjectStorage(spec) => Some(Box::new(ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?, Location { region: Some(spec.region.to_string()), zone: None }))),
             HostedService::DigitaloceanSpaces(spec) => {
                 let [id, secret] = accounts.keys(SPACES, offering)?;
-                Some(ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None }))
+                Some(Box::new(ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None })))
             }
             HostedService::CloudflareR2 {} => {
                 let (endpoint, key) = accounts.r2(offering)?;
-                Some(ObjectStorage::cloudflare(endpoint, key))
+                Some(Box::new(cloudflare::Buckets::at(accounts.cloudflare(offering)?, endpoint, key)?))
             }
             HostedService::AwsRds(_) | HostedService::AzurePostgres(_) | HostedService::GoogleCloudSql(_) | HostedService::DigitaloceanPostgres(_) | HostedService::DopplerProject {} => None,
         })
@@ -148,7 +172,7 @@ impl Accounts {
             }
             Store::Backblaze(_) => {
                 let [id, secret] = accounts.keys(BACKBLAZE, store)?;
-                let storage = Buckets::open(AccessKey { id, secret, session_token: None }).await?.storage;
+                let storage = backblaze::Buckets::open(AccessKey { id, secret, session_token: None }).await?.storage;
                 Opened { state: None, archives: Some(Arc::new(S3 { storage, bucket: name.to_owned() })) }
             }
             Store::Google(_) => {

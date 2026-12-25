@@ -61,8 +61,8 @@ Choose a new `id` for each capture and store it with `captured` before the first
 `retain` deletes all archives of a subject except the newest you ask for. It does not read their content, so if your dumps are broken for longer than you keep them, it deletes the last good one. Call it only after a `save` that succeeded.
 
 - Archives under a hold stay, and later runs delete them once the hold has ended
-- Unreadable archives stay and do not count as one of the newest. Delete one with `Store::remove`
-- `Unremoved` says what was deleted and what is left. `retain` returns it as long as an unreadable archive exists
+- Unreadable archives stay and do not count as one of the newest. `remove` deletes one by its ID. Pass the `version` you read, so that no newer object goes in its place
+- `retain` returns what it deleted and beside it the unreadable archives. After a failure, `Unremoved` holds both and what is left
 
 Whoever has a login that deletes archives can delete them all, and one who can write can replace content and digest. Set `retain_until` or a retention policy on the bucket against that. Repeating `save` can extend `retain_until` and never shorten it.
 

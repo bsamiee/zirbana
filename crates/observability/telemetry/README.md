@@ -48,7 +48,7 @@ pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 
     let query = Query { metric: Some("queue.depth".to_owned()), step: Some("5m".parse()?), ..Query::default() };
     for series in store.series(&query, now).await?.records {
-        println!("{series}: {:?}", series.samples);
+        println!("{series}");
     }
     Ok(())
 }
@@ -96,7 +96,7 @@ Once `record` returns, the batch is on the disk. If the program dies before that
 - Waiting batches stay longer than 7 days, so the file grows while a collector is away
 - If you record nothing for a destination for 7 days, its older batches are deleted unsent
 
-`OtlpExporter::new` prefers your `Destinations` to `OTEL_EXPORTER_OTLP_ENDPOINT`. Headers, compression, certificates and timeout come from the other variables of that family. `OtlpExporter::send` works without a store and keeps no copy.
+`OtlpExporter::new` prefers your `Destinations` to `OTEL_EXPORTER_OTLP_ENDPOINT`. Headers, compression, certificates and timeout come from the other variables of that family. `OtlpExporter::send` works without a store and keeps no copy. `DeliveryError::disposition` says whether to drop the batch, send it again or wait for a change.
 
 ## [04]-[RECEIVER]
 
@@ -121,6 +121,7 @@ pub async fn collect(shutdown: impl Future<Output = ()> + Send + 'static) -> Res
 One port accepts OTLP over HTTP and gRPC, and answers queries at `/query/<kind>`. It has no login and no TLS, so whoever reaches the address can read and write the store. For another address than loopback, put `OtlpReceiver::router` behind a login in your own `axum` server.
 
 Senders get a success once their batch is stored. By the rules of OTLP, a refusal decides whether they lose it:
+- Records that cannot be read are left out, and the answer tells the sender how many and why
 - They drop a malformed batch, one over 64 MiB and one in another format. `Limits` changes the size
 - They send it again after HTTP 503, when it took over 10 seconds or the write failed, as on a full disk
 - The store holds both copies when a sender repeats a batch after a lost answer
