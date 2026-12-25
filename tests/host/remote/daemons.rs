@@ -8,15 +8,18 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::Command;
 use zirbana::names::Name;
+use zirbana::project::Project;
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::machines::daemons::{manager, service, service_prefix};
-use zirbana_deployment::ownership::project;
+use zirbana_deployment::ownership;
 use zirbana_machine::Machine;
+use zirbana_placement::resources::resolved;
+use zirbana_placement::services::NativeNames;
 use zirbana_service_manager::Service;
 use zirbana_ssh::authentication::Auth;
 use zirbana_ssh_tests::Container;
 
-use crate::support::{daemons, home, unique};
+use crate::support::{home, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -54,8 +57,10 @@ async fn a_review_reads_the_unit_and_program_of_each_daemon_on_its_host() -> Res
 
     let machine = Machine::from(client);
     let services = manager(machine.clone(), &machine.home().await?);
-    let prefix = service_prefix(&project(&backend, &environment));
-    let installed = daemons(SYSTEM, backend.as_ref(), &json!([daemon("agent", "600"), daemon("former", "600")]))?;
+    let prefix = service_prefix(&ownership::project(&backend, &environment));
+    let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": backend, "local": { "daemons": [daemon("agent", "600"), daemon("former", "600")] } });
+    let project = Project::from_json(&serde_json::to_vec(&document)?)?;
+    let installed = resolved(project.document(), SYSTEM, &NativeNames::default()).map_err(|refusals| refusals.first().to_string())?.daemons;
     let installed = installed.iter().map(|stated| Service { program: "/usr/bin/sleep".to_owned(), ..service(&prefix, stated, &services.home, Path::new("/")) });
     services.reconcile(&prefix, &installed.collect::<Vec<_>>(), NonZero::<usize>::MIN).await.map_err(|failures| failures.first().to_string())?;
 
