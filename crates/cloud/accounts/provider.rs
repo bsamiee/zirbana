@@ -91,11 +91,6 @@ pub enum Progress {
     Expired,
 }
 
-impl Progress {
-    #[must_use]
-    pub const fn is_pending(&self) -> bool { matches!(self, Self::Pending { .. }) }
-}
-
 #[derive(Debug)]
 pub struct Looks(ExponentialBackoff);
 

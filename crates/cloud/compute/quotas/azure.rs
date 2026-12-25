@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use jiff::Timestamp;
 use serde::Deserialize;
-use zirbana_accounts::azure::{COMPUTE_API, Subscription, resource_url};
+use zirbana_accounts::azure::{COMPUTE_API, Subscription};
 use zirbana_accounts::{ProviderError, Scope};
 
 use super::{Allowance, Quota, QuotaScope};
@@ -28,9 +28,9 @@ struct Metric {
 impl Allowance for Subscription {
     async fn quotas(&self, size: &Size, _: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
         let region = self.region()?.to_ascii_lowercase();
-        let sku = sku(&self.client, &self.id, &region, size.name(PROVIDER)?).await?;
+        let sku = sku(self, &region, size.name(PROVIDER)?).await?;
         let (_, cores, _) = hardware(&sku, &region, self.location().zone.as_deref());
-        let url = resource_url(&self.id, &["providers", "Microsoft.Compute", "locations", &region, "usages"], COMPUTE_API)?;
+        let url = self.resource_url(["providers", "Microsoft.Compute", "locations", &region, "usages"], COMPUTE_API)?;
         let rows = self.client.list::<Metric>(url).try_collect::<Vec<_>>().await?;
         let metrics = rows.into_iter().filter_map(|row| Some((row.name.value?.to_ascii_lowercase(), (row.current_value, row.limit)))).collect::<BTreeMap<_, _>>();
         let family = sku.family.as_deref().unwrap_or("the VM family").to_ascii_lowercase();
