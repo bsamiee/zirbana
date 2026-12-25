@@ -42,7 +42,8 @@ pub fn store(kind: Store, id: &str, secret: &str) -> io::Result<String> {
     let address = match kind {
         Store::Seaweedfs => {
             let [key, value] = stated(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]);
-            let options = [&key, &value, &image("seaweedfs")?, "mini", "-s3", "-ip.bind=0.0.0.0", "-s3.port=8333", "-s3.autoCreateBucket=false", "-s3.iam.readOnly=false"];
+            let options =
+                [&key, &value, &image("seaweedfs")?, "mini", "-s3", "-ip.bind=0.0.0.0", "-s3.port=8333", "-master.volumeSizeLimitMB=64", "-s3.autoCreateBucket=false", "-s3.iam.readOnly=false"];
             serving("zirbana-seaweedfs", 8333, &options, "components are running and ready")
         }
         Store::Rustfs => {

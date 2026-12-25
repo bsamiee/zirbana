@@ -1,15 +1,17 @@
+use core::error::Error;
 use core::num::NonZero;
 use std::collections::{BTreeMap, HashMap};
+use std::error::Report;
 
 use jiff::Timestamp;
 use opentelemetry::Context;
 use opentelemetry::global::get_text_map_propagator;
-use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::TraceContextExt;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use tracing::Span;
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
+use uuid::Uuid;
 
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
@@ -21,8 +23,8 @@ use crate::errors::JobsError;
 #[derive(Debug, Clone)]
 pub struct NewJob {
     pub payload: Box<RawValue>,
-    pub key: Option<String>,
-    pub delay: Option<PositiveDuration>,
+    pub key: Option<String> = None,
+    pub delay: Option<PositiveDuration> = None,
     pub headers: BTreeMap<String, String>,
 }
 
@@ -31,7 +33,7 @@ impl NewJob {
         let mut headers = HashMap::new();
         let context = Some(Span::current().context()).filter(TraceContextExt::has_active_span).unwrap_or_else(Context::current);
         get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut headers));
-        Ok(Self { payload: to_raw_value(payload)?, key: None, delay: None, headers: headers.into_iter().collect() })
+        Ok(Self { payload: to_raw_value(payload)?, headers: headers.into_iter().collect(), .. })
     }
 
     #[must_use]
@@ -47,14 +49,6 @@ impl NewJob {
     }
 }
 
-struct HeaderValues<'job>(&'job BTreeMap<String, String>);
-
-impl Extractor for HeaderValues<'_> {
-    fn get(&self, key: &str) -> Option<&str> { self.0.get(key).or_else(|| self.0.iter().find_map(|(header, value)| header.eq_ignore_ascii_case(key).then_some(value))).map(String::as_str) }
-
-    fn keys(&self) -> Vec<&str> { self.0.keys().map(String::as_str).collect() }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
@@ -67,21 +61,21 @@ pub enum InitialPosition {
 
 // --- [DELIVERIES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
 pub struct Lease {
-    pub id: String,
-    pub delivery: String,
+    pub id: Uuid,
+    pub delivery: Uuid,
     #[cfg_attr(feature = "postgres", sqlx(try_from = "NonZero<i32>"))]
     pub attempt: NonZero<u32>,
 }
 
 impl Lease {
     #[must_use]
-    pub fn completion(&self, outcome: Outcome) -> Completion { Completion { id: self.id.clone(), delivery: self.delivery.clone(), outcome } }
+    pub const fn completion(&self, outcome: Outcome) -> Completion { Completion { id: self.id, delivery: self.delivery, outcome } }
 
-    pub(crate) fn lost(&self) -> JobsError { JobsError::LeaseLost { id: self.id.clone(), delivery: self.delivery.clone() } }
+    pub(crate) const fn lost(&self) -> JobsError { JobsError::LeaseLost { id: self.id, delivery: self.delivery } }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,31 +99,41 @@ impl Envelope {
     pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 
     pub fn continue_trace(&self, span: &Span) -> Result<(), SetParentError> {
-        let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), &HeaderValues(&self.headers)));
+        let carried = self.headers.iter().map(|(name, value)| (name.to_lowercase(), value.clone())).collect::<HashMap<_, _>>();
+        let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), &carried));
         sender.has_active_span().then(|| span.set_parent(sender)).transpose().map(drop)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Outcome {
     Completed,
-    Retry { delay: Option<PositiveDuration> },
-    Failed,
+    Retry { delay: Option<PositiveDuration>, reason: Option<String> },
+    Failed { reason: Option<String> },
     Diverged,
+}
+
+impl<E: Error> From<Result<(), E>> for Outcome {
+    fn from(result: Result<(), E>) -> Self {
+        match result {
+            Ok(()) => Self::Completed,
+            Err(error) => Self::Retry { delay: None, reason: Some(Report::new(error).to_string()) },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Completion {
-    pub id: String,
-    pub delivery: String,
+    pub id: Uuid,
+    pub delivery: Uuid,
     pub outcome: Outcome,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 pub struct Cancellation {
     #[serde(flatten)]
@@ -148,22 +152,35 @@ pub enum CancellationReason {
 
 // --- [RESULTS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
-    Pending { leased: bool },
-    Completed { at: Timestamp },
-    Failed { at: Timestamp, cause: DeadLetterCause },
-    Cancelled { at: Timestamp },
+    Pending {
+        leased: bool,
+    },
+    Completed {
+        at: Timestamp,
+    },
+    Failed {
+        at: Timestamp,
+        cause: DeadLetterCause,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure: Option<String>,
+    },
+    Cancelled {
+        at: Timestamp,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
 pub struct DeadLetter {
-    pub id: String,
+    pub id: Uuid,
     #[cfg_attr(feature = "postgres", sqlx(try_from = "NonZero<i32>"))]
     pub attempt: NonZero<u32>,
     pub cause: DeadLetterCause,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
     #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
     pub enqueued: Timestamp,
     #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
@@ -199,12 +216,12 @@ pub struct StreamOrigin {
 #[derive(Debug, Clone)]
 pub struct DeadLetterFilter {
     pub limit: NonZero<u16>,
-    pub cause: Option<DeadLetterCause>,
-    pub after: Option<(Timestamp, String)>,
+    pub cause: Option<DeadLetterCause> = None,
+    pub after: Option<(Timestamp, Uuid)> = None,
 }
 
 impl From<NonZero<u16>> for DeadLetterFilter {
-    fn from(limit: NonZero<u16>) -> Self { Self { limit, cause: None, after: None } }
+    fn from(limit: NonZero<u16>) -> Self { Self { limit, .. } }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
