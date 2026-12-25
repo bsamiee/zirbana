@@ -5,26 +5,27 @@ use core::time::Duration;
 use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use futures::TryStreamExt;
 use http::header::HOST;
+use http::uri::PathAndQuery;
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use nonempty_collections::NEVec;
 #[cfg(target_os = "linux")]
 use rustix::io::Errno;
 #[cfg(target_os = "linux")]
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 #[cfg(target_os = "linux")]
 use tokio::net::unix::pipe::Receiver;
+use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
 use tokio_util::either::Either;
-use tokio_util::io::StreamReader;
 use zirbana_machine::{Machine, MachineError};
-use zirbana_ssh::SshError;
+use zirbana_terminal::capture::Capture;
 
 use crate::errors::ServiceError;
 use crate::service::Readiness;
@@ -50,29 +51,65 @@ pub enum CheckError {
     Machine(#[from] MachineError),
 }
 
+impl From<Elapsed> for CheckError {
+    fn from(_: Elapsed) -> Self { Self::Stalled }
+}
+
+impl CheckError {
+    const fn is_answer(&self) -> bool { matches!(self, Self::Answered { .. } | Self::Machine(MachineError::Command { .. })) }
+
+    fn is_final(&self, machine: &Machine) -> bool {
+        match self {
+            Self::Request(_) => true,
+            Self::Machine(_) if machine.is_disconnected() => true,
+            Self::Machine(MachineError::Ssh(source)) => !source.is_retryable() && !source.is_resource_shortage(),
+            _ => false,
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn wait(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
+    let ended = async {
+        match machine {
+            Machine::Local => process_end().await,
+            Machine::Ssh(_) => pending().await,
+        }
+    };
+    wait_unless(ended, machine, scope, name, readiness).await
+}
+
+pub(crate) async fn wait_unless(ended: impl Future<Output = ()>, machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
     let Readiness::Check { check, within, .. } = readiness else { return Ok(()) };
     let within = *within;
     let started = Instant::now();
-    let mut last = None;
-    let attempts = async {
-        for delay in ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).without_max_times().build() {
-            match attempt(machine, scope, check, within.saturating_sub(started.elapsed())).await {
-                Ok(()) => return Ok(()),
-                Err(refused @ CheckError::Request(_)) => return Err(refused),
-                Err(broken @ CheckError::Machine(_)) if machine.is_disconnected() => return Err(broken),
-                Err(error) => last = Some(error),
+    let left = || within.saturating_sub(started.elapsed());
+    let look = (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
+    let attempt = async || match check {
+        Check::Tcp(port) => answer(machine, *port, None, look).await,
+        Check::Http { port, path } => answer(machine, *port, Some(path.as_str()), look).await,
+        Check::Command(words) => run(machine, scope, words, left().max(look)).await,
+    };
+    let answered = async {
+        let mut pauses = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).without_max_times().build();
+        let mut last = CheckError::Stalled;
+        loop {
+            match attempt().await {
+                Err(CheckError::Stalled) if last.is_answer() => (),
+                Err(error) if !error.is_final(machine) => last = error,
+                settled => break settled,
             }
-            time::sleep(delay).await;
+            match pauses.next().map(|pause| pause.min(left())).filter(|pause| !pause.is_zero()) {
+                Some(pause) => time::sleep(pause).await,
+                None => break Err(last),
+            }
         }
-        Ok(())
     };
     let settled = tokio::select! {
         biased;
-        () = process_end(), if matches!(machine, Machine::Local) => Err(CheckError::ProcessEnded),
-        settled = time::timeout(within, attempts) => settled.unwrap_or_else(|_| Err(last.unwrap_or(CheckError::Stalled))),
+        () = ended => Err(CheckError::ProcessEnded),
+        settled = answered => settled,
     };
     settled.map_err(|source| ServiceError::NotReady { service: name.to_owned(), check: check.clone(), within, source: Box::new(source) })
 }
@@ -92,52 +129,66 @@ async fn process_end() {
     }
 }
 
-async fn attempt(machine: &Machine, scope: Scope, check: &Check, remaining: Duration) -> Result<(), CheckError> {
-    match check {
-        Check::Tcp(port) => connect(machine, *port).await.map(drop),
-        Check::Http { port, path } => {
-            let (stream, address) = connect(machine, *port).await?;
-            let request = Request::get(path).header(HOST, address.to_string()).body(Empty::<Bytes>::new())?;
-            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
-            let exchange = async {
-                let answer = sender.send_request(request).await?;
-                let status = answer.status();
-                if status < StatusCode::BAD_REQUEST {
-                    return Ok(());
-                }
-                let mut body = Vec::new();
-                let mut incoming = StreamReader::new(answer.into_body().into_data_stream().map_err(io::Error::other)).take(4096);
-                drop(time::timeout(remaining / 8, incoming.read_to_end(&mut body)).await);
-                Err(CheckError::Answered { status, body: String::from_utf8_lossy_owned(body) })
-            };
-            tokio::select! {
-                answered = exchange => answered,
-                never = async { drop(connection.await); pending().await } => never,
-            }
+// --- [COMMANDS]
+
+async fn run(machine: &Machine, scope: Scope, words: &NEVec<String>, limit: Duration) -> Result<(), CheckError> {
+    let reaper = match machine {
+        Machine::Local => None,
+        Machine::Ssh(_) => Some(["timeout".to_owned(), "-s".to_owned(), "KILL".to_owned(), limit.as_secs().saturating_add(1).to_string()]),
+    };
+    let command = reaper.into_iter().flatten().chain(words.iter().cloned());
+    Ok(time::timeout(limit, machine.exec(command, &[], scope.into())).await?.map(drop)?)
+}
+
+// --- [PORTS]
+
+async fn answer(machine: &Machine, port: NonZero<u16>, path: Option<&str>, look: Duration) -> Result<(), CheckError> {
+    let path = path.map(PathAndQuery::try_from).transpose().map_err(http::Error::from)?;
+    let ask = async |address: IpAddr| {
+        let (address, until) = (SocketAddr::new(address, port.get()), Instant::now() + look);
+        let stream = time::timeout_at(until, connect(machine, address)).await??;
+        match path.clone() {
+            None => Ok(()),
+            Some(path) => request(stream, address, path, until).await,
         }
-        Check::Command(words) => {
-            let budget = remaining.max(Duration::from_nanos(1));
-            let bounded = ["timeout".to_owned(), "--signal=KILL".to_owned(), "--".to_owned(), format!("{}.{:09}s", budget.as_secs(), budget.subsec_nanos())];
-            let limited = bounded.into_iter().filter(|_| !matches!(machine, Machine::Local));
-            Ok(machine.exec(limited.chain(words.iter().cloned()), &[], scope.into()).await.map(drop)?)
-        }
+    };
+    match ask(Ipv6Addr::LOCALHOST.into()).await {
+        Err(first) => ask(Ipv4Addr::LOCALHOST.into()).await.map_err(|second| if matches!(first, CheckError::Connect(_) | CheckError::Machine(_)) { second } else { first }),
+        ready => ready,
     }
 }
 
-async fn connect(machine: &Machine, port: NonZero<u16>) -> Result<(impl AsyncRead + AsyncWrite + Unpin + use<>, SocketAddr), CheckError> {
-    let addresses @ [v6, v4] = [IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::LOCALHOST)].map(|address| SocketAddr::new(address, port.get()));
+async fn connect(machine: &Machine, address: SocketAddr) -> Result<impl AsyncRead + AsyncWrite + Unpin + use<>, CheckError> {
     match machine {
         Machine::Local => {
-            let stream = TcpStream::connect(addresses.as_slice()).await?;
-            let address = stream.peer_addr()?;
-            Ok((Either::Left(stream), address))
+            let stream = Some(TcpStream::connect(address).await?).filter(|stream| stream.local_addr().ok() != Some(address));
+            Ok(Either::Left(stream.ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionRefused))?))
         }
-        Machine::Ssh(client) => {
-            let (opened, address) = match client.direct(v6.into()).await {
-                Err(error @ SshError::ChannelOpen { .. }) if !error.is_resource_shortage() => (client.direct(v4.into()).await, v4),
-                opened => (opened, v6),
-            };
-            Ok((Either::Right(opened.map_err(MachineError::from)?), address))
+        Machine::Ssh(client) => Ok(Either::Right(client.direct(address.into()).await.map_err(MachineError::from)?)),
+    }
+}
+
+async fn request(stream: impl AsyncRead + AsyncWrite + Unpin, address: SocketAddr, path: PathAndQuery, until: Instant) -> Result<(), CheckError> {
+    let request = Request::get(path).header(HOST, address.to_string()).body(Empty::<Bytes>::new())?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+    let exchange = async {
+        let mut answer = time::timeout_at(until, sender.send_request(request)).await??;
+        match answer.status() {
+            status if status < StatusCode::BAD_REQUEST => Ok(()),
+            status => {
+                let mut body = Capture::default();
+                let reading = async {
+                    while let Some(Ok(frame)) = answer.body_mut().frame().await {
+                        frame.data_ref().into_iter().for_each(|data| body.push(data));
+                    }
+                };
+                drop(time::timeout_at(until, reading).await);
+                Err(CheckError::Answered { status, body: String::from_utf8_lossy_owned(body.finish().into()) })
+            }
         }
+    };
+    tokio::select! {
+        answered = exchange => answered,
+        never = async { drop(connection.await); pending().await } => never,
     }
 }

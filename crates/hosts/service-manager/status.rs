@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::OptionFuture;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::Serialize;
@@ -53,6 +53,7 @@ pub struct ServiceStatus {
     pub active: Option<ActiveState>,
     pub enabled: Option<bool>,
     pub restarts: Option<u32>,
+    pub finished: bool,
     pub needs_reload: bool,
     pub masked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,32 +86,37 @@ impl ServiceManager {
     }
 
     pub async fn observe(&self, prefix: &str, services: &[Service]) -> Result<Observation, NEVec<ServiceError>> {
-        let observing = async |scope| {
-            let wanted = || services.iter().filter(move |service| service.id.scope == scope);
-            let (copies, sources) = wanted().filter_map(|service| self.upload(service)).unzip::<_, _, Vec<_>, Vec<_>>();
+        let observing = async |scope: Scope| {
+            let uploads = services.iter().filter(|service| service.id.scope == scope).filter_map(|service| self.upload(service));
+            let (copies, sources) = uploads.unzip::<_, _, Vec<_>, Vec<_>>();
             let (files, supervisor, held, stated) = tokio::join!(
                 self.read_units(scope, prefix),
                 self.connect(scope, Privilege::User),
                 self.machine.digests(copies.iter().map(PathBuf::as_path), false, scope.into()),
                 Machine::Local.digests(sources.iter().map(PathBuf::as_path), false, Privilege::User),
             );
-            let (files, supervisor) = (files?, supervisor?);
-            let observed = Observation { digests: iter::chain(held?, stated?).collect(), ..Observation::default() };
-            let Some(supervisor) = supervisor else { return Ok(Observation { files, offline: BTreeSet::from([scope]), ..observed }) };
+            let (files, supervisor, digests) = (files?, supervisor?, iter::chain(held?, stated?).collect());
             let units = files.keys().filter(|path| matches!(FileKind::of(path), Some(FileKind::Service | FileKind::Plist)));
             let installed = units.filter_map(|path| path.file_stem()?.to_str().map(str::to_owned)).collect();
-            let limit = OptionFuture::from((scope == Scope::User).then(|| supervisor.open_file_limit()));
-            let (loaded, limit) = tokio::join!(supervisor.services(prefix, installed), limit);
-            let loaded = loaded?.into_iter().map(|(name, status)| (ServiceId::new(name, scope), status)).collect();
-            Ok::<_, ServiceError>(Observation { files, services: loaded, open_file_limit: limit.transpose()?.flatten(), ..observed })
+            let (offline, loaded, open_file_limit) = match &supervisor {
+                None => (BTreeSet::from([scope]), BTreeMap::new(), None),
+                Some(supervisor) => {
+                    let limit = OptionFuture::from((scope == Scope::User).then(|| supervisor.open_file_limit()));
+                    let (loaded, limit) = tokio::join!(supervisor.services(prefix, installed), limit);
+                    (BTreeSet::new(), loaded?, limit.transpose()?.flatten())
+                }
+            };
+            let loaded = loaded.into_iter().map(|(name, status)| (ServiceId::new(name, scope), status)).collect();
+            Ok::<_, ServiceError>(Observation { files, services: loaded, digests, open_file_limit, offline })
         };
-        let observed = join_all(Scope::ALL.map(observing)).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
-        Ok(observed.into_iter().fold(Observation::default(), |mut whole, scope| {
-            whole.files.extend(scope.files);
-            whole.services.extend(scope.services);
-            whole.digests.extend(scope.digests);
-            whole.offline.extend(scope.offline);
-            Observation { open_file_limit: whole.open_file_limit.or(scope.open_file_limit), ..whole }
-        }))
+        let (in_user, in_system) = tokio::join!(Box::pin(observing(Scope::User)), Box::pin(observing(Scope::System)));
+        let both = |user: Observation, system: Observation| Observation {
+            files: iter::chain(user.files, system.files).collect(),
+            services: iter::chain(user.services, system.services).collect(),
+            digests: iter::chain(user.digests, system.digests).collect(),
+            open_file_limit: user.open_file_limit,
+            offline: iter::chain(user.offline, system.offline).collect(),
+        };
+        Validated::from(in_user).map2(Validated::from(in_system), both).ok()
     }
 }
