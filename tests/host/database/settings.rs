@@ -62,6 +62,8 @@ impl Own {
         }
     }
 
+    pub(crate) fn container(&self) -> String { self.project.container_name("postgres") }
+
     pub(crate) const fn server(&self) -> Server<'_> {
         let [server, pooler] = self.ports;
         let container = Container { docker: &self.docker, project: &self.project, name: "postgres" };
