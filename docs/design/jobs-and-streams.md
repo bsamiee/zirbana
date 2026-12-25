@@ -86,6 +86,8 @@ For a queue in the same database, PostgreSQL reuses the waiting job's ID for the
 
 ## [02]-[DELIVERY]
 
+Jobs run at least once. A handler has to stand a repeat after a retry, a lost worker, an outage, a restore or an upgrade of the queue's schema. Rows that commit with the completion are written once, recorded steps are read back, and an idempotency key names an outside effect alike on every attempt.
+
 Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. A lapsed token stays active until another worker leases the job, so work finished during an outage is kept. A lease whose reply was lost is asked for again by its token. Retry, failure and dead lettering retain cause, reason and identity for inspection or replay.
 
 [Rust apps](../../crates/messaging/jobs/README.md#012-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL. Its transaction can outlast the lease, as the worker renews over connections of its own. Workers and relays remove finished work past its retention. Due times follow a clock in the database that never runs backwards, so setting the machine's clock back delays no job.
