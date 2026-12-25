@@ -507,9 +507,6 @@ trim-paths  = "all"
 [profile.dev.package."*"]
 debug = false
 
-[profile.dev.package.hmac-sha256]
-opt-level = 3
-
 [profile.dev.package.sha2]
 opt-level = 3
 
