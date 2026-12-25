@@ -1,19 +1,23 @@
 use core::error::Error;
 use core::iter;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
 use std::process::Output;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, Mount, MountType};
 use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, ListImagesOptions, ListNetworksOptions, ListVolumesOptions};
+use http::header::HOST;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::process::Command;
-use tokio::time::timeout;
-use zirbana_accounts_tests::connected;
+use tokio::time::{sleep, timeout};
+use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, connected};
 use zirbana_code_hosts_tests::{CodeHosts, State, TOKEN, committed, git, pull};
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::Label;
@@ -21,6 +25,7 @@ use zirbana_docker::containers::exec::Limits;
 use zirbana_docker_tests::Object;
 
 use super::release::{Trial, WITHIN, prepared, succeeded};
+use crate::support::machine::with;
 use crate::support::own;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -31,9 +36,29 @@ const PULL: &str = "pull_request_target";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+struct Suppliers {
+    hosts: CodeHosts,
+    zones: Arc<Shelf>,
+}
+
+#[async_trait]
+impl Cloud for Suppliers {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let is_zone = request.headers().get(HOST).is_some_and(|host| host == "api.cloudflare.com");
+        let supplier: &dyn Cloud = if is_zone { &*self.zones } else { &self.hosts };
+        supplier.answer(request).await
+    }
+
+    async fn reset(&self) -> Outcome { self.zones.reset().await }
+
+    fn is_near(&self) -> bool { false }
+}
+
 struct Delivery<'run> {
     trial: &'run mut Trial,
     hosts: &'run CodeHosts,
+    zones: &'run Shelf,
     network: &'run [(&'static str, OsString)],
     backend: String,
     without_template: String,
@@ -71,16 +96,23 @@ impl Delivery<'_> {
 
     async fn delivered(&self, event: &str, number: Option<u64>) -> Result<(), Box<dyn Error>> { succeeded(self.run(event, number).await?).map(drop) }
 
+    async fn killed_at(&mut self, number: u64, stage: impl AsyncFnOnce(&mut Self) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+        let mut controller = self.command(PULL, Some(number))?.spawn()?;
+        tokio::select! {
+            reached = timeout(WITHIN, stage(self)) => reached??,
+            ended = controller.wait() => return Err(format!("the delivery ended before the write it was to stop at: {}", ended?).into()),
+        }
+        Ok(controller.kill().await?)
+    }
+
     async fn stopped_at(&mut self, held: fn(&str) -> bool, number: u64) -> Result<(), Box<dyn Error>> {
         self.trial.machine.written();
         self.trial.machine.holding.send_replace(held);
-        let mut controller = self.command(PULL, Some(number))?.spawn()?;
-        let writing = async { while self.trial.machine.writes.recv().await.is_some_and(|write| !held(&write)) {} };
-        tokio::select! {
-            reached = timeout(WITHIN, writing) => reached?,
-            ended = controller.wait() => return Err(format!("the delivery ended before the write it was to stop at: {}", ended?).into()),
-        }
-        controller.kill().await?;
+        self.killed_at(number, async |delivery| {
+            while delivery.trial.machine.writes.recv().await.is_some_and(|write| !held(&write)) {}
+            Ok(())
+        })
+        .await?;
         self.trial.machine.holding.send_replace(|_| false);
         Ok(())
     }
@@ -109,6 +141,12 @@ impl Delivery<'_> {
         Ok(served)
     }
 
+    async fn names(&self) -> Result<Vec<Value>, Box<dyn Error>> {
+        let listed = self.zones.answer(Request::get("/client/v4/zones/shop/dns_records").body(Bytes::new())?).await;
+        let listed = str::from_utf8(listed.body())?.parse::<Value>()?;
+        Ok(listed.pointer("/result").and_then(Value::as_array).ok_or("the zone lists its records")?.clone())
+    }
+
     async fn volumes(&self) -> Result<BTreeSet<String>, Box<dyn Error>> {
         let held = self.trial.docker.api().list_volumes(None::<ListVolumesOptions>).await?.volumes;
         Ok(held.into_iter().flatten().map(|volume| volume.name).filter(|name| name.contains(&self.backend)).collect())
@@ -117,12 +155,13 @@ impl Delivery<'_> {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn delivering(case: &str, beside: Option<Value>, run: impl AsyncFnOnce(&mut Delivery<'_>) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+fn delivering(case: &str, beside: Option<Value>, template: &Value, run: impl AsyncFnOnce(&mut Delivery<'_>) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let (folder, inherited) = (TempDir::new()?, ["https_proxy", "HTTPS_PROXY", "SSL_CERT_FILE", "NO_PROXY", "no_proxy"].map(|name| (name, env::var_os(name))));
     let hosts = CodeHosts::new(folder.path(), State { repositories: vec![("acme/shop", REPOSITORY)], ..State::default() });
-    connected(hosts.clone(), |internet, runtime| {
+    let zones = Arc::new(Shelf::cloudflare(|objects| objects.stock("zones", "zones/shop", &json!({ "id": "shop", "name": "shop.test" }))));
+    connected(Suppliers { hosts: hosts.clone(), zones: Arc::clone(&zones) }, |internet, runtime| {
         let trusted = env::var_os("SSL_CERT_FILE").ok_or("the internet states its authority")?;
-        let network = [("https_proxy", internet.address.clone().into()), ("SSL_CERT_FILE", trusted.clone()), ("GIT_SSL_CAINFO", trusted)];
+        let network = [("https_proxy", internet.address.clone().into()), ("SSL_CERT_FILE", trusted.clone()), ("GIT_SSL_CAINFO", trusted), ("CLOUDFLARE_API_TOKEN", "token".into())];
         let app = json!({ "id": "app:web", "source": { "files": { "folder": "public" } }, "processes": { "serve": { "keep": { "ready": { "exec": ["/static-web-server", "--version"] } } } } });
         let apps = iter::once(app).chain(beside).collect();
         let running = prepared(case, (apps, json!([]), None), async |trial| {
@@ -135,11 +174,11 @@ fn delivering(case: &str, beside: Option<Value>, run: impl AsyncFnOnce(&mut Deli
                 document.as_object_mut().into_iter().for_each(|document| drop(document.insert("environments".to_owned(), environments.clone())));
                 format!("export default {document};\n")
             };
-            let (definition, without_template) = (stated(json!([production, staging])), stated(json!([production])));
+            let (definition, without_template) = (stated(json!([production, with(staging, template)])), stated(json!([production])));
             fs_err::remove_file(trial.runner.path().join("backend.ts"))?;
             own(&trial.docker, &[Object::Named(&format!("zirbana.{backend}..*")), Object::Image(&format!("zirbana/{backend}.*/*"))])?;
             committed(&hosts.repository("acme/shop"), &[("public/index.html", "main"), ("backend.ts", &definition)], &[])?;
-            run(&mut Delivery { trial, hosts: &hosts, network: &network, backend, without_template }).await
+            run(&mut Delivery { trial, hosts: &hosts, zones: &zones, network: &network, backend, without_template }).await
         });
         temp_env::with_vars(inherited, || runtime.block_on(running))
     })
@@ -149,7 +188,7 @@ fn delivering(case: &str, beside: Option<Value>, run: impl AsyncFnOnce(&mut Deli
 
 #[test]
 fn a_preview_follows_its_pull_request_beside_production_until_it_closes() -> Result<(), Box<dyn Error>> {
-    delivering("previews", None, async |delivery| {
+    delivering("previews", None, &json!({}), async |delivery| {
         let others = |served: Served, number: u64| served.into_iter().filter(|(unit, _)| !unit.starts_with(&format!("pr-{number}-"))).collect::<Served>();
         let pages = async |held: &Delivery<'_>| Ok::<_, Box<dyn Error>>([held.pages("production/").await?, held.pages("pr-7-").await?, held.pages("pr-8-").await?]);
         delivery.delivered("push", None).await?;
@@ -192,7 +231,7 @@ fn a_preview_follows_its_pull_request_beside_production_until_it_closes() -> Res
 
 #[test]
 fn the_schedule_fails_where_production_differs_from_its_source_and_changes_nothing() -> Result<(), Box<dyn Error>> {
-    delivering("previews-drift", None, async |delivery| {
+    delivering("previews-drift", None, &json!({}), async |delivery| {
         let differs = format!("production differs from commit {} in ", git(&delivery.hosts.repository("acme/shop"), &["rev-parse", "main"])?);
         let refused = async |held: &mut Delivery<'_>, change: &str, withheld: Option<&str>| {
             let served = held.served().await?;
@@ -233,7 +272,7 @@ fn the_schedule_fails_where_production_differs_from_its_source_and_changes_nothi
 
 #[test]
 fn a_pull_request_from_elsewhere_gets_no_preview_and_a_moving_head_gets_its_last() -> Result<(), Box<dyn Error>> {
-    delivering("previews-refused", None, async |delivery| {
+    delivering("previews-refused", None, &json!({}), async |delivery| {
         let (first, second) = (delivery.push("next", "first")?, delivery.push("next", "second")?);
         let opened = Timestamp::now() - SignedDuration::from_hours(24 * 7);
         delivery.states(1, [(&first, Some(REPOSITORY + 1), json!({}))]);
@@ -253,7 +292,7 @@ fn a_pull_request_from_elsewhere_gets_no_preview_and_a_moving_head_gets_its_last
 
 #[test]
 fn a_delivery_that_was_killed_is_finished_by_the_next_one() -> Result<(), Box<dyn Error>> {
-    delivering("previews-killed", None, async |delivery| {
+    delivering("previews-killed", None, &json!({}), async |delivery| {
         let starts = |write: &str| write.starts_with("POST ") && write.contains("/start");
         let networks = async |held: &Delivery<'_>| {
             let networks = held.trial.docker.api().list_networks(None::<ListNetworksOptions>).await?;
@@ -290,7 +329,7 @@ fn a_delivery_that_was_killed_is_finished_by_the_next_one() -> Result<(), Box<dy
 fn a_closed_preview_takes_its_protected_data_with_it_and_names_each_volume() -> Result<(), Box<dyn Error>> {
     let ready = json!({ "exec": ["/static-web-server", "--version"] });
     let shop = json!({ "id": "app:shop", "source": { "files": { "folder": "shop" } }, "resources": { "db": { "postgres": { "protect": true } } }, "processes": { "serve": { "keep": { "ready": ready } } } });
-    delivering("previews-data", Some(shop), async |delivery| {
+    delivering("previews-data", Some(shop), &json!({}), async |delivery| {
         committed(&delivery.hosts.repository("acme/shop"), &[("shop/index.html", "shop")], &[])?;
         delivery.delivered("push", None).await?;
         let production = delivery.volumes().await?;
@@ -322,7 +361,7 @@ fn a_closed_preview_takes_its_protected_data_with_it_and_names_each_volume() -> 
 
 #[test]
 fn the_schedule_ends_the_previews_of_a_production_that_left_the_definition() -> Result<(), Box<dyn Error>> {
-    delivering("previews-orphaned", None, async |delivery| {
+    delivering("previews-orphaned", None, &json!({}), async |delivery| {
         let head = delivery.push("next", "next")?;
         delivery.states(7, [(&head, Some(REPOSITORY), json!({}))]);
         delivery.delivered(PULL, Some(7)).await?;
@@ -334,6 +373,28 @@ fn the_schedule_ends_the_previews_of_a_production_that_left_the_definition() -> 
         committed(&shop, &[("backend.ts", &renamed)], &[])?;
         let Output { stderr, .. } = timeout(WITHIN, delivery.command("schedule", None)?.env("ZIRBANA_DELIVERY_ENVIRONMENT", "live").output()).await??;
         assert_eq!(delivery.served().await?, BTreeMap::new(), "the preview of the former production: {}", String::from_utf8_lossy(&stderr));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_preview_ends_with_the_name_that_a_killed_delivery_was_publishing() -> Result<(), Box<dyn Error>> {
+    let entrance = json!({ "machine": "machine:edge", "addresses": ["203.0.113.7"] });
+    let public = json!({ "zone": { "cloudflare.zone": { "id": "zone:shop.test" } }, "ingress": entrance, "routes": [{ "target": "app:web/process:serve" }] });
+    delivering("previews-named", None, &public, async |delivery| {
+        let head = delivery.push("next", "next")?;
+        delivery.states(7, [(&head, Some(REPOSITORY), json!({}))]);
+        delivery
+            .killed_at(7, async |held| {
+                while held.names().await?.is_empty() {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Ok(())
+            })
+            .await?;
+        delivery.states(7, [(&head, Some(REPOSITORY), json!({ "state": "closed" }))]);
+        delivery.delivered(PULL, Some(7)).await?;
+        assert_eq!((delivery.names().await?, delivery.served().await?), (Vec::new(), BTreeMap::new()), "the name of the closed preview and what served it");
         Ok(())
     })
 }
