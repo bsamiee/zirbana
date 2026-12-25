@@ -50,12 +50,16 @@ pub struct Launch {
 }
 
 #[record(PartialOrd, Ord)]
-#[schemars(rename = "aws.Rds", description = "Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable.")]
+#[schemars(rename = "aws.Rds", description = "Amazon RDS for PostgreSQL in an AWS region. New servers require databases without extensions, schema files, queues or streams.")]
 pub struct Rds {
     #[schemars(description = "The AWS region.")]
     pub region: ProviderName,
     #[schemars(description = "The RDS database instance class.")]
     pub class: ProviderName,
+    #[schemars(description = "IDs of existing security groups, whose rules decide who connects to the server. Include one that admits the computer that applies. \
+        Omit to use the default group of the VPC, which admits its own members alone.")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub security_groups: Vec<ProviderName> = Vec::new(),
     pub credential: Option<VariableName> = None,
 }
 

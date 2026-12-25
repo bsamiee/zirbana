@@ -15,15 +15,12 @@ use zirbana_backup::Capture;
 use zirbana_docker::Host;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Generated;
+use zirbana_placement::catalog::{Generated, ServiceEngine, ports};
 use zirbana_placement::services::Instance;
-use zirbana_postgres::installation::PORT;
-use zirbana_postgres::pgbouncer;
 use zirbana_service_manager::supervision::{Scope, Stop};
 use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
 
 use super::{Backups, Coverage, Database, Failure, capture, repository, saved};
-use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::credentials::Secret;
 use crate::host::Run;
@@ -35,6 +32,7 @@ use crate::ownership::project;
 use crate::record::{self, Record};
 use crate::services::ServiceTarget;
 use crate::worker::{Duty, VARIABLE};
+use crate::{DeploymentError, RecordError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -63,10 +61,14 @@ pub(crate) fn service(Operator { document, project, held, .. }: &Operator<'_>, n
         let variables = secret.variables().chain(secret.ancillary_variables());
         let sources = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>().into_iter().map(|instance| {
             let stored = record.stored(instance)?;
+            let engine = stored.engine()?;
+            let system_identifier = stored.instance.system_identifier;
+            (engine != ServiceEngine::Postgres || system_identifier.is_some()).ok_or_else(|| PlanError::unrecorded(instance))?;
             let source = record::Instance {
                 secrets: [(Generated::Password, stored.secret(Generated::Password)?.clone())].into(),
-                ports: [(PORT, stored.port(PORT)?), (pgbouncer::PORT, stored.port(pgbouncer::PORT)?)].into(),
-                system_identifier: Some(stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(instance))?),
+                ports: ports(engine).iter().map(|&port| Ok((port, stored.port(port)?))).collect::<Result<_, RecordError>>()?,
+                system_identifier,
+                ownership: stored.instance.ownership.clone(),
                 ..record::Instance::default()
             };
             Ok::<_, DeploymentError>((instance.clone(), source))
@@ -99,7 +101,7 @@ pub(crate) async fn run(run: &Run, Scheduled { backend, environment, store, sche
     let save = async |database: &Database| {
         let target = ServiceTarget { docker, project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
         let (captured, file) = capture(target, &database.name).await?;
-        Ok(storage.save(Capture { subject: &database.subject(), id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?)
+        Ok(storage.save(Capture { subject: &database.subject(), id, captured: captured.captured(), is_scheduled: true, description: &captured, file: file.path(), retain_until: None }).await?)
     };
     let discarding = stream::iter(&databases).map(async |database| {
         let subject = database.subject();
@@ -109,7 +111,7 @@ pub(crate) async fn run(run: &Run, Scheduled { backend, environment, store, sche
     });
     let discarding = discarding.buffered(run.parallel.get()).filter_map(ready).collect::<Vec<_>>();
     let coverage = Coverage { databases: databases.clone(), ..Coverage::default() };
-    let (report, left) = tokio::join!(Box::pin(saved(run, coverage, storage, Some(schedule.keep), save)), discarding);
+    let (report, left) = tokio::join!(Box::pin(saved(run, coverage, storage, Some(schedule.keep.into()), save)), discarding);
     let report = report?;
     Ok(Backups { failures: report.failures.into_iter().chain(left).collect(), ..report })
 }

@@ -31,7 +31,7 @@ const HOSTED: &str = r#"{
         "id": "environment:production", "apps": ["app:worker"],
         "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
         "machines": [{ "id": "machine:web", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } }],
-        "backup": { "store": { "backblaze.b2": { "bucket": "tools-backup" } }, "schedule": { "every": "1d", "keep": 7 } }
+        "backup": { "store": { "backblaze.b2": { "bucket": "tools-backup" } }, "schedule": { "every": "1d", "keep": "7d" } }
     }]
 }"#;
 

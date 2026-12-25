@@ -17,6 +17,7 @@ __all__ = [
     "Acme",
     "Address",
     "AddressFamily",
+    "Admission",
     "App",
     "Attempts",
     "Backend",
@@ -209,6 +210,10 @@ type Address = str
 
 
 type AddressFamily = Literal["ipv4", "ipv6"]
+
+
+type Admission = Literal["runner"] | IpNet
+"""An IPv4 range, or `runner` for the public address of the computer that applies."""
 
 
 type Attempts = Literal["unlimited"] | int
@@ -511,13 +516,13 @@ def backend(
 
 
 class Backups(Declaration):
-    """Bucket and schedule for database recovery copies."""
+    """Bucket and schedule for recovery copies of databases and key-value stores."""
 
     __slots__ = ()
 
 
 def backups(store: Store, /, *, schedule: BackupSchedule | None = None) -> Backups:
-    """Bucket and schedule for database recovery copies.
+    """Bucket and schedule for recovery copies of databases and key-value stores.
 
     Args:
         store: Existing bucket, separate from the backend's state.

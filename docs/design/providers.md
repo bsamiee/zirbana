@@ -58,19 +58,19 @@ Deployments use this much of each supplier:
 
 | [INDEX] | [SUPPLIER]   | [MACHINES] | [DISKS] | [ADDRESSES] | [NETWORKS] | [DNS] | [STATE_AND_BACKUPS] | [HOSTED]   |
 | :-----: | :----------- | :--------: | :-----: | :---------: | :--------: | :---: | :------------------ | :--------- |
-|  [01]   | AWS          |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | S3                  | No         |
-|  [02]   | Azure        |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | Blob Storage        | No         |
-|  [03]   | Google Cloud |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | Cloud Storage       | No         |
+|  [01]   | AWS          |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | S3                  | PostgreSQL |
+|  [02]   | Azure        |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | Blob Storage        | PostgreSQL |
+|  [03]   | Google Cloud |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | Cloud Storage       | PostgreSQL |
 |  [04]   | DigitalOcean |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | `s3Compatible`      | PostgreSQL |
 |  [05]   | Hostinger    |    Yes     |   No    |     No      |     No     |  No   | No                  | No         |
 |  [06]   | Incus        |    Yes     |   Yes   |     No      |     No     |  No   | No                  | No         |
 |  [07]   | Cloudflare   |     No     |   No    |     No      |  Tunnels   |  Yes  | R2                  | No         |
 
-Definitions also accept RDS, Azure Flexible Server, Cloud SQL and hosted buckets, which a deployment [does not create](../SHAPE.md#02-unsupported_choices). The packages for [managed databases](../../crates/databases/managed-databases/README.md) and [object storage](../../crates/storage/object-storage/README.md) do so from Rust code.
+Definitions also accept hosted buckets, which a deployment [does not create](../SHAPE.md#02-unsupported_choices). The package for [object storage](../../crates/storage/object-storage/README.md) does so from Rust code. [Hosted servers](postgresql.md#06-hosted_servers) says what PostgreSQL gets from each supplier.
 
 ## [03]-[OWNERSHIP]
 
-Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. DNS records hold it in their comment at Cloudflare, and in their metadata at Azure. When an environment lets go of an object, the ID in its mark becomes all zeros, which names nobody.
+Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. A clone at Cloud SQL copies every label of its source, so the mark that counts there is `owning-request-<hash of the server's name>`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. DNS records hold it in their comment at Cloudflare, and in their metadata at Azure. When an environment lets go of an object, the ID in its mark becomes all zeros, which names nobody.
 
 The record of an object also names the account it was made in. When a credential opens another account, the object is not there, and `destroy` answers with a failure and keeps the record. It forgets an object only when its own account no longer has it. `plan` refuses a network whose record names another account, as `apply` would order a second one there. Hostinger names no account to its callers, so with a token of another Hostinger account a server looks deleted.
 

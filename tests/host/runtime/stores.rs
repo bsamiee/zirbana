@@ -26,7 +26,7 @@ use zirbana::reference::Address;
 use zirbana_accounts::Provider;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_backup::{ArchiveFormat, Capture, Objects, Repository, S3, Store as ArchiveStore, Subject};
-use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, file};
+use zirbana_backup_tests::{a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, file};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::containers::health::Check;
@@ -125,28 +125,37 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
         let Output { status, stdout, stderr } = timeout(Duration::from_secs(30), command.env("S3_ACCESS_KEY_ID", KEY.id).env("S3_SECRET_ACCESS_KEY", KEY.secret).output()).await??;
         Ok((status.code(), String::from_utf8([stdout, stderr].concat())?))
     };
-    let remove = async |database: &str, id: Uuid, form: &[&str]| run(&[&["backup", "remove", "production", "main", database, &id.to_string()], form].concat()).await;
+    let remove = async |Subject { service, name }: &Subject, id: Uuid, form: &[&str]| run(&[&["backup", "remove", "production", service, name, &id.to_string()], form].concat()).await;
 
-    let format = ArchiveFormat { metadata_name: "snapshot", ..FORMAT };
+    let format = ArchiveFormat { content_type: "application/octet-stream", metadata_name: "snapshot" };
     let archives = Repository::new(Arc::new(bucket.clone()), format!("{}/production/backups/", checkout.backend), format);
-    let (source, [shop, web], [unread, kept, locked]) =
-        (file(b"archive")?, ["shop_db", "web_db"].map(|name| Subject { service: "main".to_owned(), name: name.to_owned() }), [1, 2, 3].map(Uuid::from_u128));
+    let [shop, web, blog, cart] = [("main", "shop_db"), ("main", "web_db"), ("rows", "blog_db"), ("kv", "0")].map(|(service, name)| Subject { service: service.to_owned(), name: name.to_owned() });
+    let (source, [unread, kept, locked]) = (file(b"archive")?, [1, 2, 3].map(Uuid::from_u128));
     let month = Timestamp::now() + SignedDuration::from_hours(30 * 24);
     archives.save(capture(&shop, kept, source.path())).await?;
     archives.save(Capture { retain_until: Some(month), ..capture(&shop, locked, source.path()) }).await?;
-    archives.save(capture(&web, kept, source.path())).await?;
+    for subject in [&web, &blog, &cart] {
+        archives.save(capture(subject, kept, source.path())).await?;
+    }
     s3.put_object().bucket(&bucket.bucket).key(archives.key(&shop, unread)).body(ByteStream::from_static(b"half")).send().await?;
 
     let files = Files::new(EngineHome::User(checkout.home.path()).path(Location::Directory(Directory::Store)));
     let claim = ClaimStore::new(files, &checkout.backend, None).open(&literal!(Name, "production"), Scope::everything(), &holder("ann")).await?;
-    let owner = "app:web/database:db".parse::<Address>()?;
     let protected = |draft: &mut Snapshot| {
-        let ownership = json!({ "category": ServiceKind::Resource(ResourceKind::Postgres), "engine": ServiceEngine::Postgres, "declared": null, "shares": { "web_db": owner } });
-        draft.services = serde_path_to_error::deserialize(json!({ "instances": { "main": { "secrets": {}, "ports": {}, "shares": {}, "ownership": ownership } } }))?;
-        let database = draft.records.entry(owner.clone()).or_default();
-        database.intend(Action::Create, json!({ "name": "web_db" }), Value::Null);
-        database.complete(Outputs::default());
-        database.protect(true);
+        let held = |kind, engine, declared: Option<&str>, shares: Value| {
+            json!({ "secrets": {}, "ports": {}, "shares": {}, "ownership": { "category": ServiceKind::Resource(kind), "engine": engine, "declared": declared, "shares": shares } })
+        };
+        draft.services = serde_path_to_error::deserialize(json!({ "instances": {
+            "main": held(ResourceKind::Postgres, ServiceEngine::Postgres, None, json!({ "web_db": "app:web/database:db" })),
+            "rows": held(ResourceKind::Postgres, ServiceEngine::Postgres, Some("instance:rows"), json!({ "blog_db": "app:blog/database:db" })),
+            "kv": held(ResourceKind::Kv, ServiceEngine::Valkey, None, json!({ "web_cart": "app:web/kv:cart" })),
+        } }))?;
+        for owner in ["app:web/database:db", "instance:rows", "app:web/kv:cart"] {
+            let object = draft.records.entry(owner.parse::<Address>()?).or_default();
+            object.intend(Action::Create, json!({}), Value::Null);
+            object.complete(Outputs::default());
+            object.protect(true);
+        }
         Ok::<_, Box<dyn Error>>(())
     };
     claim.update(protected).await?;
@@ -156,14 +165,21 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
         let (status, report) = run(arguments).await?;
         assert!(status == Some(expected) && report.contains(&unread.to_string()) && report.contains("`backup remove`"), "{arguments:?}: {status:?} {report}");
     }
-    for (database, id, reason) in [("web_db", kept, "app:web/database:db is protected"), ("shop_db", locked, "a lock keeps it until"), ("shop_db", Uuid::nil(), "is missing")] {
-        let (status, refusal) = remove(database, id, &["--apply"]).await?;
-        assert!(status != Some(0) && refusal.contains(reason), "{database} {id}: {refusal}");
+    let refusals = [
+        (&web, kept, "app:web/database:db is protected"),
+        (&blog, kept, "instance:rows is protected"),
+        (&cart, kept, "app:web/kv:cart is protected"),
+        (&shop, locked, "a lock keeps it until"),
+        (&shop, Uuid::nil(), "is missing"),
+    ];
+    for (subject, id, reason) in refusals {
+        let (status, refusal) = remove(subject, id, &["--apply"]).await?;
+        assert!(status != Some(0) && refusal.contains(reason), "{subject} {id}: {refusal}");
     }
-    let planned = [remove("shop_db", unread, &["--out", "unread.json"]).await?, remove("shop_db", kept, &["--out", "kept.json"]).await?];
+    let planned = [remove(&shop, unread, &["--out", "unread.json"]).await?, remove(&shop, kept, &["--out", "kept.json"]).await?];
     assert!(planned.iter().all(|(status, _)| *status == Some(0)), "{planned:?}");
     let ids = async || Ok::<_, Box<dyn Error>>(bucket.list("").await?.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>());
-    let before = [(&shop, unread), (&shop, kept), (&shop, locked), (&web, kept)].map(|(subject, id)| archives.key(subject, id));
+    let before = [(&shop, unread), (&shop, kept), (&shop, locked), (&web, kept), (&blog, kept), (&cart, kept)].map(|(subject, id)| archives.key(subject, id));
     assert_eq!(ids().await?, BTreeSet::from(before.clone()), "neither a refusal nor a plan deletes anything");
 
     s3.put_object().bucket(&bucket.bucket).key(&before[1]).body(ByteStream::from_static(b"another")).send().await?;

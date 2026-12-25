@@ -1,6 +1,7 @@
 use core::num::NonZero;
 use std::collections::BTreeSet;
 
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -16,20 +17,29 @@ pub(crate) const REMOVAL: Uuid = Uuid::from_u128(7);
 pub(crate) struct Order {
     capacity: Capacity,
     administrator: Option<Login>,
-    source: Option<(String, String)>,
+    source: Option<(String, Point)>,
+}
+
+#[derive(Clone)]
+enum Point {
+    Backup(String),
+    Time(Timestamp),
 }
 
 impl Order {
     pub(crate) fn new(size: &str, administrator: Option<Login>) -> Self { Self { capacity: capacity(size, Some(2), Some(100)), administrator, source: None } }
 
-    pub(crate) fn copy(&self, server: &str, backup: &str) -> Self {
-        Self { capacity: capacity(&self.capacity.size, None, None), administrator: None, source: Some((server.to_owned(), backup.to_owned())) }
-    }
+    pub(crate) fn copy(&self, server: &str, backup: &str) -> Self { self.restored(server, Point::Backup(backup.to_owned())) }
+
+    pub(crate) fn past(&self, server: &str, at: Timestamp) -> Self { self.restored(server, Point::Time(at)) }
+
+    fn restored(&self, server: &str, point: Point) -> Self { Self { capacity: capacity(&self.capacity.size, None, None), administrator: None, source: Some((server.to_owned(), point)) } }
 
     pub(crate) fn request(&self) -> Request<'_> {
         let (name, origin) = match &self.source {
             None => ("orders", Origin::Empty { version: Some("18"), administrator: self.administrator.as_ref() }),
-            Some((server, backup)) => ("copy", Origin::Backup { server, backup }),
+            Some((server, Point::Backup(backup))) => ("copy", Origin::Backup { server, backup }),
+            Some((server, Point::Time(at))) => ("copy", Origin::Time { server, at: *at }),
         };
         Request { name, engine: Engine::Postgres, origin, capacity: &self.capacity, network: None, sources: None }
     }

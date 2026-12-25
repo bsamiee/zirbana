@@ -32,6 +32,9 @@ export type Address = string;
 
 export type AddressFamily = "ipv4" | "ipv6";
 
+/** An IPv4 range, or `runner` for the public address of the computer that applies. */
+export type Admission = "runner" | IpNet;
+
 /** Deployable application with a source, processes, resource requests, and settings. */
 declare class App extends Declared<"app"> {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -90,17 +93,17 @@ export type Backend = {
     readonly timeout?: Duration;
 };
 
-/** An explicit schedule and retention policy for database recovery copies in the selected bucket. */
+/** An explicit schedule and retention policy for recovery copies in the selected bucket. */
 export type BackupSchedule = {
-    /** Time between scheduled backup attempts for one database. */
+    /** Time between scheduled backup attempts for one database or key-value store. */
     readonly every: Interval;
-    /** Number of completed recovery copies kept for each database. */
-    readonly keep: number;
+    /** Time to keep each copy the schedule made, such as `30d`. The newest one stays, and copies made on request stay until you remove them. */
+    readonly keep: Duration;
     /** Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed. */
     readonly within?: Duration;
 };
 
-/** Bucket and schedule for database recovery copies. */
+/** Bucket and schedule for recovery copies of databases and key-value stores. */
 declare class Backups extends Declared<"backups"> {
     /** Copies to take while the engine keeps running. Omit to take copies on request. */
     readonly schedule?: BackupSchedule;
@@ -334,7 +337,7 @@ declare class Environment extends Declared<"environment"> {
     readonly addresses?: ReadonlyArray<ReservedAddress>;
     /** Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons. */
     readonly apps?: ReadonlyArray<App>;
-    /** Destination and schedule of database recovery copies. */
+    /** Destination and schedule of recovery copies of databases and key-value stores. */
     readonly backup?: Backups;
     /** Containers deployed in this environment. */
     readonly containers?: ReadonlyArray<Container>;
@@ -1272,7 +1275,7 @@ export function backend(...stated: unknown[]): unknown {
 }
 
 /**
- * Bucket and schedule for database recovery copies.
+ * Bucket and schedule for recovery copies of databases and key-value stores.
  *
  * @param store Existing bucket, separate from the backend's state.
  */

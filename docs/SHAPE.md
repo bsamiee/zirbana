@@ -116,15 +116,14 @@ Definitions accept these choices, and a deployment does not carry them out. `pla
 |  [07]   | `selfHosted: ['rustfs']` with a bucket                       | Machines run SeaweedFS                          | Apps that use it |
 |  [08]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL        | Environment      |
 |  [09]   | `logs` of a daemon                                           | `systemd` has no such limit                     | Environment      |
-|  [10]   | `aws.rds`, `azure.flexibleServer`, `google.cloudSql`         | Prices only                                     | Apps that use it |
-|  [11]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                            | Apps that use it |
-|  [12]   | `digitalocean.postgres` with `structure`, queue or stream    | Plain databases only                            | Apps that use it |
-|  [13]   | New `digitalocean.postgres` server with extensions           | Its extensions are unknown before the order     | Apps that use it |
-|  [14]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                     | What runs there  |
-|  [15]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
-|  [16]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                           | Its app          |
-|  [17]   | Backups of buckets, `kv` and hosted databases                | Left out, and the plan lists them               | Nothing          |
-|  [18]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                          | Its removal      |
+|  [10]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                            | Apps that use it |
+|  [11]   | Hosted PostgreSQL with `structure`, queue or stream          | Plain databases only                            | Apps that use it |
+|  [12]   | New hosted PostgreSQL server with extensions                 | Its extensions are unknown before the order     | Apps that use it |
+|  [13]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                     | What runs there  |
+|  [14]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
+|  [15]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                           | Its app          |
+|  [16]   | Backups of buckets and hosted databases                      | Left out, and the plan lists them               | Nothing          |
+|  [17]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                          | Its removal      |
 
 On a Mac, `up` refuses the daemon settings `launchd` lacks: `attempts`, `ready: 'notify'`, a stop signal other than `TERM`, `after`, and limits of `memory` and `cpus`.
 

@@ -85,7 +85,7 @@ When a supplier no longer holds a server, `plan` says that it does not exist. Cr
 
 A server you own only has to leave the definition. `destroy` deletes nothing on a machine that left it, so a volume stays there if the machine still exists.
 
-Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
+Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data or of its `instance`, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
 
 After you reinstall a server you own, it presents a new host key, and its volumes are gone. Give it another name in the definition and follow the same steps.
 

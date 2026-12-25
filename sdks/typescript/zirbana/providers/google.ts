@@ -4,8 +4,10 @@
 
 import { build } from "#values";
 
-/** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
+/** Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams. */
 export type CloudSql = {
+    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
+    readonly admits?: ReadonlyArray<import("#definition").Admission>;
     readonly credential?: string;
     /** The Google Cloud project ID. */
     readonly project: string;
@@ -64,7 +66,7 @@ function compute(...stated: unknown[]): unknown {
     return build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, stated);
 }
 
-/** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
+/** Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams. */
 function cloudSql(options: CloudSql): {
     readonly "google.cloudSql": CloudSql;
 };

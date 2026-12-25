@@ -65,19 +65,19 @@ def postgres(
     *,
     region: str,
     size: str,
+    admits: ListOf[zirbana.Admission] | None = None,
     credential: str | None = None,
-    operators: ListOf[zirbana.IpNet] | None = None,
 ) -> Postgres:
     """DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams.
 
     Args:
         region: The DigitalOcean region slug.
         size: The database plan size slug.
-        operators: IPv4 ranges that can connect to the cluster. Include the computer that runs the engine and the machines of the apps it serves. Omit to leave its rules as they are. A new cluster admits every address.
+        admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
     return build(
         Postgres,
-        {"region": region, "size": size, "credential": credential, "operators": operators},
+        {"region": region, "size": size, "admits": admits, "credential": credential},
         tag="digitalocean.postgres",
     )
 

@@ -387,7 +387,7 @@ impl<'plan> Planning<'plan> {
             let (address, runtime) = (instance.address(), instance.address().child(Segment::Runtime));
             let is_open = self.includes(&address) || self.state.record(&runtime).is_none_or(|record| record.standing.is_none());
             let held = match self.inventory.managed.get(instance.name()).filter(|_| is_open) {
-                Some(managed) => Wanted::new(runtime, Goal::Supplied(acquisition(&managed.configuration.origin)), serde_json::to_value(&managed.configuration)?),
+                Some(managed) => Wanted::new(runtime, Goal::Supplied(acquisition(&managed.configuration.origin)), serde_json::to_value(&managed.configuration)?).needing(managed.configuration.machines.iter().map(Address::from)),
                 None => Wanted::step(runtime, Action::Check),
             };
             Ok([contents(instance, &[], recorded, &includes), vec![held]].concat())

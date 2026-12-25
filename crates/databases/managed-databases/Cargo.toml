@@ -37,7 +37,7 @@ aws = [
 ]
 azure = ["dep:azure_core", "dep:futures", "dep:serde_json", "zirbana-accounts/azure", "zirbana-costs/azure"]
 digitalocean = ["dep:base64", "dep:futures", "dep:reqwest", "dep:rust_decimal", "dep:serde_json", "zirbana-accounts/digitalocean", "zirbana-costs/digitalocean"]
-google = ["dep:futures", "dep:google-cloud-gax", "dep:google-cloud-sql-v1", "zirbana-accounts/google-sql"]
+google = ["dep:futures", "dep:google-cloud-gax", "dep:google-cloud-sql-v1", "dep:google-cloud-wkt", "uuid/v5", "zirbana-accounts/google-sql"]
 
 [dependencies]
 async-trait.workspace = true
@@ -51,6 +51,7 @@ derive_more = { workspace = true, features = ["display"] }
 futures = { workspace = true, features = ["alloc", "async-await"], optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 google-cloud-sql-v1 = { workspace = true, optional = true }
+google-cloud-wkt = { workspace = true, optional = true }
 ipnet = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }

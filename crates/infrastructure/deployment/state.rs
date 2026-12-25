@@ -1,3 +1,4 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -222,7 +223,10 @@ impl Snapshot {
     // --- [PROTECTION]
 
     pub(crate) fn protections<'state>(&'state self, address: &Address) -> impl Iterator<Item = &'state Address> {
-        let holds = |held: &Address| address.contains(held) || self.services.home(held).is_some_and(|(instance, _)| self.services.address(instance).contains(address));
+        let server = self.services.home(address).map(|(instance, _)| self.services.address(instance));
+        let holds = move |held: &Address| {
+            iter::once(address).chain(&server).any(|covering| covering.contains(held)) || self.services.home(held).is_some_and(|(instance, _)| self.services.address(instance).contains(address))
+        };
         self.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).filter(move |held| holds(held))
     }
 

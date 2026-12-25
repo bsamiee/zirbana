@@ -145,7 +145,7 @@ impl<'server> Server<'server> {
 
     pub fn containers(&self, configuration: &Configuration<'_>) -> Result<NEVec<ContainerSpec>, PostgresError> {
         let Container { project, name, .. } = self.container()?;
-        containers::specs((project, name, self.endpoints.password), configuration, Some((self.endpoints.server, self.endpoints.pooler)))
+        containers::specs((project, name, self.endpoints.password), configuration, Some((self.endpoints.server, self.endpoints.pooler)), true)
     }
 
     pub async fn run(&self, configuration: &Configuration<'_>) -> Result<(), PostgresError> {

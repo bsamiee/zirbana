@@ -5,10 +5,11 @@ use async_trait::async_trait;
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
+use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal};
-use crate::provider::{Operation, Progress, Provider, Replay, Submission};
+use crate::provider::{Looks, Operation, Progress, Provider, Replay, Submission};
 use crate::resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded};
 use crate::survey::Records;
 
@@ -65,6 +66,17 @@ pub trait Scope: Debug + Send + Sync {
     }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }
+
+    async fn finish(&self, operation: &Operation, action: &'static str) -> Result<(), ProviderError> {
+        let mut looks = Looks::default();
+        loop {
+            match self.status(operation).await.map_err(ProviderError::unconfirmed)? {
+                Progress::Pending { after } => sleep(looks.after(after)).await,
+                Progress::Failed { reason } => break Err(ProviderError::sdk(self.provider(), action)(reason)),
+                Progress::Finished | Progress::Expired | Progress::Awaiting(_) => break Ok(()),
+            }
+        }
+    }
 }
 
 #[async_trait]

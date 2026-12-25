@@ -1,8 +1,8 @@
 # [BACKUP]
 
-`zirbana-backup` keeps dated copies of a file, such as database dumps, in an S3-compatible bucket, Google Cloud Storage or Azure Blob Storage. It finds the newest copy, proves that its content is what you saved, and deletes old ones.
+`zirbana-backup` keeps dated copies of a file, such as database dumps, in an S3-compatible bucket, Google Cloud Storage or Azure Blob Storage. It finds the newest copy, proves that its content is what you saved, and deletes those of a schedule by age.
 
-It makes no dump and runs on no schedule. For PostgreSQL, [`Server::dump`](../../databases/postgres/README.md#02-recovery) makes the file. Backups of a Zirbana deployment are in the [design](../../../docs/design/backup-and-movement.md).
+It makes no dump and starts nothing by itself. For PostgreSQL, [`Server::dump`](../../databases/postgres/README.md#02-recovery) makes the file. Backups of a Zirbana deployment are in the [design](../../../docs/design/backup-and-movement.md).
 
 ## [01]-[ARCHIVE_A_DUMP]
 
@@ -14,13 +14,14 @@ zirbana-backup = "0.0.0"
 zirbana-object-storage = "0.0.0"
 ```
 
-The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This function archives a dump, reads it back, and then keeps the newest 14.
+The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This function archives a dump, reads it back, and then deletes scheduled archives older than 30 days.
 
 ```rust
 use std::fs::File;
 use std::num::NonZero;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -34,9 +35,9 @@ async fn archive_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, d
     let parallel = NonZero::new(8).unwrap();
 
     repository.discard_unfinished(&orders, |unfinished, _| unfinished == id, parallel).await?;
-    let saved = repository.save(Capture { subject: &orders, id, captured, description: "primary", file: dump, retain_until: None }).await?;
+    let saved = repository.save(Capture { subject: &orders, id, captured, is_scheduled: true, description: "primary", file: dump, retain_until: None }).await?;
     repository.open(&saved, File::options().read(true).write(true).create(true).truncate(true).open(copy)?).await?;
-    repository.retain(&orders, NonZero::new(14).unwrap(), parallel).await?;
+    repository.retain(&saved, Duration::from_hours(30 * 24), parallel).await?;
     Ok(())
 }
 ```
@@ -44,13 +45,18 @@ async fn archive_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, d
 Choose a new `id` for each capture and store it with `captured` before the first call. After an interruption, run the function again with the same values. A new ID could store the same capture twice.
 
 - Do not change the file until `save` returns
+- State `is_scheduled: false` for an archive somebody asked for, and `retain` never deletes it
 - `description` takes any serializable value. Amazon S3 allows 2 KB for it
 - `save` never replaces an archive. If the ID holds another capture, it fails with `Conflict`
 - Keep one `ArchiveFormat` for the life of a prefix. With another one, the package can no longer read the former archives
 
 ## [02]-[READING]
 
-`list` returns the archives of a subject, newest first, and beside them those it cannot read as `Unread`, for example after somebody copied them without metadata. `latest` fails while an unreadable archive can be the newest one.
+`list` returns the archives of a subject, newest first, and beside them those it cannot read as `Unread`. Its `defect` tells why:
+- `Field`: metadata is missing or damaged, for example after somebody copied the archive without it
+- `Undescribed`: the store refused to describe the archive, with its error in `refusal`. Content can be whole, so look at the rights of the login
+
+`find` and `latest` fail with `Unread` for such an archive, `latest` while it can be the newest one. When the store gives no answer, `list` fails as a whole.
 
 `open` writes an archive into a file and compares its digest. Use the file only after `Ok`. After an error it can hold partial or wrong content.
 
@@ -58,10 +64,13 @@ Choose a new `id` for each capture and store it with `captured` before the first
 
 ## [03]-[DELETION]
 
-`retain` deletes all archives of a subject except the newest you ask for. It does not read their content, so if your dumps are broken for longer than you keep them, it deletes the last good one. Call it only after a `save` that succeeded.
+`retain` takes the archive you just saved and deletes the scheduled archives of its subject that were captured more than `keep` before it. The saved one always stays, so nothing is deleted while saving fails, however old the last archive is. It does not read content, so if your dumps are broken for longer than you keep them, it deletes the last good one.
 
+- Archives saved with `is_scheduled: false` stay until you `remove` them
 - Archives under a hold stay, and later runs delete them once the hold has ended
-- Unreadable archives stay and do not count as one of the newest. `remove` deletes one by its ID. Pass the `version` you read, so that no newer object goes in its place
+- Age ends at the capture of the saved archive, or when the store received it if that is earlier, so a clock that runs ahead deletes nothing early
+- Unreadable archives stay. `remove` deletes one by its ID. Pass the `version` you read, so that no newer object goes in its place
+- `Undescribed` archives have no `version`, so in a bucket with versions `remove` hides them and keeps their content
 - `retain` returns what it deleted and beside it the unreadable archives. After a failure, `Unremoved` holds both and what is left
 
 Whoever has a login that deletes archives can delete them all, and one who can write can replace content and digest. Set `retain_until` or a retention policy on the bucket against that. Repeating `save` can extend `retain_until` and never shorten it.

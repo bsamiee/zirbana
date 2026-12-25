@@ -9,7 +9,7 @@ use std::path::Path;
 use bollard::models::{ContainerInspectResponse, HealthStatusEnum};
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -18,9 +18,9 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use tokio::runtime::Handle;
 use validated::Validated;
 use zirbana_docker::containers::ports::endpoint;
-use zirbana_docker::containers::{has_ended, is_running, labels, name_of};
+use zirbana_docker::containers::{has_ended, is_running, labels};
 use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 
 use super::containers::{self, PASSWORD};
@@ -75,6 +75,7 @@ impl FixtureDatabase<'_> {
 #[derive(Debug, Clone, Copy)]
 pub enum Isolation<'lock> {
     Exclusive,
+    Durable,
     Shared { lock: &'lock Path },
 }
 
@@ -99,7 +100,7 @@ struct Allocation {
 
 #[derive(Debug)]
 enum Held {
-    Server,
+    Server { containers: NEVec<ContainerSpec> },
     Database { name: String, serving: Serving },
 }
 
@@ -125,7 +126,7 @@ impl Serving {
 impl Fixture {
     pub async fn lease(docker: &Docker, project: &Project, configuration: &Configuration<'_>, declared: &FixtureDatabase<'_>, isolation: Isolation<'_>) -> Result<Self, PostgresError> {
         let scope = match isolation {
-            Isolation::Exclusive => format!("{:032x}", UnwrapErr(SysRng).random::<u128>()),
+            Isolation::Exclusive | Isolation::Durable => format!("{:032x}", UnwrapErr(SysRng).random::<u128>()),
             Isolation::Shared { .. } => {
                 let started = serde_json::json!([env!("CARGO_PKG_VERSION"), configuration.image.reference, configuration.parameters()?, configuration.planned()]);
                 format!("{:.16}", digest([started.to_string()]))
@@ -135,13 +136,15 @@ impl Fixture {
         let passwords = [draw(), draw()];
         let allocated = |held| Allocation { docker: docker.clone(), project: project.clone(), runtime: Handle::current(), held: Some(held) };
         let (allocation, database, ports) = match isolation {
-            Isolation::Exclusive => {
+            Isolation::Exclusive | Isolation::Durable => {
+                let containers = containers::specs((&project, NAME, &draw()), configuration, None, matches!(isolation, Isolation::Durable))?;
+                let held = Held::Server { containers: containers.clone() };
                 let prepared = Box::pin(async {
-                    let serving = start(docker, &project, configuration).await?;
+                    let serving = run(docker, &project, containers).await?;
                     provision(&serving.server(docker, &project, declared.reserved_schemas), declared, declared.name, &passwords).await?;
                     Ok(serving.ports)
                 });
-                let (allocation, ports) = allocated(Held::Server).completed(prepared).await?;
+                let (allocation, ports) = allocated(held).completed(prepared).await?;
                 (allocation, declared.name.to_owned(), ports)
             }
             Isolation::Shared { lock } => {
@@ -155,6 +158,22 @@ impl Fixture {
         let [password, reader_password] = passwords;
         let lock_timeout = declared.schema.map_or(LOCK_TIMEOUT, |schema| schema.lock_timeout);
         Ok(Self { database, ports, password, reader_password, lock_timeout, allocation })
+    }
+
+    pub async fn stop(&self) -> Result<(), PostgresError> {
+        self.allocation.durable()?;
+        Container { docker: &self.allocation.docker, project: &self.allocation.project, name: NAME }.stop().await
+    }
+
+    pub async fn crash(&self) -> Result<(), PostgresError> {
+        let server = &self.allocation.durable()?.first().name;
+        Ok(self.allocation.docker.api().kill_container(server, None).await.map_err(DockerError::from)?)
+    }
+
+    pub async fn start(&mut self) -> Result<(), PostgresError> {
+        let containers = self.allocation.durable()?.clone();
+        self.ports = run(&self.allocation.docker, &self.allocation.project, containers).await?.ports;
+        Ok(())
     }
 
     pub async fn release(&mut self) -> Result<(), PostgresError> { self.allocation.release().await }
@@ -174,6 +193,13 @@ impl Fixture {
 }
 
 impl Allocation {
+    fn durable(&self) -> Result<&NEVec<ContainerSpec>, PostgresError> {
+        match &self.held {
+            Some(Held::Server { containers }) if containers.first().volumes().next().is_some() => Ok(containers),
+            _ => Err(PostgresError::refused("fixture", "keeps no data through a stop, because it was not leased as `Durable`")),
+        }
+    }
+
     async fn completed<T>(mut self, prepared: impl Future<Output = Result<T, PostgresError>>) -> Result<(Self, T), PostgresError> {
         match prepared.await {
             Ok(value) => Ok((self, value)),
@@ -201,9 +227,9 @@ impl Drop for Allocation {
 
 async fn released(docker: &Docker, project: &Project, held: &Held) -> Result<(), PostgresError> {
     match held {
-        Held::Server => {
-            let containers = [containers::pooler(project, NAME), project.container_name(NAME)];
-            join_all(containers.iter().map(|name| docker.remove(name))).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
+        Held::Server { containers } => {
+            join_all(containers.iter().map(|container| docker.remove(&container.name))).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
+            join_all(containers.iter().flat_map(ContainerSpec::volumes).map(|volume| docker.remove_volume(volume))).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
             let network = project.network().name;
             let joined = docker.network(&network).await?.map(|_| docker.api().remove_network(&network));
             Ok(OptionFuture::from(joined).await.transpose().map(drop).map_err(DockerError::from)?)
@@ -238,13 +264,16 @@ async fn reached(docker: &Docker, project: &Project, configuration: &Configurati
 }
 
 async fn start(docker: &Docker, project: &Project, configuration: &Configuration<'_>) -> Result<Serving, PostgresError> {
+    let password = docker.container(&project.container_name(NAME)).await?.as_ref().and_then(administrator).unwrap_or_else(draw);
+    run(docker, project, containers::specs((project, NAME, &password), configuration, None, false)?).await
+}
+
+async fn run(docker: &Docker, project: &Project, containers: NEVec<ContainerSpec>) -> Result<Serving, PostgresError> {
     let mut observed = docker.observe_project(project, CONCURRENCY).await?;
     observed.retain_others = true;
-    let name = project.container_name(NAME);
-    let password = observed.containers.iter().find(|held| name_of(held) == Some(&name)).and_then(administrator).unwrap_or_else(draw);
-    let plan = Plan::new(project, &[], &[containers::specs((project, NAME, &password), configuration, None)?], &observed)?;
+    let plan = Plan::new(project, &[], &[containers], &observed)?;
     docker.apply_plan(project, plan, CONCURRENCY).await?;
-    Ok(serving(docker, project, is_running).await?.ok_or_else(|| DockerError::Missing { subject: format!("published ports of server {name} and its pooler") })?)
+    Ok(serving(docker, project, is_running).await?.ok_or_else(|| DockerError::Missing { subject: format!("published ports of server {} and its pooler", project.container_name(NAME)) })?)
 }
 
 async fn serving(docker: &Docker, project: &Project, is_ready: impl Fn(&ContainerInspectResponse) -> bool) -> Result<Option<Serving>, DockerError> {

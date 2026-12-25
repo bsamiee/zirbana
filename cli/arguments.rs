@@ -68,7 +68,7 @@ impl Subcommand for Requested {
         let groups = [
             ("daemon", "Inspect and restart installed daemons"),
             ("state", "Inspect and recover named deployment state"),
-            ("backup", "Archive PostgreSQL databases and test their recovery"),
+            ("backup", "Archive databases and key-value stores and test their recovery"),
             ("telemetry", "Collect, query and explore deployment telemetry"),
         ];
         let operations = Operation::all();

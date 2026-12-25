@@ -1,7 +1,6 @@
 #![expect(clippy::empty_enums, reason = "Serde derives an enum of its fields for a record that takes no option")]
 
-use ipnet::IpNet;
-
+use crate::hosting::Admission;
 use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
 use crate::provider::ProviderName;
@@ -54,10 +53,9 @@ pub struct Postgres {
     pub region: ProviderName,
     #[schemars(description = "The database plan size slug.")]
     pub size: ProviderName,
-    #[schemars(description = "IPv4 ranges that can connect to the cluster. Include the computer that runs the engine and the machines of the apps it serves. Omit to leave its rules as they are. \
-        A new cluster admits every address.")]
+    #[schemars(description = "Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub operators: Vec<IpNet> = Vec::new(),
+    pub admits: Vec<Admission> = Vec::new(),
     pub credential: Option<VariableName> = None,
 }
 
