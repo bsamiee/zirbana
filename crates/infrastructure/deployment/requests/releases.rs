@@ -6,8 +6,8 @@ use clap::ValueHint;
 use futures::future::OptionFuture;
 use schemars::JsonSchema;
 use secrecy::ExposeSecret;
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_with::base64::Base64;
 use serde_with::serde_as;
 use uuid::Uuid;
@@ -218,7 +218,7 @@ impl Saved {
     async fn write(self, path: PathBuf, run: &Run, document: &Document, host: &Host) -> Result<(), DeploymentError> {
         let file = host.root.join(&path);
         let held = zirbana_filesystem::existing(fs_err::tokio::read(&file).await)?.unwrap_or_default();
-        let is_free = held.is_empty() || serde_json::from_slice::<BTreeMap<SavedKind, IgnoredAny>>(&held).is_ok_and(|kinds| kinds.len() == 1);
+        let is_free = held.is_empty() || zirbana::decoding::read::<BTreeMap<SavedKind, Value>>(&held).is_ok_and(|kinds| kinds.len() == 1);
         is_free.ok_or_else(|| DeploymentError::Destination { name: path.display().to_string(), reason: "it holds something other than a saved plan. Name another file".to_owned() })?;
         let plain = serde_json::to_vec_pretty(&self)?;
         let written = match inspection::readers(run, document, host, self.environment()).await? {

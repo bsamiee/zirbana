@@ -24,7 +24,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
-use zirbana_deployment::{DeploymentError, FailureClass, RecordError, site_configuration};
+use zirbana_deployment::{Cancel, DeploymentError, FailureClass, RecordError, site_configuration};
 use zirbana_placement::catalog::Generated;
 use zirbana_provisioning::execution::{ChangeError, Fault, Pending};
 use zirbana_state::StateFailure;
@@ -245,10 +245,10 @@ fn what_stopped_a_change_decides_whether_a_later_run_continues_it(#[case] fault:
 #[test]
 fn a_docker_group_nobody_joined_yet_is_known_wherever_it_stopped_the_run() -> Result<(), Failure> {
     let machine = Segment::Machine(Name::try_new("local")?);
-    let refused = || DeploymentError::Unresolved("a neighbor");
-    let beside = |failure| DeploymentError::all([refused(), failure]).map_or_else(|failed| failed.needs_group(), |()| false);
-    let place = |failure: DeploymentError| failure.at(machine.clone()).during("start the services");
-    assert_eq!([beside(place(DeploymentError::Regroup)), beside(place(refused()))], [true, false]);
+    let neighbor = || DeploymentError::Unresolved("a neighbor");
+    let stopped = DeploymentError::Ended { command: "up", cancel: Cancel::Requested };
+    let beside = |other, failure: DeploymentError| DeploymentError::all([other, failure.at(machine.clone()).during("start the services")]).is_err_and(|failed| failed.needs_group());
+    assert_eq!([beside(neighbor(), DeploymentError::Regroup), beside(neighbor(), neighbor()), beside(stopped, DeploymentError::Regroup)], [true, false, false], "a run somebody stopped starts no other");
     Ok(())
 }
 
